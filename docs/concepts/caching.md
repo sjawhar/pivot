@@ -477,11 +477,17 @@ One foresight follows the prediction from its start into its stage walk. Its wor
 records restored entries, removals and write bits in the run's order. A restored entry keeps its
 hash, a directory's listing, and each symlink the restore writes with its target, so a path
 through it resolves as the run's reads do; a directory a restore creates on the way to its entry
-reads as holding that entry. A later removal deletes an earlier restore; a later restore can put
-the path back. Dependencies, outputs, code files, `params.yaml`, `.pivotignore` and lock files
-read that view rather than the disk before those writes. The cache model also retains listings
-an older lock stores at the start, for object presence and bytes as well as listings, so later
-decisions can use them without a prediction writing them to disk.
+reads as holding that entry. A restored entry reads with the size, owner mode and modification
+time its checkout leaves: a copy is writable by its owner and keeps its object's time, a hard
+link shares its object's mode and time, and a read through a symlink reaches the object. A later
+removal deletes an earlier restore; a later restore can put the path back. The hourly sweep of a
+cache prefix is foreseen with the time it sets on the prefix's lock, so a later download into
+that prefix finds the lock fresh, as the run does. A read the view's record is not involved in
+is the run's own read of the disk. Dependencies, outputs, code files, `params.yaml`,
+`.pivotignore` and lock files read that view rather than the disk before those writes. The
+cache model also retains listings an older lock stores at the start, for object presence and
+bytes as well as listings, so later decisions can use them without a prediction writing them
+to disk.
 
 The run removes the instances no plan holds: before any stage, those a stage
 keeps from when it was mapped, and as each mapped stage expands, those whose key

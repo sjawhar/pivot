@@ -180,6 +180,12 @@ class WalkResult(NamedTuple):
     """Each mapped stage the walk reached and left unexpanded that the run never expands: it
     reads the output of a stage or mapped stage the run fails or blocks, so the run blocks it
     (``_Walk.held_back``)."""
+    unrestored: workspace_mod.Foreseen
+    """The walk's view of the workspace before any restore of a stage: the start's
+    (``start.Start.foresight``), then each removal of an instance no plan holds this walk
+    foresees, before any stage and at each expansion (``_Walk._removal``), in the run's order.
+    ``pivot verify`` reads each stage's outputs through it, so an output the stage's own restore
+    brings back is missing there."""
 
     @property
     def workspace(self) -> workspace_mod.Foreseen:
@@ -255,6 +261,7 @@ class WalkResult(NamedTuple):
             dict(self.removed),
             self.stores,
             set[str](),
+            self.unrestored,
         )
 
 
@@ -276,6 +283,7 @@ def no_walk() -> WalkResult:
         {},
         lock.ForeseenStores.apart(None),
         set[str](),
+        workspace_mod.Foreseen.empty(),
     )
 
 
@@ -844,6 +852,9 @@ class _Walk:
     rows: _WalkRows | None  # where the steps read the remote's rows; None for no remote
     # What the walk's reads and foreseen writes read beside the disk (``settle.foresee_stage``)
     foresight: settle.Foresight
+    # The view before any restore of a stage, which each removal of an instance joins
+    # (``WalkResult.unrestored``)
+    unrestored: workspace_mod.Foreseen
     result: WalkResult
     not_current: set[str]
     entries: list[tuple[pathlib.Path, list[FileHashEntry]]]
@@ -1200,22 +1211,27 @@ class _Walk:
         each ``*.pvt`` read as the run's downloads so far leave the cache, writing nothing: each
         entry it deletes and each write bit it sets join the view as the walk foresees them, kept,
         as the run keeps them, whatever it meets next, and join the effects of mapped stage
-        ``template``, the one that removes it, where given (``_recording``). Where the run removes
-        it, it joins ``WalkResult.removed``, with ``owner``, its mapped stage or stage."""
+        ``template``, the one that removes it, where given (``_recording``), and the view before
+        any restore of a stage (``WalkResult.unrestored``). Where the run removes it, it joins
+        ``WalkResult.removed``, with ``owner``, its mapped stage or stage."""
         files_dir = self.store.cache_dir
         assert files_dir is not None, "a walk that removes an instance has a cache"
         writes = orphans_mod.RemovalWrites(self.store, foresight=self.foresight)
-        with self._recording(template):
-            removal = orphans_mod.orphan_removal(
-                info,
-                instance,
-                why,
-                writes=writes,
-                project_root=self.project_root,
-                cache_dir=files_dir,
-                default_state_dir=self.default_state_dir,
-                published=self.foresight.published,
-            )
+        removed = workspace_mod.Effects.none()
+        try:
+            with self._recording(template), self.foresight.workspace.recording(removed):
+                removal = orphans_mod.orphan_removal(
+                    info,
+                    instance,
+                    why,
+                    writes=writes,
+                    project_root=self.project_root,
+                    cache_dir=files_dir,
+                    default_state_dir=self.default_state_dir,
+                    published=self.foresight.published,
+                )
+        finally:
+            self.unrestored.apply(removed)
         if removal is not None:
             self.result.removed[instance] = owner
 
@@ -1494,6 +1510,7 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
                 dict(known.removed),
                 lock.ForeseenStores.apart(None),
                 set[str](),
+                workspace_mod.Foreseen.empty(),
             )
         )
         read_listings: explain.ReadListings = {}
@@ -1555,6 +1572,7 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
                     default_state_dir,
                 ),
             ),
+            unrestored=view.copy(),
             result=result,
             not_current=set[str](),
             entries=[],
@@ -1590,6 +1608,7 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
             ),
             stores=walk.foresight.lock_stores(),
             held_back=walk.held_back,
+            unrestored=walk.unrestored,
         )
 
 

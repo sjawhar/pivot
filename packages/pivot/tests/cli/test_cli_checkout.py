@@ -707,7 +707,8 @@ def test_forced_checkout_foresees_no_bit_for_a_tracked_file_its_checkout_leaves_
 
     assert calls == (1, 1), "the checkout foresees its tracked restores and expands once"
     assert restorable is not None
-    assert (restorable.removed, restorable.writable) == (set(), set())
+    removals = [write.path for write in restorable.writes if write.entry is None]
+    assert (removals, restorable.writable) == ([], set())
     assert (kept.st_dev, kept.st_ino) == (linked.st_dev, linked.st_ino)
     assert mode == 0o555, "the checkout's restore of raw.csv made nothing writable"
     assert checked_out.exit_code == 1, checked_out.output
@@ -768,7 +769,11 @@ def test_checkout_foresees_a_tracked_restore_through_the_bit_one_started_before_
             folder.chmod(0o755)
 
     assert restorable is not None
-    restored = [(write.path, write.entry) for write in restorable.writes if write.entry is not None]
+    restored = [
+        (write.path, write.entry)
+        for write in restorable.writes
+        if isinstance(write.entry, workspace.Restored)
+    ]
     assert [(path, entry.symlinks) for path, entry in restored] == [
         (raw, (("", raw_object),)),
         (images, (("", tree),)),

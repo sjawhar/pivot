@@ -79,7 +79,7 @@ def test_fingerprint_and_explain_share_state_db_in_one_process(tmp_path: pathlib
 import pathlib
 import sys
 
-from pivot import decision_inputs, fingerprint, project, skip
+from pivot import decision_inputs, explain, fingerprint, project, skip
 from pivot.config import io
 from pivot.storage import cache, lock, state, store, workspace
 from pivot.types import LockData
@@ -126,6 +126,7 @@ with state.StateDB(state_dir, readonly=True) as db:
             db,
             state_dir=state_dir,
             project_root=root,
+            tracked=explain.UNTRACKED,
             published=cache.Published(state_dir / 'cache'),
             view=workspace.DISK,
         ),

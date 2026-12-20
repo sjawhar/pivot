@@ -1,3 +1,14 @@
+"""Each prediction reads what the run's start leaves before it reads it: a stale restore
+temporary the start clears, a tracked path it restores, an old instance it removes.
+
+The normal test job runs each test case on a part of the predictions of ``_SURFACES``, each with
+the run it predicts (``_PARTS``): between them the parts hold every prediction, a regression
+row holds every prediction its defect showed on, and each part the runs its test's own
+assertions read. ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs cases 0 to N-1 of the full grid (``_FULL``,
+each case on every prediction), and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; a range that
+is empty or reaches past the grid fails ``test_restored_start_parts_cover_every_prediction``.
+"""
+
 from __future__ import annotations
 
 import json
@@ -6,7 +17,7 @@ import pathlib
 import shutil
 import subprocess
 import time
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import anyio
 import pytest
@@ -19,6 +30,9 @@ from tests.cli import keep_going_agreement
 from tests.cli import test_checkout_missing_predictions as checkout
 from tests.cli import test_skip_decision_agreement as agreement
 from tests.storage import test_cache_tree_links as tree_links
+
+if TYPE_CHECKING:
+    from collections.abc import Collection
 
 _CODE = """\
 import pathlib
@@ -150,6 +164,32 @@ with Pipeline("incremental") as pipeline:
     keep(pipeline.previous())
 """
 
+_INCREMENTAL_PLAN_HEAD = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, incremental, stage
+
+
+@stage
+def plan() -> Annotated[dict[str, str], directory]:
+    return {"a.txt": "a"}
+
+
+"""
+_INCREMENTAL_PLAN_CODE = _INCREMENTAL_PLAN_HEAD + 'with Pipeline("p") as pipeline:\n    plan()\n'
+_INCREMENTAL_MAPPED_CODE = (
+    _INCREMENTAL_PLAN_HEAD
+    + """\
+@stage
+def cut(entry: str, previous: str) -> Annotated[str, incremental]:
+    return previous + entry
+
+
+with Pipeline("p") as pipeline:
+    cut(pipeline.map(plan()), pipeline.previous())
+"""
+)
+
 _TEMP = ".pivot_restore_x.dir"
 _CHECKOUT = ("--checkout-missing",)
 type _Decisions = dict[str, tuple[str, str | None, str]]
@@ -164,6 +204,72 @@ class _Measured(NamedTuple):
     root: pathlib.Path
     predictions: list[tuple[str, checkout._Surface, subprocess.CompletedProcess[str]]]
     runs: dict[tuple[str, ...], _Run]
+
+
+# Each prediction a test compares with the run it predicts, by name
+_SURFACES = {
+    "dry_run": checkout._Surface(("repro", "--dry-run", "--json"), ("repro", "--jsonl")),
+    "explain": checkout._Surface(("repro", "--explain"), ("repro", "--jsonl"), True),
+    "dry_run_keep_going": checkout._Surface(
+        ("repro", "--keep-going", "--dry-run", "--json"), ("repro", "--keep-going", "--jsonl")
+    ),
+    "explain_keep_going": checkout._Surface(
+        ("repro", "--keep-going", "--explain"), ("repro", "--keep-going", "--jsonl"), True
+    ),
+    "leave_out": checkout._Surface(
+        ("repro", "--all", "--keep-going", "--dry-run", "--json"),
+        ("repro", "--all", "--keep-going", "--jsonl"),
+    ),
+    "leave_out_explain": checkout._Surface(
+        ("repro", "--all", "--keep-going", "--explain"),
+        ("repro", "--all", "--keep-going", "--jsonl"),
+        True,
+    ),
+}
+
+_MAPPED_REFUSAL = (
+    "test_mapped_incremental_output_check_sees_a_tracked_output_restored_before_it[restored]"
+)
+_OLD_INSTANCE = "test_ignore_patterns_are_read_after_an_old_instance_is_removed"
+_TOLERANCE = "test_leave_out_missing_output_tolerance_sees_stale_restore_cleanup"
+_INLINE = "test_restore_plan_uses_inline_listings_retained_by_tracked_discovery"
+
+# The predictions each test case compares in the normal test job, by the case's node name
+_PARTS: dict[str, tuple[str, ...]] = {
+    "test_params_are_read_after_stale_restore_cleanup[stale-link]": ("dry_run",),
+    "test_params_are_read_after_stale_restore_cleanup[kept-link]": ("explain_keep_going",),
+    "test_ignore_patterns_are_read_after_stale_restore_cleanup[stale-link]": ("leave_out_explain",),
+    "test_ignore_patterns_are_read_after_stale_restore_cleanup[kept-link]": ("explain",),
+    f"{_TOLERANCE}[stale-link]": ("leave_out", "dry_run_keep_going"),
+    f"{_TOLERANCE}[kept-link]": ("leave_out_explain",),
+    f"{_INLINE}[inline-listing]": ("dry_run_keep_going",),
+    f"{_INLINE}[committed-listing]": ("explain",),
+    f"{_INLINE}[no-listing]": ("leave_out", "dry_run"),
+    "test_tracked_params_are_read_after_their_restore[restored]": ("leave_out",),
+    "test_tracked_params_are_read_after_their_restore[present]": ("dry_run",),
+    f"{_OLD_INSTANCE}[removed-instance-link]": ("dry_run",),
+    f"{_OLD_INSTANCE}[kept-link]": ("explain",),
+    "test_tracked_ignore_patterns_are_read_after_their_restore[restored]": ("explain_keep_going",),
+    "test_tracked_ignore_patterns_are_read_after_their_restore[present]": ("leave_out_explain",),
+    "test_saved_input_warning_sees_a_member_made_readable_by_the_tracked_restore": (
+        "dry_run_keep_going",
+    ),
+    "test_incremental_output_check_sees_a_tracked_output_restored_before_it[restored]": (
+        "leave_out",
+    ),
+    "test_incremental_output_check_sees_a_tracked_output_restored_before_it[present]": ("explain",),
+    # A regression row: every prediction its defect showed on
+    _MAPPED_REFUSAL: tuple(_SURFACES),
+    "test_mapped_incremental_output_check_sees_a_tracked_output_restored_before_it[present]": (
+        "dry_run",
+    ),
+}
+
+# The full grid: each test case, on every prediction
+_FULL = list(_PARTS)
+
+# The cases of the range PIVOT_DIFFERENTIAL_SEEDS names, which compare every prediction
+_SEEDED = helpers.seeded_cases(_FULL, [])
 
 
 @pytest.fixture(scope="module")
@@ -254,6 +360,19 @@ def _helper_incremental_seed(base: pathlib.Path) -> None:
     output.unlink()
 
 
+def _helper_incremental_mapped_seed(base: pathlib.Path) -> None:
+    """p/plan current, and p/cut@a's output tracked before p/cut is declared, so p/cut@a has no
+    lock to prove the file its own."""
+    root, home = helpers.git_project(base)
+    _helper_write(root, "pipeline.py", _INCREMENTAL_PLAN_CODE)
+    helpers.ok(helpers.run_pivot(root, home, "repro"))
+    output = _helper_write(root, "data/p/cut@a.txt", "kept\n")
+    _helper_track(root, home, "data/p/cut@a.txt")
+    _helper_write(root, "pipeline.py", _INCREMENTAL_MAPPED_CODE)
+    _helper_commit(root, home)
+    output.unlink()
+
+
 def _helper_stale(root: pathlib.Path) -> pathlib.Path:
     temp = root / _TEMP
     temp.mkdir()
@@ -274,27 +393,20 @@ def _helper_link(root: pathlib.Path, path: str, destination: str, text: str) -> 
     target.unlink(missing_ok=True)
 
 
-def _helper_measure(root: pathlib.Path, home: pathlib.Path, flags: tuple[str, ...]) -> _Measured:
-    surfaces = {
-        "dry_run": checkout._Surface(("repro", "--dry-run", "--json"), ("repro", "--jsonl")),
-        "explain": checkout._Surface(("repro", "--explain"), ("repro", "--jsonl"), True),
-        "dry_run_keep_going": checkout._Surface(
-            ("repro", "--keep-going", "--dry-run", "--json"),
-            ("repro", "--keep-going", "--jsonl"),
-        ),
-        "explain_keep_going": checkout._Surface(
-            ("repro", "--keep-going", "--explain"), ("repro", "--keep-going", "--jsonl"), True
-        ),
-        "leave_out": checkout._Surface(
-            ("repro", "--all", "--keep-going", "--dry-run", "--json"),
-            ("repro", "--all", "--keep-going", "--jsonl"),
-        ),
-        "leave_out_explain": checkout._Surface(
-            ("repro", "--all", "--keep-going", "--explain"),
-            ("repro", "--all", "--keep-going", "--jsonl"),
-            True,
-        ),
-    }
+def _surfaces(request: pytest.FixtureRequest) -> tuple[str, ...]:
+    """The predictions the test case of ``request`` compares: every one where the range
+    ``PIVOT_DIFFERENTIAL_SEEDS`` names takes its case, else its part (``_PARTS``)."""
+    case = request.node.name
+    return tuple(_SURFACES) if case in _SEEDED else _PARTS[case]
+
+
+def _helper_measure(
+    root: pathlib.Path, home: pathlib.Path, flags: tuple[str, ...], chosen: Collection[str]
+) -> _Measured:
+    """Each prediction of ``chosen`` (``_SURFACES``) made in ``root``, which it leaves as it
+    was, workspace and cache, and each run they predict, each in its own copy of ``root`` made
+    before any of them; all with ``flags``."""
+    surfaces = {name: _SURFACES[name] for name in chosen}
     copies = dict[tuple[str, ...], pathlib.Path]()
     for surface in surfaces.values():
         if surface.run not in copies:
@@ -319,23 +431,25 @@ def _helper_measure(root: pathlib.Path, home: pathlib.Path, flags: tuple[str, ..
     return _Measured(root, predictions, runs)
 
 
+def _helper_reasons(
+    surface: checkout._Surface, predicted: subprocess.CompletedProcess[str]
+) -> dict[str, str]:
+    """Each stage's reason, as a prediction that exited 0 gives it."""
+    if surface.text:
+        return {
+            stage: row["Reason"]
+            for stage, row in helpers.explained_stages(predicted.stderr).items()
+        }
+    return {stage: row["reason"] for stage, row in json.loads(predicted.stdout)["stages"].items()}
+
+
 def _helper_agree(measured: _Measured) -> None:
     for name, surface, predicted in measured.predictions:
         root, ran = measured.runs[surface.run]
         checkout._assert_agree(name, predicted, surface, ran, (measured.root, root))
         if predicted.returncode != 0:
             continue
-        reasons = (
-            {
-                stage: row["Reason"]
-                for stage, row in helpers.explained_stages(predicted.stderr).items()
-            }
-            if surface.text
-            else {
-                stage: row["reason"]
-                for stage, row in json.loads(predicted.stdout)["stages"].items()
-            }
-        )
+        reasons = _helper_reasons(surface, predicted)
         completed = helpers.completed_stages(ran.stdout)
         assert {
             stage: reasons[stage].splitlines()[0]
@@ -346,6 +460,32 @@ def _helper_agree(measured: _Measured) -> None:
             for stage, event in completed.items()
             if event["outcome"] not in ("restore", "run_cache")
         }, name
+
+
+def _helper_agree_refused(measured: _Measured, template: str) -> None:
+    """Each prediction exits 0, as the run fails only ``template``, a mapped stage whose
+    expansion it refuses after its start, and gives each stage the run's outcome and run key,
+    ``template`` the first line of the run's reason, and the run's `Skipping:` lines."""
+    for name, surface, predicted in measured.predictions:
+        root, ran = measured.runs[surface.run]
+        roots = (measured.root, root)
+        shown = (
+            f"{name}\n{predicted.stdout}{predicted.stderr}\n--- the run\n{ran.stdout}{ran.stderr}"
+        )
+        assert predicted.returncode == 0, shown
+        decided = agreement._Ran(ran, (template,))
+        assert checkout._decisions(surface, predicted) == {
+            stage: (seen.outcome, seen.run_key) for stage, seen in decided.items()
+        }, shown
+        reason = str(helpers.completed_stages(ran.stdout)[template]["reason"])
+        assert (
+            _helper_reasons(surface, predicted)[template].splitlines()[0] == reason.splitlines()[0]
+        ), shown
+        skipping = [
+            keep_going_agreement._normal("\n".join(helpers.skipping_lines(proc.stderr)), roots)
+            for proc in (predicted, ran)
+        ]
+        assert skipping[0] == skipping[1], shown
 
 
 def _helper_outcome(ran: _Run, stage: str, outcome: str) -> None:
@@ -371,6 +511,7 @@ def _helper_stale_after(ran: _Run) -> None:
 )
 def test_params_are_read_after_stale_restore_cleanup(
     tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
     projects: helpers.SharedProjects,
     target: str,
     outcome: str,
@@ -383,7 +524,7 @@ def test_params_are_read_after_stale_restore_cleanup(
     (root / "params.yaml").symlink_to(target)
     _helper_age(temp)
 
-    measured = _helper_measure(root, home, _CHECKOUT)
+    measured = _helper_measure(root, home, _CHECKOUT, _surfaces(request))
 
     for ran in measured.runs.values():
         _helper_stale_after(ran)
@@ -403,6 +544,7 @@ def test_params_are_read_after_stale_restore_cleanup(
 )
 def test_ignore_patterns_are_read_after_stale_restore_cleanup(
     tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
     projects: helpers.SharedProjects,
     target: str,
     outcome: str,
@@ -414,7 +556,7 @@ def test_ignore_patterns_are_read_after_stale_restore_cleanup(
     (root / ".pivotignore").symlink_to(target)
     _helper_age(temp)
 
-    measured = _helper_measure(root, home, _CHECKOUT)
+    measured = _helper_measure(root, home, _CHECKOUT, _surfaces(request))
 
     for ran in measured.runs.values():
         _helper_stale_after(ran)
@@ -434,6 +576,7 @@ def test_ignore_patterns_are_read_after_stale_restore_cleanup(
 )
 def test_leave_out_missing_output_tolerance_sees_stale_restore_cleanup(
     tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
     projects: helpers.SharedProjects,
     target: str,
     leave_refuses: bool,
@@ -452,7 +595,7 @@ def test_leave_out_missing_output_tolerance_sees_stale_restore_cleanup(
     shutil.rmtree(root / "m")
     _helper_age(temp)
 
-    measured = _helper_measure(root, home, _CHECKOUT)
+    measured = _helper_measure(root, home, _CHECKOUT, _surfaces(request))
 
     for args, ran in measured.runs.items():
         _helper_stale_after(ran)
@@ -508,6 +651,7 @@ def _helper_older_lock(root: pathlib.Path) -> None:
 )
 def test_restore_plan_uses_inline_listings_retained_by_tracked_discovery(
     tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
     projects: helpers.SharedProjects,
     older: bool,
     keep_listing: bool,
@@ -526,7 +670,7 @@ def test_restore_plan_uses_inline_listings_retained_by_tracked_discovery(
     cache.get_cache_path(root / ".pivot/cache/files", record["hash"]).unlink(missing_ok=True)
     shutil.rmtree(root / "dd")
 
-    measured = _helper_measure(root, home, _CHECKOUT)
+    measured = _helper_measure(root, home, _CHECKOUT, _surfaces(request))
 
     assert not cache.get_cache_path(root / ".pivot/cache/files", record["hash"]).exists()
     for args, ran in measured.runs.items():
@@ -555,7 +699,10 @@ def test_restore_plan_uses_inline_listings_retained_by_tracked_discovery(
     "missing", [pytest.param(True, id="restored"), pytest.param(False, id="present")]
 )
 def test_tracked_params_are_read_after_their_restore(
-    tmp_path: pathlib.Path, projects: helpers.SharedProjects, missing: bool
+    tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
+    projects: helpers.SharedProjects,
+    missing: bool,
 ) -> None:
     root, home = projects.git_project("reads", _helper_reads_seed, tmp_path / "subject")
     text = "w/d:\n  lr: 0.5\n"
@@ -564,7 +711,7 @@ def test_tracked_params_are_read_after_their_restore(
     if missing:
         params.unlink()
 
-    measured = _helper_measure(root, home, _CHECKOUT)
+    measured = _helper_measure(root, home, _CHECKOUT, _surfaces(request))
 
     for ran in measured.runs.values():
         _helper_outcome(ran, "w/d", "run")
@@ -606,6 +753,7 @@ def _helper_queries(root: pathlib.Path, home: pathlib.Path) -> dict[str, _Decisi
 )
 def test_ignore_patterns_are_read_after_an_old_instance_is_removed(
     tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
     projects: helpers.SharedProjects,
     target: str,
     outcome: str,
@@ -622,7 +770,7 @@ def test_ignore_patterns_are_read_after_an_old_instance_is_removed(
     queries = _helper_queries(root, home)
     assert checkout._entries(root) == before
     assert tree_links._helper_cache_entries(root / ".pivot/cache") == cached
-    measured = _helper_measure(root, home, ())
+    measured = _helper_measure(root, home, (), _surfaces(request))
 
     for ran in measured.runs.values():
         _helper_outcome(ran, "q/d", outcome)
@@ -644,14 +792,17 @@ def test_ignore_patterns_are_read_after_an_old_instance_is_removed(
     "missing", [pytest.param(True, id="restored"), pytest.param(False, id="present")]
 )
 def test_tracked_ignore_patterns_are_read_after_their_restore(
-    tmp_path: pathlib.Path, projects: helpers.SharedProjects, missing: bool
+    tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
+    projects: helpers.SharedProjects,
+    missing: bool,
 ) -> None:
     root, home = projects.git_project("reads", _helper_reads_seed, tmp_path / "subject")
     _helper_track(root, home, ".pivotignore")
     if missing:
         (root / ".pivotignore").unlink()
 
-    measured = _helper_measure(root, home, _CHECKOUT)
+    measured = _helper_measure(root, home, _CHECKOUT, _surfaces(request))
 
     for ran in measured.runs.values():
         _helper_outcome(ran, "w/r", "skip")
@@ -661,13 +812,13 @@ def test_tracked_ignore_patterns_are_read_after_their_restore(
 
 
 def test_saved_input_warning_sees_a_member_made_readable_by_the_tracked_restore(
-    tmp_path: pathlib.Path, projects: helpers.SharedProjects
+    tmp_path: pathlib.Path, request: pytest.FixtureRequest, projects: helpers.SharedProjects
 ) -> None:
     root, home = projects.git_project("warning", _helper_warning_seed, tmp_path / "subject")
     member = root / "data/p/tree/meta.pvt"
     assert member.is_symlink() and not member.exists()
 
-    measured = _helper_measure(root, home, _CHECKOUT)
+    measured = _helper_measure(root, home, _CHECKOUT, _surfaces(request))
 
     for ran in measured.runs.values():
         helpers.ok(ran.proc)
@@ -687,7 +838,10 @@ def test_saved_input_warning_sees_a_member_made_readable_by_the_tracked_restore(
     "missing", [pytest.param(True, id="restored"), pytest.param(False, id="present")]
 )
 def test_incremental_output_check_sees_a_tracked_output_restored_before_it(
-    tmp_path: pathlib.Path, projects: helpers.SharedProjects, missing: bool
+    tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
+    projects: helpers.SharedProjects,
+    missing: bool,
 ) -> None:
     root, home = projects.git_project("incremental", _helper_incremental_seed, tmp_path / "subject")
     output = root / "data/incremental/keep.csv"
@@ -699,7 +853,7 @@ def test_incremental_output_check_sees_a_tracked_output_restored_before_it(
     assert output.exists() is not missing
     assert not (root / ".pivot/stages/incremental/keep.lock").exists()
 
-    measured = _helper_measure(root, home, _CHECKOUT)
+    measured = _helper_measure(root, home, _CHECKOUT, _surfaces(request))
 
     refused = (
         "Error: The following incremental output files exist but are not in cache:\n"
@@ -713,3 +867,73 @@ def test_incremental_output_check_sees_a_tracked_output_restored_before_it(
         assert (ran.root / "data/incremental/keep.csv").read_text() == "a,b\n1,2\n"
         assert not (ran.root / ".pivot/stages/incremental/keep.lock").exists()
     _helper_agree(measured)
+
+
+@pytest.mark.parametrize(
+    "missing", [pytest.param(True, id="restored"), pytest.param(False, id="present")]
+)
+def test_mapped_incremental_output_check_sees_a_tracked_output_restored_before_it(
+    tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
+    projects: helpers.SharedProjects,
+    missing: bool,
+) -> None:
+    """The start restores p/cut@a's tracked output before p/cut expands, so the run refuses
+    p/cut there, adding no instance, as where the file stood."""
+    root, home = projects.git_project(
+        "incremental-mapped", _helper_incremental_mapped_seed, tmp_path / "subject"
+    )
+    output = root / "data/p/cut@a.txt"
+    record = track.read_pvt_file(track.get_pvt_path(output))
+    assert record is not None
+    assert cache.get_cache_path(root / ".pivot/cache/files", record["hash"]).is_file()
+    if not missing:
+        output.write_text("kept\n")
+    assert output.exists() is not missing
+    assert (root / ".pivot/stages/p/plan.lock").is_file()
+    assert not (root / ".pivot/stages/p/cut@a.lock").exists()
+
+    measured = _helper_measure(root, home, _CHECKOUT, _surfaces(request))
+
+    refused = (
+        "cannot expand over the files of 'p/plan': "
+        + "The following incremental output files exist but are not in cache:\n"
+        + "  - p/cut@a: <root>/data/p/cut@a.txt\n\n"
+        + "Running the pipeline will DELETE these files and they cannot be restored.\n"
+        + "To proceed anyway, use --allow-uncached-incremental or back up these files first."
+    )
+    for ran in measured.runs.values():
+        assert ran.proc.returncode == 1, ran.proc.stdout + ran.proc.stderr
+        decided = agreement._Ran(ran.proc, ("p/cut",))
+        assert decided == {
+            "p/plan": agreement.Seen("skip", decided["p/plan"].run_key, []),
+            "p/cut": agreement.Seen("cannot_run", None, []),
+        }, ran.proc.stdout
+        reason = str(helpers.completed_stages(ran.proc.stdout)["p/cut"]["reason"])
+        assert keep_going_agreement._normal(reason, (ran.root,)) == refused
+        assert (ran.root / "data/p/cut@a.txt").read_text() == "kept\n"
+        assert not (ran.root / ".pivot/stages/p/cut@a.lock").exists()
+    _helper_agree_refused(measured, "p/cut")
+
+
+def test_restored_start_parts_cover_every_prediction() -> None:
+    """Each part (``_PARTS``) is a part of ``_SURFACES`` and names a test of this module; between
+    them the parts hold every prediction; the mapped stage's refused expansion, a regression
+    row, holds every prediction; each case of the old-instance test holds the run `pivot repro`,
+    whose decisions it holds its queries to, and the leave-out tolerance's restoring case and
+    the case with no listing each hold a run in leave-out mode and one outside it. A set
+    ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid."""
+    outside = helpers.seeded_range_outside(_FULL)
+    plain = {name for name, surface in _SURFACES.items() if surface.run == ("repro", "--jsonl")}
+    leave_out = {name for name, surface in _SURFACES.items() if "--all" in surface.run}
+
+    for case, part in _PARTS.items():
+        assert part and set(part) <= set(_SURFACES), case
+        assert case.startswith("test_") and case.partition("[")[0] in globals(), case
+    assert {surface for part in _PARTS.values() for surface in part} == set(_SURFACES)
+    assert _PARTS[_MAPPED_REFUSAL] == tuple(_SURFACES)
+    for case in (f"{_OLD_INSTANCE}[removed-instance-link]", f"{_OLD_INSTANCE}[kept-link]"):
+        assert set(_PARTS[case]) & plain, case
+    for case in (f"{_TOLERANCE}[stale-link]", f"{_INLINE}[no-listing]"):
+        assert set(_PARTS[case]) & leave_out and set(_PARTS[case]) - leave_out, case
+    assert outside is None, outside

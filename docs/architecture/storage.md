@@ -152,6 +152,33 @@ decides containment. `storage/path_forms.py` keeps the forms, the tries and the 
 (`_tracked_file_errors`), `ownership.tracked_output_refusal` and `workspace.Foreseen`; each
 docstring says its order of forms and questions.
 
+## The prediction's workspace view
+
+`storage/workspace.py` keeps the workspace a check reads (`state_dir.View`): the disk for the run
+(`workspace.DISK`), and for a prediction the disk as the run's earlier writes leave it
+(`workspace.Foreseen`). That view records each removal, restore and touch of the run
+(`workspace.Write`; a stage's share is `workspace.Effects.writes`) in the run's order, and a
+later walk replays a stage's writes where they landed (`Foreseen.apply`).
+
+- A read whose resolution meets nothing the record holds makes the run's own call on the disk
+  (`os.stat`, `os.lstat`, `os.access`, `os.path.realpath`) for the path as given. Any other read
+  resolves the path one entry at a time through the record (`workspace._resolution`, through
+  `workspace.restored_resolution` where the record holds restores).
+- A restored entry is keyed where its directory resolves, then its name. Each symlink its
+  checkout writes is also keyed at its target, so a read through the link reaches the restore;
+  where two restores link one cache object, removing one keeps the object keyed to the other.
+- A restored entry reads with the status its checkout leaves (`workspace._projected_stat`): its
+  size from its record (`Restored.size`, or its listing entry), a symlink's the length of the
+  path it holds; the owner mode of a copy (0o644 or 0o755, `Restored.copies`), else of the cache
+  object (0o444 or 0o555); the modification time a copy keeps or a hard link shares
+  (`Restored.mtimes`), the object's own through a symlink, else the time of the read.
+- One rule lists what restores leave in a directory, `workspace.restored_listing`: for the hash
+  of a directory (`cache.hash_directory`, whose walk reads no entry a restore replaces), a
+  directory a restore makes on the way to its entry (`Foreseen.restored`) and the ownership walk
+  (`ownership._restored_entries`).
+- A touch (`Foreseen.touch`) records the time `os.utime` sets on the entry a path resolves to,
+  until a later removal or restore there.
+
 ## Lock and listing files
 
 - A lock records a directory as `{listing, size, nfiles}` on disk, not under `hash`, which a
@@ -260,7 +287,12 @@ user-facing rules and their limits are under [`pivot track`](../cli/index.md#piv
 
 - Every file object is published by `cache.publish_cache_object` and every temporary entry made
   by `cache.staged_cache_file` or `cache._staging_in`; the sweep of `.pivot_tmp_*` entries runs at
-  most once per `_CACHE_SWEEP_INTERVAL` per prefix directory.
+  most once per `_CACHE_SWEEP_INTERVAL` per prefix directory, and sets the prefix lock's time to
+  now. A prediction of a staging (`cache.staging_problem`) decides the sweep on the whole walk of
+  the lock's open: where it meets nothing the run's writes leave (`Foreseen.untouched`) it tries
+  the lock as the run does (`cache._sweep_lock_free`), else it reads only the filesystem's
+  `flock()` refusal (`artifact_lock.flock_refused`). It records the sweep's removals and its
+  touch of the lock (`Foreseen.touch`), so a later staging in that prefix finds the lock fresh.
 - `cache._place_tree_member` places each file of a whole-directory tree, in a publish and in a
   repair: a hard link of the object when the object's executable bit is the one the listing
   records, else a private copy of it with mode 0o555 or 0o444. A link error in
@@ -296,8 +328,8 @@ user-facing rules and their limits are under [`pivot track`](../cli/index.md#piv
 - A directory restore starts from that tree only where it links the tree whole
   (`cache.restore_tree`: SYMLINK first, and links into the cache allowed or no COPY among the
   modes); `cache.missing_cache_objects`, which `pivot get` and `checkout --force` ask, reads the
-  same rule, so where links are refused and COPY is among the modes it looks up each member's
-  object, as the restore that copies it does.
+  same rule, so where links are refused and COPY is among the modes it looks up each object of
+  the restore's list (`cache.restore_objects`), as the restore that copies it does.
 - A listing is also a cache object, at the directory's hash (`listing.store_object`).
 
 ## The naming lock and the register

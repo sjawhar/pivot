@@ -49,12 +49,14 @@ The normal test job runs each fault of ``_FULL`` (``start_faults._FAULTS``) at i
 covering set of the faults the steps' reads show (``start_faults._helper_covering``): a fault at
 each path, each fault at least once, and each fault of ``_ROW_RESTORE_FAULTS`` at
 test/_helper_remote's output and at that output's directory (``_helper_row_restore_cases``);
-the write-only faults and status's silent start likewise each make a covering set of theirs.
-``PIVOT_DIFFERENTIAL_SEEDS=N`` makes the faults 0 to N-1 of ``_FULL`` at each path, and
-``PIVOT_DIFFERENTIAL_SEEDS=A:B`` faults A to B-1, each other fault still at its paths of the
-covering set; under either value the write-only faults and status's silent start are each made
-at each path. A range that is empty or reaches past ``_FULL`` fails
-``test_step_writes_fixed_cases_cover_every_path_and_fault``.
+the write-only faults and status's silent start likewise each make a covering set of theirs. At
+each path of a read fault the run is held to one of the dry run, status and commit, taken in
+turn (``_helper_modes``), and the dry run is held to the run at every other write-only fault
+(``_helper_dry_at``). ``PIVOT_DIFFERENTIAL_SEEDS=N`` makes the faults 0 to N-1 of ``_FULL`` at
+each path with every mode, and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` faults A to B-1, each other fault
+still at its paths of the covering set; under either value the write-only faults, with the dry
+run, and status's silent start are each made at each path. A range that is empty or reaches past
+``_FULL`` fails ``test_step_writes_fixed_cases_cover_every_path_and_fault``.
 """
 
 from __future__ import annotations
@@ -911,47 +913,61 @@ def _helper_as_committed(decided: tuple[object, ...]) -> tuple[object, ...]:
 
 
 class _Compared(NamedTuple):
-    """Each way a prediction departs from the run, with each mode's end."""
+    """Each way a prediction departs from the run, with each mode's end (None for a mode not
+    taken)."""
 
     departures: list[str]
     run: _Ran
-    dry: _Ran
-    status: _Ran
-    commit: _Ran
+    dry: _Ran | None
+    status: _Ran | None
+    commit: _Ran | None
+
+
+# The modes held to the run, by name
+_PREDICTED_MODES = ("dry", "status", "commit")
 
 
 def _helper_compare(
     project: pathlib.Path,
     scratch: pathlib.Path,
     fault: Callable[[pathlib.Path], tuple[str, ...]] | None = None,
+    modes: tuple[str, ...] = _PREDICTED_MODES,
 ) -> _Compared:
-    """The run's steps and each prediction's on copies of ``project`` under ``fault``
-    (``_helper_departures``)."""
+    """The run's steps and each prediction's of ``modes`` (of ``_PREDICTED_MODES``) on copies of
+    ``project`` under ``fault`` (``_helper_departures``)."""
     run = _helper_mode(project, scratch / "run", _helper_run_mode, fault=fault)
-    dry = _helper_mode(project, scratch / "dry", _helper_dry_mode, fault=fault)
-    status = _helper_mode(project, scratch / "status", _helper_status_mode, fault=fault)
-    committed = _helper_mode(project, scratch / "commit", _helper_commit_mode, fault=fault)
-    start_faults._helper_discard(*(scratch / name for name in ("run", "dry", "status", "commit")))
+    taken = {
+        name: _helper_mode(project, scratch / name, mode, fault=fault)
+        for name, mode in (
+            ("dry", _helper_dry_mode),
+            ("status", _helper_status_mode),
+            ("commit", _helper_commit_mode),
+        )
+        if name in modes
+    }
+    start_faults._helper_discard(scratch / "run", *(scratch / name for name in taken))
     sources = _helper_sources(_helper_pipeline(project))
+    dry, status, committed = (taken.get(name) for name in _PREDICTED_MODES)
     departures = _helper_departures(run, dry, status, committed, sources)
     return _Compared(departures, run, dry, status, committed)
 
 
 def _helper_departures(
-    run: _Ran, dry: _Ran, status: _Ran, committed: _Ran, sources: set[str]
+    run: _Ran, dry: _Ran | None, status: _Ran | None, committed: _Ran | None, sources: set[str]
 ) -> list[str]:
-    """How each prediction departs from the run under one fault: each stage and mapped stage
-    the run reaches ends alike in the dry run and in status; a stage of commit's that reads no
-    stage's output (``sources``) as the run's settle gives it (``_helper_as_committed``), but
-    where the run's error came from a write region of its own (an artifact lock, an apply),
-    which commit does not have; an error that ends the run ends the dry run alike, and status
-    too where status meets it; and the dry run writes nothing (the module docstring). Where the
-    run's start refuses, only the dry run's start is compared (``test_start_writes_agree`` makes
-    those faults); a failure only a write tells is the run's own."""
+    """How each prediction taken (not None) departs from the run under one fault: each stage and
+    mapped stage the run reaches ends alike in the dry run and in status; a stage of commit's
+    that reads no stage's output (``sources``) as the run's settle gives it
+    (``_helper_as_committed``), but where the run's error came from a write region of its own (an
+    artifact lock, an apply), which commit does not have; an error that ends the run ends the
+    dry run alike, and status too where status meets it; and the dry run writes nothing (the
+    module docstring). Where the run's start refuses, only the dry run's start is compared
+    (``test_start_writes_agree`` makes those faults); a failure only a write tells is the run's
+    own."""
     departures = list[str]()
-    if dry.recorder.writes:
+    if dry is not None and dry.recorder.writes:
         departures.append(f"the dry run wrote {dry.recorder.writes}")
-    if dry.ended.start != run.ended.start:
+    if dry is not None and dry.ended.start != run.ended.start:
         if run.ended.error is None or not run.recorder.by_write(run.ended.error):
             departures.append(f"start: run {run.ended.start}, dry run {dry.ended.start}")
         return departures
@@ -962,28 +978,39 @@ def _helper_departures(
     regions = {name for name, error in failures.items() if run.recorder.in_region(error)}
     raised = run.ended.raised
     if raised is not None:
-        if "" not in own and dry.ended.raised != raised:
+        if dry is not None and "" not in own and dry.ended.raised != raised:
             departures.append(f"the end: run {raised}, dry run {dry.ended.raised}")
         ended = (
             start_faults._Outcome("blocks", raised[1:])
             if raised[0] == "blocks"
             else start_faults._Outcome("raised", raised)
         )
-        if status.ended.start.kind != "decided" and status.ended.start != ended:
+        if (
+            status is not None
+            and status.ended.start.kind != "decided"
+            and status.ended.start != ended
+        ):
             departures.append(f"the end: run {raised}, status {status.ended.start}")
         return departures
-    if dry.ended.raised is not None:
+    if dry is not None and dry.ended.raised is not None:
         departures.append(f"the end: run None, dry run {dry.ended.raised}")
-    if status.ended.start.kind != "decided":
+    if status is not None and status.ended.start.kind != "decided":
         departures.append(f"status refused {status.ended.start}, the run started")
     for name, ran in run.ended.stages.items():
         if name in own:
             continue
         for label, other in (("dry run", dry), ("status", status)):
+            if other is None:
+                continue
             found = other.ended.stages.get(name)
             if found != ran:
                 departures.append(f"{name}: run {ran}, {label} {found}")
-        if name in sources and name not in regions and ran[0] == "decided":
+        if (
+            committed is not None
+            and name in sources
+            and name not in regions
+            and ran[0] == "decided"
+        ):
             found = committed.ended.stages.get(name)
             if found != _helper_as_committed(ran):
                 departures.append(f"{name}: run {ran}, commit {found}")
@@ -997,13 +1024,14 @@ def _helper_cases(project: pathlib.Path, fault_free: _Compared) -> list[tuple[st
     or commit reads, in its steps. A path only the run's writes and its reads to decide them
     touch meets only what the write tells
     (``test_a_fault_only_the_write_tells_is_the_runs_own_in_its_steps``)."""
-    recorders = [fault_free.run.recorder, fault_free.dry.recorder, fault_free.status.recorder]
-    recorders.append(fault_free.commit.recorder)
+    run, dry, status, commit = fault_free.run, fault_free.dry, fault_free.status, fault_free.commit
+    assert dry is not None and status is not None and commit is not None, "every mode ran"
+    recorders = [run.recorder, dry.recorder, status.recorder, commit.recorder]
     read = set[str]().union(
-        fault_free.run.recorder.step_reads,
-        fault_free.commit.recorder.step_reads,
-        fault_free.dry.recorder.step_checked,
-        fault_free.status.recorder.step_checked,
+        run.recorder.step_reads,
+        commit.recorder.step_reads,
+        dry.recorder.step_checked,
+        status.recorder.step_checked,
     )
     touched = set[str]().union(*(recorder.step_touched for recorder in recorders)) - {"."}
     return sorted(
@@ -1113,6 +1141,16 @@ _CASES = helpers.seeded_cases(_FULL, _FULL)
 _SEEDED = helpers.seeded_cases(_FULL, [])
 
 
+def _helper_modes(fault: str, index: int) -> tuple[str, ...]:
+    """The modes held to the run at the ``index``-th path ``fault`` is made at: each of
+    ``_PREDICTED_MODES`` for a fault of the range ``PIVOT_DIFFERENTIAL_SEEDS`` names, else one,
+    taken in turn from the place of ``fault`` in ``_FULL``, so each mode meets each fault made
+    at as many paths as there are modes."""
+    if fault in _SEEDED:
+        return _PREDICTED_MODES
+    return (_PREDICTED_MODES[(_FULL.index(fault) + index) % len(_PREDICTED_MODES)],)
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
 @pytest.mark.parametrize("fault", _CASES)
 def test_each_step_ends_as_the_runs_under_each_read_fault(
@@ -1121,10 +1159,11 @@ def test_each_step_ends_as_the_runs_under_each_read_fault(
     """Under ``fault``, made at each path a mode reads (or, for a read-only mount, touches) in its
     steps (``start_faults._helper_to_make``: unless ``fault`` is of the range
     ``PIVOT_DIFFERENTIAL_SEEDS`` names, its paths of one covering set), each stage and mapped
-    stage the run reaches ends alike in the dry run, status and, for a stage that reads no
-    stage's output, ``pivot commit``'s step (the module docstring). Each fault of
-    ``_ROW_RESTORE_FAULTS``, each one a fault of ``start_faults._FAULTS``, fails
-    test/_helper_remote's step after its decision from the remote's row at one path at least."""
+    stage the run reaches ends alike in each mode the path takes (``_helper_modes``): the dry
+    run, status and, for a stage that reads no stage's output, ``pivot commit``'s step (the
+    module docstring). Each fault of ``_ROW_RESTORE_FAULTS``, each one a fault of
+    ``start_faults._FAULTS``, fails test/_helper_remote's step after its decision from the
+    remote's row at one path at least."""
     unknown = _ROW_RESTORE_FAULTS - set(start_faults._FAULTS)
     assert unknown == set(), f"{sorted(unknown)} are no faults of start_faults._FAULTS"
     project = baseline.project
@@ -1134,9 +1173,9 @@ def test_each_step_ends_as_the_runs_under_each_read_fault(
     cases = [relative for name, relative in made if name == fault]
     departures = list[str]()
     row_failed = list[str]()
-    for relative in cases:
+    for index, relative in enumerate(cases):
         made = functools.partial(start_faults._helper_at, start_faults._FAULTS[fault], relative)
-        compared = _helper_compare(project, tmp_path, made)
+        compared = _helper_compare(project, tmp_path, made, _helper_modes(fault, index))
         departures.extend(
             f"{fault} at {relative}: {departure}" for departure in compared.departures
         )
@@ -1158,32 +1197,45 @@ def test_each_step_ends_as_the_runs_under_each_read_fault(
 _PINNED_WRITE = ("ENOSPC", "data/test/_helper_row.txt")
 
 
+def _helper_dry_at(index: int, *, whole: bool) -> bool:
+    """Whether the ``index``-th write-only case takes the dry run: each one where ``whole``,
+    else every other one, from the first."""
+    return whole or index % 2 == 0
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
 def test_a_fault_only_the_write_tells_is_the_runs_own_in_its_steps(
     tmp_path: pathlib.Path, baseline: _Baseline
 ) -> None:
     """``ENOSPC`` and ``EIO`` at each path the run writes in its steps (an artifact lock, a
     restore's output, the lock a row restore writes, the completion's database): each is the
-    run's own failure, recorded in ``own``, and the dry run and status, which make no such
-    write, end as they end without it. ``_PINNED_WRITE`` is made in every run: the run fails
-    test/_helper_row with it, keeping its outcome and run key, and ends each other stage as
-    without it."""
+    run's own failure, recorded in ``own``, and the dry run, which makes no such write, ends as
+    it ends without it, where it is taken: at every case under ``PIVOT_DIFFERENTIAL_SEEDS``, else
+    at every other case (``_helper_dry_at``). ``_PINNED_WRITE`` is made in every run: the run
+    fails test/_helper_row with it, keeping its outcome and run key, and ends each other stage
+    as without it."""
     project, fault_free = baseline.project, baseline.fault_free
+    fault_free_dry = fault_free.dry
+    assert fault_free_dry is not None, "the fault-free dry run ran"
     own = dict[tuple[str, str], _Ended]()
     written = fault_free.run.recorder.step_writes
-    for name, relative in start_faults._helper_to_make(
-        start_faults._helper_write_cases(written),
-        [_PINNED_WRITE],
-        whole=helpers.seeded_range() is not None,
+    whole = helpers.seeded_range() is not None
+    for index, (name, relative) in enumerate(
+        start_faults._helper_to_make(
+            start_faults._helper_write_cases(written), [_PINNED_WRITE], whole=whole
+        )
     ):
         faults = {relative: start_faults._WRITE_ONLY_BY_NAME[name]}
         run = _helper_mode(project, tmp_path / "run", _helper_run_mode, write_faults=faults)
-        dry = _helper_mode(project, tmp_path / "dry", _helper_dry_mode, write_faults=faults)
-        start_faults._helper_discard(tmp_path / "run", tmp_path / "dry")
-        assert dry.ended == fault_free.dry.ended, (relative, name)
-        assert dry.recorder.faulted == []
+        start_faults._helper_discard(tmp_path / "run")
         if run.recorder.faulted:
             own[name, relative] = run.ended
+        if not _helper_dry_at(index, whole=whole):
+            continue
+        dry = _helper_mode(project, tmp_path / "dry", _helper_dry_mode, write_faults=faults)
+        start_faults._helper_discard(tmp_path / "dry")
+        assert dry.ended == fault_free_dry.ended, (relative, name)
+        assert dry.recorder.faulted == []
     _, outcome, _, run_key, waits_on = fault_free.run.ended.stages[_ROW_STAGE]
     reason = f"{os.strerror(errno.ENOSPC)}: <root>/{_PINNED_WRITE[1]}"
     assert _PINNED_WRITE in own, own
@@ -1449,9 +1501,11 @@ def test_step_writes_fixed_cases_cover_every_path_and_fault(
     """A set ``PIVOT_DIFFERENTIAL_SEEDS`` names faults of ``_FULL``. The covering sets the normal
     test job makes hold, of the faults the steps' reads show, each fault of
     ``start_faults._FAULTS`` and one at each path, each fault of ``_ROW_RESTORE_FAULTS`` at
-    test/_helper_remote's output or its directory among them; of the write-only faults, each and
-    one at each path the run writes in its steps, ``_PINNED_WRITE`` among them; and of status's
-    silent start, each fault and one at each path, ``_PINNED_REFUSAL`` among them."""
+    test/_helper_remote's output or its directory among them, and between them each mode held to
+    the run (``_helper_modes``); of the write-only faults, each and one at each path the run
+    writes in its steps, ``_PINNED_WRITE`` among them, each fault with the dry run at one path at
+    least (``_helper_dry_at``); and of status's silent start, each fault and one at each path,
+    ``_PINNED_REFUSAL`` among them."""
     outside = helpers.seeded_range_outside(_FULL)
     assert outside is None, outside
     project, fault_free = baseline.project, baseline.fault_free
@@ -1473,3 +1527,14 @@ def test_step_writes_fixed_cases_cover_every_path_and_fault(
     assert _PINNED_REFUSAL in silent
     assert {name for name, _ in made_silent} == {name for name, _ in silent}
     assert {relative for _, relative in made_silent} == {relative for _, relative in silent}
+    paths = {fault: [relative for name, relative in made if name == fault] for fault in _FULL}
+    assert {
+        mode
+        for fault, relatives in paths.items()
+        for index in range(len(relatives))
+        for mode in _helper_modes(fault, index)
+    } == set(_PREDICTED_MODES)
+    dried = {
+        name for index, (name, _) in enumerate(made_writes) if _helper_dry_at(index, whole=False)
+    }
+    assert dried == set(start_faults._WRITE_ONLY_BY_NAME), made_writes

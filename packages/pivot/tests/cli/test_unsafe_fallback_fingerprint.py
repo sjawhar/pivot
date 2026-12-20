@@ -80,6 +80,11 @@ def _copy_row(root: pathlib.Path, body: bytes, run_key: str) -> None:
         )
 
 
+@pytest.fixture(scope="module")
+def projects(tmp_path_factory: pytest.TempPathFactory) -> helpers.SharedProjects:
+    return helpers.SharedProjects(tmp_path_factory, removal_view._PROJECTS)
+
+
 @pytest.mark.parametrize(
     ("marks", "outcome"),
     [
@@ -88,7 +93,7 @@ def _copy_row(root: pathlib.Path, body: bytes, run_key: str) -> None:
     ],
 )
 def test_a_fallback_fingerprint_takes_a_run_cache_row_only_where_the_run_does(
-    tmp_path: pathlib.Path, marks: str, outcome: str
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects, marks: str, outcome: str
 ) -> None:
     """q/T was mapped over key x and is now plain, so the run's start removes q/T@x; unsafe
     fingerprinting is on. q/n ran with a safe loader and filed its row while ``_CODE`` named
@@ -99,10 +104,7 @@ def test_a_fallback_fingerprint_takes_a_run_cache_row_only_where_the_run_does(
     that row and runs q/n; every prediction does too, though its fingerprint is the one
     computed through its view, as the registry holds none. The control: with a safe loader the
     run and every prediction restore q/n from the row."""
-    root, _ = helpers.git_project(tmp_path)
-    removal_view._plan(root, {"x": 1})
-    (root / "pipeline.py").write_text(removal_view._Q_MAPPED)
-    agreement._seed(root)
+    root = removal_view._project(projects, tmp_path, removal_view._Q_MAPPED, {"x": 1})
     agreement._configure(root, {"core.unsafe_fingerprinting": True})
     (root / "data" / "raw" / "seed.txt").write_text("seed\n")
     instance = root / "data" / "q" / "T@x"

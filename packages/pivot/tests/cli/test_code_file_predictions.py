@@ -9,6 +9,14 @@ and in every prediction's; a code file the start restores (``--checkout-missing`
 restore's digest in every prediction. A watch or serve session, whose start fingerprints every
 stage before that removal, decides the stage in its run as a one-shot run does, as its
 predictions say.
+
+The normal test job runs each test on a part of its prediction surfaces (``_PARTS``): between
+them the parts of the tests that read ``agreement._prediction`` hold each of its command
+surfaces, beside `stage_decisions` and the RPC, which each of those tests reads, and the parts of
+the session tests hold each of a session's predictions. ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs
+cases 0 to N-1 of the full grid (``_FULL``, each case on every surface of its test), and
+``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; a range that is empty or reaches past the grid
+fails ``test_code_file_predictions_parts_cover_every_surface``.
 """
 
 from __future__ import annotations
@@ -99,6 +107,64 @@ _LOADS_THE_RECORDED_HELPER = (
 
 # The longest a watch session of these tests runs before it answers or ends, in seconds
 _SESSION_TIMEOUT = 60
+
+# The predictions of a session's startup run that ``_session_decisions`` reads beside that run
+# and the session's `explain` once it ended: `repro --watch --dry-run --json`, and the session's
+# `explain` before its run
+_SESSION_SURFACES = ("dry_run", "explain")
+
+# The surfaces of the --checkout-missing restore: its run's `--dry-run --json` and `--explain`,
+# and the leave-out dry run
+_RESTORE_SURFACES = ("dry_run", "explain_text", "leave_out")
+
+# The surfaces each test reads in the normal test job, by the test's node name: of
+# ``agreement._COMMAND_SURFACES``, ``_RESTORE_SURFACES`` or ``_SESSION_SURFACES``
+_PARTS: dict[str, tuple[str, ...]] = {
+    "test_a_code_file_the_start_removes_fails_the_stage_on_every_surface[own-file]": ("leave_out",),
+    "test_a_code_file_the_start_removes_fails_the_stage_on_every_surface[dotdot-after-a-link]": (
+        "status_explain",
+    ),
+    "test_a_code_file_the_start_removes_fails_the_stage_on_every_surface"
+    + "[own-file-then-a-missing-file]": ("explain_text",),
+    "test_a_code_file_the_start_leads_to_another_file_runs_the_stage_on_every_surface": (
+        "status",
+        "dry_run",
+        "dry_run_text",
+    ),
+    "test_a_code_file_a_link_target_leads_elsewhere_once_the_start_ran_runs_the_stage": (
+        "dry_run",
+    ),
+    "test_a_code_file_the_start_restores_takes_the_restored_digest_on_every_surface": ("dry_run",),
+    "test_a_code_file_the_run_still_reads_leaves_the_stage_skipped_on_every_surface"
+    + "[users-file]": ("status",),
+    "test_a_code_file_the_run_still_reads_leaves_the_stage_skipped_on_every_surface"
+    + "[dotdot-after-a-users-link]": ("explain_text",),
+    "test_a_code_file_the_run_still_reads_leaves_the_stage_skipped_on_every_surface"
+    + "[recorded-module-in-the-removed-output]": ("dry_run",),
+    "test_a_watch_session_fails_a_stage_whose_code_file_its_start_removes[own-file]": ("dry_run",),
+    "test_a_watch_session_fails_a_stage_whose_code_file_its_start_removes"
+    + "[dotdot-after-a-link]": ("explain",),
+    "test_a_watch_session_decides_a_stage_on_the_code_file_its_start_leaves[users-file]": (
+        "explain",
+    ),
+    "test_a_watch_session_decides_a_stage_on_the_code_file_its_start_leaves"
+    + "[dotdot-past-the-instance]": ("dry_run",),
+    "test_a_watch_session_decides_a_stage_on_the_code_file_its_start_leaves"
+    + "[dotdot-in-a-link-target]": ("explain",),
+}
+
+# The full grid: each test, on every surface of its own
+_FULL = list(_PARTS)
+
+# The cases of the range PIVOT_DIFFERENTIAL_SEEDS names, which read every surface of their test
+_SEEDED = helpers.seeded_cases(_FULL, [])
+
+
+def _surfaces(request: pytest.FixtureRequest, every: tuple[str, ...]) -> tuple[str, ...]:
+    """The surfaces of ``every`` the test of ``request`` reads: each one where the range
+    ``PIVOT_DIFFERENTIAL_SEEDS`` names takes its case, else its part (``_PARTS``)."""
+    case = request.node.name
+    return every if case in _SEEDED else _PARTS[case]
 
 
 def _failed(declared: str) -> str:
@@ -237,16 +303,21 @@ async def _session_run(pipeline: PipelineLike, stage: str) -> tuple[StageComplet
     ],
 )
 def test_a_code_file_the_start_removes_fails_the_stage_on_every_surface(
-    tmp_path: pathlib.Path, projects: helpers.SharedProjects, row: _Row
+    tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
+    request: pytest.FixtureRequest,
+    row: _Row,
 ) -> None:
     """q/n's code file, read from the disk, goes with q/T@x, which the run's start removes:
     the run fails q/n's fingerprint ("code file not found"), on that file even where a later
     code file is missing on the disk before the start, which fails the fingerprint cached
-    there. Every prediction names q/n cannot_run in the run's words, with no run key, as the
-    run does."""
+    there. Each prediction the test reads names q/n cannot_run in the run's words, with no run
+    key, as the run does."""
     root = _project(projects, tmp_path, row)
 
-    predicted, ran = removal_view._agreed(root)
+    predicted, ran = removal_view._agreed(
+        root, surfaces=_surfaces(request, agreement._COMMAND_SURFACES)
+    )
 
     event = removal_view._assert_worded_as_the_run(predicted, ran, "q/n")
     assert (ran["q/n"], event["reason"]) == (
@@ -264,18 +335,20 @@ def _file_keys(root: pathlib.Path) -> list[str]:
 
 
 def test_a_code_file_the_start_leads_to_another_file_runs_the_stage_on_every_surface(
-    tmp_path: pathlib.Path, projects: helpers.SharedProjects
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects, request: pytest.FixtureRequest
 ) -> None:
     """q/n's code file data/q/T@x/lnk/../../helper.txt, through the link data/q/T@x/lnk to
     other/sub, is the user's helper.txt at the project root, under that key in q/n's lock. The
     run's start removes q/T@x and the link with it, so the two '..' land on the user's
     data/q/helper.txt: the run's fingerprint records that file under its own key, and the run
-    runs q/n. Every prediction, with q/n's fingerprint cached from the disk before that removal,
-    gives q/n the run's outcome, run key and words."""
+    runs q/n. Each prediction the test reads, with q/n's fingerprint cached from the disk before
+    that removal, gives q/n the run's outcome, run key and words."""
     root = _project(projects, tmp_path, _DOTDOT_PAST_THE_INSTANCE)
     locked = _file_keys(root)
 
-    predicted, ran = removal_view._agreed(root)
+    predicted, ran = removal_view._agreed(
+        root, surfaces=_surfaces(request, agreement._COMMAND_SURFACES)
+    )
 
     event = removal_view._assert_worded_as_the_run(predicted, ran, "q/n")
     assert (ran["q/n"].outcome, event["reason"]) == ("run", "Code changed"), event
@@ -287,21 +360,24 @@ def test_a_code_file_the_start_leads_to_another_file_runs_the_stage_on_every_sur
 
 
 def test_a_code_file_a_link_target_leads_elsewhere_once_the_start_ran_runs_the_stage(
-    tmp_path: pathlib.Path, projects: helpers.SharedProjects
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects, request: pytest.FixtureRequest
 ) -> None:
     """q/n's code file data/raw/lnk/helper.txt goes through data/raw/lnk, a link to
     ../q/T@x/in/../.., where data/q/T@x/in, inside q/T@x's output, is a link to other/deep/er:
     the file is the user's other/helper.txt, whose hash q/n's lock records under the key
     file:data/raw/lnk/helper.txt. The run's start removes q/T@x, and that link with it, so the
     path resolves on by name to the user's data/q/helper.txt, of other bytes, under the same
-    key: the run's fingerprint hashes that file, and the run runs q/n. Every prediction, with
-    q/n's fingerprint cached from the disk before that removal, hashes the file at the path's
-    resolution through the removal and gives q/n the run's outcome, run key and words."""
+    key: the run's fingerprint hashes that file, and the run runs q/n. Each prediction the test
+    reads, with q/n's fingerprint cached from the disk before that removal, hashes the file at
+    the path's resolution through the removal and gives q/n the run's outcome, run key and
+    words."""
     root = _project(projects, tmp_path, _DOTDOT_IN_A_LINK_TARGET)
     key = "file:data/raw/lnk/helper.txt"
     locked = shared._lock_data(root, "q/n")["code_manifest"][key]
 
-    predicted, ran = removal_view._agreed(root)
+    predicted, ran = removal_view._agreed(
+        root, surfaces=_surfaces(request, agreement._COMMAND_SURFACES)
+    )
 
     event = removal_view._assert_worded_as_the_run(predicted, ran, "q/n")
     assert (ran["q/n"].outcome, event["reason"]) == ("run", "Code changed"), event
@@ -312,37 +388,52 @@ def test_a_code_file_a_link_target_leads_elsewhere_once_the_start_ran_runs_the_s
     assert removal_view._removed(ran) == ["q/T@x"]
 
 
+def _restore_predicted(
+    root: pathlib.Path, scratch: pathlib.Path, surfaces: tuple[str, ...]
+) -> tuple[dict[str, dict[str, agreement.Seen]], dict[str, dict[str, agreement.Seen]]]:
+    """The project at ``root`` as each surface of ``surfaces`` (``_RESTORE_SURFACES``) predicts
+    its run with --checkout-missing decides it, by surface, and as that surface's own run does:
+    `pivot repro`, or the leave-out run, on a copy at ``scratch`` made before any of them."""
+    checkout = forms_view._CHECKOUT_MISSING
+    leave_out_root = forms_view._copy(root, scratch) if "leave_out" in surfaces else None
+    predicted = dict[str, dict[str, agreement.Seen]]()
+    if "dry_run" in surfaces:
+        dry_run = agreement._cli(root, "repro", *checkout, "--dry-run", "--json")
+        predicted["dry_run"] = forms_view._seen(forms_view._rows(dry_run))
+    if "explain_text" in surfaces:
+        explain = agreement._cli(root, "repro", *checkout, "--explain")
+        helpers.ok(explain)
+        predicted["explain_text"] = agreement._text_rows(explain.stderr)
+    if leave_out_root is not None:
+        leave_out = agreement._cli(root, "repro", "--all", *checkout, "--dry-run", "--json")
+        predicted["leave_out"] = forms_view._seen(forms_view._rows(leave_out))
+    ran = agreement._run(root, extra=checkout)
+    assert isinstance(ran, agreement._Ran)
+    assert ran["q/n"] == agreement.Seen("skip", ran["q/n"].run_key, []), ran
+    assert ran["q/n"].run_key is not None
+    expected = {surface: dict(ran) for surface in predicted}
+    if leave_out_root is not None:
+        expected["leave_out"] = dict(agreement._run(leave_out_root, extra=("--all", *checkout)))
+    return predicted, expected
+
+
 def test_a_code_file_the_start_restores_takes_the_restored_digest_on_every_surface(
-    tmp_path: pathlib.Path, projects: helpers.SharedProjects
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects, request: pytest.FixtureRequest
 ) -> None:
     """q/n's code file trk/helper.txt lies in trk/, a tracked directory, missing now; q/n's lock
     records the file's bytes. With --checkout-missing the run's start restores trk before any
-    stage, so the run's fingerprint hashes the restored file and q/n skips. Each prediction of
-    that run, and of its leave-out run, whose disk lacks the file, takes its digest from trk's
-    listing, the restore's record of it: the run's own hash of the file, so q/n skips at the
-    run's key, and every stage is decided as the run decides it."""
+    stage, so the run's fingerprint hashes the restored file and q/n skips. Each prediction the
+    test reads of that run, and of its leave-out run, whose disk lacks the file, takes its digest
+    from trk's listing, the restore's record of it: the run's own hash of the file, so q/n skips
+    at the run's key, and every stage is decided as the run decides it."""
     root = _project(projects, tmp_path, _TRACKED)
     shutil.rmtree(root / "trk")
-    leave_out_root = forms_view._copy(root, tmp_path / "leave-out")
-    checkout = forms_view._CHECKOUT_MISSING
 
-    dry_run = forms_view._rows(agreement._cli(root, "repro", *checkout, "--dry-run", "--json"))
-    explain = agreement._cli(root, "repro", *checkout, "--explain")
-    helpers.ok(explain)
-    leave_out = forms_view._rows(
-        agreement._cli(root, "repro", "--all", *checkout, "--dry-run", "--json")
+    predicted, expected = _restore_predicted(
+        root, tmp_path / "leave-out", _surfaces(request, _RESTORE_SURFACES)
     )
-    ran = agreement._run(root, extra=checkout)
-    leave_out_ran = agreement._run(leave_out_root, extra=("--all", *checkout))
 
-    assert isinstance(ran, agreement._Ran) and isinstance(leave_out_ran, agreement._Ran)
-    assert ran["q/n"] == agreement.Seen("skip", ran["q/n"].run_key, []), ran
-    assert ran["q/n"].run_key is not None
-    assert {
-        "dry_run": forms_view._seen(dry_run),
-        "explain": agreement._text_rows(explain.stderr),
-        "leave_out": forms_view._seen(leave_out),
-    } == {"dry_run": dict(ran), "explain": dict(ran), "leave_out": dict(leave_out_ran)}
+    assert predicted == expected
     assert (root / "trk" / "helper.txt").read_text() == "tracked helper\n"
 
 
@@ -355,14 +446,20 @@ def test_a_code_file_the_start_restores_takes_the_restored_digest_on_every_surfa
     ],
 )
 def test_a_code_file_the_run_still_reads_leaves_the_stage_skipped_on_every_surface(
-    tmp_path: pathlib.Path, projects: helpers.SharedProjects, row: _Row
+    tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
+    request: pytest.FixtureRequest,
+    row: _Row,
 ) -> None:
     """The controls: q/n's code file stands where the run's start leaves it, or the
     fingerprint reads it from the record of the module pipeline.py loaded from it, though the
-    start removes the file with q/T@x. The run skips q/n, and so does every prediction."""
+    start removes the file with q/T@x. The run skips q/n, and so does each prediction the test
+    reads."""
     root = _project(projects, tmp_path, row)
 
-    predicted, ran = removal_view._agreed(root)
+    predicted, ran = removal_view._agreed(
+        root, surfaces=_surfaces(request, agreement._COMMAND_SURFACES)
+    )
 
     assert ran["q/n"] == agreement.Seen("skip", ran["q/n"].run_key, []), ran
     assert ran["q/n"].run_key is not None
@@ -373,22 +470,22 @@ def test_a_code_file_the_run_still_reads_leaves_the_stage_skipped_on_every_surfa
     assert os.path.exists(root / row.declared) is not row.recorded
 
 
-def _session_decisions(root: pathlib.Path) -> dict[str, dict[str, Any]]:
-    """q/n as the prediction of a watch session's startup run (`repro --watch --dry-run --json`),
-    the RPC `explain` in such a session, that session's startup run, and the RPC `explain` in
-    that session once its run ended give it."""
-    dry_run = agreement._cli(root, "repro", "--watch", "--dry-run", "--json")
-    helpers.ok(dry_run)
-    with agreement._loaded(root) as pipeline:
-        explained = anyio.run(_session_explain, pipeline, "q/n")
+def _session_decisions(root: pathlib.Path, surfaces: tuple[str, ...]) -> dict[str, dict[str, Any]]:
+    """q/n as each prediction of ``surfaces`` (``_SESSION_SURFACES``: the prediction of a watch
+    session's startup run, `repro --watch --dry-run --json`, and the RPC `explain` in such a
+    session), that session's startup run, and the RPC `explain` in that session once its run
+    ended give it."""
+    decided = dict[str, dict[str, Any]]()
+    if "dry_run" in surfaces:
+        dry_run = agreement._cli(root, "repro", "--watch", "--dry-run", "--json")
+        helpers.ok(dry_run)
+        decided["dry_run"] = json.loads(dry_run.stdout)["stages"]["q/n"]
+    if "explain" in surfaces:
+        with agreement._loaded(root) as pipeline:
+            decided["explain"] = anyio.run(_session_explain, pipeline, "q/n")
     with agreement._loaded(root) as pipeline:
         ran, explained_after = anyio.run(_session_run, pipeline, "q/n")
-    return {
-        "dry_run": json.loads(dry_run.stdout)["stages"]["q/n"],
-        "explain": explained,
-        "session": dict(ran),
-        "explain_after": explained_after,
-    }
+    return {**decided, "session": dict(ran), "explain_after": explained_after}
 
 
 @pytest.mark.parametrize(
@@ -396,16 +493,20 @@ def _session_decisions(root: pathlib.Path) -> dict[str, dict[str, Any]]:
     [pytest.param(_OWN, id="own-file"), pytest.param(_THROUGH_A_LINK, id="dotdot-after-a-link")],
 )
 def test_a_watch_session_fails_a_stage_whose_code_file_its_start_removes(
-    tmp_path: pathlib.Path, projects: helpers.SharedProjects, row: _Row
+    tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
+    request: pytest.FixtureRequest,
+    row: _Row,
 ) -> None:
     """A watch or serve session's startup snapshot fingerprints q/n while its code file stands;
     its run's start then removes q/T@x, and with it the file. The session's run fails q/n as a
     one-shot run does, with no run key, not on the fingerprint the snapshot cached; the RPC
-    `explain` in the session, before its run and after it, and `repro --watch --dry-run`, the
-    prediction of that run, say so in the run's words."""
+    `explain` in the session after its run, and each prediction of that run the test reads (the
+    RPC `explain` in the session before its run, `repro --watch --dry-run`) say so in the run's
+    words."""
     root = _project(projects, tmp_path, row)
 
-    decided = _session_decisions(root)
+    decided = _session_decisions(root, _surfaces(request, _SESSION_SURFACES))
 
     assert {
         surface: (seen["outcome"], seen["run_key"], seen["reason"])
@@ -424,17 +525,21 @@ def test_a_watch_session_fails_a_stage_whose_code_file_its_start_removes(
     ],
 )
 def test_a_watch_session_decides_a_stage_on_the_code_file_its_start_leaves(
-    tmp_path: pathlib.Path, projects: helpers.SharedProjects, row: _Row, outcome: str
+    tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
+    request: pytest.FixtureRequest,
+    row: _Row,
+    outcome: str,
 ) -> None:
     """q/n's code file stands once the session's start has removed q/T@x: the user's own,
     which q/n's lock records, or, past the link data/q/T@x/lnk that the start removes, the
     user's data/q/helper.txt, under another key than the helper.txt the session's snapshot
-    hashed. The session's run skips q/n, or runs it on that file's entry, as its `explain` and
-    `repro --watch --dry-run` say, at one run key; the session's `explain` after that run skips
-    q/n at that key."""
+    hashed. The session's run skips q/n, or runs it on that file's entry, as each prediction
+    of it the test reads (its `explain`, `repro --watch --dry-run`) says, at one run key; the
+    session's `explain` after that run skips q/n at that key."""
     root = _project(projects, tmp_path, row)
 
-    decided = _session_decisions(root)
+    decided = _session_decisions(root, _surfaces(request, _SESSION_SURFACES))
 
     key = decided["session"]["run_key"]
     assert key is not None
@@ -443,3 +548,45 @@ def test_a_watch_session_decides_a_stage_on_the_code_file_its_start_leaves(
         "explain_after": ("skip", key),
     }
     assert not os.path.lexists(root / "data" / "q" / "T@x")
+
+
+def test_code_file_predictions_parts_cover_every_surface() -> None:
+    """Each part (``_PARTS``) names a test of this module and is a part of the surfaces of that
+    test; between them the parts of the tests that read ``agreement._prediction`` and of the
+    restore test, whose surfaces are some of those, hold each command surface, and a part that
+    holds the `--dry-run` text holds `status --json` and `--dry-run --json`, which it reads; the
+    parts of the session tests hold each of a session's predictions. A set
+    ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid."""
+    tests = {
+        "command": (
+            test_a_code_file_the_start_removes_fails_the_stage_on_every_surface,
+            test_a_code_file_the_start_leads_to_another_file_runs_the_stage_on_every_surface,
+            test_a_code_file_a_link_target_leads_elsewhere_once_the_start_ran_runs_the_stage,
+            test_a_code_file_the_run_still_reads_leaves_the_stage_skipped_on_every_surface,
+        ),
+        "restore": (
+            test_a_code_file_the_start_restores_takes_the_restored_digest_on_every_surface,
+        ),
+        "session": (
+            test_a_watch_session_fails_a_stage_whose_code_file_its_start_removes,
+            test_a_watch_session_decides_a_stage_on_the_code_file_its_start_leaves,
+        ),
+    }
+    kinds = {test.__name__: kind for kind, named in tests.items() for test in named}
+    every = {
+        "command": agreement._COMMAND_SURFACES,
+        "restore": _RESTORE_SURFACES,
+        "session": _SESSION_SURFACES,
+    }
+    held = dict.fromkeys(every, set[str]())
+    outside = helpers.seeded_range_outside(_FULL)
+
+    for case, part in _PARTS.items():
+        kind = kinds[case.partition("[")[0]]
+        assert part and set(part) <= set(every[kind]), case
+        assert "dry_run_text" not in part or {"status", "dry_run"} <= set(part), case
+        held[kind] = held[kind] | set(part)
+    assert set(_RESTORE_SURFACES) <= set(agreement._COMMAND_SURFACES)
+    assert held["command"] | held["restore"] == set(agreement._COMMAND_SURFACES)
+    assert held["session"] == set(_SESSION_SURFACES)
+    assert outside is None, outside

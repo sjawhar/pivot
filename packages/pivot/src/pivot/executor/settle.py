@@ -187,6 +187,7 @@ def settle_stage(  # noqa: PLR0913 - the run's shared state each settle reads be
             store=store,
             producers=producers,
             state_dbs=dbs,
+            tracked=explain.UNTRACKED,
             rows=None
             if remote is None or store.cache_dir is None
             else _RemoteRows(remote, remote_unreachable, store.cache_dir, stop),
@@ -766,11 +767,11 @@ class _Settle:
     store: store_mod.WorkspaceStore
     producers: decision_inputs.Producers | None
     state_dbs: decision_inputs.StateDBs
+    tracked: explain.TrackedFiles
     # The producers whose decided results the dependencies take, every one where None, and the
     # lookup of a listing of one a row resolves (``open_step``)
     selected: Collection[str] | None = None
     resolved: explain.ResolvedListingLookup | None = None
-    tracked: explain.TrackedFiles = explain.UNTRACKED
     rows: RowReads | None = None  # where the decision under WRITE reads the remote's rows
     opened: Opened | None = None
     decided: decision_inputs.Decided | None = None

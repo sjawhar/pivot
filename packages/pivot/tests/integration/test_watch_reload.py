@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     import click.testing
     from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
+    from pivot import code_files
     from pivot.registry import PipelineLike
 
 
@@ -405,7 +406,7 @@ async def test_watched_startup_fingerprints_each_stage_once(
 
     def _counting_compute(
         stage_name: str, info: registry.RegistryStageInfo
-    ) -> tuple[registry.ComputedFingerprint, dict[str, str]]:
+    ) -> tuple[registry.ComputedFingerprint, dict[str, code_files.Hashed]]:
         calls.append(stage_name)
         return compute(stage_name, info)
 
@@ -452,7 +453,7 @@ async def test_watched_startup_serves_rpc_while_fingerprinting(
 
     def _slow_compute(
         stage_name: str, info: registry.RegistryStageInfo
-    ) -> tuple[registry.ComputedFingerprint, dict[str, str]]:
+    ) -> tuple[registry.ComputedFingerprint, dict[str, code_files.Hashed]]:
         calls.append(stage_name)
         time.sleep(1.0)
         result = compute(stage_name, info)
@@ -545,7 +546,7 @@ async def test_reload_fingerprints_off_the_event_loop(
 
             def _slow_compute(
                 stage_name: str, info: registry.RegistryStageInfo
-            ) -> tuple[registry.ComputedFingerprint, dict[str, str]]:
+            ) -> tuple[registry.ComputedFingerprint, dict[str, code_files.Hashed]]:
                 reload_started.set()
                 time.sleep(1.0)
                 finished.append(stage_name)
@@ -913,7 +914,7 @@ async def test_data_edit_during_reload_still_reruns_the_code_edited_stage(
 
             def _slow_compute(
                 stage_name: str, info: registry.RegistryStageInfo
-            ) -> tuple[registry.ComputedFingerprint, dict[str, str]]:
+            ) -> tuple[registry.ComputedFingerprint, dict[str, code_files.Hashed]]:
                 reload_started.set()
                 time.sleep(1.0)
                 return compute(stage_name, info)
@@ -1104,7 +1105,7 @@ async def test_run_requested_during_startup_snapshot_is_refused_at_once(
 
     def _slow_compute(
         stage_name: str, info: registry.RegistryStageInfo
-    ) -> tuple[registry.ComputedFingerprint, dict[str, str]]:
+    ) -> tuple[registry.ComputedFingerprint, dict[str, code_files.Hashed]]:
         time.sleep(1.0)
         finished.append(stage_name)
         return compute(stage_name, info)

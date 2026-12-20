@@ -29,7 +29,7 @@ import logging
 import os
 import pathlib
 import stat
-from typing import TYPE_CHECKING, NamedTuple, NotRequired, TypedDict, final
+from typing import TYPE_CHECKING, NamedTuple, NoReturn, NotRequired, TypedDict, final
 
 import lmdb
 
@@ -559,12 +559,14 @@ def paths_overlap(path_a: pathlib.Path, path_b: pathlib.Path) -> bool:
 
 
 def _lstat_mode(path: str | pathlib.Path, view: state_dir_mod.View) -> int | None:
-    """``lstat(path).st_mode`` read through ``view``, None when nothing is at ``path``, or 0 when
-    ``lstat`` fails otherwise.
+    """``lstat(path).st_mode`` read through ``view``, None when nothing is at ``path``, or 0 (no
+    file type) when ``lstat`` fails otherwise.
 
-    The walk below asks this first, so a path where nothing is costs one system call. Every
-    other answer goes on to the ``pathlib`` predicates the walk has always used, which decide
-    (and raise) as before: 0 is no file type, so it always goes on.
+    The checks below ask this first, so a path where nothing is costs one read. Only
+    ``_find_sidecars`` reads on past a 0: it asks ``state_dir.is_file`` and
+    ``state_dir.is_symlink`` through ``view`` whether a sidecar stands there, and the last raises
+    each error but no file and a path it cannot encode. ``_find_in_tree`` walks only a path this
+    reads as a directory.
     """
     try:
         return view.lstat(pathlib.Path(path)).st_mode
@@ -690,10 +692,8 @@ def _find_in_tree(  # noqa: PLR0913 - the walk's place beside what it reads
 ) -> None:
     """Add to ``found`` each ``*.pvt`` under ``output_path`` that is not one of its members, read
     as the run's downloads leave it (``published``, ``read_sidecar``, ``_is_member``), and each
-    directory there Pivot cannot read, each read through ``view``: a prediction's leaves out,
-    unread, each entry the run's writes before it remove (``View.skipped``), and takes a link
-    whose resolution meets one (``View.removed``), which ``os.walk`` lists as a directory, for
-    the file name the run's walk lists once that link dangles.
+    directory there Pivot cannot read, as the run's walk meets them once its earlier writes ran
+    (``_walk_viewed``, through ``view``).
 
     ``moved_to`` is where the entry at ``output_path`` is now, when a restore has renamed it
     aside to swap the restored one in: the walk reads it there, and still names each file at its
@@ -707,30 +707,13 @@ def _find_in_tree(  # noqa: PLR0913 - the walk's place beside what it reads
         return
     members: StageMembers | None = None
     unreadable = list[OSError]()
-    for dirpath, _, names in _walk_viewed(walked, view, unreadable):
-        for name in names:
-            if not name.endswith(".pvt"):
-                continue
-            located = dirpath / name
-            if not view.lexists(located):
-                continue
-            pvt_path = located if moved_to is None else output_path / located.relative_to(moved_to)
-            data = read_sidecar(located, published, view)
-            if members is None:
-                members = members_of(output_path) if members_of is not None else {}
-            if _is_member(pvt_path, data, members, located, published, view):
-                continue
-            found[pvt_path] = SidecarOverlap(
-                tracked_path=None if data is None else pvt_path.parent / data["path"],
-                pvt_path=pvt_path,
-                replacement=replacement,
-            )
-    for located, is_dir in _restored_entries(walked, view):
-        if is_dir or not located.name.endswith(".pvt"):
+    for parent, name, is_dir in _walk_viewed(walked, view, unreadable.append):
+        if is_dir or not name.endswith(".pvt"):
+            continue
+        located = parent / name
+        if not view.lexists(located):
             continue
         pvt_path = located if moved_to is None else output_path / located.relative_to(moved_to)
-        if pvt_path in found:
-            continue
         data = read_sidecar(located, published, view)
         if members is None:
             members = members_of(output_path) if members_of is not None else {}
@@ -741,7 +724,7 @@ def _find_in_tree(  # noqa: PLR0913 - the walk's place beside what it reads
             pvt_path=pvt_path,
             replacement=replacement,
         )
-    # A directory os.walk could not enter may hide a tracked file; block it, never skip it.
+    # A directory the walk could not enter may hide a tracked file; block it, never skip it.
     for error in unreadable:
         if error.filename is None:
             continue
@@ -754,51 +737,85 @@ def _find_in_tree(  # noqa: PLR0913 - the walk's place beside what it reads
 
 
 def _walk_viewed(
-    directory: pathlib.Path, view: state_dir_mod.View, unreadable: list[OSError]
-) -> Iterator[tuple[pathlib.Path, list[str], list[str]]]:
-    """Each directory the run's walk of ``directory`` (``os.walk``, top down) lists once its
-    earlier writes ran, read through ``view``, with its subdirectories, which the caller may
-    prune, and its other entries' names. A prediction's leaves out, unread, each entry the
-    run's writes remove (``View.skipped``) and each one a restore of them writes, which
-    ``_restored_entries`` gives (``View.restored_in``), and takes a link whose resolution meets a
-    removed entry, which ``os.walk`` lists as a directory, for the file name the run's walk lists
-    once that link dangles. Where a restore writes ``directory`` or a directory holding it
-    (``View.restored``), the disk under it is not walked. Each error the walk meets joins
-    ``unreadable`` as it meets it, but one for a directory the view removes, or one the view
-    holds that the disk lacks."""
-    if view.restored(directory) is not None:
-        return
+    directory: pathlib.Path,
+    view: state_dir_mod.View,
+    on_error: Callable[[OSError], None] | None = None,
+) -> Iterator[tuple[pathlib.Path, str, bool]]:
+    """Each entry under ``directory`` that the run's walk of it (``os.walk``, top down, entering
+    no symlink) meets once the run's earlier writes ran, read through ``view``: the directory
+    holding it, its name, and whether the walk sorts it as a directory, as ``os.walk`` sorts a
+    symlink by following it.
+
+    The disk's entries come first, each directory's before those of its subdirectories, but
+    those the run's writes touch, which a prediction's view leaves out unread: each entry its
+    removals delete (``View.skipped``), each one a restore of them writes (``View.restored_in``),
+    and all of them where a restore writes ``directory`` or a directory holding it
+    (``View.restored``). A symlink is sorted by what it names once those writes ran
+    (``state_dir.is_dir`` through ``view``): one naming a directory, a restored one included, is
+    a directory the walk does not enter, and any other a file, one whose resolution meets a
+    removed entry included. Then each file and empty directory those restores leave in
+    ``directory`` (``_restored_entries``), each after any directory holding it that no entry
+    before it gave; a directory a restore links as the cache's whole tree is not given.
+
+    Each error the walk meets on the disk goes to ``on_error`` as the walk meets it, as
+    ``os.walk``'s ``onerror``, but one the run's walk does not meet (``_walk_meets``); without
+    ``on_error`` the walk goes on past it."""
     skipped = view.skipped(directory)
     restored = {relpath for relpath, _ in view.restored_in(directory)}
-
-    def met(error: OSError) -> None:
-        if error.filename is not None:
-            failed = pathlib.Path(error.filename)
-            if view.removed(failed) or (
-                isinstance(error, FileNotFoundError) and state_dir_mod.is_dir(view, failed)
+    # The directories given, by path, so the directories holding restored entries come once
+    given = set[str]()
+    pending = [os.fspath(directory)] if view.restored(directory) is None else []
+    while pending:
+        top = pending.pop()
+        try:
+            with os.scandir(top) as listed:
+                entries = list(listed)
+        except OSError as error:
+            if on_error is not None and _walk_meets(error, view):
+                on_error(error)
+            continue
+        parent = pathlib.Path(top)
+        relative = os.path.relpath(top, directory)
+        entered = list[str]()
+        for entry in entries:
+            try:
+                is_link = entry.is_symlink()
+                is_dir = entry.is_dir()
+            except OSError:
+                is_link, is_dir = False, False
+            if (skipped is not None or restored) and _left_out(
+                _member(relative, entry.name), is_dir, skipped, restored
             ):
-                return
-        unreadable.append(error)
+                continue
+            if is_link:
+                is_dir = state_dir_mod.is_dir(view, pathlib.Path(entry.path))
+            elif is_dir:
+                entered.append(entry.path)
+            if is_dir and restored:
+                given.add(entry.path)
+            yield parent, entry.name, is_dir
+        pending.extend(reversed(entered))
+    for relpath, is_dir in _restored_entries(directory, view):
+        parts = relpath.split("/")
+        for depth in range(1, len(parts) + 1 if is_dir else len(parts)):
+            holder = directory.joinpath(*parts[:depth])
+            if os.fspath(holder) not in given:
+                given.add(os.fspath(holder))
+                yield holder.parent, holder.name, True
+        if not is_dir:
+            yield directory.joinpath(*parts[:-1]), parts[-1], False
 
-    for dirpath, dirnames, filenames in os.walk(directory, onerror=met):
-        names = filenames
-        if skipped is not None or restored:
-            relative = os.path.relpath(dirpath, directory)
-            dirnames[:] = [
-                name
-                for name in dirnames
-                if not _left_out(_member(relative, name), True, skipped, restored)
-            ]
-            names = [
-                name
-                for name in filenames
-                if not _left_out(_member(relative, name), False, skipped, restored)
-            ]
-        dangling = [name for name in dirnames if view.removed(pathlib.Path(dirpath) / name)]
-        if dangling:
-            dirnames[:] = [name for name in dirnames if name not in dangling]
-            names = [*names, *dangling]
-        yield pathlib.Path(dirpath), dirnames, names
+
+def _walk_meets(error: OSError, view: state_dir_mod.View) -> bool:
+    """Whether the run's walk meets ``error``, which the walk met on the disk: not one naming a
+    directory the run's earlier writes remove (``View.removed``), nor a ``FileNotFoundError``
+    for a directory ``view`` holds, which a restore of those writes makes."""
+    if error.filename is None:
+        return True
+    failed = pathlib.Path(error.filename)
+    return not view.removed(failed) and not (
+        isinstance(error, FileNotFoundError) and state_dir_mod.is_dir(view, failed)
+    )
 
 
 def _left_out(
@@ -812,34 +829,23 @@ def _left_out(
     return relpath in restored or (skipped is not None and skipped(relpath, is_dir))
 
 
-def _restored_entries(
-    directory: pathlib.Path, view: state_dir_mod.View
-) -> list[tuple[pathlib.Path, bool]]:
-    """Each file (False) and empty directory (True) a restore of the run's earlier writes
-    leaves inside ``directory``, still standing after any later removal: from the listing of a
-    restore that writes ``directory`` or a directory holding it (``View.restored``), and from
-    each restore inside it (``View.restored_in``). A directory a restore links as the cache's
-    whole tree is a symlink, which no walk enters."""
-    found = list[tuple[pathlib.Path, bool]]()
+def _restored_entries(directory: pathlib.Path, view: state_dir_mod.View) -> list[tuple[str, bool]]:
+    """Each file (False) and empty directory (True), by its relpath, that the run's earlier
+    restores leave inside ``directory``, still standing after any later removal, in listing
+    order: the listing a restore that writes ``directory`` or a directory holding it leaves there
+    (``View.restored``), as each restore inside it then writes over it
+    (``workspace.restored_listing``, ``View.restored_in``)."""
+    entries = view.restored_in(directory)
     enclosing = view.restored(directory)
-    # A directory only restores inside it make lists theirs, which ``restored_in`` gives
-    if enclosing is not None and enclosing.entry.record is not None:
-        members = enclosing.directory()
-        if members is not None:
-            found.extend((directory / entry["relpath"], False) for entry in members["files"])
-            found.extend((directory / relpath, True) for relpath in members["empty_dirs"])
-    for relpath, entry in view.restored_in(directory):
-        members = entry.members
-        if members is None:
-            found.append((directory / relpath, False))
-        elif not any(not name for name, _ in entry.symlinks):
-            found.extend(
-                (directory / relpath / member["relpath"], False) for member in members["files"]
-            )
-            found.extend((directory / relpath / name, True) for name in members["empty_dirs"])
-            if not members["files"] and not members["empty_dirs"]:
-                found.append((directory / relpath, True))
-    return [(path, is_dir) for path, is_dir in found if not view.removed(path)]
+    base = None if enclosing is None else enclosing.directory()
+    if base is None and not entries:
+        return []
+    members = workspace.restored_listing(
+        listing.DirListing(files=[], empty_dirs=[]) if base is None else base, entries
+    )
+    found = [(entry["relpath"], False) for entry in members["files"]]
+    found.extend((relpath, True) for relpath in members["empty_dirs"])
+    return [(relpath, is_dir) for relpath, is_dir in found if not view.removed(directory / relpath)]
 
 
 def find_output_overlaps(
@@ -863,9 +869,9 @@ def find_output_overlaps(
     path's own members: ``members_of`` maps a replaced path to them and is called only for a path
     that holds a ``*.pvt``.
 
-    A directory under such a path that Pivot cannot read blocks the replacement too (``os.walk``
-    reports it through ``onerror``): Pivot cannot prove no tracked file hides inside, so it
-    refuses rather than skip it.
+    A directory under such a path that Pivot cannot read blocks the replacement too (the walk
+    reports it, ``_walk_viewed``): Pivot cannot prove no tracked file hides inside, so it refuses
+    rather than skip it.
 
     It never walks the rest of the project, so it does not see a hand-edited ``.pvt`` elsewhere
     whose ``path`` names a file inside an output; Pivot never writes one.
@@ -1224,16 +1230,19 @@ def control_path_refusal(
         if (
             control is None
             and replacement["kind"] != ReplacementKind.STAGE_OUTPUT
+            # ``exists`` raises the error, such as EACCES, that ``Path.is_dir`` raises on Python
+            # 3.13 and ``is_dir`` hides: the run stops on a path it cannot look up
+            and state_dir_mod.exists(view, path)
             and state_dir_mod.is_dir(view, path)
             and not state_dir_mod.is_symlink(view, path)
             and (path.is_relative_to(root) or locations[1].is_relative_to(physical_root))
         ):
-            unreadable = list[OSError]()
-            control = _nested_control(path, view, unreadable)
-            if unreadable:
+            try:
+                control = _nested_control(path, view)
+            except OSError as error:
                 return exceptions.OutputOwnershipError(
                     f"Refusing to replace '{display_path(path, root)}': cannot inspect it for "
-                    + f"Git or Pivot control paths: {unreadable[0]}"
+                    + f"Git or Pivot control paths: {error}"
                 )
         if control is not None:
             overlaps = "overlaps the way to control path" if way else "overlaps control path"
@@ -1252,26 +1261,22 @@ def control_path_refusal(
     )
 
 
-def _nested_control(
-    path: pathlib.Path, view: state_dir_mod.View, unreadable: list[OSError]
-) -> pathlib.Path | None:
+def _nested_control(path: pathlib.Path, view: state_dir_mod.View) -> pathlib.Path | None:
     """The first directory named ``.git`` or ``.pivot`` under ``path`` as the run's earlier
-    writes leave it (``_walk_viewed``, ``_restored_entries``), a symlink of that name being none;
-    None where the walk meets none, or meets an error first, which joins ``unreadable``."""
-    for parent, directories, _ in _walk_viewed(path, view, unreadable):
-        if unreadable:
-            return None
-        for name in directories:
-            if name in {".git", ".pivot"} and not state_dir_mod.is_symlink(view, parent / name):
-                return parent / name
-    if unreadable:
-        return None
-    for found, is_dir in _restored_entries(path, view):
-        parts = found.relative_to(path).parts
-        for depth, name in enumerate(parts if is_dir else parts[:-1]):
-            if name in {".git", ".pivot"}:
-                return path.joinpath(*parts[: depth + 1])
+    writes leave it (``_walk_viewed``), a symlink of that name being none, or None. The first
+    error the walk meets raises: a control directory may lie past it."""
+    for parent, name, is_dir in _walk_viewed(path, view, _raise_walk_error):
+        if (
+            is_dir
+            and name in {".git", ".pivot"}
+            and not state_dir_mod.is_symlink(view, parent / name)
+        ):
+            return parent / name
     return None
+
+
+def _raise_walk_error(error: OSError) -> NoReturn:
+    raise error
 
 
 def _metadata_preflighted(root: pathlib.Path, target: ForcedRestore) -> bool:
@@ -1559,23 +1564,14 @@ def _current_members(
 ) -> StageMembers:
     """Each ``*.pvt`` file under ``output_path`` with its content now, as a member: what a stage
     whose lock cannot be read claims (``members_reader``). Read through ``view`` as the run's
-    earlier writes leave it (``_walk_viewed``, ``_restored_entries``), each content as the run
-    reads it then (``_current_hash``). A file whose content cannot be read is listed with none,
-    which still claims it while it does not parse."""
-    root = normalized(output_path)
-    paths = [
-        dirpath / name
-        for dirpath, _, names in _walk_viewed(root, view, list[OSError]())
-        for name in names
-        if name.endswith(".pvt")
-    ]
-    paths.extend(
-        path
-        for path, is_dir in _restored_entries(root, view)
-        if not is_dir and path.name.endswith(".pvt")
-    )
+    earlier writes leave it (``_walk_viewed``), each content as the run reads it then
+    (``_current_hash``). A file whose content cannot be read is listed with none, which still
+    claims it while it does not parse."""
     members = dict[pathlib.Path, frozenset[str]]()
-    for path in paths:
+    for parent, name, is_dir in _walk_viewed(normalized(output_path), view):
+        if is_dir or not name.endswith(".pvt"):
+            continue
+        path = parent / name
         try:
             content = _current_hash(path, published, view)
         except OSError:

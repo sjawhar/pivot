@@ -98,15 +98,18 @@ def _pipeline(row: _Row) -> str:
     )
 
 
-def _project(tmp_path: pathlib.Path, row: _Row) -> pathlib.Path:
+@pytest.fixture(scope="module")
+def projects(tmp_path_factory: pytest.TempPathFactory) -> helpers.SharedProjects:
+    return helpers.SharedProjects(tmp_path_factory, removal_view._PROJECTS)
+
+
+def _project(projects: helpers.SharedProjects, tmp_path: pathlib.Path, row: _Row) -> pathlib.Path:
     """q/T was mapped over key x, so q/T@x wrote the directory data/q/T@x; q/T is now plain, so
-    the start of a run of every stage removes q/T@x. pipeline.py loads fd_mod from ``row``'s
-    file, and q/n, with ``row``'s code file, ran alone, which removes no instance, and committed
-    its lock. mod.py at the project root is a plain file."""
-    root, _ = helpers.git_project(tmp_path)
-    removal_view._plan(root, {"x": 1})
-    (root / "pipeline.py").write_text(removal_view._Q_MAPPED)
-    agreement._seed(root)
+    the start of a run of every stage removes q/T@x. The project up to there is built once a
+    session (``removal_view._project``). pipeline.py loads fd_mod from ``row``'s file, and q/n,
+    with ``row``'s code file, ran alone, which removes no instance, and committed its lock.
+    mod.py at the project root is a plain file."""
+    root = removal_view._project(projects, tmp_path, removal_view._Q_MAPPED, {"x": 1})
     (root / "data" / "raw" / "seed.txt").write_text("seed\n")
     (root / "mod.py").write_text("plain = 'not loaded'\n")
     (root / "other" / "sub").mkdir(parents=True)
@@ -123,58 +126,56 @@ def _project(tmp_path: pathlib.Path, row: _Row) -> pathlib.Path:
 
 
 @pytest.mark.parametrize(
-    "row",
+    ("row", "outcome", "keyless", "reason"),
     [
-        pytest.param(_DOTDOT_ONTO_THE_MODULE, id="dotdot-onto-the-module"),
-        pytest.param(_DOTDOT_OUTSIDE, id="dotdot-outside-every-instance"),
+        pytest.param(
+            _DOTDOT_ONTO_THE_MODULE, "run", False, _UNREADABLE, id="dotdot-onto-the-module"
+        ),
+        pytest.param(
+            _DOTDOT_OUTSIDE, "skip", False, "unchanged", id="dotdot-outside-every-instance"
+        ),
+        pytest.param(
+            _THROUGH_A_LINK_ONTO_THE_MODULE,
+            "cannot_run",
+            True,
+            "Stage 'q/n': fingerprinting failed: code file not found: "
+            + _THROUGH_A_LINK_ONTO_THE_MODULE.declared,
+            id="link-the-start-removes",
+        ),
+        pytest.param(
+            _THROUGH_A_LINK_OUTSIDE, "run", False, _UNREADABLE, id="link-outside-every-instance"
+        ),
     ],
 )
-def test_a_code_file_that_resolves_onto_an_unreadable_module_is_marked_on_every_surface(
-    tmp_path: pathlib.Path, row: _Row
+def test_a_code_file_resolved_onto_an_unreadable_module_decides_alike_on_every_surface(
+    tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
+    row: _Row,
+    outcome: str,
+    keyless: bool,
+    reason: str,
 ) -> None:
-    """q/n's code file ``row.declared`` resolves to mod.py, a plain file, which q/n's lock
-    records. Where the link lies inside data/q/T@x, the run's start removes it, the two '..' land
-    on data/q/mod.py, fd_mod's file, whose record holds no bytes, and the run runs q/n on the
-    unreadable-source mark; every prediction gives q/n that outcome, run key and reason. The
-    control: through data/raw/lnk the file stays mod.py, and every surface and the run skip q/n."""
-    root = _project(tmp_path, row)
+    """q/n's code file ``row.declared`` resolves, before the run, onto a file whose module
+    pipeline.py loaded with no bytes recorded, or onto a plain one, through a link or two '..'.
+    Through two '..' after a link inside data/q/T@x, it is mod.py, a plain file q/n's lock
+    records; the run's start removes the link, the '..' land on data/q/mod.py, fd_mod's file, and
+    the run runs q/n on the unreadable-source mark. Through a link inside data/q/T@x to
+    mods/helper.py, fd_mod's file, the start removes the link: the run finds neither the module
+    nor a file and fails q/n ("code file not found"). The controls, through data/raw/lnk outside
+    every instance output: mod.py stays mod.py and q/n is skipped; mods/helper.py stays fd_mod's
+    file and q/n runs on the mark. Every prediction gives q/n the run's outcome, run key and
+    reason, the run's q/n has no run key only where it cannot run (``keyless``), and the start
+    removes q/T@x alone."""
+    root = _project(projects, tmp_path, row)
 
     predicted, ran = removal_view._agreed(root)
 
     event = removal_view._assert_worded_as_the_run(predicted, ran, "q/n")
-    if row is _DOTDOT_OUTSIDE:
-        assert ran["q/n"] == agreement.Seen("skip", ran["q/n"].run_key, []), ran
-    else:
-        assert (ran["q/n"].outcome, event["reason"].splitlines()[0]) == ("run", _UNREADABLE)
-    assert removal_view._removed(ran) == ["q/T@x"]
-
-
-@pytest.mark.parametrize(
-    "row",
-    [
-        pytest.param(_THROUGH_A_LINK_ONTO_THE_MODULE, id="link-the-start-removes"),
-        pytest.param(_THROUGH_A_LINK_OUTSIDE, id="link-outside-every-instance"),
-    ],
-)
-def test_a_code_file_whose_link_the_start_removes_names_no_module_on_every_surface(
-    tmp_path: pathlib.Path, row: _Row
-) -> None:
-    """q/n's code file ``row.declared`` resolves, through the link, to mods/helper.py, fd_mod's
-    file, whose record holds no bytes: q/n's fingerprint marks fd_mod unreadable. Where the link
-    lies inside data/q/T@x, the run's start removes it: the run finds neither the module nor a
-    file and fails q/n ("code file not found"), and every prediction gives q/n that outcome and
-    reason, with no run key. The control: through data/raw/lnk the run and every surface run q/n
-    on the unreadable-source mark."""
-    root = _project(tmp_path, row)
-
-    predicted, ran = removal_view._agreed(root)
-
-    event = removal_view._assert_worded_as_the_run(predicted, ran, "q/n")
-    if row is _THROUGH_A_LINK_OUTSIDE:
-        assert (ran["q/n"].outcome, event["reason"].splitlines()[0]) == ("run", _UNREADABLE)
-    else:
-        assert (ran["q/n"], event["reason"]) == (
-            agreement.Seen("cannot_run", None, []),
-            f"Stage 'q/n': fingerprinting failed: code file not found: {row.declared}",
-        )
+    seen = ran["q/n"]
+    assert (
+        seen.outcome,
+        seen.run_key is None,
+        seen.waits_on,
+        event["reason"].splitlines()[0],
+    ) == (outcome, keyless, [], reason), ran
     assert removal_view._removed(ran) == ["q/T@x"]

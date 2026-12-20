@@ -5,6 +5,7 @@ import functools
 import os
 import pathlib
 import stat
+import time
 from typing import TYPE_CHECKING
 
 import pytest
@@ -12,7 +13,16 @@ import pytest
 from pivot import state_dir, types
 from pivot.executor import core as executor_core
 from pivot.executor import tracked_restore
-from pivot.storage import cache, listing, ownership, removal, stage_files, track, workspace
+from pivot.storage import (
+    artifact_lock,
+    cache,
+    listing,
+    ownership,
+    removal,
+    stage_files,
+    track,
+    workspace,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -819,7 +829,10 @@ def test_nested_recordings_of_equal_effects_each_keep_their_own(tmp_path: pathli
         view.remove([second])
     view.remove([tmp_path / "third"])
 
-    assert (outer.removed, inner.removed) == ({first, second}, {first})
+    assert [
+        [write.path for write in effects.writes if write.entry is None]
+        for effects in (outer, inner)
+    ] == [[first, second], [first]]
 
 
 def test_a_removal_in_a_trial_joins_the_recordings_of_the_view_it_was_made_from(
@@ -837,7 +850,10 @@ def test_a_removal_in_a_trial_joins_the_recordings_of_the_view_it_was_made_from(
         trial.remove([gone])
         trial.add_bits([tmp_path])
 
-    assert (stage.removed, stage.writable) == ({gone}, set())
+    assert ([write.path for write in stage.writes if write.entry is None], stage.writable) == (
+        [gone],
+        set(),
+    )
     assert (view.removed(gone), view.bits()) == (True, frozenset())
 
 
@@ -869,6 +885,22 @@ def test_a_restore_the_run_removes_after_reads_as_removed(tmp_path: pathlib.Path
     assert view.restored(restored) is None
     assert view.restored(tmp_path / "kept" / "tree" / "sub" / "a.txt") is None
     assert (view.removed(restored), view.removed(tmp_path / "kept" / "tree")) == (True, True)
+
+
+def test_a_removed_restore_reads_as_removed_while_another_restore_stays(
+    tmp_path: pathlib.Path,
+) -> None:
+    """data/u.txt, restored into data, which its restore makes, then removed, reads as removed
+    while a restore elsewhere stays recorded, as it does once none is left: the run's restore
+    made data, and its removal of data/u.txt leaves data."""
+    view = workspace.Foreseen.empty()
+    restored = tmp_path / "data" / "u.txt"
+    view.restore(restored, _FILE)
+    view.restore(tmp_path / "other" / "v.txt", _FILE)
+
+    view.remove([restored])
+
+    assert (view.removed(restored), view.restored(restored)) == (True, None)
 
 
 def test_a_restore_over_a_path_the_run_removed_before_reads_as_restored(
@@ -950,7 +982,7 @@ def test_a_trial_records_its_restores_in_the_view_and_the_stage_it_was_made_from
     later = workspace.Foreseen.empty()
     later.apply(stage)
 
-    assert stage.removed == {gone}
+    assert [write.path for write in stage.writes if write.entry is None] == [gone]
     assert (view.restored(kept), view.restored(gone)) == (workspace.RestoredAt(_FILE, ""), None)
     assert (later.restored(kept), later.restored(gone)) == (workspace.RestoredAt(_FILE, ""), None)
 
@@ -1320,3 +1352,296 @@ def test_a_read_the_record_is_not_involved_in_makes_the_runs_own_call(
         assert touched is True
     else:
         assert isinstance(touched, os.stat_result) and stat.S_ISREG(touched.st_mode)
+
+
+def test_two_links_to_one_object_keep_it_reachable_when_one_is_removed(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Two tracked files with the same bytes are restored as symlinks to one cache object, the
+    survivor first; a later removal deletes the other with its directory. The survivor still
+    reads as its restore writes it, through its own link to the object."""
+    obj = tmp_path / "cache" / "ob"
+    obj.parent.mkdir()
+    obj.write_text("m\n")
+    linked = workspace.Restored(_FILE.record, None, size=2, symlinks=(("", obj),))
+    survivor = tmp_path / "data" / "aaa" / "meta.txt"
+    instance = tmp_path / "data" / "demo" / "sub@x"
+    view = workspace.Foreseen.empty()
+    view.restore(survivor, linked)
+    view.restore(instance / "meta.txt", linked)
+
+    view.remove([instance])
+
+    assert view.restored(survivor) == workspace.RestoredAt(linked, "")
+    assert view.restored(instance / "meta.txt") is None
+    assert cache.hash_file_record(survivor, view=view) == {
+        "hash": "0123456789abcdef",
+        "isexec": False,
+    }
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root opens a read-only file for writing")
+@pytest.mark.parametrize(
+    "mode",
+    [cache.CheckoutMode.COPY, cache.CheckoutMode.HARDLINK, cache.CheckoutMode.SYMLINK],
+    ids=["copy", "hardlink", "symlink"],
+)
+def test_a_restored_file_reads_with_the_status_its_checkout_leaves(
+    tmp_path: pathlib.Path, mode: cache.CheckoutMode
+) -> None:
+    """The tracked file data/owner, restored with ``mode``, reads before the restore writes it
+    with the permission bits and modification time that checkout leaves: a copy its own write
+    bit and the object's time, which the copy keeps; a hard link and a symlink the object's.
+    A lock that links to it opens to read and write where the run's open of it does."""
+    cache_dir = tmp_path / ".pivot" / "cache" / "files"
+    source = tmp_path / "source.txt"
+    source.write_text("owner\n")
+    source.chmod(0o644)
+    record = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
+    source.unlink()
+    owner = tmp_path / "data" / "owner"
+    owner.parent.mkdir()
+    lock = tmp_path / ".pivot" / "locks" / "x.lock"
+    lock.parent.mkdir(parents=True)
+    lock.symlink_to(owner)
+    view = workspace.Foreseen.empty()
+    restored = tracked_restore.foresee_restore(
+        owner,
+        record,
+        None,
+        cache_dir,
+        [mode],
+        foreseen=cache.ForeseenRestores({}, view, tmp_path / ".pivot"),
+        published=cache.Published(cache_dir),
+        project_root=tmp_path,
+    )
+    assert isinstance(restored, workspace.Restored), restored
+    projected = view.stat(owner)
+    predicted = artifact_lock.open_problem(lock, view)
+
+    assert cache.restore_from_cache(owner, record, cache_dir, checkout_modes=[mode])
+    real = os.stat(owner)
+    try:
+        os.close(os.open(lock, os.O_RDWR))
+    except OSError as error:
+        opened: int | None = error.errno
+    else:
+        opened = None
+
+    assert (stat.S_IMODE(projected.st_mode), projected.st_mtime) == (
+        stat.S_IMODE(real.st_mode),
+        real.st_mtime,
+    )
+    assert (None if predicted is None else predicted.errno) == opened
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [cache.CheckoutMode.COPY, cache.CheckoutMode.HARDLINK, cache.CheckoutMode.SYMLINK],
+    ids=["copy", "hardlink", "symlink"],
+)
+@pytest.mark.parametrize("form", ["file", "member"])
+def test_a_restored_file_reads_with_the_size_its_checkout_leaves(
+    tmp_path: pathlib.Path, mode: cache.CheckoutMode, form: str
+) -> None:
+    """A tracked file data/owner, or the member m.txt of a tracked directory data/owner,
+    restored with ``mode``, reads before the restore writes it with the type and size that
+    checkout leaves, followed and not: a file has its object's size; a symlink to the object
+    has the length of the path it holds."""
+    cache_dir = tmp_path / ".pivot" / "cache" / "files"
+    source = tmp_path / "source"
+    if form == "file":
+        source.write_text("four")
+    else:
+        source.mkdir()
+        (source / "m.txt").write_text("member\n")
+    record = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
+    removal.clear_path(source)
+    members = (
+        listing.read(None, record, cache_dir, view=workspace.DISK)
+        if types.is_dir_hash(record)
+        else None
+    )
+    path = tmp_path / "data" / "owner"
+    path.parent.mkdir()
+    read = path if form == "file" else path / "m.txt"
+    view = workspace.Foreseen.empty()
+    restored = tracked_restore.foresee_restore(
+        path,
+        record,
+        members,
+        cache_dir,
+        [mode],
+        foreseen=cache.ForeseenRestores({}, view, tmp_path / ".pivot"),
+        published=cache.Published(cache_dir),
+        project_root=tmp_path,
+    )
+    assert isinstance(restored, workspace.Restored), restored
+    predicted = [(stat.S_IFMT(s.st_mode), s.st_size) for s in (view.stat(read), view.lstat(read))]
+
+    assert cache.restore_from_cache(path, record, cache_dir, checkout_modes=[mode], members=members)
+    real = [(stat.S_IFMT(s.st_mode), s.st_size) for s in (os.stat(read), os.lstat(read))]
+
+    assert predicted == real
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root searches a directory it lacks the bit of")
+def test_a_search_refused_before_a_later_dot_dot_refuses_access_as_the_kernel_does(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A/P/../U/../x passes P, a directory a restore of the run makes, then U, which this user
+    cannot search, before its last ``..``: the kernel refuses that ``..``, so neither a read of x
+    nor a write in d through such a path is allowed, as the run's ``os.access`` finds once P
+    is made. x read directly is allowed."""
+    a = tmp_path / "A"
+    (a / "U").mkdir(parents=True)
+    (a / "d").mkdir()
+    (a / "x").write_text("x\n")
+    view = workspace.Foreseen.empty()
+    view.restore(a / "P" / "f", _FILE)
+    (a / "U").chmod(0o600)
+    through = a / "P" / ".." / "U" / ".."
+
+    assert (view.access(through / "x", os.R_OK), view.writable(through / "d")) == (False, False)
+    assert view.access(a / "x", os.R_OK) is True
+    (a / "P").mkdir()
+    assert os.access(through / "x", os.R_OK) is False
+
+
+def _helper_old_prefix(root: pathlib.Path) -> pathlib.Path:
+    """A cache object path whose prefix lock records its last sweep two hours ago."""
+    target = cache.get_cache_path(root / "cache", "ab0123456789abcd")
+    target.parent.mkdir(parents=True)
+    lock = target.parent / cache.PREFIX_LOCK
+    lock.write_bytes(b"")
+    old = time.time() - 2 * 3600
+    os.utime(lock, (old, old))
+    return target
+
+
+def test_a_predicted_sweep_leaves_the_lock_fresh_as_the_runs_does(tmp_path: pathlib.Path) -> None:
+    """The run's first staging in a prefix whose lock is two hours old sweeps it and sets the
+    lock's time to now, so its second staging there does not sweep, and keeps the temporary a
+    killed pivot left between them. The prediction of both stagings reads the lock as the first
+    left it, and keeps that temporary too."""
+    predicted = _helper_old_prefix(tmp_path / "predicted")
+    view = workspace.Foreseen.empty()
+    assert cache.staging_problem(predicted, view) is None
+    left = predicted.parent / ".pivot_tmp_killed"
+    left.write_bytes(b"half a download")
+    assert cache.staging_problem(predicted, view) is None
+
+    ran = _helper_old_prefix(tmp_path / "ran")
+    with cache.staged_cache_file(ran):
+        pass
+    killed = ran.parent / ".pivot_tmp_killed"
+    killed.write_bytes(b"half a download")
+    with cache.staged_cache_file(ran):
+        pass
+
+    assert (view.removed(left), killed.exists()) == (False, True)
+    lock = predicted.parent / cache.PREFIX_LOCK
+    assert time.time() - view.stat(lock).st_mtime < 60
+
+
+def _helper_written(path: pathlib.Path, content: bytes) -> types.DirManifestEntry:
+    """Write ``content`` at ``path``, giving its listing entry, named by its file name."""
+    path.write_bytes(content)
+    record = cache.hash_file_record(path, view=workspace.DISK)
+    return types.DirManifestEntry(
+        relpath=path.name, hash=record["hash"], size=len(content), isexec=False
+    )
+
+
+def _helper_unreadable_before(directory: pathlib.Path) -> None:
+    """d/sub, a directory this user cannot read, beside d/keep.txt."""
+    (directory / "sub").mkdir(parents=True)
+    (directory / "sub" / "old.txt").write_text("old\n")
+    (directory / "keep.txt").write_text("keep\n")
+    (directory / "sub").chmod(0o000)
+
+
+def _helper_unreadable_after(
+    directory: pathlib.Path, tmp_path: pathlib.Path
+) -> list[tuple[str, workspace.Restored]]:
+    """The restore of the directory d/sub, holding n.txt, over the unreadable one."""
+    del tmp_path
+    sub = directory / "sub"
+    sub.chmod(0o700)
+    removal.clear_path(sub)
+    sub.mkdir()
+    member = _helper_written(sub / "n.txt", b"n\n")
+    members = listing.DirListing(files=[member], empty_dirs=[])
+    record = types.DirHash(hash="fedcba9876543210", size=2, nfiles=1)
+    return [("sub", workspace.Restored(record, members))]
+
+
+def _helper_empty_before(directory: pathlib.Path) -> None:
+    """d/e, an empty directory, beside d/keep.txt."""
+    (directory / "e").mkdir(parents=True)
+    (directory / "keep.txt").write_text("keep\n")
+
+
+def _helper_empty_after(
+    directory: pathlib.Path, tmp_path: pathlib.Path
+) -> list[tuple[str, workspace.Restored]]:
+    """The restore of the file d/e/f inside the empty directory."""
+    del tmp_path
+    member = _helper_written(directory / "e" / "f", b"f\n")
+    record = types.FileHash(hash=member["hash"], isexec=False)
+    return [("e/f", workspace.Restored(record, None, size=member["size"]))]
+
+
+def _helper_tree_before(directory: pathlib.Path) -> None:
+    """d/a/b, a directory holding x.txt, the one entry of d/a."""
+    (directory / "a" / "b").mkdir(parents=True)
+    (directory / "a" / "b" / "x.txt").write_text("x\n")
+
+
+def _helper_tree_after(
+    directory: pathlib.Path, tmp_path: pathlib.Path
+) -> list[tuple[str, workspace.Restored]]:
+    """The restore of d/a/b as a symlink to a whole tree, which a directory hash leaves out."""
+    tree = tmp_path / "tree"
+    tree.mkdir(exist_ok=True)
+    member = _helper_written(tree / "x.txt", b"x\n")
+    removal.clear_path(directory / "a" / "b")
+    (directory / "a" / "b").symlink_to(tree, target_is_directory=True)
+    members = listing.DirListing(files=[member], empty_dirs=[])
+    record = types.DirHash(hash="fedcba9876543210", size=2, nfiles=1)
+    restored = workspace.Restored(record, members, symlinks=(("", tree),))
+    return [("a/b", restored)]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a directory it lacks the read bit of")
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        pytest.param(_helper_unreadable_before, _helper_unreadable_after, id="unreadable-replaced"),
+        pytest.param(_helper_empty_before, _helper_empty_after, id="into-an-empty-directory"),
+        pytest.param(_helper_tree_before, _helper_tree_after, id="tree-link-empties-its-parent"),
+    ],
+)
+def test_a_directory_hash_lists_the_restores_inside_it_as_the_run_finds_them(
+    tmp_path: pathlib.Path,
+    before: Callable[[pathlib.Path], None],
+    after: Callable[[pathlib.Path, pathlib.Path], list[tuple[str, workspace.Restored]]],
+) -> None:
+    """A directory d holds entries a restore of the run replaces or writes into. The run hashes d
+    once its restores ran; the prediction hashes d before, reading none of what they replace,
+    and gives the run's listing: no entry under a replaced one, which may be unreadable, no
+    empty directory a restore writes into, and an empty directory whose one entry a restore
+    makes a symlink to a whole tree."""
+    ran = tmp_path / "ran" / "d"
+    predicted = tmp_path / "predicted" / "d"
+    before(ran)
+    before(predicted)
+    restores = after(ran, tmp_path)
+    view = workspace.Foreseen.empty()
+    for relpath, restored in restores:
+        view.restore(predicted / relpath, restored)
+
+    assert (
+        cache.hash_directory(predicted, view=view)["listing"]
+        == cache.hash_directory(ran, view=workspace.DISK)["listing"]
+    )

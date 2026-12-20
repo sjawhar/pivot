@@ -11,6 +11,15 @@ stage the run fails when it expands, for any refusal, with the run's reason; so 
 status`` and ``stage_decisions``, which take no refusal of the run's start but each of a mapped
 stage's expansion. ``pivot commit``, which runs no stage, takes none of the expansion's checks of
 an instance's outputs.
+
+The normal test job runs each test that holds predictions to their runs on a part of its
+surfaces (``_PARTS``), beside `stage_decisions`, which each reads, and each run its part
+predicts: between them the parts hold every prediction and `pivot status`, and those of
+``test_each_prediction_refuses_a_missing_tracked_file_exactly_when_its_run_does`` each of its
+predictions. ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs cases 0 to N-1 of the full grid (``_FULL``, each
+case on every surface of its test), and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; a range
+that is empty or reaches past the grid fails
+``test_incremental_checks_parts_cover_every_prediction``.
 """
 
 from __future__ import annotations
@@ -37,7 +46,7 @@ from tests.cli import test_skip_decision_agreement as agreement
 
 if TYPE_CHECKING:
     import subprocess
-    from collections.abc import Callable
+    from collections.abc import Callable, Collection
 
     import click.testing
     import pytest_mock
@@ -104,6 +113,88 @@ _OWN_RUN = {
     "run explain": "run",
 }
 """The run each prediction predicts."""
+
+_PREDICTIONS = (*_REPRO_PREDICTIONS, "run dry run", "run explain")
+"""Each prediction of a run, by name: of `pivot repro`, its leave-out run and `pivot run`."""
+
+_STATUSES = ("status", "status explain")
+"""`pivot status --json` and `pivot status --explain --json`, by name."""
+
+# The surfaces each test reads in the normal test job, by the test's node name: of
+# ``_PREDICTIONS`` and ``_STATUSES``, or for the missing tracked file, of ``_MISSING_PREDICTIONS``
+_PARTS: dict[str, tuple[str, ...]] = {
+    "test_each_prediction_refuses_before_any_stage_exactly_when_its_run_does[uncached]": (
+        "repro dry run",
+    ),
+    "test_each_prediction_refuses_before_any_stage_exactly_when_its_run_does[restart-proof]": (
+        "repro explain",
+    ),
+    "test_each_prediction_shows_a_mapped_stage_refused_exactly_when_its_run_refuses_it"
+    + "[uncached]": ("repro dry run text",),
+    "test_each_prediction_shows_a_mapped_stage_refused_exactly_when_its_run_refuses_it"
+    + "[restart-proof]": ("status", "repro explain"),
+    "test_each_prediction_refuses_a_missing_tracked_file_exactly_when_its_run_does[output]": (
+        "repro --dry-run --json",
+        "repro p/grow --explain",
+        "run p/grow --dry-run --json",
+        "repro --all --keep-going --dry-run --json",
+    ),
+    "test_each_prediction_refuses_a_missing_tracked_file_exactly_when_its_run_does[unread]": (
+        "repro --explain",
+        "repro p/grow --dry-run --json",
+        "run p/grow --explain",
+    ),
+    "test_each_prediction_shows_a_mapped_stage_the_run_fails_for_any_refusal"
+    + "[_without_plan_listing]": ("leave-out dry run",),
+    "test_each_prediction_shows_a_mapped_stage_the_run_fails_for_any_refusal"
+    + "[_with_one_key_twice]": ("status", "repro dry run text"),
+    "test_each_prediction_refuses_a_request_over_its_capacity_exactly_when_its_run_does": (
+        "status explain",
+        "repro dry run text",
+    ),
+    "test_each_prediction_refuses_a_request_over_its_capacity_before_reading_params_yaml": (
+        "run dry run",
+    ),
+    "test_a_mapped_stage_value_its_class_rejects_is_each_instances_decision[current-instance]": (
+        "repro explain",
+    ),
+    "test_a_mapped_stage_value_its_class_rejects_is_each_instances_decision[current-template]": (
+        "repro dry run",
+    ),
+    "test_a_mapped_stage_value_its_class_rejects_is_each_instances_decision"
+    + "[not-current-instance]": ("status", "repro dry run text"),
+    "test_a_mapped_stage_value_its_class_rejects_is_each_instances_decision"
+    + "[not-current-template]": ("leave-out dry run",),
+    "test_a_structural_error_on_an_instance_key_still_refuses_every_surface": ("repro dry run",),
+    "test_a_run_of_one_stage_and_its_predictions_refuse_another_stages_missing_input": (
+        "run explain",
+        "repro dry run",
+    ),
+}
+
+# The full grid: each test that holds predictions to their runs, on every surface of its own
+_FULL = list(_PARTS)
+
+# The cases of the range PIVOT_DIFFERENTIAL_SEEDS names, which read every surface of their test
+_SEEDED = helpers.seeded_cases(_FULL, [])
+
+
+def _surfaces(request: pytest.FixtureRequest, every: tuple[str, ...]) -> tuple[str, ...]:
+    """The surfaces of ``every`` the test of ``request`` reads: each one where the range
+    ``PIVOT_DIFFERENTIAL_SEEDS`` names takes its case, else its part (``_PARTS``)."""
+    case = request.node.name
+    return every if case in _SEEDED else _PARTS[case]
+
+
+def _taken[V](named: dict[str, V], names: Collection[str]) -> dict[str, V]:
+    """The entries of ``named`` whose names ``names`` holds."""
+    return {name: value for name, value in named.items() if name in names}
+
+
+def _runs_of(predictions: Collection[str]) -> set[str]:
+    """`pivot repro`, the run each test holds its refusal to, and the run each of
+    ``predictions`` predicts (``_OWN_RUN``)."""
+    return {"repro", *(_OWN_RUN[name] for name in predictions)}
 
 
 def _as_an_older_pivot_wrote_it(lock_path: pathlib.Path) -> None:
@@ -265,19 +356,24 @@ def _ran(
 
 
 def _decided(
-    root: pathlib.Path, home: pathlib.Path, stage: str
+    root: pathlib.Path, home: pathlib.Path, stage: str, *, status: bool
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """`stage`'s row of `api.stage_decisions`, made from the project root as each command is,
-    whose outcome `pivot status --json` names too, and each row of `pivot status --json`, by
-    stage."""
-    status = helpers.run_pivot(root, home, "status", "--json")
-    helpers.ok(status)
-    shown = {row["name"]: row for row in json.loads(status.stdout)["stages"]}
+    and with ``status``, each row of `pivot status --json`, by stage, which names that outcome
+    too (none without)."""
+    shown = dict[str, dict[str, Any]]()
+    if status:
+        proc = helpers.run_pivot(root, home, "status", "--json")
+        helpers.ok(proc)
+        shown = {row["name"]: row for row in json.loads(proc.stdout)["stages"]}
     with contextlib.chdir(root), api.project_scope(root):
         pipeline = discovery.discover_pipeline(project_root=root)
         assert pipeline is not None
         decided = {row["stage"]: row for row in api.stage_decisions(pipeline)}
-    assert shown[stage].get("outcome") == decided[stage]["outcome"], (shown, decided)
+    assert not status or shown[stage].get("outcome") == decided[stage]["outcome"], (
+        shown,
+        decided,
+    )
     return dict(decided[stage]), shown
 
 
@@ -308,23 +404,33 @@ def _started(proc: subprocess.CompletedProcess[str]) -> list[str]:
 
 @pytest.mark.parametrize("guard", ["uncached", "restart-proof"])
 def test_each_prediction_refuses_before_any_stage_exactly_when_its_run_does(
-    tmp_path: pathlib.Path, projects: helpers.SharedProjects, guard: str
+    tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
+    request: pytest.FixtureRequest,
+    guard: str,
 ) -> None:
     """`p/grow` is guarded (`_guarded`). Without the guard's flag, `pivot repro` and `pivot run`
-    refuse before any stage starts, and so does each prediction of them, naming the same stage
-    and file or reason and the flag, while `pivot status` and `stage_decisions` give `decide`'s
-    outcome. With the flag, every prediction shows `p/grow` would run, and each run runs it."""
+    refuse before any stage starts, and so does each prediction of them the test reads, naming
+    the same stage and file or reason and the flag, while `pivot status` and `stage_decisions`
+    give `decide`'s outcome. With the flag, each of those predictions shows `p/grow` would run,
+    and each run runs it."""
     root, home = _project(projects, tmp_path)
     _guarded(root, "p/grow", guard)
     flag = _FLAGS[guard]
-    predictions = {
-        **_REPRO_PREDICTIONS,
-        "run dry run": ("run", "p/grow", "--dry-run", "--json"),
-        "run explain": ("run", "p/grow", "--explain"),
-    }
-    runs = {"repro": ("repro", "--json"), "run": ("run", "p/grow", "--json")}
+    surfaces = _surfaces(request, (*_PREDICTIONS, "status"))
+    predictions = _taken(
+        {
+            **_REPRO_PREDICTIONS,
+            "run dry run": ("run", "p/grow", "--dry-run", "--json"),
+            "run explain": ("run", "p/grow", "--explain"),
+        },
+        surfaces,
+    )
+    runs = _taken(
+        {"repro": ("repro", "--json"), "run": ("run", "p/grow", "--json")}, _runs_of(predictions)
+    )
 
-    decided, _ = _decided(root, home, "p/grow")
+    decided, _ = _decided(root, home, "p/grow", status="status" in surfaces)
     refused = {name: helpers.run_pivot(root, home, *args) for name, args in predictions.items()}
     refused |= {
         name: _ran(root, home, tmp_path / f"refused-{index}", *args)
@@ -360,28 +466,30 @@ def test_each_prediction_refuses_before_any_stage_exactly_when_its_run_does(
 
 @pytest.mark.parametrize("guard", ["uncached", "restart-proof"])
 def test_each_prediction_shows_a_mapped_stage_refused_exactly_when_its_run_refuses_it(
-    tmp_path: pathlib.Path, projects: helpers.SharedProjects, guard: str
+    tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
+    request: pytest.FixtureRequest,
+    guard: str,
 ) -> None:
     """`p/plan` is current and `p/cut@a` is guarded (`_guarded`). Without the guard's flag,
     `pivot repro` fails `p/cut` when it expands, with a reason that names `p/cut@a` and its file
     or, for a restart proof, the reason `decide` gives it, and starts none of its instances.
-    Each prediction shows `p/cut` failing with that reason and shows no instance, and so do
-    `pivot status` and `stage_decisions`: the expansion's checks are a step of the mapped stage,
-    not of the run's start. With the flag, the run runs `p/cut@a`, and every prediction shows
-    that: `p/cut@a` would run, or, under `--force`, which runs `p/plan` again first, `p/cut`
-    waits for it."""
+    Each prediction the test reads shows `p/cut` failing with that reason and shows no instance,
+    and so do `pivot status`, where it reads it, and `stage_decisions`: the expansion's checks
+    are a step of the mapped stage, not of the run's start. With the flag, the run runs
+    `p/cut@a`, and each of those predictions shows that: `p/cut@a` would run, or, under
+    `--force`, which runs `p/plan` again first, `p/cut` waits for it."""
     root, home = _project(projects, tmp_path, code=_MAPPED_PIPELINE)
     _guarded(root, "p/cut@a", guard)
     flag = _FLAGS[guard]
+    surfaces = _surfaces(request, (*_REPRO_PREDICTIONS, "status"))
+    predictions = _taken(_REPRO_PREDICTIONS, surfaces)
 
-    decided, shown = _decided(root, home, "p/cut")
-    refused = {
-        name: helpers.run_pivot(root, home, *args) for name, args in _REPRO_PREDICTIONS.items()
-    }
+    decided, shown = _decided(root, home, "p/cut", status="status" in surfaces)
+    refused = {name: helpers.run_pivot(root, home, *args) for name, args in predictions.items()}
     ran = _ran(root, home, tmp_path / "refused", "repro", "--json")
     allowed = {
-        name: helpers.run_pivot(root, home, *args, flag)
-        for name, args in _REPRO_PREDICTIONS.items()
+        name: helpers.run_pivot(root, home, *args, flag) for name, args in predictions.items()
     }
     ran_allowed = _ran(root, home, tmp_path / "allowed", "repro", "--json", flag)
 
@@ -395,15 +503,16 @@ def test_each_prediction_shows_a_mapped_stage_refused_exactly_when_its_run_refus
         None,
         [],
     ), decided
-    assert [name for name in shown if name.startswith("p/cut@")] == [], shown
-    assert shown["p/cut"] == {
-        "name": "p/cut",
-        "status": "not_expanded",
-        "reason": reason,
-        "upstream_stale": [],
-        "outcome": "cannot_run",
-        "run_key": None,
-    }, shown
+    if "status" in surfaces:
+        assert [name for name in shown if name.startswith("p/cut@")] == [], shown
+        assert shown["p/cut"] == {
+            "name": "p/cut",
+            "status": "not_expanded",
+            "reason": reason,
+            "upstream_stale": [],
+            "outcome": "cannot_run",
+            "run_key": None,
+        }, shown
     assert [stage for stage in _started(ran) if stage.startswith("p/cut")] == []
     for name, proc in refused.items():
         output = proc.stdout + proc.stderr
@@ -439,16 +548,31 @@ def _named(proc: subprocess.CompletedProcess[str], name: str) -> list[str]:
     return [line.strip() for line in proc.stderr.splitlines() if name in line]
 
 
+# The predictions of each run a missing tracked file refuses or not, by their arguments
+_MISSING_PREDICTIONS = (
+    "repro --dry-run --json",
+    "repro --explain",
+    "repro p/grow --dry-run --json",
+    "repro p/grow --explain",
+    "run p/grow --dry-run --json",
+    "run p/grow --explain",
+    "repro --all --keep-going --dry-run --json",
+)
+
+
 @pytest.mark.parametrize("missing", ["output", "unread"])
 def test_each_prediction_refuses_a_missing_tracked_file_exactly_when_its_run_does(
-    tmp_path: pathlib.Path, projects: helpers.SharedProjects, missing: str
+    tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
+    request: pytest.FixtureRequest,
+    missing: str,
 ) -> None:
     """A tracked file is missing: in `output`, at `p/copy`'s output path, which every run refuses
     before any stage (a run given targets, or in leave-out mode, as it holds a loaded stage's
     output; any other run as it is missing); in `unread`, beside every stage, which only a run
-    with no target outside leave-out mode refuses. Each prediction of each run refuses exactly
-    when its run does, with the lines that name the file, and with `--allow-missing`, which
-    only a prediction takes, refuses nothing."""
+    with no target outside leave-out mode refuses. Each prediction the test reads of each run
+    (of ``_MISSING_PREDICTIONS``) refuses exactly when its run does, with the lines that name the
+    file, and with `--allow-missing`, which only a prediction takes, refuses nothing."""
     root, home = _project(projects, tmp_path)
     if missing == "output":
         path = root / "data" / "p" / "copy.txt"
@@ -475,6 +599,9 @@ def test_each_prediction_refuses_a_missing_tracked_file_exactly_when_its_run_doe
             every_run_refuses,
         ),
     ]
+    named = [" ".join(args) for predictions, _, _ in groups for args in predictions]
+    assert named == list(_MISSING_PREDICTIONS), named
+    surfaces = _surfaces(request, _MISSING_PREDICTIONS)
 
     for index, (predictions, run, refuses) in enumerate(groups):
         ran = _ran(root, home, tmp_path / f"run-{index}", *run)
@@ -482,7 +609,7 @@ def test_each_prediction_refuses_a_missing_tracked_file_exactly_when_its_run_doe
         assert bool(_named(ran, path.name)) is refuses, (run, ran.stderr)
         if refuses:
             assert _started(ran) == [], (run, ran.stdout)
-        for args in predictions:
+        for args in [args for args in predictions if " ".join(args) in surfaces]:
             predicted = helpers.run_pivot(root, home, *args)
             assert predicted.returncode == ran.returncode, (args, predicted.stderr)
             assert _named(predicted, path.name) == _named(ran, path.name), (args, predicted.stderr)
@@ -554,18 +681,22 @@ def _with_one_key_twice(
 def test_each_prediction_shows_a_mapped_stage_the_run_fails_for_any_refusal(
     tmp_path: pathlib.Path,
     projects: helpers.SharedProjects,
+    request: pytest.FixtureRequest,
     project: Callable[[helpers.SharedProjects, pathlib.Path], tuple[pathlib.Path, pathlib.Path]],
 ) -> None:
     """`p/plan` is current, and the run fails `p/cut` when it expands, for a refusal no
     incremental output gives: its listing is gone from the workspace and the cache, or two of
-    its files have one key. Each prediction shows `p/cut` as one the run fails, with the run's
-    reason and no instance, and `stage_decisions` names it `cannot_run`."""
+    its files have one key. Each prediction the test reads shows `p/cut` as one the run fails,
+    with the run's reason and no instance, and `stage_decisions`, and `pivot status` where the
+    test reads it, name it `cannot_run`."""
     root, home = project(projects, tmp_path)
+    surfaces = _surfaces(request, (*_REPRO_PREDICTIONS, "status"))
 
     predicted = {
-        name: helpers.run_pivot(root, home, *args) for name, args in _REPRO_PREDICTIONS.items()
+        name: helpers.run_pivot(root, home, *args)
+        for name, args in _taken(_REPRO_PREDICTIONS, surfaces).items()
     }
-    decided, _ = _decided(root, home, "p/cut")
+    decided, _ = _decided(root, home, "p/cut", status="status" in surfaces)
     ran = _ran(root, home, tmp_path / "run", "repro", "--json")
 
     assert ran.returncode == 1, ran.stdout + ran.stderr
@@ -716,8 +847,14 @@ def test_commit_records_the_instances_a_no_commit_run_wrote_whatever_their_outpu
     assert outcomes == {"p/plan": "skip", "p/cut@a": "skip", "p/cut@b": "skip"}, outcomes
 
 
+def _mapped_ran(root: pathlib.Path, home: pathlib.Path) -> None:
+    """`_MAPPED_PIPELINE` at `root`, run once by the installed `pivot` with `home`."""
+    (root / "pipeline.py").write_text(_MAPPED_PIPELINE)
+    helpers.ok(helpers.run_pivot(root, home, "repro"))
+
+
 def test_named_commit_of_an_instance_an_older_pivot_restarted_commits_it(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, projects: helpers.SharedProjects
 ) -> None:
     """`_MAPPED_PIPELINE` ran, then an older pivot rewrote `p/cut@a`'s lock with this pivot's
     restart proof beside it, which fails `p/cut` when a run without `--force` expands it, as
@@ -725,9 +862,7 @@ def test_named_commit_of_an_instance_an_older_pivot_restarted_commits_it(
     on disk as a named commit of a plain stage does: it commits `p/cut@a` alone, exits 0, and
     writes a lock of this pivot's, so `p/cut` expands again and each instance skips."""
     with isolated_pivot_dir(runner, tmp_path) as root:
-        (root / "pipeline.py").write_text(_MAPPED_PIPELINE)
-        ran = runner.invoke(cli.cli, ["repro"])
-        assert ran.exit_code == 0, ran.output
+        projects.isolated_project("mapped-ran", _mapped_ran, root)
         _guarded(root, "p/cut@a", "restart-proof")
         before = _outcomes(root)
 
@@ -745,7 +880,7 @@ def test_named_commit_of_an_instance_an_older_pivot_restarted_commits_it(
 
 
 def test_bare_commit_commits_the_stale_instances_beside_one_an_older_pivot_restarted(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, projects: helpers.SharedProjects
 ) -> None:
     """`_MAPPED_PIPELINE` ran, then an older pivot rewrote `p/cut@a`'s lock with this pivot's
     restart proof beside it, and `p/cut@b`'s lock and restart proof went, leaving its output on
@@ -754,9 +889,7 @@ def test_bare_commit_commits_the_stale_instances_beside_one_an_older_pivot_resta
     it commits `p/cut@b`, fails `p/cut@a` alone, with the reason its decision refuses it with,
     exits 1, and leaves `p/cut@a`'s lock as the older pivot wrote it, so `p/cut` stays refused."""
     with isolated_pivot_dir(runner, tmp_path) as root:
-        (root / "pipeline.py").write_text(_MAPPED_PIPELINE)
-        ran = runner.invoke(cli.cli, ["repro"])
-        assert ran.exit_code == 0, ran.output
+        projects.isolated_project("mapped-ran", _mapped_ran, root)
         _guarded(root, "p/cut@a", "restart-proof")
         _guarded(root, "p/cut@b", "uncached")
         stages = root / ".pivot" / "stages"
@@ -908,27 +1041,34 @@ _GPU_PIPELINE = _PIPELINE.replace("@stage\ndef copy", '@stage(resources={"gpu": 
 
 
 def test_each_prediction_refuses_a_request_over_its_capacity_exactly_when_its_run_does(
-    tmp_path: pathlib.Path, projects: helpers.SharedProjects
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects, request: pytest.FixtureRequest
 ) -> None:
     """`p/copy` requests 2 units of `gpu`, whose capacity is 1. `pivot repro`, the leave-out run
     and `pivot run p/copy` refuse before any stage starts with an error naming the stage and the
-    resource, and each prediction of each refuses with its run's error. `pivot status` and
-    `stage_decisions`, which take none of a run's refusals before any stage, name `p/copy`'s
-    outcome: the one the run gives it with `--resources gpu=2`, which `repro` and `run` take,
-    and with which no prediction refuses."""
+    resource, and each prediction the test reads of each refuses with its run's error. `pivot
+    status`, where the test reads it, and `stage_decisions`, which take none of a run's refusals
+    before any stage, name `p/copy`'s outcome: the one the run gives it with `--resources gpu=2`,
+    which `repro` and `run` take, and with which none of those predictions refuses."""
     root, home = _project(projects, tmp_path)
     (root / "pipeline.py").write_text(_GPU_PIPELINE)
-    predictions = {
-        **_REPRO_PREDICTIONS,
-        "run dry run": ("run", "p/copy", "--dry-run", "--json"),
-        "run explain": ("run", "p/copy", "--explain"),
-    }
+    surfaces = _surfaces(request, (*_PREDICTIONS, *_STATUSES))
+    predictions = _taken(
+        {
+            **_REPRO_PREDICTIONS,
+            "run dry run": ("run", "p/copy", "--dry-run", "--json"),
+            "run explain": ("run", "p/copy", "--explain"),
+        },
+        surfaces,
+    )
     runs = {
         "repro": ("repro", "--json"),
         "leave-out run": ("repro", "--all", "--keep-going", "--json"),
         "run": ("run", "p/copy", "--json"),
     }
-    statuses = {"status": ("status", "--json"), "status explain": ("status", "--explain", "--json")}
+    statuses = _taken(
+        {"status": ("status", "--json"), "status explain": ("status", "--explain", "--json")},
+        surfaces,
+    )
 
     refused = {name: helpers.run_pivot(root, home, *args) for name, args in predictions.items()}
     refused |= {
@@ -946,7 +1086,7 @@ def test_each_prediction_refuses_a_request_over_its_capacity_exactly_when_its_ru
     }
     allowed |= {
         name: _ran(root, home, tmp_path / f"allowed-{index}", *args, "--resources", "gpu=2")
-        for index, (name, args) in enumerate(runs.items())
+        for index, (name, args) in enumerate(_taken(runs, _runs_of(predictions)).items())
     }
 
     errors = {name: keep_going_agreement._error(proc.stderr, ()) for name, proc in refused.items()}
@@ -960,7 +1100,8 @@ def test_each_prediction_refuses_a_request_over_its_capacity_exactly_when_its_ru
         else:
             assert errors[name] == errors[_OWN_RUN[name]], (name, output)
     ran = _completed(allowed["repro"])["p/copy"]["outcome"]
-    assert _completed(allowed["run"])["p/copy"]["outcome"] == ran
+    if "run" in allowed:
+        assert _completed(allowed["run"])["p/copy"]["outcome"] == ran
     assert decided["p/copy"] == ran, decided
     for name, proc in shown.items():
         assert proc.returncode == 0, (name, proc.stdout + proc.stderr)
@@ -974,23 +1115,26 @@ def test_each_prediction_refuses_a_request_over_its_capacity_exactly_when_its_ru
 
 
 def test_each_prediction_refuses_a_request_over_its_capacity_before_reading_params_yaml(
-    tmp_path: pathlib.Path, projects: helpers.SharedProjects
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects, request: pytest.FixtureRequest
 ) -> None:
     """`p/plan`, whose files `p/cut` is mapped over, requests 2 units of `gpu`, whose capacity
     is 1, and params.yaml names no stage of the pipeline. Each run refuses the request before
     it loads params.yaml, naming the stage and the resource, and starts no stage; each
-    prediction refuses with the error of the run it predicts, though deciding whether `p/plan`
-    is current to expand `p/cut` reads params.yaml."""
+    prediction the test reads refuses with the error of the run it predicts, though deciding
+    whether `p/plan` is current to expand `p/cut` reads params.yaml."""
     root, home = _project(projects, tmp_path, code=_MAPPED_PLAIN_PIPELINE)
     (root / "pipeline.py").write_text(
         _MAPPED_PLAIN_PIPELINE.replace("@stage\ndef plan", '@stage(resources={"gpu": 2})\ndef plan')
     )
     (root / "params.yaml").write_text("p/nosuchstage:\n  suffix: x\n")
-    predictions = {
-        **_REPRO_PREDICTIONS,
-        "run dry run": ("run", "p/plan", "--dry-run", "--json"),
-        "run explain": ("run", "p/plan", "--explain"),
-    }
+    predictions = _taken(
+        {
+            **_REPRO_PREDICTIONS,
+            "run dry run": ("run", "p/plan", "--dry-run", "--json"),
+            "run explain": ("run", "p/plan", "--explain"),
+        },
+        _surfaces(request, _PREDICTIONS),
+    )
     runs = {
         "repro": ("repro", "--json"),
         "leave-out run": ("repro", "--all", "--keep-going", "--json"),
@@ -1040,18 +1184,22 @@ with Pipeline("p") as pipeline:
 """`p/cut` is mapped over `p/plan`'s files, which read `in.txt`; its params class takes a str."""
 
 
-def _decisions(root: pathlib.Path, home: pathlib.Path) -> dict[str, tuple[Any, ...]]:
-    """Each row of `api.stage_decisions` as (outcome, run key, waits_on), and the outcome
-    `pivot status --json` names for the same stage, asserted equal."""
-    status = helpers.run_pivot(root, home, "status", "--json")
-    helpers.ok(status)
-    shown = {row["name"]: row.get("outcome") for row in json.loads(status.stdout)["stages"]}
+def _decisions(
+    root: pathlib.Path, home: pathlib.Path, *, status: bool
+) -> dict[str, tuple[Any, ...]]:
+    """Each row of `api.stage_decisions` as (outcome, run key, waits_on), and with ``status``,
+    the outcome `pivot status --json` names for the same stage, asserted equal."""
+    shown = dict[str, Any]()
+    if status:
+        proc = helpers.run_pivot(root, home, "status", "--json")
+        helpers.ok(proc)
+        shown = {row["name"]: row.get("outcome") for row in json.loads(proc.stdout)["stages"]}
     with contextlib.chdir(root), api.project_scope(root):
         pipeline = discovery.discover_pipeline(project_root=root)
         assert pipeline is not None
         rows = api.stage_decisions(pipeline)
     decided = {row["stage"]: (row["outcome"], row["run_key"], row["waits_on"]) for row in rows}
-    assert {name: shown[name] for name in decided} == {
+    assert not status or {name: shown[name] for name in decided} == {
         name: outcome for name, (outcome, _, _) in decided.items()
     }, (shown, decided)
     reasons = {row["stage"]: row["reason"] for row in rows}
@@ -1062,36 +1210,49 @@ def _decisions(root: pathlib.Path, home: pathlib.Path) -> dict[str, tuple[Any, .
 
 
 def _decided_once_run(
-    root: pathlib.Path, home: pathlib.Path, scratch: pathlib.Path, producers: list[str]
+    root: pathlib.Path,
+    home: pathlib.Path,
+    scratch: pathlib.Path,
+    producers: list[str],
+    *,
+    status: bool,
 ) -> dict[str, tuple[Any, ...]]:
     """`_decisions` of a copy of the project at `root`, made at `scratch`, once `pivot repro` of
     `producers` has run there."""
     shutil.copytree(root, scratch, symlinks=True)
     helpers.ok(helpers.run_pivot(scratch, home, "repro", *producers))
-    return _decisions(scratch, home)
+    return _decisions(scratch, home, status=status)
 
 
 @pytest.mark.parametrize("key", ["p/cut@a", "p/cut"], ids=["instance", "template"])
 @pytest.mark.parametrize("producer", ["current", "not-current"])
 def test_a_mapped_stage_value_its_class_rejects_is_each_instances_decision(
-    tmp_path: pathlib.Path, projects: helpers.SharedProjects, key: str, producer: str
+    tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
+    request: pytest.FixtureRequest,
+    key: str,
+    producer: str,
 ) -> None:
     """params.yaml gives `key` (one instance, or the mapped stage, whose base key each instance
     reads) a value the params class rejects. No surface refuses the pipeline: with `p/plan`
-    current, every prediction and the run name each instance that reads the value `cannot_run`
-    with no run key, and the other `skip`; with `p/plan` not current, every prediction gives
-    `p/cut` `waits`, naming `p/plan` in its reason, and lists no instance, and the run
-    (`--keep-going`) runs `p/plan`, then decides each instance as `stage_decisions` does once
-    `p/plan` has run."""
+    current, each prediction the test reads and the run name each instance that reads the value
+    `cannot_run` with no run key, and the other `skip`; with `p/plan` not current, each of those
+    predictions gives `p/cut` `waits`, naming `p/plan` in its reason, and lists no instance, and
+    the run (`--keep-going`) runs `p/plan`, then decides each instance as `stage_decisions`
+    does once `p/plan` has run. `pivot status`, where the test reads it, names each outcome
+    `stage_decisions` names."""
     root, home = _project(projects, tmp_path, code=_MAPPED_PARAMS_PIPELINE)
     (root / "params.yaml").write_text(f"{key}:\n  suffix: {{}}\n")
     if producer == "not-current":
         (root / "data" / "raw" / "in.txt").write_text("b")
     refused = {"p/cut@a"} if key == "p/cut@a" else {"p/cut@a", "p/cut@b"}
+    surfaces = _surfaces(request, (*_REPRO_PREDICTIONS, "status"))
+    status = "status" in surfaces
 
-    decided = _decisions(root, home)
+    decided = _decisions(root, home, status=status)
     predicted = {
-        name: helpers.run_pivot(root, home, *args) for name, args in _REPRO_PREDICTIONS.items()
+        name: helpers.run_pivot(root, home, *args)
+        for name, args in _taken(_REPRO_PREDICTIONS, surfaces).items()
     }
     # A fail-fast run cancels an instance it has not yet decided once another fails
     ran = _ran(root, home, tmp_path / "run", "repro", "--keep-going", "--json")
@@ -1147,7 +1308,9 @@ def test_a_mapped_stage_value_its_class_rejects_is_each_instances_decision(
     assert {stage: completed[stage] for stage in settled} == settled
     waiting = {stage: seen[2] for stage, seen in decided.items() if seen[0] == "waits"}
     for index, (stage, producers) in enumerate(waiting.items()):
-        after = _decided_once_run(root, home, tmp_path / f"producers-ran-{index}", producers)
+        after = _decided_once_run(
+            root, home, tmp_path / f"producers-ran-{index}", producers, status=status
+        )
         instances = {name: seen[:2] for name, seen in after.items() if name.startswith(f"{stage}@")}
         assert instances, after
         assert {
@@ -1156,12 +1319,12 @@ def test_a_mapped_stage_value_its_class_rejects_is_each_instances_decision(
 
 
 def test_a_structural_error_on_an_instance_key_still_refuses_every_surface(
-    tmp_path: pathlib.Path, projects: helpers.SharedProjects
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects, request: pytest.FixtureRequest
 ) -> None:
     """params.yaml gives one instance key a field its params class does not have: the run and
     the leave-out run refuse the whole pipeline with an error naming the key and the field, and
-    start no stage; every prediction refuses it with the error of the run it predicts, and
-    `pivot status` and `stage_decisions` with the run's."""
+    start no stage; each prediction the test reads refuses it with the error of the run it
+    predicts, and `pivot status`, where it reads it, and `stage_decisions` with the run's."""
     root, home = _project(projects, tmp_path, code=_MAPPED_PARAMS_PIPELINE)
     (root / "params.yaml").write_text("p/cut@a:\n  sufix: x\n")
     runs = {
@@ -1169,10 +1332,11 @@ def test_a_structural_error_on_an_instance_key_still_refuses_every_surface(
         "leave-out run": ("repro", "--all", "--keep-going", "--json"),
     }
     own_run = {**_OWN_RUN, "status": "repro"}
+    surfaces = _surfaces(request, (*_REPRO_PREDICTIONS, "status"))
+    predictions = _taken({**_REPRO_PREDICTIONS, "status": ("status", "--json")}, surfaces)
 
     commands = {
-        **{name: helpers.run_pivot(root, home, *args) for name, args in _REPRO_PREDICTIONS.items()},
-        "status": helpers.run_pivot(root, home, "status", "--json"),
+        **{name: helpers.run_pivot(root, home, *args) for name, args in predictions.items()},
         **{
             name: _ran(root, home, tmp_path / f"run-{index}", *args)
             for index, (name, args) in enumerate(runs.items())
@@ -1230,12 +1394,12 @@ def _missing_lines(proc: subprocess.CompletedProcess[str]) -> list[str]:
 
 
 def test_a_run_of_one_stage_and_its_predictions_refuse_another_stages_missing_input(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, request: pytest.FixtureRequest
 ) -> None:
     """`c/readin`'s input is gone. A run of `c/produce` alone checks every stage's inputs and
     refuses before any stage starts, naming `c/readin`'s input, and so does each prediction of
-    that run; `stage_decisions` still decides each stage alone: `c/produce` `skip`, and
-    `c/readin` `cannot_run` with no run key."""
+    that run the test reads; `stage_decisions` still decides each stage alone: `c/produce`
+    `skip`, and `c/readin` `cannot_run` with no run key."""
     root, home = helpers.git_project(tmp_path)
     (root / "pipeline.py").write_text(_TWO_INPUTS_PIPELINE)
     raw = root / "data" / "raw"
@@ -1244,12 +1408,15 @@ def test_a_run_of_one_stage_and_its_predictions_refuse_another_stages_missing_in
     (raw / "other.txt").write_text("b")
     helpers.ok(helpers.run_pivot(root, home, "repro"))
     (raw / "other.txt").unlink()
-    predictions = {
-        "run dry run": ("run", "c/produce", "--dry-run", "--json"),
-        "run explain": ("run", "c/produce", "--explain"),
-        "repro dry run": ("repro", "c/produce", "--dry-run", "--json"),
-        "repro explain": ("repro", "c/produce", "--explain"),
-    }
+    predictions = _taken(
+        {
+            "run dry run": ("run", "c/produce", "--dry-run", "--json"),
+            "run explain": ("run", "c/produce", "--explain"),
+            "repro dry run": ("repro", "c/produce", "--dry-run", "--json"),
+            "repro explain": ("repro", "c/produce", "--explain"),
+        },
+        _surfaces(request, ("run dry run", "run explain", "repro dry run", "repro explain")),
+    )
     runs = {"run": ("run", "c/produce", "--json"), "repro": ("repro", "c/produce", "--json")}
 
     refused = {name: helpers.run_pivot(root, home, *args) for name, args in predictions.items()}
@@ -1277,3 +1444,24 @@ def test_a_run_of_one_stage_and_its_predictions_refuse_another_stages_missing_in
         "c/produce": ("skip", False),
         "c/readin": ("cannot_run", True),
     }
+
+
+def test_incremental_checks_parts_cover_every_prediction() -> None:
+    """Each part (``_PARTS``) names a test of this module and is a part of the surfaces of that
+    test; between them the parts of the tests of the missing tracked file hold each of its
+    predictions (``_MISSING_PREDICTIONS``), and those of the other tests each prediction of a run
+    (``_PREDICTIONS``) and each of `pivot status` (``_STATUSES``). A set
+    ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid."""
+    missing = test_each_prediction_refuses_a_missing_tracked_file_exactly_when_its_run_does
+    held = {"missing": set[str](), "other": set[str]()}
+    outside = helpers.seeded_range_outside(_FULL)
+
+    for case, part in _PARTS.items():
+        test = case.partition("[")[0]
+        kind = "missing" if test == missing.__name__ else "other"
+        every = _MISSING_PREDICTIONS if kind == "missing" else (*_PREDICTIONS, *_STATUSES)
+        assert test.startswith("test_") and test in globals(), case
+        assert part and set(part) <= set(every), case
+        held[kind] |= set(part)
+    assert held == {"missing": set(_MISSING_PREDICTIONS), "other": {*_PREDICTIONS, *_STATUSES}}
+    assert outside is None, outside

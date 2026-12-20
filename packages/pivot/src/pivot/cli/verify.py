@@ -327,9 +327,10 @@ def _get_stage_missing_workspace_files(
     project_root: pathlib.Path,
     tracked_files: TrackedFiles,
     stores: lock.ForeseenStores,
+    view: state_dir_mod.View,
 ) -> list[str]:
-    """Get output workspace files that are missing for a non-stale stage, read through the
-    walk's view (``stores``), as the run's writes leave the workspace.
+    """Get output workspace files that are missing for a non-stale stage, read through ``view``
+    (``_verify_stages``), its lock read with the walk's ``stores``.
 
     Returns list of relative paths for output files that don't exist there.
     Excludes metric outputs (git-tracked, not workspace files).
@@ -337,14 +338,14 @@ def _get_stage_missing_workspace_files(
     output_hashes, _ = _get_stage_lock_hashes(stage_name, tracked_files, stores)
     missing = list[str]()
     for rel_path in output_hashes:
-        if not state_dir_mod.exists(stores.view, project_root / rel_path):
+        if not state_dir_mod.exists(view, project_root / rel_path):
             missing.append(rel_path)
     return missing
 
 
 def _get_stage_misplaced_directory_outputs(stage_name: str, view: state_dir_mod.View) -> list[str]:
     """Get the paths of a stage's directory outputs that hold something other than a directory,
-    read through ``view``, the walk's, as the run's writes leave the workspace.
+    read through ``view`` (``_verify_stages``).
 
     ``pivot commit`` records whatever sits at an output's path, so a file there can carry a
     valid lock and cache entry while every consumer of the directory fails to read it.
@@ -473,13 +474,16 @@ def _verify_stages(
     allow_missing: bool,
     tracked_files: TrackedFiles,
     stores: lock.ForeseenStores,
+    unrestored: state_dir_mod.View,
 ) -> tuple[bool, list[StageVerifyInfo]]:
     """Verify all stages and return pass/fail status with details.
 
     Batches all remote existence checks into a single call for performance. The local cache
     holds what it holds on disk and each object the walk's model of the cache adds
     (``stores.published``): the listings a lock an older pivot wrote holds inline, which the
-    run's read of that lock stores.
+    run's read of that lock stores. Each stage's outputs are read through ``unrestored``, the
+    walk's view before any restore of a stage (``WalkResult.unrestored``), so an output its own
+    restore must bring back is missing.
     """
     remote = _create_remote_if_needed(allow_missing)
     local_hashes = transfer.get_local_cache_hashes(cache_dir) | stores.published.objects
@@ -537,7 +541,7 @@ def _verify_stages(
             )
             continue
 
-        misplaced = _get_stage_misplaced_directory_outputs(stage_name, stores.view)
+        misplaced = _get_stage_misplaced_directory_outputs(stage_name, unrestored)
         if misplaced:
             results.append(
                 StageVerifyInfo(
@@ -581,7 +585,7 @@ def _verify_stages(
         # or the run removes them before the stage, but the hash is still in the local cache.
         if not missing_files and not allow_missing:
             missing_workspace = _get_stage_missing_workspace_files(
-                stage_name, project_root, tracked_files, stores
+                stage_name, project_root, tracked_files, stores, unrestored
             )
             if missing_workspace:
                 missing_files = missing_workspace
@@ -704,7 +708,7 @@ def verify(
         )
     )
     passed, results = _verify_stages(
-        pipeline_status, cache_dir, allow_missing, tracked_files, stores
+        pipeline_status, cache_dir, allow_missing, tracked_files, stores, walked.unrestored
     )
     not_expanded = status_mod.not_expanded_status(walked.mapped)
     results.extend(

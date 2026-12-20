@@ -3,11 +3,14 @@ leaves, as the run does.
 
 The fixed cases of ``test_a_stage_after_an_expansion_reads_the_workspace_its_removal_left``
 (``_FIXED``) run in the normal test job: each path p/look reads and each place it takes in the
-order. ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs, beside the fixed cases, cases 0 to N-1 of its full
-grid (``_FULL``), and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1. A value that is neither
-fails the run. Every module a test file imports reads the one variable, so each module takes the
-part of the range inside its own grid, and only the coverage test of the module being run fails
-on a range that is empty or reaches past its grid.
+order. Each test runs in the normal test job on a part of the command surfaces of
+``agreement._prediction`` (``_PARTS``), beside `stage_decisions` and the RPC, which every test
+reads: between them the parts hold every surface. ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs, beside
+the fixed cases, cases 0 to N-1 of the full grid (``_FULL``: each case of that test, then each
+other test, each on every surface), and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1. A value
+that is neither fails the run. Every module a test file imports reads the one variable, so each
+module takes the part of the range inside its own grid, and only the coverage test of the
+module being run fails on a range that is empty or reaches past its grid.
 """
 
 from __future__ import annotations
@@ -122,7 +125,7 @@ def _dropped(
 _HOLDING_DIRECTORY = 'pipeline.input("charts", path="plots/p", t=pathlib.Path)'
 _THE_PLOT = 'pipeline.input("gone", path="plots/p/cut@x.yaml", t=pathlib.Path)'
 
-_FULL = [
+_CASES = [
     pytest.param(_HOLDING_DIRECTORY, False, "run", id="a-directory-holding-the-orphans-output"),
     pytest.param(_THE_PLOT, False, "cannot_run", id="the-orphans-output"),
     pytest.param(
@@ -139,25 +142,66 @@ _FIXED = frozenset(
     }
 )
 
+_EXPANSION_TEST = "test_a_stage_after_an_expansion_reads_the_workspace_its_removal_left"
+
+# The command surfaces each test, or fixed case, reads in the normal test job, by its node name
+_PARTS: dict[str, tuple[str, ...]] = {
+    f"{_EXPANSION_TEST}[a-directory-holding-the-orphans-output]": ("leave_out",),
+    f"{_EXPANSION_TEST}[the-orphans-output-read-by-a-stage-the-run-expands-first]": (
+        "status_explain",
+    ),
+    "test_a_removal_the_ownership_check_refuses_leaves_every_file_for_the_stages_after_it": (
+        "explain_text",
+    ),
+    "test_a_stage_reads_the_workspace_the_removal_of_an_old_instance_left": ("dry_run",),
+    "test_a_write_bit_a_removal_sets_lets_a_later_restore_into_that_directory_through": (
+        "dry_run",
+    ),
+    "test_a_removal_that_fails_partway_deletes_the_same_outputs_under_any_hash_seed": ("status",),
+    "test_a_write_bit_a_failed_restore_sets_lets_a_later_stage_restore_in_every_walk": (
+        "status",
+        "dry_run",
+        "dry_run_text",
+    ),
+}
+
+_FULL = [
+    *(f"{_EXPANSION_TEST}[{case.id}]" for case in _CASES),
+    *(case for case in _PARTS if not case.startswith(f"{_EXPANSION_TEST}[")),
+]
+"""Each case of ``test_a_stage_after_an_expansion_reads_the_workspace_its_removal_left``, then
+each other test, by its node name, each on every surface."""
+
+# The cases of the range PIVOT_DIFFERENTIAL_SEEDS names, which read every surface
+_SEEDED = helpers.seeded_cases(_FULL, [])
+
+
+def _surfaces(request: pytest.FixtureRequest) -> tuple[str, ...]:
+    """The command surfaces the test of ``request`` reads: every one where the range
+    ``PIVOT_DIFFERENTIAL_SEEDS`` names takes its case, else its part (``_PARTS``)."""
+    case = request.node.name
+    return agreement._COMMAND_SURFACES if case in _SEEDED else _PARTS[case]
+
 
 @pytest.mark.parametrize(
     ("reader", "first", "outcome"),
-    helpers.seeded_cases(_FULL, [case for case in _FULL if case.id in _FIXED]),
+    [case for case in _CASES if case.id in _FIXED or f"{_EXPANSION_TEST}[{case.id}]" in _SEEDED],
 )
 def test_a_stage_after_an_expansion_reads_the_workspace_its_removal_left(
     tmp_path: pathlib.Path,
     projects: helpers.SharedProjects,
+    request: pytest.FixtureRequest,
     reader: str,
     first: bool,
     outcome: str,
 ) -> None:
     """The run removes p/cut@x's plot when it expands p/cut, before p/look's instances settle,
     also where p/look is registered first and expands first: each of them hashes plots/p
-    without that file, or finds the file it reads missing. Every prediction decides them so,
-    with the run's outcome, run key and stages waited on."""
+    without that file, or finds the file it reads missing. Each prediction the test reads
+    decides them so, with the run's outcome, run key and stages waited on."""
     root = _dropped(projects, tmp_path, reader, first=first)
 
-    predicted = agreement._prediction(root, extra=_KEEP_GOING)
+    predicted = agreement._prediction(root, extra=_KEEP_GOING, surfaces=_surfaces(request))
     ran = agreement._run(root, extra=_KEEP_GOING)
 
     agreement.assert_agree(predicted, ran)
@@ -166,24 +210,39 @@ def test_a_stage_after_an_expansion_reads_the_workspace_its_removal_left(
 
 
 def test_orphan_removal_fixed_cases_cover_every_read_path_and_place_in_the_order() -> None:
-    """The fixed cases are cases of the full grid and hold between them each path p/look reads
-    and each place it takes in the order that the full grid holds; a set
-    ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid."""
-    fixed = [case for case in _FULL if case.id in _FIXED]
+    """The fixed cases are cases of the test's grid and hold between them each path p/look
+    reads and each place it takes in the order that the grid holds. Each part (``_PARTS``) is a
+    part of the command surfaces and names a test of this module, or a fixed case; between them
+    the parts hold every surface, and a part that holds the `--dry-run` text holds
+    `status --json` and `--dry-run --json`, which it reads; the test that reads the orphans
+    status and the dry run name reads both. A set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of
+    the full grid."""
+    fixed = [case for case in _CASES if case.id in _FIXED]
     outside = helpers.seeded_range_outside(_FULL)
+    every = set(agreement._COMMAND_SURFACES)
 
     assert {case.id for case in fixed} == _FIXED
-    assert {case.values[0] for case in fixed} == {case.values[0] for case in _FULL}
-    assert {case.values[1] for case in fixed} == {case.values[1] for case in _FULL}
+    assert {case.values[0] for case in fixed} == {case.values[0] for case in _CASES}
+    assert {case.values[1] for case in fixed} == {case.values[1] for case in _CASES}
+    assert set(_PARTS) == {f"{_EXPANSION_TEST}[{case.id}]" for case in fixed} | (
+        set(_FULL) - {f"{_EXPANSION_TEST}[{case.id}]" for case in _CASES}
+    )
+    for case, part in _PARTS.items():
+        assert part and set(part) <= every, case
+        assert case.startswith("test_") and case.partition("[")[0] in globals(), case
+        assert "dry_run_text" not in part or {"status", "dry_run"} <= set(part), case
+    assert {surface for part in _PARTS.values() for surface in part} == every
+    reads_orphans = test_a_write_bit_a_failed_restore_sets_lets_a_later_stage_restore_in_every_walk
+    assert {"status", "dry_run"} <= set(_PARTS[reads_orphans.__name__])
     assert outside is None, outside
 
 
 def test_a_removal_the_ownership_check_refuses_leaves_every_file_for_the_stages_after_it(
-    tmp_path: pathlib.Path, projects: helpers.SharedProjects
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects, request: pytest.FixtureRequest
 ) -> None:
     """A file tracked inside p/pack@x's output is the user's: the run keeps p/pack@x whole, and
-    p/look's instances read its file. Every prediction decides them on that file, as the run
-    does."""
+    p/look's instances read its file. Each prediction the test reads decides them on that file,
+    as the run does."""
     root = _dropped(
         projects,
         tmp_path,
@@ -193,7 +252,7 @@ def test_a_removal_the_ownership_check_refuses_leaves_every_file_for_the_stages_
     notes.write_text("mine\n")
     helpers.ok(agreement._cli(root, "track", "data/p/pack@x/notes.txt"))
 
-    predicted = agreement._prediction(root, extra=_KEEP_GOING)
+    predicted = agreement._prediction(root, extra=_KEEP_GOING, surfaces=_surfaces(request))
     ran = agreement._run(root, extra=_KEEP_GOING)
 
     agreement.assert_agree(predicted, ran)
@@ -245,11 +304,11 @@ _UNMAPPED = _COUNTED.replace(
 
 
 def test_a_stage_reads_the_workspace_the_removal_of_an_old_instance_left(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, request: pytest.FixtureRequest
 ) -> None:
     """p/count is no longer mapped: the run removes the instances it keeps from when it was,
-    before any stage, so p/look finds the file it reads missing. Every prediction decides p/look
-    so, with the run's outcome, run key and stages waited on."""
+    before any stage, so p/look finds the file it reads missing. Each prediction the test reads
+    decides p/look so, with the run's outcome, run key and stages waited on."""
     root, _ = helpers.git_project(tmp_path)
     (root / "pipeline.py").write_text(_COUNTED)
     _write_plan(root, {"a": 1, "b": 2})
@@ -257,7 +316,7 @@ def test_a_stage_reads_the_workspace_the_removal_of_an_old_instance_left(
     (root / "pipeline.py").write_text(_UNMAPPED)
     assert (root / "data" / "p" / "count@a.yaml").is_file()
 
-    predicted = agreement._prediction(root, extra=_KEEP_GOING)
+    predicted = agreement._prediction(root, extra=_KEEP_GOING, surfaces=_surfaces(request))
     ran = agreement._run(root, extra=_KEEP_GOING)
 
     agreement.assert_agree(predicted, ran)
@@ -274,12 +333,12 @@ _TRACED = _MAPPED.replace(
 
 
 def test_a_write_bit_a_removal_sets_lets_a_later_restore_into_that_directory_through(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, request: pytest.FixtureRequest
 ) -> None:
     """plots/p is this user's, with its owner write bit clear, and p/cut@a's plot is missing
     under its matching lock. The run's removal of p/cut@x's plot there first sets that bit, so
-    p/cut@a's restore after it succeeds and p/trace@a, which reads it, settles. Every prediction
-    foresees that bit, with the run's outcome, run key and stages waited on."""
+    p/cut@a's restore after it succeeds and p/trace@a, which reads it, settles. Each prediction
+    the test reads foresees that bit, with the run's outcome, run key and stages waited on."""
     root, _ = helpers.git_project(tmp_path)
     (root / "pipeline.py").write_text(_TRACED)
     _write_plan(root, {"a": 1, "b": 2, "x": 3})
@@ -290,7 +349,7 @@ def test_a_write_bit_a_removal_sets_lets_a_later_restore_into_that_directory_thr
     (plots / "cut@a.yaml").unlink()
     plots.chmod(0o555)
 
-    predicted = agreement._prediction(root, extra=_KEEP_GOING)
+    predicted = agreement._prediction(root, extra=_KEEP_GOING, surfaces=_surfaces(request))
     ran = agreement._run(root, extra=_KEEP_GOING)
 
     agreement.assert_agree(predicted, ran)
@@ -353,14 +412,14 @@ def _block_restore_lock(root: pathlib.Path, path: pathlib.Path) -> None:
 
 
 def test_a_removal_that_fails_partway_deletes_the_same_outputs_under_any_hash_seed(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> None:
     """p/score@x's key left the plan, and a directory stands where the restore lock of its
     metric belongs: its table's removal succeeds and its metric's fails. The run removes an
     orphan's outputs in the order of their paths, whatever its string hashing, so the table goes,
     the run keeps p/score@x with its metric, and p/look's instances find the table they read
-    missing. Every prediction, made under another hash seed than the run's, decides them so, with
-    the run's outcome, run key and stages waited on."""
+    missing. Each prediction the test reads, made under another hash seed than the run's,
+    decides them so, with the run's outcome, run key and stages waited on."""
     root, _ = helpers.git_project(tmp_path)
     (root / "pipeline.py").write_text(_SCORED)
     _write_plan(root, {"a": 1, "b": 2, "x": 3})
@@ -375,7 +434,7 @@ def test_a_removal_that_fails_partway_deletes_the_same_outputs_under_any_hash_se
 
     # The hash seeds under which p/score@x's two outputs fall in opposite orders in a set
     monkeypatch.setenv("PYTHONHASHSEED", "1")
-    predicted = agreement._prediction(root, extra=_KEEP_GOING)
+    predicted = agreement._prediction(root, extra=_KEEP_GOING, surfaces=_surfaces(request))
     monkeypatch.setenv("PYTHONHASHSEED", "0")
     ran = agreement._run(root, extra=_KEEP_GOING)
 
@@ -425,7 +484,7 @@ pipeline.include(inner)
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root writes into any directory")
 def test_a_write_bit_a_failed_restore_sets_lets_a_later_stage_restore_in_every_walk(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, request: pytest.FixtureRequest
 ) -> None:
     """data/p/k is this user's, with its owner write bit clear. p/k's k1 there was edited by
     hand, so its restore replaces that entry and makes data/p/k writable; its k2 is missing, and a
@@ -433,11 +492,11 @@ def test_a_write_bit_a_failed_restore_sets_lets_a_later_stage_restore_in_every_w
     after p/k in the order, lost its directory output there, and p/k/m is mapped over it with
     p/k/m@x, whose key p/k/s's listing lacks. With one worker and `--keep-going`, `pivot repro`
     restores k1, fails p/k, restores p/k/s into the directory p/k made writable, expands p/k/m and
-    removes p/k/m@x. Every prediction decides p/k/s and p/k/m's instances so and names p/k/m@x
-    removed. `pivot status p/k` walks p/k alone, then the whole pipeline again for its orphan and
-    lock-file reports, keeping the bit p/k's failed step set: that walk restores p/k/s and expands
-    p/k/m as the run does, so its lock-file report names p/k/m@x's lock, which a run of p/k
-    keeps."""
+    removes p/k/m@x. Each prediction the test reads decides p/k/s and p/k/m's instances so, and
+    status and the dry run name p/k/m@x removed. `pivot status p/k` walks p/k alone, then the
+    whole pipeline again for its orphan and lock-file reports, keeping the bit p/k's failed step
+    set: that walk restores p/k/s and expands p/k/m as the run does, so its lock-file report
+    names p/k/m@x's lock, which a run of p/k keeps."""
     root, _ = helpers.git_project(tmp_path)
     helpers.ok(agreement._cli(root, "config", "set", "core.max_workers", "1"))
     (root / "pipeline.py").write_text(_KEPT_AND_TREE)
@@ -457,7 +516,7 @@ def test_a_write_bit_a_failed_restore_sets_lets_a_later_stage_restore_in_every_w
     folder.chmod(0o555)
 
     targeted = agreement._cli(root, "status", "p/k", "--json")
-    predicted = agreement._prediction(root, extra=_KEEP_GOING)
+    predicted = agreement._prediction(root, extra=_KEEP_GOING, surfaces=_surfaces(request))
     ran = agreement._run(root, extra=_KEEP_GOING)
 
     agreement.assert_agree(predicted, ran)

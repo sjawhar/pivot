@@ -4,18 +4,20 @@ where its state directory goes (``state_dir.start_refusal``): it uses the direct
 with ``pivot repro``'s one error line where the run refuses before any stage.
 
 Each case is one state of ``core.state_dir``, measured by ``pivot repro`` on the same project.
-Every surface is held to it: ``pivot run``, the leave-out run, ``pivot status`` (text and JSON),
+The surfaces held to it: ``pivot run``, the leave-out run, ``pivot status`` (text and JSON),
 each ``--dry-run`` and ``--explain`` of ``repro`` and ``run``, the leave-out dry run,
 ``pivot commit``, ``pivot verify``, ``pivot.api.stage_decisions`` and the RPC ``explain``.
 
 Two tests run a covering set of their cases in the normal test job: the database that this user
 cannot write, each of its forms with a part of the surfaces (``_DATABASE_FULL``), and the mapped
-stage, each state on a fresh or a seeded project (``_MAPPED_FULL``). ``PIVOT_DIFFERENTIAL_SEEDS=N``
-runs, beside the fixed cases, cases 0 to N-1 of the full grid (``_FULL``, both tests' grids in
-turn), and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1. A value that is neither fails the run.
-Every module a test file imports reads the one variable, so each module takes the part of the
-range inside its own grid, and only the coverage test of the module being run fails on a range
-that is empty or reaches past its grid.
+stage, each state on a fresh or a seeded project (``_MAPPED_FULL``). The tests of the states the
+run refuses and of the states it uses run each case on a part of their surfaces (``_PARTS``),
+which hold between them each surface of those tests. ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs, beside
+the fixed cases, cases 0 to N-1 of the full grid (``_FULL``: both tests' grids in turn, then each
+parted case on every surface), and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1. A value that
+is neither fails the run. Every module a test file imports reads the one variable, so each
+module takes the part of the range inside its own grid, and only the coverage test of the module
+being run fails on a range that is empty or reaches past its grid.
 """
 
 from __future__ import annotations
@@ -198,14 +200,14 @@ async def _one_shot_explained(
 
 
 def _assert_each_command_refuses(
-    root: pathlib.Path, error: str
+    root: pathlib.Path, error: str, surfaces: tuple[str, ...]
 ) -> list[subprocess.CompletedProcess[str]]:
-    """Each command of ``_COMMANDS`` exits 1 with ``error`` as its one error line and starts no
-    stage, and commit records none; each command's output."""
+    """Each command of ``surfaces`` (of ``_COMMANDS``) exits 1 with ``error`` as its one error
+    line and starts no stage, and commit records none; each command's output."""
     locks = agreement._lock_files(root)
     shown = list[subprocess.CompletedProcess[str]]()
-    for surface, args in _COMMANDS.items():
-        proc = agreement._cli(root, *args)
+    for surface in surfaces:
+        proc = agreement._cli(root, *_COMMANDS[surface])
         assert (proc.returncode, _errors(proc), _started(proc)) == (1, [error], []), (
             surface,
             proc.stdout + proc.stderr,
@@ -271,14 +273,65 @@ _MAPPED_FIXED = frozenset(
     }
 )
 
-_FULL = [*_DATABASE_FULL, *_MAPPED_FULL]
+_REFUSES = "test_each_surface_refuses_with_the_run_s_line_where_the_run_refuses"
+_USES = "test_each_surface_uses_the_directory_the_run_uses"
+
+# The surfaces each case reads in the normal test job, by its node name: of ``_COMMANDS`` for
+# the cases where the run refuses, and for those where it starts, of ``_USED``
+_PARTS: dict[str, tuple[str, ...]] = {
+    f"{_REFUSES}[nul-byte]": ("run", "status", "commit"),
+    f"{_REFUSES}[dangling-link]": ("leave_out_run", "explain"),
+    f"{_REFUSES}[file-in-place]": ("status_json", "dry_run", "verify"),
+    f"{_REFUSES}[cannot-be-created]": ("dry_run_text", "leave_out"),
+    "test_each_surface_fails_with_the_run_s_line_where_the_config_cannot_be_read": (
+        "run_dry_run",
+        "run_explain",
+    ),
+    f"{_USES}[empty-value]": (
+        "run:explain_text",
+        "run:dry_run",
+        "run:dry_run_text",
+        "status",
+        "verify",
+    ),
+    f"{_USES}[without-lock-directory]": (
+        *(f"repro:{surface}" for surface in agreement._COMMAND_SURFACES),
+        "commit",
+    ),
+}
+
+# Each surface of the cases where the run starts: each command surface of
+# ``agreement._prediction`` in `repro` mode and those of `run` mode, by mode, then
+# `pivot status`, `pivot verify` and `pivot commit`
+_USED = (
+    *(f"repro:{surface}" for surface in agreement._COMMAND_SURFACES),
+    "run:explain_text",
+    "run:dry_run",
+    "run:dry_run_text",
+    "status",
+    "verify",
+    "commit",
+)
+
+_FULL: list[ParameterSet | str] = [*_DATABASE_FULL, *_MAPPED_FULL, *_PARTS]
+
+# The parted cases of the range PIVOT_DIFFERENTIAL_SEEDS names, which read every surface
+_SEEDED = helpers.seeded_cases(_FULL, [])
+
+
+def _surfaces(request: pytest.FixtureRequest, every: tuple[str, ...]) -> tuple[str, ...]:
+    """The surfaces of ``every`` the parted case of ``request`` reads: each one where the range
+    ``PIVOT_DIFFERENTIAL_SEEDS`` names takes it, else its part (``_PARTS``)."""
+    case = request.node.name
+    return every if case in _SEEDED else _PARTS[case]
 
 
 def _cases(grid: list[ParameterSet], fixed: frozenset[str]) -> list[ParameterSet]:
     """The cases of ``grid``, one test's part of the full grid ``_FULL``, that
     ``helpers.seeded_cases`` takes: those whose ids ``fixed`` names, or those among the cases of
     the full grid in the range ``PIVOT_DIFFERENTIAL_SEEDS`` names."""
-    taken = {id(case) for case in helpers.seeded_cases(_FULL, [c for c in grid if c.id in fixed])}
+    fixed_cases: list[ParameterSet | str] = [c for c in grid if c.id in fixed]
+    taken = {id(case) for case in helpers.seeded_cases(_FULL, fixed_cases)}
     return [case for case in grid if id(case) in taken]
 
 
@@ -292,12 +345,15 @@ def _cases(grid: list[ParameterSet], fixed: frozenset[str]) -> list[ParameterSet
     ],
 )
 def test_each_surface_refuses_with_the_run_s_line_where_the_run_refuses(
-    tmp_path: pathlib.Path, seeds: agreement._Seeds, state: Callable[[pathlib.Path], None]
+    tmp_path: pathlib.Path,
+    seeds: agreement._Seeds,
+    request: pytest.FixtureRequest,
+    state: Callable[[pathlib.Path], None],
 ) -> None:
     """The run refuses before any stage, naming `core.state_dir` and why, in one line and with
-    no warning that `.pivot` is used: every command refuses in just that way, `stage_decisions`
-    and the RPC name every stage cannot_run with it and no run key, and commit records no stage,
-    though test/a's params changed."""
+    no warning that `.pivot` is used: each command the test reads refuses in just that way,
+    `stage_decisions` and the RPC name every stage cannot_run with it and no run key, and commit
+    records no stage, though test/a's params changed."""
     root, _ = seeds.copy(tmp_path, "chain")
     agreement._params(root, {"test/a": {"value": "b"}})
     state(root)
@@ -306,7 +362,8 @@ def test_each_surface_refuses_with_the_run_s_line_where_the_run_refuses(
 
     (error,) = _errors(ran)
     assert error.startswith("Error: core.state_dir "), error
-    for proc in [ran, *_assert_each_command_refuses(root, error)]:
+    refusing = _assert_each_command_refuses(root, error, _surfaces(request, tuple(_COMMANDS)))
+    for proc in [ran, *refusing]:
         assert "Pivot uses the default .pivot." not in proc.stderr, proc.args
     refused = ("cannot_run", None, list[str](), error.removeprefix("Error: "))
     rows = agreement._api_rows(root)
@@ -400,10 +457,15 @@ def test_state_dir_fixed_cases_cover_every_form_state_surface_and_project() -> N
     """The fixed cases are cases of the full grid. Between them, the database tests hold each
     form and each part of the surfaces, whose parts hold every command that takes the run's
     refusal at the database; the mapped-stage tests hold each state, and a project never run and
-    one a run filled. A set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid."""
+    one a run filled. The parts (``_PARTS``) name cases of this module: those of the states the
+    run refuses hold between them every command of ``_COMMANDS``, and those of the states it
+    starts in every surface of ``_USED``, a `--dry-run` text in `repro` mode with the two
+    surfaces it reads. A set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid."""
     database = [case for case in _DATABASE_FULL if case.id in _DATABASE_FIXED]
     mapped = [case for case in _MAPPED_FULL if case.id in _MAPPED_FIXED]
     outside = helpers.seeded_range_outside(_FULL)
+    used = {case: part for case, part in _PARTS.items() if case.startswith(f"{_USES}[")}
+    refusing = {case: part for case, part in _PARTS.items() if case not in used}
 
     assert {case.id for case in database} == _DATABASE_FIXED
     assert {case.id for case in mapped} == _MAPPED_FIXED
@@ -414,6 +476,12 @@ def test_state_dir_fixed_cases_cover_every_form_state_surface_and_project() -> N
     ) == sorted(_REFUSING_AT_THE_DATABASE)
     assert {case.values[0] for case in mapped} == {case.values[0] for case in _MAPPED_FULL}
     assert {case.values[1] for case in mapped} == {case.values[1] for case in _MAPPED_FULL}
+    for case, part in _PARTS.items():
+        assert part and set(part) <= set(_USED if case in used else _COMMANDS), case
+        assert case.startswith("test_") and case.partition("[")[0] in globals(), case
+        assert "repro:dry_run_text" not in part or {"repro:status", "repro:dry_run"} <= set(part)
+    assert {surface for part in refusing.values() for surface in part} == set(_COMMANDS)
+    assert {surface for part in used.values() for surface in part} == set(_USED)
     assert outside is None, outside
 
 
@@ -496,6 +564,38 @@ def test_a_library_load_warns_with_the_run_s_refusal(
     assert told == [error.removeprefix("Error: ")], caplog.messages
 
 
+# The modes of the cases where the run starts: the targets and the `run` mode of each
+_MODES: dict[str, tuple[tuple[str, ...], bool]] = {
+    "repro": ((), False),
+    "run": (tuple(_STAGES), True),
+}
+
+
+def _by_mode(surfaces: tuple[str, ...]) -> dict[str, list[str]]:
+    """The command surfaces of ``agreement._prediction`` in ``surfaces`` (of ``_USED``), by each
+    mode of ``_MODES`` that holds one."""
+    taken = {
+        mode: [
+            surface.removeprefix(f"{mode}:")
+            for surface in surfaces
+            if surface.startswith(f"{mode}:")
+        ]
+        for mode in _MODES
+    }
+    return {mode: part for mode, part in taken.items() if part}
+
+
+def _assert_each_command_serves(root: pathlib.Path, commands: list[str]) -> None:
+    """Each command of ``commands`` (`pivot status`, `pivot verify`, `pivot commit`) exits 0,
+    commit with nothing to commit and every lock as it was."""
+    locks = agreement._lock_files(root)
+    for command in commands:
+        proc = agreement._cli(root, command)
+        helpers.ok(proc)
+        assert command != "commit" or "Nothing to commit" in proc.stdout, proc.stdout
+    assert agreement._lock_files(root) == locks
+
+
 @pytest.mark.parametrize(
     "state",
     [
@@ -504,42 +604,42 @@ def test_a_library_load_warns_with_the_run_s_refusal(
     ],
 )
 def test_each_surface_uses_the_directory_the_run_uses(
-    tmp_path: pathlib.Path, seeds: agreement._Seeds, state: Callable[[pathlib.Path], None]
+    tmp_path: pathlib.Path,
+    seeds: agreement._Seeds,
+    request: pytest.FixtureRequest,
+    state: Callable[[pathlib.Path], None],
 ) -> None:
     """The run starts, reading the locks the seed wrote in `.pivot`, and skips every stage:
-    every prediction names what that run does, in `repro` and `run` modes, status shows it,
-    verify passes and commit has nothing to commit."""
+    each prediction the test reads names what that run does, in `repro` or `run` mode, and of
+    the commands it reads, status shows it, verify passes and commit has nothing to commit."""
     root, _ = seeds.copy(tmp_path, "chain")
     state(root)
+    surfaces = _surfaces(request, _USED)
 
-    for targets, run_mode in (((), False), (_STAGES, True)):
-        predicted = agreement._prediction(root, targets=targets, run_mode=run_mode)
+    for mode, part in _by_mode(surfaces).items():
+        targets, run_mode = _MODES[mode]
+        predicted = agreement._prediction(root, targets=targets, run_mode=run_mode, surfaces=part)
         ran = agreement._run(root, targets=targets, run_mode=run_mode)
         agreement.assert_agree(predicted, ran)
         assert {seen.outcome for seen in ran.values()} == {"skip"}, ran
-    helpers.ok(agreement._cli(root, "status"))
-    helpers.ok(agreement._cli(root, "verify"))
-    locks = agreement._lock_files(root)
-    committed = agreement._cli(root, "commit")
-    helpers.ok(committed)
-    assert "Nothing to commit" in committed.stdout, committed.stdout
-    assert agreement._lock_files(root) == locks
+    _assert_each_command_serves(root, [surface for surface in surfaces if ":" not in surface])
 
 
 @_AS_ROOT
 def test_each_surface_fails_with_the_run_s_line_where_the_config_cannot_be_read(
-    tmp_path: pathlib.Path, seeds: agreement._Seeds
+    tmp_path: pathlib.Path, seeds: agreement._Seeds, request: pytest.FixtureRequest
 ) -> None:
     """`.pivot/config.yaml` cannot be read: the run fails before any stage in one error line,
-    every command fails with that line, and `stage_decisions` names every stage cannot_run with
-    it and no run key; so does the RPC `explain` of a one-shot run across every pipeline that
-    keeps going, asked once that run took the config and the config was then made unreadable."""
+    each command the test reads fails with that line, and `stage_decisions` names every stage
+    cannot_run with it and no run key; so does the RPC `explain` of a one-shot run across every
+    pipeline that keeps going, asked once that run took the config and the config was then made
+    unreadable."""
     root, _ = seeds.copy(tmp_path, "chain")
     _unreadable_config(root)
 
     (error,) = _errors(_refused_by_the_run(root))
 
-    _assert_each_command_refuses(root, error)
+    _assert_each_command_refuses(root, error, _surfaces(request, tuple(_COMMANDS)))
     refused = ("cannot_run", None, list[str](), error.removeprefix("Error: "))
     try:
         rows = agreement._api_rows(root)

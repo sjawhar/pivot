@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 import pytest
 import yaml
 
-from pivot import decision_inputs, exceptions, project, skip, yaml_config
+from pivot import decision_inputs, exceptions, explain, project, skip, yaml_config
 from pivot import state_dir as state_dir_mod
 from pivot.storage import cache, listing, lock, store, workspace
 from pivot.types import (
@@ -1532,6 +1532,7 @@ def _helper_decided(root: Path, state_dir: Path, view: state_dir_mod.View) -> tu
     decided = step.decide(
         stage,
         lambda: None,
+        tracked=explain.UNTRACKED,
         published=published,
         foresee=lock.ForeseenStores(published, view)
         if isinstance(view, workspace.Foreseen)

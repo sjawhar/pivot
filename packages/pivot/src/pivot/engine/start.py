@@ -372,21 +372,19 @@ def decision_plan(
 def _with_old_instances(planning: _Planning) -> Start:
     """The plan ``planning``'s steps made, with the instances its stages keep from when they
     were mapped (``Start.old_instances``): none where a step ended the start, the plan refuses
-    or the run removes nothing (``Start.removes``)."""
+    or the run removes nothing (``Start.removes``). The scan reads with the start's foresight,
+    so the stores it keeps reach the walks through the plan (``Start.foresight``)."""
     if planning.ended or planning.refusal is not None or not planning.removes:
         return planning.planned()
-    # Made before the plan's snapshot, so the stores the scan keeps reach the walks through it
-    foresee = planning.foreseen()
     state_dir, cache = planning.located()
-    return planning.planned()._replace(
-        old_instances=orphans.old_instances(
-            {name: planning.all_stages[name] for name in planning.stage_order},
-            {*planning.pipeline.list_stages(), *planning.templates},
-            default_state_dir=state_dir,
-            cache_dir=cache / "files",
-            foresee=foresee,
-        )
+    old_instances = orphans.old_instances(
+        {name: planning.all_stages[name] for name in planning.stage_order},
+        {*planning.pipeline.list_stages(), *planning.templates},
+        default_state_dir=state_dir,
+        cache_dir=cache / "files",
+        foresee=planning.foreseen(),
     )
+    return planning.planned()._replace(old_instances=old_instances)
 
 
 @dataclasses.dataclass(slots=True)
@@ -518,6 +516,19 @@ class _Planning:
             self.project_root,
             config.get_checkout_mode_order(),
         )
+
+    def tracked_published(self) -> cache.Published:
+        """The configured cache, which the tracked files' restore links from, as the run's reads
+        before that restore leave it: the start's foresight's model of it (``foreseen``) in a
+        prediction whose start's cache is that one; else that cache as it stands, where the
+        run's reads have stored what they store, or, given another cache (a library caller's, as
+        ``tracked_links_refused`` says), store nothing."""
+        _, cache_dir = self.located()
+        configured = config.locate_cache_dir()
+        foresee = self.foreseen()
+        if cache_dir != configured or foresee is None:
+            return cache.Published(configured / "files")
+        return foresee.published
 
     def planned(self) -> Start:
         """The plan the steps taken so far made."""
@@ -684,9 +695,7 @@ def _tracked_files(planning: _Planning) -> None:
                     outputs=planning.outputs if refuses else {},
                     warn=planning.warn,
                     links_refused=planning.tracked_links_refused(),
-                    published=cache.Published(cache_dir / "files")
-                    if foresee is None
-                    else foresee.published,
+                    published=planning.tracked_published(),
                 )
             except (exceptions.PivotError, OSError) as refusal:
                 if refuses:

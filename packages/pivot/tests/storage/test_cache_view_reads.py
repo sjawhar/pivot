@@ -11,6 +11,7 @@ import pytest
 import xxhash
 
 from pivot import exceptions, loaders, types
+from pivot.executor import tracked_restore
 from pivot.storage import cache, listing, ownership, store, workspace
 from tests import helpers
 
@@ -388,6 +389,89 @@ def test_a_directory_restores_removal_of_a_stale_temporary_is_in_the_view_a_late
     assert sorted(os.listdir(data)) == ["S", "kept.txt"]
 
 
+def test_a_directory_restore_into_a_parent_an_earlier_restore_makes_finds_no_leftover(
+    tmp_path: pathlib.Path,
+) -> None:
+    """data does not exist; the run first restores the file data/other.txt, which makes data,
+    then the directory data/out into it. A directory an earlier restore makes holds no killed
+    restore's temporary, so the second restore clears nothing and restores. The prediction,
+    whose view records the first restore, reads no data on the disk and foresees the second
+    restore's entry, as the run writes it."""
+    cache_dir = tmp_path / ".pivot" / "cache" / "files"
+    state_dir = tmp_path / ".pivot"
+    other_record = _helper_stored(tmp_path, cache_dir, "other\n")
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "a.txt").write_text("a")
+    record = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
+    assert types.is_dir_hash(record)
+    members = listing.read(None, record, cache_dir, view=workspace.DISK)
+    other = tmp_path / "data" / "other.txt"
+    path = tmp_path / "data" / "out"
+    modes = [cache.CheckoutMode.COPY]
+    view = workspace.Foreseen.empty()
+    view.restore(other, workspace.Restored(other_record, None, size=len("other\n")))
+
+    predicted = cache.restore_problem(
+        path,
+        record,
+        cache_dir,
+        cache.ForeseenRestores({}, view, state_dir),
+        published=cache.Published(cache_dir),
+        members=members,
+        checkout_modes=modes,
+    )
+    first = cache.restore_from_cache(
+        other, other_record, cache_dir, checkout_modes=modes, state_dir=state_dir
+    )
+    second = cache.restore_from_cache(
+        path, record, cache_dir, checkout_modes=modes, state_dir=state_dir, members=members
+    )
+
+    assert isinstance(predicted, workspace.Restored), predicted
+    assert (first, second) == (True, True)
+    assert sorted(os.listdir(path.parent)) == ["other.txt", "out"]
+
+
+def test_a_link_to_an_object_a_download_publishes_hashes_from_its_listing_past_a_restores_link(
+    tmp_path: pathlib.Path,
+) -> None:
+    """dir/a.txt links to object O, which the cache lacks and the run's download publishes; an
+    earlier restore of the run checks other.txt out as a symlink to O too. The run hashes dir
+    once the download ran: a.txt is O's file. The prediction, whose view records the earlier
+    restore's link, sizes a.txt from the listing it reads, as it does with no such restore,
+    and reads no O on the disk."""
+    files = tmp_path / "cache" / "files"
+    source = tmp_path / "source.txt"
+    source.write_bytes(b"a\n")
+    record = cache.save_to_cache(source, files, checkout_mode=cache.CheckoutMode.COPY)
+    assert not types.is_dir_hash(record)
+    target = cache.get_cache_path(pathlib.Path(os.path.realpath(files)), record["hash"])
+    (tmp_path / "dir").mkdir()
+    (tmp_path / "dir" / "a.txt").symlink_to(target)
+    shutil.rmtree(files)
+    files.mkdir()
+    member = types.DirManifestEntry(relpath="a.txt", hash=record["hash"], size=2, isexec=False)
+    listed = listing.DirListing(files=[member], empty_dirs=[])
+    published = cache.Published(files)
+    published.add_row([record["hash"]], {"0123456789abcdef": listed})
+    view = workspace.Foreseen.empty()
+    view.restore(
+        tmp_path / "other.txt",
+        workspace.Restored(record, None, size=2, symlinks=(("", target),)),
+    )
+
+    predicted = cache.hash_directory(
+        tmp_path / "dir", cache_dir=files, published=published, view=view
+    )
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"a\n")
+    target.chmod(0o444)
+    ran = cache.hash_directory(tmp_path / "dir", cache_dir=files, view=workspace.DISK)
+
+    assert predicted["listing"] == ran["listing"] == listed
+
+
 def test_a_file_restores_clear_of_a_killed_restores_leftover_is_in_the_view_a_later_hash_reads(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -429,34 +513,57 @@ def test_a_file_restores_clear_of_a_killed_restores_leftover_is_in_the_view_a_la
     assert sorted(os.listdir(data)) == ["kept.txt", "t.csv"]
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a directory it lacks the read bit of")
 @pytest.mark.parametrize("present", [False, True], ids=["restored-owner", "present-owner"])
-def test_a_predictive_sweep_reads_the_copy_restored_target_of_its_prefix_lock(
-    tmp_path: pathlib.Path, present: bool
+@pytest.mark.parametrize("prefix_mode", [0o755, 0o300], ids=["readable", "unreadable"])
+@pytest.mark.parametrize(
+    "mode",
+    [cache.CheckoutMode.COPY, cache.CheckoutMode.HARDLINK, cache.CheckoutMode.SYMLINK],
+    ids=["copy", "hardlink", "symlink"],
+)
+def test_a_predictive_sweep_reads_the_restored_target_of_its_prefix_lock(
+    tmp_path: pathlib.Path, mode: cache.CheckoutMode, prefix_mode: int, present: bool
 ) -> None:
-    """A prefix lock links to a COPY-restored file, so staging reads the restored target rather
-    than opening the missing pre-restore disk path; an owner already on disk behaves alike."""
+    """A prefix lock links to the tracked file data/lock-owner, which the run restores from a
+    fresh cache object with ``mode`` before it stages a download in that prefix, which holds a
+    killed pivot's temporary. The owner keeps the time its restore leaves, the object's (a copy
+    or a hard link keeps it, a symlink names the object), so the lock records a sweep under an
+    hour old: the run neither sweeps nor reads the prefix, and keeps the temporary, readable
+    prefix or not. The prediction, made before the restore writes anything, does the same and
+    opens nothing the restore writes; an owner already on disk behaves alike."""
     cache_dir = tmp_path / ".pivot" / "cache" / "files"
     content = b"lock owner\n"
     record = _helper_stored(tmp_path, cache_dir, content.decode())
     owner = tmp_path / "data" / "lock-owner"
     owner.parent.mkdir()
-    modes = [cache.CheckoutMode.COPY]
+    modes = [mode]
     if present:
         assert cache.restore_from_cache(owner, record, cache_dir, checkout_modes=modes)
-        os.utime(owner, (0, 0))
     target = cache.get_cache_path(cache_dir, "ab0123456789abcd")
     target.parent.mkdir(exist_ok=True)
     lock_path = target.parent / cache.PREFIX_LOCK
     lock_path.symlink_to(owner)
+    killed = target.parent / ".pivot_tmp_killed"
+    killed.write_bytes(b"half a download")
+    target.parent.chmod(prefix_mode)
     view = workspace.Foreseen.empty()
-    view.restore(owner, workspace.Restored(record, None, size=len(content)))
+    restored = tracked_restore.foresee_restore(
+        owner,
+        record,
+        None,
+        cache_dir,
+        modes,
+        foreseen=cache.ForeseenRestores({}, view, tmp_path / ".pivot"),
+        published=cache.Published(cache_dir),
+        project_root=tmp_path,
+    )
 
     predicted = cache.staging_problem(target, view)
 
+    assert isinstance(restored, workspace.Restored), restored
     assert owner.exists() is present, "the prediction materialized the restored owner"
+    assert (predicted, view.removed(killed)) == (None, False)
     assert cache.restore_from_cache(owner, record, cache_dir, checkout_modes=modes)
-    os.utime(owner, (0, 0))
-    materialized = cache.staging_problem(target, workspace.Foreseen.empty())
     before = (owner.read_bytes(), owner.stat().st_mode, owner.stat().st_ino)
     with cache.staged_cache_file(target) as staged:
         staged.write_bytes(b"downloaded bytes")
@@ -465,4 +572,56 @@ def test_a_predictive_sweep_reads_the_copy_restored_target_of_its_prefix_lock(
     assert (owner.read_bytes(), owner.stat().st_mode, owner.stat().st_ino) == before
     assert owner.read_bytes() == content
     assert os.readlink(lock_path) == str(owner)
-    assert (predicted, materialized) == (None, None), (predicted, materialized)
+    assert killed.exists(), "the run kept the temporary"
+
+
+def test_a_predictive_sweep_opens_no_lock_through_a_tree_a_restore_links(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The prefix lock is a link to ../../../../data/d/lock, and the run restores the tracked
+    directory data/d with SYMLINK as a link to the cache's whole tree, which holds lock, a file
+    two hours old. The run opens the lock through that link and sweeps, removing a killed
+    pivot's temporary. The prediction, made before data/d exists, finds the lock's open passing
+    the restore's link, so it opens nothing on the disk, and sweeps alike."""
+    cache_dir = tmp_path / ".pivot" / "cache" / "files"
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "lock").write_text("lock\n")
+    record = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.SYMLINK)
+    assert types.is_dir_hash(record)
+    members = listing.read(None, record, cache_dir, view=workspace.DISK)
+    old = time.time() - 2 * 3600
+    os.utime(cache.tree_path(cache_dir, record["hash"]) / "lock", (old, old))
+    directory = tmp_path / "data" / "d"
+    directory.parent.mkdir()
+    target = cache.get_cache_path(cache_dir, "ab0123456789abcd")
+    target.parent.mkdir(exist_ok=True)
+    lock_path = target.parent / cache.PREFIX_LOCK
+    lock_path.symlink_to("../../../../data/d/lock")
+    killed = target.parent / ".pivot_tmp_killed"
+    killed.write_bytes(b"half a download")
+    modes = [cache.CheckoutMode.SYMLINK]
+    view = workspace.Foreseen.empty()
+    restored = tracked_restore.foresee_restore(
+        directory,
+        record,
+        members,
+        cache_dir,
+        modes,
+        foreseen=cache.ForeseenRestores({}, view, tmp_path / ".pivot"),
+        published=cache.Published(cache_dir),
+        project_root=tmp_path,
+    )
+
+    predicted = cache.staging_problem(target, view)
+
+    assert isinstance(restored, workspace.Restored), restored
+    assert [name for name, _ in restored.symlinks] == [""]
+    assert (predicted, view.removed(killed)) == (None, True)
+    assert cache.restore_from_cache(
+        directory, record, cache_dir, members=members, checkout_modes=modes
+    )
+    assert directory.is_symlink()
+    with cache.staged_cache_file(target):
+        pass
+    assert not killed.exists(), "the run swept the temporary"

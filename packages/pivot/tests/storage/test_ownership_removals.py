@@ -9,7 +9,7 @@ from pivot import compose, exceptions
 from pivot import state_dir as state_dir_mod
 from pivot.storage import cache, listing, lock, ownership, workspace
 from pivot.storage import store as store_mod
-from pivot.types import DirHash, DirManifestEntry, is_dir_hash
+from pivot.types import DirHash, DirManifestEntry, FileHash, is_dir_hash
 
 if TYPE_CHECKING:
     import pathlib
@@ -470,7 +470,7 @@ _CONTROL_REFUSED = (
 )
 
 
-def _helper_git_restored_inside(root: pathlib.Path) -> state_dir_mod.View:
+def _helper_git_restored_inside(root: pathlib.Path) -> workspace.Foreseen:
     """An earlier restore of the run writes data/inner from a listing holding .git/x."""
     view = workspace.Foreseen.empty()
     view.restore(
@@ -486,6 +486,17 @@ def _helper_git_restored_inside(root: pathlib.Path) -> state_dir_mod.View:
                 empty_dirs=[],
             ),
         ),
+    )
+    return view
+
+
+def _helper_git_restored_then_overwritten(root: pathlib.Path) -> state_dir_mod.View:
+    """An earlier restore writes data/inner from a listing holding .git/x, and a later one
+    writes the file data/inner/.git over that directory."""
+    view = _helper_git_restored_inside(root)
+    view.restore(
+        root / "data" / "inner" / ".git",
+        workspace.Restored(FileHash(hash="0011223344556677", isexec=False), None, size=1),
     )
     return view
 
@@ -509,6 +520,7 @@ def _helper_git_on_the_disk(root: pathlib.Path) -> state_dir_mod.View:
     [
         pytest.param(_helper_git_restored_inside, _CONTROL_REFUSED, id="restored-inside"),
         pytest.param(_helper_git_removed, None, id="removed-first"),
+        pytest.param(_helper_git_restored_then_overwritten, None, id="overwritten-by-a-file"),
         pytest.param(_helper_git_on_the_disk, _CONTROL_REFUSED, id="on-the-disk"),
     ],
 )
@@ -528,3 +540,85 @@ def test_a_tracked_restore_over_a_control_directory_is_refused_where_the_run_fin
     )
 
     assert (None if refusal is None else str(refusal)) == refused
+
+
+def _helper_link_to_a_restored_directory(root: pathlib.Path) -> state_dir_mod.View:
+    """data/d is missing, and an earlier restore of the run writes it as a directory."""
+    view = workspace.Foreseen.empty()
+    view.restore(
+        root / "data" / "d",
+        workspace.Restored(
+            DirHash(hash="0123456789abcdef", size=1, nfiles=1),
+            listing.DirListing(
+                files=[
+                    DirManifestEntry(relpath="a.txt", hash="fedcba9876543210", size=1, isexec=False)
+                ],
+                empty_dirs=[],
+            ),
+        ),
+    )
+    return view
+
+
+def _helper_link_to_a_directory_on_the_disk(root: pathlib.Path) -> state_dir_mod.View:
+    """data/d is a directory on the disk, which the run reads."""
+    (root / "data" / "d").mkdir()
+    return workspace.DISK
+
+
+def _helper_link_to_nothing(root: pathlib.Path) -> state_dir_mod.View:
+    """data/d is missing on the disk, which the run reads."""
+    del root
+    return workspace.DISK
+
+
+@pytest.mark.parametrize(
+    ("view_of", "overlapping"),
+    [
+        pytest.param(_helper_link_to_a_restored_directory, [], id="restored-directory"),
+        pytest.param(_helper_link_to_a_directory_on_the_disk, [], id="directory-on-the-disk"),
+        pytest.param(_helper_link_to_nothing, ["out/x.pvt"], id="dangling"),
+    ],
+)
+def test_a_pvt_named_link_to_a_directory_is_no_sidecar_as_the_run_walks_it(
+    tmp_path: pathlib.Path,
+    view_of: Callable[[pathlib.Path], state_dir_mod.View],
+    overlapping: list[str],
+) -> None:
+    """out/x.pvt is a link to data/d. The run's walk of out, as its earlier writes leave data/d,
+    lists the link as a directory where data/d is one, a restored one included, and enters
+    none, so it is no sidecar the replacement of out removes; where data/d is missing the link
+    is a file name, a sidecar that does not parse."""
+    (tmp_path / "data").mkdir()
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "x.pvt").symlink_to("../data/d", target_is_directory=True)
+    view = view_of(tmp_path)
+
+    overlaps = ownership.find_output_overlaps(
+        tmp_path,
+        [ownership.stage_output(tmp_path / "out", "p/S")],
+        published=cache.Published(tmp_path / "cache"),
+        view=view,
+    )
+
+    assert [
+        ownership.overlap_path(overlap).relative_to(tmp_path).as_posix() for overlap in overlaps
+    ] == overlapping
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root searches a directory it lacks the bit of")
+@pytest.mark.parametrize("foreseen", [False, True], ids=["disk", "foreseen"])
+def test_a_tracked_path_in_an_unsearchable_directory_meets_the_runs_permission_error(
+    tmp_path: pathlib.Path, foreseen: bool
+) -> None:
+    """A tracked restore of locked/data, where this user cannot search locked, meets the
+    PermissionError the run's ``Path.is_dir`` raises asking whether the path is a directory to
+    search for control paths, through the disk and through a prediction's view alike."""
+    (tmp_path / "locked" / "data").mkdir(parents=True)
+    (tmp_path / "locked").chmod(0o600)
+    view = workspace.Foreseen.empty() if foreseen else workspace.DISK
+
+    with pytest.raises(PermissionError):
+        ownership.control_path_refusal(
+            tmp_path, [ownership.tracked_restore(tmp_path / "locked" / "data")], view
+        )

@@ -1198,19 +1198,46 @@ def test_explain_of_a_mapped_stage_over_one_that_waits_waits_on_it(
         assert explanation["will_run"] is True, explanation
 
 
-def _helper_dropped_key(root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """The mapped pipeline at ``root`` run over the files a, b and x, then `p/_helper_plan` run
-    alone over a and b, which expands nothing: `p/_helper_cut@x` keeps its lock and output, and
-    its key left the producer's listing. The output of `p/_helper_cut@x`."""
-    monkeypatch.chdir(root)
-    (root / ".git").mkdir(exist_ok=True)
+@pytest.fixture(scope="module")
+def projects(tmp_path_factory: pytest.TempPathFactory) -> helpers.SharedProjects:
+    return helpers.SharedProjects(tmp_path_factory, "agent-rpc-projects")
+
+
+def _helper_build_dropped_key(root: Path, *, looked: bool) -> None:
+    """A new project at ``root``: the mapped pipeline run over the files a, b and x, then
+    `p/_helper_plan` run alone over a and b, which expands nothing, so `p/_helper_cut@x` keeps its
+    lock and output, and its key left the producer's listing; where ``looked``, then
+    `p/_helper_look` run, each instance reading that output (``_helper_looking_pipeline``)."""
+    for name in (".pivot", ".git"):
+        (root / name).mkdir()
     raw = root / "data" / "raw"
     raw.mkdir(parents=True)
     (raw / "plan.yaml").write_text("a: 1\nb: 2\nx: 3\n")
-    executor.run(pipeline=_helper_mapped_pipeline(root))
+    with api.project_scope(root), contextlib.chdir(root):
+        executor.run(pipeline=_helper_mapped_pipeline(root))
+        (raw / "plan.yaml").write_text("a: 1\nb: 2\n")
+        executor.run(stages=["p/_helper_plan"], pipeline=_helper_mapped_pipeline(root))
+        if looked:
+            (orphan,) = root.glob("data/p/_helper_cut@x.*")
+            seen = orphan.relative_to(root).as_posix()
+            executor.run(stages=["p/_helper_look"], pipeline=_helper_looking_pipeline(root, seen))
+
+
+def _helper_dropped_key(
+    projects: helpers.SharedProjects,
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    looked: bool = False,
+) -> Path:
+    """A copy at ``root``, the test's project (``set_project_root``), of the project
+    ``_helper_build_dropped_key`` makes, built once a session. The output of `p/_helper_cut@x`."""
+    for name in (".pivot", ".git"):
+        (root / name).rmdir()
+    build = functools.partial(_helper_build_dropped_key, looked=looked)
+    projects.copy(f"dropped-key-looked-{looked}", build, root)
+    monkeypatch.chdir(root)
     (orphan,) = root.glob("data/p/_helper_cut@x.*")
-    (raw / "plan.yaml").write_text("a: 1\nb: 2\n")
-    executor.run(stages=["p/_helper_plan"], pipeline=_helper_mapped_pipeline(root))
     return orphan
 
 
@@ -1243,13 +1270,13 @@ def _helper_session_answers(make: Callable[[], Engine], stages: list[str]) -> li
 
 
 def test_explain_in_a_session_whose_instance_target_lost_its_key_fails_its_mapped_stage(
-    set_project_root: Path, monkeypatch: pytest.MonkeyPatch
+    projects: helpers.SharedProjects, set_project_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A session targets `p/_helper_cut@x`, whose key left `p/_helper_plan`'s listing. The
     session's run skips `p/_helper_plan` and fails `p/_helper_cut` alone, on the key no file
     has: `explain` of `p/_helper_plan` gives that run's outcome and run key, and `explain` of
     `p/_helper_cut`, and of `p/_helper_cut@x`, gives that run's failure, with its reason."""
-    _helper_dropped_key(set_project_root, monkeypatch)
+    _helper_dropped_key(projects, set_project_root, monkeypatch)
     targets = ["p/_helper_cut@x"]
 
     answers = _helper_session_answers(
@@ -1308,7 +1335,7 @@ def test_explain_in_a_session_targeting_an_instance_explains_its_mapped_stage_by
 
 
 def test_explain_in_a_session_whose_instance_target_lost_its_key_removes_none_of_its_orphans(
-    set_project_root: Path, monkeypatch: pytest.MonkeyPatch
+    projects: helpers.SharedProjects, set_project_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Key x left `p/_helper_plan`'s listing, and each instance of `p/_helper_look` reads
     `p/_helper_cut@x`'s output. A session that keeps going targets `p/_helper_cut@x` and
@@ -1317,11 +1344,8 @@ def test_explain_in_a_session_whose_instance_target_lost_its_key_removes_none_of
     `p/_helper_look@a` gives that run's outcome and run key, not those of a run that expands
     `p/_helper_cut` and removes the file first, `explain` of `p/_helper_cut` that run's
     failure, and the run leaves the file."""
-    orphan = _helper_dropped_key(set_project_root, monkeypatch)
+    orphan = _helper_dropped_key(projects, set_project_root, monkeypatch, looked=True)
     seen = orphan.relative_to(set_project_root).as_posix()
-    executor.run(
-        stages=["p/_helper_look"], pipeline=_helper_looking_pipeline(set_project_root, seen)
-    )
     targets = ["p/_helper_cut@x", "p/_helper_look@a"]
 
     reader, template = _helper_session_answers(
@@ -1344,13 +1368,13 @@ def test_explain_in_a_session_whose_instance_target_lost_its_key_removes_none_of
 
 
 def test_explain_in_a_session_that_commits_nothing_removes_no_orphan_a_later_stage_reads(
-    set_project_root: Path, monkeypatch: pytest.MonkeyPatch
+    projects: helpers.SharedProjects, set_project_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Key x left `p/_helper_plan`'s listing, and each instance of `p/_helper_look` reads
     `p/_helper_cut@x`'s output. A `--no-commit` session's run removes no instance, so the
     instance reads that file: `explain` of `p/_helper_look@a` gives the outcome that run gives
     it, and the run leaves the file."""
-    orphan = _helper_dropped_key(set_project_root, monkeypatch)
+    orphan = _helper_dropped_key(projects, set_project_root, monkeypatch)
     seen = orphan.relative_to(set_project_root).as_posix()
 
     (explanation,) = _helper_session_answers(
@@ -1371,18 +1395,15 @@ def test_explain_in_a_session_that_commits_nothing_removes_no_orphan_a_later_sta
 
 
 def test_explain_after_a_one_shot_run_predicts_that_runs_own_targets(
-    set_project_root: Path, monkeypatch: pytest.MonkeyPatch
+    projects: helpers.SharedProjects, set_project_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A one-shot run of `p/_helper_look@a`, as `pivot repro p/_helper_look@a --tui` serves the
     RPC, where the instance reads `p/_helper_cut@x`'s output and key x left
     `p/_helper_plan`'s listing: that run never expands `p/_helper_cut`, so it removes no
     instance and skips `p/_helper_look@a`. `explain` of it gives that run's outcome and run
     key, not those of a run of every stage, which removes the file first."""
-    orphan = _helper_dropped_key(set_project_root, monkeypatch)
+    orphan = _helper_dropped_key(projects, set_project_root, monkeypatch, looked=True)
     seen = orphan.relative_to(set_project_root).as_posix()
-    executor.run(
-        stages=["p/_helper_look"], pipeline=_helper_looking_pipeline(set_project_root, seen)
-    )
     records = list[dict[str, object]]()
 
     async def _run() -> object:

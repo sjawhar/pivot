@@ -356,8 +356,10 @@ class StageRegistry:
     def ensure_fingerprint(self, stage_name: str) -> dict[str, str]:
         """Ensure a stage fingerprint is computed and cached. Reuse requires current source, each
         function whose defaults the computation listed still having defaults of exactly the same
-        names, none included, and each default argument still matching its recorded value, source
-        literal or identity (`fingerprint.SourceEvidence.reusable`)."""
+        names, none included, each default argument still matching its recorded value, source
+        literal or identity, and each workspace read it made (a code file's resolution, a module
+        located by name, a source file's bytes) answering as it did on the disk now
+        (`fingerprint.SourceEvidence.reusable`), so a run's own writes since are seen."""
         info = self._stages[stage_name]
         if info["fingerprint"] is None or (
             "source_evidence" in info and not info["source_evidence"].reusable()
@@ -704,10 +706,11 @@ def refresh_fingerprint(
 def fingerprint_through(
     info: RegistryStageInfo, view: state_dir_mod.View
 ) -> tuple[ComputedFingerprint, fingerprint.SourceEvidence]:
-    """The fingerprint of the ``@no_fingerprint`` stage ``info`` registers, and the source
-    evidence it was computed from, as the run computes it at the stage's turn: its code files
-    read where ``view`` reads the workspace, each file an earlier restore writes taking the digest
-    the view records (``code_files.file_entries``). Kept in no cache: the registry's fingerprint
+    """The fingerprint of the stage ``info`` registers, and the source evidence it was computed
+    from, as the run computes it at the stage's turn: each workspace read of it made where
+    ``view`` reads the workspace (``fingerprint.stage_fingerprint_scope``), a ``@no_fingerprint``
+    stage's code files among them, each file an earlier restore writes taking the digest the
+    view records (``code_files.file_entries``). Kept in no cache: the registry's fingerprint
     stays the disk's (``StageRegistry.ensure_fingerprint``)."""
     (computed, _hashed), evidence = fingerprint.until_current(
         functools.partial(_fingerprint_through_view, info["name"], info, view=view)
@@ -734,8 +737,8 @@ def _fingerprint_through_view(
     use_manifest_cache: bool = True,
     view: state_dir_mod.View,
 ) -> tuple[ComputedFingerprint, dict[str, code_files.Hashed]]:
-    """`_fingerprint_and_hashed` with the stage's code files read through ``view``, at the caller's
-    depth or again at a fixed depth (`depth_bound`)."""
+    """`_fingerprint_and_hashed` with each workspace read of the stage's fingerprint made through
+    ``view``, at the caller's depth or again at a fixed depth (`depth_bound`)."""
     return depth_bound.first_at_caller_depth(
         functools.partial(
             _compute_stage_fingerprint,
@@ -759,7 +762,7 @@ def _compute_stage_fingerprint(
     (`fingerprint.fingerprinting_failed`)."""
     hashed = dict[str, code_files.Hashed]()
     try:
-        with fingerprint.stage_fingerprint_scope(stage_name) as scope:
+        with fingerprint.stage_fingerprint_scope(stage_name, view) as scope:
             no_fp = info["no_fingerprint"]
             if no_fp:
                 read = code_files.file_entries(

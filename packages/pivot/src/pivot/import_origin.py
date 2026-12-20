@@ -17,7 +17,9 @@ import types
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
+
+    type PathFinder = Callable[[str, list[str]], importlib.machinery.ModuleSpec | None]
 
 type Origin = tuple[str, ...]
 
@@ -57,15 +59,18 @@ def file_of_module(module: types.ModuleType) -> str | None:
     return filename if isinstance(filename, str) else None
 
 
-def of_spec(spec: importlib.machinery.ModuleSpec) -> Origin:
-    """The origin of a module an import would load from `spec`."""
+def of_spec(
+    spec: importlib.machinery.ModuleSpec, *, realpath: Callable[[str], str] = os.path.realpath
+) -> Origin:
+    """The origin of a module an import would load from `spec`, each path resolved by
+    `realpath` (where a caller reads the workspace)."""
     file = file_of_spec(spec)
     if file is not None:
-        return ("file", os.path.realpath(file))
+        return ("file", realpath(file))
     if (origin := _built_in_or_frozen(spec)) is not None:
         return origin
     if spec.submodule_search_locations is not None:
-        return _namespace(spec.submodule_search_locations)
+        return _namespace(spec.submodule_search_locations, realpath)
     return NO_FILE
 
 
@@ -101,16 +106,23 @@ def describe(origin: Origin) -> str:
             return "a module with no file"
 
 
-def find_spec(name: str, path: Sequence[str]) -> importlib.machinery.ModuleSpec | None:
+def find_spec(
+    name: str,
+    path: Sequence[str],
+    *,
+    path_finder: PathFinder = importlib.machinery.PathFinder.find_spec,
+) -> importlib.machinery.ModuleSpec | None:
     """The spec an import of `name` finds, with `path` as `sys.path`, without importing it or
     its packages: built-in and frozen modules first (no file shadows them), then each finder of
-    `sys.meta_path` in order, `PathFinder` searching `path`. A submodule is searched in its
-    package's spec's directories, as an import searches the package's `__path__`."""
+    `sys.meta_path` in order, the filesystem finder asked as `path_finder` (`PathFinder.find_spec`,
+    or one that reads the workspace where a caller does) searching `path`. A submodule is
+    searched in its package's spec's directories, as an import searches the package's
+    `__path__`."""
     search: Sequence[str] | None = None
     spec: importlib.machinery.ModuleSpec | None = None
     parts = name.split(".")
     for index in range(len(parts)):
-        spec = _find_one(".".join(parts[: index + 1]), search, path)
+        spec = _find_one(".".join(parts[: index + 1]), search, path, path_finder)
         if spec is None:
             return None
         search = spec.submodule_search_locations
@@ -120,7 +132,7 @@ def find_spec(name: str, path: Sequence[str]) -> importlib.machinery.ModuleSpec 
 
 
 def _find_one(
-    fullname: str, search: Sequence[str] | None, path: Sequence[str]
+    fullname: str, search: Sequence[str] | None, path: Sequence[str], path_finder: PathFinder
 ) -> importlib.machinery.ModuleSpec | None:
     if search is None:
         if fullname in sys.builtin_module_names:
@@ -137,9 +149,7 @@ def _find_one(
         if type(finder).__module__ == "pivot.discovery":
             continue
         if finder is importlib.machinery.PathFinder:
-            spec = importlib.machinery.PathFinder.find_spec(
-                fullname, list(path if search is None else search)
-            )
+            spec = path_finder(fullname, list(path if search is None else search))
         else:
             finder_find_spec = getattr(finder, "find_spec", None)
             if finder_find_spec is None:
@@ -150,8 +160,10 @@ def _find_one(
     return None
 
 
-def _namespace(directories: Iterable[str]) -> Origin:
-    return ("namespace", *sorted(os.path.realpath(directory) for directory in directories))
+def _namespace(
+    directories: Iterable[str], realpath: Callable[[str], str] = os.path.realpath
+) -> Origin:
+    return ("namespace", *sorted(realpath(directory) for directory in directories))
 
 
 def report_worker_origins(report_fd: int) -> None:

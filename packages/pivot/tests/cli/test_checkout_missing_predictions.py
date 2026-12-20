@@ -15,19 +15,21 @@ place, is the start-agreement grid's (``test_start_agreement``); here only the l
 `--explain`, which that grid does not run, runs on it. Each test name holds
 ``checkout_missing``.
 
-The fixed cases run in the normal test job: each tree of ``_TREES`` with one leave-out
-prediction and one other (``_fixed``), each prediction on a share of the trees.
+The fixed cases run in the normal test job: each tree of ``_TREES`` with one prediction
+(``_fixed``), the predictions taken in turn down the trees, so each holds a share of them.
 ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs, beside the fixed cases, cases 0 to N-1 of the full grid
 (``_FULL``, each tree with each prediction), and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1;
 a range that is empty or reaches past the grid fails the run, in its coverage test
 (``test_checkout_missing_fixed_cases_cover_every_tree_and_prediction``). Each case of the other
-tests sets up a tree of its own, and each runs in the normal test job.
+tests sets up a tree of its own and runs in the normal test job; the unsearchable-path test runs
+its control on a part of its predictions (``_LOOKUP_PARTS``), its regression row on every one.
 """
 
 from __future__ import annotations
 
 import functools
 import json
+import os
 import shutil
 import stat
 import subprocess
@@ -35,6 +37,7 @@ from typing import TYPE_CHECKING, NamedTuple, cast, override
 
 import pytest
 import xxhash
+import yaml
 
 from pivot.storage import cache, track
 from tests import helpers
@@ -374,17 +377,11 @@ _FULL = [
 
 
 def _fixed() -> list[_Pair]:
-    """Each tree with one leave-out prediction and one other, each list taken in turn down the
-    trees: every case makes the leave-out run and the restoring run (``_RESTORING_RUN``), which
-    its other checks read."""
-    return [
-        pair
-        for index, tree in enumerate(_TREES)
-        for pair in (
-            _Pair(tree, _LEAVE_OUT_SURFACES[index % len(_LEAVE_OUT_SURFACES)]),
-            _Pair(tree, _OTHER_SURFACES[index % len(_OTHER_SURFACES)]),
-        )
-    ]
+    """Each tree with one prediction, the predictions taken in turn down the trees: every case
+    makes the leave-out run and the restoring run (``_RESTORING_RUN``), which its other checks
+    read."""
+    surfaces = (*_LEAVE_OUT_SURFACES, *_OTHER_SURFACES)
+    return [_Pair(tree, surfaces[index % len(surfaces)]) for index, tree in enumerate(_TREES)]
 
 
 def _tree_params() -> list[ParameterSet]:
@@ -536,6 +533,139 @@ def test_checkout_missing_leave_out_explain_agrees_with_the_run(
     assert outcome == tree.outcome, ran.stdout + ran.stderr
 
 
+def _tracked_file_named_from_outside(root: pathlib.Path, home: pathlib.Path) -> None:
+    """``_tracked_file``, and data/locked/f.txt tracked by seed.pvt, a sidecar outside
+    data/locked, so discovery finds it whatever data/locked's mode is."""
+    _tracked_file(root, home)
+    _write(root, "data/locked/f.txt", "f")
+    _track(root, home, "data/locked/f.txt")
+    sidecar = root / "data/locked/f.txt.pvt"
+    document = yaml.safe_load(sidecar.read_text())
+    document["path"] = "data/locked/f.txt"
+    (root / "seed.pvt").write_text(yaml.safe_dump(document, sort_keys=False))
+    sidecar.unlink()
+
+
+def _locked_mode(mode: int, root: pathlib.Path) -> None:
+    (root / "data/locked").chmod(mode)
+
+
+def _built_tree(tree: _Tree, directory: pathlib.Path) -> None:
+    """The project of ``tree`` before its last change (``tree.after_copy``), laid out in
+    ``directory`` as ``helpers.git_project`` lays it out."""
+    root, home = helpers.git_project(directory)
+    (root / "pipeline.py").write_text(f"{_CODE}    {tree.call}\n")
+    tree.build(root, home)
+
+
+def _shared_projects(
+    projects: helpers.SharedProjects, key: str, tmp_path: pathlib.Path, tree: _Tree, copies: int
+) -> list[tuple[pathlib.Path, pathlib.Path]]:
+    """``_projects``' projects of ``tree``, the first a copy of the project ``tree`` builds once
+    a session under ``key`` (``_built_tree``)."""
+    root, home = projects.git_project(
+        key, functools.partial(_built_tree, tree), tmp_path / "predicting"
+    )
+    made = [(root, home)]
+    made += [_project(root.parent, tmp_path / f"run-{index}") for index in range(copies)]
+    if tree.after_copy is not None:
+        for made_root, _ in made:
+            tree.after_copy(made_root)
+    return made
+
+
+_FAMILY_SURFACES = {
+    f"{family}_{kind}": _Surface((*command, *flags), (*command, "--jsonl"), text)
+    for family, command in (
+        ("repro", ("repro",)),
+        ("keep_going", ("repro", "--keep-going")),
+        ("leave_out", _LEAVE_OUT),
+    )
+    for kind, flags, text in (
+        ("dry_run", ("--dry-run", "--json"), False),
+        ("explain", ("--explain",), True),
+    )
+}
+"""The dry run and `--explain` of `pivot repro`, of `pivot repro --keep-going` and in leave-out
+mode, each with the run it predicts."""
+
+# The predictions each case of the unsearchable-path test compares in the normal test job: the
+# regression row every one, its control a part
+_LOOKUP_PARTS = {
+    "unsearchable-parent": tuple(_FAMILY_SURFACES),
+    "searchable-parent-control": ("keep_going_explain",),
+}
+_LOOKUP_SEEDED = helpers.seeded_cases(list(_LOOKUP_PARTS), [])
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root looks up names in a mode-000 directory")
+@pytest.mark.parametrize(
+    ("mode", "returncode", "error", "outcomes"),
+    [
+        pytest.param(
+            0o000,
+            1,
+            "Error: Permission denied: <root>/data/locked/f.txt",
+            {},
+            id="unsearchable-parent",
+        ),
+        pytest.param(
+            0o755, 0, "", {"test/keep": "skip", "test/read": "skip"}, id="searchable-parent-control"
+        ),
+    ],
+)
+def test_checkout_missing_refuses_a_tracked_path_it_cannot_look_up_before_any_restore(  # noqa: PLR0913 - one value per column
+    tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
+    projects: helpers.SharedProjects,
+    mode: int,
+    returncode: int,
+    error: str,
+    outcomes: dict[str, str],
+) -> None:
+    """data/locked/f.txt is tracked, and data/locked cannot be searched, so the start cannot
+    tell whether restoring it would replace a control path: the run stops there, before it
+    restores data/raw/input.txt or decides any stage, and each prediction stops with the same
+    error. Where data/locked can be searched, the run restores data/raw/input.txt, and each
+    prediction agrees."""
+    tree = _Tree(
+        'read(pipeline.input("input.txt", t=str))',
+        _tracked_file_named_from_outside,
+        None,
+        (),
+        functools.partial(_locked_mode, mode),
+    )
+    case = request.node.callspec.id
+    chosen = _LOOKUP_PARTS[case] if case not in _LOOKUP_SEEDED else tuple(_FAMILY_SURFACES)
+    surfaces = {name: _FAMILY_SURFACES[name] for name in chosen}
+    runs = list(dict.fromkeys(surface.run for surface in surfaces.values()))
+    (predicting, home), *copies = _shared_projects(
+        projects, "named-from-outside", tmp_path, tree, len(runs)
+    )
+
+    predicted = {
+        name: helpers.run_pivot(predicting, home, *surface.prediction, "--checkout-missing")
+        for name, surface in surfaces.items()
+    }
+    assert not (predicting / "data/raw/input.txt").exists()
+    ran = {
+        run: (root, helpers.run_pivot(root, run_home, *run, "--checkout-missing"))
+        for run, (root, run_home) in zip(runs, copies, strict=True)
+    }
+
+    for root, proc in ran.values():
+        assert proc.returncode == returncode, proc.stdout + proc.stderr
+        assert keep_going_agreement._error(proc.stderr, (root,)) == error, proc.stderr
+        assert {
+            stage: event["outcome"]
+            for stage, event in helpers.completed_stages(proc.stdout).items()
+        } == outcomes, proc.stdout
+        assert (root / "data/raw/input.txt").exists() is (returncode == 0)
+    for name, surface in surfaces.items():
+        root, proc = ran[surface.run]
+        _assert_agree(name, predicted[name], surface, proc, (predicting, root))
+
+
 # =============================================================================
 # A directory a stage reads, holding a restored path that a removal of the run deletes
 # =============================================================================
@@ -627,7 +757,7 @@ def test_checkout_missing_predictions_leave_out_a_restored_file_a_removal_of_the
     (tmp_path / "aside").rename(instance)
     (instance / "meta.txt").unlink()
     every = _surfaces("demo/listed")
-    surfaces = {name: every[name] for name in ("dry_run", "leave_out_explain")}
+    surfaces = {"dry_run": every["dry_run"]}
     copies = {
         run: _project(root.parent, tmp_path / f"run-{index}")
         for index, run in enumerate(dict.fromkeys(surface.run for surface in surfaces.values()))
@@ -1336,7 +1466,8 @@ def test_checkout_missing_checkout_leaves_out_a_directory_it_links_as_the_whole_
 def test_checkout_missing_fixed_cases_cover_every_tree_and_prediction() -> None:
     """The fixed cases (``_fixed``) are cases of the full grid and hold between them each tree of
     ``_TREES`` and each prediction of ``_surfaces``, which the full grid pairs with each tree;
-    the cases this run takes (``_tree_params``) hold each of them; and a set
+    the cases this run takes (``_tree_params``) hold each of them; the unsearchable-path test's
+    regression row holds each of its predictions, and its control a part of them; and a set
     ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid, at least one."""
     fixed = _fixed()
     taken = {
@@ -1350,4 +1481,6 @@ def test_checkout_missing_fixed_cases_cover_every_tree_and_prediction() -> None:
     assert {pair.surface for pair in _FULL} == set(_surfaces("test/read"))
     assert sorted(_covered(_FULL) - _covered(fixed)) == []
     assert [str(pair) for pair in fixed if (pair.tree, pair.surface) not in taken] == []
+    assert _LOOKUP_PARTS["unsearchable-parent"] == tuple(_FAMILY_SURFACES)
+    assert set(_LOOKUP_PARTS["searchable-parent-control"]) <= set(_FAMILY_SURFACES)
     assert outside is None, outside

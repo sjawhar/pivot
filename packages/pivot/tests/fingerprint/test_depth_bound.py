@@ -96,9 +96,8 @@ def _helper_finder(
 def _arrange_worker_spec(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, calls: list[str]
 ) -> _Arranged:
-    """`loaded_source.worker_spec`, whose result each later call of a session takes."""
+    """`loaded_source.worker_spec`, whose result each later call of a fingerprint pass takes."""
     path = _helper_finder(tmp_path, monkeypatch, calls, "bound_worker_spec")
-    monkeypatch.setattr(loaded_source, "_worker_specs", {})
     return lambda: loaded_source.worker_spec("bound_worker_spec").origin, (
         "file",
         os.path.realpath(path),
@@ -119,7 +118,6 @@ def _arrange_held_suspects(
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, "bound_held", module)
     monkeypatch.syspath_prepend(str(elsewhere.parent))
-    monkeypatch.setattr(loaded_source, "_worker_specs", {})
     _helper_bound_once(monkeypatch, import_origin, "of_module", calls)
     return lambda: loaded_source._held_suspects({"bound_held": module}, set()), {
         "bound_held": ("file", os.path.realpath(held))

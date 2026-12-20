@@ -3,7 +3,6 @@ from __future__ import annotations
 import functools
 import json
 import os
-import pathlib
 import shutil
 from typing import TYPE_CHECKING, Any, cast
 
@@ -18,6 +17,7 @@ from tests.cli import test_skip_decision_agreement as agreement
 from tests.storage import test_cache_tree_links as tree_links
 
 if TYPE_CHECKING:
+    import pathlib
     from collections.abc import Callable
 
 type _Decision = tuple[str, str | None]
@@ -307,48 +307,79 @@ def _helper_all_predictions(
     return predicted
 
 
-@pytest.fixture(scope="module")
-def seeded_start_projects(tmp_path_factory: pytest.TempPathFactory) -> dict[str, pathlib.Path]:
-    base = tmp_path_factory.mktemp("foreseen-cache-start-seeds")
-    seeds = dict[str, pathlib.Path]()
-    for fixture_name, code in (("s9", _STEP9_PIPELINE), ("s4", _STEP4_PIPELINE)):
-        (base / fixture_name).mkdir()
-        root, home = helpers.git_project(base / fixture_name)
-        (root / "pipeline.py").write_text(code)
-        _ = helpers.ok(helpers.run_pivot(root, home, "repro"))
-        seeds[fixture_name] = root
-    return seeds
+# The directory of the seed projects every xdist worker of the session shares
+_SEEDS = "foreseen-cache-store-seeds"
 
 
-@pytest.fixture(scope="module")
-def seeded_empty_link_project(tmp_path_factory: pytest.TempPathFactory) -> tuple[pathlib.Path, str]:
-    base = tmp_path_factory.mktemp("foreseen-cache-empty-link-seed")
-    root, home = helpers.git_project(base)
+def _helper_seed_built(
+    directory: pathlib.Path, build: Callable[[pathlib.Path, pathlib.Path], object]
+) -> dict[str, Any]:
+    """The project ``build`` makes in ``directory``, as ``helpers.git_project`` lays it out."""
+    directory.mkdir()
+    build(*helpers.git_project(directory))
+    return {}
+
+
+def _helper_seed(
+    tmp_path_factory: pytest.TempPathFactory,
+    key: str,
+    build: Callable[[pathlib.Path, pathlib.Path], object],
+) -> pathlib.Path:
+    """The root of the project ``build`` makes, built once a session for every xdist worker
+    (``helpers.built_once``); each test copies it (``_helper_copy_project``)."""
+    directory = helpers.shared_directory(tmp_path_factory, _SEEDS) / key
+    helpers.built_once(directory, functools.partial(_helper_seed_built, build=build))
+    return directory / "project"
+
+
+def _helper_run_pipeline(code: str, root: pathlib.Path, home: pathlib.Path) -> None:
+    """``code`` as the project's pipeline, run whole."""
+    (root / "pipeline.py").write_text(code)
+    _ = helpers.ok(helpers.run_pivot(root, home, "repro"))
+
+
+def _helper_empty_link(root: pathlib.Path, home: pathlib.Path) -> None:
+    """``_EMPTY_LINK_PIPELINE`` run whole, with the link data/raw/links/e to the cache's object of
+    the empty bytes."""
     (root / "pipeline.py").write_text(_EMPTY_LINK_PIPELINE)
     (root / "data" / "raw" / "links").mkdir(parents=True)
     (root / "data" / "raw" / "raw.txt").write_text("a\n")
     (root / "data" / "raw" / "links" / "f.txt").write_text("f\n")
-    h0 = listing.digest(b"")
-    obj = cache.get_cache_path(root / ".pivot" / "cache" / "files", h0)
+    obj = cache.get_cache_path(root / ".pivot" / "cache" / "files", listing.digest(b""))
     obj.parent.mkdir(parents=True, exist_ok=True)
     obj.write_bytes(b"")
     obj.chmod(0o444)
     link = root / "data" / "raw" / "links" / "e"
     link.symlink_to(os.path.relpath(obj, link.parent))
     _ = helpers.ok(helpers.run_pivot(root, home, "repro"))
-    return root, h0
+
+
+def _helper_waiting_template(root: pathlib.Path, home: pathlib.Path) -> None:
+    """``_WAITING_TEMPLATE_PIPELINE`` over the plan {k: 1}, with one worker, run whole."""
+    (root / ".pivot" / "config.yaml").write_text("core:\n  max_workers: 1\n")
+    (root / "data" / "raw").mkdir(parents=True)
+    (root / "data" / "raw" / "plan.yaml").write_text("k: 1\n")
+    _helper_run_pipeline(_WAITING_TEMPLATE_PIPELINE, root, home)
+
+
+@pytest.fixture(scope="module")
+def seeded_start_projects(tmp_path_factory: pytest.TempPathFactory) -> dict[str, pathlib.Path]:
+    return {
+        fixture_name: _helper_seed(
+            tmp_path_factory, fixture_name, functools.partial(_helper_run_pipeline, code)
+        )
+        for fixture_name, code in (("s9", _STEP9_PIPELINE), ("s4", _STEP4_PIPELINE))
+    }
+
+
+@pytest.fixture(scope="module")
+def seeded_empty_link_project(tmp_path_factory: pytest.TempPathFactory) -> tuple[pathlib.Path, str]:
+    return _helper_seed(tmp_path_factory, "empty-link", _helper_empty_link), listing.digest(b"")
 
 
 @pytest.fixture(scope="module")
 def seeded_waiting_template_project(tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
-    base = tmp_path_factory.mktemp("foreseen-cache-waiting-template-seed")
-    root, home = helpers.git_project(base)
-    (root / ".pivot" / "config.yaml").write_text("core:\n  max_workers: 1\n")
-    (root / "pipeline.py").write_text(_WAITING_TEMPLATE_PIPELINE)
-    (root / "data" / "raw").mkdir(parents=True)
-    (root / "data" / "raw" / "plan.yaml").write_text("k: 1\n")
-    _ = helpers.ok(helpers.run_pivot(root, home, "repro"))
-    return root
+    return _helper_seed(tmp_path_factory, "waiting-template", _helper_waiting_template)
 
 
 @pytest.mark.parametrize(

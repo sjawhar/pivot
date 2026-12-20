@@ -90,9 +90,12 @@ from pivot import (
     source_retirement,
     source_types,
 )
+from pivot.storage import workspace
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+
+    from pivot import state_dir as state_dir_mod
 
 logger = logging.getLogger(__name__)
 
@@ -269,13 +272,13 @@ def _authority(
 
 # The unreadable modules whose reason this process has logged (`check_stage`).
 _warned = set[str]()
-# What a worker imports for each module name, and the file as the import would locate it
-# (`worker_spec`), by name, `sys.path` and the working directory (a relative entry names a
-# directory under it); `prune` forgets them when the session ends.
-_worker_specs = dict[tuple[str, tuple[object, ...], str], WorkerSpec]()
 # What a new interpreter started as a worker starts reported for each module name (`_confirm`),
-# by name, the worker's `sys.path` and the working directory; `prune` forgets them.
-_confirmed = dict[tuple[str, tuple[str, ...], str], import_origin.Origin | None]()
+# by name, the worker's `sys.path`, the working directory and where this process predicts on the
+# disk that a worker would import it, so a write that changes that prediction (the run's restore
+# of a module file) confirms again; `prune` forgets them.
+_confirmed = dict[
+    tuple[str, tuple[str, ...], str, import_origin.Origin | None], import_origin.Origin | None
+]()
 # The `sys.path` and working directory for which this session already confirmed every suspected
 # module the program held (`_held_suspects`); `prune` forgets them.
 _confirmed_held = set[tuple[tuple[object, ...], str]]()
@@ -962,7 +965,6 @@ def prune() -> None:
             ),
             work,
         )
-    _worker_specs.clear()
     _confirmed.clear()
     _confirmed_held.clear()
 
@@ -1404,30 +1406,43 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
     alone: the worker's import fails loudly. A module the session imported itself resolved on the
     worker's `sys.path`; one replaced in `sys.modules` during the session is not the program's any
     more. The program's `__main__` is never compared: a worker gets its functions by value.
+
+    The prediction looks where the stage being fingerprinted reads the workspace
+    (`fingerprint.scope_view`). A prediction's view that places a module elsewhere than the disk
+    does (a module file a restore of the run's earlier writes leaves, or one they remove) is
+    taken as the worker's answer for it: the confirming interpreter reads the disk, which the
+    run's writes have not changed yet.
     """
     held_modules = _held
     by_value = cloudpickle.list_registry_pickle_by_value()
     suspects = dict[str, import_origin.Origin]()
     for name in sorted(fingerprint.by_name_modules(manifest, outputs)):
-        if (held := _suspect_origin(name, held_modules, by_value)) is not None:
+        if (held := _suspect_origin(name, held_modules, by_value, worker_origin)) is not None:
             suspects[name] = held
     if not suspects:
         return
-    to_confirm = suspects
+    foreseen = {
+        name: predicted
+        for name in suspects
+        if (predicted := worker_origin(name)) != _disk_origin(name)
+    }
+    to_confirm = [name for name in suspects if name not in foreseen]
     session_key = (tuple(sys.path), os.getcwd())
-    if session_key not in _confirmed_held:
+    if to_confirm and session_key not in _confirmed_held:
         _confirmed_held.add(session_key)
-        to_confirm = {**_held_suspects(held_modules, by_value), **suspects}
-    confirmed, failure = _confirm(sorted(to_confirm))
+        to_confirm = sorted({*_held_suspects(held_modules, by_value), *to_confirm})
+    confirmed, failure = _confirm(to_confirm) if to_confirm else ({}, None)
     problems = list[str]()
     for name, held in suspects.items():
-        if failure is None:
+        if name in foreseen:
+            worker = foreseen[name]
+        elif failure is None:
             worker = confirmed[name]
             if worker is None or worker[0] == "unknown" or worker == held:
                 continue
         else:
             worker = worker_origin(name)
-            assert worker is not None
+        assert worker is not None
         problems.append(
             f"module '{name}' is {import_origin.describe(held)} in this process, but a worker "
             + f"would import {import_origin.describe(worker)}"
@@ -1448,10 +1463,14 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
 
 
 def _suspect_origin(
-    name: str, held_modules: Mapping[str, types.ModuleType], by_value: set[str]
+    name: str,
+    held_modules: Mapping[str, types.ModuleType],
+    by_value: set[str],
+    origin_of: Callable[[str], import_origin.Origin | None],
 ) -> import_origin.Origin | None:
-    """The origin of held module `name` when the prediction places the module a worker imports
-    elsewhere; None when the module is not compared, or a worker would import the same one."""
+    """The origin of held module `name` when the prediction `origin_of` places the module a
+    worker imports elsewhere; None when the module is not compared, or a worker would import the
+    same one."""
     module = sys.modules.get(name)
     if (
         name == "__main__"
@@ -1461,28 +1480,33 @@ def _suspect_origin(
     ):
         return None
     held = import_origin.of_module(module)
-    return None if worker_origin(name) in (None, held) else held
+    return None if origin_of(name) in (None, held) else held
 
 
 def _held_suspects(
     held_modules: Mapping[str, types.ModuleType], by_value: set[str]
 ) -> dict[str, import_origin.Origin]:
-    """Every held module the prediction places elsewhere (`_suspect_origin`), by name: what one
-    confirmation checks for every stage of a session. A submodule of a top-level module the
-    prediction places where it is resolves in the same directories, so only the submodules of a
-    suspect top-level module, or of one the program does not hold, are predicted. This only
-    prepares the confirmations the stages' own checks read, so a module whose origin cannot be
-    read is left to them."""
+    """Every held module the prediction on the disk places elsewhere (`_suspect_origin`), by
+    name: what one confirmation checks for every stage of a session. A submodule of a top-level
+    module the prediction places where it is resolves in the same directories, so only the
+    submodules of a suspect top-level module, or of one the program does not hold, are predicted.
+    This only prepares the confirmations the stages' own checks read, so a module whose origin
+    cannot be read is left to them."""
     by_top = dict[str, list[str]]()
     for name in held_modules:
         by_top.setdefault(name.partition(".")[0], []).append(name)
     suspects = dict[str, import_origin.Origin]()
     for top, names in by_top.items():
         try:
-            if top in held_modules and _suspect_origin(top, held_modules, by_value) is None:
+            if (
+                top in held_modules
+                and _suspect_origin(top, held_modules, by_value, _disk_origin) is None
+            ):
                 continue
             for name in names:
-                if (held := _suspect_origin(name, held_modules, by_value)) is not None:
+                if (
+                    held := _suspect_origin(name, held_modules, by_value, _disk_origin)
+                ) is not None:
                     suspects[name] = held
         except Exception as error:  # noqa: BLE001 - a module's own attributes can raise; see above
             depth_bound.reached_if(error)
@@ -1518,23 +1542,37 @@ def worker_origin(name: str) -> import_origin.Origin | None:
 
 def worker_spec(name: str) -> WorkerSpec:
     """What a worker would import for module `name` and from which file, predicted in this
-    process without importing it (`import_origin.find_spec` on `worker_path()`), found once per
-    name, `sys.path` and working directory. A worker started earlier from a warm pool keeps the
-    `sys.path` and working directory it started with."""
-    key = (name, tuple(sys.path), os.getcwd())
-    if key in _worker_specs:
-        return _worker_specs[key]
-    found = WorkerSpec(None, None)
+    process without importing it, where the stage being fingerprinted reads the workspace
+    (`find_worker_spec` through `fingerprint.scope_view`), found once per fingerprint pass and
+    recorded as a workspace read of the fingerprint (`fingerprint.located_worker_spec`). A worker
+    started earlier from a warm pool keeps the `sys.path` and working directory it started
+    with."""
+    return fingerprint.located_worker_spec(name)
+
+
+def _disk_origin(name: str) -> import_origin.Origin | None:
+    """Where a worker would import module `name` from on the disk itself (`find_worker_spec`)."""
+    return find_worker_spec(name, workspace.DISK).origin
+
+
+def find_worker_spec(name: str, view: state_dir_mod.View) -> WorkerSpec:
+    """What a worker would import for module `name` and from which file, predicted in this
+    process without importing it (`import_origin.find_spec` on `worker_path()`), its
+    filesystem finder reading the workspace where `view` reads it (`fingerprint.path_spec`), and
+    a file's origin resolved there (`View.resolve`)."""
     try:
-        spec = import_origin.find_spec(name, worker_path())
+        spec = import_origin.find_spec(
+            name, worker_path(), path_finder=functools.partial(fingerprint.path_spec, view=view)
+        )
     except Exception as exc:  # noqa: BLE001 - a finder's error leaves the origin unknown
         depth_bound.reached_if(exc)
-        found = WorkerSpec(("unknown", f"{type(exc).__name__}: {exc}"), None)
-    else:
-        if spec is not None:
-            found = WorkerSpec(import_origin.of_spec(spec), import_origin.file_of_spec(spec))
-    _worker_specs[key] = found
-    return found
+        return WorkerSpec(("unknown", f"{type(exc).__name__}: {exc}"), None)
+    if spec is None:
+        return WorkerSpec(None, None)
+    return WorkerSpec(
+        import_origin.of_spec(spec, realpath=lambda path: str(view.resolve(pathlib.Path(path)))),
+        import_origin.file_of_spec(spec),
+    )
 
 
 # A new interpreter started as a loky worker starts (`python -m loky.backend.popen_loky_posix`,
@@ -1558,15 +1596,17 @@ def _confirm(
     names: list[str],
 ) -> tuple[dict[str, import_origin.Origin | None], str | None]:
     """What an interpreter started as a worker starts reports for each of `names`
-    (`import_origin.report_worker_origins`), and None; or no results and why it could not run."""
+    (`import_origin.report_worker_origins`), and None; or no results and why it could not run.
+    A report is kept with where this process predicts on the disk that a worker would import the
+    module (`_disk_origin`), and asked again once that prediction changes."""
     path = worker_path()
     cwd = os.getcwd()
     results = dict[str, import_origin.Origin | None]()
+    keys = {name: (name, tuple(path), cwd, _disk_origin(name)) for name in names}
     missing = list[str]()
     for name in names:
-        key = (name, tuple(path), cwd)
-        if key in _confirmed:
-            results[name] = _confirmed[key]
+        if keys[name] in _confirmed:
+            results[name] = _confirmed[keys[name]]
         else:
             missing.append(name)
     if not missing:
@@ -1601,7 +1641,7 @@ def _confirm(
     except (ValueError, SyntaxError, UnicodeDecodeError) as exc:
         return {}, f"unreadable report: {exc}"
     for name in missing:
-        results[name] = _confirmed[(name, tuple(path), cwd)] = reported.get(name)
+        results[name] = _confirmed[keys[name]] = reported.get(name)
     return results, None
 
 

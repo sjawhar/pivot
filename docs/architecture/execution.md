@@ -1269,23 +1269,31 @@ checks before writing, so it and its prediction meet the same error.
 Each successful predicted restore records the entry it writes in the start's workspace view
 (`workspace.Foreseen`): its hash, a directory's listing, and the checkout form the shared
 predictor chose (`cache.restore_problem` returns that entry). The form names each symlink the
-restore writes and its target: a whole cache tree linked at a directory, a single file linked to
-its object, or each member of a file-by-file directory restore linked to its object. The same
-view records earlier cleanup removals and write bits, all in the run's order, and later start
-steps and the stage walk read that one record. A later removal deletes a restored entry; a later
-restore can recreate a removed path. A path through a restored symlink resolves through its
-target, as the run's reads do. A directory that a restore creates because it holds a restored
-entry reads as a directory whose listing holds the restored entries below it. The dependency
-check reads existence through the same view (`engine.graph.validate_dependency_sources`).
+restore writes and its target (a whole cache tree linked at a directory, a single file linked to
+its object, or each member of a file-by-file directory restore linked to its object), each file
+it copies, and the modification time each copy or hard link takes from its object. The same view
+records earlier cleanup removals, write bits and the cache sweep's touch of a prefix lock, all
+in the run's order, and later start steps and the stage walk read that one record. A later
+removal deletes a restored entry; a later restore can recreate a removed path. A path through a
+restored symlink resolves through its target, as the run's reads do; two restores that link one
+object each keep it reachable. A directory that a restore creates because it holds a restored
+entry reads as a directory whose listing holds the restored entries below it. A restored entry
+reads with the status its checkout leaves: its size from its record (a symlink's own, the length
+of the path it holds), a copy writable by its owner and a hard link or a symlink's object
+read-only, a copy's or a hard link's time its object's. A read whose resolution meets nothing
+the view records is the run's own read of the disk. The dependency check reads existence
+through the same view (`engine.graph.validate_dependency_sources`).
 
 Dependency and output hashing read restored entries through the shared cache hash
 (`cache.hash_file_record`, `cache.hash_directory`): a restored file takes its recorded hash,
 size and executable bit, and a directory holding restored entries takes their records in place
-of any pre-restore disk entry. The input's `.pivotignore` rule applies to that result. Entries
-are placed where the view resolves their parent, then their name. Hashing follows no symlink
-below the directory root, so a directory restored as a whole-tree symlink adds no members to its
-parent's hash. Object presence and bytes come from the run's cache as the earlier steps leave
-it (`cache.Published`), including a listing an older lock's read stores.
+of any pre-restore disk entry, which the directory's walk does not read. The input's
+`.pivotignore` rule applies to that result. Entries are placed where the view resolves their
+parent, then their name. Hashing follows no symlink below the directory root, so a directory
+restored as a whole-tree symlink adds no members to its parent's hash. Object presence and bytes
+come from the run's cache as the earlier steps leave it (`cache.Published`), including a listing
+an older lock's read stores. A link to an object only a download publishes is that object's
+file, sized from the listing the check reads, also where a restore of the run links that object.
 
 A restore can make a user-owned directory writable when its removal of an abandoned temporary
 or replacement of a file needs that bit. The temporary may be left by a killed restore or be
@@ -1305,9 +1313,9 @@ later paths and stages (`MissingTrackedFiles.effects`). Each whole-pipeline repo
 
 An untargeted `pivot checkout` starts tracked restores in discovery order and, with `--force`,
 also replaces present paths. Its mapped-stage expansion foresees those restores in start order
-through one view (`executor.tracked_restore.foresee_restore`,
-`RestorableTracked.effects`). Stage-output restores wait for tracked restores that set a write
-bit; otherwise they can run together.
+through one view (`executor.tracked_restore.foresee_restore`, the `workspace.Effects` of
+`cli.helpers.restorable_tracked_files`). Stage-output restores wait for tracked restores that
+set a write bit; otherwise they can run together.
 
 Removal reads permissions as the restore's own checks do (`storage/removal.py`): write and
 search through effective `os.access`, including recorded write bits (`state_dir.writable`);

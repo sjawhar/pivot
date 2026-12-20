@@ -1224,8 +1224,6 @@ def test_the_leftover_a_planned_restore_clears_first_is_gone_for_the_stages_afte
     assert os.path.lexists(leftover), "the plan clears nothing"
     _restored(pipeline_dir)
 
-    assert (list(found.restorable), found.effects.removed) == (
-        [str(path)],
-        {leftover},
-    )
+    removals = [write.path for write in found.effects.writes if write.entry is None]
+    assert (list(found.restorable), removals) == ([str(path)], [leftover])
     assert (os.path.lexists(leftover), path.read_text()) == (False, "a,b\n")

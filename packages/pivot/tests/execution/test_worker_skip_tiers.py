@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from pivot import decision_inputs, run_history, skip, types
+from pivot import decision_inputs, explain, run_history, skip, types
 from pivot.executor import worker
 from pivot.storage import cache, listing, lock, ownership, stage_files, state, workspace
 from pivot.storage import store as store_mod
@@ -561,6 +561,7 @@ def test_run_cache_key_marks_metric_outputs_uncacheable(
             state_dir=project / ".pivot",
             project_root=project,
             known={info["deps"]["data"].identity: FileHash(hash="0123456789abcdef", isexec=False)},
+            tracked=explain.UNTRACKED,
             published=cache.Published(project / ".pivot" / "cache" / "files"),
             view=workspace.DISK,
         ),
@@ -633,6 +634,7 @@ def test_a_marked_lock_never_restores_from_the_run_cache(
             state_db,
             state_dir=project / ".pivot",
             project_root=project,
+            tracked=explain.UNTRACKED,
             published=cache.Published(store.cache_dir),
             view=workspace.DISK,
         ),

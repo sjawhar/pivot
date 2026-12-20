@@ -287,14 +287,15 @@ def _helper_dirs(readable: list[pathlib.Path], _state_dir: pathlib.Path) -> list
 
 
 def _helper_counted(
-    real: Callable[[pathlib.Path], OSError | None],
+    real: Callable[[pathlib.Path, state_dir_mod.View], OSError | None],
     probes: list[pathlib.Path],
     path: pathlib.Path,
+    view: state_dir_mod.View,
 ) -> OSError | None:
     """``artifact_lock.flock_refused``, keeping each probe of a state database's write lock."""
     if path.name == "pivot-write.lock":
         probes.append(path)
-    return real(path)
+    return real(path, view)
 
 
 def test_each_start_probes_the_write_lock_once_for_its_open(

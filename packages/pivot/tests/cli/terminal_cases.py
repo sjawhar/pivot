@@ -538,12 +538,13 @@ _EXTRA_LAYOUT_CASES: tuple[LayoutCase, ...] = (
     _layout(
         "skip.decide",
         _VALIDATOR_SETUP
-        + "from pivot import decision_inputs, skip, types\nfrom pivot.storage import cache, store\n"
+        + "from pivot import decision_inputs, explain, skip, types\n"
+        + "from pivot.storage import cache, store\n"
         + "from pivot.storage import workspace as workspace_mod\n"
         + "instance = Model.model_construct(x='old', y='old')\n"
         + "workspace = store.WorkspaceStore(pathlib.Path.cwd(), 'p', {})\n"
         + "record = types.LockData(code_manifest={}, params={}, dep_hashes={}, output_hashes={})\n",
-        "skip.decide(skip.DecisionStage(name='p/s', fingerprint={}, deps={}, outs=[], params_instance=instance, overrides=parameters.ParamsOverrides({'p/s': {'x': 'value', 'y': 'value'}}), incremental=False, unsafe_fingerprint=False, instance_of=None), record, decision_inputs.Observer(workspace, None, state_dir=pathlib.Path('.pivot'), project_root=pathlib.Path.cwd(), published=cache.Published(workspace.cache_dir), view=workspace_mod.DISK), force=False).explanation['reason']",
+        "skip.decide(skip.DecisionStage(name='p/s', fingerprint={}, deps={}, outs=[], params_instance=instance, overrides=parameters.ParamsOverrides({'p/s': {'x': 'value', 'y': 'value'}}), incremental=False, unsafe_fingerprint=False, instance_of=None), record, decision_inputs.Observer(workspace, None, state_dir=pathlib.Path('.pivot'), project_root=pathlib.Path.cwd(), tracked=explain.UNTRACKED, published=cache.Published(workspace.cache_dir), view=workspace_mod.DISK), force=False).explanation['reason']",
         "Invalid params.yaml:\n" + _VALIDATION_LINES,
     ),
     _layout(

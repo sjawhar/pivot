@@ -4302,13 +4302,17 @@ def verify_tracked_files(  # noqa: PLR0913 - the run's options for its pre-fligh
             tolerates both; a run given target stages tolerates a missing file and keeps the
             stopping restore (``Engine``).
         warn: Whether to warn; `pivot status`, which asks only whether the run starts, does not.
-        links_refused: The caches whose links the run's registration refuses this process, as
-            the start kept them (``engine.start.Start.links_refused``).
-        published: The cache as the run's reads before the pass leave it: the run's is empty,
-            its reads having stored what they store; a prediction's is its start's one foresight
+        links_refused: The caches whose links the restore's registration in the configured cache
+            refuses this process (``engine.start``'s ``_Planning.tracked_links_refused``).
+        published: The configured cache, which the restore links from, as the run's reads before
+            the pass leave it (``engine.start``'s ``_Planning.tracked_published``): the run's is
+            empty, its reads having stored what they store; a prediction's, where the start's
+            cache is the configured one, is its start's one foresight
             (``lock.ForeseenStores.published``), which holds the listings an older pivot's lock
-            holds inline that the run's reads of the stages' locks store before this pass. The
-            restore's plan reads each missing directory's listing through it.
+            holds inline that the run's reads of the stages' locks store before this pass; one
+            given another cache (a library run's) reads the configured cache as it stands, which
+            the run's reads leave alone. The restore's plan reads each missing directory's listing
+            through it.
 
     Returns:
         The tracked files still missing (the absolute normalized paths discovery gives),
@@ -4544,15 +4548,14 @@ def _planned_restores(  # noqa: PLR0913 - the paths beside the cache and how the
 ) -> MissingTrackedFiles:
     """The plan of the ``--checkout-missing`` restore of each missing tracked path of ``found``,
     in sorted order, the order in which the run restores those it brings back (``_restored``),
-    read from the configured cache as the run's reads before it leave it (``published``, where
-    it models that cache: a library run given another cache restores from the configured one,
-    which its reads leave as it is; ``tracked_restore.check_tracked``), with the caches whose
-    links the run's registration refuses (``links_refused``): the paths it brings back, and
-    those it does not, with those whose restore fails, and the entries the restores write, the
-    directories they make writable and the entries they delete, which each later one of them
-    starts from (one ``cache.ForeseenRestores``, which only a path that comes back adds to: the
-    run restores no other, so it clears no other's leftover, also one that path's foreseen restore
-    cleared before it failed). It warns as the restore does for each path whose restore fails.
+    read from the configured cache as the run's reads before it leave it (``published``, a model
+    of that cache; ``tracked_restore.check_tracked``), with the caches whose links the run's
+    registration refuses (``links_refused``): the paths it brings back, and those it does not,
+    with those whose restore fails, and the entries the restores write, the directories they
+    make writable and the entries they delete, which each later one of them starts from (one
+    ``cache.ForeseenRestores``, which only a path that comes back adds to: the run restores no
+    other, so it clears no other's leftover, also one that path's foreseen restore cleared before
+    it failed). It warns as the restore does for each path whose restore fails.
 
     Raises:
         CorruptListingError: A missing directory's listing is corrupt; with
@@ -4565,8 +4568,6 @@ def _planned_restores(  # noqa: PLR0913 - the paths beside the cache and how the
         OSError: Without ``tolerate_failed_restore``, a read of the restore that fails.
     """
     cache_root = config.locate_cache_dir()
-    if published.cache_dir != cache_root / "files":
-        published = cache.Published(cache_root / "files")
     checkout_modes = config.get_checkout_mode_order()
     missing = list[str]()
     failed = set[str]()

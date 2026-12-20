@@ -18,6 +18,7 @@ from pivot import (
     decision_inputs,
     display,
     exceptions,
+    explain,
     parameters,
     project,
     reads,
@@ -644,6 +645,7 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
             stage,
             functools.partial(open_db, step.state_dir),
             known={types.identity_from_key(key): info for key, info in dep_hashes.items()},
+            tracked=explain.UNTRACKED,
             published=published,
             foresee=None,
         )

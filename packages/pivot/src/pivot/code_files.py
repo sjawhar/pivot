@@ -6,9 +6,7 @@ the workspace as the run's earlier writes leave it for a prediction's walk (``cu
 
 from __future__ import annotations
 
-import errno
 import inspect
-import os
 import pathlib
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -17,6 +15,7 @@ from pivot import state_dir as state_dir_mod
 from pivot.storage import cache, workspace
 
 if TYPE_CHECKING:
+    import os
     from collections.abc import Callable, Iterable, Mapping
 
     from pivot.registry import RegistryStageInfo
@@ -212,15 +211,10 @@ def file_entries(  # noqa: PLR0913 - the stage's code files beside how they are 
             resolved = view.resolve(code_file.spelled)
             digest = fingerprint.source_file_record(str(resolved))
             if digest is None and (restored := view.restored(code_file.spelled)) is not None:
-                record = restored.file()
-                if record is not None:
-                    digest = record["hash"]
-                elif restored.holds():
-                    raise IsADirectoryError(
-                        errno.EISDIR, os.strerror(errno.EISDIR), os.fspath(resolved)
-                    )
-                else:
+                record = restored.opened_file(resolved)
+                if record is None:
                     raise FileNotFoundError(f"code file not found: {code_file.declared}")
+                digest = record["hash"]
             if digest is None:
                 digest, hashed[key] = _hashed(code_file, key, resolved, view, cached)
         if not digest:

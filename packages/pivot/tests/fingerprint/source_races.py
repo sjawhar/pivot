@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast, final, override
 
 import xxhash
 
-from pivot import decision_inputs, discovery, fingerprint, loaded_source, skip
+from pivot import decision_inputs, discovery, explain, fingerprint, loaded_source, skip
 from pivot.executor import core
 from pivot.storage import cache, workspace
 from pivot.storage import store as store_mod
@@ -842,6 +842,7 @@ def run_cache_reached(manifest: dict[str, str], lock: LockData | None) -> bool:
             None,
             state_dir=root / ".pivot",
             project_root=root,
+            tracked=explain.UNTRACKED,
             remote=read_remote,
             published=cache.Published(store.cache_dir),
             view=workspace.DISK,

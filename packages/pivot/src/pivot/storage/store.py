@@ -43,14 +43,12 @@ class StoreSpec(TypedDict):
 
 
 class _RestoreTarget(NamedTuple):
-    """What a restore of one output writes, once its checks passed
-    (``WorkspaceStore._restore_target``)."""
+    """What a restore of one output writes, once the checks it makes before
+    ``cache.restore_from_cache`` passed (``WorkspaceStore._restore_target``)."""
 
     path: pathlib.Path
     target: ownership.ForcedRestore
     members: listing.DirListing | None
-    entry: workspace.Restored | None
-    """The entry a prediction's restore writes (``cache.restore_problem``); None for the run."""
 
 
 class WorkspaceStore:
@@ -469,7 +467,7 @@ class WorkspaceStore:
         checked = self._restore_target(ref, output_hash, members, claims, None, published)
         if checked is None:
             return False
-        output_path, target, members, _ = checked
+        output_path, target, members = checked
         assert self._cache_dir is not None, "a restore target has a cache"
         if claims is not None:
             ownership.record_restored(
@@ -494,7 +492,7 @@ class WorkspaceStore:
         *,
         members: listing.DirListing | None = None,
         claims: ownership.StageClaims | None = None,
-        foreseen: cache.ForeseenRestores | None = None,
+        foreseen: cache.ForeseenRestores,
         published: cache.Published,
     ) -> None:
         """Raise what ``restore_from_cache`` of ``ref`` meets before it writes anything, as reads
@@ -502,15 +500,35 @@ class WorkspaceStore:
         the cache as the run's downloads leave it (``published``). The refusal of a control path
         or of a user's file in the output (``_output_target``,
         ``ownership.refuse_output_replacements``), the checks the restore makes before it calls
-        ``cache.restore_from_cache`` (``cache.restore_preflight_problem``), then, with the
-        prediction's ``foreseen``, what that call meets that a read tells
-        (``cache.restore_problem``). Every check reads the workspace through ``foreseen``'s view
-        (``cache.ForeseenRestores.workspace``), as the run's writes before it leave it; where they
-        pass, that view records the entry the restore writes (``workspace.Foreseen.restore``),
-        with each symlink its checkout makes, which the run's reads after it find."""
-        restored = self._restore_target(ref, output_hash, members, claims, foreseen, published)
-        if restored is not None and restored.entry is not None and foreseen is not None:
-            foreseen.workspace.restore(restored.path, restored.entry)
+        ``cache.restore_from_cache`` (``cache.restore_preflight_problem``), then what that call
+        meets that a read tells (``cache.restore_problem``). Every check reads the workspace
+        through ``foreseen``'s view (``cache.ForeseenRestores.workspace``), as the run's writes
+        before it leave it; where they pass, that view records the entry the restore writes
+        (``workspace.Foreseen.restore``), with each symlink its checkout makes, which the run's
+        reads after it find."""
+        stale_cleanup = workspace.Effects.none()
+        checked = self._restore_target(
+            ref, output_hash, members, claims, foreseen, published, stale_cleanup
+        )
+        if checked is None:
+            return
+        assert self._cache_dir is not None, "a restore target has a cache"
+        found = cache.restore_problem(
+            checked.path,
+            output_hash,
+            self._cache_dir,
+            foreseen,
+            published=published,
+            members=checked.members,
+            checkout_modes=self._checkout_modes,
+            before_swap=functools.partial(
+                ownership.refuse_swap, self._project_root, checked.target
+            ),
+            stale_cleanup=stale_cleanup,
+        )
+        if not isinstance(found, workspace.Restored):
+            raise found
+        foreseen.workspace.restore(checked.path, found)
 
     def _restore_target(
         self,
@@ -520,13 +538,15 @@ class WorkspaceStore:
         claims: ownership.StageClaims | None,
         foreseen: cache.ForeseenRestores | None,
         published: cache.Published,
+        stale_cleanup: workspace.Effects | None = None,
     ) -> _RestoreTarget | None:
-        """The checks a restore of ``ref`` makes before it writes, all reads (``restore_problem``),
-        each ``.pvt`` read as the run's downloads leave the cache (``published``): with a
-        prediction's ``foreseen``, also what ``cache.restore_from_cache`` meets after them, each
-        read through its view (``cache.ForeseenRestores.workspace``); and what it restores; None
-        where it restores nothing: no cache, a metric, a directory whose listing the cache
-        lacks."""
+        """The checks a restore of ``ref`` makes before it calls ``cache.restore_from_cache``,
+        all reads (``restore_problem``), each ``.pvt`` read as the run's downloads leave the
+        cache (``published``) and the workspace through a prediction's ``foreseen`` view
+        (``cache.ForeseenRestores.workspace``; the disk for the run); ``stale_cleanup``, where
+        given, gains the entries the restore's removal of stale temporaries deletes and the write
+        bits it sets (``cache.restore_preflight_problem``). Gives what the restore writes, or None
+        where it restores nothing: no cache, a metric, a directory whose listing the cache lacks."""
         if self._cache_dir is None:
             return None
         if ref.tag is types.ArtifactTag.METRIC:
@@ -554,7 +574,6 @@ class WorkspaceStore:
             view=view,
         )
 
-        stale_cleanup = workspace.Effects.none()
         problem = cache.restore_preflight_problem(
             output_path,
             output_hash,
@@ -563,26 +582,9 @@ class WorkspaceStore:
             checkout_modes=self._checkout_modes,
             stale_cleanup=stale_cleanup,
         )
-        entry: workspace.Restored | None = None
-        if problem is None and foreseen is not None:
-            found = cache.restore_problem(
-                output_path,
-                output_hash,
-                self._cache_dir,
-                foreseen,
-                published=published,
-                members=members,
-                checkout_modes=self._checkout_modes,
-                before_swap=functools.partial(ownership.refuse_swap, self._project_root, target),
-                stale_cleanup=stale_cleanup,
-            )
-            if isinstance(found, workspace.Restored):
-                entry = found
-            else:
-                problem = found
         if problem is not None:
             raise problem
-        return _RestoreTarget(output_path, target, members, entry)
+        return _RestoreTarget(output_path, target, members)
 
     def hash_artifact(
         self,

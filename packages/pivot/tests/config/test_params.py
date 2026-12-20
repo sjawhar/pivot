@@ -23,6 +23,7 @@ from tests import recursion_gc_support as recursion_support
 from pivot import (
     decision_inputs,
     exceptions,
+    explain,
     fingerprint,
     parameters,
     project,
@@ -684,6 +685,7 @@ def test_load_params_yaml_leaves_a_variants_rejected_value_to_its_decision(
             None,
             state_dir=tmp_path / ".pivot",
             project_root=tmp_path,
+            tracked=explain.UNTRACKED,
             published=cache.Published(tmp_path / ".pivot" / "cache" / "files"),
             view=workspace.DISK,
         ),

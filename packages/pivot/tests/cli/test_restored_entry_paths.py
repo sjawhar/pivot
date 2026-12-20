@@ -1,3 +1,14 @@
+"""Each prediction follows what the run's restores write before it reads: a link a restore makes,
+a parent directory it recreates, a sidecar a user's link reaches through a restored target.
+
+The normal test job runs each test case on a part of its predictions (``_PARTS``), with the run
+they predict: between them the parts hold every prediction, and a regression row holds every
+prediction its defect showed on. ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs cases 0 to N-1 of the full
+grid (``_FULL``, each case on every prediction), and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to
+B-1; a range that is empty or reaches past the grid fails
+``test_restored_entry_parts_cover_every_prediction``.
+"""
+
 from __future__ import annotations
 
 import functools
@@ -62,6 +73,66 @@ with Pipeline('h') as pipeline:
 """
 _PROBE = b"project-side probe\n"
 
+# The predictions of `pivot repro` (``restored._helper_ordinary_predictions``), and those of a
+# run given flags (``restored._helper_command_predictions``)
+_ORDINARY = restored._ORDINARY_KINDS
+_COMMAND = restored._COMMAND_KINDS
+
+_LINKS_TEST = "test_predictions_follow_the_links_an_upstream_restore_makes"
+_PARENT_CODE_TEST = (
+    "test_a_code_dependency_on_a_parent_an_upstream_restore_recreates_is_a_directory"
+)
+_PARENT_INPUT_TEST = (
+    "test_a_directory_input_holds_the_file_the_start_restores_into_its_recreated_parent"
+)
+_CSV_TEST = "test_an_output_the_start_restores_from_its_sidecar_matches_its_lock"
+_RECREATED_OUTPUT_TEST = "test_an_output_directory_the_start_restores_a_file_into_matches_its_lock"
+_SIDECAR_LINK_TEST = "test_a_sidecar_link_is_read_after_the_restore_that_writes_its_target"
+_DIRECTORY_LINK_TEST = "test_an_output_holding_a_link_to_a_directory_the_start_restores_is_restored"
+
+# The predictions each test case compares in the normal test job, by the case's node name
+_PARTS: dict[str, tuple[str, ...]] = {
+    f"{_LINKS_TEST}[whole-tree-symlink]": ("dry_run", "status"),
+    f"{_LINKS_TEST}[single-file-symlink]": ("explain", "rpc"),
+    f"{_LINKS_TEST}[filewise-member-symlink]": ("api", "status_explain"),
+    f"{_LINKS_TEST}[copied-tree-control]": ("dry_run",),
+    f"{_PARENT_CODE_TEST}[recreated-parent]": ("explain", "api"),
+    f"{_PARENT_CODE_TEST}[empty-parent-control]": ("status",),
+    f"{_PARENT_INPUT_TEST}[recreated-parent]": ("dry_run",),
+    f"{_PARENT_INPUT_TEST}[empty-parent-control]": ("explain",),
+    f"{_CSV_TEST}[restored-output]": ("dry_run",),
+    f"{_CSV_TEST}[present-output-control]": ("explain",),
+    f"{_RECREATED_OUTPUT_TEST}[present-output-control]": ("explain",),
+    f"{_SIDECAR_LINK_TEST}[present-target-control]": ("rpc",),
+    f"{_DIRECTORY_LINK_TEST}[present-target-control-repro]": ("dry_run",),
+    f"{_DIRECTORY_LINK_TEST}[present-target-control-keep-going]": ("explain",),
+    f"{_DIRECTORY_LINK_TEST}[present-target-control-leave-out]": ("dry_run",),
+    # Regression rows: every prediction their defects showed on
+    f"{_RECREATED_OUTPUT_TEST}[recreated-parent]": _COMMAND,
+    f"{_RECREATED_OUTPUT_TEST}[kept-parent]": _COMMAND,
+    f"{_SIDECAR_LINK_TEST}[restored-target]": _ORDINARY,
+    f"{_DIRECTORY_LINK_TEST}[restored-target-repro]": _COMMAND,
+    f"{_DIRECTORY_LINK_TEST}[restored-target-keep-going]": _COMMAND,
+    f"{_DIRECTORY_LINK_TEST}[restored-target-leave-out]": _COMMAND,
+}
+
+# The full grid: each test case, on every prediction
+_FULL = list(_PARTS)
+
+# The cases of the range PIVOT_DIFFERENTIAL_SEEDS names, which compare every prediction
+_SEEDED = helpers.seeded_cases(_FULL, [])
+
+# The tests that predict `pivot repro` itself, on every prediction of ``_ORDINARY``
+_ORDINARY_TESTS = (_LINKS_TEST, _PARENT_CODE_TEST, _SIDECAR_LINK_TEST)
+
+
+def _surfaces(request: pytest.FixtureRequest, every: tuple[str, ...]) -> tuple[str, ...]:
+    """The predictions the test case of ``request``, which can make ``every``, compares: every
+    one where the range ``PIVOT_DIFFERENTIAL_SEEDS`` names takes its case, else its part
+    (``_PARTS``)."""
+    case = request.node.name
+    return every if case in _SEEDED else _PARTS[case]
+
 
 @pytest.fixture(scope="module")
 def projects(tmp_path_factory: pytest.TempPathFactory) -> helpers.SharedProjects:
@@ -104,6 +175,19 @@ def _helper_completed(ran: agreement._Ran, stage: str) -> dict[str, object]:
         for event in ran.events
         if event["type"] == "stage_complete" and event["stage"] == stage
     )
+
+
+def _helper_assert_reasons(
+    predictions: dict[str, restored._Prediction], ran: agreement._Ran
+) -> None:
+    """Each surface gives each stage the first line of the run's reason: a prediction that
+    refuses a restore's step can keep the run's outcome and run key, and name the refusal only
+    in its reason."""
+    reasons = {
+        stage: str(_helper_completed(ran, stage)["reason"]).split("\n", 1)[0] for stage in ran
+    }
+    for surface, prediction in predictions.items():
+        assert {stage: prediction.reasons[stage] for stage in ran} == reasons, (surface, prediction)
 
 
 @pytest.mark.parametrize(
@@ -153,6 +237,7 @@ def _helper_completed(ran: agreement._Ran, stage: str) -> dict[str, object]:
 )
 def test_predictions_follow_the_links_an_upstream_restore_makes(  # noqa: PLR0913 - one value per column
     tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
     projects: helpers.SharedProjects,
     producer: str,
     modes: list[str],
@@ -176,7 +261,7 @@ def test_predictions_follow_the_links_an_upstream_restore_makes(  # noqa: PLR091
         removal.clear_path(tree)
     _helper_consumer(root, producer, declared)
 
-    predictions = restored._helper_ordinary_predictions(root)
+    predictions = restored._helper_ordinary_predictions(root, _surfaces(request, _ORDINARY))
     assert not output.exists()
     ran = restored._helper_run(root, ("repro",))
 
@@ -223,6 +308,7 @@ def _helper_keep_parent(root: pathlib.Path) -> None:
 )
 def test_a_code_dependency_on_a_parent_an_upstream_restore_recreates_is_a_directory(
     tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
     projects: helpers.SharedProjects,
     remove: Callable[[pathlib.Path], None],
 ) -> None:
@@ -232,7 +318,7 @@ def test_a_code_dependency_on_a_parent_an_upstream_restore_recreates_is_a_direct
     _helper_consumer(root, "u", "data/p")
     remove(root)
 
-    predictions = restored._helper_ordinary_predictions(root)
+    predictions = restored._helper_ordinary_predictions(root, _surfaces(request, _ORDINARY))
     assert not (root / "data" / "p" / "u.txt").exists()
     ran = restored._helper_run(root, ("repro",))
 
@@ -295,6 +381,7 @@ def _helper_empty_parent(root: pathlib.Path) -> None:
 )
 def test_a_directory_input_holds_the_file_the_start_restores_into_its_recreated_parent(
     tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
     projects: helpers.SharedProjects,
     parent: Callable[[pathlib.Path], None],
 ) -> None:
@@ -304,7 +391,7 @@ def test_a_directory_input_holds_the_file_the_start_restores_into_its_recreated_
     parent(root)
     command = ("repro", "--checkout-missing")
 
-    predictions = restored._helper_command_predictions(root, command)
+    predictions = restored._helper_command_predictions(root, command, _surfaces(request, _COMMAND))
     assert not (root / "data" / "q" / "f.txt").exists()
     ran = restored._helper_run(root, command)
 
@@ -334,7 +421,10 @@ def _helper_csv_seed(directory: pathlib.Path) -> None:
     "missing", [True, False], ids=["restored-output", "present-output-control"]
 )
 def test_an_output_the_start_restores_from_its_sidecar_matches_its_lock(
-    tmp_path: pathlib.Path, projects: helpers.SharedProjects, missing: bool
+    tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
+    projects: helpers.SharedProjects,
+    missing: bool,
 ) -> None:
     """With --checkout-missing the run's start restores data/inc.csv from its .pvt, so h/inc's
     output matches its lock and h/inc skips, keeping the output."""
@@ -345,7 +435,7 @@ def test_an_output_the_start_restores_from_its_sidecar_matches_its_lock(
         output.unlink()
     command = ("repro", "--checkout-missing")
 
-    predictions = restored._helper_command_predictions(root, command)
+    predictions = restored._helper_command_predictions(root, command, _surfaces(request, _COMMAND))
     assert output.exists() is not missing
     ran = restored._helper_run(root, command)
 
@@ -358,7 +448,288 @@ def test_an_output_the_start_restores_from_its_sidecar_matches_its_lock(
     assert (root / "data" / "inc.csv.pvt").is_file()
     assert shared._lock_data(root, "h/inc") == before
     restored._helper_assert_predictions(predictions, ran)
-    assert {surface: found.reasons["h/inc"] for surface, found in predictions.items()} == {
-        "dry_run": "unchanged",
-        "explain": "unchanged",
-    }
+    assert {surface: found.reasons["h/inc"] for surface, found in predictions.items()} == (
+        dict.fromkeys(predictions, "unchanged")
+    )
+
+
+_DIRECTORY_OUTPUT = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def q() -> Annotated[dict[str, str], directory]:
+    return {'f.txt': 'f\\n'}
+
+
+with Pipeline('p') as pipeline:
+    q()
+"""
+
+
+def _helper_directory_output_seed(directory: pathlib.Path) -> None:
+    """p/q writes data/p/q/f.txt; then, while p/q was not declared, data/p/q/f.txt was tracked
+    by seed.pvt, a sidecar outside p/q's output, so removing that output keeps its sidecar."""
+    root, home = helpers.git_project(directory)
+    (root / "pipeline.py").write_text(_DIRECTORY_OUTPUT)
+    agreement._seed(root)
+    (root / "pipeline.py").write_text("from pivot import Pipeline\npipeline = Pipeline('p')\n")
+    helpers.ok(helpers.run_pivot(root, home, "track", "data/p/q/f.txt"))
+    sidecar = root / "data" / "p" / "q" / "f.txt.pvt"
+    document = yaml.safe_load(sidecar.read_text())
+    document["path"] = "data/p/q/f.txt"
+    (root / "seed.pvt").write_text(yaml.safe_dump(document, sort_keys=False))
+    sidecar.unlink()
+    (root / "pipeline.py").write_text(_DIRECTORY_OUTPUT)
+
+
+def _helper_remove_directory_output(root: pathlib.Path) -> None:
+    removal.clear_path(root / "data" / "p" / "q")
+
+
+def _helper_empty_directory_output(root: pathlib.Path) -> None:
+    (root / "data" / "p" / "q" / "f.txt").unlink()
+
+
+def _helper_keep_directory_output(root: pathlib.Path) -> None:
+    """Leave p/q's output in place."""
+
+
+@pytest.mark.parametrize(
+    ("change", "restores"),
+    [
+        pytest.param(_helper_remove_directory_output, True, id="recreated-parent"),
+        pytest.param(_helper_empty_directory_output, True, id="kept-parent"),
+        pytest.param(_helper_keep_directory_output, False, id="present-output-control"),
+    ],
+)
+def test_an_output_directory_the_start_restores_a_file_into_matches_its_lock(
+    tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
+    projects: helpers.SharedProjects,
+    change: Callable[[pathlib.Path], None],
+    restores: bool,
+) -> None:
+    """With --checkout-missing the run's start restores data/p/q/f.txt from seed.pvt, making
+    data/p/q where it was absent, so p/q's output directory matches its lock and p/q skips, as
+    where data/p/q stayed or f.txt stood."""
+    root, _ = projects.git_project(
+        "directory-output", _helper_directory_output_seed, tmp_path / "case"
+    )
+    before = shared._lock_data(root, "p/q")
+    output = root / "data" / "p" / "q"
+    change(root)
+    command = ("repro", "--checkout-missing")
+
+    predictions = restored._helper_command_predictions(root, command, _surfaces(request, _COMMAND))
+    assert (output / "f.txt").exists() is not restores
+    ran = restored._helper_run(root, command)
+
+    assert ran.returncode == 0, ran.stderr
+    assert ran["p/q"] == agreement.Seen("skip", ran["p/q"].run_key, []), ran.events
+    assert ran["p/q"].run_key is not None
+    assert {path.name: path.read_text() for path in output.iterdir()} == {"f.txt": "f\n"}
+    assert shared._lock_data(root, "p/q") == before
+    restored._helper_assert_predictions(predictions, ran)
+    _helper_assert_reasons(predictions, ran)
+
+
+_OTHER = "x,y\n1,2\n"
+_SIDECAR_LINK = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def a() -> Annotated[dict[str, str], directory]:
+    return {'meta.pvt': SIDECAR}
+
+
+@stage
+def b(parts: dict[str, str]) -> str:
+    return 'b:' + str(len(parts))
+
+
+with Pipeline('p') as pipeline:
+    b(a())
+"""
+
+
+def _helper_sidecar_link_seed(directory: pathlib.Path) -> None:
+    """p/a writes data/p/a/meta.pvt, the sidecar `pivot track` writes for other.csv in a project
+    of its own, and p/b, which reads p/a's output, writes data/p/b.txt; both run and committed."""
+    side = directory / "side"
+    side.mkdir()
+    side_root, side_home = helpers.git_project(side)
+    (side_root / "other.csv").write_text(_OTHER)
+    helpers.ok(helpers.run_pivot(side_root, side_home, "track", "other.csv"))
+    sidecar = (side_root / "other.csv.pvt").read_text()
+    removal.clear_path(side)
+    root, home = helpers.git_project(directory)
+    (root / "pipeline.py").write_text(_SIDECAR_LINK.replace("SIDECAR", repr(sidecar)))
+    agreement._seed(root)
+    for args in (("add", "-A"), ("commit", "-qm", "seeded")):
+        helpers.ok(helpers.run_cli(root, home, "git", *args))
+
+
+def _helper_remove_output(root: pathlib.Path) -> None:
+    removal.clear_path(root / "data" / "p" / "a")
+
+
+def _helper_keep_output(root: pathlib.Path) -> None:
+    """Leave p/a's output in place."""
+
+
+@pytest.mark.parametrize(
+    ("remove", "producer_outcome"),
+    [
+        pytest.param(_helper_remove_output, "restore", id="restored-target"),
+        pytest.param(_helper_keep_output, "skip", id="present-target-control"),
+    ],
+)
+def test_a_sidecar_link_is_read_after_the_restore_that_writes_its_target(
+    tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
+    projects: helpers.SharedProjects,
+    remove: Callable[[pathlib.Path], None],
+    producer_outcome: str,
+) -> None:
+    """data/p/b.txt.pvt is a user's link to a/meta.pvt, which p/a writes. The run restores p/a's
+    output before it reads the link, so the link tracks other.csv, not p/b's output, and p/b's
+    restore replaces nothing a user owns, as where p/a's output stood."""
+    root, _ = projects.git_project("sidecar-link", _helper_sidecar_link_seed, tmp_path / "case")
+    produced = root / "data" / "p"
+    sidecar = (produced / "a" / "meta.pvt").read_text()
+    assert yaml.safe_load(sidecar)["path"] == "other.csv"
+    (produced / "b.txt").unlink()
+    remove(root)
+    link = produced / "b.txt.pvt"
+    link.symlink_to("a/meta.pvt")
+    (produced / "other.csv").write_text(_OTHER)
+
+    predictions = restored._helper_ordinary_predictions(root, _surfaces(request, _ORDINARY))
+    assert not (produced / "b.txt").exists()
+    ran = restored._helper_run(root, ("repro",))
+
+    assert ran.returncode == 0, ran.stderr
+    assert ran["p/a"].outcome == producer_outcome, ran.events
+    assert ran["p/b"].outcome == "restore", ran.events
+    assert (produced / "b.txt").read_text() == "b:1"
+    assert link.readlink().as_posix() == "a/meta.pvt"
+    assert link.read_text() == sidecar
+    restored._helper_assert_predictions(predictions, ran)
+    _helper_assert_reasons(predictions, ran)
+
+
+_LINKED_OUTPUT = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def s() -> Annotated[dict[str, str], directory]:
+    return {'a.txt': 'a\\n'}
+
+
+with Pipeline('p') as pipeline:
+    s()
+"""
+
+
+def _helper_linked_output_seed(directory: pathlib.Path) -> None:
+    """p/s run, then data/d tracked and committed, then a user's link data/p/s/x.pvt -> ../../d
+    put in p/s's output; a.txt is edited too, since a link named *.pvt is no part of the output's
+    hash, so p/s's output differs from its lock."""
+    root, home = helpers.git_project(directory)
+    (root / "pipeline.py").write_text(_LINKED_OUTPUT)
+    agreement._seed(root)
+    tracked = root / "data" / "d"
+    tracked.mkdir()
+    (tracked / "f.txt").write_text("tracked\n")
+    helpers.ok(helpers.run_pivot(root, home, "track", "data/d"))
+    for args in (("add", "-A"), ("commit", "-qm", "tracked data/d")):
+        helpers.ok(helpers.run_cli(root, home, "git", *args))
+    output = root / "data" / "p" / "s"
+    (output / "x.pvt").symlink_to("../../d")
+    # A new file: the old one may be a read-only link of its cache object
+    (output / "a.txt").unlink()
+    (output / "a.txt").write_text("edited\n")
+
+
+def _helper_remove_tracked(root: pathlib.Path) -> None:
+    removal.clear_path(root / "data" / "d")
+
+
+def _helper_keep_tracked(root: pathlib.Path) -> None:
+    """Leave data/d in place."""
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(("repro", "--checkout-missing"), id="repro"),
+        pytest.param(("repro", "--keep-going", "--checkout-missing"), id="keep-going"),
+        pytest.param(("repro", "--all", "--keep-going", "--checkout-missing"), id="leave-out"),
+    ],
+)
+@pytest.mark.parametrize(
+    "remove",
+    [
+        pytest.param(_helper_remove_tracked, id="restored-target"),
+        pytest.param(_helper_keep_tracked, id="present-target-control"),
+    ],
+)
+def test_an_output_holding_a_link_to_a_directory_the_start_restores_is_restored(
+    tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
+    projects: helpers.SharedProjects,
+    remove: Callable[[pathlib.Path], None],
+    command: tuple[str, ...],
+) -> None:
+    """p/s's output holds a user's link x.pvt to data/d, a tracked directory. The run's start
+    restores data/d before p/s's turn, so the link names a directory, not a sidecar, and p/s's
+    restore replaces nothing a user owns, as where data/d stood."""
+    root, _ = projects.git_project("linked-output", _helper_linked_output_seed, tmp_path / "case")
+    remove(root)
+    tracked = root / "data" / "d"
+    output = root / "data" / "p" / "s"
+    present = tracked.exists()
+
+    predictions = restored._helper_command_predictions(root, command, _surfaces(request, _COMMAND))
+    assert (tracked.exists(), (output / "a.txt").read_text()) == (present, "edited\n")
+    ran = restored._helper_run(root, command)
+
+    assert ran.returncode == 0, ran.stderr
+    assert ran["p/s"].outcome == "restore", ran.events
+    assert (tracked / "f.txt").read_text() == "tracked\n"
+    assert (output / "a.txt").read_text() == "a\n"
+    restored._helper_assert_predictions(predictions, ran)
+    _helper_assert_reasons(predictions, ran)
+
+
+def test_restored_entry_parts_cover_every_prediction() -> None:
+    """Each part (``_PARTS``) names a test of this module and is a part of the predictions that
+    test makes; between them the parts hold every prediction; each regression row holds every
+    prediction its test makes. A set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full
+    grid."""
+    outside = helpers.seeded_range_outside(_FULL)
+
+    for case, part in _PARTS.items():
+        test = case.partition("[")[0]
+        assert test in globals(), case
+        assert part and set(part) <= set(_ORDINARY if test in _ORDINARY_TESTS else _COMMAND), case
+    assert {surface for part in _PARTS.values() for surface in part} == set(_ORDINARY)
+    for case in (
+        f"{_RECREATED_OUTPUT_TEST}[recreated-parent]",
+        f"{_RECREATED_OUTPUT_TEST}[kept-parent]",
+        f"{_DIRECTORY_LINK_TEST}[restored-target-repro]",
+        f"{_DIRECTORY_LINK_TEST}[restored-target-keep-going]",
+        f"{_DIRECTORY_LINK_TEST}[restored-target-leave-out]",
+    ):
+        assert _PARTS[case] == _COMMAND, case
+    assert _PARTS[f"{_SIDECAR_LINK_TEST}[restored-target]"] == _ORDINARY
+    assert outside is None, outside

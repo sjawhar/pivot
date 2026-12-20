@@ -3,10 +3,13 @@
 
 The tests of ``_FIXED`` run their fixed cases in the normal test job, which between them reach
 each fault, read site and mode the cases of the full grid (``_FULL``) reach; a fixed case of
-``_PARTS`` reads a part of the surfaces, and each test has a fixed case that reads every one.
-``PIVOT_DIFFERENTIAL_SEEDS=N`` runs, beside the fixed cases, cases 0 to N-1 of the full grid on
-every surface, and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; a range that is empty or
-reaches past the grid fails ``test_skip_decision_fixed_cases_cover_every_fault_site_and_mode``.
+``_PARTS`` reads a part of the surfaces. Each test of a row of the Design table
+(``_DESIGN_ROWS``) reads every surface in the normal test job, and the fixed cases of the other
+tests read every surface between them. The tests of several rows read the one prediction and run
+of the ``variants`` project (``_Seeds.variants``). ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs, beside
+the fixed cases, cases 0 to N-1 of the full grid on every surface, and
+``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; a range that is empty or reaches past the grid
+fails ``test_skip_decision_fixed_cases_cover_every_fault_site_and_mode``.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ import errno
 import functools
 import http.client
 import http.server
+import inspect
 import itertools
 import json
 import os
@@ -24,6 +28,7 @@ import pathlib
 import re
 import shutil
 import stat
+import subprocess
 import tempfile
 import threading
 import urllib.parse
@@ -46,7 +51,6 @@ from tests.cli import test_shared_run_cache as shared
 from tests.remote import test_remote_run_cache as restores
 
 if TYPE_CHECKING:
-    import subprocess
     from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 
     from _pytest.mark import ParameterSet
@@ -448,11 +452,182 @@ def _seed_project(base: pathlib.Path, name: str, *, seeded: bool, beside: bool) 
     return {"root": str(root.relative_to(base)), "run_keys": _seed(root) if seeded else {}}
 
 
+# The params value of each variant of test/value and test/metric in the ``variants`` project, by
+# stage: each output holds bytes of its own, so no two share a cache object
+_VARIANT_VALUES = {
+    "test/value@skip": "skip",
+    "test/value@edited": "edited",
+    "test/value@missing": "missing",
+    "test/value@lost": "lost",
+    "test/value@row": "row",
+    "test/value@rerun": "rerun",
+    "test/metric@changed": "metric-changed",
+    "test/metric@missing": "metric-missing",
+    "test/metric@cached": "metric-cached",
+}
+
+# What every surface and the run decide for each variant of the ``variants`` project, by stage
+_VARIANT_OUTCOMES = {
+    "test/value@skip": "skip",
+    "test/value@edited": "restore",
+    "test/value@missing": "restore",
+    "test/value@lost": "run",
+    "test/value@row": "run_cache",
+    "test/value@rerun": "run",
+    "test/metric@changed": "run",
+    "test/metric@missing": "run",
+    "test/metric@cached": "run",
+}
+
+
+def _variants_project(base: pathlib.Path) -> dict[str, Any]:
+    """The ``variants`` project, built under ``base``: each variant of ``_VARIANT_VALUES``,
+    independent of the others, run once; test/value@row run again at other params, then given
+    its own back, so its local row restores it; then test/value@skip left as it is, the output
+    of test/value@edited edited by hand and that of test/value@missing deleted (the cache holds
+    both), that of test/value@lost gone from the disk and the cache, a rerun mark in the lock of
+    test/value@rerun, the metric output of test/metric@changed edited by hand and those of
+    test/metric@missing and test/metric@cached deleted, where an unrelated tracked file,
+    copy.json, caches the bytes of the last. Its prediction on every surface (``_prediction``),
+    with and without ``--allow-missing``, then its run. Recorded as its root, relative to
+    ``base``, the run key of each stage the first run reported, both predictions
+    (``_prediction_record``), the run (``_ran_record``) and the text of each output of
+    test/value after the run."""
+    base.mkdir()
+    root = _project(base, "commit")
+    path = root / "pipeline.py"
+    code = path.read_text()
+    for name in ("value", "metric"):
+        call = f"    {name}_out = {name}(params=_Params())"
+        assert call in code
+        variants = [
+            stage.rpartition("@")[2]
+            for stage in _VARIANT_VALUES
+            if stage.startswith(f"test/{name}@")
+        ]
+        blocks = [
+            f'    with pipeline.variant("{variant}"):\n        {name}(params=_Params())'
+            for variant in variants
+        ]
+        code = code.replace(call, "\n".join(blocks))
+    path.write_text(code)
+    values: dict[str, dict[str, object]] = {
+        stage: {"value": value} for stage, value in _VARIANT_VALUES.items()
+    }
+    _params(root, values)
+    run_keys = _seed(root)
+    _params(root, {**values, "test/value@row": {"value": "row-b"}})
+    _seed(root)
+    _params(root, values)
+    for stage in ("test/value@edited", "test/value@missing"):
+        (root / f"data/{stage}.txt").unlink()
+    _helper_other_bytes(root / "data/test/value@edited.txt")
+    _lost_output(root, "test/value@lost")
+    marked = lock.StageLock("test/value@rerun", root / ".pivot" / "stages").path
+    body = yaml.safe_load(marked.read_text())
+    body["code_manifest"][f"{skip.UNCOVERED_IMPORT_KEY_PREFIX}pipeline"] = "1"
+    marked.write_text(yaml.safe_dump(body))
+    with _loaded(root) as pipeline:
+        metrics = {
+            stage: helpers.get_output_path(stage, pipeline=pipeline)
+            for stage in _VARIANT_VALUES
+            if stage.startswith("test/metric@")
+        }
+    (root / "copy.json").write_bytes(metrics["test/metric@cached"].read_bytes())
+    helpers.ok(_cli(root, "track", "copy.json"))
+    for output in metrics.values():
+        output.unlink()
+    _helper_other_bytes(metrics["test/metric@changed"])
+    predicted = _prediction(root)
+    allowed = _prediction(root, extra=("--allow-missing",))
+    ran = _run(root)
+    return {
+        "root": str(root.relative_to(base)),
+        "run_keys": run_keys,
+        "predicted": _prediction_record(predicted),
+        "allowed": _prediction_record(allowed),
+        "ran": _ran_record(ran),
+        "outputs": {
+            stage: (root / f"data/{stage}.txt").read_text()
+            for stage in _VARIANT_VALUES
+            if stage.startswith("test/value@")
+        },
+    }
+
+
+class _Variants(NamedTuple):
+    """The ``variants`` project as ``_variants_project`` recorded it: its root, the run key of
+    each stage its first run reported, its prediction without and with ``--allow-missing``, the
+    run after them, and the text of each output of test/value after that run, by stage."""
+
+    root: pathlib.Path
+    run_keys: dict[str, str]
+    predicted: _Predicted
+    allowed: _Predicted
+    ran: _Ran
+    outputs: dict[str, str]
+
+
+def _process_record(proc: subprocess.CompletedProcess[str]) -> list[object]:
+    return [proc.returncode, proc.stdout, proc.stderr]
+
+
+def _recorded_process(record: Sequence[Any]) -> subprocess.CompletedProcess[str]:
+    returncode, stdout, stderr = record
+    return subprocess.CompletedProcess[str]([], returncode, stdout, stderr)
+
+
+def _ran_record(ran: dict[str, Seen]) -> list[object]:
+    """``ran`` (``_Ran``) as JSON holds it (``_recorded_ran``)."""
+    assert isinstance(ran, _Ran)
+    stdout = "".join(json.dumps(event) + "\n" for event in ran.events)
+    return _process_record(subprocess.CompletedProcess([], ran.returncode, stdout, ran.stderr))
+
+
+def _recorded_ran(record: Sequence[Any]) -> _Ran:
+    return _Ran(_recorded_process(record))
+
+
+def _prediction_record(predicted: dict[str, dict[str, Seen]]) -> dict[str, Any]:
+    """``predicted`` (``_prediction``), which names no stage that waits, as JSON holds it
+    (``_recorded_prediction``)."""
+    assert isinstance(predicted, _Predicted)
+    assert predicted.before_run is None
+    return {
+        "surfaces": dict(predicted),
+        "rows": predicted.rows,
+        "api_rows": predicted.api_rows,
+        "commands": {
+            surface: _process_record(proc) for surface, proc in predicted.commands.items()
+        },
+        "leave_out_ran": None
+        if predicted.leave_out_ran is None
+        else _ran_record(predicted.leave_out_ran),
+    }
+
+
+def _recorded_prediction(root: pathlib.Path, record: Mapping[str, Any]) -> _Predicted:
+    """The prediction of the project at ``root`` that ``record`` (``_prediction_record``)
+    holds."""
+    predicted = _Predicted(root)
+    for surface, rows in record["surfaces"].items():
+        predicted[surface] = {stage: Seen(*seen) for stage, seen in rows.items()}
+    predicted.rows = record["rows"]
+    predicted.api_rows = record["api_rows"]
+    predicted.commands = {
+        surface: _recorded_process(proc) for surface, proc in record["commands"].items()
+    }
+    if record["leave_out_ran"] is not None:
+        predicted.leave_out_ran = _recorded_ran(record["leave_out_ran"])
+    return predicted
+
+
 class _Seeds:
     """The projects tests start from: each built once in ``base`` (``_seed_project``), the
     first time a test asks for it, for every xdist worker that shares ``base``
-    (``helpers.built_once``), and copied for each test; and the prediction of a seeded project,
-    held to its run, made once for those workers (``agreed``)."""
+    (``helpers.built_once``), and copied for each test; the prediction of a seeded project,
+    held to its run, made once for those workers (``agreed``); and the ``variants`` project,
+    predicted and run once for them (``variants``)."""
 
     _base: pathlib.Path
     _seeded: dict[tuple[str, bool, bool], tuple[pathlib.Path, dict[str, str]]]
@@ -485,19 +660,16 @@ class _Seeds:
         shutil.copytree(source, root, symlinks=True)
         return root, dict(run_keys)
 
-    def agreed(self, name: str) -> dict[str, dict[str, Seen]]:
+    def agreed(self, name: str) -> _Predicted:
         """Every surface's prediction (``_prediction``) of the seeded project ``name`` names,
         made once (``helpers.built_once``), the first time a test asks for it, on a copy of its
         own, and held to the run of a copy of that copy (``_compare_copy``)."""
         record = helpers.built_once(
             self._base / f"agreed-{name}", functools.partial(self._agree, name=name)
         )
-        return {
-            surface: {stage: Seen(*seen) for stage, seen in rows.items()}
-            for surface, rows in record.items()
-        }
+        return _recorded_prediction(pathlib.Path(record["root"]), record["predicted"])
 
-    def _agree(self, built: pathlib.Path, name: str) -> dict[str, dict[str, Seen]]:
+    def _agree(self, built: pathlib.Path, name: str) -> dict[str, Any]:
         del built
         # Each attempt copies into a directory of its own: after one that failed, the next
         # test that asks meets that failure again, not the copy it left
@@ -505,7 +677,22 @@ class _Seeds:
         root, _ = self.copy(attempt, name)
         predicted = _prediction(root)
         _compare_copy(predicted)
-        return predicted
+        return {"root": str(root), "predicted": _prediction_record(predicted)}
+
+    def variants(self) -> _Variants:
+        """The ``variants`` project (``_variants_project``), built, predicted and run once
+        (``helpers.built_once``), the first time a test asks for it."""
+        built = self._base / "shared-variants"
+        record = helpers.built_once(built, _variants_project)
+        root = built / record["root"]
+        return _Variants(
+            root,
+            record["run_keys"],
+            _recorded_prediction(root, record["predicted"]),
+            _recorded_prediction(root, record["allowed"]),
+            _recorded_ran(record["ran"]),
+            record["outputs"],
+        )
 
 
 @pytest.fixture(scope="module")
@@ -885,17 +1072,27 @@ def assert_agree(predicted: dict[str, dict[str, Seen]], ran: dict[str, Seen]) ->
             assert seen == reference[name], (surface, name)
             assert seen.run_key is None
             assert seen.waits_on != []
-    # Replay from the state before the full run, then decide only with known upstream bytes.
-    for name, seen in reference.items():
-        if seen.outcome != "waits":
-            continue
-        with tempfile.TemporaryDirectory(dir=predicted.root.parent) as scratch:
-            copied = pathlib.Path(scratch) / "project"
-            assert predicted.before_run is not None
-            shutil.copytree(predicted.before_run, copied, symlinks=True)
-            _seed(copied, *seen.waits_on)
+    # Replay from the state before the full run, then decide only with known upstream bytes. A
+    # stage that waits on the stage replayed last alone replays on that replay's copy: its run,
+    # exiting 0, left the copy as `pivot repro <that stage>` leaves the state before the run.
+    with contextlib.ExitStack() as stack:
+        last: tuple[str, pathlib.Path] | None = None
+        for name, seen in reference.items():
+            if seen.outcome != "waits":
+                continue
+            if last is not None and seen.waits_on == [last[0]]:
+                copied = last[1]
+            else:
+                scratch = stack.enter_context(
+                    tempfile.TemporaryDirectory(dir=predicted.root.parent)
+                )
+                copied = pathlib.Path(scratch) / "project"
+                assert predicted.before_run is not None
+                shutil.copytree(predicted.before_run, copied, symlinks=True)
+                _seed(copied, *seen.waits_on)
             after = _api_rows(copied, [name])
             actual = _run(copied, targets=[name])
+            assert isinstance(actual, _Ran)
             selected = [
                 row for row in after if row["stage"] == name or row["stage"].startswith(f"{name}@")
             ]
@@ -909,6 +1106,7 @@ def assert_agree(predicted: dict[str, dict[str, Seen]], ran: dict[str, Seen]) ->
                 assert _seen(row, row["waits_on"]) == actual[row["stage"]] == ran[row["stage"]]
                 if predicted.leave_out_ran is not None:
                     assert actual[row["stage"]] == predicted.leave_out_ran[row["stage"]]
+            last = (name, copied) if actual.returncode == 0 else None
     if predicted.before_run is not None:
         shutil.rmtree(predicted.before_run.parent)
 
@@ -936,23 +1134,11 @@ def _reason(predicted: dict[str, dict[str, Seen]], stage: str, reason: str) -> N
             assert row["reason"] == reason
 
 
-def _lost_output(root: pathlib.Path, stage: str = "test/value") -> None:
+def _lost_output(root: pathlib.Path, stage: str) -> None:
     output = root / f"data/{stage}.txt"
     output.unlink()
     (record,) = shared._lock_data(root, stage)["output_hashes"].values()
     cache.get_cache_path(root / ".pivot/cache/files", record["hash"]).unlink()
-
-
-def _local_row_project(
-    seeds: _Seeds, tmp_path: pathlib.Path, pipeline: str = "value"
-) -> tuple[pathlib.Path, str]:
-    root, run_keys = seeds.copy(tmp_path, pipeline)
-    stage = "test/plan" if pipeline == "mapped" else "test/value"
-    key = run_keys[stage]
-    _params(root, {stage: {"value": "c d" if pipeline == "mapped" else "b"}})
-    _seed(root)
-    _params(root, {stage: {"value": "a b" if pipeline == "mapped" else "a"}})
-    return root, key
 
 
 def _drop_local_rows(root: pathlib.Path) -> None:
@@ -995,12 +1181,46 @@ class _Case(NamedTuple):
 _KEEP_GOING = "mode: keep-going"
 _PRODUCER_CANNOT_RUN = "fault: the producer cannot run"
 
+# The test of each row of the Design table: each runs on every surface in the normal test job,
+# with a fixed case outside ``_PARTS`` where it is a test of ``_FIXED``
+_DESIGN_ROWS = frozenset(
+    {
+        "test_a_matching_lock_with_every_output_on_disk_is_skip",
+        "test_an_output_edited_by_hand_or_missing_from_disk_is_restore",
+        "test_an_output_on_neither_disk_nor_cache_is_run",
+        "test_dry_run_allow_missing_with_an_output_on_neither_disk_nor_cache_is_run",
+        "test_a_changed_or_missing_metric_output_is_run",
+        "test_params_a_b_a_is_run_cache_from_the_local_row",
+        "test_params_a_b_a_with_an_output_the_cache_lacks_is_run",
+        "test_a_remote_row_is_run_cache_from_the_remote",
+        "test_a_remote_row_without_the_remote_tier_is_run",
+        "test_a_remote_object_whose_bytes_fail_their_hash_is_the_one_difference",
+        "test_a_remote_row_miss_is_run_and_named_once",
+        "test_an_unreachable_remote_is_run_and_named_once",
+        "test_force_is_run",
+        "test_a_lock_with_a_rerun_mark_is_run_and_reads_no_row",
+        "test_an_incremental_metric_or_unsafe_stage_with_no_matching_lock_reads_no_row",
+        "test_a_missing_dependency_is_cannot_run_and_refused_before_any_stage",
+        "test_dry_run_allow_missing_decides_a_missing_dependency_as_if_it_were_back",
+        "test_an_unreadable_dependency_is_cannot_run",
+        "test_params_that_do_not_validate_are_cannot_run",
+        "test_a_restart_proof_is_cannot_run_and_refused_before_any_stage",
+        "test_absent_objects_read_by_hash_are_run",
+        "test_dry_run_allow_missing_with_absent_objects_read_by_hash_is_run",
+        "test_read_objects_known_on_the_current_remote_are_skip",
+        "test_a_chain_below_a_stage_that_runs_waits",
+        "test_a_mapped_stage_whose_producer_is_not_current_waits",
+        "test_a_mapped_stage_whose_producer_is_current_or_restored_from_a_row_is_expanded",
+        "test_pivot_run_after_an_upstream_output_edited_by_hand_is_run",
+        "test_commit_with_no_stage_named_commits_what_the_decision_does_not_skip_or_restore",
+        "test_commit_commits_a_stage_with_a_no_commit_record",
+        "test_verify_passes_only_skip_and_restore",
+        "test_verify_allow_missing_passes_outputs_only_on_the_remote",
+    }
+)
+
 # What each case of the full grid reaches, by test, in the order of the module, and by id
 _REACHES: dict[str, dict[str, frozenset[str]]] = {
-    "test_a_changed_or_missing_metric_output_is_run": {
-        "changed": frozenset({"fault: a metric output's bytes changed"}),
-        "missing": frozenset({"fault: a metric output missing from disk"}),
-    },
     "test_params_a_b_a_with_an_output_the_cache_lacks_is_run": {
         "local-only": frozenset({"fault: a local row names an object the cache lacks"}),
         "remote-also-holds-row": frozenset(
@@ -1017,6 +1237,9 @@ _REACHES: dict[str, dict[str, frozenset[str]]] = {
         "no-row": frozenset(
             {"fault: a locked param too deep to compare", "site: the local row at the current key"}
         ),
+    },
+    "test_a_deepest_param_changed_only_at_its_innermost_level_runs_and_back_is_run_cache": {
+        "a_b_a": frozenset({"fault: a param as deep as the decision encodes changed innermost"}),
     },
     # A kind of row miss (``run_cache.MissKind``) reaches the walk and the run through one of
     # three reads: the row's GET, the check of the body it brings, or the HEAD of the objects it
@@ -1036,9 +1259,21 @@ _REACHES: dict[str, dict[str, frozenset[str]]] = {
         "metric": frozenset({"fault: a stage no row may restore, its lock not matching"}),
         "unsafe": frozenset({"fault: a stage no row may restore, its lock not matching"}),
     },
+    "test_an_unreadable_dependency_is_cannot_run": {
+        "fifo": frozenset({"fault: a dependency that is a FIFO"}),
+        "tracked_file_this_user_cannot_read": frozenset(
+            {"fault: a tracked dependency this user cannot read"}
+        ),
+    },
+    "test_params_too_deep_to_serialize_are_refused_before_any_write": {
+        "nested_past_the_limit": frozenset({"fault: params too deep to serialize"}),
+    },
     "test_absent_objects_read_by_hash_are_run": {
         "absent": frozenset({"fault: an object read by hash absent, indexed for no URL"}),
         "other_url": frozenset({"fault: an object read by hash absent, indexed for another URL"}),
+    },
+    "test_a_lock_that_cannot_be_read_fails_that_stage_alone": {
+        "a_directory_at_the_lock": frozenset({"fault: a lock that cannot be read"}),
     },
     "test_a_mapped_stage_whose_producer_is_not_current_waits": {
         "params_changed": frozenset({"fault: the producer's params changed"}),
@@ -1056,6 +1291,19 @@ _REACHES: dict[str, dict[str, frozenset[str]]] = {
         "current": frozenset({"site: an expansion over the listing of a producer that skips"}),
         "restore": frozenset({"site: an expansion over the listing of a producer that restores"}),
         "row": frozenset({"site: an expansion over the listing a producer's row restores"}),
+    },
+    "test_a_stage_reading_a_path_a_waiting_mapped_stage_may_remove_waits_on_it": {
+        "producer_params_changed": frozenset(
+            {"site: a reader of a file the expansion of a mapped stage that waits may remove"}
+        ),
+    },
+    "test_a_stage_reading_a_path_an_expanded_mapped_stage_keeps_does_not_wait": {
+        "producer_current": frozenset(
+            {
+                "site: an expansion over the listing of a producer that skips",
+                "site: a later reader of a file of an instance the expansion keeps",
+            }
+        ),
     },
     "test_a_stage_reading_a_path_of_a_mapped_stage_the_run_never_expands_is_decided_as_it_runs": {
         "producer_cannot_run": frozenset({_PRODUCER_CANNOT_RUN, _KEEP_GOING}),
@@ -1080,6 +1328,11 @@ _REACHES: dict[str, dict[str, frozenset[str]]] = {
             {"site: a later reader of a file of an instance the expansion keeps", _KEEP_GOING}
         ),
     },
+    "test_a_prediction_refuses_a_hidden_module_where_its_run_sends_that_reader_to_a_worker": {
+        "json_py_in_the_project": frozenset(
+            {"fault: a project file that hides a module the workers import", _KEEP_GOING}
+        ),
+    },
     "test_a_mapped_stage_reading_a_stage_that_cannot_run_waits_and_removes_nothing": {
         "shared_input_cannot_run": frozenset(
             {"fault: the producer of a mapped stage's shared input cannot run", _KEEP_GOING}
@@ -1099,6 +1352,11 @@ _REACHES: dict[str, dict[str, frozenset[str]]] = {
             {"site: the waits_on of a mapped stage over a producer's files and its instances"}
         ),
     },
+    "test_a_mapped_stage_whose_expansion_its_steps_refuse_cannot_run": {
+        "a_key_that_cannot_name_a_stage": frozenset(
+            {"fault: an expansion its steps refuse", _KEEP_GOING}
+        ),
+    },
 }
 
 _FULL = tuple(
@@ -1109,21 +1367,38 @@ _FULL = tuple(
 
 # The cases of each test the normal test job runs, by id
 _FIXED: dict[str, frozenset[str]] = {
-    "test_a_changed_or_missing_metric_output_is_run": frozenset({"changed"}),
     "test_params_a_b_a_with_an_output_the_cache_lacks_is_run": frozenset({"remote-also-holds-row"}),
     "test_a_locked_param_too_deep_to_compare_is_changed": frozenset({"local-row"}),
+    "test_a_deepest_param_changed_only_at_its_innermost_level_runs_and_back_is_run_cache": (
+        frozenset({"a_b_a"})
+    ),
     "test_a_remote_row_miss_is_run_and_named_once": frozenset(
         {"unreadable", "object_missing", "refused"}
     ),
     "test_an_incremental_metric_or_unsafe_stage_with_no_matching_lock_reads_no_row": frozenset(
         {"incremental"}
     ),
+    "test_an_unreadable_dependency_is_cannot_run": frozenset(
+        {"fifo", "tracked_file_this_user_cannot_read"}
+    ),
+    "test_params_too_deep_to_serialize_are_refused_before_any_write": frozenset(
+        {"nested_past_the_limit"}
+    ),
     "test_absent_objects_read_by_hash_are_run": frozenset({"other_url"}),
+    "test_a_lock_that_cannot_be_read_fails_that_stage_alone": frozenset(
+        {"a_directory_at_the_lock"}
+    ),
     "test_a_mapped_stage_whose_producer_is_not_current_waits": frozenset(
         {"params_changed", "output_lost_on_remote"}
     ),
     "test_a_mapped_stage_whose_producer_is_current_or_restored_from_a_row_is_expanded": frozenset(
         {"restore", "row"}
+    ),
+    "test_a_stage_reading_a_path_a_waiting_mapped_stage_may_remove_waits_on_it": frozenset(
+        {"producer_params_changed"}
+    ),
+    "test_a_stage_reading_a_path_an_expanded_mapped_stage_keeps_does_not_wait": frozenset(
+        {"producer_current"}
     ),
     "test_a_stage_reading_a_path_of_a_mapped_stage_the_run_never_expands_is_decided_as_it_runs": (
         frozenset(
@@ -1135,6 +1410,9 @@ _FIXED: dict[str, frozenset[str]] = {
             }
         )
     ),
+    "test_a_prediction_refuses_a_hidden_module_where_its_run_sends_that_reader_to_a_worker": (
+        frozenset({"json_py_in_the_project"})
+    ),
     "test_a_mapped_stage_reading_a_stage_that_cannot_run_waits_and_removes_nothing": frozenset(
         {"shared_input_cannot_run", "shared_input_current"}
     ),
@@ -1145,15 +1423,34 @@ _FIXED: dict[str, frozenset[str]] = {
             "mapped_over_a_mapped_stage_and_its_producer",
         }
     ),
+    "test_a_mapped_stage_whose_expansion_its_steps_refuse_cannot_run": frozenset(
+        {"a_key_that_cannot_name_a_stage"}
+    ),
 }
 
 # The surfaces of ``_COMMAND_SURFACES`` each fixed case named here reads in the normal test job,
 # by test and id; each other fixed case reads every one. A part holds each surface whose rows its
-# test's own assertions read.
+# test's own assertions read, and between them the fixed cases of the tests outside
+# ``_DESIGN_ROWS`` read every surface.
 _PARTS: dict[str, dict[str, tuple[str, ...]]] = {
+    "test_a_locked_param_too_deep_to_compare_is_changed": {
+        "local-row": ("status_explain", "explain_text"),
+    },
+    "test_a_deepest_param_changed_only_at_its_innermost_level_runs_and_back_is_run_cache": {
+        "a_b_a": ("dry_run",),
+    },
     "test_a_remote_row_miss_is_run_and_named_once": {
-        "object_missing": ("status", "dry_run", "dry_run_text"),
-        "refused": ("status_explain", "explain_text"),
+        "object_missing": ("dry_run",),
+        "refused": ("status",),
+    },
+    "test_an_unreadable_dependency_is_cannot_run": {
+        "tracked_file_this_user_cannot_read": ("status",),
+    },
+    "test_params_too_deep_to_serialize_are_refused_before_any_write": {
+        "nested_past_the_limit": ("status",),
+    },
+    "test_a_lock_that_cannot_be_read_fails_that_stage_alone": {
+        "a_directory_at_the_lock": ("status",),
     },
     "test_a_mapped_stage_whose_producer_is_not_current_waits": {
         "output_lost_on_remote": ("status", "leave_out"),
@@ -1161,17 +1458,32 @@ _PARTS: dict[str, dict[str, tuple[str, ...]]] = {
     "test_a_mapped_stage_whose_producer_is_current_or_restored_from_a_row_is_expanded": {
         "row": ("leave_out",),
     },
+    "test_a_stage_reading_a_path_a_waiting_mapped_stage_may_remove_waits_on_it": {
+        "producer_params_changed": ("leave_out",),
+    },
+    "test_a_stage_reading_a_path_an_expanded_mapped_stage_keeps_does_not_wait": {
+        "producer_current": ("status",),
+    },
     "test_a_stage_reading_a_path_of_a_mapped_stage_the_run_never_expands_is_decided_as_it_runs": {
+        "producer_cannot_run": ("status", "dry_run"),
         "through_a_stage_that_waits": ("status", "dry_run"),
         "through_a_mapped_stage_that_waits": ("status", "dry_run"),
-        "producer_step_fails": ("status", "dry_run", "leave_out"),
+        "producer_step_fails": ("status", "dry_run"),
+    },
+    "test_a_prediction_refuses_a_hidden_module_where_its_run_sends_that_reader_to_a_worker": {
+        "json_py_in_the_project": ("dry_run",),
     },
     "test_a_mapped_stage_reading_a_stage_that_cannot_run_waits_and_removes_nothing": {
+        "shared_input_cannot_run": ("status", "dry_run"),
         "shared_input_current": ("status", "dry_run"),
     },
     "test_a_mapped_stage_that_waits_names_each_producer_of_its_inputs_not_current": {
-        "mapped_over_a_mapped_stage_that_waits": ("status_explain", "explain_text"),
+        "producer_and_shared_input_not_current": ("status",),
+        "mapped_over_a_mapped_stage_that_waits": ("status",),
         "mapped_over_a_mapped_stage_and_its_producer": ("status", "dry_run", "dry_run_text"),
+    },
+    "test_a_mapped_stage_whose_expansion_its_steps_refuse_cannot_run": {
+        "a_key_that_cannot_name_a_stage": ("status",),
     },
 }
 
@@ -1201,124 +1513,15 @@ def _cases(test: str, params: Sequence[ParameterSet]) -> list[ParameterSet]:
     ]
 
 
-def test_a_matching_lock_with_every_output_on_disk_is_skip(
-    tmp_path: pathlib.Path, seeds: _Seeds
-) -> None:
-    root, _ = seeds.copy(tmp_path)
-    predicted = _prediction(root)
-    _outcome(predicted, {"test/value": "skip"})
-    _reason(predicted, "test/value", "unchanged")
-    assert_agree(predicted, _run(root))
+def test_a_matching_lock_with_every_output_on_disk_is_skip(seeds: _Seeds) -> None:
+    variants = seeds.variants()
+    _outcome(variants.predicted, _VARIANT_OUTCOMES)
+    _reason(variants.predicted, "test/value@skip", "unchanged")
+    assert_agree(variants.predicted, variants.ran)
 
 
 def _helper_other_bytes(output: pathlib.Path) -> None:
     output.write_text("other")
-
-
-def _helper_left_missing(output: pathlib.Path) -> None:
-    """Leave ``output``, which the test removed, missing."""
-
-
-@pytest.mark.parametrize(
-    "make",
-    [
-        pytest.param(_helper_other_bytes, id="edited_by_hand"),
-        pytest.param(_helper_left_missing, id="missing"),
-    ],
-)
-def test_an_output_edited_by_hand_or_missing_from_disk_is_restore(
-    tmp_path: pathlib.Path, seeds: _Seeds, make: Callable[[pathlib.Path], None]
-) -> None:
-    root, _ = seeds.copy(tmp_path)
-    output = root / "data/test/value.txt"
-    output.unlink()
-    make(output)
-    predicted = _prediction(root)
-    _outcome(predicted, {"test/value": "restore"})
-    _reason(predicted, "test/value", "restore outputs from cache")
-    assert_agree(predicted, _run(root))
-    assert output.read_text() == "a"
-    assert isinstance(predicted, _Predicted)
-    assert re.findall(
-        r"^  Status: (.+)$", predicted.commands["explain_text"].stderr, re.MULTILINE
-    ) == ["RESTORE"]
-
-
-def test_an_output_on_neither_disk_nor_cache_is_run(tmp_path: pathlib.Path, seeds: _Seeds) -> None:
-    root, _ = seeds.copy(tmp_path)
-    _lost_output(root)
-    predicted = _prediction(root)
-    _outcome(predicted, {"test/value": "run"})
-    _reason(predicted, "test/value", "Outputs missing from cache")
-    assert isinstance(predicted, _Predicted)
-    assert predicted.rows["status"]["test/value"]["recovery"] == "pull_outputs"
-    assert_agree(predicted, _run(root))
-
-
-def test_dry_run_allow_missing_with_an_output_on_neither_disk_nor_cache_is_run(
-    tmp_path: pathlib.Path, seeds: _Seeds
-) -> None:
-    root, _ = seeds.copy(tmp_path)
-    _lost_output(root)
-    predicted = _prediction(root, extra=("--allow-missing",))
-    _outcome(predicted, {"test/value": "run"})
-    assert_agree(predicted, _run(root))
-
-
-@pytest.mark.parametrize(
-    ("damage", "make", "surfaces"),
-    _cases(
-        "test_a_changed_or_missing_metric_output_is_run",
-        [
-            pytest.param("changed", _helper_other_bytes, id="changed"),
-            pytest.param("missing", _helper_left_missing, id="missing"),
-        ],
-    ),
-)
-def test_a_changed_or_missing_metric_output_is_run(
-    tmp_path: pathlib.Path,
-    seeds: _Seeds,
-    damage: str,
-    make: Callable[[pathlib.Path], None],
-    surfaces: tuple[str, ...],
-) -> None:
-    root, _ = seeds.copy(tmp_path, "metric")
-    with _loaded(root) as pipeline:
-        output = helpers.get_output_path("test/value", pipeline=pipeline)
-    output.unlink()
-    make(output)
-    predicted = _prediction(root, surfaces=surfaces)
-    _outcome(predicted, {"test/value": "run"})
-    _reason(predicted, "test/value", f"Metric output {damage}: test/value")
-    assert_agree(predicted, _run(root))
-
-
-def test_a_deleted_metric_output_is_run_even_when_the_cache_holds_its_bytes(
-    tmp_path: pathlib.Path, seeds: _Seeds
-) -> None:
-    """An unrelated tracked file can cache a metric's bytes, but cannot make it restorable."""
-    root, _ = seeds.copy(tmp_path, "metric")
-    with _loaded(root) as pipeline:
-        output = helpers.get_output_path("test/value", pipeline=pipeline)
-    (root / "copy.json").write_bytes(output.read_bytes())
-    helpers.ok(_cli(root, "track", "copy.json"))
-    output.unlink()
-    predicted = _prediction(root)
-    _outcome(predicted, {"test/value": "run"})
-    _reason(predicted, "test/value", "Metric output missing: test/value")
-    assert_agree(predicted, _run(root))
-
-
-def test_params_a_b_a_is_run_cache_from_the_local_row(
-    tmp_path: pathlib.Path, seeds: _Seeds
-) -> None:
-    root, key = _local_row_project(seeds, tmp_path)
-    predicted = _prediction(root)
-    _outcome(predicted, {"test/value": "run_cache"})
-    _reason(predicted, "test/value", "local run cache")
-    assert isinstance(predicted, _Predicted)
-    assert [(row["source"], row["run_key"]) for row in predicted.api_rows] == [("local", key)]
-    assert_agree(predicted, _run(root))
 
 
 def _helper_no_remote(
@@ -1432,22 +1635,29 @@ def test_a_locked_param_too_deep_to_compare_is_changed(
     assert_agree(predicted, _run(root))
 
 
+@pytest.mark.parametrize(
+    "surfaces",
+    _cases(
+        "test_a_deepest_param_changed_only_at_its_innermost_level_runs_and_back_is_run_cache",
+        [pytest.param(id="a_b_a")],
+    ),
+)
 def test_a_deepest_param_changed_only_at_its_innermost_level_runs_and_back_is_run_cache(
-    tmp_path: pathlib.Path, seeds: _Seeds
+    tmp_path: pathlib.Path, seeds: _Seeds, surfaces: tuple[str, ...]
 ) -> None:
     """A param as deep as the decision encodes, changed only at its innermost value, gets another
-    run key: every surface runs the stage, with no restore. Changed back (a, b, a), every
-    surface restores it from the first run's local row, at the first run's key."""
+    run key: every surface the case reads (``_cases``) runs the stage, with no restore. Changed
+    back (a, b, a), each restores it from the first run's local row, at the first run's key."""
     root, run_keys = seeds.copy(tmp_path, "deepest")
     key = run_keys["test/value"]
     _deepest_leaf(root, "b")
-    changed = _prediction(root)
+    changed = _prediction(root, surfaces=surfaces)
     _outcome(changed, {"test/value": "run"})
     _reason(changed, "test/value", "Params changed")
     assert key not in {rows["test/value"].run_key for rows in changed.values()}
     assert_agree(changed, _run(root))
     _deepest_leaf(root, "a")
-    back = _prediction(root)
+    back = _prediction(root, surfaces=surfaces)
     _outcome(back, {"test/value": "run_cache"})
     _reason(back, "test/value", "local run cache")
     assert {rows["test/value"].run_key for rows in back.values()} == {key}
@@ -2079,24 +2289,6 @@ def test_force_is_run(tmp_path: pathlib.Path, seeds: _Seeds) -> None:
     assert_agree(predicted, _run(root, extra=("--force",)))
 
 
-def test_a_lock_with_a_rerun_mark_is_run_and_reads_no_row(
-    tmp_path: pathlib.Path, seeds: _Seeds
-) -> None:
-    root, _ = seeds.copy(tmp_path)
-    path = root / ".pivot/stages/test/value.lock"
-    body = yaml.safe_load(path.read_text())
-    body["code_manifest"][f"{skip.UNCOVERED_IMPORT_KEY_PREFIX}pipeline"] = "1"
-    path.write_text(yaml.safe_dump(body))
-    predicted = _prediction(root)
-    _outcome(predicted, {"test/value": "run"})
-    _reason(
-        predicted,
-        "test/value",
-        "Previous run imported modules its fingerprint does not cover: pipeline",
-    )
-    assert_agree(predicted, _run(root))
-
-
 @pytest.mark.parametrize(
     ("kind", "stage", "surfaces"),
     _cases(
@@ -2305,30 +2497,38 @@ def _helper_tracked_and_unreadable(root: pathlib.Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("make", "reason"),
-    [
-        pytest.param(
-            _helper_fifo_in_place,
-            "Unreadable deps: data/raw/input.txt (a FIFO, not a file)",
-            id="fifo",
-        ),
-        pytest.param(
-            _helper_tracked_and_unreadable,
-            "Unreadable deps: data/raw/input.txt",
-            id="tracked_file_this_user_cannot_read",
-            marks=pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-0 file"),
-        ),
-    ],
+    ("make", "reason", "surfaces"),
+    _cases(
+        "test_an_unreadable_dependency_is_cannot_run",
+        [
+            pytest.param(
+                _helper_fifo_in_place,
+                "Unreadable deps: data/raw/input.txt (a FIFO, not a file)",
+                id="fifo",
+            ),
+            pytest.param(
+                _helper_tracked_and_unreadable,
+                "Unreadable deps: data/raw/input.txt",
+                id="tracked_file_this_user_cannot_read",
+                marks=pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-0 file"),
+            ),
+        ],
+    ),
 )
 def test_an_unreadable_dependency_is_cannot_run(
-    tmp_path: pathlib.Path, seeds: _Seeds, make: Callable[[pathlib.Path], None], reason: str
+    tmp_path: pathlib.Path,
+    seeds: _Seeds,
+    make: Callable[[pathlib.Path], None],
+    reason: str,
+    surfaces: tuple[str, ...],
 ) -> None:
     """A dependency this user cannot read, a tracked file among them, makes its stage
-    ``cannot_run`` on every surface: the run starts no stage and fails it, each prediction and
-    `pivot status` name it so, and no surface refuses the run for the tracked file's read."""
+    ``cannot_run`` on every surface the case reads (``_cases``): the run starts no stage and
+    fails it, each prediction and `pivot status` name it so, and no surface refuses the run for
+    the tracked file's read."""
     root, _ = seeds.copy(tmp_path, "input", seeded=False)
     make(root)
-    predicted = _prediction(root)
+    predicted = _prediction(root, surfaces=surfaces)
     _outcome(predicted, {"test/read": "cannot_run"})
     for rows in predicted.values():
         assert rows["test/read"].run_key is None
@@ -2360,15 +2560,23 @@ def test_params_that_do_not_validate_are_cannot_run(tmp_path: pathlib.Path, seed
     )
 
 
+@pytest.mark.parametrize(
+    "surfaces",
+    _cases(
+        "test_params_too_deep_to_serialize_are_refused_before_any_write",
+        [pytest.param(id="nested_past_the_limit")],
+    ),
+)
 def test_params_too_deep_to_serialize_are_refused_before_any_write(
-    tmp_path: pathlib.Path, seeds: _Seeds
+    tmp_path: pathlib.Path, seeds: _Seeds, surfaces: tuple[str, ...]
 ) -> None:
-    """Params nested past pydantic's serialization depth: every surface names the stage
-    cannot_run with no run key, for the one refusal, and the run refuses it before it starts the
-    stage or writes a project file, its artifact locks' flock files included."""
+    """Params nested past pydantic's serialization depth: every surface the case reads
+    (``_cases``) names the stage cannot_run with no run key, for the one refusal, and the run
+    refuses it before it starts the stage or writes a project file, its artifact locks' flock
+    files included."""
     refusal = "Parameters for stage 'test/value' are nested too deep to serialize"
     root, _ = seeds.copy(tmp_path, "deep", seeded=False)
-    predicted = _prediction(root)
+    predicted = _prediction(root, surfaces=surfaces)
     _outcome(predicted, {"test/value": "cannot_run"})
     for rows in predicted.values():
         assert rows["test/value"].run_key is None
@@ -2541,18 +2749,25 @@ def test_a_chain_below_a_stage_that_runs_waits(tmp_path: pathlib.Path, seeds: _S
     assert_agree(predicted, _run(root))
 
 
+@pytest.mark.parametrize(
+    "surfaces",
+    _cases(
+        "test_a_lock_that_cannot_be_read_fails_that_stage_alone",
+        [pytest.param(id="a_directory_at_the_lock")],
+    ),
+)
 def test_a_lock_that_cannot_be_read_fails_that_stage_alone(
-    tmp_path: pathlib.Path, seeds: _Seeds
+    tmp_path: pathlib.Path, seeds: _Seeds, surfaces: tuple[str, ...]
 ) -> None:
-    """A directory where test/b's lock belongs: every surface names test/b cannot_run with no
-    run key, test/a skip, and test/c waiting on test/b. The run skips test/a, fails test/b
-    alone with the read's error, and blocks test/c behind it."""
+    """A directory where test/b's lock belongs: every surface the case reads (``_cases``) names
+    test/b cannot_run with no run key, test/a skip, and test/c waiting on test/b. The run skips
+    test/a, fails test/b alone with the read's error, and blocks test/c behind it."""
     root, run_keys = seeds.copy(tmp_path, "chain")
     key = run_keys["test/a"]
     path = lock.StageLock("test/b", root / ".pivot" / "stages").path
     path.unlink()
     path.mkdir()
-    predicted = _prediction(root)
+    predicted = _prediction(root, surfaces=surfaces)
     for surface, rows in predicted.items():
         assert rows == {
             "test/a": Seen("skip", key, []),
@@ -2690,7 +2905,11 @@ def _helper_mapped_directory_gone(seeds: _Seeds, tmp_path: pathlib.Path) -> path
 
 
 def _helper_mapped_local_row(seeds: _Seeds, tmp_path: pathlib.Path) -> pathlib.Path:
-    root, _ = _local_row_project(seeds, tmp_path, "mapped")
+    """The mapped project, run again at test/plan's params c d, then given its own back."""
+    root, _ = seeds.copy(tmp_path, "mapped")
+    _params(root, {"test/plan": {"value": "c d"}})
+    _seed(root)
+    _params(root, {"test/plan": {"value": "a b"}})
     return root
 
 
@@ -2743,8 +2962,15 @@ def test_a_mapped_stage_whose_producer_is_current_or_restored_from_a_row_is_expa
     }
 
 
+@pytest.mark.parametrize(
+    "surfaces",
+    _cases(
+        "test_a_stage_reading_a_path_a_waiting_mapped_stage_may_remove_waits_on_it",
+        [pytest.param(id="producer_params_changed")],
+    ),
+)
 def test_a_stage_reading_a_path_a_waiting_mapped_stage_may_remove_waits_on_it(
-    tmp_path: pathlib.Path, seeds: _Seeds
+    tmp_path: pathlib.Path, seeds: _Seeds, surfaces: tuple[str, ...]
 ) -> None:
     """test/plan's params go from keys a, b and x to a and b, so it runs, and its new listing is
     known only once it has run: test/pack, mapped over its files, waits. test/use, mapped over the
@@ -2752,13 +2978,13 @@ def test_a_stage_reading_a_path_a_waiting_mapped_stage_may_remove_waits_on_it(
     in the order and reads, with no producer, the file test/pack@x's lock records
     (``_REMOVABLE``). With one worker the run runs test/plan, expands test/pack, removing
     test/pack@x, and fails test/use@k, whose input is gone; with more, test/use@k can settle
-    first and skip. So every surface gives test/use@k `waits` on test/pack, whose expansion can
-    remove that file, and no run key. Once test/pack has run, the decision of test/use@k is the
-    run's (`cannot_run`), and a run of test/use@k alone refuses before any stage, its input
-    gone."""
+    first and skip. So every surface the case reads (``_cases``) gives test/use@k `waits` on
+    test/pack, whose expansion can remove that file, and no run key. Once test/pack has run, the
+    decision of test/use@k is the run's (`cannot_run`), and a run of test/use@k alone refuses
+    before any stage, its input gone."""
     root, _ = seeds.copy(tmp_path, "removable")
     _params(root, {"test/plan": {"value": "a b"}, "test/names": {"value": "k"}})
-    predicted = _prediction(root)
+    predicted = _prediction(root, surfaces=surfaces)
     _outcome(
         predicted,
         {"test/plan": "run", "test/names": "skip", "test/pack": "waits", "test/use@k": "waits"},
@@ -2783,14 +3009,22 @@ def test_a_stage_reading_a_path_a_waiting_mapped_stage_may_remove_waits_on_it(
     assert [event for event in events if event["type"] == "stage_start"] == [], events
 
 
+@pytest.mark.parametrize(
+    "surfaces",
+    _cases(
+        "test_a_stage_reading_a_path_an_expanded_mapped_stage_keeps_does_not_wait",
+        [pytest.param(id="producer_current")],
+    ),
+)
 def test_a_stage_reading_a_path_an_expanded_mapped_stage_keeps_does_not_wait(
-    tmp_path: pathlib.Path, seeds: _Seeds
+    tmp_path: pathlib.Path, seeds: _Seeds, surfaces: tuple[str, ...]
 ) -> None:
     """The control of the test above: test/plan is current, so test/pack expands over keys a, b
     and x and keeps test/pack@x. test/use@k, reading the file test/pack@x's lock records, waits
-    on nothing: every surface skips it, as the run does, and every other stage too."""
+    on nothing: every surface the case reads (``_cases``) skips it, as the run does, and every
+    other stage too."""
     root, _ = seeds.copy(tmp_path, "removable")
-    predicted = _prediction(root)
+    predicted = _prediction(root, surfaces=surfaces)
     stages = ("test/plan", "test/names", "test/pack@a", "test/pack@b", "test/pack@x", "test/use@k")
     _outcome(predicted, dict.fromkeys(stages, "skip"))
     assert_agree(predicted, _run(root))
@@ -2937,30 +3171,43 @@ def test_a_stage_reading_a_path_of_a_mapped_stage_the_run_never_expands_is_decid
         assert rows == {**ran, **waiting}, surface
 
 
+@pytest.mark.parametrize(
+    "surfaces",
+    _cases(
+        "test_a_prediction_refuses_a_hidden_module_where_its_run_sends_that_reader_to_a_worker",
+        [pytest.param(id="json_py_in_the_project")],
+    ),
+)
 def test_a_prediction_refuses_a_hidden_module_where_its_run_sends_that_reader_to_a_worker(
-    tmp_path: pathlib.Path, seeds: _Seeds
+    tmp_path: pathlib.Path, seeds: _Seeds, surfaces: tuple[str, ...]
 ) -> None:
     """The first case of the test above, with a project file that hides a module Pivot's
     workers import (`json.py`). With `--keep-going` the run fails test/plan and blocks test/pack.
     It then sends test/use@k to a worker, and the pool start refuses that file before test/use@k
-    starts. Each prediction of that run decides test/use@k `run` and refuses with the run's exit
-    code and error; the leave-out dry run and its run do the same. Each run starts from a copy
-    of its own."""
+    starts. Each prediction of that run the case reads (``_cases``) decides test/use@k `run` and
+    refuses with the run's exit code and error; the leave-out dry run and its run do the same.
+    Each run starts from a copy of its own."""
     root, _ = seeds.copy(tmp_path, "removable")
     _helper_plan_invalid(root)
     _reader_changed(root)
     (root / "json.py").write_text("")
     predictions = {
-        ("repro", "--keep-going", "--json"): [
-            ("repro", "--keep-going", "--dry-run", "--json"),
-            ("repro", "--keep-going", "--dry-run"),
-            ("repro", "--keep-going", "--explain"),
-        ],
-        ("repro", "--all", "--keep-going", "--json"): [
-            ("repro", "--all", "--keep-going", "--dry-run", "--json"),
-        ],
+        ("repro", "--keep-going", "--json"): {
+            "dry_run": ("repro", "--keep-going", "--dry-run", "--json"),
+            "dry_run_text": ("repro", "--keep-going", "--dry-run"),
+            "explain_text": ("repro", "--keep-going", "--explain"),
+        },
+        ("repro", "--all", "--keep-going", "--json"): {
+            "leave_out": ("repro", "--all", "--keep-going", "--dry-run", "--json"),
+        },
     }
-    for run, predicted in predictions.items():
+    read = {
+        run: [args for surface, args in commands.items() if surface in surfaces]
+        for run, commands in predictions.items()
+        if not commands.keys().isdisjoint(surfaces)
+    }
+    assert read != {}
+    for run, predicted in read.items():
         copied = pathlib.Path(tempfile.mkdtemp(dir=root.parent)) / "project"
         shutil.copytree(root, copied, symlinks=True)
         ran = _Ran(_cli(copied, *run))
@@ -3143,20 +3390,30 @@ def test_a_mapped_stage_that_waits_names_each_producer_of_its_inputs_not_current
     assert set(waiting) <= {stage.rpartition("@")[0] for stage in ran if "@" in stage}
 
 
+@pytest.mark.parametrize(
+    "surfaces",
+    _cases(
+        "test_a_mapped_stage_whose_expansion_its_steps_refuse_cannot_run",
+        [pytest.param(id="a_key_that_cannot_name_a_stage")],
+    ),
+)
 def test_a_mapped_stage_whose_expansion_its_steps_refuse_cannot_run(
-    tmp_path: pathlib.Path, seeds: _Seeds
+    tmp_path: pathlib.Path, seeds: _Seeds, surfaces: tuple[str, ...]
 ) -> None:
     """test/plan, run alone after the seed, is current, and one of its files, c@d.txt, has a key
     that cannot name a stage. With `--keep-going` the run refuses test/pack's expansion and fails
     it, with the refusal as its reason, adding and removing no instance. test/use@k reads the
     file test/pack@x holds from the seed, and its code changed, so the run runs it. Every surface
-    names test/pack `cannot_run`, with no run key and that reason, and decides test/use@k as the
-    run does; `pivot status --json` keeps test/pack's status `not_expanded`."""
+    the case reads (``_cases``) names test/pack `cannot_run`, with no run key and that reason,
+    and decides test/use@k as the run does; `pivot status --json` keeps test/pack's status
+    `not_expanded`."""
     root, _ = seeds.copy(tmp_path, "removable")
     _params(root, {"test/plan": {"value": "a b x c@d"}, "test/names": {"value": "k"}})
     _seed(root, "test/plan")
     _reader_changed(root)
-    predicted = _prediction(root, extra=("--keep-going",), refused_expansions=("test/pack",))
+    predicted = _prediction(
+        root, extra=("--keep-going",), refused_expansions=("test/pack",), surfaces=surfaces
+    )
     ran = _run(root, extra=("--keep-going",), refused_expansions=("test/pack",))
     assert isinstance(ran, _Ran)
     assert {name: seen.outcome for name, seen in ran.items()} == {
@@ -3395,19 +3652,103 @@ def test_verify_allow_missing_passes_outputs_only_on_the_remote(
     assert first["missing_files"] == ["data/p/first.txt"]
 
 
+# The tests below read the ``variants`` project, as the first test of the module does, which
+# builds it: here, at the end, xdist workers reach them once it is built, not while each waits on
+# that build.
+
+
+def _explained_status(text: str, stage: str) -> list[str]:
+    """The ``Status:`` lines of the block of ``stage`` in the `--explain` text ``text``."""
+    (body,) = [
+        block.partition("\n")[2]
+        for block in re.split(r"(?:^|\n)Stage: ", text)[1:]
+        if block.partition("\n")[0] == stage
+    ]
+    return re.findall(r"^  Status: (.+)$", body, re.MULTILINE)
+
+
+@pytest.mark.parametrize(
+    "stage",
+    [
+        pytest.param("test/value@edited", id="edited_by_hand"),
+        pytest.param("test/value@missing", id="missing"),
+    ],
+)
+def test_an_output_edited_by_hand_or_missing_from_disk_is_restore(
+    seeds: _Seeds, stage: str
+) -> None:
+    variants = seeds.variants()
+    _outcome(variants.predicted, _VARIANT_OUTCOMES)
+    _reason(variants.predicted, stage, "restore outputs from cache")
+    assert_agree(variants.predicted, variants.ran)
+    assert variants.outputs[stage] == _VARIANT_VALUES[stage]
+    explained = variants.predicted.commands["explain_text"].stderr
+    assert _explained_status(explained, stage) == ["RESTORE"]
+
+
+def test_an_output_on_neither_disk_nor_cache_is_run(seeds: _Seeds) -> None:
+    variants = seeds.variants()
+    _outcome(variants.predicted, _VARIANT_OUTCOMES)
+    _reason(variants.predicted, "test/value@lost", "Outputs missing from cache")
+    assert variants.predicted.rows["status"]["test/value@lost"]["recovery"] == "pull_outputs"
+    assert_agree(variants.predicted, variants.ran)
+
+
+def test_dry_run_allow_missing_with_an_output_on_neither_disk_nor_cache_is_run(
+    seeds: _Seeds,
+) -> None:
+    variants = seeds.variants()
+    _outcome(variants.allowed, _VARIANT_OUTCOMES)
+    assert_agree(variants.allowed, variants.ran)
+
+
+@pytest.mark.parametrize("damage", ["changed", "missing"])
+def test_a_changed_or_missing_metric_output_is_run(seeds: _Seeds, damage: str) -> None:
+    variants = seeds.variants()
+    stage = f"test/metric@{damage}"
+    _outcome(variants.predicted, _VARIANT_OUTCOMES)
+    _reason(variants.predicted, stage, f"Metric output {damage}: {stage}")
+    assert_agree(variants.predicted, variants.ran)
+
+
+def test_a_deleted_metric_output_is_run_even_when_the_cache_holds_its_bytes(
+    seeds: _Seeds,
+) -> None:
+    """An unrelated tracked file can cache a metric's bytes, but cannot make it restorable."""
+    variants = seeds.variants()
+    _outcome(variants.predicted, _VARIANT_OUTCOMES)
+    _reason(variants.predicted, "test/metric@cached", "Metric output missing: test/metric@cached")
+    assert_agree(variants.predicted, variants.ran)
+
+
+def test_params_a_b_a_is_run_cache_from_the_local_row(seeds: _Seeds) -> None:
+    variants = seeds.variants()
+    stage = "test/value@row"
+    _outcome(variants.predicted, _VARIANT_OUTCOMES)
+    _reason(variants.predicted, stage, "local run cache")
+    assert [
+        (row["source"], row["run_key"])
+        for row in variants.predicted.api_rows
+        if row["stage"] == stage
+    ] == [("local", variants.run_keys[stage])]
+    assert_agree(variants.predicted, variants.ran)
+
+
+def test_a_lock_with_a_rerun_mark_is_run_and_reads_no_row(seeds: _Seeds) -> None:
+    variants = seeds.variants()
+    _outcome(variants.predicted, _VARIANT_OUTCOMES)
+    _reason(
+        variants.predicted,
+        "test/value@rerun",
+        "Previous run imported modules its fingerprint does not cover: pipeline",
+    )
+    assert_agree(variants.predicted, variants.ran)
+
+
 # What a test the normal test job runs whole reaches of what a case of the full grid reaches
 _REACHED_ELSEWHERE: dict[str, Callable[..., None]] = {
-    "fault: a metric output missing from disk": (
-        test_a_deleted_metric_output_is_run_even_when_the_cache_holds_its_bytes
-    ),
     "fault: an object read by hash absent, indexed for no URL": (
         test_dry_run_allow_missing_with_absent_objects_read_by_hash_is_run
-    ),
-    "site: an expansion over the listing of a producer that skips": (
-        test_a_stage_reading_a_path_an_expanded_mapped_stage_keeps_does_not_wait
-    ),
-    "site: a later reader of a file of an instance the expansion keeps": (
-        test_a_stage_reading_a_path_an_expanded_mapped_stage_keeps_does_not_wait
     ),
 }
 
@@ -3431,11 +3772,14 @@ def test_skip_decision_fixed_cases_cover_every_fault_site_and_mode(
     reaches. Each test ``_REACHED_ELSEWHERE`` names is a test function of this module with no
     mark, so every run that collects this module runs it whole. A fixed case of ``_PARTS`` reads
     a part of ``_COMMAND_SURFACES``, with `status --json` and `--dry-run --json` where it reads
-    the `--dry-run` text (``_prediction``), and each test has a fixed case that reads every
-    surface. A set ``PIVOT_DIFFERENTIAL_SEEDS`` names one or more cases of the full grid and
-    none past it, and the tests run those on every surface beside their fixed cases
-    (``_cases``): a range of one case that is not fixed runs it and every fixed case, and a range
-    of one fixed case of ``_PARTS`` reads it on every surface."""
+    the `--dry-run` text (``_prediction``). Each test of ``_DESIGN_ROWS`` reads every surface:
+    one of ``_FIXED`` has a fixed case outside ``_PARTS``, and any other takes no surfaces. Each
+    test that takes surfaces is one of ``_FIXED``, and the fixed cases of those outside
+    ``_DESIGN_ROWS`` read every surface between them. A set ``PIVOT_DIFFERENTIAL_SEEDS`` names
+    one or more cases of the full grid and none past it, and the tests run those on every
+    surface beside their fixed cases (``_cases``): a range of one case that is not fixed runs it
+    and every fixed case, and a range of one fixed case of ``_PARTS`` reads it on every
+    surface."""
     outside = helpers.seeded_range_outside(_FULL)
     assert outside is None, outside
     ids = dict[str, set[str]]()
@@ -3449,11 +3793,32 @@ def test_skip_decision_fixed_cases_cover_every_fault_site_and_mode(
     assert set(_PARTS) <= set(_FIXED)
     for test, parts in _PARTS.items():
         assert sorted(set(parts) - _FIXED[test]) == [], test
-        assert _FIXED[test] - set(parts), test
         for case, part in parts.items():
             assert set(part) < set(_COMMAND_SURFACES), (test, case)
             assert part, (test, case)
             assert "dry_run_text" not in part or {"status", "dry_run"} <= set(part), (test, case)
+    tests = {
+        name: inspect.signature(value).parameters
+        for name, value in globals().items()
+        if name.startswith("test_") and callable(value)
+    }
+    assert sorted(_DESIGN_ROWS - set(tests)) == []
+    for test in _DESIGN_ROWS:
+        if test in _FIXED:
+            assert _FIXED[test] - set(_PARTS.get(test, {})), test
+        else:
+            assert "surfaces" not in tests[test], test
+    assert (
+        sorted(test for test, takes in tests.items() if "surfaces" in takes and test not in _FIXED)
+        == []
+    )
+    met = {
+        surface
+        for test in set(_FIXED) - _DESIGN_ROWS
+        for case in _FIXED[test]
+        for surface in _PARTS.get(test, {}).get(case, _COMMAND_SURFACES)
+    }
+    assert met == set(_COMMAND_SURFACES), met
     assert {test.__name__ for test in _REACHED_ELSEWHERE.values()}.isdisjoint(ids)
     for label, test in _REACHED_ELSEWHERE.items():
         assert test.__name__.startswith("test_"), label

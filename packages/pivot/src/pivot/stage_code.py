@@ -10,7 +10,7 @@ import inspect
 import pathlib
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from pivot import code_files, exceptions, loaded_source, registry, skip, types
+from pivot import code_files, exceptions, fingerprint, loaded_source, registry, skip, types
 from pivot.storage import workspace
 
 if TYPE_CHECKING:
@@ -104,33 +104,44 @@ def _fingerprint(
 ) -> _Fingerprint:
     """The fingerprint of the stage ``info`` registers: the registry's, the disk's
     (``ensure_fingerprint``), where it holds each code file's entry that a fingerprint computed
-    now gives through ``view`` (``code_files.current``, which raises that
-    fingerprint's error for a code file missing there). Else, for a ``@no_fingerprint`` stage,
-    that fingerprint, computed now and kept in no cache (``registry.fingerprint_through``): where
-    the run's earlier writes lead a code file to another file or the run's start restores one,
-    and where the disk's fingerprint fails, as the run's need not: the restore writes a file the
-    disk lacks, or the run fails first on a code file its start removes. A watch or serve
-    session's run, whose start cached the fingerprint before those writes, takes it so as a
-    one-shot run computes it at the stage's turn."""
-    try:
-        cached = pipeline.ensure_fingerprint(info["name"])
-    except exceptions.PivotError:
-        if not info["no_fingerprint"] or view is workspace.DISK:
-            raise
-    else:
-        hashed = info["hashed_code_files"] if "hashed_code_files" in info else {}
-        if code_files.current(info, project_root, view, code_files.Cached(cached, hashed)):
-            return _Fingerprint(
-                cached,
-                info["unsafe_fingerprint"],
-                info["read_submodules"] if "read_submodules" in info else (),
-                info["source_evidence"].records if "source_evidence" in info else None,
-            )
-        if view is workspace.DISK:
-            computed, evidence = registry.refresh_fingerprint(pipeline.get_stage(info["name"]))
-            return _Fingerprint(
-                computed.manifest, computed.unsafe, computed.read_submodules, evidence.records
-            )
+    now gives through ``view`` (``code_files.current``, which raises that fingerprint's error for
+    a code file missing there) and each other workspace read it made gives its answer through
+    ``view`` too (``fingerprint.SourceEvidence.holds_through``: a code file's resolution, a module
+    located by name, a source file's bytes). Else that fingerprint, computed now and kept in no
+    cache (``registry.fingerprint_through``): where the run's earlier writes lead a code file to
+    another file, restore one or a module a stage imports, or remove a link a function's file is
+    reached by; and where the disk's fingerprint fails, as the run's need not: the restore writes
+    a file the disk lacks, or the run fails first on a code file its start removes (for a stage
+    that is not ``@no_fingerprint``, where a workspace read the failed fingerprint made answers
+    otherwise through ``view``). A watch or serve session's run, whose start cached the
+    fingerprint before those writes, takes it so as a one-shot run computes it at the stage's
+    turn."""
+    with fingerprint.failed_attempt_located() as failed:
+        try:
+            cached = pipeline.ensure_fingerprint(info["name"])
+        except exceptions.PivotError:
+            if view is workspace.DISK or (
+                not info["no_fingerprint"] and fingerprint.located_hold(failed, view)
+            ):
+                raise
+        else:
+            hashed = info["hashed_code_files"] if "hashed_code_files" in info else {}
+            if code_files.current(info, project_root, view, code_files.Cached(cached, hashed)) and (
+                view is workspace.DISK
+                or "source_evidence" not in info
+                or info["source_evidence"].holds_through(view)
+            ):
+                return _Fingerprint(
+                    cached,
+                    info["unsafe_fingerprint"],
+                    info["read_submodules"] if "read_submodules" in info else (),
+                    info["source_evidence"].records if "source_evidence" in info else None,
+                )
+            if view is workspace.DISK:
+                computed, evidence = registry.refresh_fingerprint(pipeline.get_stage(info["name"]))
+                return _Fingerprint(
+                    computed.manifest, computed.unsafe, computed.read_submodules, evidence.records
+                )
     computed, evidence = registry.fingerprint_through(info, view)
     return _Fingerprint(
         computed.manifest, computed.unsafe, computed.read_submodules, evidence.records

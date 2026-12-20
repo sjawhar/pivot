@@ -556,10 +556,9 @@ def restorable_tracked_files(
                     raise
                 listing_errors[pathlib.Path(path)] = error
                 continue
-        hashes = [record["hash"]] if members is None else [e["hash"] for e in members["files"]]
         if not all(
             cache_mod.resolve_cache_object_path(cache_dir, content_hash) is not None
-            for content_hash in hashes
+            for content_hash in cache_mod.restore_objects(record, members)
         ):
             continue
         if foreseen is None:

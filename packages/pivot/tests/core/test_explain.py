@@ -1359,6 +1359,7 @@ def test_workspace_observer_waits_for_a_producer_without_reading_its_missing_out
         project_root=tmp_path,
         known={dep.identity: FileHash(hash=_A_CSV_HASH, isexec=False)},
         lock_known={dep.identity: known},
+        tracked=explain.UNTRACKED,
         published=cache.Published(tmp_path / ".pivot" / "cache"),
         view=workspace_mod.DISK,
     )
@@ -1398,6 +1399,7 @@ def test_workspace_observer_still_refuses_a_missing_external_input_while_waiting
         state_dir=tmp_path / ".pivot",
         project_root=tmp_path,
         lock_known={produced.identity: None},
+        tracked=explain.UNTRACKED,
         published=cache.Published(tmp_path / ".pivot" / "cache"),
         view=workspace_mod.DISK,
     )
@@ -1457,6 +1459,7 @@ def test_workspace_observer_local_row_keeps_the_restored_lock_and_file_hash_entr
             state_dir=state_dir,
             project_root=tmp_path,
             file_hash_entries=entries,
+            tracked=explain.UNTRACKED,
             published=cache.Published(workspace.cache_dir),
             view=workspace_mod.DISK,
         )
