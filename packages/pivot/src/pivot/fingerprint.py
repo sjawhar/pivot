@@ -1674,9 +1674,7 @@ def _cached_reads_hold(capture: _Capture) -> bool:
     gives the cached value and the attempt's other reads one answer: a cache that answered from
     the generation alone would keep the old one beside a fresh read, and every retry of the
     attempt would see the change (`until_current`)."""
-    return not capture.reads or all(
-        located(read) == answer for read, answer in capture.reads.items()
-    )
+    return all(located(read) == answer for read, answer in capture.reads.items())
 
 
 def _get_func_source_info(
@@ -9473,13 +9471,13 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
             return _compute_function_hash(func)
         # Through a prediction's view a hash is computed and kept nowhere: neither cache below
         # may hold a value read through the view, which the run takes by function.
-        if scope_foresee() is not None:
+        if (scope := _stage_scope.get()) is not None and scope["foresee"] is not None:
             return _compute_function_hash(func)
         try:
             if (
                 (cached := _hash_function_ast_cache.get(func)) is not None
                 and loaded_source.entry_current(cached[0], func, admission)
-                and _cached_reads_hold(cached[1])
+                and (not cached[1].reads or _cached_reads_hold(cached[1]))
             ):
                 metrics.count("fingerprint.hash_function_ast.memory_cache_hit")
                 return cached[0].value
@@ -10345,13 +10343,13 @@ def is_user_code(obj: Any) -> bool:
             return not (_marks_made and fingerprinted_by_name(obj)) and _is_user_class(obj)
 
         # Through a prediction's view a verdict is made and kept nowhere (`_is_user_code_cache`).
-        if scope_foresee() is not None:
+        if (scope := _stage_scope.get()) is not None and scope["foresee"] is not None:
             return _is_user_code_impl(obj)
 
         # Check cache (TypeError if obj not weakly referenceable)
         with _SUPPRESS_TYPE_ERROR:
-            if (cached := _is_user_code_cache.get(obj)) is not None and _cached_reads_hold(
-                cached[1]
+            if (cached := _is_user_code_cache.get(obj)) is not None and (
+                not cached[1].reads or _cached_reads_hold(cached[1])
             ):
                 return cached[0]
 
