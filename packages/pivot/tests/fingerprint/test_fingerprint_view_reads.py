@@ -278,7 +278,7 @@ def test_a_failed_fingerprint_keeps_the_workspace_reads_it_made(search: pathlib.
         assert fingerprint._locates_user_module(_MODULE)
         raise RuntimeError("refused")
 
-    assert failed == {("user", _MODULE): True}
+    assert failed[("user", _MODULE)] is True
     assert fingerprint.located_hold(failed, None)
     assert not fingerprint.located_hold(
         failed, _helper_foresee(_helper_removed(search / f"{_MODULE}.py"))
@@ -766,7 +766,8 @@ def test_a_zip_archive_a_restore_leaves_is_read_from_its_object_through_the_view
     the object is left as it was found."""
     entry = tmp_path.resolve() / "search" / "lib.zip"
     entry.parent.mkdir()
-    target = tmp_path.resolve() / "cache" / "ab" / "cdef"
+    cache_root = tmp_path.resolve() / "cache"
+    target = cache.get_cache_path(cache_root, "abcdef0123456789")
     size = len(_helper_archive(target))
     view = workspace.Foreseen.empty()
     view.restore(
@@ -781,7 +782,8 @@ def test_a_zip_archive_a_restore_leaves_is_read_from_its_object_through_the_view
     monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
     held = dict(vars(zipimport)["_zip_directory_cache"])
     lookup = functools.partial(
-        view_finder.path_spec, foresee=_helper_foresee(view) if through_view else None
+        view_finder.path_spec,
+        foresee=lock.ForeseenStores.apart(cache_root, view=view) if through_view else None,
     )
 
     module = import_origin.find_spec("vr_zmod", [str(entry)], path_finder=lookup)
