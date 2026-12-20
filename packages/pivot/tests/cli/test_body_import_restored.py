@@ -42,6 +42,7 @@ import os
 import re
 import shutil
 import stat
+import zipfile
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import anyio
@@ -49,8 +50,10 @@ import pytest
 import yaml
 
 from pivot.engine import agent_rpc, engine, sinks, sources
+from pivot.storage import state
 from tests import helpers
 from tests.cli import test_skip_decision_agreement as agreement
+from tests.fingerprint import setuptools_editable
 
 if TYPE_CHECKING:
     import pathlib
@@ -278,24 +281,30 @@ def _helper_text_reasons(stderr: str) -> dict[str, str]:
 
 
 def _helper_command_predictions(
-    root: pathlib.Path, command: tuple[str, ...], extra_env: dict[str, str | None]
+    root: pathlib.Path,
+    command: tuple[str, ...],
+    extra_env: dict[str, str | None],
+    order: tuple[str, ...] = ("dry_run", "explain"),
 ) -> dict[str, _Prediction]:
-    """The dry run and the `--explain` of the run ``command``."""
-    dry = _helper_pivot(root, *command, "--dry-run", "--json", extra_env=extra_env)
-    explain = _helper_pivot(root, *command, "--explain", extra_env=extra_env)
-    rows = cast("dict[str, dict[str, Any]]", json.loads(dry.stdout)["stages"])
-    return {
-        "dry_run": _Prediction(
-            {name: agreement._seen(row) for name, row in rows.items()},
-            {name: row["reason"].split("\n", 1)[0] for name, row in rows.items()},
-            dry.stderr,
-        ),
-        "explain": _Prediction(
-            agreement._text_rows(explain.stderr),
-            _helper_text_reasons(explain.stderr),
-            explain.stderr,
-        ),
-    }
+    """The dry run and the `--explain` of the run ``command``, made in ``order``."""
+    predictions = dict[str, _Prediction]()
+    for step in order:
+        if step == "dry_run":
+            dry = _helper_pivot(root, *command, "--dry-run", "--json", extra_env=extra_env)
+            rows = cast("dict[str, dict[str, Any]]", json.loads(dry.stdout)["stages"])
+            predictions[step] = _Prediction(
+                {name: agreement._seen(row) for name, row in rows.items()},
+                {name: row["reason"].split("\n", 1)[0] for name, row in rows.items()},
+                dry.stderr,
+            )
+        else:
+            explain = _helper_pivot(root, *command, "--explain", extra_env=extra_env)
+            predictions[step] = _Prediction(
+                agreement._text_rows(explain.stderr),
+                _helper_text_reasons(explain.stderr),
+                explain.stderr,
+            )
+    return predictions
 
 
 def _helper_ordinary_predictions(root: pathlib.Path) -> dict[str, _Prediction]:
@@ -829,12 +838,19 @@ _MW_INSIDE = "data/p/u/helpers.py"
 _MW_OUTSIDE = "data/raw/lib/helpers.py"
 
 
-def _helper_mw_byname(directory: pathlib.Path, *, t_imports: bool, present: bool) -> pathlib.Path:
+def _helper_mw_byname(
+    directory: pathlib.Path,
+    *,
+    t_imports: bool,
+    present: bool,
+    env: dict[str, str | None] | None = None,
+) -> pathlib.Path:
     """p/t, p/u, p/s, each locked, where p/u writes package ``pkg`` into its directory output,
-    which ``gen_pkg``, a link at the project root, names, and p/s imports ``gen_pkg`` in its
-    body; p/s committed, and p/t too where it imports ``gen_pkg`` (``t_imports``), while ``pkg``
-    was missing, so each of their manifest-cache rows names ``gen_pkg`` by name, found nowhere.
-    ``pkg`` stays missing, for p/u to restore in the run, unless ``present``."""
+    which ``gen_pkg`` names (a link at the project root, or, with ``env``, setuptools' editable
+    finder that environment installs), and p/s imports ``gen_pkg`` in its body; p/s committed,
+    and p/t too where it imports ``gen_pkg`` (``t_imports``), while ``pkg`` was missing, so each
+    of their manifest-cache rows names ``gen_pkg`` by name, found nowhere. ``pkg`` stays
+    missing, for p/u to restore in the run, unless ``present``."""
     root, _ = helpers.git_project(directory)
     (root / "data" / "raw").mkdir(parents=True)
     (root / "data" / "raw" / "seed.txt").write_text("seed\n")
@@ -843,24 +859,27 @@ def _helper_mw_byname(directory: pathlib.Path, *, t_imports: bool, present: bool
         _MW_BYNAME.replace("T_BODY\n", body if t_imports else "    return raw\n")
     )
     (root / _MW_PKG).parent.mkdir(parents=True)
-    (root / _MW_LINK).symlink_to(_MW_PKG, target_is_directory=True)
+    if env is None:
+        (root / _MW_LINK).symlink_to(_MW_PKG, target_is_directory=True)
     if t_imports:
         (root / "data" / "p" / "t.txt").write_text("seed\n")
-        helpers.ok(_helper_pivot(root, "commit", "p/t"))
-    agreement._seed(root, "p/u")
+        helpers.ok(_helper_pivot(root, "commit", "p/t", extra_env=env))
+    helpers.ok(_helper_pivot(root, "repro", "--jsonl", "p/u", extra_env=env))
     assert (root / _MW_PKG / "__init__.py").read_text() == "VALUE = 1\n"
     held = directory / "held-pkg"
     os.rename(root / _MW_PKG, held)
     (root / "data" / "p" / "s.txt").write_text("x")
-    helpers.ok(_helper_pivot(root, "commit", _S))
+    helpers.ok(_helper_pivot(root, "commit", _S, extra_env=env))
     if present:
         os.rename(held, root / _MW_PKG)
     for stage in ("p/t", "p/u", _S):
         assert (root / ".pivot" / "stages" / f"{stage}.lock").is_file(), stage
+    for stage in ("p/t", _S) if t_imports else (_S,):
+        assert _helper_names_absent(root, stage, "gen_pkg"), _helper_row_origins(root, stage)
     return root
 
 
-def _helper_mw_path(directory: pathlib.Path, *, t_applies: bool, link: str) -> pathlib.Path:
+def _helper_mw_path(directory: pathlib.Path, *, t_applies: bool, link: str) -> None:
     """p/t, p/u, p/s, run once, where ``pipeline.py`` then loads ``helpers`` through ``link`` and
     p/s, and p/t too where it calls ``APPLY`` (``t_applies``), name ``double`` by its file; a
     link inside p/u's directory output makes that output differ from its lock, so p/u restores it
@@ -880,9 +899,35 @@ def _helper_mw_path(directory: pathlib.Path, *, t_applies: bool, link: str) -> p
     os.chmod(placed.parent, stat.S_IMODE(placed.parent.stat().st_mode) | stat.S_IRWXU)
     placed.symlink_to(_TARGET)
     assert os.path.realpath(placed) == os.path.realpath(root / _REAL)
-    return root
 
 
+# The runs each MW row predicts: plain `pivot repro`, and each body-import family
+_MW_FAMILIES = {"plain": ("repro",), **_FAMILIES}
+
+
+def _helper_family_predictions(
+    root: pathlib.Path, family: str, env: dict[str, str | None] | None = None
+) -> dict[str, _Prediction]:
+    """Each prediction of `family`'s run: for plain `pivot repro` with no environment of its
+    own, every surface (`_helper_ordinary_predictions`); else its dry run and `--explain`."""
+    if family == "plain" and env is None:
+        return _helper_ordinary_predictions(root)
+    return _helper_command_predictions(root, _MW_FAMILIES[family], env or {})
+
+
+def _helper_row_origins(root: pathlib.Path, stage: str) -> list[dict[str, object]]:
+    """Where each manifest-cache row of ``stage`` recorded each module named by name (``o``)."""
+    with state.StateDB(root / ".pivot", readonly=True) as db:
+        rows = db.iter_prefix(f"sm:{stage}\0".encode())
+    return [cast("dict[str, object]", json.loads(value)["o"]) for _key, value in rows]
+
+
+def _helper_names_absent(root: pathlib.Path, stage: str, module: str) -> bool:
+    """Whether a manifest-cache row of ``stage`` names ``module`` by name, found nowhere."""
+    return any(module in row and row[module] is None for row in _helper_row_origins(root, stage))
+
+
+@pytest.mark.parametrize("family", list(_MW_FAMILIES))
 @pytest.mark.parametrize(
     ("t_imports", "present"),
     [
@@ -893,7 +938,7 @@ def _helper_mw_path(directory: pathlib.Path, *, t_applies: bool, link: str) -> p
     ],
 )
 def test_a_module_a_stage_restores_behind_a_root_link_is_located_after_the_restore(
-    tmp_path: pathlib.Path, t_imports: bool, present: bool
+    tmp_path: pathlib.Path, t_imports: bool, present: bool, family: str
 ) -> None:
     """p/s imports ``gen_pkg``, a link at the project root to the package p/u's restore brings
     back after p/t's turn: the run refuses p/s once that restore ran, though p/t named
@@ -901,10 +946,10 @@ def test_a_module_a_stage_restores_behind_a_root_link_is_located_after_the_resto
     refuses it as the run does, resolving the link through its view of p/u's restore. Each
     control keeps the package on the disk, where p/t naming it is refused first."""
     root = _helper_mw_byname(tmp_path, t_imports=t_imports, present=present)
-    predictions = _helper_ordinary_predictions(root)
+    predictions = _helper_family_predictions(root, family)
     assert os.path.lexists(root / _MW_PKG) == present, "a prediction wrote"
 
-    ran = _helper_run(root, ("repro",))
+    ran = _helper_run(root, _MW_FAMILIES[family])
 
     _helper_assert_mw(ran, root / _MW_PKG, _MW_REFUSAL, t_imports=t_imports, present=present)
     _helper_assert_predictions(predictions, ran, _S)
@@ -962,19 +1007,22 @@ with Pipeline("p") as pipeline:
 """
 
 
-def _helper_mw_dotted(directory: pathlib.Path, *, t_imports: bool, present: bool) -> pathlib.Path:
-    """p/t, p/u, p/v, p/s, each locked, under packages ``data`` and ``data.p`` the project
-    holds, where p/u's directory output is package ``data.p.u`` and p/s imports
-    ``data.p.u.pkg`` in its body; p/s committed, and p/t too where it imports it
-    (``t_imports``), while ``data/p/u`` was missing, so each of their manifest-cache rows names
-    ``data.p.u.pkg`` by name, found nowhere. ``data/p/u`` stays missing, for p/u to restore in
-    the run, unless ``present``."""
+def _helper_mw_dotted(
+    directory: pathlib.Path, *, t_imports: bool, present: bool, packaged: bool = True
+) -> pathlib.Path:
+    """p/t, p/u, p/v, p/s, each locked, under ``data`` and ``data.p`` (packages the project
+    holds where ``packaged``, else namespace packages: directories with no ``__init__.py``),
+    where p/u's directory output is package ``data.p.u`` and p/s imports ``data.p.u.pkg`` in its
+    body; p/s committed, and p/t too where it imports it (``t_imports``), while ``data/p/u`` was
+    missing, so each of their manifest-cache rows names ``data.p.u.pkg`` by name, found nowhere.
+    ``data/p/u`` stays missing, for p/u to restore in the run, unless ``present``."""
     root, _ = helpers.git_project(directory)
     (root / "data" / "raw").mkdir(parents=True)
     (root / "data" / "raw" / "seed.txt").write_text("seed\n")
-    (root / "data" / "__init__.py").write_text("")
     (root / "data" / "p").mkdir()
-    (root / "data" / "p" / "__init__.py").write_text("")
+    if packaged:
+        (root / "data" / "__init__.py").write_text("")
+        (root / "data" / "p" / "__init__.py").write_text("")
     body = "    import data.p.u.pkg\n\n    return raw + str(data.p.u.pkg.VALUE)\n"
     (root / "pipeline.py").write_text(
         _MD_PIPELINE.replace("T_BODY\n", body if t_imports else "    return raw\n")
@@ -992,34 +1040,42 @@ def _helper_mw_dotted(directory: pathlib.Path, *, t_imports: bool, present: bool
         os.rename(held, root / _MD_PACKAGE)
     for stage in ("p/t", "p/u", "p/v", _S):
         assert (root / ".pivot" / "stages" / f"{stage}.lock").is_file(), stage
+    for stage in ("p/t", _S) if t_imports else (_S,):
+        assert _helper_names_absent(root, stage, "data.p.u.pkg"), _helper_row_origins(root, stage)
     return root
 
 
+@pytest.mark.parametrize("family", list(_MW_FAMILIES))
 @pytest.mark.parametrize(
-    ("t_imports", "present"),
+    ("t_imports", "present", "packaged"),
     [
-        pytest.param(True, False, id="MW1D-named-before-the-restore"),
-        pytest.param(True, True, id="MW0D-present"),
-        pytest.param(False, False, id="MW0TD-restored-alone"),
+        pytest.param(True, False, True, id="MW1D-named-before-the-restore"),
+        pytest.param(True, True, True, id="MW0D-present"),
+        pytest.param(False, False, True, id="MW0TD-restored-alone"),
+        pytest.param(True, False, False, id="MW1DN-under-unimported-namespaces"),
+        pytest.param(False, True, False, id="MW0DN-present-under-namespaces"),
     ],
 )
 def test_a_dotted_module_a_stage_restores_is_located_after_the_restore(
-    tmp_path: pathlib.Path, t_imports: bool, present: bool
+    tmp_path: pathlib.Path, t_imports: bool, present: bool, packaged: bool, family: str
 ) -> None:
     """p/s imports ``data.p.u.pkg``, in the package p/u's restore brings back after p/t's turn:
     the run refuses p/s once that restore ran, though p/t named the module while it was missing
     earlier in the same run (``MW1D``), as every prediction does through its view of p/u's
-    restore; the controls keep the package on the disk, or have no earlier stage name it."""
-    root = _helper_mw_dotted(tmp_path, t_imports=t_imports, present=present)
-    predictions = _helper_ordinary_predictions(root)
+    restore, also where ``data`` and ``data.p`` are namespace packages this process never
+    imported (``MW1DN``); the controls keep the package on the disk, or have no earlier stage
+    name it."""
+    root = _helper_mw_dotted(tmp_path, t_imports=t_imports, present=present, packaged=packaged)
+    predictions = _helper_family_predictions(root, family)
     assert os.path.lexists(root / _MD_PACKAGE) == present, "a prediction wrote"
 
-    ran = _helper_run(root, ("repro",))
+    ran = _helper_run(root, _MW_FAMILIES[family])
 
     _helper_assert_mw(ran, root / _MD_PACKAGE, _MD_REFUSAL, t_imports=t_imports, present=present)
     _helper_assert_predictions(predictions, ran, _S)
 
 
+@pytest.mark.parametrize("family", list(_MW_FAMILIES))
 @pytest.mark.parametrize(
     ("t_applies", "link", "outcome"),
     [
@@ -1029,17 +1085,26 @@ def test_a_dotted_module_a_stage_restores_is_located_after_the_restore(
     ],
 )
 def test_a_function_file_a_stage_restore_unlinks_is_named_by_the_link_after_it(
-    tmp_path: pathlib.Path, t_applies: bool, link: str, outcome: str
+    tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
+    t_applies: bool,
+    link: str,
+    outcome: str,
+    family: str,
 ) -> None:
     """p/s names ``double`` by its file, reached through a link inside p/u's directory output,
     which p/u's restore removes after p/t's turn: the run names it by the link's own path once
     the restore ran, though p/t resolved the link earlier in the same run, and so runs p/s, as
     every prediction does; through a link outside every output, p/s skips."""
-    root = _helper_mw_path(tmp_path, t_applies=t_applies, link=link)
-    predictions = _helper_ordinary_predictions(root)
+    root, _ = projects.git_project(
+        f"mw-path-{t_applies}-{'inside' if link == _MW_INSIDE else 'outside'}",
+        functools.partial(_helper_mw_path, t_applies=t_applies, link=link),
+        tmp_path,
+    )
+    predictions = _helper_family_predictions(root, family)
     assert (root / link).is_symlink(), "a prediction wrote"
 
-    ran = _helper_run(root, ("repro",))
+    ran = _helper_run(root, _MW_FAMILIES[family])
 
     assert (root / _REAL).read_text() == _HELPERS
     assert os.path.lexists(root / link) == (link == _MW_OUTSIDE)
@@ -1066,36 +1131,36 @@ with Pipeline("p") as pipeline:
 """
 
 
-def _helper_startup_project(
-    directory: pathlib.Path, *, missing: bool
-) -> tuple[pathlib.Path, dict[str, str | None]]:
-    """A ``sitecustomize`` on ``PYTHONPATH`` that imports ``startup_mod``, library code in a
-    ``site-packages`` directory outside the project, in every interpreter, the program that runs
-    Pivot included; p/use reads it by name and has a lock; a namesake ``startup_mod.py`` at the
-    project root, tracked, deleted where ``missing``. The project and the environment each
-    command runs with. (A user module there would be one no recorder saw compile, which p/use
-    could never reuse.)"""
+def _helper_startup_env(directory: pathlib.Path) -> dict[str, str | None]:
+    """The environment of every command over a seed of `_helper_startup_seed` in `directory`:
+    its ``startup`` directory, holding the ``sitecustomize``, and that directory's
+    ``site-packages`` on ``PYTHONPATH``."""
     startup = directory / "startup"
-    library = startup / "site-packages"
-    library.mkdir(parents=True)
-    (startup / "sitecustomize.py").write_text(f"import {_STARTUP}  # noqa: F401\n")
-    (library / f"{_STARTUP}.py").write_text('TAG = "startup\\n"\n')
-    env: dict[str, str | None] = {
+    return {
         "PYTHONPATH": os.pathsep.join(
-            [str(startup), str(library), os.environ.get("PYTHONPATH", "")]
+            [str(startup), str(startup / "site-packages"), os.environ.get("PYTHONPATH", "")]
         )
     }
+
+
+def _helper_startup_seed(directory: pathlib.Path) -> None:
+    """A ``sitecustomize`` that imports ``startup_mod``, library code in a ``site-packages``
+    directory outside the project, in every interpreter of `_helper_startup_env`, the program
+    that runs Pivot included; p/use reads it by name and has a lock; a namesake
+    ``startup_mod.py`` at the project root, tracked. (A user module there would be one no
+    recorder saw compile, which no stage could reuse.)"""
+    library = directory / "startup" / "site-packages"
+    library.mkdir(parents=True)
+    (library.parent / "sitecustomize.py").write_text(f"import {_STARTUP}  # noqa: F401\n")
+    (library / f"{_STARTUP}.py").write_text('TAG = "startup\\n"\n')
     root, _ = helpers.git_project(directory)
     (root / "pipeline.py").write_text(_STARTUP_CODE)
     (root / f"{_STARTUP}.py").write_text('TAG = "root\\n"\n')
     helpers.ok(_helper_pivot(root, "track", f"{_STARTUP}.py"))
     helpers.ok(helpers.run_cli(root, agreement._home(root), "git", "add", "-A"))
     helpers.ok(helpers.run_cli(root, agreement._home(root), "git", "commit", "-qm", "tracked"))
-    helpers.ok(_helper_pivot(root, "repro", extra_env=env))
+    helpers.ok(_helper_pivot(root, "repro", extra_env=_helper_startup_env(directory)))
     assert (root / "data" / "p" / "use.txt").read_text() == "startup\n"
-    if missing:
-        (root / f"{_STARTUP}.py").unlink()
-    return root, env
 
 
 @pytest.mark.parametrize("family", list(_FAMILIES))
@@ -1107,12 +1172,15 @@ def _helper_startup_project(
     ],
 )
 def test_a_module_every_interpreter_imports_at_startup_is_confirmed_beside_a_restored_namesake(
-    tmp_path: pathlib.Path, missing: bool, family: str
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects, missing: bool, family: str
 ) -> None:
     """Every prediction decides p/use as the run does where the start restores a root namesake
     of a module every interpreter's startup imports: the confirming interpreter reports the
     startup module, the one this process holds, so neither refuses p/use, which skips."""
-    root, env = _helper_startup_project(tmp_path, missing=missing)
+    root, _ = projects.git_project("startup", _helper_startup_seed, tmp_path)
+    env = _helper_startup_env(tmp_path)
+    if missing:
+        (root / f"{_STARTUP}.py").unlink()
     command = _FAMILIES[family]
     predictions = _helper_command_predictions(root, command, env)
     assert (root / f"{_STARTUP}.py").exists() != missing, "a prediction wrote"
@@ -1121,4 +1189,788 @@ def test_a_module_every_interpreter_imports_at_startup_is_confirmed_beside_a_res
 
     assert (root / f"{_STARTUP}.py").read_text() == 'TAG = "root\\n"\n'
     assert ran[_USE].outcome == "skip", ran.events
+    _helper_assert_predictions(predictions, ran, _USE)
+
+
+def _helper_editable_env(
+    directory: pathlib.Path,
+    mapping: dict[str, str],
+    *,
+    redirector: bool = False,
+    namespaces: dict[str, list[str]] | None = None,
+) -> dict[str, str | None]:
+    """The environment of every command of an editable install: a ``sitecustomize`` on
+    ``PYTHONPATH`` adds a site directory holding setuptools' editable finder for ``mapping``
+    (each name to its path without a suffix) and ``namespaces``, or editables' redirecting
+    finder (``redirector``: each name to its file), and the ``.pth`` file that installs it, so
+    each interpreter, the program that runs Pivot and its workers included, has the finder."""
+    startup = directory / "startup"
+    startup.mkdir()
+    site = startup / "site-packages"
+    customize = (
+        setuptools_editable.redirector_site_directory(site, mapping)
+        if redirector
+        else setuptools_editable.site_directory(site, "gen", mapping, namespaces)
+    )
+    (startup / "sitecustomize.py").write_text(customize)
+    return {"PYTHONPATH": os.pathsep.join([str(startup), os.environ.get("PYTHONPATH", "")])}
+
+
+def _helper_editable_project(
+    directory: pathlib.Path, *, locked: bool, missing: bool, redirector: bool = False
+) -> tuple[pathlib.Path, dict[str, str | None]]:
+    """p/use, which imports ``gen_mod`` in its body, where an editable finder alone (setuptools',
+    or editables' where ``redirector``) maps ``gen_mod`` to ``src/gen_mod.py``, outside
+    ``sys.path``; that file tracked, deleted where ``missing``; for a ``locked`` form, p/use
+    committed first, with no ``gen_mod`` anywhere, so its lock and manifest-cache row name it by
+    name. The project and the environment each command runs with."""
+    root = directory / "project"
+    mapped = root / "src" / (f"{_MODULE}.py" if redirector else _MODULE)
+    env = _helper_editable_env(directory, {_MODULE: str(mapped)}, redirector=redirector)
+    helpers.git_project(directory)
+    (root / "pipeline.py").write_text(_USE_CODE)
+    if locked:
+        output = root / "data" / "p" / "use.txt"
+        output.parent.mkdir(parents=True)
+        output.write_text("1")
+        helpers.ok(_helper_pivot(root, "commit", _USE, extra_env=env))
+    (root / "src").mkdir()
+    (root / "src" / f"{_MODULE}.py").write_text(_BODY)
+    helpers.ok(_helper_pivot(root, "track", f"src/{_MODULE}.py", extra_env=env))
+    helpers.ok(helpers.run_cli(root, agreement._home(root), "git", "add", "-A"))
+    helpers.ok(helpers.run_cli(root, agreement._home(root), "git", "commit", "-qm", "tracked"))
+    if missing:
+        (root / "src" / f"{_MODULE}.py").unlink()
+    return root, env
+
+
+@pytest.mark.parametrize("family", list(_FAMILIES))
+@pytest.mark.parametrize(
+    ("locked", "missing", "redirector"),
+    [
+        pytest.param(False, True, False, id="ED1-mapped-file-restored"),
+        pytest.param(False, False, False, id="ED0-mapped-file-present"),
+        pytest.param(True, True, False, id="EDL-locked-mapped-file-restored"),
+        pytest.param(True, False, False, id="EDL0-locked-mapped-file-present"),
+        pytest.param(False, True, True, id="EE1-redirected-file-restored"),
+        pytest.param(False, False, True, id="EE0-redirected-file-present"),
+    ],
+)
+def test_predictions_find_a_module_an_editable_finder_maps_as_the_start_restores_it(
+    tmp_path: pathlib.Path, locked: bool, missing: bool, redirector: bool, family: str
+) -> None:
+    """Every prediction refuses p/use as the run does once its start restored the file an
+    editable finder maps ``gen_mod`` to: through its view setuptools' finder's table finds the
+    restored file, also behind a cached manifest that named ``gen_mod`` by name; editables'
+    finder, asked as it is, answers whether or not the file stands, for the run as for them."""
+    root, env = _helper_editable_project(
+        tmp_path, locked=locked, missing=missing, redirector=redirector
+    )
+    command = _FAMILIES[family]
+    predictions = _helper_command_predictions(root, command, env)
+    assert (root / "src" / f"{_MODULE}.py").exists() != missing, "a prediction wrote"
+
+    ran = _helper_run(root, command, env)
+
+    assert (root / "src" / f"{_MODULE}.py").read_text() == _BODY
+    assert ran[_USE].outcome == "cannot_run", ran.events
+    assert _REFUSAL in _helper_reason(ran, _USE), ran.events
+    _helper_assert_predictions(predictions, ran, _USE)
+
+
+_EDR_SEED = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def plan() -> Annotated[dict[str, str], directory]:
+    return {"g.txt": "g"}
+
+
+@stage
+def cut(entry: str) -> Annotated[dict[str, str], directory]:
+    return {"gen_mod/__init__.py": "VALUE = 1\\n"}
+
+
+with Pipeline("p") as pipeline:
+    cut(pipeline.map(plan()))
+"""
+_EDR_CODE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def plan() -> Annotated[dict[str, str], directory]:
+    return {"g.txt": "g"}
+
+
+@stage
+def cut() -> str:
+    return "unmapped\\n"
+
+
+@stage
+def use(note: str) -> str:
+    try:
+        import gen_mod
+    except ImportError:
+        return "absent"
+    return note + str(gen_mod.VALUE)
+
+
+with Pipeline("p") as pipeline:
+    plan()
+    use(cut())
+"""
+_EDR_INSTANCE = "data/p/cut@g"
+
+
+def _helper_editable_orphan(
+    directory: pathlib.Path, *, removed: bool
+) -> tuple[pathlib.Path, dict[str, str | None]]:
+    """p/cut mapped over p/plan's ``g.txt`` wrote package ``gen_mod`` into instance p/cut@g's
+    output; then p/cut is no longer mapped, so the run's start removes that old instance, and
+    p/use, which reads p/cut's output, imports ``gen_mod`` in its body, returning "absent" where
+    no module is found. The unmapped p/cut is committed by hand, so the run takes it and decides
+    p/use after it, and no refusal of p/use stops p/cut. Where ``removed``, setuptools' editable
+    finder maps ``gen_mod`` into p/cut@g's output; else to a package outside every removed path.
+    The project and the environment each command runs with."""
+    root = directory / "project"
+    mapped = root / (_EDR_INSTANCE if removed else "edsrc")
+    env = _helper_editable_env(directory, {_MODULE: str(mapped / _MODULE)})
+    helpers.git_project(directory)
+    (root / "pipeline.py").write_text(_EDR_SEED)
+    helpers.ok(_helper_pivot(root, "repro", extra_env=env))
+    assert (root / _EDR_INSTANCE / _MODULE / "__init__.py").is_file()
+    if not removed:
+        (mapped / _MODULE).mkdir(parents=True)
+        (mapped / _MODULE / "__init__.py").write_text(_BODY)
+    (root / "pipeline.py").write_text(_EDR_CODE)
+    (root / "data" / "p" / "cut.txt").write_text("unmapped\n")
+    helpers.ok(_helper_pivot(root, "commit", "p/cut", extra_env=env))
+    assert (root / _EDR_INSTANCE / _MODULE / "__init__.py").is_file()
+    helpers.ok(helpers.run_cli(root, agreement._home(root), "git", "add", "-A"))
+    helpers.ok(helpers.run_cli(root, agreement._home(root), "git", "commit", "-qm", "unmapped"))
+    return root, env
+
+
+@pytest.mark.parametrize("family", list(_MW_FAMILIES))
+@pytest.mark.parametrize(
+    "removed",
+    [pytest.param(True, id="EDR-mapped-package-removed"), pytest.param(False, id="EDR0-kept")],
+)
+def test_a_module_an_editable_finder_maps_into_a_removed_instance_is_gone_for_every_prediction(
+    tmp_path: pathlib.Path, removed: bool, family: str
+) -> None:
+    """p/use imports ``gen_mod``, which setuptools' editable finder maps into the output of old
+    instance p/cut@g, which the run's start removes: the run finds no module once the removal
+    ran and runs p/use, and so does every prediction, the finder's table read through its view
+    of the removal; mapped outside every removed path, p/use is refused by both."""
+    root, env = _helper_editable_orphan(tmp_path, removed=removed)
+    predictions = _helper_family_predictions(root, family, env)
+    assert (root / _EDR_INSTANCE).is_dir(), "a prediction wrote"
+
+    ran = _helper_run(root, _MW_FAMILIES[family], env)
+
+    assert not os.path.lexists(root / _EDR_INSTANCE), "the run kept the old instance's output"
+    if removed:
+        assert ran[_USE].outcome == "run", ran.events
+        assert (root / "data" / "p" / "use.txt").read_text() == "absent"
+    else:
+        assert ran[_USE].outcome == "cannot_run", ran.events
+    _helper_assert_predictions(predictions, ran, _USE)
+
+
+@pytest.mark.parametrize(
+    "present",
+    [pytest.param(False, id="EDM-mapped-package-restored"), pytest.param(True, id="EDM0-present")],
+)
+def test_a_module_an_editable_finder_maps_into_a_stage_restore_is_located_after_it(
+    tmp_path: pathlib.Path, present: bool
+) -> None:
+    """p/s imports ``gen_pkg``, which setuptools' editable finder maps to the package p/u's
+    restore brings back after p/t's turn: the run refuses locked p/s once that restore ran, and
+    every prediction refuses it as the run does, the finder's table read through its view of
+    p/u's restore; the control keeps the package on the disk."""
+    env = _helper_editable_env(tmp_path, {"gen_pkg": str(tmp_path / "project" / _MW_PKG)})
+    root = _helper_mw_byname(tmp_path, t_imports=False, present=present, env=env)
+    predictions = _helper_command_predictions(root, ("repro",), env)
+    assert os.path.lexists(root / _MW_PKG) == present, "a prediction wrote"
+
+    ran = _helper_run(root, ("repro",), env)
+
+    _helper_assert_mw(ran, root / _MW_PKG, _MW_REFUSAL, t_imports=False, present=present)
+    _helper_assert_predictions(predictions, ran, _S)
+
+
+_YAML_CODE = """\
+import yaml
+
+from pivot import Pipeline, stage
+
+
+@stage
+def use() -> str:
+    return yaml.safe_dump({"a": 1})
+
+
+with Pipeline("p") as pipeline:
+    use()
+"""
+_ROOT_YAML = 'def safe_dump(value):\n    return "root"\n'
+
+
+def _helper_held_namesake_seed(directory: pathlib.Path) -> None:
+    """p/use reads library module ``yaml``, which the program that runs Pivot holds and no
+    interpreter's startup imports, and has a lock; then a namesake ``yaml.py`` at the project
+    root, tracked and committed."""
+    root, _ = helpers.git_project(directory)
+    (root / "pipeline.py").write_text(_YAML_CODE)
+    agreement._seed(root)
+    (root / "yaml.py").write_text(_ROOT_YAML)
+    helpers.ok(_helper_pivot(root, "track", "yaml.py"))
+    helpers.ok(helpers.run_cli(root, agreement._home(root), "git", "add", "-A"))
+    helpers.ok(helpers.run_cli(root, agreement._home(root), "git", "commit", "-qm", "tracked"))
+
+
+@pytest.mark.parametrize("family", list(_FAMILIES))
+@pytest.mark.parametrize(
+    "missing",
+    [
+        pytest.param(True, id="WN1-namesake-restored"),
+        pytest.param(False, id="WN0-namesake-present"),
+    ],
+)
+def test_a_held_module_no_startup_imports_is_placed_through_the_view_beside_a_restored_namesake(
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects, missing: bool, family: str
+) -> None:
+    """Every prediction refuses p/use as the run does where the start restores a root namesake of
+    a library module this process holds and no interpreter's startup imports: the confirming
+    interpreter, which reads the disk before the restore, finds the held module, so the
+    prediction takes the place its view gives (the root file), as the run's interpreter finds it
+    once the restore ran."""
+    root, _ = projects.git_project("held-namesake", _helper_held_namesake_seed, tmp_path)
+    if missing:
+        (root / "yaml.py").unlink()
+    command = _FAMILIES[family]
+    predictions = _helper_command_predictions(root, command, {})
+    assert (root / "yaml.py").exists() != missing, "a prediction wrote"
+
+    ran = _helper_run(root, command)
+
+    assert (root / "yaml.py").read_text() == _ROOT_YAML
+    assert ran[_USE].outcome == "cannot_run", ran.events
+    assert "in this process, but a worker would import" in _helper_reason(ran, _USE), ran.events
+    _helper_assert_predictions(predictions, ran, _USE)
+
+
+_ENS_FILE = "nsroot/ns_impl/sub/mod.py"
+_ENS_REFUSAL = (
+    "imports user module 'gen_ns.sub.mod' in its body, but pipeline discovery did not load it"
+)
+_ENS_CODE = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def use() -> str:
+    import gen_ns.sub.mod
+
+    return str(gen_ns.sub.mod.VALUE)
+
+
+with Pipeline("p") as pipeline:
+    use()
+"""
+
+
+def _helper_ens_project(
+    directory: pathlib.Path, *, missing: bool, seeded: bool
+) -> tuple[pathlib.Path, dict[str, str | None]]:
+    """p/use, which imports ``gen_ns.sub.mod`` in its body, where setuptools' editable finder
+    for a namespace layout alone reaches it: ``gen_ns`` mapped to ``nsroot/ns_impl``, which has
+    no ``__init__`` at either level, both packages named as namespaces, so its namespace finder's
+    hook takes its placeholder entry of ``sys.path``. ``mod.py`` tracked and committed, deleted
+    where ``missing``; where ``seeded``, p/use committed by hand after that, so its lock and its
+    manifest-cache row name ``gen_ns.sub.mod`` by name with no origin while the file is absent.
+    The project and the environment each command runs with."""
+    root = directory / "project"
+    impl = root / "nsroot" / "ns_impl"
+    env = _helper_editable_env(
+        directory, {"gen_ns": str(impl)}, namespaces={"gen_ns": [], "gen_ns.sub": []}
+    )
+    helpers.git_project(directory)
+    (root / "pipeline.py").write_text(_ENS_CODE)
+    (impl / "sub").mkdir(parents=True)
+    (root / _ENS_FILE).write_text(_BODY)
+    helpers.ok(_helper_pivot(root, "track", _ENS_FILE, extra_env=env))
+    helpers.ok(helpers.run_cli(root, agreement._home(root), "git", "add", "-A"))
+    helpers.ok(helpers.run_cli(root, agreement._home(root), "git", "commit", "-qm", "tracked"))
+    if missing:
+        (root / _ENS_FILE).unlink()
+    if seeded:
+        output = root / "data" / "p" / "use.txt"
+        output.parent.mkdir(parents=True)
+        output.write_text("1")
+        committed = _helper_pivot(root, "commit", _USE, extra_env=env)
+        if missing:
+            helpers.ok(committed)
+            assert _helper_names_absent(root, _USE, "gen_ns.sub.mod")
+    return root, env
+
+
+@pytest.mark.parametrize("family", list(_FAMILIES))
+@pytest.mark.parametrize(
+    ("missing", "seeded", "order"),
+    [
+        pytest.param(True, False, ("dry_run", "explain"), id="ENS1-restored"),
+        pytest.param(True, False, ("explain", "dry_run"), id="ENSX-restored-explain-first"),
+        pytest.param(True, False, ("dry_run",), id="ENSD-restored-dry-run-only"),
+        pytest.param(True, True, ("dry_run", "explain"), id="ENSC-restored-behind-a-commit"),
+        pytest.param(False, False, ("dry_run", "explain"), id="ENS0-present"),
+        pytest.param(False, True, ("dry_run", "explain"), id="ENSC0-present-commit"),
+    ],
+)
+def test_a_module_under_setuptools_namespaces_is_refused_after_any_earlier_command(
+    tmp_path: pathlib.Path, missing: bool, seeded: bool, order: tuple[str, ...], family: str
+) -> None:
+    """Every prediction refuses p/use as the run does, whichever commands ran before it in the
+    same project: a manifest-cache row an earlier command left, which recorded that no user
+    module ``gen_ns.sub.mod`` stood while its file was absent, is taken again only where that
+    lookup, asked again, still finds none, so the run, after its start restored the file, and
+    each prediction through its view refuse the body import."""
+    root, env = _helper_ens_project(tmp_path, missing=missing, seeded=seeded)
+    command = _FAMILIES[family]
+    predictions = _helper_command_predictions(root, command, env, order)
+    assert (root / _ENS_FILE).exists() != missing, "a prediction wrote"
+
+    ran = _helper_run(root, command, env)
+
+    assert (root / _ENS_FILE).read_text() == _BODY
+    assert ran[_USE].outcome == "cannot_run", ran.events
+    assert _ENS_REFUSAL in _helper_reason(ran, _USE), ran.events
+    _helper_assert_predictions(predictions, ran, _USE)
+
+
+_HELD_FAMILIES = {
+    "repro": ("repro",),
+    "keep_going": ("repro", "--keep-going"),
+    "leave_out": ("repro", "--all", "--keep-going"),
+}
+_NO_DIRECTORY = "but a worker would import a namespace package in no directory"
+
+
+def _helper_hold_env(
+    directory: pathlib.Path, held: str, entries: list[pathlib.Path]
+) -> dict[str, str | None]:
+    """The environment of every command: ``entries`` on ``PYTHONPATH``, and a ``sitecustomize``
+    that imports module ``held`` at startup in a process the ``pivot`` command started and in no
+    other, neither the interpreter that confirms a worker's imports nor a worker: as a program
+    that imported a module before it ran Pivot holds it while its workers do not."""
+    startup = directory / "hold"
+    startup.mkdir()
+    (startup / "sitecustomize.py").write_text(
+        "import os\nimport sys\n\n"
+        + "if len(sys.orig_argv) > 1 and os.path.basename(sys.orig_argv[1]) == 'pivot':\n"
+        + f"    import {held}  # noqa: F401\n"
+    )
+    return {
+        "PYTHONPATH": os.pathsep.join(
+            [str(startup), *map(str, entries), os.environ.get("PYTHONPATH", "")]
+        )
+    }
+
+
+_VN_CODE = """\
+from typing import Annotated
+
+import vrns.x
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def mk() -> Annotated[dict[str, str], directory]:
+    return {"other.txt": "o"}
+
+
+@stage
+def use(parts: dict[str, str]) -> str:
+    return vrns.x.f() + str(len(parts))
+
+
+with Pipeline("p") as pipeline:
+    use(mk())
+"""
+
+
+@pytest.mark.parametrize("family", list(_HELD_FAMILIES))
+@pytest.mark.parametrize(
+    "in_output",
+    [
+        pytest.param(True, id="VN1-portion-in-a-restored-output"),
+        pytest.param(False, id="VN0-portion-untouched"),
+    ],
+)
+def test_a_held_namespace_package_is_compared_by_the_portions_the_run_computes(
+    tmp_path: pathlib.Path, in_output: bool, family: str
+) -> None:
+    """The program that runs Pivot holds namespace package ``vrns`` with portions in ``liba``
+    and in a second directory, and p/use covers it. Where that directory is p/mk's output,
+    which the run restores before p/use, so the restore removes the portion, every prediction
+    compares the worker's place with the portions the run computes again after that write, as
+    the run does, and none refuses p/use; where the restore touches no portion, the same."""
+    root, _ = helpers.git_project(tmp_path)
+    liba = tmp_path / "liba"
+    (liba / "vrns").mkdir(parents=True)
+    (liba / "vrns" / "x.py").write_text("def f():\n    return 'x'\n")
+    second = root / "data" / "p" / "mk" if in_output else tmp_path / "libb"
+    if not in_output:
+        (second / "vrns").mkdir(parents=True)
+        (second / "vrns" / "bmod.py").write_text("VALUE = 1\n")
+    env = _helper_hold_env(tmp_path, "vrns", [liba, second])
+    (root / "pipeline.py").write_text(_VN_CODE)
+    command = _HELD_FAMILIES[family]
+    helpers.ok(_helper_pivot(root, "repro", extra_env=env))
+    if in_output:
+        (second / "vrns").mkdir()
+        (second / "vrns" / "bmod.py").write_text("VALUE = 1\n")
+    else:
+        other = root / "data" / "p" / "mk" / "other.txt"
+        other.unlink()
+        other.write_text("edited")
+    predictions = _helper_command_predictions(root, command, env)
+
+    ran = _helper_run(root, command, env)
+
+    assert not (root / "data" / "p" / "mk" / "vrns").exists()
+    assert (root / "data" / "p" / "mk" / "other.txt").read_text() == "o"
+    assert ran[_USE].outcome == "skip", ran.events
+    _helper_assert_predictions(predictions, ran, _USE)
+
+
+_ZN_CODE = """\
+import zns.inner.deep
+import zns.mod
+from pivot import Pipeline, stage
+
+
+@stage
+def cov() -> str:
+    return zns.mod.f()
+
+
+@stage
+def byname() -> str:
+    import zns.mod
+
+    return zns.mod.f()
+
+
+@stage
+def deep() -> str:
+    import zns.inner.deep
+
+    return zns.inner.deep.g()
+
+
+with Pipeline("p") as pipeline:
+    cov()
+    byname()
+    deep()
+"""
+_ZN_FILES = {
+    "zns/mod.py": "def f():\n    return 'f'\n",
+    "zns/inner/deep.py": "def g():\n    return 'g'\n",
+}
+
+
+@pytest.mark.parametrize("family", list(_HELD_FAMILIES))
+@pytest.mark.parametrize(
+    "zipped", [pytest.param(True, id="ZN1-zip-archive"), pytest.param(False, id="ZN0-directory")]
+)
+def test_a_held_namespace_package_in_a_zip_archive_keeps_its_portion(
+    tmp_path: pathlib.Path, zipped: bool, family: str
+) -> None:
+    """The program that runs Pivot holds namespace package ``zns``, whose portion is inside a
+    zip archive on ``PYTHONPATH`` (a directory, for the control), and stages use ``zns.mod`` and
+    ``zns.inner.deep``, covered and imported in their bodies. A worker would import the same
+    package, with its portion inside the archive, so no stage is refused, in any prediction or
+    the run."""
+    root, _ = helpers.git_project(tmp_path)
+    library = tmp_path / ("lib.zip" if zipped else "libdir")
+    if zipped:
+        with zipfile.ZipFile(library, "w") as archive:
+            for directory in ("zns/", "zns/inner/"):
+                archive.writestr(directory, "")
+            for name, text in _ZN_FILES.items():
+                archive.writestr(name, text)
+    else:
+        for name, text in _ZN_FILES.items():
+            (library / name).parent.mkdir(parents=True, exist_ok=True)
+            (library / name).write_text(text)
+    env = _helper_hold_env(tmp_path, "zns", [library])
+    (root / "pipeline.py").write_text(_ZN_CODE)
+    command = _HELD_FAMILIES[family]
+    predictions = _helper_command_predictions(root, command, env)
+
+    ran = _helper_run(root, command, env)
+
+    for stage in ("p/cov", "p/byname", "p/deep"):
+        assert _NO_DIRECTORY not in _helper_reason(ran, stage), ran.events
+        assert ran[stage].outcome != "cannot_run", ran.events
+        _helper_assert_predictions(predictions, ran, stage)
+
+
+_EW_CODE = """\
+import gen_mod
+from pivot import Pipeline, stage
+
+
+@stage
+def use() -> str:
+    return str(gen_mod.VALUE)
+
+
+with Pipeline("p") as pipeline:
+    use()
+"""
+
+
+def _helper_editable_held_project(
+    directory: pathlib.Path, *, missing: bool
+) -> tuple[pathlib.Path, dict[str, str | None]]:
+    """p/use, which reads ``gen_mod``: the program that runs Pivot holds it from a library file
+    that no worker's ``sys.path`` reaches, while setuptools' editable finder maps ``gen_mod`` to
+    ``src/gen_mod.py``, tracked and deleted where ``missing``, which a worker imports. The
+    project and the environment each command runs with."""
+    root = directory / "project"
+    env = _helper_editable_env(directory, {_MODULE: str(root / "src" / _MODULE)})
+    held = directory / "held" / "site-packages" / f"{_MODULE}.py"
+    held.parent.mkdir(parents=True)
+    held.write_text("VALUE = 2\n")
+    with (directory / "startup" / "sitecustomize.py").open("a") as customize:
+        customize.write(
+            "import importlib.util\nimport os\nimport sys\n\n"
+            + "if len(sys.orig_argv) > 1 and os.path.basename(sys.orig_argv[1]) == 'pivot':\n"
+            + f"    _spec = importlib.util.spec_from_file_location({_MODULE!r}, {str(held)!r})\n"
+            + "    _held = importlib.util.module_from_spec(_spec)\n"
+            + "    _spec.loader.exec_module(_held)\n"
+            + f"    sys.modules[{_MODULE!r}] = _held\n"
+        )
+    helpers.git_project(directory)
+    (root / "pipeline.py").write_text(_EW_CODE)
+    (root / "src").mkdir()
+    (root / "src" / f"{_MODULE}.py").write_text(_BODY)
+    helpers.ok(_helper_pivot(root, "track", f"src/{_MODULE}.py", extra_env=env))
+    helpers.ok(helpers.run_cli(root, agreement._home(root), "git", "add", "-A"))
+    helpers.ok(helpers.run_cli(root, agreement._home(root), "git", "commit", "-qm", "tracked"))
+    if missing:
+        (root / "src" / f"{_MODULE}.py").unlink()
+    return root, env
+
+
+@pytest.mark.parametrize("family", list(_FAMILIES))
+@pytest.mark.parametrize(
+    "missing",
+    [pytest.param(True, id="EW1-mapped-file-restored"), pytest.param(False, id="EW0-present")],
+)
+def test_a_held_module_an_editable_finder_maps_elsewhere_is_refused_as_the_start_restores_it(
+    tmp_path: pathlib.Path, missing: bool, family: str
+) -> None:
+    """Every prediction refuses p/use as the run does where the module the program holds is not
+    the one a worker imports: the worker's lookup, which asks setuptools' editable finder, finds
+    the file its table maps ``gen_mod`` to once the start restored it, through each
+    prediction's view as in the run, though the disk lacks it before the restore."""
+    root, env = _helper_editable_held_project(tmp_path, missing=missing)
+    command = _FAMILIES[family]
+    predictions = _helper_command_predictions(root, command, env)
+    assert (root / "src" / f"{_MODULE}.py").exists() != missing, "a prediction wrote"
+
+    ran = _helper_run(root, command, env)
+
+    assert (root / "src" / f"{_MODULE}.py").read_text() == _BODY
+    assert ran[_USE].outcome == "cannot_run", ran.events
+    assert "in this process, but a worker would import" in _helper_reason(ran, _USE), ran.events
+    _helper_assert_predictions(predictions, ran, _USE)
+
+
+_ZIP_MODULE = "zmod"
+_ZIP_CODE = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def use() -> str:
+    import zmod
+
+    return str(zmod.VALUE)
+
+
+with Pipeline("p") as pipeline:
+    use()
+"""
+
+
+def _helper_zip(path: pathlib.Path) -> None:
+    """A zip archive at ``path`` holding module ``zmod``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(f"{_ZIP_MODULE}.py", _BODY)
+
+
+@pytest.mark.parametrize("family", list(_FAMILIES))
+@pytest.mark.parametrize(
+    "missing",
+    [pytest.param(True, id="ZT1-archive-restored"), pytest.param(False, id="ZT0-present")],
+)
+def test_a_module_in_a_zip_archive_the_start_restores_is_refused_by_every_prediction(
+    tmp_path: pathlib.Path, missing: bool, family: str
+) -> None:
+    """p/use imports ``zmod`` in its body, a module of the tracked zip archive ``lib.zip`` on
+    ``PYTHONPATH``, which the start restores where it is missing: through each prediction's view
+    zipimport reads the restored archive's cache object, so every prediction refuses p/use as
+    the run does once the archive stands."""
+    root, _ = helpers.git_project(tmp_path)
+    archive = root / "lib.zip"
+    _helper_zip(archive)
+    env: dict[str, str | None] = {
+        "PYTHONPATH": os.pathsep.join([str(archive), os.environ.get("PYTHONPATH", "")])
+    }
+    (root / "pipeline.py").write_text(_ZIP_CODE)
+    helpers.ok(_helper_pivot(root, "track", "lib.zip", extra_env=env))
+    helpers.ok(helpers.run_cli(root, agreement._home(root), "git", "add", "-A"))
+    helpers.ok(helpers.run_cli(root, agreement._home(root), "git", "commit", "-qm", "tracked"))
+    if missing:
+        archive.unlink()
+    command = _FAMILIES[family]
+    predictions = _helper_command_predictions(root, command, env)
+    assert archive.exists() != missing, "a prediction wrote"
+
+    ran = _helper_run(root, command, env)
+
+    assert archive.is_file()
+    assert ran[_USE].outcome == "cannot_run", ran.events
+    assert "imports user module 'zmod' in its body" in _helper_reason(ran, _USE), ran.events
+    _helper_assert_predictions(predictions, ran, _USE)
+
+
+_ZIP_REMOVED_CODE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def mk() -> Annotated[dict[str, str], directory]:
+    return {"other.txt": "o"}
+
+
+@stage
+def use(parts: dict[str, str]) -> str:
+    try:
+        import zmod
+    except ImportError:
+        return "absent" + str(len(parts))
+    return str(zmod.VALUE)
+
+
+with Pipeline("p") as pipeline:
+    use(mk())
+"""
+
+
+@pytest.mark.parametrize("family", list(_HELD_FAMILIES))
+@pytest.mark.parametrize(
+    "in_output",
+    [
+        pytest.param(True, id="ZD1-archive-in-a-restored-output"),
+        pytest.param(False, id="ZD0-archive-untouched"),
+    ],
+)
+def test_a_zip_archive_a_restore_of_the_run_deletes_has_no_finder_for_any_prediction(
+    tmp_path: pathlib.Path, in_output: bool, family: str
+) -> None:
+    """``lib.zip`` on ``PYTHONPATH``, holding module ``zmod`` that p/use imports in its body,
+    appears after p/use ran without it. Where it lies inside p/mk's directory output, the run
+    restores that output before p/use, which deletes the archive, so the run finds no module
+    and skips p/use, and so does every prediction, the archive having no finder through its
+    view; where it lies elsewhere, both refuse p/use."""
+    root, _ = helpers.git_project(tmp_path)
+    archive = (root / "data" / "p" / "mk" if in_output else tmp_path / "libz") / "lib.zip"
+    env: dict[str, str | None] = {
+        "PYTHONPATH": os.pathsep.join([str(archive), os.environ.get("PYTHONPATH", "")])
+    }
+    (root / "pipeline.py").write_text(_ZIP_REMOVED_CODE)
+    command = _HELD_FAMILIES[family]
+    helpers.ok(_helper_pivot(root, "repro", extra_env=env))
+    assert (root / "data" / "p" / "use.txt").read_text() == "absent1"
+    _helper_zip(archive)
+    predictions = _helper_command_predictions(root, command, env)
+
+    ran = _helper_run(root, command, env)
+
+    assert archive.exists() != in_output
+    if in_output:
+        assert ran[_USE].outcome == "skip", ran.events
+    else:
+        assert ran[_USE].outcome == "cannot_run", ran.events
+    _helper_assert_predictions(predictions, ran, _USE)
+
+
+_NBPY_HOOK = """\
+import importlib.machinery
+import sys
+
+sys.path_hooks.insert(
+    0,
+    importlib.machinery.FileFinder.path_hook(
+        (importlib.machinery.ExtensionFileLoader, importlib.machinery.EXTENSION_SUFFIXES),
+        (importlib.machinery.SourceFileLoader, importlib.machinery.SOURCE_SUFFIXES),
+        (importlib.machinery.SourcelessFileLoader, importlib.machinery.BYTECODE_SUFFIXES),
+        (importlib.machinery.SourceFileLoader, [".nbpy"]),
+    ),
+)
+sys.path_importer_cache.clear()
+"""
+
+
+@pytest.mark.parametrize("family", list(_FAMILIES))
+@pytest.mark.parametrize(
+    "missing",
+    [pytest.param(True, id="NB1-nbpy-file-restored"), pytest.param(False, id="NB0-present")],
+)
+def test_a_module_a_filesystem_finder_takes_by_its_own_suffix_is_refused_as_the_start_restores_it(
+    tmp_path: pathlib.Path, missing: bool, family: str
+) -> None:
+    """Every interpreter has a path hook ahead of Python's that makes a filesystem finder also
+    loading `.nbpy` files, and p/use imports ``gen_mod`` in its body, whose tracked file
+    ``gen_mod.nbpy`` the start restores where it is missing: through each prediction's view
+    that finder tries its own suffixes, so every prediction refuses p/use as the run does."""
+    root, _ = helpers.git_project(tmp_path)
+    startup = tmp_path / "startup"
+    startup.mkdir()
+    (startup / "sitecustomize.py").write_text(_NBPY_HOOK)
+    env: dict[str, str | None] = {
+        "PYTHONPATH": os.pathsep.join([str(startup), os.environ.get("PYTHONPATH", "")])
+    }
+    (root / "pipeline.py").write_text(_USE_CODE)
+    (root / f"{_MODULE}.nbpy").write_text(_BODY)
+    helpers.ok(_helper_pivot(root, "track", f"{_MODULE}.nbpy", extra_env=env))
+    helpers.ok(helpers.run_cli(root, agreement._home(root), "git", "add", "-A"))
+    helpers.ok(helpers.run_cli(root, agreement._home(root), "git", "commit", "-qm", "tracked"))
+    if missing:
+        (root / f"{_MODULE}.nbpy").unlink()
+    command = _FAMILIES[family]
+    predictions = _helper_command_predictions(root, command, env)
+    assert (root / f"{_MODULE}.nbpy").exists() != missing, "a prediction wrote"
+
+    ran = _helper_run(root, command, env)
+
+    assert (root / f"{_MODULE}.nbpy").read_text() == _BODY
+    assert ran[_USE].outcome == "cannot_run", ran.events
+    assert _REFUSAL in _helper_reason(ran, _USE), ran.events
     _helper_assert_predictions(predictions, ran, _USE)

@@ -19,7 +19,12 @@ from typing import TYPE_CHECKING, cast
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
 
+    from _typeshed.importlib import PathEntryFinderProtocol
+
     type PathFinder = Callable[[str, list[str]], importlib.machinery.ModuleSpec | None]
+    type MetaFinder = Callable[
+        [object, str, list[str] | None], importlib.machinery.ModuleSpec | None
+    ]
 
 type Origin = tuple[str, ...]
 
@@ -106,57 +111,140 @@ def describe(origin: Origin) -> str:
             return "a module with no file"
 
 
+def ask_finder(
+    finder: object, fullname: str, search: list[str] | None
+) -> importlib.machinery.ModuleSpec | None:
+    """What `finder`, a finder of `sys.meta_path`, answers for `fullname`, searching a package's
+    directories `search`, as an import asks it (`find_spec`); None for a finder with none."""
+    find = getattr(finder, "find_spec", None)
+    if find is None:
+        return None
+    return cast("importlib.machinery.ModuleSpec | None", find(fullname, search))
+
+
+def recomputed(spec: importlib.machinery.ModuleSpec) -> bool:
+    """Whether `spec`'s search locations are the import system's own `_NamespacePath`, which a
+    namespace package's spec from `PathFinder` holds: reading it computes the portions again
+    once `importlib.invalidate_caches` ran or the parent's search path changed, and looks the
+    parent up in `sys.modules`. Typed as a list, and every other spec holds one (or a tuple, or
+    None)."""
+    return not isinstance(cast("object", spec.submodule_search_locations), list | tuple | None)
+
+
+def entry_finder(entry: str) -> tuple[PathEntryFinderProtocol | None, bool]:
+    """The finder `PathFinder` asks for search path entry `entry` on the disk, and whether it was
+    made now: for an absolute entry, the finder `sys.path_importer_cache` holds for it (whose own
+    listing follows the disk); else one the path hooks make now from the entry's text, kept
+    nowhere; None where no hook takes the entry. A relative entry's held finder searches the
+    working directory it was made in, and a new worker makes its own in this one; a hook keyed on
+    the entry's exact text (setuptools' editable namespace finder's placeholder) takes it as it
+    stands."""
+    if not entry:
+        try:
+            entry = os.getcwd()
+        except FileNotFoundError:
+            return None, False
+    if os.path.isabs(entry) and entry in sys.path_importer_cache:
+        return sys.path_importer_cache[entry], False
+    for hook in sys.path_hooks:
+        try:
+            return hook(entry), True
+        except ImportError:
+            continue
+    return None, False
+
+
+def ask_entry(
+    finder: PathEntryFinderProtocol, name: str, *, made: bool
+) -> importlib.machinery.ModuleSpec | None:
+    """What search path entry finder `finder` answers for module `name`; one `made` for the
+    question drops its own caches once it answered, so a later finder reads the disk again."""
+    try:
+        return finder.find_spec(name)
+    finally:
+        if made and (invalidate := getattr(finder, "invalidate_caches", None)) is not None:
+            invalidate()
+
+
+def entry_spec(entry: str, name: str) -> importlib.machinery.ModuleSpec | None:
+    """What the finder of search path entry `entry` (`entry_finder`) answers for module `name`
+    on the disk, as `PathFinder` asks it, with no finder kept for the entry (`ask_entry`)."""
+    finder, made = entry_finder(entry)
+    return None if finder is None else ask_entry(finder, name, made=made)
+
+
+def combined(
+    name: str,
+    path: Sequence[str] | None,
+    find: Callable[[str, str], importlib.machinery.ModuleSpec | None],
+) -> importlib.machinery.ModuleSpec | None:
+    """`PathFinder.find_spec(name, path)` (None: `sys.path`) with each search path entry
+    answered by `find(entry, name)`: the first module or package wins, and the portions of a
+    namespace package each entry's finder reports join in a list, never a `_NamespacePath`."""
+    portions = list[str]()
+    # Typed as `str`s, but a program can put any object in `sys.path`, which the finder skips.
+    entries = cast("Iterable[object]", sys.path if path is None else path)
+    for entry in entries:
+        if not isinstance(entry, str):
+            continue
+        spec = find(entry, name)
+        if spec is None:
+            continue
+        if spec.loader is not None:
+            return spec
+        portions.extend(spec.submodule_search_locations or ())
+    if not portions:
+        return None
+    namespace = importlib.machinery.ModuleSpec(name, None, is_package=True)
+    namespace.submodule_search_locations = portions
+    return namespace
+
+
+def path_spec(fullname: str, path: Sequence[str] | None) -> importlib.machinery.ModuleSpec | None:
+    """`PathFinder.find_spec(fullname, path)` on the disk, each entry's finder asked by the full
+    name with none kept (`entry_spec`) and a namespace package's portions joined (`combined`):
+    every finder reports its own, a directory, a directory inside a zip archive, or the paths an
+    editable install's table names."""
+    return combined(fullname, path, entry_spec)
+
+
 def find_spec(
     name: str,
     path: Sequence[str],
     *,
-    path_finder: PathFinder = importlib.machinery.PathFinder.find_spec,
+    path_finder: PathFinder = path_spec,
+    ask: MetaFinder = ask_finder,
 ) -> importlib.machinery.ModuleSpec | None:
     """The spec an import of `name` finds, with `path` as `sys.path`, without importing it or
     its packages: built-in and frozen modules first (no file shadows them), then each finder of
-    `sys.meta_path` in order, the filesystem finder asked as `path_finder` (`PathFinder.find_spec`,
-    or one that reads the workspace where a caller does) searching `path`. A submodule is
-    searched in its package's spec's directories, as an import searches the package's
-    `__path__`; a namespace package's are its portions in its parent's directories
-    (`_portions`), never read from the import system's own search path for it, which looks its
-    parent up in `sys.modules`, where an unimported parent is not."""
+    `sys.meta_path` in order, the filesystem finder asked as `path_finder` (`path_spec`, or one
+    that reads the workspace where a caller does) searching `path`, each other finder as `ask`
+    (`ask_finder`, or one that reads the workspace where a caller does). A submodule is searched
+    in its package's spec's directories, as an import searches the package's `__path__`."""
     search: Sequence[str] | None = None
     spec: importlib.machinery.ModuleSpec | None = None
     parts = name.split(".")
     for index in range(len(parts)):
-        fullname = ".".join(parts[: index + 1])
-        spec = find_one(fullname, search, path, path_finder)
+        spec = find_one(".".join(parts[: index + 1]), search, path, path_finder, ask)
         if spec is None:
             return None
-        # Typed as a list, but `PathFinder` gives a namespace package its own `_NamespacePath`.
-        if not isinstance(cast("object", spec.submodule_search_locations), list | tuple | None):
-            spec = _portions(fullname, path if search is None else search)
         search = spec.submodule_search_locations
         if search is None and index + 1 < len(parts):
             return None
     return spec
 
 
-def _portions(fullname: str, parent: Sequence[str]) -> importlib.machinery.ModuleSpec:
-    """The spec of namespace package `fullname` that the filesystem finder found in the
-    directories `parent`: each portion a directory of its name in one of them, as the finder
-    found no module or regular package of that name in any (`FileFinder.find_spec`)."""
-    tail = fullname.rpartition(".")[2]
-    namespace = importlib.machinery.ModuleSpec(fullname, None, is_package=True)
-    namespace.submodule_search_locations = [
-        portion
-        for directory in parent
-        if os.path.isdir(portion := os.path.join(os.getcwd(), directory, tail))
-    ]
-    return namespace
-
-
 def find_one(
-    fullname: str, search: Sequence[str] | None, path: Sequence[str], path_finder: PathFinder
+    fullname: str,
+    search: Sequence[str] | None,
+    path: Sequence[str],
+    path_finder: PathFinder,
+    ask: MetaFinder = ask_finder,
 ) -> importlib.machinery.ModuleSpec | None:
     """The spec of `fullname` one step of `find_spec` finds, searching `search` (a package's
     directories) or, for a top-level name, `path`: a built-in or frozen module first, then each
-    finder of `sys.meta_path` in order, the filesystem finder asked as `path_finder`."""
+    finder of `sys.meta_path` in order, the filesystem finder asked as `path_finder`, each other
+    as `ask`."""
     if search is None:
         if fullname in sys.builtin_module_names:
             return importlib.machinery.BuiltinImporter.find_spec(fullname)
@@ -172,15 +260,9 @@ def find_one(
         if type(finder).__module__ == "pivot.discovery":
             continue
         if finder is importlib.machinery.PathFinder:
-            # By its last part, which is all the finder reads: for a dotted name its namespace
-            # package's search path looks the parent up in `sys.modules`, which may not hold it.
-            tail = fullname.rpartition(".")[2]
-            spec = path_finder(tail, list(path if search is None else search))
+            spec = path_finder(fullname, list(path if search is None else search))
         else:
-            finder_find_spec = getattr(finder, "find_spec", None)
-            if finder_find_spec is None:
-                continue
-            spec = finder_find_spec(fullname, None if search is None else list(search))
+            spec = ask(finder, fullname, None if search is None else list(search))
         if spec is not None:
             return spec
     return None

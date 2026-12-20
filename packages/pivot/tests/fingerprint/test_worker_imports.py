@@ -795,7 +795,7 @@ def test_a_confirmation_is_kept_per_sys_path(
         reports.append(results["wi_ck"])
 
     assert reports == [
-        ("file", str((tmp_path / directory / "wi_ck.py").resolve()))
+        (("file", str((tmp_path / directory / "wi_ck.py").resolve())), False)
         for directory in ("first", "second")
     ]
 

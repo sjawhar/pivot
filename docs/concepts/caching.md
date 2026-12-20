@@ -593,26 +593,35 @@ device, which Linux allows as the open does, so a prediction there refuses a
 lock the run opens.
 
 A prediction looks up a module a stage imports in its body as the run does, with
-Python's own finder reading through its view. Where that finder does not find
-the module's top-level name there, the prediction asks the other finders on
-`sys.meta_path`. It reads setuptools' editable finders' tables and resolves the
-files they would try through its view, and it asks the `editables` finder, which
-answers from its own table and checks no file, as the run does. Any other finder
-that checks the disk in its own code, and setuptools' finder where the table is
-not in a form the prediction reads, is outside this rule too: the prediction asks
-it as the disk stands before the run. Where the run restores or removes, before
-the stage, a file such a finder would try, the prediction decides with that file
-as it stood: for a module the restore brings back, it gives the outcome it would
-give with the module absent (`run`, or `skip`, `restore` or `run_cache` where a
-lock or a row recorded it absent), while the run refuses the stage.
+Python's own finder reading through its view: each path entry's finder whose
+lookup is Python's `FileFinder`, whichever path hook made it, tries the suffixes
+its hook gave it there, and a zip archive on the path that the run restores or
+removes is read from the restored bytes, or has no finder. A path entry whose
+finder looks up in code of its own is asked as the disk stands before the run.
+Where Python's own finder does not find the module's top-level name, the
+prediction asks the other finders on `sys.meta_path`. It reads the table of
+setuptools' editable finder and resolves the files that finder would try through
+its view. It asks setuptools' namespace path hook and the `editables` finder,
+which answer from their own tables and check no file, as the run does. Any other
+finder that checks the disk in its own code, and setuptools' finder where the
+table is not in a form the prediction reads, is outside this rule too: the
+prediction asks it as the disk stands before the run. Where the run restores or
+removes, before the stage, a file such a finder would try, the prediction decides
+with that file as it stood: for a module the restore brings back, it gives the
+outcome it would give with the module absent (`run`, or `skip`, `restore` or
+`run_cache` where a lock or a row recorded it absent), while the run refuses the
+stage.
 
 The first stage a run sends to a worker starts its worker pool, which first
 refuses a project file that would hide a module its workers import. A prediction
 of a one-shot run makes the same check when a stage it decides would go to a
-worker, and refuses with the run's error. A watch session's run fails each such
-stage instead, so its prediction does not refuse. A watch session fingerprints
-every stage before its first run and waits, with its pipeline invalid, where one
-fails; its prediction refuses with the errors the session shows.
+worker, on the workspace as its view holds it at that point: after the start's
+writes and the settles of the stages before that one. Its probe interpreters take
+the prediction's answer for each lookup the view changes. It refuses with the
+run's error. A watch session's run fails each such stage instead, so its
+prediction does not refuse. A watch session fingerprints every stage before its
+first run and waits, with its pipeline invalid, where one fails; its prediction
+refuses with the errors the session shows.
 
 | Outcome | Meaning |
 |---------|---------|

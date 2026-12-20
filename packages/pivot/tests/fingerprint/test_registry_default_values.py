@@ -772,8 +772,9 @@ def test_registered_manifest_rechecks_removed_and_restored_defaults(
 
 
 # The fields of a manifest cache row (`fingerprint._cached_stage_manifest`) of the unreleased
-# schema 46, which took no `ds` read of a function's defaults.
-_SCHEMA_46_FIELDS = ("m", "s", "r", "o", "p", "w")
+# schema 46, which took no `ds` read of a function's defaults, with the user-module lookups (`u`)
+# that the reader asks again of every row.
+_SCHEMA_46_FIELDS = ("m", "s", "r", "o", "u", "p", "w")
 
 
 def _schema_46_row(stored: bytes) -> bytes:

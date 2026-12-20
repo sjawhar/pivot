@@ -116,10 +116,9 @@ def _fingerprint(
     otherwise through ``view``). A watch or serve session's run, whose start cached the
     fingerprint before those writes, takes it so as a one-shot run computes it at the stage's
     turn."""
-    hashed = info["hashed_code_files"] if "hashed_code_files" in info else {}
     if view is workspace.DISK:
         cached = pipeline.ensure_fingerprint(info["name"])
-        if code_files.current(info, project_root, view, code_files.Cached(cached, hashed)):
+        if code_files.current(info, project_root, view, _cached(info, cached)):
             return _registered(info, cached)
         return _computed(*registry.refresh_fingerprint(pipeline.get_stage(info["name"])))
     with fingerprint.failed_attempt_located() as failed:
@@ -129,11 +128,20 @@ def _fingerprint(
             if not info["no_fingerprint"] and fingerprint.located_hold(failed, view):
                 raise
         else:
-            if code_files.current(info, project_root, view, code_files.Cached(cached, hashed)) and (
+            if code_files.current(info, project_root, view, _cached(info, cached)) and (
                 "source_evidence" not in info or info["source_evidence"].holds_through(view)
             ):
                 return _registered(info, cached)
     return _computed(*registry.fingerprint_through(info, view))
+
+
+def _cached(info: registry.RegistryStageInfo, cached: dict[str, str]) -> code_files.Cached:
+    """The registry's fingerprint `cached` of the stage `info` registers, with the hashes of its
+    code files the registry keeps beside it: read once `ensure_fingerprint` returned, which
+    writes them on `info` when it computes the fingerprint, so that a stage's first fingerprint
+    does not hash its code files a second time."""
+    hashed = info["hashed_code_files"] if "hashed_code_files" in info else {}
+    return code_files.Cached(cached, hashed)
 
 
 def _registered(info: registry.RegistryStageInfo, cached: dict[str, str]) -> _Fingerprint:

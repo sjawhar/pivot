@@ -92,31 +92,60 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
 - **`test_fingerprint_view_reads.py`** - Each workspace read of a stage's fingerprint goes
   through its scope's view: a module file or package a restore leaves is located (walk and
   worker alike), one the run removes is not, a view that touches no entry of the module answers
-  as the disk; a function's file reached through a removed link is named by the link; a view's
-  answer stays in its stage computation inside one pass; a memo asks its reads again on the disk
-  and through a view, a failed fingerprint keeps its reads, and a view's manifest queues no row,
-  nor its function hash an AST-hash row. A lookup through a view (a package and a search path
-  entry the view restores, a name found nowhere) leaves `sys.path_importer_cache` as it found
-  it; a run write (`view_finder.disk_written`) drops what a lookup kept of a missing directory,
-  and a memo entry made before a run removal is asked again, so `until_current` returns after
-  one attempt; a loaded namespace package has through a view the portions the run computes after
-  its write; a dotted name under namespace packages this process never imported is found in its
-  portions, on the disk and through a view.
+  as the disk; a function's file reached through a removed link is named by the link; whether a
+  code object's file name names a file, for user source and for a sourceless function's form;
+  a view's answer stays in its stage computation inside one pass; a memo asks its reads again on
+  the disk and through a view, a failed fingerprint keeps its reads, and a view's manifest queues
+  no row, nor its function hash reads or queues an AST-hash row. A lookup through a view (a
+  package and a search path entry the view restores, a name found nowhere) leaves
+  `sys.path_importer_cache` as it found it; a run write (`run_writes.disk_written`) drops what a
+  lookup kept of a missing directory, and a memo entry made before a run removal is asked again,
+  so `until_current` returns after one attempt; a read an unnoted write keeps changing ends
+  `until_current` with an error naming it. A tracked restore, a stage's directory output
+  restored where none stood and a single-file output renamed into place each make the run's next
+  lookup in the same pass see what they wrote. A loaded namespace package has through a view the
+  portions the run computes after its write, and a held one is compared by them in the
+  worker-import check where a removal touches a portion, with a control where none does; a
+  dotted name under namespace packages this process never imported is found in its portions,
+  and one inside a zip archive by zipimport's portion, on the disk and through a view.
+  setuptools' editable finder is read from its table through the view (a restored module or
+  package, a removed module), one whose table is not recognised is asked as it is, and its
+  namespace finder's relative placeholder entry is kept as `sys.path` holds it, so the worker
+  lookup finds a module under a nested namespace. A manifest-cache row whose recorded
+  user-module lookup answers otherwise when reused misses. Only Python's filesystem finder reads
+  a directory through a view, with its own suffixes (a `.nbpy` hook; a suffix added after
+  import), while a third-party hook's finder and a subclass with its own `find_spec` are asked
+  as they are; a zip archive a restore leaves is read from its cache object, one a removal
+  deletes has no finder, each with a control.
+- **`../storage/test_run_writes.py`** - Notes of the run's writes from many threads at once each
+  start a generation and never drop the import caches at the same time.
 - **`../cli/test_body_import_restored.py`** - Every prediction of `pivot repro --checkout-missing`
   refuses a stage whose body imports a tracked module the start restores (a file, a package, a
   file under a lock whose manifest-cache row named it by name, whose re-check through the view
   misses, and a link the restore makes whole); every prediction of `pivot repro` names a function
   by its file as the start leaves the link it was loaded through; each with a control. A stage
   restore of the run (p/u, after p/t's turn) is read at p/s's turn by the run and every
-  prediction: a module behind a root link, a dotted module, and a function's file whose link the
-  restore removes, each also where p/t read it before the restore (`MW`). A module every
-  interpreter's startup imports beside a namesake the start restores is confirmed, so neither
-  the run nor any prediction refuses it (`WS`). In one process: a session that explains a stage
-  and then runs decides it as a new process's run does; an explain inside a run whose view holds
-  the start's restore of a package or a `sys.path` entry, then that run, decide and lock the
-  stage as a new process does (`IC`, `IP`); an explain whose view removes a link, then a run of
-  one stage or a commit that keeps it, decide and lock it as the same step in a new process
-  (`FL`, `FLC`).
+  prediction: a module behind a root link, a dotted module (also under namespace packages never
+  imported), and a function's file whose link the restore removes, each also where p/t read it
+  before the restore, in every family, with the seeded rows naming the module by name with no
+  origin (`MW`). A module every interpreter's startup imports beside a namesake the start
+  restores is confirmed, so neither the run nor any prediction refuses it (`WS`); one no startup
+  imports is placed through the view (`WN`). setuptools' editable finder maps a module the start
+  restores, also under a lock (`ED`, `EDL`), editables' finder is asked as it is (`EE`), an
+  earlier stage restores the mapped package (`EDM`), an orphan removal deletes it (`EDR`), a held
+  module the finder maps elsewhere is refused by the worker lookup (`EW`), and a module under
+  setuptools' namespaces is refused after any earlier command, a commit included (`ENS1`,
+  `ENSX`, `ENSD`, `ENSC`); a held namespace package whose portion the run's restore removes is
+  compared by the portions the run computes (`VN`), and one inside a zip archive keeps its
+  portion (`ZN`); a module of a tracked zip archive the start restores is refused (`ZT`), one in
+  an archive a stage restore deletes is not found (`ZD`), and a module a filesystem finder takes
+  by its own `.nbpy` suffix is refused as the start restores it (`NB`), each with a control. In
+  one process: a session that explains a stage and then
+  runs decides it as a new process's run does; an explain inside a run whose view holds the
+  start's restore of a package or a `sys.path` entry, then that run, decide and lock the stage
+  as a new process does (`IC`, `IP`); an explain whose view removes a link, then a run of one
+  stage or a commit that keeps it, decide and lock it as the same step in a new process (`FL`,
+  `FLC`).
 - **`test_fingerprint_properties.py`** - Hypothesis properties over generated stage bodies: fresh-process determinism, formatting insensitivity, one-token sensitivity, and `params.yaml` overrides vs. the run-cache key
 - **`test_reload_execution.py`** - Per-run function provenance under sequential and overlapping reloads: a fresh module object reads its own source; kept functions and code objects read the run that compiled them, and identical stage bodies over kept and fresh code get different manifests; code no recorder saw compile, or kept code without compilation provenance, takes the native unreadable path; reentrant, concurrent and after-body `exec_module` overlaps stay unreadable after a later clean reload; a transparent recording wrapper delegates one readable execution; one project loader shared by two module objects keeps each body's source; carried records keep an unreadable loader's identity.
 - **`test_reload_class_markers.py`** - Per-run class provenance: kept and new classes read the runs that built them; each run's own class marker, also after a checked-hash bytecode read and in a copied namespace after a third run; shared-slot preservation of a class constant's identity on one run; classes without marker or admitted line evidence are unreadable, on their first run and after a reload; common class builders keep their body marker and source. Line-evidence controls cover in-bounds methodless and borrowed-method forgeries, late verified and shared-slot factories, and a replaced marker's transition from admitted to unreadable while its method keeps independent provenance, with stage-level reuse and invalidation for admitted class identities. Also covers verified initial authority retiring before a shared-slot reload, and reclamation of dead class-bearing and fresh-module shared-slot runs without losing live markers or retired-origin exclusions.

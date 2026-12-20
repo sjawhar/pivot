@@ -17,6 +17,7 @@ import xxhash
 from pivot import discovery, loaded_source
 from pivot.executor import admission, worker
 from pivot.executor import core as executor_core
+from pivot.storage import workspace
 
 _T = typing.TypeVar("_T")
 
@@ -53,18 +54,22 @@ if typing.TYPE_CHECKING:
 
     import loky
 
+    from pivot.state_dir import View
     from pivot.types import OutputMessage
 
 
-def refuse_hidden_dependencies(loader_modules: Collection[str]) -> None:
+def refuse_hidden_dependencies(
+    loader_modules: Collection[str], view: View = workspace.DISK
+) -> None:
     """Refuse to start workers that would import a project file in place of a module it hides
     (``admission.refuse_hidden_dependencies``): the check a pool makes before it starts
-    workers (``WorkerPool.start``, ``WorkerPool.restart``), and each prediction of a run that
-    would start them. The children's environment is prepared first, so the check measures them
-    in the environment they start in."""
+    workers (``WorkerPool.start``, ``WorkerPool.restart``), on the disk, and each prediction of
+    a run that would start them, through ``view``, its view of the run's writes before its pool
+    starts. The children's environment is prepared first, so the check measures them in the
+    environment they start in."""
     executor_core._ensure_deterministic_environment()  # pyright: ignore[reportPrivateUsage] - the executor's own rule for its children's environment, applied before the check
     admission.refuse_hidden_dependencies(
-        discovery.import_session_root(), loader_modules, executor_core.POOL_CHILDREN
+        discovery.import_session_root(), loader_modules, executor_core.POOL_CHILDREN, view
     )
 
 

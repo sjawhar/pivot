@@ -186,6 +186,12 @@ class WalkResult(NamedTuple):
     foresees, before any stage and at each expansion (``_Walk._removal``), in the run's order.
     ``pivot verify`` reads each stage's outputs through it, so an output the stage's own restore
     brings back is missing there."""
+    pool_start: workspace_mod.Foreseen | None
+    """The walk's view of the workspace once the settle of the first stage it sends to a worker
+    (``skip.runs_in_a_worker``) ran, where the run starts its worker pool, which checks what its
+    workers import (``cli.helpers.refuse_as_the_pool_start``): the start's, each removal before
+    any stage and the writes of each settle and expansion up to that one, in the run's order.
+    None where the walk sends no stage to a worker."""
 
     @property
     def workspace(self) -> workspace_mod.Foreseen:
@@ -262,6 +268,7 @@ class WalkResult(NamedTuple):
             self.stores,
             set[str](),
             self.unrestored,
+            self.pool_start,
         )
 
 
@@ -284,6 +291,7 @@ def no_walk() -> WalkResult:
         lock.ForeseenStores.apart(None),
         set[str](),
         workspace_mod.Foreseen.empty(),
+        None,
     )
 
 
@@ -888,6 +896,8 @@ class _Walk:
     # Each mapped stage the walk reached and left unexpanded that the run never expands: it
     # reads the output of a stage the run fails or blocks (``_blocked``), so the run blocks it
     held_back: set[str] = dataclasses.field(default_factory=set[str])
+    # ``WalkResult.pool_start``, taken once the first stage the walk sends to a worker settled
+    pool_start: workspace_mod.Foreseen | None = None
 
     def decide(self, stage_name: str) -> None:
         """Decide after the direct producers, keeping hashes from every resolved row; a mapped
@@ -948,6 +958,8 @@ class _Walk:
             self.entries.append((state_dir, step.file_hash_entries))
             self.result.explanations[stage_name] = explanation
         assert "outcome" in explanation, "the walk reuses only stage decisions"
+        if self.pool_start is None and skip.runs_in_a_worker(explanation["outcome"]):
+            self.pool_start = self.foresight.workspace.copy()
         current = self._current(stage_name)
         self._keep(stage_name, current=current)
         if not current:
@@ -1511,6 +1523,7 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
                 lock.ForeseenStores.apart(None),
                 set[str](),
                 workspace_mod.Foreseen.empty(),
+                None,
             )
         )
         read_listings: explain.ReadListings = {}
@@ -1609,6 +1622,7 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
             stores=walk.foresight.lock_stores(),
             held_back=walk.held_back,
             unrestored=walk.unrestored,
+            pool_start=walk.pool_start,
         )
 
 

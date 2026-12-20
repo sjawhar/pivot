@@ -21,7 +21,7 @@ import stat
 from typing import TYPE_CHECKING, Literal
 
 from pivot import state_dir as state_dir_mod
-from pivot import view_finder
+from pivot.storage import run_writes
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -119,7 +119,7 @@ def _make_writable_and_retry(func: Callable[[str], object], path: str, exc: Base
 def clear_path(path: pathlib.Path) -> None:
     """Remove file, symlink, or directory at path if it exists. Once it removed something, the
     run's later lookups of modules and memo of disk reads read the disk again
-    (``view_finder.disk_written``).
+    (``run_writes.disk_written``).
 
     IMPORTANT: Never chmod files before deletion - they may be hardlinks to the
     cache, and chmod would corrupt the cache's read-only permissions.
@@ -133,20 +133,20 @@ def clear_path(path: pathlib.Path) -> None:
         shutil.rmtree(path, onexc=_make_writable_and_retry)
     finally:
         # Also after a failure: the walk may have removed entries before it.
-        view_finder.disk_written()
+        run_writes.disk_written()
 
 
 def unlink(path: pathlib.Path) -> None:
     """Unlink the file or symlink at ``path``, making a read-only parent writable first if that
     is what refuses it, then let the run's later lookups of modules and memo of disk reads read
-    the disk again (``view_finder.disk_written``). Never chmod the file: it may be a hardlink to
+    the disk again (``run_writes.disk_written``). Never chmod the file: it may be a hardlink to
     the read-only cache. A directory at ``path`` is never removed: unlink fails on it."""
     try:
         path.unlink()
     except PermissionError as perm_err:
         make_parent_writable(path, perm_err)
         path.unlink()
-    view_finder.disk_written()
+    run_writes.disk_written()
 
 
 def make_parent_writable(path: pathlib.Path, error: PermissionError) -> None:

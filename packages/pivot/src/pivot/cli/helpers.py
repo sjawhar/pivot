@@ -362,21 +362,20 @@ def refuse_as_the_tui_starts(*, tui: bool) -> None:
 
 def refuse_as_the_pool_start(pipeline: PipelineLike, walked: WalkResult) -> None:
     """Refuse a prediction of a one-shot run as that run refuses where it would start its
-    workers: once a stage its walk decided goes to a worker (``skip.runs_in_a_worker``), the
-    run's pool checks what its workers would import before it starts them, and the run raises
-    that check's refusal (``engine.worker_pool.refuse_hidden_dependencies``). A run whose every
-    stage is cached starts no worker and makes no such check. A watch session's run fails each
-    such stage with that refusal instead, which a prediction does not show."""
-    from pivot import registry, skip
-
-    if not any(
-        "outcome" in explanation and skip.runs_in_a_worker(explanation["outcome"])
-        for explanation in walked.explanations.values()
-    ):
+    workers: once the settle of the first stage its walk sends to a worker
+    (``skip.runs_in_a_worker``) ran, the run's pool checks what its workers would import before
+    it starts them, and the run raises that check's refusal
+    (``engine.worker_pool.refuse_hidden_dependencies``). The prediction's check reads through
+    the walk's view at that point (``WalkResult.pool_start``): the start's writes, each removal
+    before any stage, and the writes of each settle ahead of that stage and its own. A run
+    whose every stage is cached starts no worker and makes no such check. A watch session's run
+    fails each such stage with that refusal instead, which a prediction does not show."""
+    if walked.pool_start is None:
         return
+    from pivot import registry
     from pivot.engine import worker_pool
 
-    worker_pool.refuse_hidden_dependencies(registry.loader_modules(pipeline))
+    worker_pool.refuse_hidden_dependencies(registry.loader_modules(pipeline), walked.pool_start)
 
 
 def run_removed_instances(

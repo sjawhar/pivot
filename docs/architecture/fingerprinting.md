@@ -923,7 +923,8 @@ sends by value and the program's `__main__` (a worker gets its functions by valu
 predicts, without importing anything, where a worker would import it (`loaded_source.worker_origin`,
 `import_origin.find_spec`): a built-in or frozen module first, which no file shadows, then each
 finder of `sys.meta_path` in order, `PathFinder` searching the worker's `sys.path` (its `str`
-entries, a relative one joined to the working directory), a submodule in its package's spec's
+entries as loky gives them, `""` the directory the program started in and a relative entry as it
+stands, each entry's finder asked by the module's full name), a submodule in its package's spec's
 directories. Origins compare by resolved file, by kind for a built-in or frozen module, and for a
 namespace package by its sorted resolved directories. Only where the prediction differs from the
 held module does it start an interpreter as loky starts a worker (the same executable,
@@ -949,10 +950,11 @@ changes it, and kept with the stage's fingerprint as a workspace read; a confirm
 `sys.path`, working directory and the prediction on the disk until the session ends, so a write
 of the run that changes that prediction (its restore of a module file) confirms again. A module
 nothing would find, or whose finder raised, is left alone: the worker's import fails loudly. A
-submodule of a namespace package is predicted in the package's portions, each a directory of its
-name in its parent's directories, never in the import system's own search path for it, which
-looks the parent up in `sys.modules`, where an unimported parent is not. Pivot changes nothing
-in the program's `sys.modules`.
+submodule of a namespace package is predicted in the package's portions, those each entry's
+finder of its parent's directories reports for it (a directory, a directory inside a zip archive,
+the paths an editable install's table names) joined in a list, never in the import system's own
+search path for it, which looks the parent up in `sys.modules`, where an unimported parent is
+not. Pivot changes nothing in the program's `sys.modules`.
 
 Cost: every by-name module of every stage is predicted once per fingerprint pass (memoized by
 name in the pass's memo, and asked again after a write of the run). On a 1,000-stage project with
@@ -964,17 +966,22 @@ stage, `pivot status` took 3.0% longer (95% interval 2.5% to 3.6%) and an all-ca
 suspect.
 
 The manifest cache records where each of those modules resolved when the walk ran (`o`, the
-prediction above), and a hit re-predicts them: a project file that takes over a name a library
+prediction above), and whether each name the walk looked for as a user module located one (`u`,
+the lookup that decides whether a body import is refused or recorded by name), and a hit asks
+both again with the reusing walk's own lookups: a project file that takes over a name a library
 held (vendoring `helpers.py` where `helpers` was installed) changes no file the walk read and no
 value it re-reads, so without this the cached manifest of the library would answer for the
-project's code.
+project's code; and a module a body import names that stands now where the walk found none (the
+run's restore of it, behind a row any earlier command wrote) makes the row miss, so the walk
+refuses the import as it would without the row.
 
 Every workspace read a stage's fingerprint makes goes through the view of its stage scope
 (`fingerprint.stage_fingerprint_scope`): the disk for the run, or a prediction's view of the run's
 earlier writes (`storage.workspace.Foreseen`). That covers resolving a function's file
 (`_portable_path`), locating a module by name, for a body import and for a worker
-(`view_finder.path_spec`, through `import_origin.find_spec`), the manifest cache's re-checks of
-source digests and of where each by-name module resolves, and the bytes of a source file the
+(`view_finder.path_spec`, through `import_origin.find_spec`), whether a code object's file name
+names a file (`_is_user_source_file`, `_sourceless_function_form`), the manifest cache's re-checks
+of source digests and of where each by-name module resolves, and the bytes of a source file the
 process did not load (`_source_digest`). Through a prediction's view, a module file or package a
 restore of the run leaves, or a link the restore makes whole, is found, and one a removal deletes
 is not, as the run finds them at the stage's turn. Each such read is kept with its answer in the
@@ -984,28 +991,33 @@ own writes does not take a fingerprint its prediction computed before them; a pr
 the memo only where each read answers the same through its view, and computes the fingerprint
 through the view otherwise (`registry.fingerprint_through`). A value computed through a
 prediction's view never reaches the run or another computation: such a stage scope has a pass
-memo of its own, the manifest cache queues no row from it and the function-hash cache no AST-hash
-row, and the registry keeps the disk's fingerprint. Its module lookups leave the import system's
-caches as they found them: a search path entry where the view touches a path the filesystem
-finder tries for the name (a restore that is, holds, or is reached by a link through it, at any
-depth, or a removal of it) is read through the view alone, and any other by the finder
-`sys.path_importer_cache` holds for the entry, or by one the path hooks make, kept nowhere, so no
-finder that met no directory is kept for a directory only the view holds. A namespace package
-the program loaded has, through the view, the portions the run computes again after its writes,
-never read from its `__path__`.
+memo of its own, the manifest cache queues no row from it, the function-hash cache neither reads
+nor queues an AST-hash row, and the registry keeps the disk's fingerprint. Its module lookups
+leave the import system's caches as they found them: a search path entry where the view touches
+a path the filesystem finder tries for the name (a restore that is, holds, or is reached by a link
+through it, at any depth, or a removal of it) is read through the view alone, and any other by
+the finder `sys.path_importer_cache` holds for the entry, or by one the path hooks make, kept
+nowhere, so no finder that met no directory is kept for a directory only the view holds. A
+namespace package the program loaded has, through the view, the portions the run computes again
+after its writes, never read from its `__path__`; so has a namespace package the program held
+before the session, in the check above, where the view's writes touch a path the finder tries
+for it (`view_finder.held_origin`).
 
 The run, in turn, reads what its own writes leave. After each restore and removal it makes (the
 start's restore of a tracked path, `executor.tracked_restore.restore_tracked`; a stage's restore
 of its outputs, `storage.stage_files.restore_outputs_to_hashes`; a removal,
 `storage.removal.clear_path` and `unlink`) it drops the import system's caches
-(`importlib.invalidate_caches`, `view_finder.disk_written`), so its next lookup finds a module the
-write left as a new process does, and starts a new generation of disk reads: an entry of its pass
-memo made before the write (a path's resolution, a worker's lookup, a source file's digest, a
-memoized value with the reads its computation made) is taken only where each of those reads
-answers as it did (`fingerprint._memo_hit`), and is made again otherwise. So a stage after an
-earlier stage's restore reads that restore, as each prediction reads it through its view, and an
-attempt never pairs a memo's old answer with the new one a read beside it gets, which would make
-the attempt and each of its retries unusable (`fingerprint.until_current`).
+(`importlib.invalidate_caches`, `storage.run_writes.disk_written`, one note at a time, as the
+checkout restores note from many threads), so its next lookup finds a module the write left as a
+new process does, and starts a new generation of disk reads: an entry of its pass memo made
+before the write (a path's resolution, a worker's lookup, a source file's digest, a memoized value
+with the reads its computation made) is taken only where each of those reads answers as it did
+(`fingerprint._memo_hit`), and is made again otherwise. So a stage after an earlier stage's
+restore reads that restore, as each prediction reads it through its view, and an attempt never
+pairs a memo's old answer with the new one a read beside it gets, which would make the attempt and
+each of its retries unusable (`fingerprint.until_current`). A read that a write no generation
+counts keeps changing (a user's edit during the run) ends the fingerprint after eight attempts
+with an error that names each read that changed.
 
 Limits of the comparison:
 
@@ -1028,15 +1040,26 @@ Limits of the comparison:
   again; a new discovery does.
 - The parent's `PathFinder` keeps a finder per `sys.path` entry (`sys.path_importer_cache`), made
   for a relative entry in the working directory of its first use, and dropped after each write of
-  the run. A relative entry with a `chdir` between two stages of one session is predicted for the
-  new working directory, while the program's own imports still search the old one.
+  the run. The prediction asks a relative entry through a finder made in the current working
+  directory, as a new worker makes it, so a `chdir` between two stages of one session is
+  predicted for the new working directory, while the program's own imports still search the old
+  one.
 - Through a prediction's view, setuptools' editable finder (the class `_EditableFinder` of the
-  module `__editable___<distribution>_finder` an editable install generates) is answered from its
-  table (`MAPPING`), each path it tries read through the view (`view_finder.finder_spec`), so a
-  file the run's start or an earlier stage restores, or a removal deletes, under a mapped path is
-  found as the run finds it; a table of another form is asked as it is. Any other finder of
-  `sys.meta_path` but `PathFinder` is asked as it is: editables' finder reads no file, and one
-  Pivot does not know that reads the disk itself reads it as it stands before the run's writes.
+  module `__editable___<distribution>_finder` an editable install generates, on `sys.meta_path`)
+  is answered from its table (`MAPPING`), each path it tries read through the view, a mapped
+  package's submodule in the mapped path too (`view_finder.finder_spec`), in the user-module
+  lookup and the worker's alike, so a file the run's start or an earlier stage restores, or a
+  removal deletes, under a mapped path is found as the run finds it; a table of another form is
+  asked as it is. Any other finder of `sys.meta_path` but `PathFinder` is asked as it is:
+  editables' finder and setuptools' namespace path hook read no file, and one Pivot does not
+  know that reads the disk itself reads it as it stands before the run's writes. Of the path
+  entries, one the run's writes remove has no finder, and a zip archive a restore of them leaves
+  is read as zipimport reads it, from the cache object the restore checks it out of, its modules
+  named under the archive's own path; of the path entry finders, only one whose `find_spec` is
+  Python's `FileFinder.find_spec`, whichever hook made it, reads a directory through the view,
+  with its own suffixes in its order (the default suffixes read when used, so one a program adds
+  counts); any other (zipimport's of an archive the writes do not touch, a subclass with a
+  `find_spec` of its own, a third-party hook's) is asked as the disk stands.
 
 A worker imports some user modules itself, from their files: a stage's module discovery does not
 send by value (outside the root, or under it in a `src` layout), a module outside the root that

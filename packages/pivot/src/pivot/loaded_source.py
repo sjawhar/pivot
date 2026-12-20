@@ -1415,13 +1415,16 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
     disk. Where a prediction's view places a module elsewhere than the disk does (a module file
     a restore of the run's earlier writes leaves, or one they remove), the view's place is taken
     as the worker's answer, unless that interpreter's startup imported the module: a worker's
-    startup imports it too, whatever the run's writes leave on its `sys.path`.
+    startup imports it too, whatever the run's writes leave on its `sys.path`. A held namespace
+    package whose portions those writes touch has the portions the run computes again after them
+    (`view_finder.held_origin`).
     """
     held_modules = _held
     by_value = cloudpickle.list_registry_pickle_by_value()
+    view = fingerprint.scope_view()
     suspects = dict[str, import_origin.Origin]()
     for name in sorted(fingerprint.by_name_modules(manifest, outputs)):
-        if (held := _suspect_origin(name, held_modules, by_value, worker_origin)) is not None:
+        if (held := _suspect_origin(name, held_modules, by_value, worker_origin, view)) is not None:
             suspects[name] = held
     if not suspects:
         return
@@ -1435,14 +1438,14 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
     if session_key not in _confirmed_held:
         _confirmed_held.add(session_key)
         to_confirm = sorted({*_held_suspects(held_modules, by_value), *to_confirm})
-    started = set[str]()
-    confirmed, failure = _confirm(to_confirm, started=started)
+    confirmed, failure = _confirm(to_confirm)
     problems = list[str]()
     for name, held in suspects.items():
         if failure is not None:
             worker = worker_origin(name)
         else:
-            worker = foreseen[name] if name in foreseen.keys() - started else confirmed[name]
+            origin, at_start = confirmed[name]
+            worker = foreseen[name] if name in foreseen and not at_start else origin
             if worker is None or worker[0] == "unknown" or worker == held:
                 continue
         assert worker is not None
@@ -1470,10 +1473,12 @@ def _suspect_origin(
     held_modules: Mapping[str, types.ModuleType],
     by_value: set[str],
     origin_of: Callable[[str], import_origin.Origin | None],
+    view: state_dir_mod.View,
 ) -> import_origin.Origin | None:
-    """The origin of held module `name` when the prediction `origin_of` places the module a
-    worker imports elsewhere; None when the module is not compared, or a worker would import the
-    same one."""
+    """The origin of held module `name`, as the run reads it where `view` reads the workspace
+    (`view_finder.held_origin`), when the prediction `origin_of` places the module a worker
+    imports elsewhere; None when the module is not compared, or a worker would import the same
+    one."""
     module = sys.modules.get(name)
     if (
         name == "__main__"
@@ -1482,7 +1487,7 @@ def _suspect_origin(
         or pickled_by_value(name, by_value)
     ):
         return None
-    held = import_origin.of_module(module)
+    held = view_finder.held_origin(module, view)
     return None if origin_of(name) in (None, held) else held
 
 
@@ -1503,12 +1508,15 @@ def _held_suspects(
         try:
             if (
                 top in held_modules
-                and _suspect_origin(top, held_modules, by_value, _disk_origin) is None
+                and _suspect_origin(top, held_modules, by_value, _disk_origin, workspace.DISK)
+                is None
             ):
                 continue
             for name in names:
                 if (
-                    held := _suspect_origin(name, held_modules, by_value, _disk_origin)
+                    held := _suspect_origin(
+                        name, held_modules, by_value, _disk_origin, workspace.DISK
+                    )
                 ) is not None:
                     suspects[name] = held
         except Exception as error:  # noqa: BLE001 - a module's own attributes can raise; see above
@@ -1527,15 +1535,16 @@ def pickled_by_value(name: str, registry: set[str]) -> bool:
 
 def worker_path() -> list[str]:
     """The `sys.path` a new worker searches: this process's, `""` replaced by the directory this
-    process started in (`loky.backend.spawn.get_preparation_data`), a relative entry joined to
-    the working directory, which loky gives the worker (a `FileFinder` makes its entry absolute
-    when it is created), and without the entries that are not `str`, which `PathFinder` skips."""
+    process started in, and every other entry as it stands, a relative one too
+    (`loky.backend.spawn.get_preparation_data`; the worker starts in this working directory),
+    so a path hook keyed on an entry's exact text (setuptools' editable namespace finder's
+    placeholder) takes it in the worker; without the entries that are not `str`, which
+    `PathFinder` skips."""
     # Typeshed does not declare `ORIGINAL_DIR`; loky reads the same attribute.
     start_dir = cast("str", vars(multiprocessing.process)["ORIGINAL_DIR"])
-    cwd = os.getcwd()
     # Typed `list[str]`, but a program can put any object in `sys.path` (a `pathlib.Path`).
     entries = cast("Iterable[object]", sys.path)
-    return [os.path.join(cwd, entry or start_dir) for entry in entries if isinstance(entry, str)]
+    return [entry or start_dir for entry in entries if isinstance(entry, str)]
 
 
 def worker_origin(name: str) -> import_origin.Origin | None:
@@ -1548,7 +1557,7 @@ def worker_spec(name: str) -> WorkerSpec:
     process without importing it, where the stage being fingerprinted reads the workspace
     (`find_worker_spec` through `fingerprint.scope_view`), found once per fingerprint pass and
     recorded as a workspace read of the fingerprint (`fingerprint.located`)."""
-    return cast("WorkerSpec", fingerprint.located(("worker", name)))
+    return fingerprint.located(("worker", name))
 
 
 def _disk_origin(name: str) -> import_origin.Origin | None:
@@ -1559,11 +1568,15 @@ def _disk_origin(name: str) -> import_origin.Origin | None:
 def find_worker_spec(name: str, view: state_dir_mod.View) -> WorkerSpec:
     """What a worker would import for module `name` and from which file, predicted in this
     process without importing it (`import_origin.find_spec` on `worker_path()`), its
-    filesystem finder reading the workspace where `view` reads it (`view_finder.path_spec`), and
-    a file's origin resolved there (`View.resolve`)."""
+    filesystem finder and each other finder of `sys.meta_path` reading the workspace where
+    `view` reads it (`view_finder.path_spec`, `view_finder.finder_spec`), and a file's origin
+    resolved there (`View.resolve`)."""
     try:
         spec = import_origin.find_spec(
-            name, worker_path(), path_finder=functools.partial(view_finder.path_spec, view=view)
+            name,
+            worker_path(),
+            path_finder=functools.partial(view_finder.path_spec, view=view),
+            ask=functools.partial(view_finder.finder_spec, view=view),
         )
     except Exception as exc:  # noqa: BLE001 - a finder's error leaves the origin unknown
         depth_bound.reached_if(exc)
@@ -1594,13 +1607,13 @@ _CONFIRM_TIMEOUT_S = 120
 
 
 def _confirm(
-    names: list[str], *, started: set[str] | None = None
-) -> tuple[dict[str, import_origin.Origin | None], str | None]:
+    names: list[str],
+) -> tuple[dict[str, tuple[import_origin.Origin | None, bool]], str | None]:
     """What an interpreter started as a worker starts reports for each of `names`
-    (`import_origin.report_worker_origins`), and None; or no results and why it could not run.
-    `started`, when given, receives each name whose module that interpreter's startup imported.
-    A report is kept with where this process predicts on the disk that a worker would import the
-    module (`_disk_origin`), and asked again once that prediction changes."""
+    (`import_origin.report_worker_origins`): its origin and whether that interpreter's startup
+    imported it; and None, or no reports and why it could not run. A report is kept with where
+    this process predicts on the disk that a worker would import the module (`_disk_origin`),
+    and asked again once that prediction changes."""
     path = worker_path()
     cwd = os.getcwd()
     reports = dict[str, tuple[import_origin.Origin | None, bool]]()
@@ -1611,44 +1624,42 @@ def _confirm(
             reports[name] = _confirmed[keys[name]]
         else:
             missing.append(name)
-    if missing:
-        payload = "\0".join([str(len(missing)), *missing, *path])
-        with tempfile.TemporaryFile() as report:
-            try:
-                proc = subprocess.run(
-                    [
-                        sys.executable,
-                        "-c",
-                        _CONFIRM_PROGRAM,
-                        import_origin.__file__,
-                        str(report.fileno()),
-                    ],
-                    input=os.fsencode(payload),
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                    pass_fds=(report.fileno(),),
-                    timeout=_CONFIRM_TIMEOUT_S,
-                    check=False,
-                )
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                return {}, f"{type(exc).__name__}: {exc}"
-            if proc.returncode != 0:
-                lines = proc.stderr.decode(errors="replace").strip().splitlines()
-                return {}, f"exit {proc.returncode}: {lines[-1] if lines else 'no output'}"
-            report.seek(0)
-            text = report.read()
+    if not missing:
+        return reports, None
+    payload = "\0".join([str(len(missing)), *missing, *path])
+    with tempfile.TemporaryFile() as report:
         try:
-            reported = cast(
-                "dict[str, tuple[import_origin.Origin | None, bool]]",
-                ast.literal_eval(text.decode()),
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    _CONFIRM_PROGRAM,
+                    import_origin.__file__,
+                    str(report.fileno()),
+                ],
+                input=os.fsencode(payload),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                pass_fds=(report.fileno(),),
+                timeout=_CONFIRM_TIMEOUT_S,
+                check=False,
             )
-        except (ValueError, SyntaxError, UnicodeDecodeError) as exc:
-            return {}, f"unreadable report: {exc}"
-        for name in missing:
-            reports[name] = _confirmed[keys[name]] = reported.get(name, (None, False))
-    if started is not None:
-        started.update(name for name, (_origin, at_start) in reports.items() if at_start)
-    return {name: origin for name, (origin, _at_start) in reports.items()}, None
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {}, f"{type(exc).__name__}: {exc}"
+        if proc.returncode != 0:
+            lines = proc.stderr.decode(errors="replace").strip().splitlines()
+            return {}, f"exit {proc.returncode}: {lines[-1] if lines else 'no output'}"
+        report.seek(0)
+        text = report.read()
+    try:
+        reported = cast(
+            "dict[str, tuple[import_origin.Origin | None, bool]]", ast.literal_eval(text.decode())
+        )
+    except (ValueError, SyntaxError, UnicodeDecodeError) as exc:
+        return {}, f"unreadable report: {exc}"
+    for name in missing:
+        reports[name] = _confirmed[keys[name]] = reported.get(name, (None, False))
+    return reports, None
 
 
 def _warn_unreadable(name: str, reason: str | None) -> None:

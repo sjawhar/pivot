@@ -26,9 +26,11 @@ import pytest
 from packaging import specifiers, version
 
 from pivot import discovery, exceptions, loaded_source, loaders
+from pivot import types as pivot_types
 from pivot.cli import _run_common
 from pivot.executor import admission
 from pivot.executor import core as executor_core
+from pivot.storage import restore_record, workspace
 from tests import helpers, installed_dists
 
 if TYPE_CHECKING:
@@ -6049,3 +6051,89 @@ def test_pool_cleanup_does_not_refuse_a_project_again(
     executor_core._cleanup_worker_pool()
     fresh.assert_called_once_with(1, idle_timeout_s=None)
     refuse.assert_not_called()
+
+
+def _restored_in_view(path: pathlib.Path) -> workspace.Foreseen:
+    """A prediction's view in which a restore of the run writes a file at ``path``, which the
+    disk lacks."""
+    view = workspace.Foreseen.empty()
+    view.restore(
+        path,
+        restore_record.Restored(
+            pivot_types.FileHash(hash="0123456789abcdef", isexec=False), None, size=1
+        ),
+    )
+    return view
+
+
+@pytest.mark.parametrize(
+    ("restored", "cwd"),
+    [
+        pytest.param("random.py", ".", id="project-root"),
+        pytest.param("sub/random.py", "sub", id="working-directory"),
+    ],
+)
+def test_a_module_the_view_restores_is_refused_as_the_disk_would_be(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, restored: str, cwd: str
+) -> None:
+    """A random.py that a restore the view records leaves in the project folder or the working
+    directory, absent from the disk, hides random from each child that would find it there, as
+    the same file on the disk does (rows 14 and 15); on the disk itself there is no file."""
+    root = _hidden_project(tmp_path, monkeypatch, {}, cwd)
+    modules = tuple(loaders.Text.imports_on_save)
+    view = _restored_in_view(root.resolve() / restored)
+    assert admission.refuse_hidden_dependencies(root, modules, executor_core.POOL_CHILDREN) is None
+
+    with pytest.raises(exceptions.HiddenDependencyError) as caught:
+        admission.refuse_hidden_dependencies(root, modules, executor_core.POOL_CHILDREN, view)
+
+    _assert_hidden_details(
+        str(caught.value),
+        [f"{restored} would replace module 'random' ({_hidden_description('random')})"],
+    )
+    assert not os.path.lexists(root / restored)
+
+
+def test_a_module_the_view_restores_beyond_the_worker_path_is_allowed(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """A csv.py that a restore the view records leaves in the working directory is a suspect
+    the probes measure, but only a worker imports csv, on a path without that directory, so it
+    hides nothing there, as the same file on the disk does (row 16)."""
+    root = _hidden_project(tmp_path, monkeypatch, {}, "sub")
+    spy = mocker.spy(admission, "_probe_children")
+
+    assert (
+        admission.refuse_hidden_dependencies(
+            root,
+            tuple(loaders.Text.imports_on_save),
+            executor_core.POOL_CHILDREN,
+            _restored_in_view(root.resolve() / "sub" / "csv.py"),
+        )
+        is None
+    )
+    assert spy.call_count == 1, "the restored csv.py is a suspect"
+
+
+def test_a_module_the_view_removes_is_neither_refused_nor_imported(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A random.py that a removal the view records deletes is no suspect, and no probe imports
+    it from the disk, where it would end the interpreter: copy.py is refused alone, with no
+    failed probe. On the disk both are refused."""
+    root = _hidden_project(
+        tmp_path, monkeypatch, {"random.py": "raise SystemExit(3)\n", "copy.py": ""}
+    )
+    modules = tuple(loaders.Text.imports_on_save)
+    items = {
+        name: f"{name}.py would replace module '{name}' ({_hidden_description(name)})"
+        for name in ("copy", "random")
+    }
+    _assert_hidden(root, modules, [items["copy"], items["random"]])
+    view = workspace.Foreseen.empty()
+    view.remove([root.resolve() / "random.py"])
+
+    with pytest.raises(exceptions.HiddenDependencyError) as caught:
+        admission.refuse_hidden_dependencies(root, modules, executor_core.POOL_CHILDREN, view)
+
+    _assert_hidden_details(str(caught.value), [items["copy"]])

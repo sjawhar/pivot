@@ -5,9 +5,9 @@ import os
 import pathlib
 from typing import TYPE_CHECKING, Literal, NamedTuple, overload
 
-from pivot import exceptions, metrics, read_warnings, types, view_finder
+from pivot import exceptions, metrics, read_warnings, types
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, listing, ownership, track
+from pivot.storage import cache, listing, ownership, run_writes, track
 from pivot.types import FileHashEntry, HashInfo, LockData, is_dir_hash
 
 if TYPE_CHECKING:
@@ -324,7 +324,7 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
     ``exceptions.RunStopped``. A listing that cannot be restored from is named once while the
     file the read took first is unchanged on disk (``_ListingOnce``). After each restore it
     makes, the run's later lookups of modules and memo of disk reads read the disk again
-    (``view_finder.disk_written``).
+    (``run_writes.disk_written``).
     """
     if isinstance(through, cache.ForeseenRestores):
         foreseen: cache.ForeseenRestores | None = through
@@ -398,7 +398,7 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
                     )
                 finally:
                     # Also after a failure: the restore may have written before it.
-                    view_finder.disk_written()
+                    run_writes.disk_written()
                 if written:
                     outputs_restored = True
                     if file_hash_entries is not None:
