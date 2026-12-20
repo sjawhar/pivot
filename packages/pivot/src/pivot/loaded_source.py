@@ -93,6 +93,7 @@ from pivot import (
     source_types,
     view_finder,
 )
+from pivot.storage import run_writes
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
@@ -278,14 +279,17 @@ _warned = set[str]()
 
 
 class _Confirmation(NamedTuple):
-    """One confirmed origin and every filesystem observation made by its interpreter."""
+    """One confirmed origin, every filesystem observation made by its interpreter, and the
+    generation of the run's writes it was made at (`run_writes.disk_writes`)."""
 
     origin: tuple[import_origin.Origin | None, bool]
     reads: tuple[tuple[str, str, object], ...]
+    writes: int
 
 
 # The worker path, changed entries and disk lookup choose a report. Its interpreter's observed
-# reads must still answer as they did before that report can be reused (`_confirm`).
+# reads must still answer as they did, and no write of the run may have come since, before that
+# report can be reused (`_confirm`).
 _confirmed = dict[
     tuple[
         str,
@@ -1436,11 +1440,12 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
     cannot override it. A worker's startup imports still win over every later path lookup.
     The filesystem facts the shared overlay actually consults during parent lookups
     and the confirming imports are recorded as fingerprint evidence (`fingerprint.record_import_answer`)
-    and kept with each confirmation. A cached fingerprint and a cached confirmation are therefore
-    made again once a write changes a consulted entry or byte read, including the empty-overlay
-    disk case. A held namespace package whose portions those writes touch has the portions the
-    run computes again after them
-    (`view_finder.held_origin`).
+    and kept with each confirmation. A cached fingerprint is therefore made again once a write
+    changes a consulted entry or byte read, including the empty-overlay disk case. A cached
+    confirmation is made again after any write of the run: the files that interpreter's own
+    code reads at import (an `__init__` that opens a data file) are not recorded. A held
+    namespace package whose portions those writes touch has the portions the run computes again
+    after them (`view_finder.held_origin`).
     """
     held_modules = _held
     by_value = cloudpickle.list_registry_pickle_by_value()
@@ -1638,18 +1643,27 @@ def _confirm(
 ) -> tuple[dict[str, tuple[import_origin.Origin | None, bool]], str | None]:
     """Confirm `names` in a worker-started interpreter reading `changed` through the shared
     overlay. A kept report is reusable only while every entry and byte read that interpreter
-    actually made still answers as it did. Those answers also become fingerprint evidence, on
-    a cache hit and miss alike, including when `changed` is empty."""
+    actually made still answers as it did, and only at the generation of the run's writes it was
+    made at: a write can change a file the interpreter's own code read, which nothing records.
+    A prediction makes no write; the changes its view gives the interpreter (`changed`) choose
+    its report. Those answers also become fingerprint evidence, on a cache hit and miss alike,
+    including when `changed` is empty."""
     path = worker_path()
     cwd = os.getcwd()
+    # Read before the interpreter starts: a write made while it runs ends the report's reuse.
+    writes = run_writes.disk_writes()
     reports = dict[str, tuple[import_origin.Origin | None, bool]]()
     given = tuple(sorted(changed.items()))
     keys = {name: (name, tuple(path), cwd, _disk_origin(name), given) for name in names}
     missing = list[str]()
     for name in names:
         cached = _confirmed.get(keys[name])
-        if cached is not None and all(
-            fingerprint.import_read(op, found) == answer for op, found, answer in cached.reads
+        if (
+            cached is not None
+            and cached.writes == writes
+            and all(
+                fingerprint.import_read(op, found) == answer for op, found, answer in cached.reads
+            )
         ):
             reports[name] = cached.origin
         else:
@@ -1704,7 +1718,7 @@ def _confirm(
     for name in missing:
         origin = reported.get(name, (None, False))
         if not conflicts:
-            _confirmed[keys[name]] = _Confirmation(origin, reads)
+            _confirmed[keys[name]] = _Confirmation(origin, reads, writes)
         reports[name] = origin
     return reports, None
 

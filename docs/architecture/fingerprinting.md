@@ -948,8 +948,11 @@ of the modules, or a new process when the program imported its own module of tha
 interpreter cannot run, the prediction decides and the error says so. A prediction is made once
 per fingerprint pass (one `pivot status` walk, one run), and again after a write of the run that
 changes it, and kept with the stage's fingerprint as a workspace read; a confirmation is kept per
-`sys.path`, working directory and the prediction on the disk until the session ends, so a write
-of the run that changes that prediction (its restore of a module file) confirms again. A module
+`sys.path`, working directory, the prediction on the disk and the changes a prediction's view
+gives it, and only until the run's next write (`run_writes.disk_writes`): the files that
+interpreter's own code reads at import (an `__init__` that opens a data file) are not recorded,
+and any write of the run can change one. A prediction makes no write, so its confirmations are
+kept for the session. A module
 nothing would find, or whose finder raised, is left alone: the worker's import fails loudly. A
 submodule of a namespace package is predicted in the package's portions, those each entry's
 finder of its parent's directories reports for it (a directory, a directory inside a zip archive,
@@ -963,8 +966,8 @@ three by-name modules per
 stage, `pivot status` took 3.0% longer (95% interval 2.5% to 3.6%) and an all-cached `pivot repro`
 1.7% longer than on main; on `fan-1000` (1,000 stages, each reading one library module, `zlib`),
 `pivot status` took 2.3% longer (95% interval 1.6% to 2.7%; 10 paired runs against main
-64c5db6c). An interpreter start costs about 80 ms, once per session and only when a held module is
-suspect.
+64c5db6c). An interpreter start costs about 80 ms, only when a held module is suspect: once per
+session in a prediction, and once per stage check that follows a write in a run.
 
 The manifest cache records where each of those modules resolved when the walk ran (`o`, the
 prediction above), and whether each name the walk looked for as a user module located one (`u`,
@@ -1074,9 +1077,11 @@ Limits of the comparison:
   returned bytes, including initializers, bytecode, archive members and `.pkg` files, without
   adopting them as a loaded-source baseline. Reads under `.pkg`-listed directories and
   empty-overlay disk imports are included.
-  A conflicting answer invalidates the attempt; a cached fingerprint or confirmation is checked
-  again when any recorded answer changes. Arbitrary filesystem reads made directly by the
-  package's own code are not import lookups.
+  A conflicting answer invalidates the attempt; a cached fingerprint is checked again when any
+  recorded answer changes, and a run confirms again after each of its writes. Files the
+  package's own code reads at import (an `__init__` that opens a data file) are not import
+  lookups and are not recorded: through a prediction's view, the confirming interpreter reads
+  them from the disk, not as the run's earlier writes leave them.
 - A worker of a warm pool keeps the `sys.path` it started with, while the check reads the current
   one; the two differ only when the program changes `sys.path` between runs and loky reuses the
   pool. In the same way, a pipeline object's fingerprints are kept (`ensure_fingerprint`), so
