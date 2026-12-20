@@ -488,6 +488,9 @@ context = admission._ProbeContext(
     flags=tuple(admission._launcher_flags()),
     candidates=(),
     foreseen=(),
+    mapped=(),
+    directories=(),
+    payloads={},
 )
 children, reason = admission._probe_children(
     {"worker": core.CHILD_MODULES["worker"]},

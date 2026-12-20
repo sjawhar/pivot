@@ -454,7 +454,9 @@ def test_a_missing_code_file_is_fingerprinted_once_on_the_disk(
     ):
         source_races._profiled(
             counted,
-            functools.partial(stage_code.stage_code, pipeline, info, root, view=workspace.DISK),
+            functools.partial(
+                stage_code.stage_code, pipeline, info, root, view=workspace.DISK, published=None
+            ),
         )
 
     assert counted.calls == 1
@@ -484,7 +486,9 @@ def test_a_session_reuses_the_disk_fingerprint_after_a_code_file_moves(
         link.symlink_to(second.name)
     info = pipeline.get_stage(name)
     counted = _FingerprintCalls()
-    read_code = functools.partial(stage_code.stage_code, pipeline, info, root, view=workspace.DISK)
+    read_code = functools.partial(
+        stage_code.stage_code, pipeline, info, root, view=workspace.DISK, published=None
+    )
 
     current = source_races._profiled(counted, read_code)
     again = source_races._profiled(counted, read_code)

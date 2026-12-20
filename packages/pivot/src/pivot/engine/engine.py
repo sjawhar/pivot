@@ -3013,6 +3013,7 @@ class Engine:
                         overrides=scope.overrides,
                         project_root=scope.project_root,
                         view=workspace.DISK,
+                        published=None,
                         stop=self._settle_stop,
                     ),
                     run_id=scope.run_id,

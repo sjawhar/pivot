@@ -790,7 +790,7 @@ def test_a_confirmation_is_kept_per_sys_path(
         (tmp_path / directory).mkdir()
         (tmp_path / directory / "wi_ck.py").write_text(_PLAIN)
         monkeypatch.setattr(sys, "path", [str(tmp_path / directory), *base])
-        results, failure = loaded_source._confirm(["wi_ck"])
+        results, failure = loaded_source._confirm(["wi_ck"], {})
         assert failure is None
         reports.append(results["wi_ck"])
 
@@ -1135,7 +1135,7 @@ def _helper_sent_submodules(
     (`WorkerStageInfo.sent_submodules`, None for nothing) in the engine run whose trial pickles
     `pickle_trials` records, as it sends the stage to a worker (`add_sent_submodules`)."""
     stage_info = pipeline.get_stage("p/use")
-    code = stage_code.stage_code(pipeline, stage_info, root, view=workspace.DISK)
+    code = stage_code.stage_code(pipeline, stage_info, root, view=workspace.DISK, published=None)
     info = executor_core.prepare_worker_info(
         stage_info,
         code,

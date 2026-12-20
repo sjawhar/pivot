@@ -205,13 +205,16 @@ def stage_decisions(
         discovery.require_project_roots(pipeline, project.get_project_root())
         discovery.require_current_state_dirs(pipeline)
         loaded = discovery.loaded_sources(pipeline)
-        decisions = status.stage_decisions(
-            pipeline,
-            targets,
-            single_stage=single_stage,
-            force=force,
-            remote_run_cache=remote_run_cache,
-        )
+        # One pass for the registry's disk fingerprints and the walk, so their re-checks share
+        # each workspace read; the source check below reads the disk itself, after it.
+        with fingerprint.fingerprint_pass():
+            decisions = status.stage_decisions(
+                pipeline,
+                targets,
+                single_stage=single_stage,
+                force=force,
+                remote_run_cache=remote_run_cache,
+            )
         discovery.require_decided_sources_on_disk(
             pipeline, [decision["stage"] for decision in decisions], loaded
         )

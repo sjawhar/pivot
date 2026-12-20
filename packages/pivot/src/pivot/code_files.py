@@ -198,7 +198,7 @@ def file_entries(  # noqa: PLR0913 - the stage's code files beside how they are 
     """
     entries = dict[str, str]()
     hashed = dict[str, Hashed]()
-    resolve = resolver(view)
+    resolve = state_dir_mod.resolver(view)
     for code_file in code_files(func, code_deps, root, stage_name, view):
         key = f"file:{code_file.key}"
         paths = {str(code_file.spelled)}
@@ -223,13 +223,6 @@ def file_entries(  # noqa: PLR0913 - the stage's code files beside how they are 
             )
         entries[key] = digest
     return FileEntries(entries, hashed)
-
-
-def resolver(view: state_dir_mod.View) -> Callable[[str], str]:
-    """The resolution of a path, spelled as a string, where ``view`` reads the workspace
-    (``View.resolve``), for a lookup of the module loaded from it
-    (``loaded_source.modules_without_one_run``, ``loaded_source.modules_from_files``)."""
-    return lambda path: str(view.resolve(pathlib.Path(path)))
 
 
 def _recorded(code_file: CodeFile) -> str | None:

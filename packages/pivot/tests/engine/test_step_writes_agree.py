@@ -640,6 +640,7 @@ def _helper_settle_all(
                     overrides=started.overrides,
                     project_root=root,
                     view=workspace_mod.DISK,
+                    published=None,
                     stop=stop,
                 ),
                 run_id="the-run",

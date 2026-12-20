@@ -1222,6 +1222,14 @@ def exists(view: View, path: pathlib.Path) -> bool:
     return True
 
 
+def resolver(view: View) -> Callable[[str], str]:
+    """``os.path.realpath`` of a path spelled as a string, as reads through ``view`` resolve it
+    (``View.resolve``): for an origin compared where ``view`` reads the workspace
+    (``import_origin.of_spec``) and for a lookup of the module loaded from a file
+    (``loaded_source.modules_without_one_run``, ``loaded_source.modules_from_files``)."""
+    return lambda path: str(view.resolve(pathlib.Path(path)))
+
+
 def make_problem(state_dir: pathlib.Path, view: View) -> OSError | None:
     """The error ``make_state_dir`` meets making ``state_dir``, as reads through ``view`` tell,
     or None: the one ``made_dirs_problem`` gives, but an entry standing at ``state_dir`` or at a

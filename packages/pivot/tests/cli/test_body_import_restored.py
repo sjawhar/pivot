@@ -38,10 +38,17 @@ file present the commit refuses p/use as the run does (``ENSC0``), and ``ENS0`` 
 
 The program that runs Pivot holds a namespace package whose portion lies in an output the run
 restores, which removes it (``VN1``; control ``VN0``), or in a zip archive (``ZN1``; control
-``ZN0``, a directory): no prediction or run refuses a stage that uses it. A module of a tracked
-zip archive the start restores is refused (``ZT1``; ``ZT0``), one in an archive a stage restore
-deletes has no finder (``ZD1``; ``ZD0`` lies elsewhere), and one a filesystem finder takes by its
-own ``.nbpy`` suffix is refused as the start restores it (``NB1``; ``NB0``).
+``ZN0``, a directory): no prediction or run refuses a stage that uses it. The same where the held
+package lies inside a namespace package (``VN2``; ``VN2C``) or inside a regular package whose
+``__init__`` extends its ``__path__`` (``VN3``; ``VN3C``, where a worker's import of that package
+finds both portions). Where the run's restore changes such a package's ``__init__`` (``PI1``),
+deletes it (``PR1``) or writes a directory its ``pkgutil.extend_path`` scans (``PS1``), every
+prediction refuses as the run does; each control leaves the package as it stands. A module of a
+tracked zip archive the start restores is refused (``ZT1``; ``ZT0``), one in an archive a stage
+restore deletes has no finder (``ZD1``; ``ZD0`` lies elsewhere), one in an archive a remote
+run-cache row restores is found in the object read from the remote (``ZR1``; ``ZR0``, restored
+before), and one a filesystem finder takes by its own ``.nbpy`` suffix is refused as the start
+restores it (``NB1``; ``NB0``).
 
 In one process: a session that predicts and then runs decides each stage as a new process's run
 does (``test_a_session_runs_after_its_prediction_as_a_new_process_runs``); an explain whose view
@@ -78,6 +85,7 @@ import yaml
 from pivot.engine import agent_rpc, engine, sinks, sources
 from pivot.storage import state
 from tests import editable_finders, helpers
+from tests.cli import test_shared_run_cache as shared
 from tests.cli import test_skip_decision_agreement as agreement
 
 if TYPE_CHECKING:
@@ -504,9 +512,13 @@ _VN_TEST = "test_a_held_namespace_package_is_compared_by_the_portions_the_run_co
 _ZN_TEST = "test_a_held_namespace_package_in_a_zip_archive_keeps_its_portion"
 _ZT_TEST = "test_a_module_in_a_zip_archive_the_start_restores_is_refused_by_every_prediction"
 _ZD_TEST = "test_a_zip_archive_a_restore_of_the_run_deletes_has_no_finder_for_any_prediction"
+_PN_TEST = "test_a_held_namespace_package_is_compared_over_its_parents_path_as_the_run_reads_it"
+_PC_TEST = "test_a_package_above_a_held_namespace_package_is_read_as_the_run_leaves_it"
+_ZR_TEST = "test_a_module_in_a_zip_a_remote_row_restores_is_found_in_the_downloaded_bytes"
 _NB_TEST = (
     "test_a_module_a_filesystem_finder_takes_by_its_own_suffix_is_refused_as_the_start_restores_it"
 )
+_CF_TEST = "test_a_function_compiled_under_a_file_the_start_restores_is_classified_as_the_run_does"
 
 # The predictions each case of a test that compares several reads in the normal test job
 # (``family:kind``), by the case's node name. An ENS row's part holds, for each run it names,
@@ -558,8 +570,26 @@ _PARTS: dict[str, tuple[str, ...]] = {
     f"{_ZT_TEST}[ZT0-present]": ("checkout_leave_out:explain",),
     f"{_ZD_TEST}[ZD1-archive-in-a-restored-output]": ("plain:dry_run",),
     f"{_ZD_TEST}[ZD0-archive-untouched]": ("leave_out:explain",),
+    f"{_PN_TEST}[VN2-nested-portion-in-a-restored-output]": ("plain:dry_run",),
+    f"{_PN_TEST}[VN2C-nested-portion-untouched]": ("leave_out:explain",),
+    f"{_PN_TEST}[VN3-extended-parent-portion-in-a-restored-output]": ("keep_going:dry_run",),
+    f"{_PN_TEST}[VN3C-extended-parent-portion-untouched]": ("plain:explain",),
+    f"{_PC_TEST}[PI1-init-restored-with-other-bytes]": ("leave_out:dry_run",),
+    f"{_PC_TEST}[PI0-init-restored-as-it-stands]": ("keep_going:explain",),
+    f"{_PC_TEST}[PR1-init-removed]": ("plain:dry_run",),
+    f"{_PC_TEST}[PR0-init-kept]": ("leave_out:explain",),
+    f"{_PC_TEST}[PS1-scanned-portion-restored]": ("keep_going:dry_run",),
+    f"{_PC_TEST}[PS0-scanned-portion-kept]": ("plain:explain",),
+    f"{_ZR_TEST}[ZR1-archive-object-only-on-the-remote]": ("plain:dry_run",),
+    f"{_ZR_TEST}[ZR0-archive-restored-before]": ("keep_going:explain",),
     f"{_NB_TEST}[NB1-nbpy-file-restored]": ("checkout_leave_out:dry_run",),
     f"{_NB_TEST}[NB0-present]": ("checkout:explain",),
+    f"{_CF_TEST}[SK1R-library-default-beside-restored]": ("checkout:dry_run",),
+    f"{_CF_TEST}[SK1M-user-default-beside-restored]": ("checkout_keep_going:dry_run",),
+    f"{_CF_TEST}[SK0F-both-restored]": ("checkout_leave_out:dry_run",),
+    f"{_CF_TEST}[SK1R0-file-present]": ("checkout:explain",),
+    f"{_CF_TEST}[CV1-called-function-restored]": ("checkout_keep_going:dry_run",),
+    f"{_CF_TEST}[CV0F-file-present]": ("checkout_leave_out:explain",),
 }
 
 # The regression rows whose defect was first seen on the dry run, the first prediction each
@@ -576,7 +606,17 @@ _DRY_RUN_SEEN = (
     f"{_WN_TEST}[WN1-namesake-restored]",
     f"{_VN_TEST}[VN1-portion-in-a-restored-output]",
     f"{_ZT_TEST}[ZT1-archive-restored]",
+    f"{_PN_TEST}[VN2-nested-portion-in-a-restored-output]",
+    f"{_PN_TEST}[VN3-extended-parent-portion-in-a-restored-output]",
+    f"{_PC_TEST}[PI1-init-restored-with-other-bytes]",
+    f"{_PC_TEST}[PR1-init-removed]",
+    f"{_PC_TEST}[PS1-scanned-portion-restored]",
+    f"{_ZR_TEST}[ZR1-archive-object-only-on-the-remote]",
     f"{_NB_TEST}[NB1-nbpy-file-restored]",
+    f"{_CF_TEST}[SK1R-library-default-beside-restored]",
+    f"{_CF_TEST}[SK1M-user-default-beside-restored]",
+    f"{_CF_TEST}[SK0F-both-restored]",
+    f"{_CF_TEST}[CV1-called-function-restored]",
 )
 
 # The full grid: each case, on every prediction of its runs
@@ -1709,6 +1749,298 @@ def test_a_held_namespace_package_is_compared_by_the_portions_the_run_computes(
         _helper_assert_predictions(predictions, ran, _USE)
 
 
+_WORKER_REFUSAL = "a worker would import"
+_PKGUTIL_INIT = "import pkgutil\n\n__path__ = pkgutil.extend_path(__path__, __name__)\n"
+_X_CODE = "def f():\n    return 'x'\n"
+_PARENT_CODE = """\
+from typing import Annotated
+
+import MODULE
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def mk() -> Annotated[dict[str, str], directory]:
+    return OUTPUT
+
+
+@stage
+def use(parts: dict[str, str]) -> str:
+    return MODULE.f() + str(len(parts))
+
+
+with Pipeline("p") as pipeline:
+    use(mk())
+"""
+
+
+class _Parent(NamedTuple):
+    """A namespace package the program that runs Pivot holds inside a parent package: the
+    module p/use's function comes from, the name held, and its parts under each portion's
+    directory; whether the parent is a regular package whose `__init__` extends its `__path__`
+    (`pkgutil.extend_path`), else a namespace package too."""
+
+    name: str
+    module: str
+    held: str
+    parts: tuple[str, ...]
+    extended: bool
+
+
+_NESTED = _Parent("nested", "ns.sub.x", "ns.sub", ("ns", "sub"), extended=False)
+_EXTENDED = _Parent("extended", "pp.ns.x", "pp.ns", ("pp", "ns"), extended=True)
+
+
+def _helper_parent_portion(parent: _Parent, holder: pathlib.Path) -> None:
+    """The second portion of `parent`'s held package, in `holder`: a module beside the held one,
+    and an `__init__` that extends its parent's path where the parent is a regular package."""
+    (holder.joinpath(*parent.parts)).mkdir(parents=True)
+    (holder.joinpath(*parent.parts) / "bmod.py").write_text("VALUE = 1\n")
+    if parent.extended:
+        (holder / parent.parts[0] / "__init__.py").write_text(_PKGUTIL_INIT)
+
+
+def _helper_parent_seed(parent: _Parent, in_output: bool, directory: pathlib.Path) -> None:
+    """`parent`'s held package with a portion in ``liba`` and a second place for one
+    (`_helper_held_namespace_entries`: p/mk's output, or ``libb``), which the program that runs
+    Pivot holds (`_helper_hold_startup`); p/use calls its module, and p/mk and p/use ran."""
+    root, _ = helpers.git_project(directory)
+    liba, second = _helper_held_namespace_entries(directory, in_output)
+    liba.joinpath(*parent.parts).mkdir(parents=True)
+    (liba.joinpath(*parent.parts) / "x.py").write_text(_X_CODE)
+    if parent.extended:
+        (liba / parent.parts[0] / "__init__.py").write_text(_PKGUTIL_INIT)
+    _helper_hold_startup(directory, parent.held)
+    code = _PARENT_CODE.replace("MODULE", parent.module)
+    (root / "pipeline.py").write_text(code.replace("OUTPUT", repr({"other.txt": "o"})))
+    env = _helper_hold_env(directory, [liba, second])
+    helpers.ok(_helper_pivot(root, "repro", extra_env=env))
+
+
+_PARENT_ROWS = [
+    pytest.param(_NESTED, True, id="VN2-nested-portion-in-a-restored-output"),
+    pytest.param(_NESTED, False, id="VN2C-nested-portion-untouched"),
+    pytest.param(_EXTENDED, True, id="VN3-extended-parent-portion-in-a-restored-output"),
+    pytest.param(_EXTENDED, False, id="VN3C-extended-parent-portion-untouched"),
+]
+
+
+@pytest.mark.parametrize(("parent", "in_output"), _PARENT_ROWS)
+def test_a_held_namespace_package_is_compared_over_its_parents_path_as_the_run_reads_it(
+    tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
+    projects: helpers.SharedProjects,
+    parent: _Parent,
+    in_output: bool,
+) -> None:
+    """The program that runs Pivot holds a namespace package inside a parent package, with
+    portions in ``liba`` and in a second directory, added once p/use ran: ``ns.sub`` inside
+    namespace package ``ns``, or ``pp.ns`` inside regular package ``pp``, whose `__init__` in
+    each directory extends its `__path__` (`pkgutil.extend_path`) past its spec's. Where the
+    second directory is p/mk's output, which the run restores before p/use, so the restore
+    removes the second portion, every prediction compares the worker's place with the portions
+    the run computes again over the parent's path as that restore leaves it (VN2, VN3); where
+    the restore touches no portion, the held package keeps both, and a worker, importing ``pp``
+    as its `__init__` extends it, imports both too (VN2C, VN3C). No prediction or run refuses
+    p/use."""
+    for chosen in _helper_chosen(request, tmp_path, _HELD_EVERY):
+        root, _ = projects.git_project(
+            f"parent-namespace-{parent.name}-{in_output}",
+            functools.partial(_helper_parent_seed, parent, in_output),
+            chosen.directory,
+        )
+        entries = _helper_held_namespace_entries(chosen.directory, in_output)
+        env = _helper_hold_env(chosen.directory, entries)
+        _helper_parent_portion(parent, entries[1])
+        if not in_output:
+            other = root / "data" / "p" / "mk" / "other.txt"
+            other.unlink()
+            other.write_text("edited")
+        predictions = _helper_predictions(root, chosen, env)
+
+        ran = _helper_run(root, chosen.command, env)
+
+        assert not (root / "data" / "p" / "mk" / parent.parts[0]).exists()
+        assert (root / "data" / "p" / "mk" / "other.txt").read_text() == "o"
+        assert ran[_USE].outcome != "cannot_run", ran.events
+        assert _WORKER_REFUSAL not in _helper_reason(ran, _USE), ran.events
+        _helper_assert_predictions(predictions, ran, _USE)
+
+
+class _Package(NamedTuple):
+    """A layout of regular package ``pp`` whose namespace package ``pp.ns`` the program that
+    runs Pivot holds (`_helper_package_project`): the directories on ``PYTHONPATH``, in order,
+    among ``liba``, ``libb`` and ``mk`` (p/mk's output); the files of ``liba`` and ``libb``; p/mk's
+    output; what changes once p/mk and p/use ran, each file of the project by relpath (`None`
+    deletes p/mk's output); and whether the run refuses p/use."""
+
+    name: str
+    entries: tuple[str, ...]
+    libraries: dict[str, str]
+    output: dict[str, str]
+    edits: dict[str, str | None]
+    refused: bool
+
+
+_OUTPUT_DIR = "data/p/mk"
+_PACKAGE_ROWS = [
+    pytest.param(
+        _Package(
+            "init-restored",
+            ("mk", "libb"),
+            {"libb/pp/ns/x.py": _X_CODE},
+            {
+                "other.txt": "o",
+                "pp/__init__.py": "",
+                "pp/ns/m.py": "M = 1\n",
+                "pp/ns/x.py": _X_CODE,
+            },
+            {f"{_OUTPUT_DIR}/pp/__init__.py": _PKGUTIL_INIT},
+            refused=True,
+        ),
+        id="PI1-init-restored-with-other-bytes",
+    ),
+    pytest.param(
+        _Package(
+            "init-kept",
+            ("mk", "libb"),
+            {"libb/pp/ns/x.py": _X_CODE},
+            {"other.txt": "o", "pp/__init__.py": _PKGUTIL_INIT, "pp/ns/m.py": "M = 1\n"},
+            {f"{_OUTPUT_DIR}/other.txt": "edited"},
+            refused=False,
+        ),
+        id="PI0-init-restored-as-it-stands",
+    ),
+    pytest.param(
+        _Package(
+            "init-removed",
+            ("mk", "libb"),
+            {"libb/pp/__init__.py": "", "libb/pp/ns/x.py": _X_CODE},
+            {"other.txt": "o", "pp/ns/m.py": "M = 1\n"},
+            {f"{_OUTPUT_DIR}/pp/__init__.py": _PKGUTIL_INIT},
+            refused=True,
+        ),
+        id="PR1-init-removed",
+    ),
+    pytest.param(
+        _Package(
+            "init-present",
+            ("mk", "libb"),
+            {"libb/pp/__init__.py": "", "libb/pp/ns/x.py": _X_CODE},
+            {"other.txt": "o", "pp/__init__.py": _PKGUTIL_INIT, "pp/ns/m.py": "M = 1\n"},
+            {f"{_OUTPUT_DIR}/other.txt": "edited"},
+            refused=False,
+        ),
+        id="PR0-init-kept",
+    ),
+    pytest.param(
+        _Package(
+            "scanned-restored",
+            ("liba", "libb", "mk"),
+            {
+                "liba/pp/__init__.py": _PKGUTIL_INIT,
+                "liba/pp/ns/x.py": _X_CODE,
+                "libb/pp/ns/bmod.py": "B = 1\n",
+            },
+            {"other.txt": "o", "pp/ns/m.py": "M = 1\n"},
+            {_OUTPUT_DIR: None},
+            refused=True,
+        ),
+        id="PS1-scanned-portion-restored",
+    ),
+    pytest.param(
+        _Package(
+            "scanned-kept",
+            ("liba", "libb", "mk"),
+            {
+                "liba/pp/__init__.py": _PKGUTIL_INIT,
+                "liba/pp/ns/x.py": _X_CODE,
+                "libb/pp/ns/bmod.py": "B = 1\n",
+            },
+            {"other.txt": "o", "pp/ns/m.py": "M = 1\n"},
+            {f"{_OUTPUT_DIR}/other.txt": "edited"},
+            refused=False,
+        ),
+        id="PS0-scanned-portion-kept",
+    ),
+]
+
+
+def _helper_package_env(package: _Package, directory: pathlib.Path) -> dict[str, str | None]:
+    """The environment of every command over a seed of `_helper_package_seed` in ``directory``:
+    its ``hold`` directory, then `package`'s directories, on ``PYTHONPATH``; and no bytecode
+    written, since ``pp`` can be imported from p/mk's output, which p/use loads file by file."""
+    places = {
+        "liba": directory / "liba",
+        "libb": directory / "libb",
+        "mk": directory / "project" / _OUTPUT_DIR,
+    }
+    entries = [places[entry] for entry in package.entries]
+    return {**_helper_hold_env(directory, entries), "PYTHONDONTWRITEBYTECODE": "1"}
+
+
+def _helper_package_seed(package: _Package, directory: pathlib.Path) -> None:
+    """`package`'s libraries and p/mk's output, ``pp.ns`` held by the program that runs Pivot
+    (`_helper_hold_startup`), p/use calling ``pp.ns.x``: p/mk ran, then p/use, in a process that
+    started with p/mk's output standing, as each later command starts."""
+    root, _ = helpers.git_project(directory)
+    for relpath, text in package.libraries.items():
+        (directory / relpath).parent.mkdir(parents=True, exist_ok=True)
+        (directory / relpath).write_text(text)
+    _helper_hold_startup(directory, "pp.ns")
+    code = _PARENT_CODE.replace("MODULE", "pp.ns.x").replace("OUTPUT", repr(package.output))
+    (root / "pipeline.py").write_text(code)
+    env = _helper_package_env(package, directory)
+    helpers.ok(_helper_pivot(root, "repro", "p/mk", extra_env=env))
+    helpers.ok(_helper_pivot(root, "repro", extra_env=env))
+
+
+@pytest.mark.parametrize("package", _PACKAGE_ROWS)
+def test_a_package_above_a_held_namespace_package_is_read_as_the_run_leaves_it(
+    tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
+    projects: helpers.SharedProjects,
+    package: _Package,
+) -> None:
+    """The program that runs Pivot holds namespace package ``pp.ns`` inside regular package
+    ``pp``, and the run's restore of p/mk's output before p/use changes ``pp``, so a worker's
+    import of ``pp``, its `__init__` run, gives another `__path__` than the one the program
+    holds, and the run's confirming interpreter, importing ``pp`` from the disk after the restore,
+    refuses p/use. The restore leaves ``pp``'s `__init__` in that output with other bytes, a plain
+    one in place of one that extends its `__path__` (PI1); or deletes it, so the plain ``pp`` of
+    ``libb`` is the one a worker imports (PR1); or writes a ``pp`` directory that `__init__`'s
+    `pkgutil.extend_path` scans (PS1). Each prediction's confirming interpreter, importing from
+    the disk before the restore, would find the held `__path__`: so it is given the `__init__` as
+    the restore leaves it (PI1, PR1), or the prediction reads extend_path's directories through
+    its view (PS1), and refuses as the run does. In each control the restore leaves ``pp`` as it
+    stands, and nothing refuses."""
+    for chosen in _helper_chosen(request, tmp_path, _HELD_EVERY):
+        root, _ = projects.git_project(
+            f"package-change-{package.name}",
+            functools.partial(_helper_package_seed, package),
+            chosen.directory,
+        )
+        env = _helper_package_env(package, chosen.directory)
+        for relpath, text in package.edits.items():
+            if text is None:
+                shutil.rmtree(root / relpath)
+                continue
+            (root / relpath).unlink(missing_ok=True)
+            (root / relpath).write_text(text)
+        predictions = _helper_predictions(root, chosen, env)
+
+        ran = _helper_run(root, chosen.command, env)
+
+        for relpath, text in package.output.items():
+            assert (root / _OUTPUT_DIR / relpath).read_text() == text
+        if package.refused:
+            assert ran[_USE].outcome == "cannot_run", ran.events
+            assert _WORKER_REFUSAL in _helper_reason(ran, _USE), ran.events
+        else:
+            assert ran[_USE].outcome != "cannot_run", ran.events
+        _helper_assert_predictions(predictions, ran, _USE)
+
+
 _ZN_CODE = """\
 import zns.inner.deep
 import zns.mod
@@ -1963,6 +2295,82 @@ def test_a_zip_archive_a_restore_of_the_run_deletes_has_no_finder_for_any_predic
         _helper_assert_predictions(predictions, ran, _USE)
 
 
+_REMOTE_ZIP_MODULE = "zrmod"
+_REMOTE_ZIP_CODE = """\
+import pathlib
+import tempfile
+import zipfile
+from typing import Annotated
+
+from pivot import Pipeline, loaders, stage
+
+
+@stage
+def gen(raw: str) -> Annotated[pathlib.Path, loaders.PathOnly()]:
+    out = pathlib.Path(tempfile.mkdtemp()) / "gen"
+    out.mkdir()
+    with zipfile.ZipFile(out / "lib.zip", "w") as archive:
+        archive.writestr("zrmod.py", raw)
+    return out
+
+
+@stage
+def use(made: Annotated[pathlib.Path, loaders.PathOnly()]) -> str:
+    import zrmod
+
+    return str(zrmod.VALUE) + made.name
+
+
+with Pipeline("p") as pipeline:
+    use(gen(pipeline.input("seed.txt")))
+"""
+# Where p/gen's directory output (`PathOnly`) puts the archive, in a project
+_REMOTE_ZIP = "data/p/gen.dat/lib.zip"
+
+_REMOTE_ZIP_ROWS = [
+    pytest.param(True, id="ZR1-archive-object-only-on-the-remote"),
+    pytest.param(False, id="ZR0-archive-restored-before"),
+]
+
+
+@pytest.mark.parametrize("remote_only", _REMOTE_ZIP_ROWS)
+def test_a_module_in_a_zip_a_remote_row_restores_is_found_in_the_downloaded_bytes(
+    tmp_path: pathlib.Path, request: pytest.FixtureRequest, remote_only: bool
+) -> None:
+    """p/gen writes ``lib.zip``, holding module ``zrmod``, into its directory output; p/use
+    imports ``zrmod`` in its body with that archive on ``PYTHONPATH``. Clone A ran p/gen and
+    pushed its run-cache row; in clone B, with the remote run cache on, the run restores p/gen's
+    output from that row before p/use, downloading the archive's object, finds ``zrmod`` in the
+    restored archive and refuses the body import. Each prediction reads that object, which the
+    cache lacks, from the remote and answers the lookup from its bytes in memory, so it refuses
+    as the run does. The control's clone B restored p/gen's output before the predictions."""
+    remote = shared._remote_for(request, "s3")
+    for chosen in _helper_chosen(request, tmp_path, _HELD_EVERY):
+        made = shared._clones(
+            chosen.directory, remote, _REMOTE_ZIP_CODE, {"data/raw/seed.txt": "VALUE = 1\n"}
+        )
+        env_a: dict[str, str | None] = {**remote.env, "PYTHONPATH": str(made.a / _REMOTE_ZIP)}
+        helpers.ok(helpers.run_pivot(made.a, made.home, "repro", "p/gen", extra_env=env_a))
+        helpers.ok(
+            helpers.run_pivot(made.a, made.home, "push", "--remote-run-cache", extra_env=env_a)
+        )
+        agreement._configure(made.b, {"remote.run_cache": True})
+        env: dict[str, str | None] = {**remote.env, "PYTHONPATH": str(made.b / _REMOTE_ZIP)}
+        if not remote_only:
+            helpers.ok(helpers.run_pivot(made.b, made.home, "repro", "p/gen", extra_env=env))
+        assert (made.b / _REMOTE_ZIP).exists() != remote_only
+        predictions = _helper_predictions(made.b, chosen, env)
+        assert (made.b / _REMOTE_ZIP).exists() != remote_only, "a prediction wrote"
+
+        ran = _helper_run(made.b, chosen.command, env)
+
+        assert (made.b / _REMOTE_ZIP).is_file()
+        assert ran[_USE].outcome == "cannot_run", ran.events
+        refusal = f"imports user module '{_REMOTE_ZIP_MODULE}' in its body"
+        assert refusal in _helper_reason(ran, _USE), ran.events
+        _helper_assert_predictions(predictions, ran, _USE)
+
+
 _NBPY_HOOK = """\
 import importlib.machinery
 import sys
@@ -2036,6 +2444,209 @@ def test_a_module_a_filesystem_finder_takes_by_its_own_suffix_is_refused_as_the_
         _helper_assert_predictions(predictions, ran, _USE)
 
 
+_OPS = "gen/ops.py"
+_OPS_TEXT = "def op():\n    return 1\n"
+_RESULT = "p/result"
+_SK_HEADER = """\
+import json
+import pathlib
+import types
+
+from pivot import Pipeline, stage
+
+_OPS = pathlib.Path(__file__).resolve().parent / "gen" / "ops.py"
+_OPS_TEXT = "def op():\\n    return 1\\n"
+
+
+def _from_ops():
+    namespace = {"__name__": "json"}
+    exec(compile(_OPS_TEXT, str(_OPS), "exec"), namespace)
+    return namespace["op"]
+
+
+def _json_op():
+    function = types.FunctionType(json.loads.__code__, vars(json), "op")
+    function.__qualname__ = "op"
+    return function
+
+
+def _user_op():
+    return 1
+
+
+"""
+_SK_SECOND = {"SK1R": "_json_op()", "SK1M": "_user_op", "SK0F": "_from_ops()"}
+_CV_CODE = """\
+def _compiled(name):
+    namespace = {"__name__": name}
+    exec(compile(_OPS_TEXT, str(_OPS), "exec"), namespace)
+    return namespace["op"]
+
+
+Made = type("Made", (), {"made": staticmethod(_compiled(__name__))})
+op = _compiled("json")
+
+
+@stage
+def result() -> str:
+    return str(Made.made()) + ":" + str(op())
+
+
+with Pipeline("p") as pipeline:
+    result()
+"""
+
+
+def _helper_sk_code(label: str) -> str:
+    """The pipeline of row ``label``: functions compiled under ``gen/ops.py``'s name, in globals
+    no module holds. For a CV row, p/result calls one held by ``Made``, a class with no source,
+    and one whose globals are named as ``json``'s; for an SK row, one of the latter is the
+    default of the first of two ``_helper`` functions p/result reads, and the second's default
+    is library code (SK1R), a function of ``pipeline.py`` (SK1M) or the same (SK0F)."""
+    if label == "CV":
+        return _SK_HEADER + _CV_CODE
+    return _SK_HEADER + (
+        "def _helper(x=_from_ops()):\n    return 1\n\n\n_FIRST = _helper\n\n\n"
+        + f"def _helper(x={_SK_SECOND[label]}):\n    return 2\n\n\n"
+        + "@stage\ndef result() -> str:\n"
+        + '    return str(_FIRST()) + ":" + str(_helper())\n\n\n'
+        + 'with Pipeline("p") as pipeline:\n    result()\n'
+    )
+
+
+def _helper_sk_seed(label: str, directory: pathlib.Path) -> None:
+    """The pipeline of row ``label`` and ``gen/ops.py``, tracked and committed."""
+    root, _ = helpers.git_project(directory)
+    (root / "pipeline.py").write_text(_helper_sk_code(label))
+    (root / "gen").mkdir()
+    (root / _OPS).write_text(_OPS_TEXT)
+    helpers.ok(_helper_pivot(root, "track", _OPS))
+    helpers.ok(helpers.run_cli(root, agreement._home(root), "git", "add", "-A"))
+    helpers.ok(helpers.run_cli(root, agreement._home(root), "git", "commit", "-qm", "tracked"))
+
+
+# Each row: its pipeline, whether `gen/ops.py` is missing before the commands, and the run's
+# outcome once the file stands: SK1R's two defaults differ then (#646's shared-key refusal), the
+# others' do not.
+_CODE_FILE_ROWS = [
+    pytest.param("SK1R", True, "cannot_run", id="SK1R-library-default-beside-restored"),
+    pytest.param("SK1M", True, "run", id="SK1M-user-default-beside-restored"),
+    pytest.param("SK0F", True, "run", id="SK0F-both-restored"),
+    pytest.param("SK1R", False, "cannot_run", id="SK1R0-file-present"),
+    pytest.param("CV", True, "run", id="CV1-called-function-restored"),
+    pytest.param("CV", False, "run", id="CV0F-file-present"),
+]
+_SHARED_KEY_REFUSAL = "objects under the manifest key"
+
+
+@pytest.mark.parametrize(("label", "missing", "outcome"), _CODE_FILE_ROWS)
+def test_a_function_compiled_under_a_file_the_start_restores_is_classified_as_the_run_does(
+    tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
+    projects: helpers.SharedProjects,
+    label: str,
+    missing: bool,
+    outcome: str,
+) -> None:
+    """A function compiled under the name of tracked ``gen/ops.py``, which the start restores
+    where it is missing, is user code once the file stands and library code while it does not.
+    Whether the file stands is a workspace read of the stage's fingerprint: every prediction
+    reads it through its view, as the run reads it after the restore, and so gives p/result the
+    run's outcome, run key and reason, whether the function is a default (SK) or called (CV)."""
+    for chosen in _helper_chosen(request, tmp_path, _CHECKOUT_EVERY):
+        root, _ = projects.git_project(
+            f"code-file-{label}", functools.partial(_helper_sk_seed, label), chosen.directory
+        )
+        if missing:
+            (root / _OPS).unlink()
+        predictions = _helper_predictions(root, chosen, {})
+        assert (root / _OPS).exists() != missing, "a prediction wrote"
+
+        ran = _helper_run(root, chosen.command)
+
+        assert (root / _OPS).read_text() == _OPS_TEXT
+        assert ran[_RESULT].outcome == outcome, ran.events
+        if outcome == "cannot_run":
+            assert _SHARED_KEY_REFUSAL in _helper_reason(ran, _RESULT), ran.events
+        _helper_assert_predictions(predictions, ran, _RESULT)
+
+
+async def _helper_run_then_explain(
+    pipeline: api.PipelineLike, stage: str, remove: pathlib.Path | None
+) -> tuple[dict[str, Any], dict[str, StageCompleted]]:
+    """In one engine: a one-shot run of every stage with ``--checkout-missing``, then, with
+    ``remove`` deleted where given, the RPC's explain of ``stage``."""
+    async with engine.Engine(pipeline=pipeline) as eng:
+        collector = sinks.ResultCollectorSink()
+        eng.add_sink(collector)
+        eng.add_source(
+            sources.OneShotSource(stages=None, force=False, reason="test", checkout_missing=True)
+        )
+        handler = agent_rpc.AgentRpcHandler(engine=eng)
+        with anyio.fail_after(120):
+            await eng.run(exit_on_completion=True)
+        results = await collector.get_results()
+        if remove is not None:
+            remove.unlink()
+        explained = await handler.handle_query("explain", {"stage": stage})
+        return cast("dict[str, Any]", cast("object", explained)), results
+
+
+@pytest.mark.parametrize(
+    "explain_first",
+    [pytest.param(True, id="order-A-explain-inside-the-run"), pytest.param(False, id="order-B")],
+)
+@pytest.mark.parametrize(
+    "missing", [pytest.param(True, id="CV1-restored"), pytest.param(False, id="CV1C-present")]
+)
+def test_a_function_classified_through_an_explain_reaches_no_run_in_one_process(
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects, missing: bool, explain_first: bool
+) -> None:
+    """CV's pipeline in one process: an explain whose view holds the start's restore of
+    ``gen/ops.py`` inside the run (order A), or the run and then an explain after the file is
+    deleted again (order B). Each decides p/result as a new process does, and the run leaves the
+    lock a new process's run leaves: no answer the explain read through its view, of whether the
+    file stands or of a hash or verdict that rests on it, reaches the run, nor one of the run's
+    the explain."""
+    root, _ = projects.git_project(
+        "code-file-CV", functools.partial(_helper_sk_seed, "CV"), tmp_path / "session"
+    )
+    copy = tmp_path / "fresh"
+    helpers.copy_tree(root.parent, copy)
+    if missing:
+        (root / _OPS).unlink()
+        (copy / "project" / _OPS).unlink()
+    command = ("repro", "--checkout-missing")
+    fresh_run = _helper_run(copy / "project", command)
+    fresh_lock = _helper_code_manifest(copy / "project", _RESULT)
+    if missing and not explain_first:
+        (copy / "project" / _OPS).unlink()
+    fresh_explain = fresh_run if explain_first else _helper_run(copy / "project", command)
+
+    with agreement._loaded(root) as pipeline:
+        if explain_first:
+            explained, results = anyio.run(_helper_explain_inside_run, pipeline, _RESULT)
+        else:
+            remove = root / _OPS if missing else None
+            explained, results = anyio.run(_helper_run_then_explain, pipeline, _RESULT, remove)
+
+    def decided(ran: agreement._Ran) -> tuple[object, ...]:
+        return ran[_RESULT].outcome, ran[_RESULT].run_key, _helper_reason(ran, _RESULT)
+
+    completed = results[_RESULT]
+    assert (
+        completed.get("outcome"),
+        completed.get("run_key"),
+        _helper_first(completed.get("reason")),
+    ) == decided(fresh_run), (completed, fresh_run.events)
+    assert (
+        explained.get("outcome"),
+        explained.get("run_key"),
+        _helper_first(explained.get("reason")),
+    ) == decided(fresh_explain), (explained, fresh_explain.events)
+    assert _helper_code_manifest(root, _RESULT) == fresh_lock
+
+
 def test_body_import_parts_cover_every_prediction() -> None:
     """Each case of a test that compares several predictions has a part (``_PARTS``) of the
     predictions of its runs; between them the parts hold every prediction of every run of the
@@ -2103,8 +2714,28 @@ def test_body_import_parts_cover_every_prediction() -> None:
                 _HELD_EVERY,
             ),
             (
+                test_a_held_namespace_package_is_compared_over_its_parents_path_as_the_run_reads_it,
+                _PARENT_ROWS,
+                _HELD_EVERY,
+            ),
+            (
+                test_a_package_above_a_held_namespace_package_is_read_as_the_run_leaves_it,
+                _PACKAGE_ROWS,
+                _HELD_EVERY,
+            ),
+            (
+                test_a_module_in_a_zip_a_remote_row_restores_is_found_in_the_downloaded_bytes,
+                _REMOTE_ZIP_ROWS,
+                _HELD_EVERY,
+            ),
+            (
                 test_a_module_a_filesystem_finder_takes_by_its_own_suffix_is_refused_as_the_start_restores_it,
                 _NBPY_ROWS,
+                _CHECKOUT_EVERY,
+            ),
+            (
+                test_a_function_compiled_under_a_file_the_start_restores_is_classified_as_the_run_does,
+                _CODE_FILE_ROWS,
                 _CHECKOUT_EVERY,
             ),
         )

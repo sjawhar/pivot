@@ -615,7 +615,7 @@ def _helper_lifetime_worker_info(
     stage_info = pipeline.get_stage("row23/stage")
     info = core.prepare_worker_info(
         stage_info,
-        stage_code.stage_code(pipeline, stage_info, root, view=workspace.DISK),
+        stage_code.stage_code(pipeline, stage_info, root, view=workspace.DISK, published=None),
         overrides={},
         run_id="retirement",
         force=False,

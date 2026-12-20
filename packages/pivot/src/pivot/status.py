@@ -1372,7 +1372,8 @@ class _Walk:
         """The stage ``info`` registers, prepared as the run prepares it, holding
         ``fingerprinting`` (``stage_code.prepare_held``), through the walk's view, which answers
         each code file a restore of the run writes before the stage
-        (``state_dir.View.restored``)."""
+        (``state_dir.View.restored``), and its model of the cache the run's downloads leave, from
+        which a module lookup reads an archive a download publishes."""
         return stage_code.prepare_held(
             self.fingerprinting,
             self.pipeline,
@@ -1380,6 +1381,7 @@ class _Walk:
             overrides=self.overrides,
             project_root=self.project_root,
             view=self.foresight.workspace,
+            published=self.foresight.published,
         )
 
     def _prepare_kept(self, info: RegistryStageInfo) -> stage_code.Prepared:

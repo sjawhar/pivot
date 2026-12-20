@@ -624,6 +624,7 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
             overrides=overrides,
             project_root=step.project_root,
             view=workspace.DISK,
+            published=published,
         ),
         None,
         published=published,

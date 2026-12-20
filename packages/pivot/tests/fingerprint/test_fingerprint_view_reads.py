@@ -9,31 +9,38 @@ answer read through a prediction's view reaches no other stage's computation, no
 or AST-hash row and no cache of the import system; and the run's pass memo of a read gives way to
 the run's own later write (`run_writes.disk_written`)."""
 
+import ast
 import functools
 import importlib
 import importlib.abc
 import importlib.machinery
 import importlib.util
+import io
+import marshal
 import os
 import pathlib
+import re
 import shutil
 import sys
+import time
 import zipfile
 import zipimport
-from typing import TYPE_CHECKING, override
+from typing import TYPE_CHECKING, cast, override
 
 import click.testing
 import pytest
-from tests import helpers
-from tests.fingerprint import setuptools_editable
+from tests import editable_finders, helpers
+from tests.fingerprint import source_races
 
 from pivot import (
+    api,
     config,
     discovery,
     exceptions,
     fingerprint,
     import_origin,
     loaded_source,
+    restored_load,
     types,
     view_finder,
 )
@@ -51,7 +58,10 @@ from pivot.storage import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
+    from types import ModuleType
+
+    from pivot import compose
 
 _MODULE = "view_read_mod"
 _FILE = restore_record.Restored(
@@ -118,17 +128,17 @@ def test_a_module_a_restore_leaves_is_located_through_the_view(
     view = workspace.Foreseen.empty()
     view.restore(search / entry, restored)
 
-    spec = view_finder.path_spec(_MODULE, [str(search)], view)
+    spec = view_finder.path_spec(_MODULE, [str(search)], view, None)
 
     assert spec is not None and spec.origin == str(search / origin), spec
     assert fingerprint._is_user_module_name(_MODULE, view)
     assert not fingerprint._is_user_module_name(_MODULE)
-    assert loaded_source.find_worker_spec(_MODULE, view) == loaded_source.WorkerSpec(
+    assert loaded_source.find_worker_spec(_MODULE, view, None) == loaded_source.WorkerSpec(
         ("file", str(search / origin)), str(search / origin)
     )
-    assert loaded_source.find_worker_spec(_MODULE, workspace.DISK) == loaded_source.WorkerSpec(
-        None, None
-    )
+    assert loaded_source.find_worker_spec(
+        _MODULE, workspace.DISK, None
+    ) == loaded_source.WorkerSpec(None, None)
 
 
 @pytest.mark.parametrize(
@@ -146,7 +156,9 @@ def test_a_module_the_run_removes_is_not_located_through_the_view(
 
     assert fingerprint._is_user_module_name(_MODULE)
     assert not fingerprint._is_user_module_name(_MODULE, view)
-    assert loaded_source.find_worker_spec(_MODULE, view) == loaded_source.WorkerSpec(None, None)
+    assert loaded_source.find_worker_spec(_MODULE, view, None) == loaded_source.WorkerSpec(
+        None, None
+    )
 
 
 def test_a_dangling_link_a_restore_makes_whole_is_located_through_the_view(
@@ -161,17 +173,17 @@ def test_a_dangling_link_a_restore_makes_whole_is_located_through_the_view(
     view = workspace.Foreseen.empty()
     view.restore(target, _FILE)
 
-    spec = view_finder.path_spec(_MODULE, [str(search)], view)
+    spec = view_finder.path_spec(_MODULE, [str(search)], view, None)
 
     assert spec is not None and spec.origin == str(search / f"{_MODULE}.py"), spec
     assert fingerprint._is_user_module_name(_MODULE, view)
     assert not fingerprint._is_user_module_name(_MODULE)
-    assert loaded_source.find_worker_spec(_MODULE, view) == loaded_source.WorkerSpec(
+    assert loaded_source.find_worker_spec(_MODULE, view, None) == loaded_source.WorkerSpec(
         ("file", str(target)), str(search / f"{_MODULE}.py")
     )
-    assert loaded_source.find_worker_spec(_MODULE, workspace.DISK) == loaded_source.WorkerSpec(
-        None, None
-    )
+    assert loaded_source.find_worker_spec(
+        _MODULE, workspace.DISK, None
+    ) == loaded_source.WorkerSpec(None, None)
 
 
 def test_a_view_that_touches_no_entry_of_the_module_answers_as_the_disk(
@@ -186,7 +198,7 @@ def test_a_view_that_touches_no_entry_of_the_module_answers_as_the_disk(
     view = _helper_removed(search / "other.txt")
     view.restore(search / "data.txt", _FILE)
 
-    found = view_finder.path_spec(_MODULE, [str(search)], view)
+    found = view_finder.path_spec(_MODULE, [str(search)], view, None)
     on_disk = importlib.machinery.PathFinder.find_spec(_MODULE, [str(search)])
 
     assert found is not None and on_disk is not None
@@ -242,8 +254,8 @@ def test_a_fingerprint_memo_asks_its_workspace_reads_again(link: pathlib.Path) -
     evidence = scope["source_evidence"]
 
     assert evidence.located == {("path", str(link)): str(root / "lib" / "helpers.py")}
-    assert evidence.holds_through(workspace.DISK)
-    assert not evidence.holds_through(_helper_removed(link.parent))
+    assert evidence.holds_through(workspace.DISK, None)
+    assert not evidence.holds_through(_helper_removed(link.parent), None)
     assert evidence.reusable()
     shutil.rmtree(link.parent)
     assert not evidence.reusable()
@@ -265,8 +277,8 @@ def test_a_failed_fingerprint_keeps_the_workspace_reads_it_made(search: pathlib.
         raise RuntimeError("refused")
 
     assert failed == {("user", _MODULE): True}
-    assert fingerprint.located_hold(failed, workspace.DISK)
-    assert not fingerprint.located_hold(failed, _helper_removed(search / f"{_MODULE}.py"))
+    assert fingerprint.located_hold(failed, workspace.DISK, None)
+    assert not fingerprint.located_hold(failed, _helper_removed(search / f"{_MODULE}.py"), None)
 
 
 @pytest.mark.usefixtures("same_stat_project")
@@ -380,9 +392,9 @@ def test_a_lookup_through_a_view_leaves_the_import_caches_as_it_found_them(
     view.restore(entry / f"{_MODULE}.py", _FILE)
     before = _helper_importer_cache()
 
-    found = view_finder.path_spec(_MODULE, [str(entry), str(search)], view)
+    found = view_finder.path_spec(_MODULE, [str(entry), str(search)], view, None)
     walked = [fingerprint._is_user_module_name(name, view) for name in ("gen.sub", "absent_mod")]
-    worker = loaded_source.find_worker_spec("gen.sub", view)
+    worker = loaded_source.find_worker_spec("gen.sub", view, None)
 
     assert found is not None and found.origin == str(entry / f"{_MODULE}.py"), found
     assert walked == [True, False]
@@ -424,31 +436,51 @@ def test_an_attempt_after_a_run_removal_takes_no_memo_of_the_removed_module(
 def test_a_fingerprint_whose_read_keeps_changing_gives_up_naming_the_read(
     search: pathlib.Path,
 ) -> None:
-    """A module removed by a write no run notes (a user's, or a worker's output) keeps an old
-    memo entry beside a fresh read that answers otherwise, so every attempt sees a change:
-    `until_current` gives up after a fixed number of attempts with an error that names the
-    read, instead of retrying without end."""
+    """A module that a writer no run notes (a user's, or a worker's output) keeps adding and
+    removing while the fingerprint reads it answers otherwise, made again once each attempt
+    ends, than the attempt read it: `until_current` gives up after a fixed number of attempts
+    with an error that names the read, instead of retrying without end."""
     module = search / f"{_MODULE}.py"
-    module.write_text("VALUE = 1\n")
-    importlib.invalidate_caches()
     attempts = list[int]()
-
-    def locate() -> bool:
-        return fingerprint._locates_user_module(_MODULE)
 
     def compute() -> tuple[bool, bool]:
         attempts.append(len(attempts))
         assert len(attempts) <= 100, "until_current retried without end"
-        return fingerprint._memoized("view-read-loop", _helper_stage, locate), locate()
-
-    with fingerprint.fingerprint_pass(), fingerprint.stage_fingerprint_scope("p/s"):
-        assert fingerprint._memoized("view-read-loop", _helper_stage, locate)
+        module.write_text("VALUE = 1\n")
+        importlib.invalidate_caches()
+        first = fingerprint._locates_user_module(_MODULE)
         module.unlink()
         importlib.invalidate_caches()
-        with pytest.raises(exceptions.PivotError, match=f"user {_MODULE}"):
-            fingerprint.until_current(compute)
+        return first, fingerprint._locates_user_module(_MODULE)
+
+    with (
+        fingerprint.stage_fingerprint_scope("p/s"),
+        pytest.raises(exceptions.PivotError, match=f"user {_MODULE}"),
+    ):
+        fingerprint.until_current(compute)
 
     assert len(attempts) == fingerprint._ATTEMPTS
+
+
+def test_a_cached_verdict_whose_file_a_user_removed_is_made_again(tmp_path: pathlib.Path) -> None:
+    """A verdict the user-code cache keeps on the disk rests on whether a file stands at the
+    function's code name. Once a user (no write of the run) removes the file, the next pass
+    makes the verdict again as its own read of the file gives it: the cache's old answer
+    beside that read would make every attempt see a change, and the fingerprint give up."""
+    source = tmp_path.resolve() / "gen_src.py"
+    source.write_text("def op():\n    return 1\n")
+    namespace: dict[str, object] = {"__name__": "vr_gen_src"}
+    exec(compile(source.read_text(), str(source), "exec"), namespace)
+    op = namespace["op"]
+    with fingerprint.fingerprint_pass(), fingerprint.stage_fingerprint_scope("p/s"):
+        assert fingerprint.is_user_code(op)
+    source.unlink()
+
+    def compute() -> tuple[bool, bool]:
+        return fingerprint.is_user_code(op), fingerprint._is_user_source_file(str(source))
+
+    with fingerprint.fingerprint_pass(), fingerprint.stage_fingerprint_scope("p/s"):
+        assert fingerprint.until_current(compute)[0] == (False, False)
 
 
 def test_a_run_write_drops_what_its_lookups_kept_of_a_missing_directory(
@@ -521,7 +553,7 @@ def test_a_module_under_an_unimported_namespace_package_is_found_in_its_portions
     found = import_origin.find_spec(
         name,
         [str(root)],
-        path_finder=lambda fullname, path: view_finder.path_spec(fullname, path, view),
+        path_finder=lambda fullname, path: view_finder.path_spec(fullname, path, view, None),
     )
     assert found is not None and found.origin == str(package / "__init__.py"), found
 
@@ -543,7 +575,7 @@ def test_a_namespace_package_in_a_zip_archive_is_found_in_its_portion(
 
     for path_finder in (
         import_origin.path_spec,
-        functools.partial(view_finder.path_spec, view=view),
+        functools.partial(view_finder.path_spec, view=view, published=None),
     ):
         namespace = import_origin.find_spec("vr_zns", [str(archive)], path_finder=path_finder)
         module = import_origin.find_spec("vr_zns.mod", [str(archive)], path_finder=path_finder)
@@ -588,7 +620,7 @@ def test_discoverys_recorder_is_not_asked_by_a_lookup_through_a_view(
     view = workspace.Foreseen.empty()
     view.restore(search / f"{_MODULE}.py", _FILE)
 
-    worker = loaded_source.find_worker_spec(_MODULE, view)
+    worker = loaded_source.find_worker_spec(_MODULE, view, None)
 
     assert worker.origin == ("file", str(search / f"{_MODULE}.py"))
 
@@ -613,8 +645,8 @@ def test_an_entry_another_finder_takes_is_asked_as_it_is_through_a_view(
     view = workspace.Foreseen.empty()
     view.restore(search / f"{_MODULE}.py", _FILE)
 
-    assert view_finder.path_spec(_MODULE, [str(search)], view) is None
-    tabled = view_finder.path_spec("vr_tabled", [str(search)], view)
+    assert view_finder.path_spec(_MODULE, [str(search)], view, None) is None
+    tabled = view_finder.path_spec("vr_tabled", [str(search)], view, None)
     assert tabled is not None and tabled.origin == str(elsewhere)
     assert str(search) not in sys.path_importer_cache
 
@@ -672,13 +704,13 @@ def test_a_filesystem_finder_reads_its_own_suffixes_through_a_view(
     view = workspace.Foreseen.empty()
     view.restore(search / f"{_MODULE}.nbpy", _FILE)
 
-    spec = view_finder.path_spec(_MODULE, [str(search)], view)
+    spec = view_finder.path_spec(_MODULE, [str(search)], view, None)
 
     if found:
         assert spec is not None and spec.origin == str(search / f"{_MODULE}.nbpy")
     else:
         assert spec is None
-    assert view_finder.path_spec(_MODULE, [str(search)], workspace.DISK) is None
+    assert view_finder.path_spec(_MODULE, [str(search)], workspace.DISK, None) is None
 
 
 def test_a_suffix_added_after_import_is_tried_through_a_view(
@@ -694,7 +726,7 @@ def test_a_suffix_added_after_import_is_tried_through_a_view(
     suffixes = importlib.machinery.SOURCE_SUFFIXES
     suffixes.append(".vrpy")
     try:
-        spec = view_finder.path_spec(_MODULE, [str(entry)], view)
+        spec = view_finder.path_spec(_MODULE, [str(entry)], view, None)
     finally:
         suffixes.remove(".vrpy")
 
@@ -739,7 +771,9 @@ def test_a_zip_archive_a_restore_leaves_is_read_from_its_object_through_the_view
     )
     monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
     held = dict(vars(zipimport)["_zip_directory_cache"])
-    lookup = functools.partial(view_finder.path_spec, view=view if through_view else workspace.DISK)
+    lookup = functools.partial(
+        view_finder.path_spec, view=view if through_view else workspace.DISK, published=None
+    )
 
     module = import_origin.find_spec("vr_zmod", [str(entry)], path_finder=lookup)
     nested = import_origin.find_spec("vr_zns.mod", [str(entry)], path_finder=lookup)
@@ -767,7 +801,7 @@ def test_a_zip_archive_a_removal_deletes_has_no_finder_through_the_view(
     monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
     view = _helper_removed(entry if removed else tmp_path.resolve() / "elsewhere")
 
-    spec = view_finder.path_spec("vr_zmod", [str(entry)], view)
+    spec = view_finder.path_spec("vr_zmod", [str(entry)], view, None)
 
     if removed:
         assert spec is None
@@ -821,7 +855,7 @@ def _helper_editable(
     `src/<name>` under `root`, outside `sys.path`; that path."""
     mapped = root / "src" / name
     mapped.parent.mkdir(parents=True, exist_ok=True)
-    setuptools_editable.install(monkeypatch, "vr_edit", {name: str(mapped)})
+    editable_finders.install_setuptools(monkeypatch, "vr_edit", {name: str(mapped)})
     monkeypatch.delitem(sys.modules, name, raising=False)
     return mapped
 
@@ -864,7 +898,7 @@ def test_a_module_setuptools_editable_finder_maps_is_located_through_the_view(
 
     assert fingerprint._is_user_module_name(lookup) == on_disk
     assert fingerprint._is_user_module_name(lookup, view) == through_view
-    worker = loaded_source.find_worker_spec(lookup, view).origin
+    worker = loaded_source.find_worker_spec(lookup, view, None).origin
     assert worker == (("file", str(origin)) if through_view else None), worker
 
 
@@ -876,13 +910,13 @@ def test_an_editable_finder_whose_table_is_not_recognised_is_asked_as_it_is(
     leaves is not found."""
     root = tmp_path.resolve()
     mapped = _helper_editable(root, monkeypatch, "vr_edit_mod")
-    module = sys.modules[setuptools_editable.module_name("vr_edit")]
+    module = sys.modules[editable_finders.setuptools_module("vr_edit")]
     monkeypatch.setattr(module, "MAPPING", {**module.MAPPING, 0: str(mapped)})
     view = workspace.Foreseen.empty()
     view.restore(mapped.with_suffix(".py"), _FILE)
 
     assert not fingerprint._is_user_module_name("vr_edit_mod", view)
-    assert loaded_source.find_worker_spec("vr_edit_mod", view).origin is None
+    assert loaded_source.find_worker_spec("vr_edit_mod", view, None).origin is None
 
 
 def test_a_module_setuptools_namespace_finder_reaches_is_found_by_the_worker_lookup(
@@ -896,7 +930,7 @@ def test_a_module_setuptools_namespace_finder_reaches_is_found_by_the_worker_loo
     impl = tmp_path.resolve() / "nsroot" / "ns_impl"
     (impl / "sub").mkdir(parents=True)
     (impl / "sub" / "mod.py").write_text("VALUE = 1\n")
-    module = setuptools_editable.install(
+    module = editable_finders.install_setuptools(
         monkeypatch, "vr_ens", {"vr_ens": str(impl)}, {"vr_ens": [], "vr_ens.sub": []}
     )
     for name in ("vr_ens", "vr_ens.sub", "vr_ens.sub.mod"):
@@ -904,7 +938,7 @@ def test_a_module_setuptools_namespace_finder_reaches_is_found_by_the_worker_loo
 
     assert module.PATH_PLACEHOLDER in loaded_source.worker_path()
     assert fingerprint._is_user_module_name("vr_ens.sub.mod")
-    worker = loaded_source.find_worker_spec("vr_ens.sub.mod", workspace.DISK)
+    worker = loaded_source.find_worker_spec("vr_ens.sub.mod", workspace.DISK, None)
     assert worker.origin == ("file", str(impl / "sub" / "mod.py"))
 
 
@@ -946,7 +980,7 @@ def test_a_cached_manifest_whose_recorded_lookup_now_answers_otherwise_misses(
     (root / "extra" / "extra_mod.py").write_text("VALUE = 1\n")
     run_writes.disk_written()
 
-    assert loaded_source.find_worker_spec("vr_lp.extra_mod", workspace.DISK).origin is None
+    assert loaded_source.find_worker_spec("vr_lp.extra_mod", workspace.DISK, None).origin is None
     with (
         pytest.raises(exceptions.StageDefinitionError, match="vr_lp.extra_mod"),
         fingerprint.stage_fingerprint_scope("t/s"),
@@ -1103,3 +1137,904 @@ def test_a_sourceless_function_is_named_by_its_file_as_the_view_holds_it(
     with fingerprint.stage_fingerprint_scope("p/s", view):
         assert fingerprint._sourceless_function_form(module.made, builder)[0] == "external"
     assert fingerprint._sourceless_function_form(module.made, builder)[0] == "code"
+
+
+def _helper_sourceless_class(source: pathlib.Path) -> type:
+    """A class with no source of its own that holds `op`, a function compiled under the file name
+    `source` in globals no module holds."""
+    namespace: dict[str, object] = {"__name__": "vr_gen_src"}
+    exec(compile("def op():\n    return 1\n", str(source), "exec"), namespace)
+    return type("VrMade", (), {"op": namespace["op"], "__module__": "vr_gen_src"})
+
+
+@pytest.mark.parametrize(
+    "view_first", [pytest.param(True, id="view-first"), pytest.param(False, id="disk-first")]
+)
+def test_a_hash_and_a_verdict_read_through_a_view_reach_no_disk_computation(
+    tmp_path: pathlib.Path, view_first: bool
+) -> None:
+    """A class with no source holds a function compiled under the name of a file that a restore
+    of the run's leaves and the disk lacks. Its hash and the function's verdict as user code,
+    read through the prediction's view, differ from the disk's; in one process, in either order,
+    each answers as a fresh computation does, so neither memory cache carries one into the
+    other."""
+    source = tmp_path.resolve() / "gen_src.py"
+    view = workspace.Foreseen.empty()
+    view.restore(source, _FILE)
+    made = _helper_sourceless_class(source)
+
+    def answers(scope: workspace.Foreseen | None, target: type) -> tuple[str, bool]:
+        with fingerprint.stage_fingerprint_scope("p/s", workspace.DISK if scope is None else scope):
+            return fingerprint.hash_function_ast(target), fingerprint.is_user_code(
+                vars(target)["op"]
+            )
+
+    order = (view, None) if view_first else (None, view)
+    first, second = (answers(scope, made) for scope in order)
+    fresh_first, fresh_second = (
+        answers(scope, _helper_sourceless_class(source)) for scope in order
+    )
+
+    assert (first, second) == (fresh_first, fresh_second)
+    viewed, disk = (first, second) if view_first else (second, first)
+    assert viewed[1] and not disk[1]
+    assert viewed[0] != disk[0]
+
+
+class _NoLoaderFinder:
+    """A search path entry finder of a third-party hook that answers a spec with no loader and
+    the location list `locations`."""
+
+    locations: list[str] | None
+
+    def __init__(self, locations: list[str] | None) -> None:
+        self.locations = locations
+
+    def find_spec(
+        self, fullname: str, target: object = None
+    ) -> importlib.machinery.ModuleSpec | None:
+        del target
+        spec = importlib.machinery.ModuleSpec(fullname, None)
+        spec.submodule_search_locations = self.locations
+        return spec
+
+
+@pytest.mark.parametrize(
+    "locations", [pytest.param(None, id="no-list"), pytest.param([], id="empty-list")]
+)
+def test_a_spec_missing_its_loader_is_looked_up_as_the_import_system_does(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, locations: list[str] | None
+) -> None:
+    """A search path entry whose finder answers a spec with no loader, ahead of a directory that
+    holds the module. With no location list the lookup raises `ImportError`, as `PathFinder`
+    raises it for the import, and a worker's predicted origin is unknown; with an empty one it
+    goes on to the directory, as `PathFinder` does."""
+    hooked = tmp_path.resolve() / "hooked"
+    hooked.mkdir()
+    library = tmp_path.resolve() / "libdir"
+    library.mkdir()
+    (library / "vr_badns.py").write_text("VALUE = 1\n")
+
+    def hook(entry: str) -> _NoLoaderFinder:
+        if entry != str(hooked):
+            raise ImportError(entry)
+        return _NoLoaderFinder(locations)
+
+    monkeypatch.setattr(sys, "path_hooks", [hook, *sys.path_hooks])
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    sys.path_importer_cache.pop(str(hooked), None)
+    path = [str(hooked), str(library)]
+
+    if locations is None:
+        with pytest.raises(ImportError, match="spec missing loader"):
+            importlib.machinery.PathFinder.find_spec("vr_badns", path)
+        sys.path_importer_cache.pop(str(hooked), None)
+        with pytest.raises(ImportError, match="spec missing loader"):
+            import_origin.path_spec("vr_badns", path)
+        origin: object = ("unknown", "ImportError: spec missing loader")
+    else:
+        found = importlib.machinery.PathFinder.find_spec("vr_badns", path)
+        assert found is not None
+        assert found.origin == str(library / "vr_badns.py")
+        sys.path_importer_cache.pop(str(hooked), None)
+        spec = import_origin.path_spec("vr_badns", path)
+        assert spec is not None
+        assert spec.origin == found.origin
+        origin = ("file", str(library / "vr_badns.py"))
+    monkeypatch.setattr(sys, "path", [*path, *sys.path])
+    assert loaded_source.find_worker_spec("vr_badns", workspace.DISK, None).origin == origin
+
+
+def test_a_user_lookup_is_asked_once_per_pass_until_the_run_writes(
+    search: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two reuses of manifest-cache rows inside one fingerprint pass that recorded the same
+    user-module lookup ask it once: the pass memo keeps it, as it keeps a worker's lookup. A
+    batch of the run's writes between two reuses makes the next ask it again."""
+    asked = list[str]()
+    real = fingerprint._is_user_module_name
+
+    def counting(
+        name: str,
+        view: workspace.Disk | workspace.Foreseen = workspace.DISK,
+        published: cache.Published | None = None,
+    ) -> bool:
+        asked.append(name)
+        return real(name, view, published)
+
+    monkeypatch.setattr(fingerprint, "_is_user_module_name", counting)
+    del search
+
+    with fingerprint.fingerprint_pass(), fingerprint.stage_fingerprint_scope("p/s"):
+        assert fingerprint._user_reads_hold([[_MODULE, False]])
+        assert fingerprint._user_reads_hold([[_MODULE, False]])
+        assert asked == [_MODULE]
+        run_writes.disk_written()
+        assert fingerprint._user_reads_hold([[_MODULE, False]])
+
+    assert asked == [_MODULE, _MODULE]
+
+
+def test_code_no_record_holds_is_judged_by_its_file_as_the_view_holds_it(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A function compiled under the name of a file that a restore of the run's leaves and the
+    disk lacks, in globals no module holds. Through the view its file stands, so it is code
+    whose source Pivot cannot read (a witness with no digest, which marks the stage
+    `unreadable-source:`), as the run judges it once its restore wrote the file; on the disk it
+    has no source file. The read is kept in the fingerprint's evidence."""
+    source = tmp_path.resolve() / "gen_src.py"
+    view = workspace.Foreseen.empty()
+    view.restore(source, _FILE)
+    namespace: dict[str, object] = {"__name__": "vr_gen_src"}
+    exec(compile("def op():\n    return 1\n", str(source), "exec"), namespace)
+    op = namespace["op"]
+
+    with fingerprint.stage_fingerprint_scope("p/s", view) as scope:
+        viewed = loaded_source.source_witness(op)
+
+    assert viewed is not None
+    assert viewed.loaded.digest is None
+    assert scope["source_evidence"].located[("stands", str(source))] is True
+    assert loaded_source.source_witness(op) is None
+
+
+_CODE_FILE_PIPELINE = (
+    b"import pathlib\n\n"
+    + b"from pivot import compose\n\n"
+    + b"_GEN = str(pathlib.Path(__file__).resolve().parent / 'gen_src.py')\n"
+    + b"_NAMESPACE = {'__name__': 'json'}\n"
+    + b"exec(compile('def op():\\n    return 1\\n', _GEN, 'exec'), _NAMESPACE)\n"
+    + b"op = _NAMESPACE['op']\n\n\n"
+    + b"def stage() -> str:\n    return str(op())\n\n\n"
+    + b"with compose.Pipeline('code') as pipeline:\n    compose.stage(stage)()\n"
+)
+
+
+def test_a_registered_fingerprint_is_computed_again_once_the_run_restores_a_code_file(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stage calls a function compiled under the name of `gen_src.py`, which the disk lacks: the
+    registry's fingerprint judges it library code. Once the run's restore writes the file, the
+    registry does not reuse that fingerprint: it gives what a fresh computation gives, where
+    the function is user code."""
+    stage = source_races.load_stage(same_stat_project, monkeypatch, _CODE_FILE_PIPELINE)
+    pipeline = cast("compose.Pipeline", stage.__globals__["pipeline"])
+    name = "code/stage"
+    info = pipeline.get_stage(name)
+    before = dict(pipeline.ensure_fingerprint(name))
+
+    (same_stat_project / "gen_src.py").write_text("def op():\n    return 1\n")
+    run_writes.disk_written()
+
+    after = pipeline.ensure_fingerprint(name)
+    fresh = api.stage_fingerprint(name, info, use_manifest_cache=False).manifest
+    assert after == fresh
+    assert after != before
+
+
+def test_a_reuse_check_inside_a_pass_takes_the_pass_answer_until_the_run_writes(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A fingerprint's evidence holds that a file stands at a code object's name. Inside a
+    fingerprint pass, a re-check through the stage scope's own view takes the pass's answer:
+    after a user removes the file it still holds, as every other read of that pass does, while
+    a view that is not the scope's reads the disk now. Once the run notes a write, the re-check
+    asks again and fails."""
+    source = tmp_path.resolve() / "gen_src.py"
+    source.write_text("VALUE = 1\n")
+    with fingerprint.stage_fingerprint_scope("p/s") as scope:
+        assert fingerprint._is_user_source_file(str(source))
+    evidence = scope["source_evidence"]
+
+    with fingerprint.fingerprint_pass():
+        assert evidence.holds_through(workspace.DISK, None)
+        source.unlink()
+        assert evidence.holds_through(workspace.DISK, None)
+        assert not evidence.holds_through(workspace.Foreseen.empty(), None)
+        run_writes.disk_written()
+        assert not evidence.holds_through(workspace.DISK, None)
+    assert not evidence.holds_through(workspace.DISK, None)
+
+
+# A held namespace package's parent path as the run reads it, the zipimport cache its check leaves,
+# and an archive a download of the run publishes.
+
+_PKGUTIL_INIT = "import pkgutil\n\n__path__ = pkgutil.extend_path(__path__, __name__)\n"
+
+
+def _helper_held_namespace(
+    monkeypatch: pytest.MonkeyPatch, name: str, path: "Sequence[str]"
+) -> "ModuleType":
+    """Namespace package `name`, found in the directories `path` as an import finds it, so its
+    portions are the import system's own, computed again once its parent's path or the import
+    caches change; held in `sys.modules` until the test ends."""
+    spec = importlib.machinery.PathFinder.find_spec(name, path)
+    assert spec is not None and import_origin.recomputed(spec), spec
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    return module
+
+
+def _helper_unconfirmed(names: list[str]) -> object:
+    """`loaded_source._confirm`, which no case here reaches: a suspect would start an
+    interpreter to confirm it."""
+    raise AssertionError(f"a confirming interpreter was started for {names}")
+
+
+@pytest.mark.parametrize(
+    ("write", "portions"),
+    [
+        pytest.param("removed", ("liba",), id="VN2-parent-portion-removed"),
+        pytest.param("restored", ("liba",), id="VN2R-parent-restored-without-it"),
+        pytest.param("elsewhere", ("liba", "mk"), id="VN2C-no-portion-touched"),
+    ],
+)
+def test_a_nested_held_namespace_package_is_compared_by_the_portions_the_run_computes(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, write: str, portions: tuple[str]
+) -> None:
+    """A program held namespace packages `vr_nest` and `vr_nest.sub`, each with portions in
+    `liba` and `mk`, before it ran Pivot, and a stage covers both. A write of the run before the
+    stage removes `mk/vr_nest`, or restores `mk` without it: the run computes `vr_nest.sub`'s
+    portions again over its parent's as that write leaves them, so the prediction compares the
+    worker's place with those, and finds no suspect; where the write touches no portion, both
+    keep the portions the program loaded."""
+    root = tmp_path.resolve()
+    for directory in ("liba/vr_nest/sub", "mk/vr_nest/sub", "other"):
+        (root / directory).mkdir(parents=True)
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    monkeypatch.syspath_prepend(str(root / "mk"))
+    monkeypatch.syspath_prepend(str(root / "liba"))
+    top = _helper_held_namespace(monkeypatch, "vr_nest", [str(root / "liba"), str(root / "mk")])
+    sub = _helper_held_namespace(monkeypatch, "vr_nest.sub", list(top.__path__))
+    monkeypatch.setattr(loaded_source, "_held", {"vr_nest": top, "vr_nest.sub": sub})
+    monkeypatch.setattr(loaded_source, "_confirm", _helper_unconfirmed)
+    manifest = {"module:vr_nest": "", "module:vr_nest.sub": ""}
+    worker = ("namespace", *(str(root / portion / "vr_nest" / "sub") for portion in portions))
+    view = workspace.Foreseen.empty()
+    if write == "removed":
+        view.remove([root / "mk" / "vr_nest"])
+    elif write == "restored":
+        view.restore(root / "mk", _helper_package("other.txt"))
+    else:
+        view.remove([root / "other"])
+
+    with fingerprint.stage_fingerprint_scope("p/s", view):
+        assert loaded_source.worker_origin("vr_nest.sub") == worker
+        loaded_source.check_worker_imports(manifest, ())
+    removal.clear_path(root / ("other" if write == "elsewhere" else "mk/vr_nest"))
+    with fingerprint.stage_fingerprint_scope("p/s"):
+        assert loaded_source.worker_origin("vr_nest.sub") == worker
+        loaded_source.check_worker_imports(manifest, ())
+
+
+def _helper_extended_package(monkeypatch: pytest.MonkeyPatch, holder: pathlib.Path) -> "ModuleType":
+    """Regular package `vr_pp` loaded from `holder/vr_pp/__init__.py`, which extends its
+    `__path__` to each `vr_pp` directory of `sys.path` (`pkgutil.extend_path`); held in
+    `sys.modules` until the test ends."""
+    spec = importlib.util.spec_from_file_location(
+        "vr_pp", holder / "vr_pp" / "__init__.py", submodule_search_locations=[]
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "vr_pp", module)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _helper_extended_project(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> pathlib.Path:
+    """`vr_pp` in `a` and `b`, both on `sys.path`, each `__init__` extending its `__path__`, each
+    with a portion of namespace package `vr_pp.ns`; and `other`. Their resolved parent."""
+    root = tmp_path.resolve()
+    for portion in ("a", "b"):
+        (root / portion / "vr_pp" / "ns").mkdir(parents=True)
+        (root / portion / "vr_pp" / "__init__.py").write_text(_PKGUTIL_INIT)
+    (root / "other").mkdir()
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    monkeypatch.syspath_prepend(str(root / "b"))
+    monkeypatch.syspath_prepend(str(root / "a"))
+    return root
+
+
+def _helper_confirming(
+    monkeypatch: pytest.MonkeyPatch, fresh: dict[str, tuple[str, ...]]
+) -> list[tuple[list[str], dict[str, str]]]:
+    """`loaded_source._confirm`, answering for each name what an interpreter's fresh import of
+    its package finds (`fresh`, read when it is asked), startup importing none, so no process
+    starts; each confirmation's names and changed files, in order. A session confirms afresh."""
+    asked = list[tuple[list[str], dict[str, str]]]()
+
+    def confirm(
+        names: list[str], changed: dict[str, str]
+    ) -> tuple[dict[str, tuple[tuple[str, ...] | None, bool]], None]:
+        asked.append((list(names), dict(changed)))
+        return {name: (fresh.get(name), False) for name in names}, None
+
+    monkeypatch.setattr(loaded_source, "_confirm", confirm)
+    monkeypatch.setattr(loaded_source, "_confirmed_held", set[tuple[tuple[object, ...], str]]())
+    return asked
+
+
+def _helper_extended_held(
+    root: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple["ModuleType", "ModuleType"]:
+    """`vr_pp` held from `a`, its `__path__` extended to `a/vr_pp` and `b/vr_pp` while its spec
+    holds `a/vr_pp` alone, and namespace package `vr_pp.ns` held with its portions in both."""
+    package = _helper_extended_package(monkeypatch, root / "a")
+    assert package.__path__ == [str(root / "a" / "vr_pp"), str(root / "b" / "vr_pp")]
+    assert package.__spec__ is not None
+    assert package.__spec__.submodule_search_locations == [str(root / "a" / "vr_pp")]
+    held = _helper_held_namespace(monkeypatch, "vr_pp.ns", package.__path__)
+    monkeypatch.setattr(loaded_source, "_held", {"vr_pp": package, "vr_pp.ns": held})
+    return package, held
+
+
+def _helper_ns(root: pathlib.Path, *portions: str) -> tuple[str, ...]:
+    """The origin of a namespace package `vr_pp.ns` with a portion under each of `portions`."""
+    return ("namespace", *(str(root / portion / "vr_pp" / "ns") for portion in portions))
+
+
+@pytest.mark.parametrize(
+    ("removed", "confirmed"),
+    [
+        pytest.param("b/vr_pp/ns", False, id="VN3-extended-portion-removed"),
+        pytest.param("other", True, id="VN3C-no-portion-touched"),
+    ],
+)
+def test_a_held_namespace_package_in_an_extended_package_path_is_compared_by_that_path(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, removed: str, confirmed: bool
+) -> None:
+    """A program held regular package `vr_pp`, whose `__init__` extends its `__path__` to
+    `a/vr_pp` and `b/vr_pp` while its spec holds `a/vr_pp` alone, and namespace package
+    `vr_pp.ns`, with portions in both, before it ran Pivot; a stage covers `vr_pp.ns`. This
+    process predicts a worker's place from the spec, `a/vr_pp/ns` alone. Where a write of the run
+    before the stage removes `b/vr_pp/ns`, the run computes the held package's portions again
+    over `vr_pp.__path__`, `a`'s alone, as the prediction does: no suspect. Where the write
+    touches no portion, the held package keeps both portions; the prediction suspects it, and an
+    interpreter that imports `vr_pp` as a worker does, its `__init__` run, finds both, so neither
+    the prediction nor the run refuses the stage."""
+    root = _helper_extended_project(tmp_path, monkeypatch)
+    _helper_extended_held(root, monkeypatch)
+    asked = _helper_confirming(monkeypatch, {"vr_pp.ns": _helper_ns(root, "a", "b")})
+    manifest = {"module:vr_pp.ns": ""}
+
+    with fingerprint.stage_fingerprint_scope("p/s", _helper_removed(root / removed)):
+        assert loaded_source.worker_origin("vr_pp.ns") == _helper_ns(root, "a")
+        loaded_source.check_worker_imports(manifest, ())
+    assert asked == ([(["vr_pp.ns"], {})] if confirmed else [])
+    removal.clear_path(root / removed)
+    with fingerprint.stage_fingerprint_scope("p/s"):
+        assert loaded_source.worker_origin("vr_pp.ns") == _helper_ns(root, "a")
+        loaded_source.check_worker_imports(manifest, ())
+    assert len(asked) == 2 * int(confirmed)
+
+
+def test_a_scanned_directory_the_run_restores_is_decided_through_the_view(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As VN3C, with `c` on `sys.path` too, where the run's start restores `c/vr_pp` with a
+    portion of `vr_pp.ns` (VN3T). A worker's import of `vr_pp` after that restore runs its
+    `__init__`, whose `pkgutil.extend_path` then adds `c/vr_pp`, so the worker imports
+    `vr_pp.ns` from three portions, not the two the program holds: the run's confirming
+    interpreter finds the third and refuses the stage. The prediction's own interpreter reads
+    the disk before that restore and finds two; so this process decides through the view, by
+    extend_path's rule, and refuses as the run does."""
+    root = _helper_extended_project(tmp_path, monkeypatch)
+    monkeypatch.syspath_prepend(str(root / "c"))
+    _helper_extended_held(root, monkeypatch)
+    fresh = {"vr_pp.ns": _helper_ns(root, "a", "b")}
+    asked = _helper_confirming(monkeypatch, fresh)
+    manifest = {"module:vr_pp.ns": ""}
+    view = workspace.Foreseen.empty()
+    view.restore(root / "c" / "vr_pp", _helper_package("ns/m.py"))
+    refusal = "a worker would import a namespace package in .*" + re.escape(
+        str(root / "c" / "vr_pp" / "ns")
+    )
+
+    with (
+        pytest.raises(exceptions.StageDefinitionError, match=refusal),
+        fingerprint.stage_fingerprint_scope("p/s", view),
+    ):
+        loaded_source.check_worker_imports(manifest, ())
+    assert asked == [(["vr_pp.ns"], {})]
+    (root / "c" / "vr_pp" / "ns").mkdir(parents=True)
+    (root / "c" / "vr_pp" / "ns" / "m.py").write_text("VALUE = 1\n")
+    run_writes.disk_written()
+    fresh["vr_pp.ns"] = _helper_ns(root, "a", "b", "c")
+    with (
+        pytest.raises(exceptions.StageDefinitionError, match=refusal),
+        fingerprint.stage_fingerprint_scope("p/s"),
+    ):
+        loaded_source.check_worker_imports(manifest, ())
+
+
+def test_the_extended_path_a_worker_searches_is_read_through_the_view(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`view_finder.extended_package_path`: a package this process holds whose `__init__`
+    extended its `__path__`, where the run's earlier writes change a directory
+    `pkgutil.extend_path` scans, is searched in the path that call gives a worker once they ran:
+    a `vr_pp` directory a restore leaves in an entry of the worker's `sys.path`, and the lines of
+    a `vr_pp.pkg` file a restore leaves, read from the cache as the run's downloads leave it,
+    join it; a removed portion leaves it. Where the writes change no such directory, and for a
+    package whose path its spec holds, the spec's directories are searched, as the confirming
+    interpreter's import decides there."""
+    root = _helper_extended_project(tmp_path, monkeypatch)
+    monkeypatch.syspath_prepend(str(root / "c"))
+    _helper_extended_held(root, monkeypatch)
+    path = [str(root / "c"), str(root / "a"), str(root / "b")]
+    listed = root / "d" / "vr_pp"
+    (listed / "ns").mkdir(parents=True)
+    view = workspace.Foreseen.empty()
+    view.restore(root / "c" / "vr_pp", _helper_package("ns/m.py"))
+    view.restore(
+        root / "a" / "vr_pp.pkg",
+        restore_record.Restored(
+            types.FileHash(hash=_ZIP_HASH, isexec=False),
+            None,
+            size=len(f"{listed}\n"),
+            checkouts={
+                "": restore_record.Checkout(
+                    config.CheckoutMode.COPY, cache.get_cache_path(root / "cache", _ZIP_HASH)
+                )
+            },
+        ),
+    )
+    view.remove([root / "b" / "vr_pp" / "ns"])
+    published, _asked = _helper_published(root, f"# listed\n{listed}\n".encode())
+
+    def origin(lookup_view: workspace.Foreseen, held: bool) -> tuple[str, ...]:
+        package_path = (
+            view_finder.extended_package_path(path, lookup_view, published)
+            if held
+            else import_origin.spec_path
+        )
+        found = view_finder.find_spec(
+            "vr_pp.ns", path, lookup_view, published, package_path=package_path
+        )
+        assert found is not None
+        return import_origin.of_spec(found)
+
+    assert origin(view, held=True) == (
+        "namespace",
+        *sorted(
+            [str(root / "a" / "vr_pp" / "ns"), str(root / "c" / "vr_pp" / "ns"), str(listed / "ns")]
+        ),
+    )
+    assert origin(workspace.Foreseen.empty(), held=True) == _helper_ns(root, "a")
+    assert origin(_helper_removed(root / "b" / "vr_pp" / "ns"), held=True) == _helper_ns(root, "a")
+    init_changed = workspace.Foreseen.empty()
+    init_changed.restore(root / "c" / "vr_pp", _helper_package("ns/m.py"))
+    init_changed.restore(
+        root / "a" / "vr_pp" / "__init__.py",
+        restore_record.Restored(types.FileHash(hash=_ZIP_HASH, isexec=False), None, size=1),
+    )
+    assert origin(init_changed, held=True) == _helper_ns(root, "a")
+    assert origin(view, held=False) == _helper_ns(root, "a")
+
+
+@pytest.mark.parametrize(
+    ("write", "payloads"),
+    [
+        pytest.param("init-restored", {"a/vr_pp/__init__.py": "b"}, id="init-restored"),
+        pytest.param("init-removed", {"a/vr_pp/__init__.py": "r"}, id="init-removed"),
+        pytest.param("portion-restored", {}, id="portion-restored"),
+        pytest.param("portion-removed", {"b/vr_pp": "r"}, id="portion-removed"),
+        pytest.param("elsewhere", {}, id="untouched"),
+    ],
+)
+def test_the_changes_to_a_package_above_a_module_are_read_through_the_view(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, write: str, payloads: dict[str, str]
+) -> None:
+    """`loaded_source._changed_packages` of `vr_pp.ns`, under held `vr_pp`: the payload of an
+    `__init__` a restore leaves (its bytes) or a removal deletes, and of a portion directory a
+    removal deletes. A restore of `c/vr_pp`, which holds no `__init__`, names no file the disk
+    lacks."""
+    root = _helper_extended_project(tmp_path, monkeypatch)
+    monkeypatch.syspath_prepend(str(root / "c"))
+    _helper_extended_held(root, monkeypatch)
+    data = b"VALUE = 2\n"
+    view = workspace.Foreseen.empty()
+    if write == "init-restored":
+        view.restore(
+            root / "a" / "vr_pp" / "__init__.py",
+            restore_record.Restored(
+                types.FileHash(hash=_ZIP_HASH, isexec=False), None, size=len(data)
+            ),
+        )
+    elif write == "init-removed":
+        view.remove([root / "a" / "vr_pp" / "__init__.py"])
+    elif write == "portion-restored":
+        view.restore(root / "c" / "vr_pp", _helper_package("ns/m.py"))
+    elif write == "portion-removed":
+        view.remove([root / "b" / "vr_pp"])
+    else:
+        view.remove([root / "other"])
+    published, _asked = _helper_published(root, data)
+
+    found = loaded_source._changed_packages("vr_pp.ns", view, published)
+
+    assert found == {
+        str(root / file): restored_load.payload(data) if payload == "b" else payload
+        for file, payload in payloads.items()
+    }
+
+
+@pytest.mark.parametrize(
+    ("init", "changed", "portions"),
+    [
+        pytest.param(_PKGUTIL_INIT, {}, ("a", "b"), id="extended-on-the-disk"),
+        pytest.param("", {}, ("a",), id="plain-on-the-disk"),
+        pytest.param("", {"a/vr_pp/__init__.py": "extend"}, ("a", "b"), id="restored-to-extend"),
+        pytest.param(_PKGUTIL_INIT, {"a/vr_pp/__init__.py": ""}, (), id="restored-unreadable"),
+        pytest.param("", {"a/vr_pp/__init__.py": "r"}, ("a", "b"), id="removed-to-a-namespace"),
+    ],
+)
+def test_the_confirming_interpreter_imports_the_package_as_a_worker_does(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    init: str,
+    changed: dict[str, str],
+    portions: tuple[str, ...],
+) -> None:
+    """`import_origin.report_worker_origins`, made in this process: for `vr_pp.ns` it imports
+    `vr_pp` first, as a worker's import does, so an `__init__` that extends its `__path__`
+    (`pkgutil.extend_path`) has `vr_pp.ns` found in both portions, and a plain one in its own;
+    an `__init__` the parent names changed runs from the bytes it gives, or is absent where it
+    names it removed (`vr_pp` is then a namespace package over both directories); one whose
+    bytes the parent could not read fails the import, reported as unknown. A module startup
+    imported is reported as such."""
+    root = tmp_path.resolve()
+    for portion in ("a", "b"):
+        (root / portion / "vr_pp" / "ns").mkdir(parents=True)
+    (root / "a" / "vr_pp" / "__init__.py").write_text(init)
+    payloads = {
+        str(root / file): restored_load.payload(_PKGUTIL_INIT.encode())
+        if payload == "extend"
+        else payload
+        for file, payload in changed.items()
+    }
+    path = [str(root / "a"), str(root / "b")]
+    stdin = "\0".join(["2", "vr_pp.ns", "os", *restored_load.fields(payloads), *path])
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(os.fsencode(stdin))))
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
+    for name in ("vr_pp", "vr_pp.ns"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    read_fd, write_fd = os.pipe()
+    try:
+        import_origin.report_worker_origins(write_fd, restored_load)
+    finally:
+        for name in ("vr_pp", "vr_pp.ns"):
+            sys.modules.pop(name, None)
+    with os.fdopen(read_fd) as report:
+        reported = cast("dict[str, tuple[object, bool]]", ast.literal_eval(report.read()))
+
+    if portions:
+        assert reported["vr_pp.ns"] == (_helper_ns(root, *portions), False)
+    else:
+        origin, at_start = cast("tuple[tuple[str, ...], bool]", reported["vr_pp.ns"])
+        assert origin[0] == "unknown" and "could not read" in origin[1], origin
+        assert not at_start
+    assert reported["os"][1] is True
+
+
+@pytest.mark.parametrize(
+    ("holder", "portions"),
+    [
+        pytest.param("a", ("a", "b"), id="the-package-found"),
+        pytest.param("c", ("a",), id="another-package-of-that-name"),
+    ],
+)
+def test_a_submodule_lookup_searches_the_path_of_the_package_held_from_the_file_it_finds(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, holder: str, portions: tuple[str]
+) -> None:
+    """`import_origin.find_spec` of `vr_pp.ns` searches it in the `__path__` of the `vr_pp` this
+    process holds where that package was loaded from the file the lookup finds for `vr_pp`, as a
+    worker's import of it runs the same `__init__`; a `vr_pp` held from another file, `c`'s,
+    lends its path nothing, and the lookup searches the found spec's directory."""
+    root = _helper_extended_project(tmp_path, monkeypatch)
+    (root / "c" / "vr_pp").mkdir(parents=True)
+    (root / "c" / "vr_pp" / "__init__.py").write_text(_PKGUTIL_INIT)
+    package = _helper_extended_package(monkeypatch, root / holder)
+    assert str(root / "b" / "vr_pp") in package.__path__
+
+    found = import_origin.find_spec(
+        "vr_pp.ns", [str(root / "a"), str(root / "b")], package_path=import_origin.loaded_path
+    )
+    assert import_origin.find_spec("vr_pp.ns", [str(root / "a"), str(root / "b")]) is not None
+
+    assert found is not None
+    assert import_origin.of_spec(found) == (
+        "namespace",
+        *(str(root / portion / "vr_pp" / "ns") for portion in portions),
+    )
+
+
+def test_a_held_namespace_check_leaves_zipimports_cache_as_it_found_it(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The check of held namespace package `vr_held_ns` through a prediction's view asks whether
+    a write touches a path each `sys.path` entry's finder tries (`view_finder.held_origin`). For
+    an archive on `sys.path` that no import has read, the zipimporter made to ask reads its
+    directory into zipimport's cache; the check drops that again, so a later import reads the
+    archive as it then stands. The worker lookup, made first, leaves the cache as found too."""
+    root = tmp_path.resolve()
+    for directory in ("first/vr_held_ns", "second/vr_held_ns", "other"):
+        (root / directory).mkdir(parents=True)
+    archive = root / "unread.zip"
+    _helper_archive(archive)
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    monkeypatch.syspath_prepend(str(root / "second"))
+    monkeypatch.syspath_prepend(str(root / "first"))
+    monkeypatch.syspath_prepend(str(archive))
+    module = _helper_held_namespace(
+        monkeypatch, "vr_held_ns", [str(root / "first"), str(root / "second")]
+    )
+    monkeypatch.setattr(loaded_source, "_held", {"vr_held_ns": module})
+    monkeypatch.setattr(loaded_source, "_confirm", _helper_unconfirmed)
+    held = dict(vars(zipimport)["_zip_directory_cache"])
+    assert str(archive) not in held
+    worker = ("namespace", str(root / "first" / "vr_held_ns"), str(root / "second" / "vr_held_ns"))
+
+    with fingerprint.stage_fingerprint_scope("p/s", _helper_removed(root / "other")):
+        assert loaded_source.worker_origin("vr_held_ns") == worker
+        assert dict(vars(zipimport)["_zip_directory_cache"]) == held
+        loaded_source.check_worker_imports({"module:vr_held_ns": ""}, ())
+
+    assert dict(vars(zipimport)["_zip_directory_cache"]) == held
+
+
+# The time of each member of an archive below, and that of its source as a bytecode header holds it
+_ZIP_TIME = (2020, 1, 2, 3, 4, 6)
+_ZIP_MTIME = int(time.mktime((*_ZIP_TIME, -1, -1, -1)))
+_ZIP_SOURCE = b"VALUE = 1\n"
+_ZIP_HASH = "abcdef0123456789"
+
+
+def _helper_pyc(
+    source: bytes, *, mtime: int = _ZIP_MTIME, hashed: bool = False, magic: bytes | None = None
+) -> bytes:
+    """The bytecode of `source`, as `py_compile` writes it: a timestamp header (`mtime`, the
+    source's size), or, `hashed`, a hash-based one whose source is checked; `magic` in place of
+    this interpreter's magic number."""
+    if hashed:
+        header = (0b11).to_bytes(4, "little") + importlib.util.source_hash(source)
+    else:
+        header = (
+            (0).to_bytes(4, "little")
+            + mtime.to_bytes(4, "little")
+            + len(source).to_bytes(4, "little")
+        )
+    code = marshal.dumps(compile(source, "<archive>", "exec"))
+    return (importlib.util.MAGIC_NUMBER if magic is None else magic) + header + code
+
+
+def _helper_zip_bytes(members: dict[str, bytes]) -> bytes:
+    """A zip archive holding `members`, each stamped `_ZIP_TIME`; its bytes."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, data in members.items():
+            archive.writestr(zipfile.ZipInfo(name, _ZIP_TIME), data)
+    return buffer.getvalue()
+
+
+def _helper_published(root: pathlib.Path, data: bytes | None) -> tuple[cache.Published, list[str]]:
+    """The cache under `root` as the run's read of a row leaves it, where its download
+    publishes object `_ZIP_HASH`, which the cache lacks, its bytes `data` read from the remote
+    (None: a failed read); with the list of the objects each such read asks for."""
+    asked = list[str]()
+
+    def read(key: str) -> bytes | None:
+        asked.append(key)
+        return data
+
+    published = cache.Published(root / "cache", read_object=read)
+    published.add_row([_ZIP_HASH], {})
+    return published, asked
+
+
+def _helper_spec_shown(
+    spec: importlib.machinery.ModuleSpec | None, archive: pathlib.Path
+) -> tuple[object, ...] | None:
+    """What a lookup answers with `spec`, each location named under `archive` alike."""
+    if spec is None:
+        return None
+
+    def named(location: str) -> str:
+        return location.replace(str(archive), "<archive>")
+
+    locations = spec.submodule_search_locations
+    return (
+        spec.loader is None,
+        None if spec.origin is None else named(spec.origin),
+        spec.has_location,
+        None if locations is None else [named(location) for location in locations],
+    )
+
+
+_OTHER_MAGIC = b"\x00\x00\r\n"
+
+
+@pytest.mark.parametrize(
+    ("members", "name", "inside"),
+    [
+        pytest.param({"vr_zm.py": _ZIP_SOURCE}, "vr_zm", "", id="source"),
+        pytest.param({"vr_zp/__init__.py": _ZIP_SOURCE}, "vr_zp", "", id="package"),
+        pytest.param({"vr_zb.pyc": _helper_pyc(_ZIP_SOURCE)}, "vr_zb", "", id="bytecode-alone"),
+        pytest.param(
+            {"vr_zq/__init__.pyc": _helper_pyc(_ZIP_SOURCE)}, "vr_zq", "", id="package-bytecode"
+        ),
+        pytest.param(
+            {"vr_zc.py": _ZIP_SOURCE, "vr_zc.pyc": _helper_pyc(_ZIP_SOURCE)},
+            "vr_zc",
+            "",
+            id="bytecode-of-its-source",
+        ),
+        pytest.param(
+            {"vr_zs.py": _ZIP_SOURCE, "vr_zs.pyc": _helper_pyc(_ZIP_SOURCE, mtime=_ZIP_MTIME - 60)},
+            "vr_zs",
+            "",
+            id="stale-bytecode",
+        ),
+        pytest.param(
+            {"vr_zx.py": _ZIP_SOURCE, "vr_zx.pyc": _helper_pyc(_ZIP_SOURCE, magic=_OTHER_MAGIC)},
+            "vr_zx",
+            "",
+            id="bytecode-of-another-interpreter",
+        ),
+        pytest.param(
+            {"vr_zh.py": b"VALUE = 2\n", "vr_zh.pyc": _helper_pyc(_ZIP_SOURCE, hashed=True)},
+            "vr_zh",
+            "",
+            id="hash-based-bytecode-of-other-source",
+        ),
+        pytest.param(
+            {"vr_zk.py": _ZIP_SOURCE, "vr_zk.pyc": _helper_pyc(_ZIP_SOURCE, hashed=True)},
+            "vr_zk",
+            "",
+            id="hash-based-bytecode-of-its-source",
+        ),
+        pytest.param(
+            {"vr_zu.pyc": _helper_pyc(_ZIP_SOURCE, magic=_OTHER_MAGIC)},
+            "vr_zu",
+            "",
+            id="no-member-taken",
+        ),
+        pytest.param(
+            {"vr_zn/": b"", "vr_zn/m.py": _ZIP_SOURCE}, "vr_zn", "", id="namespace-portion"
+        ),
+        pytest.param({"sub/vr_zi.py": _ZIP_SOURCE}, "vr_zi", "sub", id="a-directory-inside"),
+        pytest.param({"other.py": _ZIP_SOURCE}, "vr_za", "", id="absent"),
+    ],
+)
+def test_an_archive_a_download_publishes_is_answered_in_memory_as_zipimport_answers(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    members: dict[str, bytes],
+    name: str,
+    inside: str,
+) -> None:
+    """A zip archive on the search path that a restore of the run's leaves, whose object only a
+    download of the run publishes: through the prediction's view its bytes are read from the
+    remote and the lookup answers from them in memory as zipimport answers from the same
+    archive on the disk, as the run's import finds it once the download ran: the first member of
+    `__init__.pyc`, `__init__.py`, `.pyc` and `.py` makes the module, the first whose code
+    zipimport takes gives its file, and a directory there with none is a namespace portion. No
+    file is written, and zipimport's cache is left as it was found."""
+    root = tmp_path.resolve()
+    data = _helper_zip_bytes(members)
+    disk = root / "disk" / "lib.zip"
+    disk.parent.mkdir()
+    disk.write_bytes(data)
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    held = dict(vars(zipimport)["_zip_directory_cache"])
+    try:
+        expected = zipimport.zipimporter(str(disk / inside) if inside else str(disk)).find_spec(
+            name
+        )
+    finally:
+        vars(zipimport)["_zip_directory_cache"].pop(str(disk), None)
+    entry = root / "search" / "lib.zip"
+    view = workspace.Foreseen.empty()
+    view.restore(
+        entry,
+        restore_record.Restored(
+            types.FileHash(hash=_ZIP_HASH, isexec=False),
+            None,
+            size=len(data),
+            checkouts={
+                "": restore_record.Checkout(
+                    config.CheckoutMode.COPY, cache.get_cache_path(root / "cache", _ZIP_HASH)
+                )
+            },
+        ),
+    )
+    published, asked = _helper_published(root, data)
+
+    found = view_finder.path_spec(
+        name, [str(entry / inside) if inside else str(entry)], view, published
+    )
+
+    assert _helper_spec_shown(found, entry) == _helper_spec_shown(expected, disk)
+    assert asked == [_ZIP_HASH]
+    assert not (root / "cache").exists()
+    assert dict(vars(zipimport)["_zip_directory_cache"]) == held
+
+
+@pytest.mark.parametrize(
+    ("form", "found"),
+    [
+        pytest.param("downloaded", True, id="ZR1D-member-of-a-restored-directory"),
+        pytest.param("not-downloaded", False, id="ZR0-no-download-publishes-it"),
+        pytest.param("failed-read", False, id="ZRF-the-remote-read-fails"),
+        pytest.param("not-an-archive", False, id="ZRB-not-an-archive"),
+    ],
+)
+def test_an_archive_in_a_restored_directory_is_read_from_the_download_that_publishes_it(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, form: str, found: bool
+) -> None:
+    """`lib.zip`, on the search path, is a file of a directory a restore of the run's leaves.
+    Where a download of the run publishes its object, which the cache lacks, the lookup reads
+    the object's bytes from the remote and finds module `vr_zmod` in them; where no download
+    publishes it, the remote read fails, or the bytes are no archive, it finds nothing, as
+    zipimport finds nothing in the file the restore would check out then."""
+    root = tmp_path.resolve()
+    data = (
+        b"not a zip archive"
+        if form == "not-an-archive"
+        else _helper_zip_bytes({"vr_zmod.py": _ZIP_SOURCE})
+    )
+    holder = root / "data" / "p" / "gen.dat"
+    target = cache.get_cache_path(root / "cache", _ZIP_HASH)
+    view = workspace.Foreseen.empty()
+    view.restore(
+        holder,
+        restore_record.Restored(
+            types.DirHash(hash="fedcba9876543210", size=len(data), nfiles=1),
+            listing.DirListing(
+                files=[
+                    types.DirManifestEntry(
+                        relpath="lib.zip", hash=_ZIP_HASH, size=len(data), isexec=False
+                    )
+                ],
+                empty_dirs=[],
+            ),
+            checkouts={"lib.zip": restore_record.Checkout(config.CheckoutMode.COPY, target)},
+        ),
+    )
+    published, asked = _helper_published(root, None if form == "failed-read" else data)
+    if form == "not-downloaded":
+        published = cache.Published(root / "cache")
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+
+    spec = view_finder.path_spec("vr_zmod", [str(holder / "lib.zip")], view, published)
+
+    if found:
+        assert spec is not None and spec.origin == str(holder / "lib.zip" / "vr_zmod.py"), spec
+    else:
+        assert spec is None, spec
+    assert asked == ([] if form == "not-downloaded" else [_ZIP_HASH])
+    assert not target.exists()

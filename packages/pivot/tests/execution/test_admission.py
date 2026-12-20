@@ -30,8 +30,8 @@ from pivot import types as pivot_types
 from pivot.cli import _run_common
 from pivot.executor import admission
 from pivot.executor import core as executor_core
-from pivot.storage import restore_record, workspace
-from tests import helpers, installed_dists
+from pivot.storage import cache, listing, lock, restore_record, workspace
+from tests import editable_finders, helpers, installed_dists
 
 if TYPE_CHECKING:
     from unittest.mock import MagicMock
@@ -6053,9 +6053,9 @@ def test_pool_cleanup_does_not_refuse_a_project_again(
     refuse.assert_not_called()
 
 
-def _restored_in_view(path: pathlib.Path) -> workspace.Foreseen:
-    """A prediction's view in which a restore of the run writes a file at ``path``, which the
-    disk lacks."""
+def _restored_in_view(path: pathlib.Path) -> lock.ForeseenStores:
+    """A prediction's stores, whose view holds a restore of the run that writes a file at
+    ``path``, which the disk lacks."""
     view = workspace.Foreseen.empty()
     view.restore(
         path,
@@ -6063,7 +6063,7 @@ def _restored_in_view(path: pathlib.Path) -> workspace.Foreseen:
             pivot_types.FileHash(hash="0123456789abcdef", isexec=False), None, size=1
         ),
     )
-    return view
+    return lock.ForeseenStores.apart(None, view=view)
 
 
 @pytest.mark.parametrize(
@@ -6081,11 +6081,11 @@ def test_a_module_the_view_restores_is_refused_as_the_disk_would_be(
     the same file on the disk does (rows 14 and 15); on the disk itself there is no file."""
     root = _hidden_project(tmp_path, monkeypatch, {}, cwd)
     modules = tuple(loaders.Text.imports_on_save)
-    view = _restored_in_view(root.resolve() / restored)
+    foresee = _restored_in_view(root.resolve() / restored)
     assert admission.refuse_hidden_dependencies(root, modules, executor_core.POOL_CHILDREN) is None
 
     with pytest.raises(exceptions.HiddenDependencyError) as caught:
-        admission.refuse_hidden_dependencies(root, modules, executor_core.POOL_CHILDREN, view)
+        admission.refuse_hidden_dependencies(root, modules, executor_core.POOL_CHILDREN, foresee)
 
     _assert_hidden_details(
         str(caught.value),
@@ -6130,10 +6130,167 @@ def test_a_module_the_view_removes_is_neither_refused_nor_imported(
         for name in ("copy", "random")
     }
     _assert_hidden(root, modules, [items["copy"], items["random"]])
-    view = workspace.Foreseen.empty()
-    view.remove([root.resolve() / "random.py"])
 
     with pytest.raises(exceptions.HiddenDependencyError) as caught:
-        admission.refuse_hidden_dependencies(root, modules, executor_core.POOL_CHILDREN, view)
+        admission.refuse_hidden_dependencies(
+            root,
+            modules,
+            executor_core.POOL_CHILDREN,
+            _removed_in_view(root.resolve() / "random.py"),
+        )
 
     _assert_hidden_details(str(caught.value), [items["copy"]])
+
+
+def _removed_in_view(path: pathlib.Path) -> lock.ForeseenStores:
+    """A prediction's stores, whose view holds a removal of the run that deletes ``path``."""
+    view = workspace.Foreseen.empty()
+    view.remove([path])
+    return lock.ForeseenStores.apart(None, view=view)
+
+
+def _directory_restored_in_view(path: pathlib.Path) -> lock.ForeseenStores:
+    """A prediction's stores, whose view holds a restore of the run that writes a directory at
+    ``path``, in place of the one standing there."""
+    files = [
+        pivot_types.DirManifestEntry(
+            relpath="data.txt", hash="aaaaaaaaaaaaaaaa", size=1, isexec=False
+        )
+    ]
+    view = workspace.Foreseen.empty()
+    view.restore(
+        path,
+        restore_record.Restored(
+            pivot_types.DirHash(hash="fedcba9876543210", size=1, nfiles=1),
+            listing.DirListing(files=files, empty_dirs=[]),
+        ),
+    )
+    return lock.ForeseenStores.apart(None, view=view)
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        pytest.param(_removed_in_view, id="removed"),
+        pytest.param(_directory_restored_in_view, id="restored"),
+    ],
+)
+def test_a_working_directory_the_view_deletes_fails_as_the_runs_getcwd_does(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    written: Callable[[pathlib.Path], lock.ForeseenStores],
+) -> None:
+    """Where the view removes the working directory, or restores a directory in its place, the
+    run's writes delete the directory its process works in, so the run's check fails as
+    `os.getcwd()` fails there; the check through the view fails the same way."""
+    root = _hidden_project(tmp_path, monkeypatch, {}, "sub")
+    with pytest.raises(FileNotFoundError) as foreseen:
+        admission.refuse_hidden_dependencies(
+            root, (), executor_core.POOL_CHILDREN, written(root.resolve() / "sub")
+        )
+    (root / "sub").rmdir()
+
+    with pytest.raises(FileNotFoundError) as ran:
+        admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN)
+
+    assert (foreseen.value.errno, foreseen.value.strerror, foreseen.value.filename) == (
+        ran.value.errno,
+        ran.value.strerror,
+        ran.value.filename,
+    )
+
+
+def test_a_search_path_entry_resolves_as_the_run_finds_it(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """A worker's search path entry leaves the probes' clean path only where it resolves to the
+    project folder or the working directory as the run finds it: a link to the project folder
+    that the view removes stays on it, as it does once the run removed the link."""
+    root = _hidden_project(tmp_path, monkeypatch, {"random.py": ""})
+    alias = tmp_path / "alias"
+    alias.symlink_to(root, target_is_directory=True)
+    monkeypatch.syspath_prepend(str(alias))
+    probe = mocker.patch.object(admission, "_probe_children", return_value=({}, None))
+    assert (
+        admission.refuse_hidden_dependencies(
+            root, (), executor_core.POOL_CHILDREN, _removed_in_view(alias)
+        )
+        is None
+    )
+    alias.unlink()
+
+    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+
+    foreseen, ran = (call.args[1] for call in probe.call_args_list)
+    assert str(alias) in ran
+    assert foreseen == ran
+
+
+def test_an_extension_module_setuptools_maps_runs_from_a_private_copy(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """A worker's loader module imports ``_xxhash``, which setuptools' editable finder alone
+    maps, in this process and in each probe interpreter, to a directory outside the project
+    where a restore the view records leaves an extension module: a copy of xxhash's own, under
+    its own name, which no entry of a worker's path holds. The probe loads it from a private
+    copy outside the project and the cache, removed once the probes end, its module's file
+    being the restored path, so copy.py is refused alone, with no failed probe. On the disk
+    there is no file: the import fails, and so does the probe."""
+    root = _hidden_project(tmp_path, monkeypatch, {"copy.py": ""})
+    found = importlib.util.find_spec("xxhash._xxhash")
+    assert found is not None and found.origin is not None
+    extension = pathlib.Path(found.origin)
+    restored = tmp_path / "mapped" / extension.name
+    mapping = {"_xxhash": str(restored.parent / "_xxhash")}
+    editable_finders.install_setuptools(monkeypatch, "ext", mapping)
+    startup = tmp_path / "startup"
+    startup.mkdir()
+    (startup / "sitecustomize.py").write_text(
+        editable_finders.setuptools_site(tmp_path / "site-packages", "ext", mapping)
+    )
+    monkeypatch.setenv("PYTHONPATH", str(startup))
+    library = tmp_path / "library"
+    library.mkdir()
+    (library / "ext_user.py").write_text(
+        f"import _xxhash\nif _xxhash.__file__ != {str(restored)!r}:\n    raise SystemExit(5)\n"
+    )
+    monkeypatch.syspath_prepend(str(library))
+    files = tmp_path / "cache" / "files"
+    key = "0123456789abcdef"
+    held = cache.get_cache_path(files, key)
+    held.parent.mkdir(parents=True)
+    shutil.copyfile(extension, held)
+    view = workspace.Foreseen.empty()
+    view.restore(
+        restored,
+        restore_record.Restored(
+            pivot_types.FileHash(hash=key, isexec=False), None, size=held.stat().st_size
+        ),
+    )
+    modules = (*loaders.Text.imports_on_save, "ext_user")
+    item = f"copy.py would replace module 'copy' ({_hidden_description('copy')})"
+    spy = mocker.spy(admission, "_probe_children")
+
+    with pytest.raises(exceptions.HiddenDependencyError) as caught:
+        admission.refuse_hidden_dependencies(
+            root,
+            modules,
+            executor_core.POOL_CHILDREN,
+            lock.ForeseenStores(cache.Published(files), view),
+        )
+
+    assert _probe_reason(spy) is None, _probe_reason(spy)
+    _assert_hidden_details(str(caught.value), [item])
+    context = cast("admission._ProbeContext", spy.call_args.args[4])
+    assert context.mapped == (("_xxhash", str(restored)),)
+    copy = context.payloads[str(restored)]
+    assert copy.startswith("e") and not os.path.lexists(copy[1:])
+    assert not pathlib.Path(copy[1:]).is_relative_to(tmp_path)
+
+    with pytest.raises(exceptions.HiddenDependencyError) as on_disk:
+        admission.refuse_hidden_dependencies(root, modules, executor_core.POOL_CHILDREN)
+
+    reason = _probe_reason(spy)
+    assert reason is not None and "_xxhash" in reason, reason
+    _assert_hidden_details(str(on_disk.value), [item], reason)
+    assert not os.path.lexists(restored)

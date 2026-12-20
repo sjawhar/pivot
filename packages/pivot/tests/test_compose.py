@@ -2211,7 +2211,7 @@ def _helper_execute_compose_stage(
     registered = pipeline.get_stage(stage_name)
     stage_info = executor_core.prepare_worker_info(
         registered,
-        stage_code.stage_code(pipeline, registered, tmp_path, view=workspace.DISK),
+        stage_code.stage_code(pipeline, registered, tmp_path, view=workspace.DISK, published=None),
         overrides={},
         run_id="test_run",
         force=False,

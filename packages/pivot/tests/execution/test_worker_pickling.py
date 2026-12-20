@@ -10351,7 +10351,7 @@ def _helper_submission_info(
     stage_info = pipeline.get_stage("transport/_helper_submission_stage")
     return executor_core.prepare_worker_info(
         stage_info,
-        stage_code.stage_code(pipeline, stage_info, tmp_path, view=workspace.DISK),
+        stage_code.stage_code(pipeline, stage_info, tmp_path, view=workspace.DISK, published=None),
         parameters.ParamsOverrides(),
         "transport-run",
         True,

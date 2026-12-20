@@ -26,7 +26,7 @@ Pivot's fingerprinting system:
 | Same-module helpers | Yes | `getclosurevars()` discovers reference |
 | Globals read only by nested code | Yes | A lambda, a generator expression, a nested function or class body, or an annotation scope (a `type` alias, a generic method's annotations) is a code object of its own. Its globals are the names of its instructions that read a global by name (`LOAD_GLOBAL`, `LOAD_NAME`, `LOAD_FROM_DICT_OR_GLOBALS`), tracked or refused like the function's own globals (`fingerprint._collect_nested_code_globals`). An attribute name (`split` in `w.split()`) or a name the nested code only assigns or deletes is not a read, so a module-level function, stage or value of that name is not reached through it |
 | Module imports | Yes | AST scanning for attribute access |
-| Imports in a function body | Yes, or error | Pivot never executes a body import while defining a pipeline. A user module discovery loaded is walked like a module-level import, and the manifest covers it, its packages and a submodule a `from` import names (`module:<name>` keys). A body import of a user module discovery did not load is refused with `StageDefinitionError` naming the module: import it at module level (or in `pipeline.py`), or move the value into `StageParams`. A prediction locates each such module, and resolves a function's file, through its view of the workspace, so a module file the run restores or removes first counts as the run's fingerprint finds it; for setuptools' editable finder it reads the finder's table and resolves the files it would try through the view. The one exception is a module that Python's own finder does not find through the view and that another import finder checking the disk in its own code maps, where the run restores or removes a file that finder would try ([The skip decision](../concepts/caching.md#the-skip-decision)). See [Imports a Stage Makes While It Runs](#imports-a-stage-makes-while-it-runs) for the worker's check |
+| Imports in a function body | Yes, or error | Pivot never executes a body import while defining a pipeline. A user module discovery loaded is walked like a module-level import, and the manifest covers it, its packages and a submodule a `from` import names (`module:<name>` keys). A body import of a user module discovery did not load is refused with `StageDefinitionError` naming the module: import it at module level (or in `pipeline.py`), or move the value into `StageParams`. A prediction locates each such module, and resolves a function's file, through its view of the workspace, so a module file the run restores or removes first counts as the run's fingerprint finds it; for setuptools' editable finder it reads the finder's table and resolves the files it would try through the view. The one exception is a module that Python's own finder does not find through the view and that an import finder neither Python's nor Pivot's own maps, one that looks for files on the disk in its own code or through Python's own finder that it calls and whose lookup Pivot does not model (any such finder but setuptools' editable finder, and that finder where Pivot does not recognise its table), where the run restores or removes a file that finder would try ([The skip decision](../concepts/caching.md#the-skip-decision)). See [Imports a Stage Makes While It Runs](#imports-a-stage-makes-while-it-runs) for the worker's check |
 | Class definitions | Yes | Full class AST hashed. A class with no source of its own (`collections.namedtuple`, `dataclasses.make_dataclass`, a functional `enum.Enum`, `type(...)`, `pydantic.create_model`; one without `__firstlineno__`) is hashed by its module, name, bases and namespace: fields, members, and the code of the functions it holds (by source when they have one, by code object when `exec` made them, by name when a library defines them), so its hash is the same in every process (`fingerprint._sourceless_class_hash`). The namespace leaves out the empty `__annotations__` dict CPython writes on the first read of `cls.__annotations__`, and the `__slotnames__` list a copy or a pickle of an instance writes where it is the list `copyreg._slotnames` computes from the `__slots__` on the class's MRO and Pivot can compute that list without running code of the class or its metaclass; a non-empty dict or a dict subclass under `__annotations__`, and any other `__slotnames__` value, stay in (a list set there by hand changes which slots a copy or a pickle keeps). Its hash is computed in each process, never cached in `state.lmdb` by its module's file, because what defines it may come from another file (a factory's arguments, a default read from a config module); and reached by a name it is keyed `class:<module>.<name>@<hash>`, because one factory makes many classes with one module and one name (inside a value, `@<identity>`: see below). A pydantic model is hashed by what its author declared: each field's `FieldInfo` (annotation, default, default factory, alias, constraints), its config, the code and settings of its validators, serializers and computed fields, its private attributes and class variables; never by the core schema, validator or serializer pydantic builds, whose reprs hold addresses. No text in the form is rewritten, so a string keeps its content (an address-like `"0xabcdef"` from a settings module included). An `object()` sentinel or a `__slots__` object in an entry is written by its type and its slots, with no address, so a value another module built reaches the hash through its state. The hash never refuses: a value whose state no form reads (a `random.Random`, whose state is in C) is written by its type. The class's walk reads each value of its namespace (`ns:` steps) and refuses each stage that uses the class, naming the class and the entry |
 | Callable members of user classes | Yes | User-defined methods, classmethods, staticmethods, property accessors, cached properties, `functools.partial`/`partialmethod` members, nested user classes, and dataclass default factories are walked like stage helpers. Callable instances and other user-defined descriptors are refused because their state is not reliably fingerprintable. Generated and library members are skipped. A dataclass's own class-level field defaults (a `ClassVar`'s too) are hashed by their form, with no memory address and no repr of user code run: a string, `bytes` or a path by its content (identity-looking text such as `at 0x...`, `Py(0x...)` or `<object at 0x...>` included), an exception by its type, `args`, `__dict__` and value descriptors (`OSError.filename` included), an `object()` sentinel or a `__slots__` object by its type and its slots, an instance of a user class by its attributes and slots, so it is the same in every process and changes with what it holds; a base's defaults are the base's, walked as its own class. A user function or method held in a default or in an instance's state (a callback a `__slots__` object holds) gets a stage helper's walk, so the module values it reads count and refuse as they would; a classmethod is walked as its underlying function. A callback is a node of the stage's walk, so one that reads its enclosing dataclass meets that class's node and stops there. One `__wrapped__` follower handles every callable route, including native caches held in partial arguments, defaults or state. It stops at a by-name mark and refuses identity loops and chains past `sys.getrecursionlimit()` above that boundary, even in unsafe mode: break the loop, shorten the chain or move the value into `StageParams`. A terminating chain inside the limit keeps every Python function's own code and reads; C cache wrappers include the settings exposed by the stdlib `cache_parameters` closure, read without calling it (see the stacked-cache limit below); library helpers are recorded by name. A default whose state no form reads (a `random.Random` or a numpy `Generator`, whose state is in C; a `threading.Lock`) refuses the stage, naming the field: for a field, build the value with `dataclasses.field(default_factory=...)`; a `ClassVar` takes no factory, so create its value in the method that uses it; or move the value into the stage's `StageParams`. A pivot loader in a default reports such a value in its config through its form |
 | StageParams subclasses | Yes | Type hint analysis + full class AST + Pydantic field defaults + `default_factory` functions |
@@ -968,7 +968,8 @@ suspect.
 
 The manifest cache records where each of those modules resolved when the walk ran (`o`, the
 prediction above), and whether each name the walk looked for as a user module located one (`u`,
-the lookup that decides whether a body import is refused or recorded by name), and a hit asks
+the lookup that decides whether a body import is refused or recorded by name, asked once per
+fingerprint pass), and a hit asks
 both again with the reusing walk's own lookups: a project file that takes over a name a library
 held (vendoring `helpers.py` where `helpers` was installed) changes no file the walk read and no
 value it re-reads, so without this the cached manifest of the library would answer for the
@@ -980,8 +981,11 @@ Every workspace read a stage's fingerprint makes goes through the view of its st
 (`fingerprint.stage_fingerprint_scope`): the disk for the run, or a prediction's view of the run's
 earlier writes (`storage.workspace.Foreseen`). That covers resolving a function's file
 (`_portable_path`), locating a module by name, for a body import and for a worker
-(`view_finder.path_spec`, through `import_origin.find_spec`), whether a code object's file name
-names a file (`_is_user_source_file`, `_sourceless_function_form`), the manifest cache's re-checks
+(`view_finder.path_spec`, through `import_origin.find_spec`), whether a file stands at a code
+object's file name, which decides whether its code is user code or a library's
+(`_is_user_source_file`, `_sourceless_function_form`) and whether code no record holds has no
+source file or a source Pivot cannot read (`loaded_source._no_source_file`, which decides the
+`unreadable-source:` mark), the manifest cache's re-checks
 of source digests and of where each by-name module resolves, and the bytes of a source file the
 process did not load (`_source_digest`). Through a prediction's view, a module file or package a
 restore of the run leaves, or a link the restore makes whole, is found, and one a removal deletes
@@ -993,7 +997,19 @@ the memo only where each read answers the same through its view, and computes th
 through the view otherwise (`registry.fingerprint_through`). A value computed through a
 prediction's view never reaches the run or another computation: such a stage scope has a pass
 memo of its own, the manifest cache queues no row from it, the function-hash cache neither reads
-nor queues an AST-hash row, and the registry keeps the disk's fingerprint. Its module lookups
+nor queues an AST-hash row, the memory caches of function hashes and of user-code verdicts
+(`_hash_function_ast_cache`, `_is_user_code_cache`) neither keep nor give a value there (on
+the disk each entry keeps the reads it rests on, which a hit asks as the attempt asks its own
+reads: once per fingerprint pass and again after a write of the run), and the registry keeps
+the disk's fingerprint. The checks an attempt makes again of live code take the workspace
+answers the attempt got (`SourceEvidence.current`), so a fingerprint computed through a view
+is current outside the stage scope too. A fingerprint computed with no pass open is a pass of
+its own, which makes each read once, and once it ends each read is made again with no memo, so
+a write no run notes during it makes it compute again (`until_current`); inside an open pass
+it takes the pass's answers. Inside a pass, a re-check of a memo's reads through the stage
+scope's own view takes the pass's answers too (`SourceEvidence.holds_through`), and
+`api.stage_decisions` decides every stage in one pass, its source check made after it on the
+disk itself. A prediction's module lookups
 leave the import system's caches as they found them: a search path entry where the view touches
 a path the filesystem finder tries for the name (a restore that is, holds, or is reached by a link
 through it, at any depth, or a removal of it) is read through the view alone, and any other by
@@ -1033,7 +1049,15 @@ Limits of the comparison:
 - The prediction reads a package's spec, so a package whose `__init__` changes its `__path__`
   (`pkgutil.extend_path`, or an append) has its submodules predicted in the directories of the
   spec, not of the loaded package. A submodule found elsewhere is then confirmed in a new
-  interpreter, which reads specs too.
+  interpreter, which imports the package as a worker does, its `__init__` run, and searches the
+  `__path__` that import leaves, so an `__init__`'s extension counts there and a later append by
+  the program does not. That interpreter imports from the disk. Where a prediction's view changes
+  such a package, it is given each `__init__` file the run's writes restore or remove as they
+  leave it (`restored_load`, the loader the pool check's probe uses too); and for a package whose
+  `__init__` extended its `__path__`, where those writes write or delete a directory
+  `pkgutil.extend_path` scans, the prediction's worker lookup searches the path that call gives
+  once the writes ran, read through the view (`view_finder.extended_package_path`), and its place
+  is taken. Another change an `__init__` makes from what it reads is not foreseen.
 - A worker of a warm pool keeps the `sys.path` it started with, while the check reads the current
   one; the two differ only when the program changes `sys.path` between runs and loky reuses the
   pool. In the same way, a pipeline object's fingerprints are kept (`ensure_fingerprint`), so
@@ -1048,7 +1072,7 @@ Limits of the comparison:
 - Through a prediction's view, setuptools' editable finder (the class `_EditableFinder` of the
   module `__editable___<distribution>_finder` an editable install generates, on `sys.meta_path`)
   is answered from its table (`MAPPING`), each path it tries read through the view, a mapped
-  package's submodule in the mapped path too (`view_finder.finder_spec`), in the user-module
+  package's submodule in the mapped path too (`view_finder.find_spec`), in the user-module
   lookup and the worker's alike, so a file the run's start or an earlier stage restores, or a
   removal deletes, under a mapped path is found as the run finds it; a table of another form is
   asked as it is. Any other finder of `sys.meta_path` but `PathFinder` is asked as it is:
@@ -1528,13 +1552,19 @@ Fingerprinting uses several `WeakKeyDictionary` caches to avoid repeated expensi
 
 | Cache | What it stores | Why it matters |
 |-------|---------------|----------------|
-| `_hash_function_ast_cache` | AST hash per function | Avoids re-parsing the same function |
+| `_hash_function_ast_cache` | AST hash per function, with the workspace reads it rests on | Avoids re-parsing the same function |
 | `_getclosurevars_cache` | Closure vars per function | `getclosurevars()` costs ~0.5ms per call |
-| `_is_user_code_cache` | Boolean per object | Called 10K+ times, mostly repeats |
+| `_is_user_code_cache` | Boolean per object, with the workspace reads it rests on | Called 10K+ times, mostly repeats |
 | `_get_type_hints_cache` | Type hints per function | `get_type_hints()` is expensive |
 | `_module_attr_cache` | Module attribute usage per function | Avoids re-parsing AST for `module.attr` patterns |
 
-These caches use weak references, so entries are automatically cleaned up when functions are garbage collected. They have no lock. Stages are fingerprinted in the `pivot` process, never in a worker (each worker process has its own memory), on the thread that asks: `pivot status` and `pivot commit` on their main thread, the engine's skip check and watched startup snapshot in anyio worker threads (`anyio.to_thread.run_sync`), a stage that the skip check did not fingerprint (under `--force`, or with no lock yet) on the engine's event loop when it is sent to a worker (`executor.core.prepare_worker_info`), a watch reload in a daemon thread; each of these asks for one stage at a time. An engine that serves RPC (`pivot repro --tui`, `pivot repro --watch --serve`, `pivot run --tui`) is the exception: it fingerprints for an `explain` request on its event loop (`engine.stage_queries.explain`) and for a `commit` request in a worker thread, waiting only for the startup snapshot and a reload (`Engine.wait_for_fingerprints`), so either can fingerprint while a run's skip check, or the other request, fingerprints on another thread, and the two share these caches.
+These caches use weak references, so entries are automatically cleaned up when functions are garbage collected. They have no lock. Stages are fingerprinted in the `pivot` process, never in a worker (each worker process has its own memory), on the thread that asks: `pivot status` and `pivot commit` on their main thread, a run's start on the engine's event loop (`engine.start.plan`), a run's settle on its settle thread (`stage_code.prepare`), the watched startup snapshot in anyio worker threads, a watch reload in a daemon thread. An engine that serves RPC (`pivot repro --tui`, `pivot repro --watch --serve`, `pivot run --tui`) also fingerprints for an `explain` request and for a `commit` request in worker threads, waiting only for the startup snapshot and a reload (`Engine.wait_for_fingerprints`). The settles, the startup snapshot and those requests, which share registry entries, take turns on the engine's lock (`Engine.fingerprinting`). A reload fingerprints the new pipeline's own entries without it, so a request that began before the reload can fingerprint on another thread meanwhile, and both use these caches at once.
+
+The AST-hash and user-code caches are kept and read on the disk only: a hash or verdict computed
+through a prediction's view (whether a file stands at a code object's file name decides both) is
+kept nowhere, and each entry holds the workspace reads its computation made, which a hit asks as
+the fingerprint asks its own reads (once per fingerprint pass, and again after a write of the
+run), so neither carries a value across a view, a restore or a user's edit.
 
 The persistent AST-hash cache (`fp:`) keys each function's or class's hash by its file, the digest
 of the file's content, its qualified name with its definition's first line (`_ast_cache_name`),

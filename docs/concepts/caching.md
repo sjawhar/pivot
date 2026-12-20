@@ -721,6 +721,10 @@ makes no size request, since it downloads the object. For a GCS object stored wi
 a content encoding, that request streams the decoded bytes to count them. Where such
 a link is a `*.pvt` file an ownership check reads, the prediction reads that object's
 bytes from the remote into memory, as the run reads the file its download leaves.
+Where such an object is a zip archive on `sys.path` that a later stage's code is
+looked up in, the prediction's module lookup reads its bytes the same way and
+answers from them in memory as zipimport answers from the restored file, writing
+no file.
 The command keeps the remote's answer to each request it makes: each row's bytes,
 whether the remote holds each object a row names and whether a download can read it,
 each listing's bytes, and each size and byte result, so it sends no request twice.

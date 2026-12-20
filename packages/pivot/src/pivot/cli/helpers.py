@@ -367,15 +367,27 @@ def refuse_as_the_pool_start(pipeline: PipelineLike, walked: WalkResult) -> None
     it starts them, and the run raises that check's refusal
     (``engine.worker_pool.refuse_hidden_dependencies``). The prediction's check reads through
     the walk's view at that point (``WalkResult.pool_start``): the start's writes, each removal
-    before any stage, and the writes of each settle ahead of that stage and its own. A run
+    before any stage, and the writes of each settle ahead of that stage and its own; and a
+    restored file's bytes from the walk's model of the cache (``WalkResult.stores``). A run
     whose every stage is cached starts no worker and makes no such check. A watch session's run
-    fails each such stage with that refusal instead, which a prediction does not show."""
+    fails each such stage with that refusal instead, which a prediction does not show. A check
+    that fails with an ``OSError`` (a working directory the run's writes delete) refuses
+    nothing: the run fails each stage it sends to a worker with that error
+    (``engine.Engine._settle_and_dispatch``), and a prediction shows such a stage by its
+    decision."""
     if walked.pool_start is None:
         return
     from pivot import registry
     from pivot.engine import worker_pool
+    from pivot.storage import lock
 
-    worker_pool.refuse_hidden_dependencies(registry.loader_modules(pipeline), walked.pool_start)
+    try:
+        worker_pool.refuse_hidden_dependencies(
+            registry.loader_modules(pipeline),
+            lock.ForeseenStores(walked.stores.published, walked.pool_start),
+        )
+    except OSError:
+        return
 
 
 def run_removed_instances(

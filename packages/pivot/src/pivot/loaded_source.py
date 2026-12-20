@@ -84,6 +84,7 @@ from pivot import (
     fingerprint,
     gc_guard,
     import_origin,
+    restored_load,
     skip,
     source_compilation,
     source_provenance,
@@ -91,12 +92,13 @@ from pivot import (
     source_types,
     view_finder,
 )
+from pivot import state_dir as state_dir_mod
 from pivot.storage import workspace
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 
-    from pivot import state_dir as state_dir_mod
+    from pivot.storage import cache
 
 logger = logging.getLogger(__name__)
 
@@ -275,11 +277,11 @@ def _authority(
 _warned = set[str]()
 # What a new interpreter started as a worker starts reported for each module name (`_confirm`):
 # its origin and whether that interpreter's startup imported it; by name, the worker's
-# `sys.path`, the working directory and where this process predicts on the disk that a worker
+# `sys.path`, the working directory, where this process predicts on the disk that a worker
 # would import it, so a write that changes that prediction (the run's restore of a module file)
-# confirms again; `prune` forgets them.
+# confirms again, and the changed package files it was given (`_confirm`); `prune` forgets them.
 _confirmed = dict[
-    tuple[str, tuple[str, ...], str, import_origin.Origin | None],
+    tuple[str, tuple[str, ...], str, import_origin.Origin | None, tuple[tuple[str, str], ...]],
     tuple[import_origin.Origin | None, bool],
 ]()
 # The `sys.path` and working directory for which this session already confirmed every suspected
@@ -1402,29 +1404,40 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
     The check is a cheap prediction (`worker_origin`), then, only for a module the prediction
     places elsewhere, a confirmation in a new interpreter started as a worker starts (`_confirm`),
     which sees what `site`, a `sitecustomize` or a `.pth` file imports at startup. It refuses only
-    when that interpreter also places the module elsewhere. The first confirmation of a session
-    (for one `sys.path` and working directory) also confirms every other held module the
-    prediction places elsewhere (`_held_suspects`), so the stages of a session start one
-    interpreter, not one each. A module nothing would find, or whose finder raised, is left
-    alone: the worker's import fails loudly. A module the session imported itself resolved on the
-    worker's `sys.path`; one replaced in `sys.modules` during the session is not the program's any
-    more. The program's `__main__` is never compared: a worker gets its functions by value.
+    when that interpreter also places the module elsewhere. The prediction searches a submodule
+    in its package's spec's directories; that interpreter imports the package as a worker does,
+    so an `__init__` that extends its `__path__` (`pkgutil.extend_path`) counts there. The first
+    confirmation of a session (for one `sys.path` and working directory) also confirms every
+    other held module the prediction places elsewhere (`_held_suspects`), so the stages of a
+    session start one interpreter, not one each. A module nothing would find, or whose finder
+    raised, is left alone: the worker's import fails loudly. A module the session imported
+    itself resolved on the worker's `sys.path`; one replaced in `sys.modules` during the session
+    is not the program's any more. The program's `__main__` is never compared: a worker gets its
+    functions by value.
 
     The prediction looks where the stage being fingerprinted reads the workspace
-    (`fingerprint.scope_view`). Every suspect goes to the confirming interpreter, which reads the
-    disk. Where a prediction's view places a module elsewhere than the disk does (a module file
-    a restore of the run's earlier writes leaves, or one they remove), the view's place is taken
-    as the worker's answer, unless that interpreter's startup imported the module: a worker's
-    startup imports it too, whatever the run's writes leave on its `sys.path`. A held namespace
-    package whose portions those writes touch has the portions the run computes again after them
+    (`fingerprint.scope_view`, with the cache its downloads leave, `fingerprint.scope_published`).
+    Every suspect goes to the confirming interpreter, which reads the disk. Where a prediction's
+    view places a module elsewhere than the disk does (a module file a restore of the run's
+    earlier writes leaves, or one they remove), the view's place is taken as the worker's answer,
+    unless that interpreter's startup imported the module: a worker's startup imports it too,
+    whatever the run's writes leave on its `sys.path`. Where those writes change a package above
+    the module (`_changed_packages`), that interpreter's import from the disk does not decide: an
+    `__init__` file they restore or remove is given to it as they leave it (`restored_load`), and
+    for a package whose `__init__` extended its `__path__`, where they write or delete a directory
+    `pkgutil.extend_path` scans, the prediction's own lookup reads that call's rule through the
+    view (`find_worker_spec`), and its place is taken. A held namespace package whose portions
+    those writes touch has the portions the run computes again after them
     (`view_finder.held_origin`).
     """
     held_modules = _held
     by_value = cloudpickle.list_registry_pickle_by_value()
     view = fingerprint.scope_view()
+    published = fingerprint.scope_published()
     suspects = dict[str, import_origin.Origin]()
     for name in sorted(fingerprint.by_name_modules(manifest, outputs)):
-        if (held := _suspect_origin(name, held_modules, by_value, worker_origin, view)) is not None:
+        held = _suspect_origin(name, held_modules, by_value, worker_origin, view, published)
+        if held is not None:
             suspects[name] = held
     if not suspects:
         return
@@ -1433,22 +1446,27 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
         for name in suspects
         if (predicted := worker_origin(name)) != _disk_origin(name)
     }
+    changed = dict[str, str]()
+    if view is not workspace.DISK:
+        for name in suspects:
+            changed.update(_changed_packages(name, view, published))
     to_confirm = list(suspects)
     session_key = (tuple(sys.path), os.getcwd())
     if session_key not in _confirmed_held:
         _confirmed_held.add(session_key)
         to_confirm = sorted({*_held_suspects(held_modules, by_value), *to_confirm})
-    confirmed, failure = _confirm(to_confirm)
+    confirmed, failure = _confirm(to_confirm, changed)
     problems = list[str]()
     for name, held in suspects.items():
         if failure is not None:
-            worker = worker_origin(name)
+            worker = foreseen[name] if name in foreseen else worker_origin(name)
+            if worker is None or worker == held:
+                continue
         else:
             origin, at_start = confirmed[name]
             worker = foreseen[name] if name in foreseen and not at_start else origin
             if worker is None or worker[0] == "unknown" or worker == held:
                 continue
-        assert worker is not None
         problems.append(
             f"module '{name}' is {import_origin.describe(held)} in this process, but a worker "
             + f"would import {import_origin.describe(worker)}"
@@ -1468,17 +1486,18 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
     )
 
 
-def _suspect_origin(
+def _suspect_origin(  # noqa: PLR0913 - where the run reads the workspace beside the module
     name: str,
     held_modules: Mapping[str, types.ModuleType],
     by_value: set[str],
     origin_of: Callable[[str], import_origin.Origin | None],
     view: state_dir_mod.View,
+    published: cache.Published | None,
 ) -> import_origin.Origin | None:
     """The origin of held module `name`, as the run reads it where `view` reads the workspace
-    (`view_finder.held_origin`), when the prediction `origin_of` places the module a worker
-    imports elsewhere; None when the module is not compared, or a worker would import the same
-    one."""
+    (`view_finder.held_origin`, with `published`), when the prediction `origin_of` places the
+    module a worker imports elsewhere; None when the module is not compared, or a worker would
+    import the same one."""
     module = sys.modules.get(name)
     if (
         name == "__main__"
@@ -1487,8 +1506,45 @@ def _suspect_origin(
         or pickled_by_value(name, by_value)
     ):
         return None
-    held = view_finder.held_origin(module, view)
+    held = view_finder.held_origin(module, view, published)
     return None if origin_of(name) in (None, held) else held
+
+
+def _changed_packages(
+    name: str, view: state_dir_mod.View, published: cache.Published | None
+) -> dict[str, str]:
+    """What the writes `view` records change of each package above module `name` that this
+    process holds from an `__init__` (its `__path__` a list), which a worker's import of `name`
+    runs, in each directory of that package's name under an entry of the worker's `sys.path`:
+    the payload (`restored_load`) of each `__init__` file a restore leaves there, or of each such
+    file or directory on the disk that is gone once they ran. None names a file or directory
+    that neither the disk nor the restores hold."""
+    payloads = dict[str, str]()
+    parts = name.split(".")
+    entries = worker_path()
+    for index in range(1, len(parts)):
+        module = sys.modules.get(".".join(parts[:index]))
+        if not isinstance(getattr(module, "__path__", None), list | tuple):
+            continue
+        for entry in entries:
+            directory = pathlib.Path(os.getcwd(), entry, *parts[:index])
+            if view.removed(directory):
+                if os.path.isdir(directory):
+                    payloads[str(directory)] = restored_load.REMOVED
+                continue
+            for suffix in importlib.machinery.all_suffixes():
+                init = directory / f"__init__{suffix}"
+                restored = view.restored(init)
+                if restored is not None and restored.file() is not None:
+                    data = (
+                        None
+                        if published is None
+                        else view_finder.restored_bytes(restored, published)
+                    )
+                    payloads[str(init)] = restored_load.payload(data)
+                elif (view.removed(init) or restored is not None) and os.path.isfile(init):
+                    payloads[str(init)] = restored_load.REMOVED
+    return payloads
 
 
 def _held_suspects(
@@ -1508,14 +1564,14 @@ def _held_suspects(
         try:
             if (
                 top in held_modules
-                and _suspect_origin(top, held_modules, by_value, _disk_origin, workspace.DISK)
+                and _suspect_origin(top, held_modules, by_value, _disk_origin, workspace.DISK, None)
                 is None
             ):
                 continue
             for name in names:
                 if (
                     held := _suspect_origin(
-                        name, held_modules, by_value, _disk_origin, workspace.DISK
+                        name, held_modules, by_value, _disk_origin, workspace.DISK, None
                     )
                 ) is not None:
                     suspects[name] = held
@@ -1562,62 +1618,76 @@ def worker_spec(name: str) -> WorkerSpec:
 
 def _disk_origin(name: str) -> import_origin.Origin | None:
     """Where a worker would import module `name` from on the disk itself (`find_worker_spec`)."""
-    return find_worker_spec(name, workspace.DISK).origin
+    return find_worker_spec(name, workspace.DISK, None).origin
 
 
-def find_worker_spec(name: str, view: state_dir_mod.View) -> WorkerSpec:
+def find_worker_spec(
+    name: str, view: state_dir_mod.View, published: cache.Published | None
+) -> WorkerSpec:
     """What a worker would import for module `name` and from which file, predicted in this
-    process without importing it (`import_origin.find_spec` on `worker_path()`), its
-    filesystem finder and each other finder of `sys.meta_path` reading the workspace where
-    `view` reads it (`view_finder.path_spec`, `view_finder.finder_spec`), and a file's origin
-    resolved there (`View.resolve`)."""
+    process without importing it (`import_origin.find_spec` on `worker_path()`), every finder
+    reading the workspace where `view` reads it, an archive a download publishes read from
+    `published` (`view_finder.find_spec`), and a file's origin resolved there
+    (`state_dir.resolver`). Each package is searched in its spec's directories; through a
+    prediction's view, a held package whose `__init__` extended its `__path__` is searched in
+    the path `pkgutil.extend_path` gives a worker once the run's writes ran, where they change a
+    directory that call scans (`view_finder.extended_package_path`)."""
+    path = worker_path()
+    package_path = (
+        import_origin.spec_path
+        if view is workspace.DISK
+        else view_finder.extended_package_path(path, view, published)
+    )
     try:
-        spec = import_origin.find_spec(
-            name,
-            worker_path(),
-            path_finder=functools.partial(view_finder.path_spec, view=view),
-            ask=functools.partial(view_finder.finder_spec, view=view),
-        )
+        spec = view_finder.find_spec(name, path, view, published, package_path=package_path)
     except Exception as exc:  # noqa: BLE001 - a finder's error leaves the origin unknown
         depth_bound.reached_if(exc)
         return WorkerSpec(("unknown", f"{type(exc).__name__}: {exc}"), None)
     if spec is None:
         return WorkerSpec(None, None)
     return WorkerSpec(
-        import_origin.of_spec(spec, realpath=lambda path: str(view.resolve(pathlib.Path(path)))),
+        import_origin.of_spec(spec, realpath=state_dir_mod.resolver(view)),
         import_origin.file_of_spec(spec),
     )
 
 
 # A new interpreter started as a loky worker starts (`python -m loky.backend.popen_loky_posix`,
 # with this process's environment and working directory): it imports what that module imports
-# before `prepare()` gives it the worker's `sys.path`, then reports from `import_origin`, loaded
-# by its file so that nothing of pivot's is imported. The report goes to the file descriptor in
-# `sys.argv[2]`, since `site`, a `sitecustomize` or a `.pth` file may write to stdout.
+# before `prepare()` gives it the worker's `sys.path`, then reports from `import_origin`, which
+# reads changed files through `restored_load`, each loaded by its file so that nothing of pivot's
+# is imported. The report goes to the file descriptor in `sys.argv[2]`, since `site`, a
+# `sitecustomize` or a `.pth` file may write to stdout.
 _CONFIRM_PROGRAM = """\
 import sys
 import argparse, loky.backend.popen_loky_posix
 import importlib.util
-spec = importlib.util.spec_from_file_location("_pivot_import_origin", sys.argv[1])
-module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(module)
-module.report_worker_origins(int(sys.argv[2]))
+
+def loaded(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+origins = loaded("_pivot_import_origin", sys.argv[1])
+origins.report_worker_origins(int(sys.argv[2]), loaded("_pivot_restored_load", sys.argv[3]))
 """
 _CONFIRM_TIMEOUT_S = 120
 
 
 def _confirm(
-    names: list[str],
+    names: list[str], changed: Mapping[str, str]
 ) -> tuple[dict[str, tuple[import_origin.Origin | None, bool]], str | None]:
     """What an interpreter started as a worker starts reports for each of `names`
-    (`import_origin.report_worker_origins`): its origin and whether that interpreter's startup
-    imported it; and None, or no reports and why it could not run. A report is kept with where
-    this process predicts on the disk that a worker would import the module (`_disk_origin`),
-    and asked again once that prediction changes."""
+    (`import_origin.report_worker_origins`), each file of a package `__init__` the run's earlier
+    writes change read from `changed` (`restored_load`, by file): its origin and whether that
+    interpreter's startup imported it; and None, or no reports and why it could not run. A
+    report is kept with where this process predicts on the disk that a worker would import the
+    module (`_disk_origin`) and with `changed`, and asked again once either changes."""
     path = worker_path()
     cwd = os.getcwd()
     reports = dict[str, tuple[import_origin.Origin | None, bool]]()
-    keys = {name: (name, tuple(path), cwd, _disk_origin(name)) for name in names}
+    given = tuple(sorted(changed.items()))
+    keys = {name: (name, tuple(path), cwd, _disk_origin(name), given) for name in names}
     missing = list[str]()
     for name in names:
         if keys[name] in _confirmed:
@@ -1626,7 +1696,7 @@ def _confirm(
             missing.append(name)
     if not missing:
         return reports, None
-    payload = "\0".join([str(len(missing)), *missing, *path])
+    payload = "\0".join([str(len(missing)), *missing, *restored_load.fields(changed), *path])
     with tempfile.TemporaryFile() as report:
         try:
             proc = subprocess.run(
@@ -1636,6 +1706,7 @@ def _confirm(
                     _CONFIRM_PROGRAM,
                     import_origin.__file__,
                     str(report.fileno()),
+                    restored_load.__file__,
                 ],
                 input=os.fsencode(payload),
                 stdout=subprocess.DEVNULL,
@@ -2358,6 +2429,11 @@ def _no_source_file(
     *,
     origin: OriginRead | None = None,
 ) -> bool:
+    """Whether `request`'s code has no file and no module: nothing stands at its file name where
+    the stage reads the workspace (`fingerprint.located`, so a prediction reads a file the run's
+    restore leaves, as the run does after it), and no recorded or resident module names it. The
+    read comes first: inside a pass it is a memo hit, far cheaper than the search of every
+    resident module `_has_module_origin` makes."""
     if request.namespace is None:
         return False
     if origin is None:
@@ -2365,13 +2441,7 @@ def _no_source_file(
     if isinstance(origin, UnknownOrigin):
         return False
     filename = request.code.co_filename
-    try:
-        os.stat(filename)
-    except (FileNotFoundError, NotADirectoryError):
-        pass
-    except (OSError, ValueError):
-        return False
-    else:
+    if fingerprint.located(("stands", filename)):
         return False
     return not _has_module_origin(filename, state, modules)
 

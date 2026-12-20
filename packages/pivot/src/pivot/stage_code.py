@@ -11,6 +11,7 @@ import pathlib
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from pivot import code_files, exceptions, fingerprint, loaded_source, registry, skip, types
+from pivot import state_dir as state_dir_mod
 from pivot.storage import workspace
 
 if TYPE_CHECKING:
@@ -18,7 +19,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
     from pivot import parameters, source_provenance
-    from pivot import state_dir as state_dir_mod
+    from pivot.storage import cache
 
 
 class StageCode(NamedTuple):
@@ -51,6 +52,7 @@ def stage_code(
     project_root: pathlib.Path,
     *,
     view: state_dir_mod.View,
+    published: cache.Published | None,
 ) -> StageCode:
     """The fingerprint of the stage ``info`` registers (``_fingerprint``), from ``pipeline`` and
     the loaded-source records of its load: the one function the run's settle, the prediction walk
@@ -58,9 +60,10 @@ def stage_code(
     (``unsafe_fingerprint``, ``read_submodules``) is read at once, so the worker gets what this
     fingerprint set, whatever a later one sets there. The source check finds the stage's module
     through ``view`` (``source_marked_fingerprint``), as are files an earlier restore of the run
-    writes (``View.restored``)."""
+    writes (``View.restored``); a module lookup through it reads an archive a download of the
+    run publishes from ``published``, the cache as those downloads leave it (None on the disk)."""
 
-    fingerprinted = _fingerprint(pipeline, info, project_root, view)
+    fingerprinted = _fingerprint(pipeline, info, project_root, view, published)
     manifest = fingerprinted.manifest
     declared = code_files.declared_files(info, project_root)
     token, sources = loaded_source.stage_records(manifest, fingerprinted.records)
@@ -101,6 +104,7 @@ def _fingerprint(
     info: registry.RegistryStageInfo,
     project_root: pathlib.Path,
     view: state_dir_mod.View,
+    published: cache.Published | None,
 ) -> _Fingerprint:
     """The fingerprint of the stage ``info`` registers: the registry's, the disk's
     (``ensure_fingerprint``), where it holds each code file's entry that a fingerprint computed
@@ -125,14 +129,15 @@ def _fingerprint(
         try:
             cached = pipeline.ensure_fingerprint(info["name"])
         except exceptions.PivotError:
-            if not info["no_fingerprint"] and fingerprint.located_hold(failed, view):
+            if not info["no_fingerprint"] and fingerprint.located_hold(failed, view, published):
                 raise
         else:
             if code_files.current(info, project_root, view, _cached(info, cached)) and (
-                "source_evidence" not in info or info["source_evidence"].holds_through(view)
+                "source_evidence" not in info
+                or info["source_evidence"].holds_through(view, published)
             ):
                 return _registered(info, cached)
-    return _computed(*registry.fingerprint_through(info, view))
+    return _computed(*registry.fingerprint_through(info, view, published))
 
 
 def _cached(info: registry.RegistryStageInfo, cached: dict[str, str]) -> code_files.Cached:
@@ -187,7 +192,7 @@ def used_modules(
             for key, value in manifest.items()
             if key.startswith(("dep:", "out:", "owner:"))
         }
-        resolve = code_files.resolver(view)
+        resolve = state_dir_mod.resolver(view)
         skip.mark_unreadable_source(
             loaders, loaded_source.modules_without_one_run(files, resolve=resolve)
         )
@@ -252,12 +257,13 @@ def prepare(
     overrides: parameters.ParamsOverrides | None,
     project_root: pathlib.Path,
     view: state_dir_mod.View,
+    published: cache.Published | None,
 ) -> Prepared:
     """The stage ``info`` registers, built from that registry entry, its code (``stage_code``,
-    reading through ``view``) and ``overrides``, decided on that code's
+    reading through ``view``, with ``published``) and ``overrides``, decided on that code's
     fingerprint and unsafe flag, the ones its worker gets: on the uncached path
     (``registry.fingerprint_through``) they are not the entry's."""
-    code = stage_code(pipeline, info, project_root, view=view)
+    code = stage_code(pipeline, info, project_root, view=view, published=published)
     stage = skip.DecisionStage.of(
         info,
         fingerprint=code.effective,
@@ -279,13 +285,15 @@ def prepare_held(  # noqa: PLR0913 - the lock and the stop flag beside the stage
     overrides: parameters.ParamsOverrides | None,
     project_root: pathlib.Path,
     view: state_dir_mod.View,
+    published: cache.Published | None,
     stop: threading.Event | None = None,
 ) -> Prepared:
     """``prepare``, holding ``fingerprinting`` where given (``engine.Engine.fingerprinting``): how
     the run's settle, the prediction walk and ``pivot commit`` prepare a stage, the walk's
-    through its view, the others' through the disk (``view``). With ``stop``, the run's, a wait
-    for the lock ends with ``exceptions.RunStopped`` once it is set, as a settle's waits for an
-    artifact lock and the naming lock end; a free lock is taken while it is set."""
+    through its view and its model of the cache its downloads leave, the others' through the
+    disk (``view``, ``published``). With ``stop``, the run's, a wait for the lock ends with
+    ``exceptions.RunStopped`` once it is set, as a settle's waits for an artifact lock and the
+    naming lock end; a free lock is taken while it is set."""
     held = functools.partial(
         prepare,
         pipeline,
@@ -293,6 +301,7 @@ def prepare_held(  # noqa: PLR0913 - the lock and the stop flag beside the stage
         overrides=overrides,
         project_root=project_root,
         view=view,
+        published=published,
     )
     if fingerprinting is None:
         return held()
