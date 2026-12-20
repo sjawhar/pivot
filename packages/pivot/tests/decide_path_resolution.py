@@ -66,6 +66,10 @@ _VIEW_CLASSES = ((VIEW_MODULE, "Foreseen"), (VIEW_MODULE, "Disk"), ("state_dir.p
 FORESIGHT_TYPES = frozenset({"Foreseen", "ForeseenRestores", "ForeseenStores"})
 """The types of a foresight, which a caller that makes the writes gives as None."""
 
+CARRIER_TYPES = frozenset({"ForeseenStores"})
+"""The foresight its holder reads the workspace through (``lock.view_of``: its view, the disk
+where it is None), which a read given it is given the view by."""
+
 RUN_TYPES = frozenset({"RunWrites"})
 """The type of the run's writes, which a prediction gives as None."""
 
@@ -169,8 +173,9 @@ class Scope(NamedTuple):
     branch of a write switch, or, for the reads, in a function no prediction calls), what the
     imports there bind, the names bound there to an instance of a class, with the class; and, for
     the reads, the names a function around it takes as a parameter, those bound to a regex match,
-    those bound to None alone, and those its module binds at its top to an expression that holds
-    the disk."""
+    those bound to None alone, those its module binds at its top to an expression that holds
+    the disk, and the parameters that hold a foresight a read is given the view by
+    (``CARRIER_TYPES``)."""
 
     qualname: str
     in_function: bool
@@ -184,6 +189,7 @@ class Scope(NamedTuple):
     matches: frozenset[str]
     nones: frozenset[str]
     disk_names: frozenset[str]
+    carriers: frozenset[str]
 
 
 def module_scope(imports: Imports) -> Scope:
@@ -197,6 +203,7 @@ def module_scope(imports: Imports) -> Scope:
         False,
         imports,
         {},
+        frozenset(),
         frozenset(),
         frozenset(),
         frozenset(),

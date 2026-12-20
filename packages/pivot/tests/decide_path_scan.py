@@ -387,6 +387,32 @@ def _is_module_read(receiver: ast.expr | None, name: str) -> bool:
     return functions is None or name in functions
 
 
+def _carrier_defaults(function: Function) -> list[tuple[str, ast.expr]]:
+    """Each parameter of ``function`` that holds a foresight its holder reads the workspace
+    through (``CARRIER_TYPES``) with a None default, with that default: a call that leaves it
+    out reads the disk (``lock.view_of(None)``), as one that leaves out a ``view=DISK`` does."""
+    arguments = function.args
+    positional = [*arguments.posonlyargs, *arguments.args]
+    pairs = [
+        *zip(
+            positional[len(positional) - len(arguments.defaults) :], arguments.defaults, strict=True
+        ),
+        *(
+            (parameter, default)
+            for parameter, default in zip(arguments.kwonlyargs, arguments.kw_defaults, strict=True)
+            if default is not None
+        ),
+    ]
+    return [
+        (parameter.arg, default)
+        for parameter, default in pairs
+        if decide_path_resolution.is_none(default)
+        and decide_path_resolution.is_type(
+            parameter.annotation, decide_path_resolution.CARRIER_TYPES
+        )
+    ]
+
+
 def _names_a_read(node: ast.expr, names: frozenset[str]) -> bool:
     """Whether ``node`` names a read without calling it (``os.path.realpath``,
     ``PathFinder.find_spec``, ``inspect.getsourcefile``)."""
@@ -539,7 +565,8 @@ class _ReadScan:
     def enter(self, function: Function, qualname: str, scope: Scope) -> Scope:
         """The scope of ``function``'s body: the run's where the scope around is, or where no
         prediction calls it (``ReadContext.run_alone``); each default of a parameter that names
-        a read is a read of the function outside the run's."""
+        a read, and each None default of a foresight its holder reads through, which is the disk
+        (``_carrier_defaults``), is a read of the function outside the run's."""
         self.reads.functions[qualname] = function
         nodes = tuple(decide_path_resolution.own_nodes(function))
         inner = decide_path_resolution.function_scope(
@@ -559,6 +586,9 @@ class _ReadScan:
             decide_path_resolution.Call(default.lineno, ast.unparse(default))
             for default in decide_path_resolution.defaults(function)
             if _names_a_read(default, self.context.names)
+        ] + [
+            decide_path_resolution.Call(default.lineno, f"{name}=None", disk=True)
+            for name, default in _carrier_defaults(function)
         ]
         if named and not inner.run:
             self.reads.raw.setdefault(qualname, []).extend(named)
@@ -567,6 +597,14 @@ class _ReadScan:
             matches=_bound_matches(function, inner, self.resolution, nodes),
             nones=_bound_nones(function, scope.nones, nodes),
             disk_names=scope.disk_names - taken,
+            carriers=(scope.carriers - taken)
+            | {
+                parameter.arg
+                for parameter in decide_path_resolution.parameters(function)
+                if decide_path_resolution.is_type(
+                    parameter.annotation, decide_path_resolution.CARRIER_TYPES
+                )
+            },
         )
 
     def visit(self, node: ast.AST, scope: Scope) -> bool:
@@ -654,8 +692,10 @@ class _ReadScan:
         return found.key if readers is None or found.key in readers else None
 
     def _gives_view(self, value: ast.expr, scope: Scope) -> bool:
-        """Whether ``value``, given to a read, gives it the view: a view, or a callable made
-        around one (``functools.partial`` given it, a ``lambda`` whose body uses it)."""
+        """Whether ``value``, given to a read, gives it the view: a view, a foresight its holder
+        reads through (``Scope.carriers``; a None in it comes from a caller's None or a None
+        default, each a read of the disk where it is given), or a callable made around one
+        (``functools.partial`` given it, a ``lambda`` whose body uses it)."""
         match value:
             case ast.Call(func=func, args=args, keywords=keywords) if (
                 decide_path_resolution.decorator_name(func) == "partial"
@@ -666,7 +706,8 @@ class _ReadScan:
             case _:
                 given = [value]
         return any(
-            decide_path_resolution.is_view(node, scope, self.resolution, disk=self.context.disk)
+            (isinstance(node, ast.Name) and node.id in scope.carriers)
+            or decide_path_resolution.is_view(node, scope, self.resolution, disk=self.context.disk)
             for node in given
         )
 
