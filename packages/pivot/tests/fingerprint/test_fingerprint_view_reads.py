@@ -5,9 +5,11 @@ earlier writes. A module a body import names is located through it (`view_finder
 (`fingerprint._portable_path`), and each such read is kept with its answer
 (`SourceEvidence.located`), so a memo of the fingerprint asks it again on the disk once the run's
 writes ran (`SourceEvidence.reusable`) or through a prediction's view (`holds_through`); an
-answer read through a prediction's view reaches no other stage's computation, no manifest-cache
-or AST-hash row and no cache of the import system; and the run's pass memo of a read gives way to
-the run's own later write (`run_writes.disk_written`)."""
+answer read through a prediction's view reaches no computation on the disk, no manifest-cache or
+AST-hash row and no cache of the import system, and later reads through the same view take it
+while the view, the run's writes and the walk's cache model stay as they were
+(`workspace.Foreseen.answers`); and the run's pass memo of a read gives way to the run's own later
+write (`run_writes.disk_written`)."""
 
 import ast
 import functools
@@ -15,6 +17,7 @@ import importlib
 import importlib.abc
 import importlib.machinery
 import importlib.util
+import inspect
 import io
 import marshal
 import os
@@ -25,7 +28,7 @@ import sys
 import time
 import zipfile
 import zipimport
-from typing import TYPE_CHECKING, cast, override
+from typing import TYPE_CHECKING, Literal, cast, override
 
 import click.testing
 import pytest
@@ -63,7 +66,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from types import ModuleType
 
-    from pivot import compose
+    from pivot import compose, state_dir
 
 _MODULE = "view_read_mod"
 _FILE = restore_record.Restored(
@@ -244,6 +247,155 @@ def test_an_answer_read_through_a_view_stays_in_its_stage_computation(
             again = fingerprint._portable_path(str(link), root)
 
     assert (first, foreseen, again) == ("lib/helpers.py", "data/x/helpers.py", "lib/helpers.py")
+
+
+def _helper_view_paths(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    """A file and a directory on the disk, under the resolved `tmp_path`."""
+    root = tmp_path.resolve()
+    (root / "kept.txt").write_text("kept\n")
+    (root / "d").mkdir()
+    return root / "kept.txt", root / "d"
+
+
+# Each mutator of a prediction's view, applied with a change: a new write bit, a removal, a
+# restore, a time set, a changed hash, and a stage's effects.
+_VIEW_MUTATORS: dict[str, "Callable[[workspace.Foreseen, pathlib.Path, pathlib.Path], None]"] = {
+    "add_bits": lambda view, _file, directory: view.add_bits([directory]),
+    "apply": lambda view, file, _directory: view.apply(
+        workspace.Effects([view.removal(file)], set[pathlib.Path]())
+    ),
+    "keep_write_bit": lambda view, _file, directory: view.keep_write_bit(directory),
+    "record_changed": lambda view, file, _directory: view.record_changed(
+        os.stat(file), "fedcba9876543210"
+    ),
+    "remove": lambda view, file, _directory: view.remove([file]),
+    "restore": lambda view, _file, directory: view.restore(directory / "restored.py", _FILE),
+    "set_times": lambda view, file, _directory: view.set_times(view.time_set(file)),
+}
+
+
+def _helper_counted_stands(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Each file a `stands` read asks about, in order, once the read is asked."""
+    asked = list[str]()
+    real = fingerprint._stands
+
+    def counting(file: str, view: "state_dir.View") -> bool:
+        asked.append(file)
+        return real(file, view)
+
+    monkeypatch.setattr(fingerprint, "_stands", counting)
+    return asked
+
+
+def test_every_public_method_of_a_view_is_read_only_or_a_tested_mutator() -> None:
+    """A method added to a prediction's view is marked as changing no answer
+    (`Foreseen.READ_ONLY`) or applied below as a mutator, which must drop the answers the view
+    keeps, so no change of the view can leave an old answer standing."""
+    public = {
+        name
+        for name, member in inspect.getmembers(workspace.Foreseen)
+        if not name.startswith("_") and callable(member)
+    }
+
+    assert not workspace.Foreseen.READ_ONLY & _VIEW_MUTATORS.keys()
+    assert public == workspace.Foreseen.READ_ONLY | _VIEW_MUTATORS.keys()
+
+
+@pytest.mark.parametrize("mutator", sorted(_VIEW_MUTATORS))
+def test_each_change_of_a_view_makes_its_next_read_ask_again(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mutator: str
+) -> None:
+    """A read through a prediction's view is asked once while the view stays as it was, and once
+    more after any change of the view, whatever the change touches."""
+    file, directory = _helper_view_paths(tmp_path)
+    asked = _helper_counted_stands(monkeypatch)
+    view = workspace.Foreseen.empty()
+    foresee = _helper_foresee(view)
+    read = ("stands", str(file))
+
+    assert fingerprint._answer(read, foresee) is True
+    assert fingerprint._answer(read, foresee) is True
+    assert asked == [str(file)]
+    _VIEW_MUTATORS[mutator](view, file, directory)
+    fingerprint._answer(read, foresee)
+
+    assert asked == [str(file), str(file)]
+
+
+@pytest.mark.parametrize("change", ["run write", "cache model row", "cache model index"])
+def test_a_run_write_or_a_change_of_the_cache_model_makes_a_view_read_ask_again(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """A view's answers rest on the disk and on the walk's model of the cache too: a write of the
+    run (`run_writes.disk_written`) and each addition to the model make the next read ask again."""
+    file, _directory = _helper_view_paths(tmp_path)
+    asked = _helper_counted_stands(monkeypatch)
+    foresee = _helper_foresee(workspace.Foreseen.empty())
+    read = ("stands", str(file))
+    fingerprint._answer(read, foresee)
+
+    match change:
+        case "run write":
+            run_writes.disk_written()
+        case "cache model row":
+            foresee.published.add_row(["0123456789abcdef"], {})
+        case _:
+            foresee.published.add_index(
+                {"name": "origin", "url": "s3://bucket", "hashes": ["0123456789abcdef"]}
+            )
+    fingerprint._answer(read, foresee)
+
+    assert asked == [str(file), str(file)]
+
+
+@pytest.mark.parametrize("mutator", sorted(_VIEW_MUTATORS))
+def test_a_view_answers_as_a_read_made_now_after_each_change_of_a_trial_of_it(
+    tmp_path: pathlib.Path, mutator: str
+) -> None:
+    """A trial of a view shares its record of writes (`Foreseen.trial`): whatever a mutator applied
+    to the trial changes, the view's kept answers give way to it, and the view answers as a read
+    made now does."""
+    file, directory = _helper_view_paths(tmp_path)
+    view = workspace.Foreseen.empty()
+    foresee = _helper_foresee(view)
+    reads: list[tuple[Literal["stands", "file"], str]] = [
+        ("stands", str(file)),
+        ("file", str(file)),
+        ("stands", str(directory / "restored.py")),
+    ]
+    for read in reads:
+        fingerprint._answer(read, foresee)
+
+    _VIEW_MUTATORS[mutator](view.trial(), file, directory)
+
+    assert [fingerprint._answer(read, foresee) for read in reads] == [
+        fingerprint._ask(read, foresee, None) for read in reads
+    ]
+
+
+def test_a_module_lookup_a_view_keeps_gives_its_import_facts_again(search: pathlib.Path) -> None:
+    """A worker's module lookup that a later read through the same view takes gives that read the
+    import facts its ask observed, so each stage that takes it records them as its own."""
+    (search / f"{_MODULE}.py").write_text("VALUE = 1\n")
+    importlib.invalidate_caches()
+    foresee = _helper_foresee(workspace.Foreseen.empty())
+    first = list[tuple[str, str, object]]()
+    again = list[tuple[str, str, object]]()
+
+    asked = fingerprint._answer(
+        ("worker", _MODULE),
+        foresee,
+        observe=lambda op, path, found: first.append((op, path, found)),
+    )
+    kept = fingerprint._answer(
+        ("worker", _MODULE),
+        foresee,
+        observe=lambda op, path, found: again.append((op, path, found)),
+    )
+
+    assert kept == asked
+    assert first
+    assert again == first
 
 
 def test_a_fingerprint_memo_asks_its_workspace_reads_again(link: pathlib.Path) -> None:

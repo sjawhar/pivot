@@ -17,6 +17,8 @@ import fcntl
 import functools
 import gc
 import importlib
+import importlib.abc
+import importlib.machinery
 import importlib.util
 import io
 import json
@@ -2080,8 +2082,36 @@ def test_stage_runs_unprotected_when_joblib_is_not_installed(
 ) -> None:
     """joblib is a dev dependency only (packages/pivot/pyproject.toml), so users may lack it."""
     monkeypatch.setitem(sys.modules, "joblib", None)
+    monkeypatch.setattr(worker, "_joblib_absent", False)
 
     assert worker._execute_with_joblib_protection(_add, {"a": 2, "b": 3}) == 5
+
+
+def test_a_process_that_found_joblib_absent_does_not_look_it_up_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once a worker finds joblib absent, later stages run unprotected without asking the import
+    system for it: each publication clears that system's caches, so the ask would list every
+    search-path directory again before each stage."""
+    asked = list[str]()
+
+    class _Absent(importlib.abc.MetaPathFinder):
+        @override
+        def find_spec(
+            self, fullname: str, path: object = None, target: object = None
+        ) -> importlib.machinery.ModuleSpec | None:
+            if fullname == "joblib":
+                asked.append(fullname)
+                raise ModuleNotFoundError(name=fullname)
+            return None
+
+    monkeypatch.delitem(sys.modules, "joblib", raising=False)
+    monkeypatch.setattr(sys, "meta_path", [_Absent(), *sys.meta_path])
+    monkeypatch.setattr(worker, "_joblib_absent", False)
+
+    assert worker._execute_with_joblib_protection(_add, {"a": 2, "b": 3}) == 5
+    assert worker._execute_with_joblib_protection(_add, {"a": 4, "b": 5}) == 9
+    assert asked == ["joblib"]
 
 
 _DISABLED_JOBLIB_SCRIPT = """\

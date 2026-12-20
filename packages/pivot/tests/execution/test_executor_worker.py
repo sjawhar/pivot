@@ -194,6 +194,7 @@ def test_stage_error_without_joblib_has_no_import_error_context(
     """Without joblib, a stage's own exception is not chained onto the joblib ImportError."""
     # A None entry in sys.modules makes `from joblib import ...` raise ImportError.
     monkeypatch.setitem(sys.modules, "joblib", None)
+    monkeypatch.setattr(worker, "_joblib_absent", False)
 
     with pytest.raises(ValueError, match="stage failed") as exc_info:
         worker._execute_with_joblib_protection(_raise_value_error, {})

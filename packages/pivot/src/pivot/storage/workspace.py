@@ -11,7 +11,7 @@ import os
 import pathlib
 import stat
 import time
-from typing import TYPE_CHECKING, NamedTuple, final
+from typing import TYPE_CHECKING, ClassVar, NamedTuple, final
 
 from pivot import config, restored_load
 from pivot import state_dir as state_dir_mod
@@ -176,15 +176,57 @@ class Foreseen:
     (``changed_hash``)."""
 
     __slots__ = (
+        "_answers",
+        "_answers_stamp",
         "_at",
         "_bits",
         "_changed",
+        "_changes",
         "_entries",
         "_recording",
         "_recordings",
         "_restores",
         "_times",
     )
+
+    READ_ONLY: ClassVar[frozenset[str]] = frozenset(
+        {
+            "access",
+            "answers",
+            "bit_kept",
+            "bits",
+            "changed_entries",
+            "changed_hash",
+            "copy",
+            "deletes_entry",
+            "empty",
+            "import_entry",
+            "import_link",
+            "import_searchable",
+            "landing",
+            "lexists",
+            "lstat",
+            "recording",
+            "removal",
+            "removed",
+            "resolve",
+            "resolve_problem",
+            "restore_records",
+            "restored",
+            "restored_in",
+            "skipped",
+            "standing",
+            "stat",
+            "time_set",
+            "trial",
+            "untouched",
+            "with_bits",
+            "writable",
+        }
+    )
+    """Each public method that changes nothing a read through the view answers. Every other one
+    is a mutator, which drops the answers the view keeps (``answers``); a test lists the public
+    methods and fails on one that is in neither group."""
 
     def __init__(  # noqa: PLR0913 - each store of the record
         self,
@@ -215,6 +257,11 @@ class Foreseen:
         """The content hash an output check of the walk read of each file it found unlike its
         record, by the device and inode numbers of the file: a cache object that is that inode
         holds those bytes, whichever of the paths naming it the run's writes then remove."""
+        self._changes: list[int] = [0]
+        """How many times the record or the write bits changed: one count that a view shares with
+        each trial of it (``trial``), since a write a trial records is this view's too."""
+        self._answers: dict[object, object] = {}
+        self._answers_stamp: tuple[int, ...] | None = None
 
     @classmethod
     def empty(cls) -> Foreseen:
@@ -248,6 +295,7 @@ class Foreseen:
         view = Foreseen(self._at, self._entries, set(self._bits), self._restores, self._times)
         view._recordings = (view._recording, *self._recordings)
         view._changed = self._changed
+        view._changes = self._changes
         return view
 
     def copy(self) -> Foreseen:
@@ -272,12 +320,26 @@ class Foreseen:
         """Record that an output check read ``digest`` of the file whose status is ``held``,
         which it found unlike its record."""
         self._changed[(held.st_dev, held.st_ino)] = digest
+        self._changes[0] += 1
 
     def changed_hash(self, held: os.stat_result) -> str | None:
         """The content hash an output check of the walk read of the file that is the inode whose
         status is ``held``, where it found that file unlike its record (``record_changed``); else
         None."""
         return self._changed.get((held.st_dev, held.st_ino))
+
+    def answers(self, outside: tuple[int, ...]) -> dict[object, object]:
+        """The answers kept of reads through this view, by read: the reads asked since the view
+        last changed and since ``outside`` last moved, the state of what else the answers rest
+        on (``fingerprint._answer``: the run's writes and the walk's cache model). Each mutator
+        drops them, and so does a move of ``outside``. The stamp is read before the caller asks
+        a read it misses, and a mutator counts its change after it is made, so an answer asked
+        while the view changes is kept under a stamp that no longer holds."""
+        stamp = (self._changes[0], *outside)
+        if stamp != self._answers_stamp:
+            self._answers = {}
+            self._answers_stamp = stamp
+        return self._answers
 
     def add_bits(self, bits: Iterable[pathlib.Path]) -> None:
         """Record the write bits ``bits``, each named as ``bits`` names them."""
@@ -376,6 +438,7 @@ class Foreseen:
         for recording in self._recordings:
             for effects in recording:
                 effects.writes.append(write)
+        self._changes[0] += 1
 
     def _copied_after(self, entry: restore_record.Restored) -> restore_record.Restored:
         """``entry`` with each copy it makes of an object the run set a time on before keeping
@@ -706,6 +769,7 @@ class Foreseen:
         self._bits.add(bit)
         for effects in self._recording:
             effects.writable.add(bit)
+        self._changes[0] += 1
 
 
 def _reached(directory: pathlib.Path) -> pathlib.Path:

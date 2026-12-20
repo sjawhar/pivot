@@ -1778,6 +1778,14 @@ def _set_deterministic_seeds() -> None:
         pass  # NumPy is optional; stdlib random is still seeded
 
 
+# Whether this process found joblib absent. A negative answer is kept for the process's life:
+# each publication of a stage's outputs clears the import system's caches
+# (`run_writes.disk_written`), so a lookup of a missing joblib before each stage would list every
+# directory of the search path again. A joblib installed into the running environment after that
+# reaches no later stage of this process.
+_joblib_absent = False
+
+
 def _execute_with_joblib_protection(func: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
     """Run a stage with nested-parallelism defaults and install the loaded joblib queue hook.
 
@@ -1788,10 +1796,13 @@ def _execute_with_joblib_protection(func: Callable[..., Any], kwargs: dict[str, 
     in their own parallel_config() context. Bind an already-loaded joblib.pool.CustomizablePickler
     to the installed pool override so its queues also send project code by value.
     """
-    try:
-        from joblib import parallel_config
-    except ImportError:
-        parallel_config = None
+    global _joblib_absent
+    parallel_config = None
+    if not _joblib_absent:
+        try:
+            from joblib import parallel_config
+        except ImportError:
+            _joblib_absent = True
     if parallel_config is None:
         # Called outside the except block so a stage error is not chained onto the ImportError.
         logger.debug("joblib not installed - nested parallelism protection disabled")

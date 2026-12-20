@@ -1235,6 +1235,8 @@ type ObjectReader = Callable[[str], bytes | None]
 """Read one object's whole bytes from the remote, None where the read fails
 (``status._object_bytes``)."""
 
+_published_serials = itertools.count()
+
 
 @dataclasses.dataclass(slots=True)
 class Published:
@@ -1280,6 +1282,13 @@ class Published:
     )
     """By remote name and URL, each object a restore from that remote's row downloaded."""
     _root: CacheRoot | None = dataclasses.field(init=False, default=None)
+    serial: int = dataclasses.field(
+        init=False, compare=False, repr=False, default_factory=lambda: next(_published_serials)
+    )
+    """A number no other model of this process has: with ``changes``, it names the state a
+    view's kept answers rest on (``workspace.Foreseen.answers``)."""
+    changes: int = dataclasses.field(init=False, compare=False, repr=False, default=0)
+    """How many times ``add_row`` and ``add_index`` changed the model."""
 
     def add_row(
         self,
@@ -1291,12 +1300,14 @@ class Published:
         pivot wrote, which its read stores."""
         self.objects.update(itertools.chain(objects, listings))
         self.listings.update(listings)
+        self.changes += 1
 
     def add_index(self, entries: RemoteHashes) -> None:
         """Count the remote index entries a restore from a remote's row records (``entries``)."""
         self.remote_hashes.setdefault((entries["name"], entries["url"]), set[str]()).update(
             entries["hashes"]
         )
+        self.changes += 1
 
     def holds(self, content_hash: str, *, notice: bool = False) -> bool:
         """Whether the cache holds the object ``content_hash`` once the run's downloads ran: it

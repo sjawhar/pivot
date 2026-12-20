@@ -1582,6 +1582,39 @@ def _answer(
     *,
     observe: Callable[[str, str, object], None] | None = None,
 ) -> object:
+    """The workspace read's answer through `foresee`. On the disk it is made now. Through a
+    prediction's view it is made once while the view, the run's writes (`run_writes.disk_writes`)
+    and the walk's cache model (`cache.Published.changes`) stay as they were
+    (`workspace.Foreseen.answers`), since it rests on nothing else: a later read through the view
+    takes it, and `observe` is given the import facts the read observed when it was made."""
+    if foresee is None:
+        return _ask(read, None, observe)
+    published = foresee.published
+    kept = foresee.view.answers((run_writes.disk_writes(), published.serial, published.changes))
+    held = cast("tuple[object, tuple[tuple[str, str, object], ...]] | None", kept.get(read))
+    if held is not None:
+        answer, observed = held
+        if observe is not None:
+            for op, path, found in observed:
+                observe(op, path, found)
+        return answer
+    facts = list[tuple[str, str, object]]()
+
+    def seen(op: str, path: str, found: object) -> None:
+        facts.append((op, path, found))
+        if observe is not None:
+            observe(op, path, found)
+
+    answer = _ask(read, foresee, seen)
+    kept[read] = (answer, tuple(facts))
+    return answer
+
+
+def _ask(
+    read: _Read,
+    foresee: lock.ForeseenStores | None,
+    observe: Callable[[str, str, object], None] | None,
+) -> object:
     """The workspace read's answer through `foresee`, made now."""
     view = lock.view_of(foresee)
     kind, argument = read
