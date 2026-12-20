@@ -579,6 +579,84 @@ def test_a_foreseen_restore_meets_the_link_refusal_the_run_meets(
     assert str(foreseen.value).startswith("Refusing to link"), foreseen.value
 
 
+def _helper_outcome(check: Callable[[], object]) -> object:
+    """What ``check`` returns, else the message of the ``CacheError`` it raises."""
+    try:
+        return check()
+    except exceptions.CacheError as error:
+        return str(error)
+
+
+@pytest.mark.parametrize(
+    ("mode", "edited", "failure"),
+    [
+        (config.CheckoutMode.HARDLINK, b"EDIT\n", "file 'out.txt' has content hash"),
+        (config.CheckoutMode.HARDLINK, b"EDITED\n", "file 'out.txt' has size 7, expected 5"),
+        (config.CheckoutMode.COPY, b"EDIT\n", None),
+    ],
+    ids=["hard-link-same-size", "hard-link-other-size", "copy-control"],
+)
+def test_a_foreseen_directory_restore_meets_an_edit_made_through_its_object(
+    tmp_path: pathlib.Path, mode: config.CheckoutMode, edited: bytes, failure: str | None
+) -> None:
+    """The directory output holds a.txt and out.txt, committed with ``mode``; then out.txt is
+    made writable and its bytes changed in place. As a hard link, out.txt is its object's inode,
+    so the edit changes the object: the run's restore of the directory stages out.txt from the
+    edited object, finds its staging unlike the listing, and fails. As a copy, the object stays
+    intact and the restore succeeds. The prediction, which hashed out.txt in its check and reads
+    the object's inode and size, foresees the same."""
+    cache_root = tmp_path / ".pivot" / "cache"
+    (cache_root / "files").mkdir(parents=True)
+    store = store_mod.WorkspaceStore(
+        project_root=tmp_path,
+        pipeline_name="skip",
+        input_bindings={},
+        cache_dir=cache_root / "files",
+        checkout_modes=[mode],
+    )
+    ref = helpers.artifact_ref(helpers.WORKER_STAGE, tag=types.ArtifactTag.DIRECTORY)
+    path = store.prepare_output(ref)
+    (path / "a.txt").write_text("a\n")
+    member = path / "out.txt"
+    member.write_bytes(b"SEED\n")
+    hashes = {ref.identity: cache.save_to_cache(path, cache_root / "files", checkout_modes=[mode])}
+    assert member.stat().st_nlink == (2 if mode is config.CheckoutMode.HARDLINK else 1)
+    member.chmod(0o644)
+    with member.open("r+b") as handle:
+        handle.truncate(0)
+        handle.write(edited)
+
+    predicted = _helper_outcome(
+        lambda: stage_files.restore_outputs_to_hashes(
+            store,
+            [ref],
+            hashes,
+            None,
+            restore=False,
+            published=cache.Published(store.cache_dir),
+            through=_helper_foreseen(tmp_path),
+        )
+    )
+    ran = _helper_outcome(
+        lambda: stage_files.restore_outputs_to_hashes(
+            store,
+            [ref],
+            hashes,
+            None,
+            published=cache.Published(store.cache_dir),
+            through=workspace.DISK,
+        )
+    )
+
+    assert predicted == ran
+    if failure is None:
+        assert (ran, member.read_bytes()) == (True, b"SEED\n")
+    else:
+        assert isinstance(ran, str), ran
+        assert ran.startswith(f"Cannot restore {path}: staged directory does not match"), ran
+        assert failure in ran, ran
+
+
 def _helper_file_output(store: store_mod.WorkspaceStore) -> tuple[types.ArtifactRef, pathlib.Path]:
     """A file output of ``helpers.WORKER_STAGE``, written."""
     ref = helpers.artifact_ref(helpers.WORKER_STAGE)

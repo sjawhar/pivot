@@ -494,6 +494,7 @@ class WorkspaceStore:
         claims: ownership.StageClaims | None = None,
         foreseen: cache.ForeseenRestores,
         published: cache.Published,
+        changed: Mapping[tuple[int, int], str] | None = None,
     ) -> None:
         """Raise what ``restore_from_cache`` of ``ref`` meets before it writes anything, as reads
         tell: a prediction, which restores nothing, ends where and as the restore ends, reading
@@ -505,7 +506,8 @@ class WorkspaceStore:
         through ``foreseen``'s view (``cache.ForeseenRestores.workspace``), as the run's writes
         before it leave it; where they pass, that view records the entry the restore writes
         (``workspace.Foreseen.restore``), with each symlink its checkout makes, which the run's
-        reads after it find."""
+        reads after it find. ``changed`` gives, by device and inode, the content hash the check
+        read of each file of the output it found changed (``cache.restore_problem``)."""
         stale_cleanup = workspace.Effects.none()
         checked = self._restore_target(
             ref, output_hash, members, claims, foreseen, published, stale_cleanup
@@ -525,6 +527,7 @@ class WorkspaceStore:
                 ownership.refuse_swap, self._project_root, checked.target
             ),
             stale_cleanup=stale_cleanup,
+            changed=changed,
         )
         if not isinstance(found, restore_record.Restored):
             raise found

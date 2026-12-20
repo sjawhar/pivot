@@ -379,6 +379,11 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
                             claims=claims,
                             foreseen=foreseen,
                             published=published,
+                            changed=(
+                                None
+                                if members is None or actual_listing is None
+                                else _changed_files(output_path, members, actual_listing, view)
+                            ),
                         )
                     continue
                 restored = list[tuple[pathlib.Path, os.stat_result, str]]()
@@ -417,6 +422,29 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
             to_restore=to_restore,
         )
     return available
+
+
+def _changed_files(
+    output: pathlib.Path,
+    members: listing.DirListing,
+    found: listing.DirListing,
+    view: state_dir_mod.View,
+) -> dict[tuple[int, int], str]:
+    """By the device and inode numbers of each file the check of the directory ``output`` found
+    (``found``) unlike its listing (``members``), as reads through ``view`` tell, the content hash
+    the check read: a cache object that is the same inode, edited through a hard link, holds
+    those bytes."""
+    recorded = {entry["relpath"]: entry["hash"] for entry in members["files"]}
+    changed = dict[tuple[int, int], str]()
+    for entry in found["files"]:
+        if recorded.get(entry["relpath"]) == entry["hash"]:
+            continue
+        try:
+            held = view.stat(output / entry["relpath"])
+        except OSError:
+            continue
+        changed[(held.st_dev, held.st_ino)] = entry["hash"]
+    return changed
 
 
 def hash_output(

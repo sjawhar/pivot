@@ -3291,6 +3291,9 @@ class _Checkout(NamedTuple):
     """The owner execute bit the file needs, as its record holds it."""
     held: bool
     """Whether the cache holds ``target`` now."""
+    recorded: DirManifestEntry | None = None
+    """For a directory's member, its listing entry, which the restore checks its staged copy
+    of the member against (``_directory_restore_mismatch``); None for a file."""
 
 
 def _file_checkouts(
@@ -3310,14 +3313,15 @@ def _file_checkouts(
     if "nfiles" in output_hash:
         assert members is not None, "a directory is restored from its listing"
         files = (
-            (path / entry["relpath"], entry["hash"], entry["isexec"]) for entry in members["files"]
+            (path / entry["relpath"], entry["hash"], entry["isexec"], entry)
+            for entry in members["files"]
         )
     else:
-        files = iter(((path, output_hash["hash"], bool(output_hash["isexec"])),))
-    for link, content_hash, executable in files:
+        files = iter(((path, output_hash["hash"], bool(output_hash["isexec"]), None),))
+    for link, content_hash, executable, recorded in files:
         found = resolve_cache_object_path(cache_dir, content_hash, notice=False)
         target = found if found is not None else get_cache_path(cache_dir, content_hash)
-        yield _Checkout(target, link, executable, held=found is not None)
+        yield _Checkout(target, link, executable, held=found is not None, recorded=recorded)
 
 
 def restore_preflight_problem(
@@ -3433,6 +3437,7 @@ def restore_problem(
     before_swap: Callable[[pathlib.Path], None] | None = None,
     held_only: Literal[False] = False,
     stale_cleanup: workspace_mod.Effects | None = None,
+    changed: Mapping[tuple[int, int], str] | None = None,
 ) -> restore_record.Restored | OSError | exceptions.CacheError: ...
 
 
@@ -3449,6 +3454,7 @@ def restore_problem(
     before_swap: Callable[[pathlib.Path], None] | None = None,
     held_only: Literal[True],
     stale_cleanup: workspace_mod.Effects | None = None,
+    changed: Mapping[tuple[int, int], str] | None = None,
 ) -> restore_record.Restored | OSError | exceptions.CacheError | Literal[False]: ...
 
 
@@ -3464,6 +3470,7 @@ def restore_problem(  # noqa: PLR0913 - the output beside how its restore checks
     before_swap: Callable[[pathlib.Path], None] | None = None,
     held_only: bool = False,
     stale_cleanup: workspace_mod.Effects | None = None,
+    changed: Mapping[tuple[int, int], str] | None = None,
 ) -> restore_record.Restored | OSError | exceptions.CacheError | Literal[False]:
     """What ``restore_from_cache`` of ``output_hash`` at ``path``, with its lock in
     ``foreseen.state_dir``, meets before it writes, as reads tell, in its order: the error it
@@ -3545,6 +3552,7 @@ def restore_problem(  # noqa: PLR0913 - the output beside how its restore checks
             tree,
             published,
             held_only=held_only,
+            changed=changed,
         )
     except OSError as error:
         # A read of the whole tree (its lock file, its entries), which the restore raises
@@ -3655,6 +3663,7 @@ def _checkouts_problem(  # noqa: PLR0913 - the output beside how its restore che
     published: Published,
     *,
     held_only: bool,
+    changed: Mapping[tuple[int, int], str] | None,
 ) -> dict[str, restore_record.Checkout] | OSError | exceptions.CacheError | Literal[False] | None:
     """The first refusal ``_checkout_with_fallback`` meets checking out each of the restore's
     links and copies, before it writes, as reads tell; see ``restore_problem``. Else how the
@@ -3675,7 +3684,12 @@ def _checkouts_problem(  # noqa: PLR0913 - the output beside how its restore che
     is that mode's checkout (``_checkout_problem``). Each file is checked out in the restore's
     order (``_file_checkouts``), a SYMLINK checkout naming its object's real path. Where the
     restore makes hard links, the place they land is read once (``_link_place``). None where a
-    file's entry at ``path`` already is its checkout, which the restore leaves as it stands. An
+    file's entry at ``path`` already is its checkout, which the restore leaves as it stands. A
+    directory restored file by file then checks its staging against the listing
+    (``_directory_restore_mismatch``): each member's object's size, as the cache holds it now,
+    then its content hash where the object is a workspace file the walk found changed
+    (``changed``, by device and inode, the hash it read), as an edit through a hard link of the
+    object leaves it; an object changed any other way only the restore's own read tells. An
     ``OSError`` of a read of the tree is raised."""
     if tree is not None:
         assert members is not None, "a directory is restored from its listing"
@@ -3711,6 +3725,7 @@ def _checkouts_problem(  # noqa: PLR0913 - the output beside how its restore che
     )
     place: _LinkPlace | None = None
     checkouts = dict[str, restore_record.Checkout]()
+    mismatch: str | None = None
     for checkout in _file_checkouts(path, output_hash, members, cache_dir):
         modes = checkout_modes
         refusal = link_refusal(checkout.target, checkout.link, foreseen.refused)
@@ -3734,6 +3749,12 @@ def _checkouts_problem(  # noqa: PLR0913 - the output beside how its restore che
             return chosen
         if chosen.unchanged:
             return None
+        if mismatch is None and checkout.recorded is not None and chosen.held is not None:
+            mismatch = _member_mismatch(
+                checkout.recorded,
+                chosen.held.st_size,
+                functools.partial(_changed_hash, changed, chosen.held),
+            )
         relpath = "" if checkout.link == path else checkout.link.relative_to(path).as_posix()
         if chosen.mode is CheckoutMode.SYMLINK:
             target = pathlib.Path(os.path.realpath(checkout.target))
@@ -3745,6 +3766,11 @@ def _checkouts_problem(  # noqa: PLR0913 - the output beside how its restore che
             else None
         )
         checkouts[relpath] = restore_record.Checkout(chosen.mode, target, kept)
+    if mismatch is not None:
+        return exceptions.CacheRestoreError(
+            f"Cannot restore {path}: staged directory does not match its recorded listing: "
+            + mismatch
+        )
     return checkouts
 
 
@@ -4078,18 +4104,34 @@ def _directory_restore_mismatch(path: pathlib.Path, members: listing.DirListing)
             return f"file {entry['relpath']!r} is not a regular file"
         if bool(member_stat.st_mode & stat.S_IXUSR) != entry["isexec"]:
             return f"file {entry['relpath']!r} has a different executable bit"
-        if "size" in entry and member_stat.st_size != entry["size"]:
-            return (
-                f"file {entry['relpath']!r} has size {member_stat.st_size}, "
-                + f"expected {entry['size']}"
-            )
-        actual_hash = hash_file(member)[0]
-        if actual_hash != entry["hash"]:
-            return (
-                f"file {entry['relpath']!r} has content hash {actual_hash}, "
-                + f"expected {entry['hash']}"
-            )
+        mismatch = _member_mismatch(
+            entry, member_stat.st_size, lambda member=member: hash_file(member)[0]
+        )
+        if mismatch is not None:
+            return mismatch
     return None
+
+
+def _member_mismatch(
+    entry: DirManifestEntry, size: int, content_hash: Callable[[], str | None]
+) -> str | None:
+    """What a directory restore's check of its staging (``_directory_restore_mismatch``) finds
+    unlike the listing ``entry`` in the staged member: its size ``size``, then its content hash,
+    as ``content_hash`` reads it (None where no read tells it), else None."""
+    if "size" in entry and size != entry["size"]:
+        return f"file {entry['relpath']!r} has size {size}, expected {entry['size']}"
+    actual = content_hash()
+    if actual is not None and actual != entry["hash"]:
+        return f"file {entry['relpath']!r} has content hash {actual}, expected {entry['hash']}"
+    return None
+
+
+def _changed_hash(
+    changed: Mapping[tuple[int, int], str] | None, held: os.stat_result
+) -> str | None:
+    """The content hash the walk read of the workspace file that is the object ``held`` (by device
+    and inode, ``changed``), where it found that file changed; else None."""
+    return None if changed is None else changed.get((held.st_dev, held.st_ino))
 
 
 def _restore_directory_from_cache(

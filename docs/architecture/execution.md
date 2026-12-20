@@ -1311,6 +1311,14 @@ path's parent writable; an earlier path stays missing. A successful path's effec
 later paths and stages (`MissingTrackedFiles.effects`). Each whole-pipeline report walk of
 `pivot status <targets>` starts its own view and applies effects in its own order.
 
+A directory restored file by file checks its staging against the listing before it swaps it in
+(`cache._directory_restore_mismatch`): each member's size, then its content hash. The
+prediction reads each member's object size, and takes the content hash where the object shares
+its inode with a workspace file its output check found changed, the hash that check read: an
+edit through a hard link of the object changed the object too, so the run's staged member holds
+the edited bytes and the restore fails with the run's reason. An object changed any other way
+only the restore's own read tells.
+
 An untargeted `pivot checkout` starts tracked restores in discovery order and, with `--force`,
 also replaces present paths. Its mapped-stage expansion foresees those restores in start order
 through one view (`executor.tracked_restore.foresee_restore`, the `workspace.Effects` of

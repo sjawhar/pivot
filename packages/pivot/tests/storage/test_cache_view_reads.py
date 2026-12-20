@@ -993,3 +993,51 @@ def test_a_tracked_link_an_earlier_restore_resolves_to_its_object_reads_as_the_l
     ran = [(stat.S_IFMT(s.st_mode), s.st_size) for s in (os.lstat(link), os.stat(link))]
 
     assert predicted == ran == [(stat.S_IFLNK, len("gone.txt")), (stat.S_IFREG, len("data\n"))]
+
+
+def test_a_hard_link_is_foreseen_whatever_link_limit_pathconf_reports(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Object O's filesystem reports a link limit of 2 (``PC_LINK_MAX``, faked: glibc answers a
+    guess, 127, on each filesystem it does not know), and O has 2 links already: its own name and
+    data/a. The run's hard link of data/b succeeds, as the limit is only what the link attempt
+    meets; the prediction foresees that hard link, not a copy."""
+    cache_dir = tmp_path / ".pivot" / "cache" / "files"
+    record = _helper_stored(tmp_path, cache_dir, "same\n")
+    target = cache.get_cache_path(cache_dir, record["hash"])
+    data = tmp_path / "data"
+    data.mkdir()
+    os.link(target, data / "a")
+    real_pathconf = os.pathconf
+
+    def two_links(path: pathlib.Path, name: str) -> int:
+        return 2 if name == "PC_LINK_MAX" else real_pathconf(path, name)
+
+    monkeypatch.setattr(os, "pathconf", two_links)
+    view = workspace.Foreseen.empty()
+    restored = tracked_restore.foresee_restore(
+        data / "b",
+        record,
+        None,
+        cache_dir,
+        [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY],
+        foreseen=cache.ForeseenRestores({}, view, tmp_path / ".pivot"),
+        published=cache.Published(cache_dir),
+        project_root=tmp_path,
+    )
+    assert isinstance(restored, restore_record.Restored), restored
+    predicted = (restored.checkout(""), view.stat(data / "b").st_ino)
+
+    assert cache.restore_from_cache(
+        data / "b",
+        record,
+        cache_dir,
+        checkout_modes=[cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY],
+    )
+    ran = (
+        restore_record.Checkout(cache.CheckoutMode.HARDLINK, target),
+        os.stat(data / "b").st_ino,
+    )
+
+    assert predicted == ran
+    assert ran[1] == os.stat(target).st_ino

@@ -1,5 +1,6 @@
 """Each prediction follows what the run's restores write before it reads: a link a restore makes,
-a parent directory it recreates, a sidecar a user's link reaches through a restored target.
+a parent directory it recreates, a sidecar a user's link reaches through a restored target, and a
+cache object an edit through a hard link changed, which a directory's restore stages.
 
 The normal test job runs each test case on a part of its predictions (``_PARTS``), with the run
 they predict: between them the parts hold every prediction, the regression rows of one test hold
@@ -90,6 +91,9 @@ _CSV_TEST = "test_an_output_the_start_restores_from_its_sidecar_matches_its_lock
 _RECREATED_OUTPUT_TEST = "test_an_output_directory_the_start_restores_a_file_into_matches_its_lock"
 _SIDECAR_LINK_TEST = "test_a_sidecar_link_is_read_after_the_restore_that_writes_its_target"
 _DIRECTORY_LINK_TEST = "test_an_output_holding_a_link_to_a_directory_the_start_restores_is_restored"
+_EDITED_OBJECT_TEST = (
+    "test_a_directory_restore_from_an_object_edited_through_its_hard_link_fails_as_foreseen"
+)
 
 # The predictions each test case compares in the normal test job, by the case's node name
 _PARTS: dict[str, tuple[str, ...]] = {
@@ -108,6 +112,7 @@ _PARTS: dict[str, tuple[str, ...]] = {
     f"{_DIRECTORY_LINK_TEST}[present-target-control-repro]": ("dry_run",),
     f"{_DIRECTORY_LINK_TEST}[present-target-control-keep-going]": ("explain",),
     f"{_DIRECTORY_LINK_TEST}[present-target-control-leave-out]": ("dry_run",),
+    f"{_EDITED_OBJECT_TEST}[copy-control]": ("dry_run",),
     # Regression rows: each test's rows between them hold every prediction it makes, and a lone
     # row the prediction its defect was first seen on
     f"{_RECREATED_OUTPUT_TEST}[recreated-parent]": ("dry_run",),
@@ -116,6 +121,7 @@ _PARTS: dict[str, tuple[str, ...]] = {
     f"{_DIRECTORY_LINK_TEST}[restored-target-repro]": ("dry_run",),
     f"{_DIRECTORY_LINK_TEST}[restored-target-keep-going]": ("explain",),
     f"{_DIRECTORY_LINK_TEST}[restored-target-leave-out]": ("dry_run",),
+    f"{_EDITED_OBJECT_TEST}[hard-link-edited]": _ORDINARY,
 }
 
 # The regression rows of each test with more than one, which hold every prediction of their
@@ -133,7 +139,10 @@ _REGRESSION_GROUPS = {
 }
 
 # The prediction each lone regression row's defect was first seen on
-_FIRST_SEEN = {f"{_SIDECAR_LINK_TEST}[restored-target]": "dry_run"}
+_FIRST_SEEN = {
+    f"{_SIDECAR_LINK_TEST}[restored-target]": "dry_run",
+    f"{_EDITED_OBJECT_TEST}[hard-link-edited]": "dry_run",
+}
 
 # The full grid: each test case, on every prediction
 _FULL = list(_PARTS)
@@ -142,7 +151,7 @@ _FULL = list(_PARTS)
 _SEEDED = helpers.seeded_cases(_FULL, [])
 
 # The tests that predict `pivot repro` itself, on every prediction of ``_ORDINARY``
-_ORDINARY_TESTS = (_LINKS_TEST, _PARENT_CODE_TEST, _SIDECAR_LINK_TEST)
+_ORDINARY_TESTS = (_LINKS_TEST, _PARENT_CODE_TEST, _SIDECAR_LINK_TEST, _EDITED_OBJECT_TEST)
 
 
 def _surfaces(request: pytest.FixtureRequest, every: tuple[str, ...]) -> tuple[str, ...]:
@@ -728,6 +737,91 @@ def test_an_output_holding_a_link_to_a_directory_the_start_restores_is_restored(
     assert (output / "a.txt").read_text() == "a\n"
     restored._helper_assert_predictions(predictions, ran)
     _helper_assert_reasons(predictions, ran)
+
+
+_EDITED_DIRECTORY = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def a(raw: str) -> Annotated[dict[str, str], directory]:
+    return {"out.txt": raw.upper()}
+
+
+@stage
+def b(files: dict[str, str]) -> str:
+    return "".join(files[name] for name in sorted(files)) + "!"
+
+
+with Pipeline("p") as pipeline:
+    b(a(pipeline.input("seed.txt")))
+"""
+
+
+def _helper_edited_directory_seed(mode: str, directory: pathlib.Path) -> None:
+    """p/a writes the directory data/p/a holding out.txt, checked out of the cache by ``mode``
+    alone, and p/b reads it; both ran."""
+    root, _ = helpers.git_project(directory)
+    agreement._configure(root, {"cache.checkout_mode": [mode]})
+    raw = root / "data" / "raw"
+    raw.mkdir(parents=True)
+    (raw / "seed.txt").write_text("seed\n")
+    (root / "pipeline.py").write_text(_EDITED_DIRECTORY)
+    agreement._seed(root)
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [pytest.param("hardlink", id="hard-link-edited"), pytest.param("copy", id="copy-control")],
+)
+def test_a_directory_restore_from_an_object_edited_through_its_hard_link_fails_as_foreseen(
+    tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
+    projects: helpers.SharedProjects,
+    mode: str,
+) -> None:
+    """p/a's output data/p/a holds out.txt, checked out by ``mode``; the user makes out.txt
+    writable and edits it in place. As a hard link, out.txt is its cache object's inode, so the
+    edit changes the object: the run's restore of p/a stages out.txt from the edited object,
+    finds its staging unlike the listing and fails, and p/b is blocked. As a copy, the object
+    stays intact: the run restores p/a and p/b skips. Each prediction foresees the same."""
+    root, _ = projects.git_project(
+        f"edited-directory-{mode}",
+        functools.partial(_helper_edited_directory_seed, mode),
+        tmp_path / "case",
+    )
+    member = root / "data" / "p" / "a" / "out.txt"
+    assert member.stat().st_nlink == (2 if mode == "hardlink" else 1)
+    member.chmod(0o644)
+    with member.open("r+b") as handle:
+        handle.truncate(0)
+        handle.write(b"EDIT\n")
+
+    predictions = restored._helper_ordinary_predictions(root, _surfaces(request, _ORDINARY))
+    ran = restored._helper_run(root, ("repro",))
+
+    if mode == "copy":
+        assert ran.returncode == 0, ran.stderr
+        assert (ran["p/a"].outcome, ran["p/b"].outcome) == ("restore", "skip"), ran.events
+        assert member.read_bytes() == b"SEED\n"
+        restored._helper_assert_predictions(predictions, ran)
+        return
+    reason = str(_helper_completed(ran, "p/a")["reason"]).split("\n", 1)[0]
+    assert ran.returncode == 1, ran.stderr
+    assert _helper_completed(ran, "p/a")["status"] == "failed", ran.events
+    assert "p/b" not in ran, ran.events
+    assert reason.startswith(
+        f"Cannot restore {root / 'data' / 'p' / 'a'}: staged directory does not match its "
+        + "recorded listing: file 'out.txt' has content hash "
+    ), reason
+    for surface, prediction in predictions.items():
+        assert (prediction.decisions["p/a"], prediction.reasons["p/a"]) == (ran["p/a"], reason), (
+            surface,
+            prediction,
+        )
+        assert prediction.decisions["p/b"].waits_on == ["p/a"], (surface, prediction)
 
 
 def test_restored_entry_parts_cover_every_prediction() -> None:
