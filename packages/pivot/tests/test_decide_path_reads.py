@@ -140,13 +140,6 @@ START = (
     + "check made again by a command that writes nothing before it (``pivot status``'s report "
     + "of the tracked files, ``pivot verify``'s checks), which finds the disk as the start does."
 )
-TRACKED_RESTORE = (
-    "It reads the disk only for a replacement that is not a stage output's "
-    + "(``ownership.ReplacementKind``): a tracked path's restore, which a prediction foresees "
-    + "only at the start, before any write of the run (``tracked_restore.check_tracked``); for "
-    + "a stage output's restore, which it checks at the stage's turn, it reads through the view "
-    + "alone."
-)
 CONTROL_PATHS = (
     "It reads the project's control paths (its root, each readable state directory "
     + "(``state_dir.readable_state_dirs``) and its database, the cache root and its register "
@@ -242,7 +235,6 @@ REASONS: tuple[str, ...] = (
     CACHE_OBJECTS,
     CACHE_TREES,
     START,
-    TRACKED_RESTORE,
     CONTROL_PATHS,
     PAST_VIEW,
     RECORD_END,
@@ -261,9 +253,7 @@ REASONS: tuple[str, ...] = (
 a prediction makes in the function: those of a workspace path, or, where it reads none, the
 paths it reads."""
 
-CALLER_REASONS = frozenset(
-    {NOT_PREDICTED, START, TRACKED_RESTORE, PAST_VIEW, RECORD_END, PVT_SIDECAR}
-)
+CALLER_REASONS = frozenset({NOT_PREDICTED, START, PAST_VIEW, RECORD_END, PVT_SIDECAR})
 """The reasons whose claim holds only where the function is called: no prediction calls it, it
 runs at the start or the record's end, or a read through the view in its caller came first. A
 call of a function listed with one, or of a function of a module outside ``MODULES`` that reads,
@@ -294,7 +284,7 @@ OUTSIDE: dict[str, dict[str, str]] = {
         "_metadata_controls": CONTROL_PATHS,
         "_walk_viewed": VIEWED_WALK,
         "_same_location": NOT_PREDICTED,
-        "control_path_refusal": TRACKED_RESTORE,
+        "control_path_refusal": CONTROL_PATHS,
         "find_declared_overlap": NOT_PREDICTED,
         "is_stage_member": START,
         "paths_overlap": NOT_PREDICTED,
