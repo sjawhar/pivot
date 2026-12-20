@@ -92,7 +92,7 @@ from typing import TYPE_CHECKING, NamedTuple
 from tests import decide_path_resolution
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping
+    from collections.abc import Collection, Mapping, Sequence
 
     from tests.decide_path_resolution import (
         Call,
@@ -201,6 +201,9 @@ class ReadContext(NamedTuple):
     disk_constants: frozenset[Key]
     """Each name a module of pivot binds at its top to an expression that holds the disk
     (``disk_constants``), by module."""
+    checkers: frozenset[Key] = frozenset()
+    """Each function of pivot that asks the view or the run's downloads itself (its own
+    ``Reads.checks``), a call of which that gives it the view is a check of its caller."""
 
 
 class Writes(NamedTuple):
@@ -228,6 +231,10 @@ class WriteContext(NamedTuple):
     ``os.open``)."""
     names: frozenset[str]
     """The call names the guard counts as writes on any receiver."""
+    fallback: frozenset[str] = frozenset()
+    """The method names a call on a receiver whose class the scan cannot tell is a write of: the
+    methods the guard lists as writing where they are called (``RUN_ONLY``, ``TURNED_OFF``,
+    ``DATABASE_WRITE``)."""
 
 
 def _disk_names(tree: ast.Module, imports: Imports) -> frozenset[str]:
@@ -290,7 +297,9 @@ def _is_matches(call: ast.expr) -> bool:
     )
 
 
-def _bound_matches(function: Function, scope: Scope, resolution: Resolution) -> frozenset[str]:
+def _bound_matches(
+    function: Function, scope: Scope, resolution: Resolution, nodes: Sequence[ast.AST]
+) -> frozenset[str]:
     """The names bound to a regex match inside ``function``, in whose body ``scope`` holds those
     around it: each parameter or variable annotated ``re.Match``, each variable assigned a match
     (``_gives_match``), each target of a loop over ``finditer`` (one of ``zip``'s included), and
@@ -303,7 +312,7 @@ def _bound_matches(function: Function, scope: Scope, resolution: Resolution) -> 
         for parameter in taken
         if decide_path_resolution.is_type(parameter.annotation, _MATCH_TYPES)
     )
-    for node in decide_path_resolution.own_nodes(function):
+    for node in nodes:
         match node:
             case ast.AnnAssign(target=ast.Name(id=name), annotation=annotation):
                 if decide_path_resolution.is_type(annotation, _MATCH_TYPES):
@@ -350,6 +359,23 @@ def _is_other_types_method(name: str, call: ast.Call, scope: Scope, resolution: 
     )
 
 
+def _is_own_method(
+    receiver: ast.expr | None, found: Callee | None, scope: Scope, resolution: Resolution
+) -> bool:
+    """Whether a call on ``receiver`` that resolves to ``found`` is one of the class's own methods
+    called through ``self`` or ``cls`` (``self.walk(path)`` in ``admission._Answers``): code of
+    pivot, whose reads are its own, held where it is defined, not a read by its name."""
+    return (
+        isinstance(receiver, ast.Name)
+        and receiver.id in {"self", "cls"}
+        and scope.owner is not None
+        and found is not None
+        and isinstance(
+            resolution.definitions.get(found.key), ast.FunctionDef | ast.AsyncFunctionDef
+        )
+    )
+
+
 def _is_module_read(receiver: ast.expr | None, name: str) -> bool:
     """Whether a call of ``name`` on ``receiver`` is a function of ``MODULE_READS``."""
     if not isinstance(receiver, ast.Name | ast.Attribute):
@@ -373,11 +399,12 @@ def _names_a_read(node: ast.expr, names: frozenset[str]) -> bool:
             return False
 
 
-def _read_aliases(function: Function, names: frozenset[str]) -> frozenset[str]:
-    """The names ``function`` binds to an attribute of a read's name that ``getattr`` takes
-    (``find = getattr(finder, "find_spec", None)``), each call of which is that read."""
+def _read_aliases(nodes: Sequence[ast.AST], names: frozenset[str]) -> frozenset[str]:
+    """The names a function whose own nodes are ``nodes`` binds to an attribute of a name of
+    ``names`` that ``getattr`` takes (``find = getattr(finder, "find_spec", None)``), each call of
+    which is that read or write."""
     found = set[str]()
-    for node in decide_path_resolution.own_nodes(function):
+    for node in nodes:
         match node:
             case ast.Assign(
                 targets=targets,
@@ -392,10 +419,15 @@ def _read_aliases(function: Function, names: frozenset[str]) -> frozenset[str]:
 
 
 def _is_given_none(value: ast.expr | None, nones: frozenset[str]) -> bool:
-    """Whether ``value`` is None: the constant, or a name bound to None alone (``_bound_nones``)."""
-    return decide_path_resolution.is_none(value) or (
-        isinstance(value, ast.Name) and value.id in nones
-    )
+    """Whether ``value`` can be None: the constant, a name bound to None alone
+    (``_bound_nones``), or a conditional either branch of which can be (``None if d else d``)."""
+    match value:
+        case ast.IfExp(body=body, orelse=orelse):
+            return _is_given_none(body, nones) or _is_given_none(orelse, nones)
+        case ast.Name(id=name):
+            return name in nones
+        case _:
+            return decide_path_resolution.is_none(value)
 
 
 def _foresight_parameters(function: Function) -> frozenset[str]:
@@ -453,13 +485,15 @@ def foresight_methods(known: Mapping[Key, Definition]) -> dict[str, frozenset[st
     return found
 
 
-def _bound_nones(function: Function, outer: frozenset[str]) -> frozenset[str]:
+def _bound_nones(
+    function: Function, outer: frozenset[str], nodes: Sequence[ast.AST]
+) -> frozenset[str]:
     """The names bound to None alone inside ``function``: each name whose every binding there is
     an assignment of None, and each of ``outer`` it neither takes as a parameter nor binds."""
     taken = {parameter.arg for parameter in decide_path_resolution.parameters(function)}
     nones = dict[str, int]()
     stores = dict[str, int]()
-    for node in decide_path_resolution.own_nodes(function):
+    for node in nodes:
         match node:
             case (
                 ast.Assign(targets=[ast.Name(id=name)], value=value)
@@ -483,18 +517,31 @@ class _ReadScan:
     resolution: Resolution
     aliases: dict[str, frozenset[str]]
     """The names each function binds to a read (``_read_aliases``), by qualified name."""
+    callees: set[int]
+    """The nodes, by identity, that name a function without giving it as a value: the callee of a
+    call, and a name the module binds at its top to another (``decide_path_resolution.aliases``
+    follows those)."""
+    given: set[int]
+    """The nodes, by identity, a ``functools.partial`` that gives the view takes as its function."""
 
-    def __init__(self, context: ReadContext, reads: Reads) -> None:
+    def __init__(self, context: ReadContext, reads: Reads, tree: ast.Module) -> None:
         self.context = context
         self.reads = reads
         self.resolution = context.resolution
         self.aliases = {}
+        self.callees = {
+            id(statement.value)
+            for statement in tree.body
+            if isinstance(statement, ast.Assign) and isinstance(statement.value, ast.Name)
+        }
+        self.given = set()
 
     def enter(self, function: Function, qualname: str, scope: Scope) -> Scope:
         """The scope of ``function``'s body: the run's where the scope around is, or where no
         prediction calls it (``ReadContext.run_alone``); each default of a parameter that names
         a read is a read of the function outside the run's."""
         self.reads.functions[qualname] = function
+        nodes = tuple(decide_path_resolution.own_nodes(function))
         inner = decide_path_resolution.function_scope(
             function,
             qualname,
@@ -502,11 +549,12 @@ class _ReadScan:
             self.resolution,
             disk=self.context.disk,
             run=scope.run or qualname in self.context.run_alone,
+            nodes=nodes,
         )
         taken = frozenset(
             parameter.arg for parameter in decide_path_resolution.parameters(function)
         )
-        self.aliases[qualname] = _read_aliases(function, self.context.names)
+        self.aliases[qualname] = _read_aliases(nodes, self.context.names)
         named = [
             decide_path_resolution.Call(default.lineno, ast.unparse(default))
             for default in decide_path_resolution.defaults(function)
@@ -516,14 +564,15 @@ class _ReadScan:
             self.reads.raw.setdefault(qualname, []).extend(named)
         return inner._replace(
             parameters=scope.parameters | taken,
-            matches=_bound_matches(function, inner, self.resolution),
-            nones=_bound_nones(function, scope.nones),
+            matches=_bound_matches(function, inner, self.resolution, nodes),
+            nones=_bound_nones(function, scope.nones, nodes),
             disk_names=scope.disk_names - taken,
         )
 
     def visit(self, node: ast.AST, scope: Scope) -> bool:
         """Note each read at ``node`` outside the run's branch: a use of the disk, which the walk
-        leaves there, or a call."""
+        leaves there, a call, or a reader named as a value (given to another function, held in a
+        tuple, wrapped in a ``functools.partial``)."""
         context = self.context
         if (
             isinstance(node, ast.expr)
@@ -548,6 +597,11 @@ class _ReadScan:
             ):
                 if scope.run:
                     return True
+                self.callees.add(id(func))
+                if decide_path_resolution.decorator_name(func) == "partial" and self._gives_view(
+                    node, scope
+                ):
+                    self.given.update(id(value) for value in args)
                 call = self._read(node, name, func, scope)
                 if call is not None:
                     receiver = func.value if isinstance(func, ast.Attribute) else None
@@ -560,10 +614,44 @@ class _ReadScan:
                         self._gives_view(value, scope) for value in given
                     )
                     found = self.reads.viewed if through_view else self.reads.raw
-                    found.setdefault(scope.qualname or "<module>", []).append(call)
+                    found.setdefault(scope.qualname or "<module>", []).append(
+                        call._replace(written=ast.unparse(node))
+                    )
+                return False
+            case ast.Name(ctx=ast.Load()) | ast.Attribute(ctx=ast.Load()) if (
+                id(node) not in self.callees
+            ):
+                if scope.run:
+                    return True
+                helper = self._reference(node, scope)
+                if helper is not None:
+                    found = self.reads.viewed if id(node) in self.given else self.reads.raw
+                    found.setdefault(scope.qualname or "<module>", []).append(
+                        decide_path_resolution.Call(node.lineno, ast.unparse(node), helper)
+                    )
                 return False
             case _:
                 return False
+
+    def _reference(self, node: ast.Name | ast.Attribute, scope: Scope) -> Key | None:
+        """The function of pivot ``node`` names as a value, not called
+        (``import_origin.entry_spec`` given to ``combined``), where it is a reader, or, in the
+        scan that finds the readers, any function the scan can tell; else None."""
+        match node:
+            case ast.Name(id=name) if name not in scope.parameters:
+                found = decide_path_resolution.callee(None, name, scope, self.resolution)
+            case ast.Attribute(value=receiver, attr=name):
+                found = decide_path_resolution.callee(receiver, name, scope, self.resolution)
+            case _:
+                return None
+        if found is None or found.key[1].endswith(".__init__"):
+            return None
+        if not isinstance(
+            self.resolution.definitions.get(found.key), ast.FunctionDef | ast.AsyncFunctionDef
+        ):
+            return None
+        readers = self.context.readers
+        return found.key if readers is None or found.key in readers else None
 
     def _gives_view(self, value: ast.expr, scope: Scope) -> bool:
         """Whether ``value``, given to a read, gives it the view: a view, or a callable made
@@ -583,13 +671,18 @@ class _ReadScan:
         )
 
     def _check(self, node: ast.AST, scope: Scope) -> None:
-        """Note ``node`` where it asks the view (a call of a method of a view) or the run's
-        downloads (an attribute of a ``cache.Published``)."""
+        """Note ``node`` where it asks the view (a call of a method of a view, or one that gives
+        the view to a function of pivot that asks it itself, ``ReadContext.checkers``) or the
+        run's downloads (an attribute of a ``cache.Published``)."""
         match node:
             case ast.Call(func=ast.Attribute(value=receiver) as func) if (
                 decide_path_resolution.is_view(
                     receiver, scope, self.resolution, disk=self.context.disk
                 )
+            ):
+                found = decide_path_resolution.Call(node.lineno, ast.unparse(func))
+            case ast.Call(func=ast.Name(id=name) | ast.Attribute(attr=name) as func) if (
+                self._asks_through(node, func, name, scope)
             ):
                 found = decide_path_resolution.Call(node.lineno, ast.unparse(func))
             case ast.Attribute(value=receiver, ctx=ast.Load()) if (
@@ -599,6 +692,26 @@ class _ReadScan:
             case _:
                 return
         self.reads.checks.setdefault(scope.qualname or "<module>", []).append(found)
+
+    def _asks_through(
+        self, call: ast.Call, func: ast.Name | ast.Attribute, name: str, scope: Scope
+    ) -> bool:
+        """Whether ``call`` gives the view to a function of pivot that asks the view itself
+        (``ReadContext.checkers``: ``view_finder._finder_touched``)."""
+        if not self.context.checkers:
+            return False
+        receiver = func.value if isinstance(func, ast.Attribute) else None
+        if receiver is None and name in scope.parameters:
+            return False
+        found = decide_path_resolution.callee(receiver, name, scope, self.resolution)
+        return (
+            found is not None
+            and found.key in self.context.checkers
+            and any(
+                self._gives_view(value, scope)
+                for value in (*call.args, *(keyword.value for keyword in call.keywords))
+            )
+        )
 
     def _read(
         self, node: ast.Call, name: str, func: ast.Name | ast.Attribute, scope: Scope
@@ -634,6 +747,7 @@ class _ReadScan:
             and not passed
             and not syntax
             and not _is_other_types_method(name, node, scope, self.resolution)
+            and not _is_own_method(receiver, found, scope, self.resolution)
         ):
             return decide_path_resolution.Call(line, written)
         if found is not None and (context.readers is None or found.key in context.readers):
@@ -661,8 +775,34 @@ def module_reads(context: ReadContext, tree: ast.Module) -> Reads:
         ),
         disk_names=frozenset() if context.disk else _disk_names(tree, imports),
     )
-    decide_path_resolution.walk_block(tree.body, scope, _ReadScan(context, reads))
+    decide_path_resolution.walk_block(tree.body, scope, _ReadScan(context, reads, tree))
     return reads
+
+
+def _scanned(
+    contexts: Mapping[str, ReadContext], sources: Mapping[str, ast.Module]
+) -> tuple[dict[Key, list[Call]], frozenset[Key]]:
+    """Each read outside the view of each function of ``sources``, each module scanned with its
+    context of ``contexts``, which gives no readers, and each function that asks the view or the
+    run's downloads itself (``Reads.checks``)."""
+    calls: dict[Key, list[Call]] = {}
+    checkers: set[Key] = set()
+    for module, tree in sources.items():
+        found = module_reads(contexts[module], tree)
+        calls.update(((module, function), made) for function, made in found.raw.items())
+        checkers.update((module, function) for function, made in found.checks.items() if made)
+    return calls, frozenset(checkers)
+
+
+def _reached_readers(
+    calls: Mapping[Key, list[Call]],
+    sources: Mapping[str, ast.Module],
+    listed: Collection[Key],
+    guarded: Collection[str],
+) -> frozenset[Key]:
+    """The readers ``calls`` give (``readers``)."""
+    stops = frozenset(key for key in calls if key[0] in guarded and key not in listed)
+    return decide_path_resolution.reaching(calls, decide_path_resolution.aliases(sources), stops)
 
 
 def readers(
@@ -674,15 +814,9 @@ def readers(
     """The readers of ``sources``, each module scanned with its context of ``contexts``, which
     gives no readers: in a module of ``guarded``, each function of ``listed`` (one whose reason
     holds only where it is called); in any other module, each function that makes a read outside
-    the view, a call of a reader that passes it no view included; and each name a module binds
-    to one at its top."""
-    calls = {
-        (module, function): made
-        for module, tree in sources.items()
-        for function, made in module_reads(contexts[module], tree).raw.items()
-    }
-    stops = frozenset(key for key in calls if key[0] in guarded and key not in listed)
-    return decide_path_resolution.reaching(calls, decide_path_resolution.aliases(sources), stops)
+    the view, a call of a reader that passes it no view, or a reader named as a value, included;
+    and each name a module binds to one at its top."""
+    return _reached_readers(_scanned(contexts, sources)[0], sources, listed, guarded)
 
 
 def read_contexts(
@@ -694,8 +828,9 @@ def read_contexts(
 ) -> dict[str, ReadContext]:
     """What the reads of each module of ``guarded`` are found by, where ``sources`` holds each of
     them and each module of pivot they import, the readers are those ``listed`` gives
-    (``readers``), and ``run_alone`` gives the functions of each module that no prediction
-    calls."""
+    (``readers``), the functions that ask the view themselves are found by the same scan
+    (``ReadContext.checkers``), and ``run_alone`` gives the functions of each module that no
+    prediction calls."""
     resolutions = decide_path_resolution.resolutions(sources, guarded)
     foresights = foresight_methods(next(iter(resolutions.values())).definitions)
     held = disk_constants(sources)
@@ -711,8 +846,11 @@ def read_contexts(
         )
         for module, resolution in resolutions.items()
     }
-    found = readers(contexts, sources, listed, guarded)
-    return {module: contexts[module]._replace(readers=found) for module in guarded}
+    calls, checkers = _scanned(contexts, sources)
+    found = _reached_readers(calls, sources, listed, guarded)
+    return {
+        module: contexts[module]._replace(readers=found, checkers=checkers) for module in guarded
+    }
 
 
 def _keyword(call: ast.Call, name: str) -> ast.expr | None:
@@ -774,10 +912,14 @@ def _writes_path(
             return True
 
 
-def _write(call: ast.Call, scope: Scope, context: WriteContext) -> Call | None:
-    """``call``, where it is a write, else None; where ``context`` gives no write helpers, a call
-    of each function the scan can tell (``decide_path_resolution.callee``) counts as one of a
-    write helper."""
+def _write(
+    call: ast.Call, scope: Scope, context: WriteContext, aliases: frozenset[str]
+) -> Call | None:
+    """``call``, where it is a write, else None: one of a name the function binds to a write by
+    ``getattr`` (``aliases``) included; where ``context`` gives no write helpers, a call of each
+    function the scan can tell (``decide_path_resolution.callee``) counts as one of a write
+    helper; where it gives them, a method call on a receiver whose class the scan cannot tell,
+    of a name ``WriteContext.fallback`` holds, is a write."""
     match call.func:
         case ast.Name(id=name):
             receiver = None
@@ -794,11 +936,21 @@ def _write(call: ast.Call, scope: Scope, context: WriteContext) -> Call | None:
         and decide_path_resolution.is_view(call.args[0], scope, resolution, disk=True)
     ):
         return None
-    if _writes_path(call, name, receiver, context.constants, context.names):
-        return decide_path_resolution.Call(call.lineno, ast.unparse(call.func))
+    written = ast.unparse(call.func)
+    if (receiver is None and name in aliases) or _writes_path(
+        call, name, receiver, context.constants, context.names
+    ):
+        return decide_path_resolution.Call(call.lineno, written)
     found = decide_path_resolution.callee(receiver, name, scope, resolution)
     if found is not None and (context.helpers is None or found.key in context.helpers):
-        return decide_path_resolution.Call(call.lineno, ast.unparse(call.func), found.key)
+        return decide_path_resolution.Call(call.lineno, written, found.key)
+    if (
+        found is None
+        and receiver is not None
+        and context.helpers is not None
+        and name in context.fallback
+    ):
+        return decide_path_resolution.Call(call.lineno, written)
     return None
 
 
@@ -808,24 +960,30 @@ class _WriteScan:
     context: WriteContext
     writes: Writes
     resolution: Resolution
+    aliases: dict[str, frozenset[str]]
+    """The names each function binds to a write by ``getattr`` (``_read_aliases``), by
+    qualified name."""
 
     def __init__(self, context: WriteContext, writes: Writes) -> None:
         self.context = context
         self.writes = writes
         self.resolution = context.resolution
+        self.aliases = {}
 
     def enter(self, function: Function, qualname: str, scope: Scope) -> Scope:
         """The scope of ``function``'s body, which no write switch around it reaches: a write is a
         foreseen write point only in its own function's switch."""
         self.writes.functions[qualname] = function
+        nodes = tuple(decide_path_resolution.own_nodes(function))
+        self.aliases[qualname] = _read_aliases(nodes, self.context.names)
         return decide_path_resolution.function_scope(
-            function, qualname, scope, self.resolution, disk=True, run=False
+            function, qualname, scope, self.resolution, disk=True, run=False, nodes=nodes
         )
 
     def visit(self, node: ast.AST, scope: Scope) -> bool:
         """Note ``node`` where it is a write: a foreseen write point in the run's branch."""
         if isinstance(node, ast.Call):
-            call = _write(node, scope, self.context)
+            call = _write(node, scope, self.context, self.aliases.get(scope.qualname, frozenset()))
             if call is not None:
                 found = self.writes.foreseen if scope.run else self.writes.raw
                 found.setdefault(scope.qualname or "<module>", []).append(call)
@@ -872,13 +1030,15 @@ def write_contexts(
     guarded: Collection[str],
     names: frozenset[str],
     stops: frozenset[Key],
+    fallback: frozenset[str],
 ) -> dict[str, WriteContext]:
     """What the writes of each module of ``guarded`` are found by, where ``sources`` holds each
     of them and each module of pivot they import, where the write helpers are
-    (``write_helpers``, stopped at ``stops``)."""
+    (``write_helpers``, stopped at ``stops``), and ``fallback`` names the methods a call on a
+    receiver of no class the scan can tell is a write of."""
     contexts = {
         module: WriteContext(
-            resolution, None, decide_path_resolution.constants(sources[module]), names
+            resolution, None, decide_path_resolution.constants(sources[module]), names, fallback
         )
         for module, resolution in decide_path_resolution.resolutions(sources, guarded).items()
     }

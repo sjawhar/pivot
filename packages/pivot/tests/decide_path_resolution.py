@@ -50,7 +50,7 @@ from typing import TYPE_CHECKING, NamedTuple, Protocol, cast
 import pivot
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping
+    from collections.abc import Iterable, Iterator, Mapping, Sequence
 
 SOURCE = pathlib.Path(pivot.__file__).parent
 """Pivot's source, which each module is parsed from."""
@@ -94,13 +94,22 @@ class Imports(NamedTuple):
 
 class Call(NamedTuple):
     """One read or write: its line, the callee as written, for a call of a reader or a write
-    helper that function by module and qualified name, and whether it reads the disk where the
-    disk is not the view (``DISK`` used, or None given for a required foresight)."""
+    helper that function by module and qualified name, whether it reads the disk where the disk
+    is not the view (``DISK`` used, or None given for a required foresight), and, for a call, the
+    call as written with its arguments."""
 
     line: int
     call: str
     helper: Key | None = None
     disk: bool = False
+    written: str | None = None
+
+    @property
+    def key(self) -> str:
+        """What the guard's outside list keys this read by: the call as written with its
+        arguments, or, for a use of the disk, a reader named as a value or a default, the
+        expression itself."""
+        return self.call if self.written is None else self.written
 
 
 class Switch(NamedTuple):
@@ -650,9 +659,9 @@ def _lineage(classes: Classes, key: Key) -> Iterator[Key]:
 
 def class_of(node: ast.expr, scope: Scope, resolution: Resolution) -> Key | None:
     """The class of the instance ``node`` is, where the scan can tell: ``self`` or ``cls`` in a
-    method, a name bound to an instance, an instance made in place, or an attribute, or a
-    subscript by a string, that the class of its receiver, or a base of it, declares with a
-    class."""
+    method, a name bound to an instance, an instance made in place, an attribute, or a subscript
+    by a string, that the class of its receiver, or a base of it, declares with a class, or an
+    element of a name bound to a literal container of instances of one class."""
     match node:
         case ast.Name(id="self" | "cls") if scope.owner is not None:
             return (resolution.module, scope.owner)
@@ -670,6 +679,8 @@ def class_of(node: ast.expr, scope: Scope, resolution: Resolution) -> Key | None
                 if found is not None:
                     return found
             return None
+        case ast.Subscript(value=ast.Name(id=name)):
+            return scope.instances.get(f"{name}[]")
         case ast.Call(func=func):
             return _made_class(
                 func,
@@ -731,7 +742,12 @@ def is_view(node: ast.expr, scope: Scope, resolution: Resolution, *, disk: bool)
 
 
 def _bound_views(
-    function: Function, scope: Scope, resolution: Resolution, owner: str | None, disk: bool
+    function: Function,
+    scope: Scope,
+    resolution: Resolution,
+    owner: str | None,
+    disk: bool,
+    nodes: Sequence[ast.AST],
 ) -> frozenset[str]:
     """The names bound to a view inside ``function``, in whose body ``scope`` holds the views
     around it, and a method of the class ``owner`` where given: its own, the first parameter of a
@@ -744,9 +760,7 @@ def _bound_views(
         names.add(positional[0].arg)
     names.update(scope.views - {parameter.arg for parameter in taken})
     assignments = [
-        node
-        for node in own_nodes(function)
-        if isinstance(node, ast.Assign | ast.AnnAssign | ast.NamedExpr)
+        node for node in nodes if isinstance(node, ast.Assign | ast.AnnAssign | ast.NamedExpr)
     ]
     while True:
         known = frozenset(names)
@@ -790,21 +804,68 @@ def _mapped_value(func: ast.expr, method: str, scope: Scope, resolution: Resolut
             return None
 
 
-def _bound_instances(function: Function, scope: Scope, resolution: Resolution) -> dict[str, Key]:
+def _container_class(
+    value: ast.expr, module: str, imports: Imports, resolution: Resolution
+) -> Key | None:
+    """The class of each instance a list, tuple, set or dict literal holds, where each is one made
+    of that same class (``{0: lock.StageLock('s', d)}``)."""
+    match value:
+        case ast.List(elts=held) | ast.Tuple(elts=held) | ast.Set(elts=held):
+            pass
+        case ast.Dict(values=held):
+            pass
+        case _:
+            return None
+    made = {
+        _made_class(item.func, module, imports, resolution.definitions, resolution.factories)
+        if isinstance(item, ast.Call)
+        else None
+        for item in held
+    }
+    return next(iter(made)) if len(made) == 1 else None
+
+
+def _entered_class(func: ast.expr, scope: Scope, resolution: Resolution) -> Key | None:
+    """The class of the instance ``func`` makes, where its ``__enter__``, or a base's, gives that
+    instance (annotated ``Self`` or the class): what a ``with`` of it binds."""
+    made = _made_class(
+        func, resolution.module, scope.imports, resolution.definitions, resolution.factories
+    )
+    if made is None:
+        return None
+    for current in _lineage(resolution.classes, made):
+        entered = resolution.definitions.get((current[0], f"{current[1]}.__enter__"))
+        if isinstance(entered, ast.FunctionDef | ast.AsyncFunctionDef):
+            return made if is_type(entered.returns, frozenset({"Self", current[1]})) else None
+    return None
+
+
+def _bound_instances(
+    function: Function, scope: Scope, resolution: Resolution, nodes: Sequence[ast.AST]
+) -> dict[str, Key]:
     """The names bound to an instance of a class inside ``function``, defined in ``scope`` with
-    its own imports: each parameter or variable annotated with a class, each variable assigned an
-    instance made by a constructor or factory, or a value a mapping's ``get`` gives, each target of
-    a loop over a mapping's ``values``, where the class around the mapping declares the class of
-    its values (``_mapped_value``), and those around it it does not take as a parameter."""
+    its own imports: each parameter or variable annotated with a class; each variable assigned an
+    instance made by a constructor or factory, an attribute or a subscript whose class the scan
+    can tell (``held = self.store``), or a value a mapping's ``get`` gives; each target of a loop
+    over a mapping's ``values``, where the class around the mapping declares the class of its
+    values (``_mapped_value``); each name a ``with`` binds to an instance whose ``__enter__``
+    gives it (``with state.StateDB(...) as db``); for a variable assigned a literal list, tuple,
+    set or dict of instances of one class, its elements (under the name and ``[]``, which
+    ``class_of`` reads for a subscript of it); and those around it it does not take as a
+    parameter."""
     taken = parameters(function)
     given = {parameter.arg for parameter in taken}
-    names = {name: key for name, key in scope.instances.items() if name not in given}
+    names = {
+        name: key
+        for name, key in scope.instances.items()
+        if name not in given and name.removesuffix("[]") not in given
+    }
     module, imports, known = resolution.module, scope.imports, resolution.definitions
     for parameter in taken:
         key = _annotated_class(parameter.annotation, module, imports, known)
         if key is not None:
             names[parameter.arg] = key
-    for node in own_nodes(function):
+    for node in nodes:
         match node:
             case ast.AnnAssign(target=ast.Name(id=name), annotation=annotation):
                 key = _annotated_class(annotation, module, imports, known)
@@ -815,8 +876,27 @@ def _bound_instances(function: Function, scope: Scope, resolution: Resolution) -
                 key = _made_class(func, module, imports, known, resolution.factories)
                 if key is None:
                     key = _mapped_value(func, "get", scope._replace(instances=names), resolution)
+            case ast.Assign(
+                targets=[ast.Name(id=name)], value=ast.Attribute() | ast.Subscript() as value
+            ):
+                key = class_of(value, scope._replace(instances=names), resolution)
+            case ast.Assign(targets=[ast.Name(id=bound)], value=value):
+                key = _container_class(value, module, imports, resolution)
+                name = f"{bound}[]"
             case ast.For(target=ast.Name(id=name), iter=ast.Call(func=func)):
                 key = _mapped_value(func, "values", scope._replace(instances=names), resolution)
+            case ast.With(items=items) | ast.AsyncWith(items=items):
+                for item in items:
+                    match item:
+                        case ast.withitem(
+                            context_expr=ast.Call(func=func), optional_vars=ast.Name(id=bound)
+                        ):
+                            entered = _entered_class(func, scope, resolution)
+                            if entered is not None:
+                                names[bound] = entered
+                        case _:
+                            pass
+                continue
             case _:
                 continue
         if key is not None:
@@ -832,20 +912,21 @@ def function_scope(
     *,
     disk: bool,
     run: bool,
+    nodes: Sequence[ast.AST],
 ) -> Scope:
     """The scope of ``function``'s body, named ``qualname``, defined in ``scope``: its imports,
     instances, write switches and views (``DISK`` one where ``disk``), with ``run`` whether the
-    run alone takes it."""
+    run alone takes it, where ``nodes`` are its own nodes (``own_nodes``)."""
     inner = scope._replace(
         qualname=qualname,
         in_function=True,
         switches=_bound_switches(function, scope.switches),
         run=run,
-        imports=scope.imports.extended(own_imports(function)),
+        imports=scope.imports.extended(_merged(nodes)),
     )
-    inner = inner._replace(instances=_bound_instances(function, inner, resolution))
+    inner = inner._replace(instances=_bound_instances(function, inner, resolution, nodes))
     owner = None if scope.in_function else scope.owner
-    return inner._replace(views=_bound_views(function, inner, resolution, owner, disk))
+    return inner._replace(views=_bound_views(function, inner, resolution, owner, disk, nodes))
 
 
 def _method(key: Key, definitions: Mapping[Key, Definition], *, instance: bool) -> Callee:
@@ -885,9 +966,15 @@ def callee(
             return _method((made[0], f"{made[1]}.{name}"), definitions, instance=True)
         case _:
             held = _class(receiver, module, imports, definitions)
+            if held is not None:
+                return _method((held[0], f"{held[1]}.{name}"), definitions, instance=False)
+            held = class_of(receiver, scope, resolution)
             if held is None:
                 return None
-            return _method((held[0], f"{held[1]}.{name}"), definitions, instance=False)
+            for current in _lineage(resolution.classes, held):
+                if (current[0], f"{current[1]}.{name}") in definitions:
+                    return _method((current[0], f"{current[1]}.{name}"), definitions, instance=True)
+            return _method((held[0], f"{held[1]}.{name}"), definitions, instance=True)
     if isinstance(definitions.get(key), ast.ClassDef):
         return Callee((key[0], f"{key[1]}.__init__"), True)
     return Callee(key, False)
