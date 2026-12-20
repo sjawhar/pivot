@@ -1,23 +1,49 @@
-"""Each prediction of a `pivot repro --checkout-missing` run decides each stage as that run does
-where the run reaches, through a lock or a cache directory, a tracked path its start restores.
+"""Each prediction of a run decides each stage as that run does where the run reaches, through a
+cache prefix lock, a cache prefix directory or an artifact lock, a path it writes itself earlier:
+a tracked path `--checkout-missing` restores at its start, an object it downloads, or a temporary
+its sweep removes. Each family is one test, its rows named by the family's prefix:
 
-- A cache prefix lock (``.pivot/cache/files/<prefix>/.pivot_cache.lock``) links to a tracked
-  file, and the run, with `--remote-run-cache`, downloads a remote row's object into that prefix
+- ``sweep-*``: a cache prefix lock (``.pivot/cache/files/<prefix>/.pivot_cache.lock``) links to
+  a tracked file, or to a file of a tracked directory (``sweep-tree-*``), and the run, with
+  `--checkout-missing --remote-run-cache`, downloads a remote row's object into that prefix
   through the lock. The restored file holds its object's mtime (a copy keeps it, a hard link
   shares it, a symlink reaches it), so the lock records a sweep within the hour unless that
-  object is older; the sweep's touch lands on the inode every hard link of the object shares.
-- An artifact lock (``.pivot/locks/<sha>``) links to a tracked file, or into a tracked directory
-  restored as a link to the cache's read-only whole tree, and the run's settle of p/s opens it to
-  read and write.
-- A cache prefix directory is a link to a tracked directory, and the run stages a downloaded
-  object in it.
+  object is older (``-aged-``). Each checkout mode has a plain row, one with a killed temporary
+  in the prefix and one whose prefix this user can write and search but not list.
+- ``inode-*``: two prefix locks reach one restored inode. The first lock's sweep touches it; the
+  later stage's staging opens the second lock, in a prefix this user can write and search but
+  not list, through a hard link of that inode or a copy restored after the touch, finds the
+  touch and sweeps nothing.
+- ``prefix-dir-*``: a cache prefix directory is a link to a tracked directory the run restores,
+  and the run stages a downloaded object in it: a restored copy takes it, and a link to the
+  cache's read-only whole tree refuses it.
+- ``artifact-*``: an artifact lock (``.pivot/locks/<sha>``) links to a tracked file, or to a lock
+  or a member of a tracked directory restored as a link to the cache's read-only whole tree
+  (``artifact-tree-*``), and the run's settle of p/s opens it to read and write. The
+  ``artifact-link-limit-*`` rows restore as a hard link a file whose object already has 127
+  links, or a directory of 130 files of one object: the kernel still makes the link, so the
+  restored file is read-only and the open is refused.
+- ``temp-lock-*``: with `--remote-run-cache` alone, the prefix lock of p/first's object links to
+  a pivot temporary in that prefix (a file, or a file in a temporary directory). When the
+  temporary is two hours old, the run's sweep removes it.
+- ``output-lock-object-*``: with `--remote-run-cache` alone and hard links first among the
+  checkout modes, the prefix lock of p/second's object links to p/first's output, which the run
+  restores as a hard link of the object it downloads earlier in the run.
+- ``tree-*``: p/d's output is deleted, and the run restores it as a link to its whole tree. An
+  unmarked tree the run checks and marks, staging the marker in the tree's prefix, whose lock
+  links to a temporary there; when that temporary is two hours old, the sweep removes it. Each
+  row has a twin with `--checkout-missing` (``-checkout-missing``).
 
-Each row's tracked path is deleted before the commands, its .pvt and cache objects kept; each
-control leaves it in place. The predictions are `pivot repro`, `repro --keep-going` and the
-leave-out form (`--all --keep-going`), each with `--dry-run --json` and with `--explain`, and
-`pivot run p/s` with both where the run reads no remote row; each takes the run's options and is
-held to the run it predicts in a copy of the project made before any of them. `pivot status`,
-``pivot.api.stage_decisions`` and the RPC take no `--checkout-missing`: none predicts these runs.
+In the sweep, inode, prefix-dir and artifact families the tracked path is deleted before the
+commands, with its .pvt and cache objects kept, except in the controls that keep it in place.
+Each ``-control`` row changes the state its family's regression rows need (the path in place, a
+fresh object or temporary, a second file with its own object, the object already in the cache,
+the tree marked, few links) and must agree as well. The predictions are `pivot repro`,
+`repro --keep-going` and the leave-out form (`--all --keep-going`), each with `--dry-run --json`
+and with `--explain`, and for the families that read no remote row also `pivot run p/s` (or
+`p/n`) with both. Each takes the run's options and is held to the run it predicts in a copy of
+the project made before any of them. `pivot status`, ``pivot.api.stage_decisions`` and the
+RPC are not compared: they take no `--checkout-missing`, which most rows run with.
 
 The fixed cases (``_FIXED``) run in the normal test job: each row with the two predictions of one
 run command, the commands of its family taken in turn down its regression rows, then its other
