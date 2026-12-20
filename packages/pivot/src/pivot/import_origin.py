@@ -14,7 +14,7 @@ import importlib.machinery
 import os
 import sys
 import types
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
@@ -117,23 +117,46 @@ def find_spec(
     `sys.meta_path` in order, the filesystem finder asked as `path_finder` (`PathFinder.find_spec`,
     or one that reads the workspace where a caller does) searching `path`. A submodule is
     searched in its package's spec's directories, as an import searches the package's
-    `__path__`."""
+    `__path__`; a namespace package's are its portions in its parent's directories
+    (`_portions`), never read from the import system's own search path for it, which looks its
+    parent up in `sys.modules`, where an unimported parent is not."""
     search: Sequence[str] | None = None
     spec: importlib.machinery.ModuleSpec | None = None
     parts = name.split(".")
     for index in range(len(parts)):
-        spec = _find_one(".".join(parts[: index + 1]), search, path, path_finder)
+        fullname = ".".join(parts[: index + 1])
+        spec = find_one(fullname, search, path, path_finder)
         if spec is None:
             return None
+        # Typed as a list, but `PathFinder` gives a namespace package its own `_NamespacePath`.
+        if not isinstance(cast("object", spec.submodule_search_locations), list | tuple | None):
+            spec = _portions(fullname, path if search is None else search)
         search = spec.submodule_search_locations
         if search is None and index + 1 < len(parts):
             return None
     return spec
 
 
-def _find_one(
+def _portions(fullname: str, parent: Sequence[str]) -> importlib.machinery.ModuleSpec:
+    """The spec of namespace package `fullname` that the filesystem finder found in the
+    directories `parent`: each portion a directory of its name in one of them, as the finder
+    found no module or regular package of that name in any (`FileFinder.find_spec`)."""
+    tail = fullname.rpartition(".")[2]
+    namespace = importlib.machinery.ModuleSpec(fullname, None, is_package=True)
+    namespace.submodule_search_locations = [
+        portion
+        for directory in parent
+        if os.path.isdir(portion := os.path.join(os.getcwd(), directory, tail))
+    ]
+    return namespace
+
+
+def find_one(
     fullname: str, search: Sequence[str] | None, path: Sequence[str], path_finder: PathFinder
 ) -> importlib.machinery.ModuleSpec | None:
+    """The spec of `fullname` one step of `find_spec` finds, searching `search` (a package's
+    directories) or, for a top-level name, `path`: a built-in or frozen module first, then each
+    finder of `sys.meta_path` in order, the filesystem finder asked as `path_finder`."""
     if search is None:
         if fullname in sys.builtin_module_names:
             return importlib.machinery.BuiltinImporter.find_spec(fullname)
@@ -149,7 +172,10 @@ def _find_one(
         if type(finder).__module__ == "pivot.discovery":
             continue
         if finder is importlib.machinery.PathFinder:
-            spec = path_finder(fullname, list(path if search is None else search))
+            # By its last part, which is all the finder reads: for a dotted name its namespace
+            # package's search path looks the parent up in `sys.modules`, which may not hold it.
+            tail = fullname.rpartition(".")[2]
+            spec = path_finder(tail, list(path if search is None else search))
         else:
             finder_find_spec = getattr(finder, "find_spec", None)
             if finder_find_spec is None:
@@ -171,28 +197,30 @@ def report_worker_origins(report_fd: int) -> None:
     interpreter started as a Pivot worker starts, once given the worker's `sys.path` (also on
     stdin) as loky's `prepare()` gives it: the loaded module's origin when startup already
     imported it (by `site`, a `sitecustomize` or a `.pth` import line, or loky's own imports), else
-    the origin of the spec an import would find (`find_spec`), or None when nothing would.
+    the origin of the spec an import would find (`find_spec`), or None when nothing would; and
+    whether startup imported it, which no file the worker's `sys.path` reaches can then shadow.
     Nothing is imported. The report has its own descriptor because startup code may write to
     stdout.
 
     Input: NUL-separated fields, encoded with `os.fsencode`: the number of names, the names, then
-    the entries of the worker's `sys.path`. Output: `repr` of a dict from name to origin.
+    the entries of the worker's `sys.path`. Output: `repr` of a dict from name to (origin,
+    whether startup imported it).
     """
     fields = os.fsdecode(sys.stdin.buffer.read()).split("\0")
     count = int(fields[0])
     names, path = fields[1 : 1 + count], fields[1 + count :]
     sys.path = path
-    results = dict[str, Origin | None]()
+    results = dict[str, tuple[Origin | None, bool]]()
     for name in names:
         module = sys.modules.get(name)
         if isinstance(module, types.ModuleType):
-            results[name] = of_module(module)
+            results[name] = (of_module(module), True)
             continue
         try:
             spec = find_spec(name, path)
         except Exception as exc:  # noqa: BLE001 - a finder's error is reported, not raised
-            results[name] = ("unknown", f"{type(exc).__name__}: {exc}")
+            results[name] = (("unknown", f"{type(exc).__name__}: {exc}"), False)
         else:
-            results[name] = None if spec is None else of_spec(spec)
+            results[name] = (None if spec is None else of_spec(spec), False)
     with os.fdopen(report_fd, "w", encoding="utf-8") as report:
         report.write(repr(results))

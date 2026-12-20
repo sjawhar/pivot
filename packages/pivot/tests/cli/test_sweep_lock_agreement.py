@@ -1,38 +1,48 @@
 """Each prediction of a `pivot repro --checkout-missing` run decides each stage as that run does
-where a lock the run opens is a symlink to a tracked file the run's start restores, so the run
-opens it through the restored file.
+where the run reaches, through a lock or a cache directory, a tracked path its start restores.
 
-A cache prefix lock (``.pivot/cache/files/<prefix>/.pivot_cache.lock``) links to data/lock-owner,
-and the run, with `--remote-run-cache`, downloads p/first's object from its remote row into that
-prefix. The restored owner holds its fresh object's mtime (a copy keeps it, a hard link shares
-it, a symlink reaches it): the lock records a sweep within the hour, and the run sweeps nothing.
+- A cache prefix lock (``.pivot/cache/files/<prefix>/.pivot_cache.lock``) links to a tracked
+  file, and the run, with `--remote-run-cache`, downloads a remote row's object into that prefix
+  through the lock. The restored file holds its object's mtime (a copy keeps it, a hard link
+  shares it, a symlink reaches it), so the lock records a sweep within the hour unless that
+  object is older; the sweep's touch lands on the inode every hard link of the object shares.
+- An artifact lock (``.pivot/locks/<sha>``) links to a tracked file, or into a tracked directory
+  restored as a link to the cache's read-only whole tree, and the run's settle of p/s opens it to
+  read and write.
+- A cache prefix directory is a link to a tracked directory, and the run stages a downloaded
+  object in it.
 
-An artifact lock (``.pivot/locks/<sha>``) links to data/raw/own.txt, and the run's settle of p/s
-opens it to read and write: a restored copy keeps the owner write bit, and a restored hard link
-shares its object's read-only mode, so that open is refused.
+Each row's tracked path is deleted before the commands, its .pvt and cache objects kept; each
+control leaves it in place. The predictions are `pivot repro`, `repro --keep-going` and the
+leave-out form (`--all --keep-going`), each with `--dry-run --json` and with `--explain`, and
+`pivot run p/s` with both where the run reads no remote row; each takes the run's options and is
+held to the run it predicts in a copy of the project made before any of them. `pivot status`,
+``pivot.api.stage_decisions`` and the RPC take no `--checkout-missing`: none predicts these runs.
 
-The owner is deleted before the commands, its .pvt and cache object kept; each control leaves
-it in place. The predictions are `pivot repro`, `repro --keep-going` and the leave-out form
-(`--all --keep-going`), each with `--dry-run --json` and with `--explain` and the run's options,
-each against the run it predicts in a copy of the project made before any of them. `pivot status`,
-``pivot.api.stage_decisions`` and the RPC take no `--checkout-missing`, and `pivot run` reads no
-remote row: none predicts these runs.
+The fixed cases (``_FIXED``) run in the normal test job: each regression row with every
+prediction its family takes, and each other row with the pair of one run command, the commands
+taken in turn. ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs, beside the fixed cases, cases 0 to N-1 of the
+full grid (``_FULL``, each row with each of its family's predictions), and
+``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; a range that is empty or reaches past the grid
+fails ``test_sweep_lock_agreement_fixed_cases_cover_every_row_and_prediction``.
 """
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import pathlib
 import re
 import stat
 import subprocess
-from typing import TYPE_CHECKING, NamedTuple
+import time
+from typing import TYPE_CHECKING, Any, NamedTuple, cast, override
 
 import pytest
 import xxhash
 
-from pivot.storage import cache, track
+from pivot.storage import cache, removal, track
 from tests import helpers
 from tests.cli import keep_going_agreement
 from tests.cli import test_checkout_missing_predictions as checkout
@@ -42,11 +52,18 @@ from tests.cli import test_skip_decision_agreement as agreement
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    from _pytest.mark import ParameterSet
+
+_SEEDS = "sweep-lock-agreement-seeds"
 _CHECKOUT = ("--checkout-missing",)
+_REMOTE_OPTIONS = (*_CHECKOUT, "--remote-run-cache")
 _MISS = ": remote run cache miss at "
+_AGED = 2 * 3600
 _KEEP_GOING_RUN = ("repro", "--keep-going", "--json")
+# The runs that restore every missing tracked path, whose form each row checks
+_FORMED_RUNS = (checkout._RESTORING_RUN, _KEEP_GOING_RUN, checkout._LEAVE_OUT_RUN)
 # `pivot run --dry-run` reads no remote row
-_SURFACES = {
+_REMOTE_SURFACES = {
     **{
         name: surface
         for name, surface in checkout._surfaces("p/first").items()
@@ -59,16 +76,33 @@ _SURFACES = {
         ("repro", "--keep-going", "--explain"), _KEEP_GOING_RUN, text=True
     ),
 }
+_ARTIFACT_SURFACES = {
+    **_REMOTE_SURFACES,
+    "run_dry_run": checkout._surfaces("p/s")["run_dry_run"],
+    "run_explain": checkout._Surface(
+        ("run", "p/s", "--explain"), ("run", "p/s", "--json"), text=True
+    ),
+}
 # Each checkout mode under test, by the order that puts it first
 _ORDERS = {"copy": ["copy"], "symlink": ["symlink", "copy"], "hardlink": ["hardlink", "copy"]}
-_AS_A_USER = pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes any file")
+# A sweep removes every entry so named, whatever its age; nothing else removes it
+_KILLED = f"{cache._CACHE_TEMP_PREFIX}killed0123"
 
 
 class _Prediction(NamedTuple):
     predicted: dict[str, subprocess.CompletedProcess[str]]
-    """Each of ``_SURFACES``, by name."""
+    """Each prediction made, by name."""
     ran: dict[tuple[str, ...], subprocess.CompletedProcess[str]]
     """Each run they predict, by its command."""
+
+
+def _helper_bytes(avoid: set[str], tag: str) -> bytes:
+    """Bytes whose xxhash64, pivot's cache key, starts with none of the prefixes ``avoid``."""
+    return next(
+        body
+        for body in (f"{tag} {index}\n".encode() for index in range(256))
+        if xxhash.xxh64(body).hexdigest()[:2] not in avoid
+    )
 
 
 def _helper_files(root: pathlib.Path) -> pathlib.Path:
@@ -76,13 +110,14 @@ def _helper_files(root: pathlib.Path) -> pathlib.Path:
 
 
 def _helper_copies(
-    predicting: pathlib.Path, tmp_path: pathlib.Path
+    predicting: pathlib.Path,
+    tmp_path: pathlib.Path,
+    surfaces: Mapping[str, checkout._Surface],
 ) -> dict[tuple[str, ...], pathlib.Path]:
-    """A copy of the project at ``predicting`` for each run ``_SURFACES`` predict, by its command:
+    """A copy of the project at ``predicting`` for each run ``surfaces`` predict, by its command:
     the root of each."""
-    runs = dict.fromkeys(surface.run for surface in _SURFACES.values())
     copies = dict[tuple[str, ...], pathlib.Path]()
-    for index, run in enumerate(runs):
+    for index, run in enumerate(dict.fromkeys(surface.run for surface in surfaces.values())):
         helpers.copy_tree(predicting.parent, tmp_path / f"run-{index}")
         copies[run] = tmp_path / f"run-{index}" / "project"
     return copies
@@ -137,13 +172,14 @@ def _helper_measure(
     home: pathlib.Path,
     options: Sequence[str],
     env: Mapping[str, str],
+    surfaces: Mapping[str, checkout._Surface],
 ) -> _Prediction:
-    """Each prediction of ``_SURFACES`` with ``options`` in ``predicting``, each of which must
+    """Each prediction of ``surfaces`` with ``options`` in ``predicting``, each of which must
     leave its workspace, cache and locks as they were, then each run they predict with
     ``options`` in its root of ``runs``."""
     before = _helper_entries(predicting)
     predicted = dict[str, subprocess.CompletedProcess[str]]()
-    for name, surface in _SURFACES.items():
+    for name, surface in surfaces.items():
         proc = helpers.run_pivot(
             predicting,
             home,
@@ -160,20 +196,38 @@ def _helper_measure(
     return _Prediction(predicted, ran)
 
 
-def _helper_form(path: pathlib.Path, cache_object: pathlib.Path) -> str:
-    """How the file at ``path`` holds the bytes of ``cache_object``: as a symlink, a hard link of
-    it or a copy."""
+def _helper_form(root: pathlib.Path, relpath: str, object_hash: str) -> str:
+    """How the tracked path ``relpath`` stands in the project at ``root``: in or as a link to the
+    cache's whole tree of a directory, a symlink, a directory, a hard link of its cache object
+    ``object_hash`` or a copy."""
+    path = root / relpath
+    trees = os.path.realpath(root / ".pivot" / "cache" / "trees") + os.sep
+    if any(
+        link.is_symlink() and os.path.realpath(link).startswith(trees)
+        for link in (path, path.parent)
+    ):
+        return "tree"
     if path.is_symlink():
         return "symlink"
+    if path.is_dir():
+        return "directory"
+    cache_object = cache.get_cache_path(_helper_files(root), object_hash)
     return "hardlink" if path.stat().st_ino == cache_object.stat().st_ino else "copy"
 
 
 def _helper_ran(proc: subprocess.CompletedProcess[str]) -> dict[str, tuple[object, object, object]]:
-    """Each stage's outcome, run key and reason, as a run's events give them."""
-    return {
-        stage: (event["outcome"], event["run_key"], event["reason"])
-        for stage, event in helpers.completed_stages(proc.stdout).items()
-    }
+    """Each stage a run decides, by its outcome, run key and reason: one it blocks behind a
+    failure waits; one that runs and fails carries its failure, not its decision's reason, so
+    by its outcome and run key; one fail-fast cancels, never decided, is left out."""
+    found = dict[str, tuple[object, object, object]]()
+    for stage, event in helpers.completed_stages(proc.stdout).items():
+        if event["status"] == "blocked":
+            found[stage] = ("waits", None, None)
+        elif event["status"] == "failed" and event.get("outcome") == "run":
+            found[stage] = ("run", event.get("run_key"), None)
+        elif event["status"] != "cancelled":
+            found[stage] = (event.get("outcome"), event.get("run_key"), event.get("reason"))
+    return found
 
 
 def _helper_predicted(
@@ -201,14 +255,17 @@ def _helper_seen(
     proc: subprocess.CompletedProcess[str],
     stages: dict[str, tuple[object, object, object]],
     roots: Sequence[pathlib.Path],
-) -> tuple[str, dict[str, tuple[object, object, str]], list[str]]:
-    """What a command decides: the error it ends with, each of ``stages`` and each line naming a
+) -> tuple[str, dict[str, tuple[object, object, str | None]], list[str]]:
+    """What a command decides: the error it ends with, each of ``stages`` (a waiting stage by its
+    outcome alone, as a run gives one it blocks no reason of its waiting) and each line naming a
     remote row's miss, each root read as ``<root>``. A run that fails a stage exits 1 where its
     prediction, which runs none, exits 0: the run's exit code is its own check."""
     return (
         keep_going_agreement._error(proc.stderr, roots),
         {
-            stage: (outcome, run_key, keep_going_agreement._normal(str(reason), roots))
+            stage: ("waits", None, None)
+            if outcome == "waits"
+            else (outcome, run_key, keep_going_agreement._normal(str(reason), roots))
             for stage, (outcome, run_key, reason) in stages.items()
         },
         [
@@ -223,15 +280,29 @@ def _helper_disagreements(
     predicting: pathlib.Path,
     runs: Mapping[tuple[str, ...], pathlib.Path],
     measured: _Prediction,
+    surfaces: Mapping[str, checkout._Surface],
 ) -> list[str]:
     """Each prediction that decides otherwise than the run it predicts (``_helper_seen``), with
-    what each gives and the prediction's output."""
+    what each gives and the prediction's output; a stage the run cancels is no stage of either,
+    and one it runs and fails is held by its outcome and run key (``_helper_ran``)."""
     found = list[str]()
-    for name, surface in _SURFACES.items():
+    for name, surface in surfaces.items():
         proc, done = measured.predicted[name], measured.ran[surface.run]
+        decided = _helper_ran(done)
+        cancelled = set(helpers.completed_stages(done.stdout)) - set(decided)
+        failed = {
+            (stage, outcome)
+            for stage, (outcome, _, why) in decided.items()
+            if (outcome, why) == ("run", None)
+        }
         roots = (predicting, runs[surface.run])
-        seen = _helper_seen(proc, _helper_predicted(surface, proc), roots)
-        expected = _helper_seen(done, _helper_ran(done), roots)
+        stages = {
+            stage: (outcome, run_key, None if (stage, outcome) in failed else reason)
+            for stage, (outcome, run_key, reason) in _helper_predicted(surface, proc).items()
+            if stage not in cancelled
+        }
+        seen = _helper_seen(proc, stages, roots)
+        expected = _helper_seen(done, decided, roots)
         if seen != expected:
             found.append(
                 f"{name} gives {seen}\nits run gives {expected}\n{proc.stdout}{proc.stderr}"
@@ -239,150 +310,628 @@ def _helper_disagreements(
     return found
 
 
+def _helper_formed(
+    runs: Mapping[tuple[str, ...], pathlib.Path], measured: _Prediction
+) -> list[tuple[pathlib.Path, subprocess.CompletedProcess[str]]]:
+    """The root and the run of each of ``runs`` that restores every missing tracked path."""
+    return [(root, measured.ran[run]) for run, root in runs.items() if run in _FORMED_RUNS]
+
+
 # =============================================================================
-# A cache prefix lock that reaches a restored file
+# The rows and the cases each test runs
 # =============================================================================
-
-_LOCK_OWNER = "data/lock-owner"
-_SWEEP_OPTIONS = (*_CHECKOUT, "--remote-run-cache")
-# A sweep removes every entry so named, whatever its age; nothing else removes it
-_KILLED = f"{cache._CACHE_TEMP_PREFIX}killed0123"
-# Each row by its owner's deletion, the killed temporaries left in the lock's prefix and the
-# prefix's mode; 0o300 lets this user write and search the prefix but not list it
-_SWEEP_ROWS = {
-    "restored": (True, (), 0o755),
-    "killed-temporary": (True, (_KILLED,), 0o755),
-    "unreadable-prefix": (True, (_KILLED,), 0o300),
-    "owner-present-control": (False, (_KILLED,), 0o300),
-}
-
-
-class _Pushed(NamedTuple):
-    """The chain project (``shared._clones``) whose clone A ran and pushed its rows and objects:
-    the directory holding clone B, which holds no lock, row or object of a run and tracks
-    data/lock-owner (copied), and what the remote and the owner hold."""
-
-    template: pathlib.Path
-    home: pathlib.Path
-    remote: helpers.Remote
-    keys: dict[str, str]
-    """Clone A's run key of each stage."""
-    target: str
-    """The hash of p/first's output object, which its row downloads under the lock's prefix."""
-    owner: bytes
-    owner_hash: str
 
 
 class _SweepCase(NamedTuple):
     order: list[str]
     """``cache.checkout_mode``, the mode under test first."""
-    removed: bool
-    """Whether data/lock-owner is deleted before the commands."""
+    owner: str
+    """The tracked file the prefix lock's open reaches."""
+    link: str
+    """The lock's link text; ``{root}`` is the project root."""
+    removed: str
+    """The tracked path deleted before the commands, or nothing."""
+    linked: bool
+    """Whether the owner stands as the symlink to its object a SYMLINK restore makes."""
+    aged: bool
+    """Whether the owner's object is two hours old, so that a lock through it is due a sweep."""
     left: tuple[str, ...]
+    """The temporaries a killed process left in the lock's prefix."""
     prefix_mode: int
     owner_form: str
-    """How data/lock-owner holds its object's bytes after the run (``_helper_form``)."""
+    """How the owner holds its object's bytes after the run (``_helper_form``)."""
 
 
-_SWEEP_CASES = [
-    pytest.param(
-        _SweepCase(order, removed, left, prefix_mode, mode if removed else "copy"),
-        id=f"{mode}-{row}",
-        marks=() if prefix_mode & stat.S_IRUSR else _AS_A_USER,
+_LOCK_OWNER = "data/lock-owner"
+_DIR_OWNER = "data/d/lock"
+
+
+def _helper_sweep_rows() -> dict[str, _SweepCase]:
+    owned = (_LOCK_OWNER, "{root}/" + _LOCK_OWNER)
+    # 0o300 lets this user write and search the prefix but not list it
+    rows = {
+        f"sweep-{mode}-{row}": _SweepCase(
+            order, *owned, removed, False, False, left, prefix_mode, form
+        )
+        for mode, order in _ORDERS.items()
+        for row, removed, left, prefix_mode, form in (
+            ("restored", _LOCK_OWNER, (), 0o755, mode),
+            ("killed-temporary", _LOCK_OWNER, (_KILLED,), 0o755, mode),
+            ("unreadable-prefix", _LOCK_OWNER, (_KILLED,), 0o300, mode),
+            ("owner-present-control", "", (_KILLED,), 0o300, "copy"),
+        )
+    }
+    symlink = _ORDERS["symlink"]
+    rows["sweep-symlink-aged-restored"] = _SweepCase(
+        symlink, *owned, _LOCK_OWNER, False, True, (_KILLED,), 0o755, "symlink"
     )
-    for mode, order in _ORDERS.items()
-    for row, (removed, left, prefix_mode) in _SWEEP_ROWS.items()
+    rows["sweep-symlink-aged-owner-present-control"] = _SweepCase(
+        symlink, *owned, "", True, True, (_KILLED,), 0o755, "symlink"
+    )
+    tree = (_DIR_OWNER, "../../../../" + _DIR_OWNER)
+    rows["sweep-tree-owner-restored"] = _SweepCase(
+        symlink, *tree, "data/d", False, False, (_KILLED,), 0o755, "tree"
+    )
+    rows["sweep-tree-owner-present-control"] = _SweepCase(
+        symlink, *tree, "", False, False, (_KILLED,), 0o755, "copy"
+    )
+    return rows
+
+
+_SWEEP_ROWS = _helper_sweep_rows()
+
+
+class _InodeCase(NamedTuple):
+    order: list[str]
+    second: str
+    """What the second lock reaches: data/b holding data/a's bytes (``same``) or its own
+    (``own``), or p/second's output, which the run restores after its first staging
+    (``output``), data/a then holding that output's bytes."""
+    aged: bool
+    """Whether data/a's object is two hours old, so that the first lock is due a sweep."""
+    later: str
+    """The stage whose output's prefix the second lock is in."""
+    second_form: str
+    """How the second lock's file holds its object's bytes after the run (``_helper_form``)."""
+
+
+_INODE_ROWS = {
+    "inode-shared-aged": _InodeCase(["hardlink"], "same", True, "p/second", "hardlink"),
+    "inode-copied-after-touch": _InodeCase(["hardlink", "copy"], "output", True, "p/third", "copy"),
+    "inode-own-object-control": _InodeCase(["hardlink"], "own", True, "p/second", "hardlink"),
+    "inode-fresh-control": _InodeCase(["hardlink"], "same", False, "p/second", "hardlink"),
+}
+
+
+class _ArtifactCase(NamedTuple):
+    order: list[str]
+    target: str
+    """The artifact lock's link text; ``{root}`` is the project root."""
+    removed: str
+    """The tracked path deleted before the commands, or nothing."""
+    refused: bool
+    """Whether the run's open of the lock to read and write is refused, failing p/s."""
+    checked: str
+    """The tracked path whose form the run leaves (``form``)."""
+    form: str
+    """How ``checked`` stands after the run (``_helper_form``)."""
+
+
+_OWN = "data/raw/own.txt"
+_OWN_BYTES = b"lock owner\n"
+_OWN_HASH = xxhash.xxh64(_OWN_BYTES).hexdigest()
+_OWN_LINK = "{root}/" + _OWN
+_ARTIFACT_ROWS = {
+    "artifact-copy-restored": _ArtifactCase(_ORDERS["copy"], _OWN_LINK, _OWN, False, _OWN, "copy"),
+    "artifact-hardlink-restored": _ArtifactCase(
+        _ORDERS["hardlink"], _OWN_LINK, _OWN, True, _OWN, "hardlink"
+    ),
+    "artifact-owner-present-control": _ArtifactCase(
+        _ORDERS["copy"], _OWN_LINK, "", False, _OWN, "copy"
+    ),
+    "artifact-tree-lock-restored": _ArtifactCase(
+        _ORDERS["symlink"], "../../data/d/x.lock", "data/d", True, "data/d", "tree"
+    ),
+    "artifact-tree-member-restored": _ArtifactCase(
+        _ORDERS["symlink"], "../../data/d/f.txt", "data/d", True, "data/d", "tree"
+    ),
+    "artifact-tree-present-control": _ArtifactCase(
+        _ORDERS["symlink"], "../../data/d/x.lock", "", False, "data/d", "directory"
+    ),
+}
+
+
+class _PrefixDirCase(NamedTuple):
+    order: list[str]
+    removed: bool
+    """Whether the tracked directory the prefix links to is deleted before the commands."""
+    whole_tree: bool
+    """Whether the cache holds its whole tree, which a SYMLINK restore links, read-only."""
+    form: str
+    """How the tracked directory stands after the run (``_helper_form``)."""
+    staged: bool
+    """Whether the run stages p/first's object in it and restores every stage from its row."""
+
+
+_PREFIX_DIR_ROWS = {
+    "prefix-dir-copy-restored": _PrefixDirCase(_ORDERS["copy"], True, False, "directory", True),
+    "prefix-dir-tree-restored": _PrefixDirCase(_ORDERS["symlink"], True, True, "tree", False),
+    "prefix-dir-present-control": _PrefixDirCase(_ORDERS["copy"], False, False, "directory", True),
+}
+
+# Each family's rows, with the predictions it takes
+_FAMILIES: tuple[tuple[Mapping[str, object], Mapping[str, checkout._Surface]], ...] = (
+    (_SWEEP_ROWS, _REMOTE_SURFACES),
+    (_INODE_ROWS, _REMOTE_SURFACES),
+    (_ARTIFACT_ROWS, _ARTIFACT_SURFACES),
+    (_PREFIX_DIR_ROWS, _REMOTE_SURFACES),
+)
+# The rows a defect was shown on, each on every prediction its family takes
+_REGRESSIONS = frozenset(
+    {
+        "sweep-copy-unreadable-prefix",
+        "sweep-hardlink-unreadable-prefix",
+        "sweep-symlink-restored",
+        "sweep-symlink-killed-temporary",
+        "sweep-symlink-unreadable-prefix",
+        "sweep-symlink-aged-restored",
+        "sweep-tree-owner-restored",
+        "inode-shared-aged",
+        "inode-copied-after-touch",
+        "artifact-copy-restored",
+        "artifact-hardlink-restored",
+        "artifact-tree-lock-restored",
+        "artifact-tree-member-restored",
+        "prefix-dir-copy-restored",
+        "prefix-dir-tree-restored",
+    }
+)
+# The rows whose form needs a user the filesystem refuses: an unlistable prefix, a read-only
+# lock or tree
+_AS_A_USER = frozenset(
+    {
+        *(row for row, case in _SWEEP_ROWS.items() if not case.prefix_mode & stat.S_IRUSR),
+        *_INODE_ROWS,
+        *(row for row, case in _ARTIFACT_ROWS.items() if case.refused),
+        "prefix-dir-tree-restored",
+    }
+)
+
+
+class _Pair(NamedTuple):
+    """A case of the full grid: a row and one of its family's predictions, both by name."""
+
+    row: str
+    surface: str
+
+    @override
+    def __str__(self) -> str:
+        return f"{self.row}:{self.surface}"
+
+
+_FULL = [
+    _Pair(row, surface) for rows, surfaces in _FAMILIES for row in rows for surface in surfaces
 ]
+
+
+def _fixed() -> list[_Pair]:
+    """Each regression row with every prediction its family takes; each other row with the two
+    predictions of one run that restores every missing tracked path, those runs taken in turn
+    down the rows."""
+    pairs = list[_Pair]()
+    others = 0
+    for rows, surfaces in _FAMILIES:
+        for row in rows:
+            if row in _REGRESSIONS:
+                pairs += [_Pair(row, surface) for surface in surfaces]
+                continue
+            run = _FORMED_RUNS[others % len(_FORMED_RUNS)]
+            others += 1
+            pairs += [_Pair(row, name) for name, surface in surfaces.items() if surface.run == run]
+    return pairs
+
+
+_FIXED = _fixed()
+
+
+def _params(rows: Mapping[str, object]) -> list[ParameterSet]:
+    """Each of ``rows`` the cases (``helpers.seeded_cases``) hold, with the predictions they make
+    on it."""
+    chosen = dict[str, list[str]]()
+    for pair in helpers.seeded_cases(_FULL, _FIXED):
+        if pair.row in rows:
+            chosen.setdefault(pair.row, []).append(pair.surface)
+    marked = pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes any file")
+    return [
+        pytest.param(row, tuple(names), id=row, marks=[marked] if row in _AS_A_USER else [])
+        for row, names in chosen.items()
+    ]
+
+
+# =============================================================================
+# The chain whose clone A pushed its rows, and its clone B
+# =============================================================================
+
+
+class _Pushed(NamedTuple):
+    """The chain project (``shared._clones``) whose clone A ran and pushed its rows and objects:
+    the directory holding clone B, which holds no lock, row or stage output, and its home; the
+    remote, on this process's moto server; clone A's run key of each stage, the hash and bytes of
+    each stage's output; the bytes of each tracked file of clone B (``_helper_pushed_seed``) and
+    the hash of its directory data/d."""
+
+    template: pathlib.Path
+    home: pathlib.Path
+    remote: helpers.Remote
+    keys: dict[str, str]
+    outputs: dict[str, str]
+    produced: dict[str, bytes]
+    owners: dict[str, bytes]
+    tree: str
+
+
+def _helper_whole_tree(root: pathlib.Path, tracked: pathlib.Path) -> str:
+    """Put in the cache of the project at ``root`` the whole tree of tracked directory
+    ``tracked``, as a SYMLINK commit of a stage output with the same files leaves it
+    (``helpers.cache_whole_tree``), its root read-only (0o555); return the directory's hash."""
+    helpers.cache_whole_tree(root, tracked)
+    record = track.read_pvt_file(track.get_pvt_path(tracked))
+    assert record is not None
+    tree = cache.tree_path(_helper_files(root), record["hash"])
+    assert stat.S_IMODE(tree.stat().st_mode) == 0o555, tree
+    return record["hash"]
+
+
+def _helper_pushed_seed(base: pathlib.Path, endpoint: str) -> dict[str, Any]:
+    """The chain committed and cloned twice under ``base`` with a fresh bucket on the moto server
+    at ``endpoint`` as its remote; clone A ran it and pushed its objects and rows there. Clone B
+    tracks (copied) data/lock-owner and the directory data/d holding the file lock, each object in
+    a prefix no stage's output object is in, and the cache holds data/d's whole tree, as a SYMLINK
+    commit leaves it. Recorded as clone B's directory and home relative to ``base``, the run keys,
+    the outputs, the tracked bytes, data/d's hash and the bucket (``agreement._bucket_record``)."""
+    base.mkdir()
+    bucket = helpers.s3_bucket(endpoint)
+    made = shared._clones(base, bucket.remote)
+    keys = shared._run_and_push(made, bucket.remote)
+    outputs = {
+        stage: content_hash
+        for stage in shared._CHAIN
+        for content_hash in shared._output_hashes(made.a, stage)
+    }
+    stage_prefixes = {content_hash[:2] for content_hash in outputs.values()}
+    taken = set(stage_prefixes)
+    owners = dict[str, str]()
+    for relpath in (_LOCK_OWNER, _DIR_OWNER):
+        body = _helper_bytes(taken, relpath)
+        taken.add(xxhash.xxh64(body).hexdigest()[:2])
+        owners[relpath] = body.decode()
+        (made.b / relpath).parent.mkdir(parents=True, exist_ok=True)
+        (made.b / relpath).write_bytes(body)
+    agreement._configure(made.b, {"cache.checkout_mode": ["copy"]})
+    helpers.ok(helpers.run_pivot(made.b, made.home, "track", _LOCK_OWNER, "data/d"))
+    tree = _helper_whole_tree(made.b, made.b / "data" / "d")
+    files = _helper_files(made.b)
+    assert [prefix for prefix in stage_prefixes if (files / prefix).exists()] == []
+    return {
+        "template": str(made.b.parent.relative_to(base)),
+        "home": str(made.home.relative_to(base)),
+        "keys": keys,
+        "outputs": outputs,
+        "produced": {
+            stage: (made.a / "data" / f"{stage}.txt").read_text() for stage in shared._CHAIN
+        },
+        "owners": owners,
+        "tree": tree,
+        **agreement._bucket_record(bucket),
+    }
 
 
 @pytest.fixture(scope="module")
 def pushed(tmp_path_factory: pytest.TempPathFactory, moto_services: dict[str, str]) -> _Pushed:
-    base = tmp_path_factory.mktemp("sweep-lock-agreement")
-    remote = helpers.s3_bucket(moto_services["s3"]).remote
-    made = shared._clones(base, remote)
-    keys = shared._run_and_push(made, remote)
-    (target,) = shared._output_hashes(made.a, "p/first")
-    owner = next(
-        body
-        for body in (f"prefix lock owner {index}\n".encode() for index in range(256))
-        if xxhash.xxh64(body).hexdigest()[:2] != target[:2]
+    base = helpers.shared_directory(tmp_path_factory, _SEEDS) / "pushed"
+    record = helpers.built_once(
+        base, functools.partial(_helper_pushed_seed, endpoint=moto_services["s3"])
     )
-    agreement._configure(made.b, {"cache.checkout_mode": ["copy"]})
-    (made.b / _LOCK_OWNER).write_bytes(owner)
-    helpers.ok(helpers.run_pivot(made.b, made.home, "track", _LOCK_OWNER))
-    record = track.read_pvt_file(track.get_pvt_path(made.b / _LOCK_OWNER))
-    assert record is not None and record["hash"] == xxhash.xxh64(owner).hexdigest(), record
-    return _Pushed(made.b.parent, made.home, remote, keys, target, owner, record["hash"])
+    bucket, _ = agreement._RemoteSeeds(base, moto_services["s3"])._bucket(record)
+    return _Pushed(
+        base / record["template"],
+        base / record["home"],
+        bucket.remote,
+        record["keys"],
+        record["outputs"],
+        {stage: text.encode() for stage, text in record["produced"].items()},
+        {relpath: text.encode() for relpath, text in record["owners"].items()},
+        record["tree"],
+    )
+
+
+def _helper_pushed_project(
+    pushed: _Pushed, tmp_path: pathlib.Path
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """A copy of clone B under ``tmp_path / "predicting"`` and of its home: their paths."""
+    helpers.copy_tree(pushed.template, tmp_path / "predicting")
+    helpers.copy_tree(pushed.home, tmp_path / "home")
+    return tmp_path / "predicting" / "project", tmp_path / "home"
+
+
+def _helper_object(root: pathlib.Path, body: bytes) -> pathlib.Path:
+    return cache.get_cache_path(_helper_files(root), xxhash.xxh64(body).hexdigest())
+
+
+def _helper_temporaries(prefix: pathlib.Path) -> list[str]:
+    return [name for name in _helper_names(prefix) if name.startswith(cache._CACHE_TEMP_PREFIX)]
+
+
+def _helper_assert_restored(pushed: _Pushed, ran: subprocess.CompletedProcess[str]) -> None:
+    """The run exited 0 and restored every stage from its row at clone A's key."""
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+    assert _helper_ran(ran) == {
+        stage: ("run_cache", pushed.keys[stage], "remote run cache") for stage in shared._CHAIN
+    }, ran.stdout + ran.stderr
+
+
+# =============================================================================
+# A cache prefix lock that reaches a restored file
+# =============================================================================
 
 
 def _helper_prefix(root: pathlib.Path, pushed: _Pushed) -> pathlib.Path:
-    return _helper_files(root) / pushed.target[:2]
+    return _helper_files(root) / pushed.outputs["p/first"][:2]
 
 
 def _helper_sweep_project(
-    pushed: _Pushed, case: _SweepCase, directory: pathlib.Path
-) -> pathlib.Path:
-    """A copy of clone B at ``directory``, checked out in ``case.order``, whose p/first object's
-    prefix holds the lock, a symlink to data/lock-owner, and ``case.left``; its root."""
-    helpers.copy_tree(pushed.template, directory)
-    root = directory / "project"
+    pushed: _Pushed, case: _SweepCase, tmp_path: pathlib.Path
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """A copy of clone B and its home (``_helper_pushed_project``), checked out in
+    ``case.order``, whose p/first object's prefix holds the lock, linked as ``case.link`` says,
+    and ``case.left``."""
+    root, home = _helper_pushed_project(pushed, tmp_path)
     agreement._configure(root, {"cache.checkout_mode": case.order})
-    owner = root / _LOCK_OWNER
-    # The restore leaves the owner its object's mtime: under an hour old, the lock's sweep waits
-    for path in (owner, cache.get_cache_path(_helper_files(root), pushed.owner_hash)):
+    owner = root / case.owner
+    owner_object = _helper_object(root, pushed.owners[case.owner])
+    if case.linked:
+        owner.unlink()
+        owner.symlink_to(owner_object)
+    # The lock records the mtime of the file its open reaches, which the run's restore of the
+    # owner takes from its object or the tree's member: fresh, or over an hour old with ``aged``
+    for path in (owner, owner_object, cache.tree_path(_helper_files(root), pushed.tree) / "lock"):
         os.utime(path)
+    if case.aged:
+        aged = time.time() - _AGED
+        os.utime(owner_object, (aged, aged))
     prefix = _helper_prefix(root, pushed)
     prefix.mkdir()
-    (prefix / cache.PREFIX_LOCK).symlink_to(owner)
+    (prefix / cache.PREFIX_LOCK).symlink_to(case.link.format(root=root))
     for name in case.left:
         (prefix / name).write_bytes(b"half a download\n")
     if case.removed:
-        owner.unlink()
-    return root
+        removal.clear_path(root / case.removed)
+    return root, home
 
 
 def _helper_assert_swept(
     pushed: _Pushed, case: _SweepCase, root: pathlib.Path, ran: subprocess.CompletedProcess[str]
 ) -> None:
-    """The run in ``root`` restored every stage from its row at clone A's key, data/lock-owner as
-    ``case.owner_form`` says, and p/first's object into the lock's prefix, the lock left as it
-    was and ``case.left`` kept, with no staging file left."""
-    shown = ran.stdout + ran.stderr
-    owner = root / _LOCK_OWNER
+    """The run in ``root`` restored every stage from its row at clone A's key, the owner as
+    ``case.owner_form`` says, and p/first's object into the lock's prefix, through the lock, left
+    as it was; it swept the prefix's killed temporaries where the owner's object is over an hour
+    old, and left no staging file."""
+    owner = root / case.owner
     prefix = _helper_prefix(root, pushed)
-    assert ran.returncode == 0, shown
-    assert _helper_ran(ran) == {
-        stage: ("run_cache", pushed.keys[stage], "remote run cache") for stage in shared._CHAIN
-    }, shown
-    assert owner.read_bytes() == pushed.owner
-    owner_object = cache.get_cache_path(_helper_files(root), pushed.owner_hash)
-    assert _helper_form(owner, owner_object) == case.owner_form
-    assert os.readlink(prefix / cache.PREFIX_LOCK) == str(owner)
-    target = cache.get_cache_path(_helper_files(root), pushed.target)
+    body = pushed.owners[case.owner]
+    _helper_assert_restored(pushed, ran)
+    assert owner.read_bytes() == body
+    assert _helper_form(root, case.owner, xxhash.xxh64(body).hexdigest()) == case.owner_form
+    assert os.readlink(prefix / cache.PREFIX_LOCK) == case.link.format(root=root)
+    target = cache.get_cache_path(_helper_files(root), pushed.outputs["p/first"])
     assert stat.S_ISREG(os.lstat(target).st_mode), "the run downloaded p/first's object"
-    left = [name for name in _helper_names(prefix) if name.startswith(cache._CACHE_TEMP_PREFIX)]
-    assert left == list(case.left)
+    assert _helper_temporaries(prefix) == ([] if case.aged else list(case.left))
+    assert stat.S_IMODE(os.lstat(prefix).st_mode) == case.prefix_mode
 
 
-@pytest.mark.parametrize("case", _SWEEP_CASES)
+@pytest.mark.parametrize(("row", "chosen"), _params(_SWEEP_ROWS))
 def test_predictions_agree_where_a_prefix_lock_reaches_a_file_the_run_restores(
-    tmp_path: pathlib.Path, pushed: _Pushed, case: _SweepCase
+    tmp_path: pathlib.Path, pushed: _Pushed, row: str, chosen: tuple[str, ...]
 ) -> None:
-    """The run restores data/lock-owner before any stage, then downloads p/first's object through
-    the lock that reaches it; it keeps a killed temporary in the prefix, and a prefix it can write
-    and search but not list refuses nothing. It restores every stage from its row. Each prediction
-    writes nothing and decides each stage as its run does, with the same outcome, run key and
-    reason, the same error and the same row misses."""
-    predicting = _helper_sweep_project(pushed, case, tmp_path / "predicting")
-    runs = _helper_copies(predicting, tmp_path)
+    """The run restores the owner before any stage, then downloads p/first's object through the
+    lock that reaches it: it sweeps the prefix only where the owner's object is over an hour old,
+    keeping a killed temporary otherwise, and a prefix it can write and search but not list
+    refuses nothing where it sweeps nothing. It restores every stage from its row. Each
+    prediction writes nothing and decides each stage as its run does, with the same outcome, run
+    key and reason, the same error and the same row misses."""
+    case = _SWEEP_ROWS[row]
+    surfaces = {name: _REMOTE_SURFACES[name] for name in chosen}
+    predicting, home = _helper_sweep_project(pushed, case, tmp_path)
+    runs = _helper_copies(predicting, tmp_path, surfaces)
     for root in (predicting, *runs.values()):
         _helper_prefix(root, pushed).chmod(case.prefix_mode)
 
-    measured = _helper_measure(predicting, runs, pushed.home, _SWEEP_OPTIONS, pushed.remote.env)
+    measured = _helper_measure(predicting, runs, home, _REMOTE_OPTIONS, pushed.remote.env, surfaces)
 
-    for run, root in runs.items():
-        _helper_assert_swept(pushed, case, root, measured.ran[run])
-    disagreements = _helper_disagreements(predicting, runs, measured)
+    for root, ran in _helper_formed(runs, measured):
+        _helper_assert_swept(pushed, case, root, ran)
+    disagreements = _helper_disagreements(predicting, runs, measured, surfaces)
+    assert disagreements == [], "\n\n".join(disagreements)
+
+
+# =============================================================================
+# Two prefix locks that reach one inode, which the first's sweep touches
+# =============================================================================
+
+
+class _Inodes(NamedTuple):
+    """The prefixes of an inode row's two locks, the file the second reaches, and the hashes of
+    data/a's object and of that file's."""
+
+    first: str
+    second: str
+    second_path: str
+    a_hash: str
+    second_hash: str
+
+
+def _helper_inode_project(
+    pushed: _Pushed, case: _InodeCase, tmp_path: pathlib.Path
+) -> tuple[pathlib.Path, pathlib.Path, _Inodes]:
+    """A copy of clone B and its home (``_helper_pushed_project``), checked out in
+    ``case.order``, tracking data/a and, unless ``case.second`` is ``output``, data/b, both
+    deleted; p/first's object's prefix holds a lock linked to data/a, and the prefix of
+    ``case.later``'s object one linked to what ``case.second`` names; each prefix holds a killed
+    temporary."""
+    root, home = _helper_pushed_project(pushed, tmp_path)
+    agreement._configure(root, {"cache.checkout_mode": case.order})
+    taken = {content_hash[:2] for content_hash in pushed.outputs.values()}
+    first, second = pushed.outputs["p/first"][:2], pushed.outputs[case.later][:2]
+    assert first != second
+    a_bytes = (
+        pushed.produced["p/second"] if case.second == "output" else _helper_bytes(taken, "inode a")
+    )
+    a_hash = xxhash.xxh64(a_bytes).hexdigest()
+    data_a = root / "data" / "a"
+    data_a.write_bytes(a_bytes)
+    # data/a's record and object are executable, so a hard link restores it; p/second's output,
+    # not executable, its restore copies
+    data_a.chmod(0o755 if case.second == "output" else 0o644)
+    helpers.ok(helpers.run_pivot(root, home, "track", "data/a"))
+    b_bytes = {
+        "same": a_bytes,
+        "own": _helper_bytes(taken | {a_hash[:2]}, "inode b"),
+        "output": b"",
+    }[case.second]
+    second_path = "data/p/second.txt" if case.second == "output" else "data/b"
+    if b_bytes:
+        (root / "data" / "b").write_bytes(b_bytes)
+        helpers.ok(helpers.run_pivot(root, home, "track", "data/b"))
+    files = _helper_files(root)
+    for prefix, owner in ((first, data_a), (second, root / second_path)):
+        (files / prefix).mkdir(exist_ok=True)
+        (files / prefix / cache.PREFIX_LOCK).symlink_to(owner)
+        (files / prefix / _KILLED).write_bytes(b"half a download\n")
+    for path in (data_a, root / "data" / "b"):
+        path.unlink(missing_ok=True)
+    if case.aged:
+        aged = time.time() - _AGED
+        os.utime(cache.get_cache_path(files, a_hash), (aged, aged))
+    second_hash = xxhash.xxh64(b_bytes).hexdigest() if b_bytes else a_hash
+    return root, home, _Inodes(first, second, second_path, a_hash, second_hash)
+
+
+def _helper_assert_touched(
+    pushed: _Pushed,
+    case: _InodeCase,
+    root: pathlib.Path,
+    inodes: _Inodes,
+    ran: subprocess.CompletedProcess[str],
+) -> None:
+    """The run in ``root`` restored every stage from its row at clone A's key, data/a as a hard
+    link of its object and the second lock's file as ``case.second_form`` says; it swept the first
+    prefix only where data/a's object is over an hour old, and the second never, its sweep's touch
+    of that object reaching every hard link of it."""
+    files = _helper_files(root)
+    _helper_assert_restored(pushed, ran)
+    assert _helper_temporaries(files / inodes.first) == ([] if case.aged else [_KILLED])
+    assert _helper_temporaries(files / inodes.second) == [_KILLED]
+    assert stat.S_IMODE(os.lstat(files / inodes.second).st_mode) == 0o300
+    assert _helper_form(root, "data/a", inodes.a_hash) == "hardlink"
+    assert _helper_form(root, inodes.second_path, inodes.second_hash) == case.second_form
+
+
+@pytest.mark.parametrize(("row", "chosen"), _params(_INODE_ROWS))
+def test_predictions_agree_where_two_prefix_locks_reach_one_restored_inode(
+    tmp_path: pathlib.Path, pushed: _Pushed, row: str, chosen: tuple[str, ...]
+) -> None:
+    """The run restores data/a (and data/b) before any stage. p/first's staging opens its prefix
+    lock through data/a: over an hour old, the object is swept and the sweep touches its inode.
+    The later stage's staging opens the other lock, in a prefix this user can write and search
+    but not list, through a hard link of the same inode, or a copy restored after the touch: it
+    finds the touch and sweeps nothing. Each prediction writes nothing and decides each stage as
+    its run does."""
+    case = _INODE_ROWS[row]
+    surfaces = {name: _REMOTE_SURFACES[name] for name in chosen}
+    predicting, home, inodes = _helper_inode_project(pushed, case, tmp_path)
+    runs = _helper_copies(predicting, tmp_path, surfaces)
+    for root in (predicting, *runs.values()):
+        (_helper_files(root) / inodes.second).chmod(0o300)
+
+    measured = _helper_measure(predicting, runs, home, _REMOTE_OPTIONS, pushed.remote.env, surfaces)
+
+    for root, ran in _helper_formed(runs, measured):
+        _helper_assert_touched(pushed, case, root, inodes, ran)
+    disagreements = _helper_disagreements(predicting, runs, measured, surfaces)
+    assert disagreements == [], "\n\n".join(disagreements)
+
+
+# =============================================================================
+# A cache prefix directory that is a link to a restored tracked directory
+# =============================================================================
+
+
+def _helper_prefix_dir_project(
+    pushed: _Pushed, case: _PrefixDirCase, tmp_path: pathlib.Path
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """A copy of clone B and its home (``_helper_pushed_project``), checked out in
+    ``case.order``, tracking the directory data/<prefix> of p/first's object, whose prefix
+    directory in the cache is a link to it."""
+    root, home = _helper_pushed_project(pushed, tmp_path)
+    agreement._configure(root, {"cache.checkout_mode": case.order})
+    first = pushed.outputs["p/first"][:2]
+    tracked = root / "data" / first
+    tracked.mkdir()
+    taken = {content_hash[:2] for content_hash in pushed.outputs.values()}
+    (tracked / "m.txt").write_bytes(_helper_bytes(taken, "prefix directory member"))
+    helpers.ok(helpers.run_pivot(root, home, "track", f"data/{first}"))
+    if case.whole_tree:
+        _helper_whole_tree(root, tracked)
+    prefix = _helper_prefix(root, pushed)
+    assert not os.path.lexists(prefix), "the track left an object in p/first's object's prefix"
+    prefix.symlink_to(f"../../../data/{first}")
+    if case.removed:
+        removal.clear_path(tracked)
+    return root, home
+
+
+def _helper_assert_linked(
+    pushed: _Pushed,
+    case: _PrefixDirCase,
+    root: pathlib.Path,
+    ran: subprocess.CompletedProcess[str],
+) -> None:
+    """The run in ``root`` left the tracked directory as ``case.form`` says. Where
+    ``case.staged``, it restored every stage from its row, staging p/first's object in that
+    directory; elsewhere the directory refuses the staging of p/first's object, so p/first runs,
+    then fails on the staging of its own output there, blocking the later stages."""
+    first = pushed.outputs["p/first"][:2]
+    assert _helper_form(root, f"data/{first}", "") == case.form
+    if case.staged:
+        _helper_assert_restored(pushed, ran)
+        target = cache.get_cache_path(_helper_files(root), pushed.outputs["p/first"])
+        assert stat.S_ISREG(os.lstat(target).st_mode), "the run staged p/first's object"
+    else:
+        waits = ("waits", None, None)
+        assert (ran.returncode, _helper_ran(ran)) == (
+            1,
+            {"p/first": ("run", pushed.keys["p/first"], None), "p/second": waits, "p/third": waits},
+        ), ran.stdout + ran.stderr
+
+
+@pytest.mark.parametrize(("row", "chosen"), _params(_PREFIX_DIR_ROWS))
+def test_predictions_agree_where_a_cache_prefix_is_a_link_to_a_directory_the_run_restores(
+    tmp_path: pathlib.Path, pushed: _Pushed, row: str, chosen: tuple[str, ...]
+) -> None:
+    """The run restores the tracked directory before any stage, then stages p/first's object in
+    the prefix directory that links to it: a restored copy takes it; a link to the cache's
+    read-only whole tree refuses it. Each prediction writes nothing and decides each stage as its
+    run does."""
+    case = _PREFIX_DIR_ROWS[row]
+    surfaces = {name: _REMOTE_SURFACES[name] for name in chosen}
+    predicting, home = _helper_prefix_dir_project(pushed, case, tmp_path)
+    runs = _helper_copies(predicting, tmp_path, surfaces)
+
+    measured = _helper_measure(predicting, runs, home, _REMOTE_OPTIONS, pushed.remote.env, surfaces)
+
+    for root, ran in _helper_formed(runs, measured):
+        _helper_assert_linked(pushed, case, root, ran)
+    disagreements = _helper_disagreements(predicting, runs, measured, surfaces)
     assert disagreements == [], "\n\n".join(disagreements)
 
 
@@ -390,8 +939,6 @@ def test_predictions_agree_where_a_prefix_lock_reaches_a_file_the_run_restores(
 # An artifact lock that reaches a restored file
 # =============================================================================
 
-_ARTIFACT_OWNER = "data/raw/own.txt"
-_ARTIFACT_OWNER_BYTES = b"lock owner\n"
 _ARTIFACT_CODE = """\
 from pivot import Pipeline, stage
 
@@ -407,113 +954,127 @@ with Pipeline("p") as pipeline:
 
 
 class _Owned(NamedTuple):
-    """The project of ``_ARTIFACT_CODE`` after its run, with data/raw/own.txt tracked (copied) and
-    committed: the directory holding it and its home, p/s's run key, the name of p/s's artifact
-    lock in .pivot/locks and own.txt's hash."""
+    """The project of ``_ARTIFACT_CODE`` after its run (``_helper_owned_seed``): the directory
+    holding it and its home, p/s's run key and the name of p/s's artifact lock in .pivot/locks."""
 
-    template: pathlib.Path
-    home: pathlib.Path
+    base: pathlib.Path
     key: str
     lock: str
-    owner_hash: str
 
 
-class _ArtifactCase(NamedTuple):
-    order: list[str]
-    """``cache.checkout_mode``, the mode under test first."""
-    removed: bool
-    """Whether data/raw/own.txt is deleted before the commands."""
-    owner_form: str
-    """How data/raw/own.txt holds its object's bytes after the run (``_helper_form``)."""
-    refused: bool
-    """Whether the run's open of the lock to read and write is refused, failing p/s."""
-
-
-_ARTIFACT_CASES = [
-    pytest.param(_ArtifactCase(_ORDERS["copy"], True, "copy", False), id="copy-restored"),
-    pytest.param(
-        _ArtifactCase(_ORDERS["hardlink"], True, "hardlink", True),
-        id="hardlink-restored",
-        marks=_AS_A_USER,
-    ),
-    pytest.param(_ArtifactCase(_ORDERS["copy"], False, "copy", False), id="owner-present-control"),
-]
-
-
-@pytest.fixture(scope="module")
-def owned(tmp_path_factory: pytest.TempPathFactory) -> _Owned:
-    base = tmp_path_factory.mktemp("artifact-lock-agreement")
+def _helper_owned_seed(base: pathlib.Path) -> dict[str, Any]:
+    """The project of ``_ARTIFACT_CODE`` under ``base`` after its run, tracking (copied)
+    data/raw/own.txt and the directory data/d (f.txt, g.txt), whose whole tree the cache holds
+    (``_helper_whole_tree``), committed. Recorded as p/s's run key and its artifact lock's name, the one file
+    of .pivot/locks a sha256 names."""
+    base.mkdir()
     root, home = helpers.git_project(base)
     (root / "pipeline.py").write_text(_ARTIFACT_CODE)
-    keys = agreement._seed(root)
+    key = agreement._seed(root)["p/s"]
     (lock,) = [
         name for name in os.listdir(root / ".pivot" / "locks") if re.fullmatch("[0-9a-f]{64}", name)
     ]
     agreement._configure(root, {"cache.checkout_mode": ["copy"]})
-    owner = root / _ARTIFACT_OWNER
-    owner.parent.mkdir(parents=True, exist_ok=True)
-    owner.write_bytes(_ARTIFACT_OWNER_BYTES)
-    helpers.ok(helpers.run_pivot(root, home, "track", _ARTIFACT_OWNER))
-    for args in (("git", "add", "-A"), ("git", "commit", "-qm", "tracked lock owner")):
+    for relpath, body in (
+        (_OWN, _OWN_BYTES),
+        ("data/d/f.txt", b"member f\n"),
+        ("data/d/g.txt", b"member g\n"),
+    ):
+        (root / relpath).parent.mkdir(parents=True, exist_ok=True)
+        (root / relpath).write_bytes(body)
+    helpers.ok(helpers.run_pivot(root, home, "track", _OWN, "data/d"))
+    _helper_whole_tree(root, root / "data" / "d")
+    for args in (("git", "add", "-A"), ("git", "commit", "-qm", "tracked lock owners")):
         helpers.ok(helpers.run_cli(root, home, *args))
-    record = track.read_pvt_file(track.get_pvt_path(owner))
-    assert record is not None
-    return _Owned(base, home, keys["p/s"], lock, record["hash"])
+    return {"key": key, "lock": lock}
+
+
+@pytest.fixture(scope="module")
+def owned(tmp_path_factory: pytest.TempPathFactory) -> _Owned:
+    base = helpers.shared_directory(tmp_path_factory, _SEEDS) / "owned"
+    record = helpers.built_once(base, _helper_owned_seed)
+    return _Owned(base, record["key"], record["lock"])
 
 
 def _helper_artifact_project(
-    owned: _Owned, case: _ArtifactCase, directory: pathlib.Path
-) -> pathlib.Path:
-    """A copy of the project at ``directory``, checked out in ``case.order``, whose artifact lock
-    of p/s is a symlink to data/raw/own.txt; its root."""
-    helpers.copy_tree(owned.template, directory)
-    root = directory / "project"
+    owned: _Owned, case: _ArtifactCase, tmp_path: pathlib.Path
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """A copy of the project and its home under ``tmp_path``, checked out in ``case.order``,
+    whose artifact lock of p/s is linked as ``case.target`` says."""
+    (tmp_path / "predicting").mkdir()
+    helpers.copy_tree(owned.base / "project", tmp_path / "predicting" / "project")
+    helpers.copy_tree(owned.base / "home", tmp_path / "home")
+    root = tmp_path / "predicting" / "project"
     agreement._configure(root, {"cache.checkout_mode": case.order})
-    owner = root / _ARTIFACT_OWNER
     lock = root / ".pivot" / "locks" / owned.lock
     lock.unlink()
-    lock.symlink_to(owner)
+    lock.symlink_to(case.target.format(root=root))
     if case.removed:
-        owner.unlink()
-    return root
+        removal.clear_path(root / case.removed)
+    return root, tmp_path / "home"
 
 
 def _helper_assert_settled(
     owned: _Owned, case: _ArtifactCase, root: pathlib.Path, ran: subprocess.CompletedProcess[str]
 ) -> None:
-    """The run in ``root`` restored data/raw/own.txt as ``case.owner_form`` says, then skipped
-    p/s, or failed it where its open of the lock through own.txt is refused; the lock is left as
-    it was."""
-    shown = ran.stdout + ran.stderr
-    owner = root / _ARTIFACT_OWNER
+    """The run in ``root`` restored the tracked path, leaving ``case.checked`` as ``case.form``
+    says, then skipped p/s, or failed it where its open of the lock is refused; the lock is left
+    as it was."""
     lock = root / ".pivot" / "locks" / owned.lock
     decided = (
         ("cannot_run", None, f"Permission denied: {lock}")
         if case.refused
         else ("skip", owned.key, "unchanged")
     )
-    assert (ran.returncode, _helper_ran(ran)) == (1 if case.refused else 0, {"p/s": decided}), shown
-    assert owner.read_bytes() == _ARTIFACT_OWNER_BYTES
-    owner_object = cache.get_cache_path(_helper_files(root), owned.owner_hash)
-    assert _helper_form(owner, owner_object) == case.owner_form
-    assert os.readlink(lock) == str(owner)
+    shown = ran.stdout + ran.stderr
+    assert (ran.returncode, _helper_ran(ran)["p/s"]) == (1 if case.refused else 0, decided), shown
+    assert (root / _OWN).read_bytes() == _OWN_BYTES
+    assert _helper_form(root, case.checked, _OWN_HASH) == case.form
+    assert os.readlink(lock) == case.target.format(root=root)
 
 
-@pytest.mark.parametrize("case", _ARTIFACT_CASES)
-def test_predictions_agree_where_an_artifact_lock_reaches_a_file_the_run_restores(
-    tmp_path: pathlib.Path, owned: _Owned, case: _ArtifactCase
+@pytest.mark.parametrize(("row", "chosen"), _params(_ARTIFACT_ROWS))
+def test_predictions_agree_where_an_artifact_lock_reaches_a_path_the_run_restores(
+    tmp_path: pathlib.Path, owned: _Owned, row: str, chosen: tuple[str, ...]
 ) -> None:
-    """The run restores data/raw/own.txt before any stage; p/s's settle then opens its artifact
+    """The run restores the tracked path before any stage; p/s's settle then opens its artifact
     lock to read and write through it. A restored copy keeps the owner write bit, so p/s skips; a
-    restored hard link shares its object's read-only mode, so the open is refused and p/s fails.
-    Each prediction writes nothing and decides p/s as its run does, with the same outcome, run key
-    and reason and the same error."""
-    predicting = _helper_artifact_project(owned, case, tmp_path / "predicting")
-    runs = _helper_copies(predicting, tmp_path)
+    restored hard link shares its object's read-only mode, and a directory restored as a link to
+    the cache's read-only whole tree neither takes a new file nor opens a member to write, so the
+    open is refused and p/s fails. Each prediction writes nothing and decides p/s as its run does,
+    with the same outcome, run key and reason and the same error."""
+    case = _ARTIFACT_ROWS[row]
+    surfaces = {name: _ARTIFACT_SURFACES[name] for name in chosen}
+    predicting, home = _helper_artifact_project(owned, case, tmp_path)
+    runs = _helper_copies(predicting, tmp_path, surfaces)
 
-    measured = _helper_measure(predicting, runs, owned.home, _CHECKOUT, {})
+    measured = _helper_measure(predicting, runs, home, _CHECKOUT, {}, surfaces)
 
-    for run, root in runs.items():
-        _helper_assert_settled(owned, case, root, measured.ran[run])
-    disagreements = _helper_disagreements(predicting, runs, measured)
+    for root, ran in _helper_formed(runs, measured):
+        _helper_assert_settled(owned, case, root, ran)
+    disagreements = _helper_disagreements(predicting, runs, measured, surfaces)
     assert disagreements == [], "\n\n".join(disagreements)
+
+
+def test_sweep_lock_agreement_fixed_cases_cover_every_row_and_prediction() -> None:
+    """The fixed cases (``_FIXED``) are cases of the full grid and hold between them each row and
+    each prediction of each family; each regression row holds every prediction of its family;
+    the cases this run takes (``_params``) hold each fixed case; and a range
+    ``PIVOT_DIFFERENTIAL_SEEDS`` names is cases of the full grid, at least one."""
+    taken = {
+        (param.values[0], surface)
+        for rows, _ in _FAMILIES
+        for param in _params(rows)
+        for surface in cast("tuple[str, ...]", param.values[1])
+    }
+    outside = helpers.seeded_range_outside(_FULL)
+
+    assert [str(pair) for pair in _FIXED if pair not in _FULL] == []
+    for rows, surfaces in _FAMILIES:
+        assert {pair.surface for pair in _FIXED if pair.row in rows} == set(surfaces)
+        assert {pair.row for pair in _FIXED if pair.row in rows} == set(rows)
+        for row in _REGRESSIONS & set(rows):
+            assert {pair.surface for pair in _FIXED if pair.row == row} == set(surfaces), row
+    assert sorted(_REGRESSIONS - {row for rows, _ in _FAMILIES for row in rows}) == []
+    assert [str(pair) for pair in _FIXED if (pair.row, pair.surface) not in taken] == []
+    assert outside is None, outside

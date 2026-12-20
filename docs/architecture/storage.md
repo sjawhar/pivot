@@ -156,7 +156,7 @@ docstring says its order of forms and questions.
 
 `storage/workspace.py` keeps the workspace a check reads (`state_dir.View`): the disk for the run
 (`workspace.DISK`), and for a prediction the disk as the run's earlier writes leave it
-(`workspace.Foreseen`). That view records each removal, restore and touch of the run
+(`workspace.Foreseen`). That view records each removal, restore and time set of the run
 (`workspace.Write`; a stage's share is `workspace.Effects.writes`) in the run's order, and a
 later walk replays a stage's writes where they landed (`Foreseen.apply`).
 
@@ -164,20 +164,28 @@ later walk replays a stage's writes where they landed (`Foreseen.apply`).
   (`os.stat`, `os.lstat`, `os.access`, `os.path.realpath`) for the path as given. Any other read
   resolves the path one entry at a time through the record (`workspace._resolution`, through
   `workspace.restored_resolution` where the record holds restores).
-- A restored entry is keyed where its directory resolves, then its name. Each symlink its
-  checkout writes is also keyed at its target, so a read through the link reaches the restore;
-  where two restores link one cache object, removing one keeps the object keyed to the other.
-- A restored entry reads with the status its checkout leaves (`workspace._projected_stat`): its
-  size from its record (`Restored.size`, or its listing entry), a symlink's the length of the
-  path it holds; the owner mode of a copy (0o644 or 0o755, `Restored.copies`), else of the cache
-  object (0o444 or 0o555); the modification time a copy keeps or a hard link shares
-  (`Restored.mtimes`), the object's own through a symlink, else the time of the read.
+- A restored entry is keyed where its directory resolves, then its name, with how its restore
+  checks out each file (`workspace.Checkout`: the mode, the cache object, the time a copy keeps).
+  Each symlink its checkout writes is also keyed at its target, so a read through the link
+  reaches the restore; where several restores link one cache object, removing one keeps the
+  object keyed to the last one left (`Foreseen._links`), which also counts each object's hard
+  links the restores make (`Foreseen.hard_links`).
+- A restored entry reads with the status its checkout leaves (`workspace._projected_stat`): a
+  hard link is its object's inode, and the cache object or whole tree a symlink names is the
+  cache's own entry, both read on the disk; a copy is its own, writable by its owner (0o644 or
+  0o755), with the time it keeps; its size comes from its record (`Restored.size`, or its
+  listing entry), a symlink's is the length of the path it holds. A hard link of an object whose
+  links now and those the run's earlier restores make reach its filesystem's limit
+  (`PC_LINK_MAX`) is foreseen as the copy the run makes on `EMLINK` (`cache._at_link_limit`).
 - One rule lists what restores leave in a directory, `workspace.restored_listing`: for the hash
   of a directory (`cache.hash_directory`, whose walk reads no entry a restore replaces), a
-  directory a restore makes on the way to its entry (`Foreseen.restored`) and the ownership walk
-  (`ownership._restored_entries`).
-- A touch (`Foreseen.touch`) records the time `os.utime` sets on the entry a path resolves to,
-  until a later removal or restore there.
+  directory a restore makes on the way to its entry (`Foreseen.restored`), the ownership walk
+  (`ownership._restored_entries`) and the sweep's listing of a prefix directory
+  (`workspace.listed_names`).
+- A time set (`Foreseen.set_times`, `os.utime`) lands on the inode the path resolves to, so it
+  holds for each name of that inode, a hard link a later restore makes included, and for a copy
+  a later restore makes of it; on an entry only the record holds, until a later removal or
+  restore there.
 
 ## Lock and listing files
 
@@ -290,9 +298,14 @@ user-facing rules and their limits are under [`pivot track`](../cli/index.md#piv
   most once per `_CACHE_SWEEP_INTERVAL` per prefix directory, and sets the prefix lock's time to
   now. A prediction of a staging (`cache.staging_problem`) decides the sweep on the whole walk of
   the lock's open: where it meets nothing the run's writes leave (`Foreseen.untouched`) it tries
-  the lock as the run does (`cache._sweep_lock_free`), else it reads only the filesystem's
-  `flock()` refusal (`artifact_lock.flock_refused`). It records the sweep's removals and its
-  touch of the lock (`Foreseen.touch`), so a later staging in that prefix finds the lock fresh.
+  the lock as the run does (`cache._sweep_lock_free`); where it lands on an inode on the disk
+  through those writes (`Foreseen.landing`: a hard link's object, the cache entry a restored
+  symlink names) it tries an exclusive lock on that inode opened as the run opens it
+  (`artifact_lock.exclusive_refused`: NFS refuses one on a file open read-only; a lock another
+  process holds is no refusal); else it reads only the filesystem's `flock()` refusal
+  (`artifact_lock.flock_refused`). It records the sweep's removals and the time it sets on the
+  lock (`Foreseen.set_times`), where this user owns the lock's inode or may write it, so a later
+  staging in that prefix finds the lock fresh.
 - `cache._place_tree_member` places each file of a whole-directory tree, in a publish and in a
   repair: a hard link of the object when the object's executable bit is the one the listing
   records, else a private copy of it with mode 0o555 or 0o444. A link error in

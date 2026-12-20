@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import collections
 import contextlib
 import dataclasses
 import errno
@@ -1487,7 +1488,7 @@ def _sweep_cache_temps(prefix_dir: pathlib.Path) -> None:
             )
 
 
-def _sweep_writable(prefix_dir: pathlib.Path, view: workspace_mod.Foreseen) -> None:
+def _sweep_writable(prefix_dir: pathlib.Path, view: workspace_mod.Foreseen) -> OSError | None:
     """Record in ``view`` each entry the sweep of ``prefix_dir`` removes and each owner write bit
     its removals set (``_sweep_cache_temps``), as reads through it tell
     (``removal.clear_problem``): the sweep passes over every error, so it refuses nothing, but
@@ -1495,14 +1496,18 @@ def _sweep_writable(prefix_dir: pathlib.Path, view: workspace_mod.Foreseen) -> N
     (``_sweep_lock_free``) on a prefix lock untouched for ``_CACHE_SWEEP_INTERVAL``, or no lock,
     which the run makes and no process holds yet, on a filesystem that takes ``flock()``
     (``artifact_lock.flock_refused``), so no live process holds it shared, and the sweep removes
-    every one of pivot's own temporaries, whatever its age, as the run's does (``_swept``)."""
+    every one of pivot's own temporaries, whatever its age, as the run's does (``_swept``). The
+    directory is listed as the run's earlier writes leave it (``workspace.listed_names``);
+    returns the error that listing meets, which the sweep raises."""
     cutoff = time.time() - _CACHE_SWEEP_INTERVAL
-    for entry in os.scandir(prefix_dir):
-        path = pathlib.Path(entry.path)
+    try:
+        names = workspace_mod.listed_names(prefix_dir, view)
+    except OSError as error:
+        return error
+    for name in names:
+        path = prefix_dir / name
         try:
-            stale = view.lexists(path) and _swept(
-                entry.name, functools.partial(view.lstat, path), cutoff
-            )
+            stale = view.lexists(path) and _swept(name, functools.partial(view.lstat, path), cutoff)
         except OSError:
             continue
         if stale:
@@ -1510,6 +1515,7 @@ def _sweep_writable(prefix_dir: pathlib.Path, view: workspace_mod.Foreseen) -> N
             with contextlib.suppress(OSError):
                 _ = removal.clear_problem(path, view, removed)
             view.remove(removed)
+    return None
 
 
 def _sweep_lock_free(lock_path: pathlib.Path) -> bool:
@@ -1609,16 +1615,14 @@ def _staging_in_problem(prefix_dir: pathlib.Path, view: workspace_mod.Foreseen) 
     lock records no sweep within ``_CACHE_SWEEP_INTERVAL`` (a new one records none) and the
     sweep's exclusive lock is taken, the sweep's read of the directory and its removals, each
     entry it deletes and each write bit it sets joining ``view`` (``_sweep_writable``), as the run
-    keeps them, then the sweep's touch of a lock that stands, where this user owns it or may write
-    it, as ``os.utime`` requires (``Foreseen.touch``), so a later staging there finds it fresh. A
-    lock whose open meets nothing the run's writes leave (``Foreseen.untouched``, the
-    whole walk of the open, each symlink followed) is tried as the run tries it
-    (``_sweep_lock_free``), which tells a lock another process holds and NFS's refusal of an
-    exclusive lock on a file open read-only; where none stands, or the open passes through an
-    entry a restore of the run writes, no other process holds it, so
-    only its filesystem's refusal of ``flock()`` tells (``artifact_lock.flock_refused``). What
-    only the attempt tells (a failure of the shared lock but the filesystem's refusal, a lock
-    another process takes or lets go after this read) is the staging's alone."""
+    keeps them, then the time the sweep sets on a lock that stands, where this user owns it or
+    may write it, as ``os.utime`` requires (``Foreseen.set_times``), so a later staging there
+    finds it fresh. A lock that stands is tried as ``_sweep_lock_taken`` says; where none stands,
+    no other process holds the one the run makes, so only its filesystem's refusal of ``flock()``
+    tells (``artifact_lock.flock_refused``). What only the attempt tells (a failure of the shared
+    lock but the filesystem's refusal, a lock another process takes or lets go after this read)
+    is the staging's alone. The error the sweep's listing of the directory meets is returned, as
+    the sweep raises it."""
     lock_path = prefix_dir / _PREFIX_LOCK
     try:
         found = _cache_lock_found(lock_path, view)
@@ -1627,10 +1631,8 @@ def _staging_in_problem(prefix_dir: pathlib.Path, view: workspace_mod.Foreseen) 
         if found is None:
             sweeps = artifact_lock.flock_refused(lock_path, view) is None
         else:
-            sweeps = time.time() - found.st_mtime >= _CACHE_SWEEP_INTERVAL and (
-                _sweep_lock_free(lock_path)
-                if view.untouched(lock_path)
-                else artifact_lock.flock_refused(lock_path, view) is None
+            sweeps = time.time() - found.st_mtime >= _CACHE_SWEEP_INTERVAL and _sweep_lock_taken(
+                lock_path, view
             )
     except OSError as error:
         return error
@@ -1638,10 +1640,30 @@ def _staging_in_problem(prefix_dir: pathlib.Path, view: workspace_mod.Foreseen) 
         return None
     if not view.access(prefix_dir, os.R_OK):
         return state_dir_mod.os_error(errno.EACCES, prefix_dir)
-    _sweep_writable(prefix_dir, view)
+    problem = _sweep_writable(prefix_dir, view)
+    if problem is not None:
+        return problem
     if found is not None and (found.st_uid == os.geteuid() or view.access(lock_path, os.W_OK)):
-        view.touch(lock_path)
+        view.set_times(lock_path)
     return None
+
+
+def _sweep_lock_taken(lock_path: pathlib.Path, view: workspace_mod.Foreseen) -> bool:
+    """Whether the sweep's exclusive lock of the prefix lock at ``lock_path``, which stands, is
+    taken, as reads through ``view`` tell: where the lock's open meets nothing the run's writes
+    leave (``Foreseen.untouched``), as the run tries it (``_sweep_lock_free``); where it lands on
+    an inode on the disk through what those writes leave (``Foreseen.landing``: a hard link's
+    object, the cache's own entry a restored symlink names), unless the filesystem refuses an
+    exclusive lock on that inode opened as the run opens it (``artifact_lock.exclusive_refused``),
+    as NFS does on a file open read-only, since no other process holds a lock the run's restore
+    leads to; else, on an entry only the record holds, unless its filesystem refuses ``flock()``
+    (``artifact_lock.flock_refused``)."""
+    if view.untouched(lock_path):
+        return _sweep_lock_free(lock_path)
+    landing = view.landing(lock_path)
+    if landing is not None:
+        return artifact_lock.exclusive_refused(landing) is None
+    return artifact_lock.flock_refused(lock_path, view) is None
 
 
 def _cache_lock_found(
@@ -3519,41 +3541,15 @@ def restore_problem(  # noqa: PLR0913 - the output beside how its restore checks
     except OSError as error:
         # A read of the whole tree (its lock file, its entries), which the restore raises
         return error
-    if not isinstance(found, _Checkouts):
+    if not isinstance(found, dict):
         return found
     if "nfiles" in output_hash:
         problem = removal.swap_problem(path, view)
         if problem is not None:
             return problem
-        return workspace_mod.Restored(
-            output_hash,
-            members,
-            symlinks=found.symlinks,
-            mtimes=found.mtimes,
-            copies=found.copies,
-        )
+        return workspace_mod.Restored(output_hash, members, checkouts=found)
     size = published.file_size(output_hash["hash"])
-    return workspace_mod.Restored(
-        output_hash,
-        None,
-        size=size,
-        symlinks=found.symlinks,
-        mtimes=found.mtimes,
-        copies=found.copies,
-    )
-
-
-class _Checkouts(NamedTuple):
-    """What a restore's checkout leaves (``_checkouts_problem``), as ``workspace.Restored``
-    records it."""
-
-    symlinks: tuple[tuple[str, pathlib.Path], ...]
-    """Each symlink it makes, by relpath, with the real path it names."""
-    mtimes: tuple[tuple[str, float], ...]
-    """The modification time of each file it copies or hard-links from an object the cache
-    holds, by relpath: that object's."""
-    copies: tuple[str, ...]
-    """Each file it copies, by relpath."""
+    return workspace_mod.Restored(output_hash, None, size=size, checkouts=found)
 
 
 class _CheckedOut(NamedTuple):
@@ -3645,12 +3641,12 @@ def _checkouts_problem(  # noqa: PLR0913 - the output beside how its restore che
     published: Published,
     *,
     held_only: bool,
-) -> _Checkouts | OSError | exceptions.CacheError | Literal[False]:
+) -> dict[str, workspace_mod.Checkout] | OSError | exceptions.CacheError | Literal[False]:
     """The first refusal ``_checkout_with_fallback`` meets checking out each of the restore's
-    links and copies, before it writes, as reads tell; see ``restore_problem``. Else what the
-    checkout leaves (``_Checkouts``): each symlink it makes, by its relpath in the restored entry
-    (empty for the entry itself), with the real path it names, and each file it copies or
-    hard-links with its object's modification time. ``tree`` is the whole tree a directory's
+    links and copies, before it writes, as reads tell; see ``restore_problem``. Else how the
+    checkout leaves each file (``workspace.Checkout``), by its relpath in the restored entry
+    (empty for the entry itself): its mode, its object (the real path a symlink names), and the
+    time a copy keeps. ``tree`` is the whole tree a directory's
     restore starts from (``restore_tree``). Where the restore links it as it is
     (``_complete_tree``, whose check of an unmarked tree, and its mark, are foreseen in
     ``foreseen.workspace``), it is refused where its cache's links are (``link_refusal``), else
@@ -3679,7 +3675,11 @@ def _checkouts_problem(  # noqa: PLR0913 - the output beside how its restore che
                 _write_problem(path, foreseen.workspace, replaces=False) is None
                 and removal.swap_problem(path, foreseen.workspace) is None
             ):
-                return _Checkouts((("", pathlib.Path(os.path.realpath(complete))),), (), ())
+                return {
+                    "": workspace_mod.Checkout(
+                        CheckoutMode.SYMLINK, pathlib.Path(os.path.realpath(complete))
+                    )
+                }
         if held_only and _unpublished(output_hash, members, published):
             return False
     staging = _write_problem(path, foreseen.workspace, replaces="nfiles" not in output_hash)
@@ -3695,9 +3695,8 @@ def _checkouts_problem(  # noqa: PLR0913 - the output beside how its restore che
         else None
     )
     place: _LinkPlace | None = None
-    links = list[tuple[str, pathlib.Path]]()
-    mtimes = list[tuple[str, float]]()
-    copies = list[str]()
+    checkouts = dict[str, workspace_mod.Checkout]()
+    linked = collections.Counter[pathlib.Path]()
     for checkout in _file_checkouts(path, output_hash, members, cache_dir):
         modes = checkout_modes
         refusal = link_refusal(checkout.target, checkout.link, foreseen.refused)
@@ -3716,18 +3715,24 @@ def _checkouts_problem(  # noqa: PLR0913 - the output beside how its restore che
             rescued,
             foreseen.workspace,
             in_place="nfiles" not in output_hash,
+            earlier_links=foreseen.workspace.hard_links(checkout.target) + linked[checkout.target],
         )
         if not isinstance(chosen, _CheckedOut):
             return chosen
         relpath = "" if checkout.link == path else checkout.link.relative_to(path).as_posix()
+        if chosen.mode is CheckoutMode.HARDLINK:
+            linked[checkout.target] += 1
         if chosen.mode is CheckoutMode.SYMLINK:
-            links.append((relpath, pathlib.Path(os.path.realpath(checkout.target))))
-            continue
-        if chosen.mode is CheckoutMode.COPY:
-            copies.append(relpath)
-        if chosen.held is not None:
-            mtimes.append((relpath, chosen.held.st_mtime))
-    return _Checkouts(tuple(links), tuple(mtimes), tuple(copies))
+            target = pathlib.Path(os.path.realpath(checkout.target))
+        else:
+            target = checkout.target
+        kept = (
+            chosen.held.st_mtime
+            if chosen.mode is CheckoutMode.COPY and chosen.held is not None
+            else None
+        )
+        checkouts[relpath] = workspace_mod.Checkout(chosen.mode, target, kept)
+    return checkouts
 
 
 def _checkout_problem(  # noqa: PLR0913 - the checkout beside where its staged entry lands
@@ -3739,6 +3744,7 @@ def _checkout_problem(  # noqa: PLR0913 - the checkout beside where its staged e
     workspace: workspace_mod.Foreseen,
     *,
     in_place: bool,
+    earlier_links: int,
 ) -> _CheckedOut | OSError | exceptions.CacheError:
     """The checkout mode ``_checkout_with_fallback`` of ``checkout`` with ``checkout_modes``
     leaves the file in, with the status of the object where the cache holds it, or the refusal
@@ -3754,8 +3760,11 @@ def _checkout_problem(  # noqa: PLR0913 - the checkout beside where its staged e
     error in ``rescued``, the directory a file's restore may make writable, the checkout makes it
     writable there (``_checkout_from_cache``), and ``workspace`` keeps that bit. An object the
     cache does not hold yet is read as the run's download publishes it: read-only, not
-    executable, in the cache's own directory. What only the attempt tells (a filesystem that
-    makes no hard link, a full disk) is the run's alone.
+    executable, in the cache's own directory. A hard link where the object's links now and the
+    ``earlier_links`` the run's restores make before it reach its filesystem's limit meets
+    ``EMLINK``, on which the checkout copies the object whatever the order holds
+    (``_at_link_limit``). What only the attempt tells (a filesystem that makes no hard link, a
+    full disk) is the run's alone.
 
     ``in_place`` says that the checkout's link is the restored path itself, a single file's,
     whose staged entry the mode that makes it renames over that path: each mode it tries first
@@ -3802,10 +3811,27 @@ def _checkout_problem(  # noqa: PLR0913 - the checkout beside where its staged e
         if problem is None and in_place:
             problem = removal.swap_problem(checkout.link, workspace)
         if problem is None:
+            if mode is CheckoutMode.HARDLINK and _at_link_limit(
+                checkout.target, found, earlier_links
+            ):
+                return _CheckedOut(CheckoutMode.COPY, found)
             return _CheckedOut(mode, found)
         if problem.errno not in FALLBACK_ERRNO or is_last:
             return problem
     raise AssertionError("the last checkout mode returns or raises")
+
+
+def _at_link_limit(target: pathlib.Path, found: os.stat_result | None, earlier: int) -> bool:
+    """Whether a hard link of the cache object at ``target``, whose status the cache holds now is
+    ``found``, meets ``EMLINK``: its links now and the ``earlier`` ones the run's writes make
+    before it reach its filesystem's limit (``PC_LINK_MAX``)."""
+    if found is None:
+        return False
+    try:
+        limit = os.pathconf(target, "PC_LINK_MAX")
+    except (OSError, ValueError):
+        return False
+    return found.st_nlink + earlier >= limit
 
 
 class _LinkPlace(NamedTuple):

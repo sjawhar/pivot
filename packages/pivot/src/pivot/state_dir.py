@@ -1173,9 +1173,25 @@ def is_dir(view: View, path: pathlib.Path) -> bool:
         return False
 
 
-# What ``Path.exists()`` and ``Path.is_symlink()`` read as "no such file" on Python 3.13
-# (pathlib's ``_IGNORED_ERRNOS``). ``exists`` and ``is_symlink`` test errno themselves, not
-# through pathlib: from Python 3.14 those methods hide every error, as ``os.path`` does:
+def is_dir_strict(view: View, path: pathlib.Path) -> bool:
+    """``Path.is_dir`` of ``path`` on Python 3.13, read through ``view``: False where its
+    ``stat`` meets no file (``NO_FILE_ERRNO``), an entry the run's earlier writes remove
+    included, or the path cannot be encoded, and any other error raised, such as the
+    ``EACCES`` of a directory on the way this user cannot search, which ``is_dir`` hides."""
+    try:
+        return stat.S_ISDIR(view.stat(path).st_mode)
+    except OSError as error:
+        if error.errno not in NO_FILE_ERRNO:
+            raise
+        return False
+    except ValueError:
+        return False
+
+
+# What ``Path.exists()``, ``Path.is_dir()`` and ``Path.is_symlink()`` read as "no such file" on
+# Python 3.13 (pathlib's ``_IGNORED_ERRNOS``). ``exists``, ``is_dir_strict`` and ``is_symlink``
+# test errno themselves, not through pathlib: from Python 3.14 those methods hide every error, as
+# ``os.path`` does:
 # https://github.com/python/cpython/blob/v3.14.0/Lib/pathlib/__init__.py#L690-L696
 NO_FILE_ERRNO = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP})
 

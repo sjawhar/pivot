@@ -406,6 +406,18 @@ def _left_missing(
     )
 
 
+def _helper_checkout_on_disk(link: pathlib.Path, target: pathlib.Path) -> workspace.Checkout:
+    """How the file at ``link`` stands on the disk against its cache object ``target``: a
+    symlink naming a real path, a name of the object's own inode, or a copy keeping its own
+    modification time (``workspace.Checkout``)."""
+    if link.is_symlink():
+        return workspace.Checkout(cache.CheckoutMode.SYMLINK, pathlib.Path(os.path.realpath(link)))
+    found, held = link.stat(), target.stat()
+    if (found.st_dev, found.st_ino) == (held.st_dev, held.st_ino):
+        return workspace.Checkout(cache.CheckoutMode.HARDLINK, target)
+    return workspace.Checkout(cache.CheckoutMode.COPY, target, found.st_mtime)
+
+
 @pytest.mark.parametrize(
     "outputs",
     [
@@ -782,6 +794,13 @@ def test_the_predicted_pre_flight_says_what_the_cache_restores_and_restores_noth
     )
 
     landed = pathlib.Path(os.path.realpath(pipeline_dir))
+    file_record = track.pvt_to_hash_info(restorable[str(cached_file)])
+    # Checked below against what the run's restore leaves on the disk
+    checkouts = {
+        write.path: write.entry.checkouts
+        for write in found.effects.writes
+        if isinstance(write.entry, workspace.Restored)
+    }
     assert found == executor_core.MissingTrackedFiles(
         missing=_left_missing(broken_dir, uncached_file, checkout_attempted=True),
         restorable={
@@ -794,7 +813,7 @@ def test_the_predicted_pre_flight_says_what_the_cache_restores_and_restores_noth
                     cached_file,
                     landed / cached_file.name,
                     workspace.Restored(
-                        track.pvt_to_hash_info(restorable[str(cached_file)]), None, size=11
+                        file_record, None, size=11, checkouts=checkouts.get(cached_file)
                     ),
                     landed / cached_file.name,
                 ),
@@ -802,7 +821,9 @@ def test_the_predicted_pre_flight_says_what_the_cache_restores_and_restores_noth
                     cached_dir,
                     landed / cached_dir.name,
                     workspace.Restored(
-                        track.pvt_to_hash_info(restorable[str(cached_dir)]), cached_members
+                        track.pvt_to_hash_info(restorable[str(cached_dir)]),
+                        cached_members,
+                        checkouts=checkouts.get(cached_dir),
                     ),
                     landed / cached_dir.name,
                 ),
@@ -846,3 +867,16 @@ def test_the_predicted_pre_flight_says_what_the_cache_restores_and_restores_noth
     ), "the restore leaves the same files out"
     assert (cached_dir / "empty").is_dir(), "the restore creates the empty directory it lists"
     assert {str(path.relative_to(cached_dir)) for path in cached_dir.rglob("*")} == created
+    objects = {
+        cached_file: {"": file_record["hash"]},
+        cached_dir: {member["relpath"]: member["hash"] for member in cached_members["files"]},
+    }
+    assert checkouts == {
+        path: {
+            relpath: _helper_checkout_on_disk(
+                path / relpath, cache.get_cache_path(cache_dir, content_hash)
+            )
+            for relpath, content_hash in hashes.items()
+        }
+        for path, hashes in objects.items()
+    }, "each file is checked out as the prediction's record of its restore says"

@@ -365,6 +365,10 @@ _TWIN = "test_predictions_keep_a_linked_restore_whose_twin_the_instance_removal_
 _DIRECTORY = "test_a_directory_code_dependency_keeps_its_kind_error_after_restore"
 _OLD_INSTANCE = "test_predictions_read_the_listing_the_old_instance_scan_stores"
 
+# The removal test's rows whose consumer the instance removal leaves unable to run: their parts
+# hold a run that removes the instance, as `pivot run` of the consumer alone does not
+_REMOVED_ROWS = (f"{_REMOVAL}[removed-input]", f"{_REMOVAL}[removed-code-file]")
+
 # The predictions each test case compares in the normal test job (``family:kind``), by the
 # case's node name
 _PARTS: dict[str, tuple[str, ...]] = {
@@ -372,7 +376,7 @@ _PARTS: dict[str, tuple[str, ...]] = {
     f"{_CODE_FILE}[edited-output]": ("keep_going:explain",),
     f"{_CODE_FILE}[local-row]": ("repro:rpc", "repro:status_explain"),
     f"{_CODE_FILE}[outside-code-file]": ("repro:explain", "repro:api"),
-    f"{_REMOVAL}[removed-input]": ("single:dry_run",),
+    f"{_REMOVAL}[removed-input]": ("leave_out:dry_run",),
     f"{_REMOVAL}[removed-code-file]": ("keep_going:dry_run",),
     f"{_REMOVAL}[outside-tracked-input]": ("leave_out:explain",),
     f"{_REMOVAL}[outside-tracked-code-file]": ("repro:dry_run",),
@@ -909,8 +913,9 @@ def test_watch_startup_uses_restored_code_bytes_and_keeps_their_lock_digest(
 def test_restored_code_decision_parts_cover_every_prediction() -> None:
     """Each part (``_PARTS``) names a test of this module and is a part of the predictions of
     that test's runs; between them the parts hold every prediction of every family; each
-    regression row holds every prediction of its runs. A set ``PIVOT_DIFFERENTIAL_SEEDS`` names
-    cases of the full grid."""
+    regression row holds every prediction of its runs, and each row of ``_REMOVED_ROWS`` a run
+    that removes the instance. A set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full
+    grid."""
     outside = helpers.seeded_range_outside(_FULL)
     runs = {
         _CODE_FILE: _every(_ORDINARY_COMMANDS),
@@ -933,4 +938,8 @@ def test_restored_code_decision_parts_cover_every_prediction() -> None:
         f"{_OLD_INSTANCE}[older-instance-lock]",
     ):
         assert _PARTS[case] == runs[case.partition("[")[0]], case
+    for case in _REMOVED_ROWS:
+        assert {surface.partition(":")[0] for surface in _PARTS[case]} & set(_CHECKOUT_COMMANDS), (
+            case
+        )
     assert outside is None, outside

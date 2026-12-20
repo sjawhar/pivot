@@ -1084,7 +1084,7 @@ def _replaced_control_directory(
     through ``view``."""
     if path.name not in {".git", ".pivot"} or not path.is_relative_to(project_root):
         return None
-    if state_dir_mod.is_symlink(view, path) or not state_dir_mod.is_dir(view, path):
+    if state_dir_mod.is_symlink(view, path) or not state_dir_mod.is_dir_strict(view, path):
         return None
     return path
 
@@ -1230,10 +1230,7 @@ def control_path_refusal(
         if (
             control is None
             and replacement["kind"] != ReplacementKind.STAGE_OUTPUT
-            # ``exists`` raises the error, such as EACCES, that ``Path.is_dir`` raises on Python
-            # 3.13 and ``is_dir`` hides: the run stops on a path it cannot look up
-            and state_dir_mod.exists(view, path)
-            and state_dir_mod.is_dir(view, path)
+            and state_dir_mod.is_dir_strict(view, path)
             and not state_dir_mod.is_symlink(view, path)
             and (path.is_relative_to(root) or locations[1].is_relative_to(physical_root))
         ):

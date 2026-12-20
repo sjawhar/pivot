@@ -1,18 +1,20 @@
 from __future__ import annotations
 
 import errno
+import fcntl
 import os
 import pathlib
 import shutil
+import stat
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import pytest
 import xxhash
 
 from pivot import exceptions, loaders, types
 from pivot.executor import tracked_restore
-from pivot.storage import cache, listing, ownership, store, workspace
+from pivot.storage import artifact_lock, cache, listing, ownership, store, workspace
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -458,7 +460,12 @@ def test_a_link_to_an_object_a_download_publishes_hashes_from_its_listing_past_a
     view = workspace.Foreseen.empty()
     view.restore(
         tmp_path / "other.txt",
-        workspace.Restored(record, None, size=2, symlinks=(("", target),)),
+        workspace.Restored(
+            record,
+            None,
+            size=2,
+            checkouts={"": workspace.Checkout(cache.CheckoutMode.SYMLINK, target)},
+        ),
     )
 
     predicted = cache.hash_directory(
@@ -616,7 +623,7 @@ def test_a_predictive_sweep_opens_no_lock_through_a_tree_a_restore_links(
     predicted = cache.staging_problem(target, view)
 
     assert isinstance(restored, workspace.Restored), restored
-    assert [name for name, _ in restored.symlinks] == [""]
+    assert [name for name, _ in restored.links()] == [""]
     assert (predicted, view.removed(killed)) == (None, True)
     assert cache.restore_from_cache(
         directory, record, cache_dir, members=members, checkout_modes=modes
@@ -625,3 +632,313 @@ def test_a_predictive_sweep_opens_no_lock_through_a_tree_a_restore_links(
     with cache.staged_cache_file(target):
         pass
     assert not killed.exists(), "the run swept the temporary"
+
+
+def _helper_staged(target: pathlib.Path) -> int | None:
+    """The error number the run's staging of the object ``target`` meets, or None."""
+    try:
+        with cache.staged_cache_file(target):
+            pass
+    except OSError as error:
+        return error.errno
+    return None
+
+
+def _helper_errno(problem: OSError | None) -> int | None:
+    """The error number of a predicted staging problem, or None."""
+    return None if problem is None else problem.errno
+
+
+class _Locked(NamedTuple):
+    """Two prefix directories, ab/ and cd/ (which this user cannot list), whose locks link to
+    the tracked files data/a and data/b; their object, two hours old; and the object paths to
+    stage in each."""
+
+    cache_dir: pathlib.Path
+    record: FileHash
+    ab: pathlib.Path
+    cd: pathlib.Path
+
+
+def _helper_locked_prefixes(root: pathlib.Path) -> _Locked:
+    """``_Locked`` under ``root``: data/a and data/b missing, their object two hours old."""
+    cache_dir = root / ".pivot" / "cache" / "files"
+    record = _helper_stored(root, cache_dir, "same\n")
+    old = time.time() - 2 * 3600
+    os.utime(cache.get_cache_path(cache_dir, record["hash"]), (old, old))
+    (root / "data").mkdir()
+    ab = cache.get_cache_path(cache_dir, "ab0123456789abcd")
+    cd = cache.get_cache_path(cache_dir, "cd0123456789abcd")
+    for target, owner in ((ab, root / "data" / "a"), (cd, root / "data" / "b")):
+        target.parent.mkdir(exist_ok=True)
+        (target.parent / cache.PREFIX_LOCK).symlink_to(owner)
+    cd.parent.chmod(0o300)
+    return _Locked(cache_dir, record, ab, cd)
+
+
+def _helper_foresee(
+    root: pathlib.Path,
+    locked: _Locked,
+    view: workspace.Foreseen,
+    name: str,
+    mode: cache.CheckoutMode,
+) -> None:
+    """Foresee the restore of the tracked file data/``name`` from ``locked``'s object."""
+    restored = tracked_restore.foresee_restore(
+        root / "data" / name,
+        locked.record,
+        None,
+        locked.cache_dir,
+        [mode],
+        foreseen=cache.ForeseenRestores({}, view, root / ".pivot"),
+        published=cache.Published(locked.cache_dir),
+        project_root=root,
+    )
+    assert isinstance(restored, workspace.Restored), restored
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root lists a directory it lacks the read bit of")
+@pytest.mark.parametrize(
+    ("mode", "later"),
+    [
+        (cache.CheckoutMode.HARDLINK, False),
+        (cache.CheckoutMode.HARDLINK, True),
+        (cache.CheckoutMode.COPY, True),
+    ],
+    ids=["hard-link", "later-hard-link", "later-copy"],
+)
+def test_the_time_a_sweep_sets_reaches_each_name_of_the_locks_inode(
+    tmp_path: pathlib.Path, mode: cache.CheckoutMode, later: bool
+) -> None:
+    """The prefix lock of ab/ links to data/a, restored as a hard link of a two-hour-old object;
+    the lock of cd/ links to data/b, the same bytes, restored with ``mode`` before the run stages
+    into ab/, or after it (``later``). The run's staging into ab/ sweeps it and sets the time of
+    the object's inode, so data/b, another name of that inode or a copy made after, which keeps
+    its time, reads fresh: the run's staging into cd/ does not sweep the directory it cannot
+    list, and both stagings succeed. The prediction of both does the same."""
+    locked = _helper_locked_prefixes(tmp_path)
+    view = workspace.Foreseen.empty()
+    _helper_foresee(tmp_path, locked, view, "a", cache.CheckoutMode.HARDLINK)
+    if not later:
+        _helper_foresee(tmp_path, locked, view, "b", mode)
+    predicted = [_helper_errno(cache.staging_problem(locked.ab, view))]
+    if later:
+        _helper_foresee(tmp_path, locked, view, "b", mode)
+    predicted.append(_helper_errno(cache.staging_problem(locked.cd, view)))
+
+    data = tmp_path / "data"
+    hardlink = [cache.CheckoutMode.HARDLINK]
+    assert cache.restore_from_cache(
+        data / "a", locked.record, locked.cache_dir, checkout_modes=hardlink
+    )
+    if not later:
+        assert cache.restore_from_cache(
+            data / "b", locked.record, locked.cache_dir, checkout_modes=[mode]
+        )
+    ran = [_helper_staged(locked.ab)]
+    if later:
+        assert cache.restore_from_cache(
+            data / "b", locked.record, locked.cache_dir, checkout_modes=[mode]
+        )
+    ran.append(_helper_staged(locked.cd))
+
+    assert predicted == ran == [None, None]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root lists a directory it lacks the read bit of")
+def test_a_sweep_sets_no_time_on_a_lock_object_another_user_owns(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The locks of ab/ and cd/ link to data/a and data/b, both restored as symlinks to one
+    two-hour-old object that another user owns (mode 0o444). The run's staging into ab/ sweeps,
+    but its ``os.utime`` of the object fails (EPERM), so its staging into cd/ sweeps too, and
+    meets cd/'s refusal to be listed. The prediction of both stagings does the same. Another user
+    is this process under another effective user id (``os.geteuid``) in the prediction, and in
+    the run an ``os.utime`` the kernel refuses."""
+    locked = _helper_locked_prefixes(tmp_path)
+    view = workspace.Foreseen.empty()
+    for name in ("a", "b"):
+        _helper_foresee(tmp_path, locked, view, name, cache.CheckoutMode.SYMLINK)
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "geteuid", lambda: os.getuid() + 1)
+        predicted = [
+            _helper_errno(cache.staging_problem(target, view)) for target in (locked.ab, locked.cd)
+        ]
+
+    for name in ("a", "b"):
+        assert cache.restore_from_cache(
+            tmp_path / "data" / name,
+            locked.record,
+            locked.cache_dir,
+            checkout_modes=[cache.CheckoutMode.SYMLINK],
+        )
+
+    def refused(*args: object, **kwargs: object) -> None:
+        raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "utime", refused)
+        ran = [_helper_staged(target) for target in (locked.ab, locked.cd)]
+
+    assert predicted == ran == [None, errno.EACCES]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root opens a read-only file for writing")
+def test_a_hard_link_past_its_objects_link_limit_is_a_copy(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """data/a and data/b hold the same bytes, and the filesystem of their object allows it two
+    links (``PC_LINK_MAX``, faked): the object's own name, then data/a. The run's hard link of
+    data/b meets EMLINK, so it copies the object, writable by its owner, and the lock
+    .pivot/locks/b.lock, a link to data/b, opens to read and write. The prediction foresees that
+    copy. The run's EMLINK is a faked ``os.link`` that refuses a third link."""
+    cache_dir = tmp_path / ".pivot" / "cache" / "files"
+    record = _helper_stored(tmp_path, cache_dir, "same\n")
+    real_pathconf = os.pathconf
+
+    def two_links(path: pathlib.Path, name: str) -> int:
+        return 2 if name == "PC_LINK_MAX" else real_pathconf(path, name)
+
+    monkeypatch.setattr(os, "pathconf", two_links)
+    data = tmp_path / "data"
+    data.mkdir()
+    lock = tmp_path / ".pivot" / "locks" / "b.lock"
+    lock.parent.mkdir(parents=True)
+    lock.symlink_to(data / "b")
+    view = workspace.Foreseen.empty()
+    for name in ("a", "b"):
+        restored = tracked_restore.foresee_restore(
+            data / name,
+            record,
+            None,
+            cache_dir,
+            [cache.CheckoutMode.HARDLINK],
+            foreseen=cache.ForeseenRestores({}, view, tmp_path / ".pivot"),
+            published=cache.Published(cache_dir),
+            project_root=tmp_path,
+        )
+        assert isinstance(restored, workspace.Restored), restored
+    predicted = (
+        stat.S_IMODE(view.stat(data / "b").st_mode),
+        _helper_errno(artifact_lock.open_problem(lock, view)),
+    )
+
+    real_link = os.link
+
+    def limited(source: pathlib.Path, destination: pathlib.Path) -> None:
+        if os.stat(source).st_nlink >= 2:
+            raise OSError(errno.EMLINK, os.strerror(errno.EMLINK), source, None, destination)
+        real_link(source, destination)
+
+    monkeypatch.setattr(os, "link", limited)
+    for name in ("a", "b"):
+        assert cache.restore_from_cache(
+            data / name, record, cache_dir, checkout_modes=[cache.CheckoutMode.HARDLINK]
+        )
+    try:
+        os.close(os.open(lock, os.O_CREAT | os.O_RDWR, 0o644))
+    except OSError as error:
+        opened: int | None = error.errno
+    else:
+        opened = None
+
+    assert predicted == (stat.S_IMODE(os.stat(data / "b").st_mode), opened) == (0o644, None)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root lists a directory it lacks the read bit of")
+@pytest.mark.parametrize(
+    "mode", [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.SYMLINK], ids=["hard-link", "symlink"]
+)
+@pytest.mark.parametrize(
+    ("answer", "staged"),
+    [(errno.EBADF, None), (errno.EWOULDBLOCK, errno.EACCES)],
+    ids=["refused-read-only", "held-by-another"],
+)
+def test_a_sweep_through_a_restored_lock_owner_takes_its_exclusive_lock_as_the_run_opens_it(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: cache.CheckoutMode,
+    answer: int,
+    staged: int | None,
+) -> None:
+    """The lock of cd/, which this user cannot list, links to data/b, restored with ``mode`` from
+    a two-hour-old object (mode 0o444), which the run's open of the lock reaches read-only. Where
+    the filesystem refuses an exclusive lock on a file open read-only (NFS; faked as EBADF), the
+    run takes no sweep lock and stages without listing cd/; the prediction probes the object as
+    the run opens it and agrees. A lock another process holds when the prediction reads
+    (EWOULDBLOCK, faked then alone) is no refusal: the prediction sweeps as the run does, and
+    both meet cd/'s refusal to be listed."""
+    locked = _helper_locked_prefixes(tmp_path)
+    view = workspace.Foreseen.empty()
+    _helper_foresee(tmp_path, locked, view, "b", mode)
+    obj = os.stat(cache.get_cache_path(locked.cache_dir, locked.record["hash"]))
+    real_flock = fcntl.flock
+
+    def answering(fd: int, operation: int) -> None:
+        read_only = fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
+        found = os.fstat(fd)
+        on_object = (found.st_dev, found.st_ino) == (obj.st_dev, obj.st_ino)
+        if operation & fcntl.LOCK_EX and on_object and (read_only or answer != errno.EBADF):
+            raise OSError(answer, os.strerror(answer))
+        real_flock(fd, operation)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(fcntl, "flock", answering)
+        predicted = _helper_errno(cache.staging_problem(locked.cd, view))
+
+    assert cache.restore_from_cache(
+        tmp_path / "data" / "b", locked.record, locked.cache_dir, checkout_modes=[mode]
+    )
+    with monkeypatch.context() as patched:
+        if answer == errno.EBADF:
+            patched.setattr(fcntl, "flock", answering)
+        ran = _helper_staged(locked.cd)
+
+    assert predicted == ran == staged
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes in a read-only directory")
+@pytest.mark.parametrize(
+    ("mode", "staged"),
+    [(cache.CheckoutMode.COPY, None), (cache.CheckoutMode.SYMLINK, errno.EACCES)],
+    ids=["copy", "symlink"],
+)
+def test_a_prefix_directory_a_link_leads_into_a_restored_directory_is_listed_as_restored(
+    tmp_path: pathlib.Path, mode: cache.CheckoutMode, staged: int | None
+) -> None:
+    """The cache's prefix directory ab/ is a user's link to ../../../data/ab, a tracked directory
+    that is missing and that the run restores with ``mode`` before it stages an object in ab/.
+    Restored as copies, the directory takes the prefix lock, and the sweep lists it as restored;
+    restored as a link to the cache's whole tree (read-only), the lock cannot be made there. The
+    prediction, made before data/ab exists, meets what the run meets and raises nothing."""
+    cache_dir = tmp_path / ".pivot" / "cache" / "files"
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "m.txt").write_text("member\n")
+    record = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.SYMLINK)
+    assert types.is_dir_hash(record)
+    members = listing.read(None, record, cache_dir, view=workspace.DISK)
+    (tmp_path / "data").mkdir()
+    target = cache.get_cache_path(cache_dir, "ab0123456789abcd")
+    assert not target.parent.exists()
+    target.parent.symlink_to("../../../data/ab")
+    directory = tmp_path / "data" / "ab"
+    view = workspace.Foreseen.empty()
+    restored = tracked_restore.foresee_restore(
+        directory,
+        record,
+        members,
+        cache_dir,
+        [mode],
+        foreseen=cache.ForeseenRestores({}, view, tmp_path / ".pivot"),
+        published=cache.Published(cache_dir),
+        project_root=tmp_path,
+    )
+    assert isinstance(restored, workspace.Restored), restored
+
+    predicted = _helper_errno(cache.staging_problem(target, view))
+    assert cache.restore_from_cache(
+        directory, record, cache_dir, members=members, checkout_modes=[mode]
+    )
+
+    assert predicted == _helper_staged(target) == staged

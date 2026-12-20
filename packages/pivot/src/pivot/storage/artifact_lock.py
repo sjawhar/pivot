@@ -176,6 +176,20 @@ def flock_refused(path: pathlib.Path, view: state_dir_mod.View) -> OSError | Non
     return error if error is not None and error.errno in NO_FLOCK_ERRNO else None
 
 
+def exclusive_refused(path: pathlib.Path) -> OSError | None:
+    """The refusal of an exclusive ``flock()`` on the file standing at ``path``, opened as a lock
+    is (to read and write where this user may, else read-only), tried without waiting and let go
+    at once, else None: NFS refuses an exclusive lock on a file open read-only. A lock another
+    process holds (``EWOULDBLOCK``) is no refusal: the filesystem locks. Raises the error the
+    open meets."""
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
+    except PermissionError:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    error = try_flock(fd, fcntl.LOCK_EX)
+    return None if error is None or error.errno in (errno.EWOULDBLOCK, errno.EAGAIN) else error
+
+
 def try_flock(fd: int, operation: int) -> OSError | None:
     """The error ``fd``'s flock ``operation`` (``fcntl.LOCK_SH`` or ``fcntl.LOCK_EX``) meets,
     tried without waiting, else None; a lock it takes is let go at once, and ``fd`` is closed

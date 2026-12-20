@@ -32,6 +32,7 @@ _BELOW = frozenset(
         "pivot.run_history",
         "pivot.state_dir",
         "pivot.types",
+        "pivot.view_finder",
         "pivot.yaml_config",
     }
 )

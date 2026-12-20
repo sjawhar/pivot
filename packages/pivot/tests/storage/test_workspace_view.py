@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from pivot import state_dir, types
+from pivot import config, state_dir, types
 from pivot.executor import core as executor_core
 from pivot.executor import tracked_restore
 from pivot.storage import (
@@ -23,6 +23,7 @@ from pivot.storage import (
     track,
     workspace,
 )
+from tests import helpers
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -1026,7 +1027,11 @@ def test_a_linked_restored_directory_reads_as_a_symlink_to_a_directory(
     """A whole-tree symlink restore reads as a symlink on lstat and as the tree it names on stat,
     carries its link in restored_in, and stays isolated across Foreseen.copy."""
     linked = workspace.Restored(
-        _DIRECTORY.record, _DIRECTORY.members, symlinks=(("", tmp_path / "cache" / "tree"),)
+        _DIRECTORY.record,
+        _DIRECTORY.members,
+        checkouts={
+            "": workspace.Checkout(config.CheckoutMode.SYMLINK, tmp_path / "cache" / "tree")
+        },
     )
     start = workspace.Foreseen.empty()
     tree = tmp_path / "data" / "tree"
@@ -1363,7 +1368,12 @@ def test_two_links_to_one_object_keep_it_reachable_when_one_is_removed(
     obj = tmp_path / "cache" / "ob"
     obj.parent.mkdir()
     obj.write_text("m\n")
-    linked = workspace.Restored(_FILE.record, None, size=2, symlinks=(("", obj),))
+    linked = workspace.Restored(
+        _FILE.record,
+        None,
+        size=2,
+        checkouts={"": workspace.Checkout(config.CheckoutMode.SYMLINK, obj)},
+    )
     survivor = tmp_path / "data" / "aaa" / "meta.txt"
     instance = tmp_path / "data" / "demo" / "sub@x"
     view = workspace.Foreseen.empty()
@@ -1447,7 +1457,8 @@ def test_a_restored_file_reads_with_the_size_its_checkout_leaves(
     """A tracked file data/owner, or the member m.txt of a tracked directory data/owner,
     restored with ``mode``, reads before the restore writes it with the type and size that
     checkout leaves, followed and not: a file has its object's size; a symlink to the object
-    has the length of the path it holds."""
+    has the length of the path it holds. Its times hold their nanoseconds too, as a disk read's
+    do."""
     cache_dir = tmp_path / ".pivot" / "cache" / "files"
     source = tmp_path / "source"
     if form == "file":
@@ -1477,7 +1488,9 @@ def test_a_restored_file_reads_with_the_size_its_checkout_leaves(
         project_root=tmp_path,
     )
     assert isinstance(restored, workspace.Restored), restored
-    predicted = [(stat.S_IFMT(s.st_mode), s.st_size) for s in (view.stat(read), view.lstat(read))]
+    statuses = (view.stat(read), view.lstat(read))
+    predicted = [(stat.S_IFMT(s.st_mode), s.st_size) for s in statuses]
+    assert all(abs(s.st_mtime_ns / 1e9 - s.st_mtime) < 1e-6 for s in statuses)
 
     assert cache.restore_from_cache(path, record, cache_dir, checkout_modes=[mode], members=members)
     real = [(stat.S_IFMT(s.st_mode), s.st_size) for s in (os.stat(read), os.lstat(read))]
@@ -1523,7 +1536,7 @@ def test_a_predicted_sweep_leaves_the_lock_fresh_as_the_runs_does(tmp_path: path
     """The run's first staging in a prefix whose lock is two hours old sweeps it and sets the
     lock's time to now, so its second staging there does not sweep, and keeps the temporary a
     killed pivot left between them. The prediction of both stagings reads the lock as the first
-    left it, and keeps that temporary too."""
+    left it, its time in seconds and nanoseconds, and keeps that temporary too."""
     predicted = _helper_old_prefix(tmp_path / "predicted")
     view = workspace.Foreseen.empty()
     assert cache.staging_problem(predicted, view) is None
@@ -1541,7 +1554,9 @@ def test_a_predicted_sweep_leaves_the_lock_fresh_as_the_runs_does(tmp_path: path
 
     assert (view.removed(left), killed.exists()) == (False, True)
     lock = predicted.parent / cache.PREFIX_LOCK
-    assert time.time() - view.stat(lock).st_mtime < 60
+    found = view.stat(lock)
+    assert time.time() - found.st_mtime < 60
+    assert abs(found.st_mtime_ns / 1e9 - found.st_mtime) < 1e-6
 
 
 def _helper_written(path: pathlib.Path, content: bytes) -> types.DirManifestEntry:
@@ -1609,7 +1624,9 @@ def _helper_tree_after(
     (directory / "a" / "b").symlink_to(tree, target_is_directory=True)
     members = listing.DirListing(files=[member], empty_dirs=[])
     record = types.DirHash(hash="fedcba9876543210", size=2, nfiles=1)
-    restored = workspace.Restored(record, members, symlinks=(("", tree),))
+    restored = workspace.Restored(
+        record, members, checkouts={"": workspace.Checkout(config.CheckoutMode.SYMLINK, tree)}
+    )
     return [("a/b", restored)]
 
 
@@ -1644,4 +1661,97 @@ def test_a_directory_hash_lists_the_restores_inside_it_as_the_run_finds_them(
     assert (
         cache.hash_directory(predicted, view=view)["listing"]
         == cache.hash_directory(ran, view=workspace.DISK)["listing"]
+    )
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes in a read-only directory")
+def test_a_directory_linked_as_the_whole_tree_reads_with_the_trees_mode(
+    tmp_path: pathlib.Path,
+) -> None:
+    """data/d is restored with SYMLINK as a link to the cache's whole tree, whose root the cache
+    makes read-only (0o555). The lock .pivot/locks/x.lock links to data/d/x.lock, which the tree
+    lacks. The run cannot make the lock in the tree. The prediction, made before data/d exists,
+    reads the tree's mode and meets the same refusal."""
+    cache_dir = tmp_path / ".pivot" / "cache" / "files"
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "member.txt").write_text("member\n")
+    record = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.SYMLINK)
+    assert types.is_dir_hash(record)
+    members = listing.read(None, record, cache_dir, view=workspace.DISK)
+    directory = tmp_path / "data" / "d"
+    directory.parent.mkdir()
+    lock = tmp_path / ".pivot" / "locks" / "x.lock"
+    lock.parent.mkdir(parents=True)
+    lock.symlink_to(directory / "x.lock")
+    view = workspace.Foreseen.empty()
+    restored = tracked_restore.foresee_restore(
+        directory,
+        record,
+        members,
+        cache_dir,
+        [cache.CheckoutMode.SYMLINK],
+        foreseen=cache.ForeseenRestores({}, view, tmp_path / ".pivot"),
+        published=cache.Published(cache_dir),
+        project_root=tmp_path,
+    )
+    assert isinstance(restored, workspace.Restored), restored
+    predicted_mode = stat.S_IMODE(view.stat(directory).st_mode)
+    predicted = artifact_lock.open_problem(lock, view)
+
+    assert cache.restore_from_cache(
+        directory, record, cache_dir, members=members, checkout_modes=[cache.CheckoutMode.SYMLINK]
+    )
+    try:
+        os.close(os.open(lock, os.O_CREAT | os.O_RDWR, 0o644))
+    except OSError as error:
+        opened: int | None = error.errno
+    else:
+        opened = None
+
+    assert (predicted_mode, None if predicted is None else predicted.errno) == (
+        stat.S_IMODE(os.stat(directory).st_mode),
+        opened,
+    )
+    assert opened == errno.EACCES
+
+
+def test_removing_one_of_two_restores_that_link_the_same_objects_takes_time_linear_in_them(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Two directories of 2,000 files, each restored file by file as symlinks to the same
+    objects; a removal of the later one keeps each object keyed to the earlier one's link
+    (``Foreseen._links``) in time linear in the links, well within a second."""
+    cache_dir = tmp_path / ".pivot" / "cache" / "files"
+    source = tmp_path / "source"
+    source.mkdir()
+    for index in range(2000):
+        (source / f"f{index}.txt").write_text(f"{index}\n")
+    record = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
+    assert types.is_dir_hash(record)
+    members = listing.read(None, record, cache_dir, view=workspace.DISK)
+    (tmp_path / "data").mkdir()
+    view = workspace.Foreseen.empty()
+    for name in ("one", "two"):
+        restored = tracked_restore.foresee_restore(
+            tmp_path / "data" / name,
+            record,
+            members,
+            cache_dir,
+            [cache.CheckoutMode.SYMLINK],
+            foreseen=cache.ForeseenRestores({}, view, tmp_path / ".pivot"),
+            published=cache.Published(cache_dir),
+            project_root=tmp_path,
+        )
+        assert isinstance(restored, workspace.Restored), restored
+
+    with helpers.collector_paused():
+        start = time.perf_counter()
+        view.remove([tmp_path / "data" / "two"])
+        seconds = time.perf_counter() - start
+
+    assert seconds < 1.0, f"the removal took {seconds:.2f} s"
+    member = tmp_path / "data" / "one" / "f7.txt"
+    assert cache.hash_file_record(member, view=view)["hash"] == next(
+        entry["hash"] for entry in members["files"] if entry["relpath"] == "f7.txt"
     )

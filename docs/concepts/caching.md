@@ -471,7 +471,8 @@ run's outcome wherever that outcome is fixed before the run starts: by the state
 before the run, by Pivot's own checks of that state (a prediction's own reads of
 a state the run meets in a step of its own included), and by the effects of work
 the DAG orders earlier, the run's own fixed actions included, such as the
-removal of the instances no plan holds.
+removal of the instances no plan holds. An import finder that checks the disk in
+its own code is the one exception (below).
 
 One foresight follows the prediction from its start into its stage walk. Its workspace view
 records restored entries, removals and write bits in the run's order. A restored entry keeps its
@@ -585,6 +586,14 @@ A platform whose access check disagrees with its open is outside it as well:
 under gVisor, `access(2)` refuses a write on a read-only mount for a FIFO or a
 device, which Linux allows as the open does, so a prediction there refuses a
 lock the run opens.
+
+An import finder on `sys.meta_path` that is not Python's own and checks the disk
+in its own code, such as setuptools' editable finder, is outside it too. A
+prediction asks such a finder as the disk stands before the run. Where a stage's
+body imports a module that only that finder maps, and a restore before the stage
+brings the module back, a prediction gives the outcome it would give with the
+module absent (`run`, or `skip`, `restore` or `run_cache` where a lock or a row
+recorded it absent), while the run refuses the stage.
 
 The first stage a run sends to a worker starts its worker pool, which first
 refuses a project file that would hide a module its workers import. A prediction

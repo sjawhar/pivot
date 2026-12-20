@@ -14,7 +14,6 @@ import fractions
 import functools
 import gc
 import importlib
-import importlib.abc
 import importlib.machinery
 import importlib.metadata
 import importlib.util
@@ -61,6 +60,7 @@ from pivot import (
     metrics,
     skip,
     source_provenance,
+    view_finder,
 )
 from pivot import state_dir as state_dir_mod
 from pivot.config import io as config_io
@@ -550,6 +550,13 @@ def _record_read_answer(read: _Read, answer: object) -> None:
         captured.setdefault(read, answer)
 
 
+def _record_read_answers(reads: Mapping[_Read, object]) -> None:
+    """Record each workspace read of `reads` with its answer (`_record_read_answer`): what an
+    attempt that takes a memo entry records of the reads its computation made."""
+    for read, answer in reads.items():
+        _record_read_answer(read, answer)
+
+
 @contextlib.contextmanager
 def _capturing() -> Iterator[dict[_Read, object]]:
     """Collect the workspace reads made inside the block (`_record_read_answer`)."""
@@ -964,13 +971,27 @@ _identity_active: contextvars.ContextVar[tuple[int, ...]] = contextvars.ContextV
 # source of a function's code object, a wrapper's code or any other object (`_source_tree`),
 # a function's definition (`_function_ast`) and its nested code's global reads
 # (`_collect_nested_code_globals`), each in a kind of its own; by file name for source file
-# digests (`_source_digest`); and by kind and argument for the workspace reads `_located` keeps.
+# digests (`_source_digest`); and by kind and argument for the workspace reads `located` keeps.
 # Set only inside `fingerprint_pass()`; a reload, a mutated cell or an edit is seen by the next
-# pass. A stage fingerprinted through a prediction's view has one of its own
-# (`stage_fingerprint_scope`), so nothing read through that view reaches another computation.
+# pass, and an entry made before a write of the run is taken only where each workspace read its
+# computation made answers as it did (`_memo_hit`). A stage fingerprinted through a prediction's
+# view has one of its own (`stage_fingerprint_scope`), so nothing read through that view reaches
+# another computation.
 _pass_memo: contextvars.ContextVar[dict[tuple[str, int | str], Any] | None] = (
     contextvars.ContextVar("_pass_memo", default=None)
 )
+
+
+class _MemoEntry[T](typing.NamedTuple):
+    """A value the pass memo keeps (`_memo_hit`): its owner, held so its id is not reused within
+    the pass, the value, the workspace reads its computation made, which an attempt that takes
+    the value records as its own, and the generation of the run's writes those reads were made
+    at (`view_finder.disk_writes`)."""
+
+    owner: object
+    entry: T
+    reads: dict[_Read, object]
+    written: int
 
 
 @contextlib.contextmanager
@@ -993,27 +1014,54 @@ def fingerprint_pass() -> Generator[None]:
         _pass_memo.reset(token)
 
 
+def _memo_hit(
+    memo: dict[tuple[str, int | str], Any],
+    key: tuple[str, int | str],
+    current: Callable[[_MemoEntry[Any]], bool] | None = None,
+) -> _MemoEntry[Any] | None:
+    """The entry of the pass memo at `key` that `current`, when given, accepts and whose
+    workspace reads answer as they did: made at the generation of the run's writes standing now
+    (`view_finder.disk_writes`), or each read asked again now where the stage reads the workspace
+    (`located_hold`), the entry then kept as made at it. A run that wrote since an entry was made
+    so reads that write, as each prediction reads it through its view, and an attempt never
+    takes an entry's old answer beside a read that gives the new one, which would make it and
+    each retry of it unusable (`until_current`). Its reads are recorded for the active attempt
+    (`_record_read_answers`); None where there is no such entry."""
+    cached = cast("_MemoEntry[Any] | None", memo.get(key))
+    if cached is None or (current is not None and not current(cached)):
+        return None
+    written = view_finder.disk_writes()
+    if cached.written != written:
+        if not located_hold(cached.reads, scope_view()):
+            return None
+        cached = memo[key] = cached._replace(written=written)
+    _record_read_answers(cached.reads)
+    return cached
+
+
 def _memoized[T](
     kind: str, obj: object, compute: Callable[[], T], *, keep: Callable[[T], bool] | None = None
 ) -> T:
-    """Return `compute()`, reusing the value for `obj` within one `fingerprint_pass()`. A value
-    `keep` rejects is not reused: a refusal that depends on the stack depth it was met at. The
-    workspace reads the computation made are kept with the value and recorded again for each
-    attempt that reuses it (`_record_read_answer`), so a memo of that attempt checks them too."""
+    """Return `compute()`, reusing the value for `obj` within one `fingerprint_pass()` while the
+    workspace reads it made answer as they did (`_memo_hit`). A value `keep` rejects is not
+    reused: a refusal that depends on the stack depth it was met at. The workspace reads the
+    computation made are kept with the value and recorded again for each attempt that reuses it
+    (`_record_read_answer`), so a memo of that attempt checks them too."""
     memo = _pass_memo.get()
     if memo is None:
         return compute()
     key = (kind, id(obj))
-    cached = memo.get(key)
-    if cached is not None and loaded_source.entry_current(cached[1], obj):
-        for read, answer in cached[2].items():
-            _record_read_answer(read, answer)
-        return cast("T", cached[1].value)
+    cached = _memo_hit(memo, key, lambda hit: loaded_source.entry_current(hit.entry, obj))
+    if cached is not None:
+        return cast("T", cached.entry.value)
     revision = loaded_source.source_revision()
+    written = view_finder.disk_writes()
     with _capturing() as captured:
         value = compute()
     if keep is None or keep(value):
-        memo[key] = (obj, loaded_source.cache_entry(obj, value, revision=revision), captured)
+        memo[key] = _MemoEntry(
+            obj, loaded_source.cache_entry(obj, value, revision=revision), captured, written
+        )
     return value
 
 
@@ -1210,7 +1258,7 @@ def _project_file(func: Callable[..., Any]) -> str | None:
 def _portable_path(filename: str, root: pathlib.Path | None) -> str:
     """Return `filename` relative to `root` when, resolved where the stage reads the workspace
     (`_resolved_text`), it lies inside it, else unchanged."""
-    resolved = _located(("path", filename), functools.partial(_resolved_text, filename))
+    resolved = cast("str | None", located(("path", filename)))
     if resolved is None:
         return filename
     path = pathlib.Path(resolved)
@@ -1240,9 +1288,10 @@ def _source_digest(file: str) -> str:
 
     An edit can keep a file's mtime, size and inode (two writes inside one kernel timestamp
     tick, or a tool that restores the mtime), so the caches compare content. Within one
-    `fingerprint_pass()` each file is read once. The read also drops the lines `linecache`
-    holds for ``file``, which `inspect.getsource` checks only by that mtime and size, so a
-    function hash computed from them is of the content it is cached under.
+    `fingerprint_pass()` each file is read once, and again after a write of the run
+    (`_memo_hit`). The read also drops the lines `linecache` holds for ``file``, which
+    `inspect.getsource` checks only by that mtime and size, so a function hash computed from
+    them is of the content it is cached under.
 
     Raises OSError when the file cannot be read.
     """
@@ -1251,16 +1300,16 @@ def _source_digest(file: str) -> str:
     memo = _pass_memo.get()
     revision = loaded_source.source_revision()
     key = (f"source:{id(revision)}", file)
-    if memo is not None and key in memo:
-        digest = cast("str", memo[key][1])
-        _record_read_answer(("digest", file), digest)
-        return digest
+    if memo is not None and (cached := _memo_hit(memo, key)) is not None:
+        return cast("str", cached.entry)
+    written = view_finder.disk_writes()
+    read: _Read = ("digest", file)
     found = _view_digest(file, scope_view())
-    _record_read_answer(("digest", file), found)
+    _record_read_answer(read, found)
     if found is None:
         raise FileNotFoundError(errno.ENOENT, "source file cannot be read", file)
     if memo is not None:
-        memo[key] = (revision, found)
+        memo[key] = _MemoEntry(revision, found, {read: found}, written)
     return found
 
 
@@ -1284,20 +1333,20 @@ def _view_digest(file: str, view: state_dir_mod.View) -> str | None:
     return digest
 
 
-def _located[T](read: _Read, find: Callable[[state_dir_mod.View], T]) -> T:
-    """The answer `find` gives where the stage being fingerprinted reads the workspace
-    (`scope_view`) to the workspace read `read`, recorded with it (`_record_read_answer`), so a
+def located(read: _Read) -> object:
+    """The answer to the workspace read `read` where the stage being fingerprinted reads the
+    workspace (`_answer` through `scope_view`), recorded with it (`_record_read_answer`), so a
     memo of the fingerprint asks it again (`located_hold`). A path's resolution and a worker's
-    module lookup are made once per `fingerprint_pass()`, whose memo a prediction's view has of
-    its own (`stage_fingerprint_scope`)."""
+    module lookup are made once per `fingerprint_pass()`, and again after a write of the run
+    (`_memo_hit`), in a memo a prediction's view has of its own (`stage_fingerprint_scope`)."""
     memo = _pass_memo.get() if read[0] in ("path", "worker") else None
     key = (f"located:{read[0]}", read[1])
-    if memo is not None and key in memo:
-        answer = cast("T", memo[key])
-    else:
-        answer = find(scope_view())
-        if memo is not None:
-            memo[key] = answer
+    if memo is not None and (cached := _memo_hit(memo, key)) is not None:
+        return cached.entry
+    written = view_finder.disk_writes()
+    answer = _answer(read, scope_view())
+    if memo is not None:
+        memo[key] = _MemoEntry(None, answer, {read: answer}, written)
     _record_read_answer(read, answer)
     return answer
 
@@ -1320,12 +1369,6 @@ def located_hold(reads: Mapping[_Read, object], view: state_dir_mod.View) -> boo
     """Whether each workspace read of `reads` (`SourceEvidence.located`) gives the answer it
     holds where `view` reads the workspace, each read made again now."""
     return all(_answer(read, view) == answer for read, answer in reads.items())
-
-
-def located_worker_spec(name: str) -> "loaded_source.WorkerSpec":
-    """What a worker would import for module `name`, found where the stage being fingerprinted
-    reads the workspace (`loaded_source.find_worker_spec`), recorded as a workspace read."""
-    return _located(("worker", name), functools.partial(loaded_source.find_worker_spec, name))
 
 
 def _get_func_source_info(
@@ -1352,7 +1395,7 @@ def _get_func_source_info(
             digest = _source_digest(file)
         from pivot import project
 
-        resolved = _located(("path", file), functools.partial(_resolved_text, file))
+        resolved = cast("str | None", located(("path", file)))
         if resolved is None:
             return None
         rel_path = str(pathlib.Path(resolved).relative_to(project.get_project_root()))
@@ -1535,6 +1578,7 @@ def _read_manifest_cache(stage_name: str, func: Callable[..., Any]) -> dict[str,
     if not _recorded_reads_hold(func, cast("list[object]", reads_raw)):
         return None
     if _by_name_origins(manifest) != origins_raw:
+        metrics.count("fingerprint.manifest_cache.origin_moved")
         return None
     active = _active_evidence.get()
     if (
@@ -3473,174 +3517,54 @@ def _module_spec_without_import(
     name: str, view: state_dir_mod.View = workspace.DISK
 ) -> importlib.machinery.ModuleSpec | None:
     """Resolve `name` through finders without running package initializers, the filesystem
-    finder reading the workspace where `view` reads it (`path_spec`).
+    finder reading the workspace where `view` reads it (`view_finder.path_spec`).
 
     A top-level name the filesystem finder does not locate is asked of every `sys.meta_path`
-    finder (`_meta_path_spec`): an editable install's finder (setuptools' PEP 660)
+    finder (`view_finder.meta_path_spec`): an editable install's finder (setuptools' PEP 660)
     locates its package this way. `find_spec` runs no package initializer for a top-level name,
     but a finder may import modules of its own (setuptools' distutils shim imports
     `setuptools._distutils`). A finder that raises is treated as not finding the name, so the
     lookup never refuses a stage over an error in a finder.
+
+    A loaded package is taken from `sys.modules`; through a prediction's view, a loaded
+    namespace package (one whose search path is the import system's own, not a list) has the
+    portions the run computes again after its writes (`view_finder.namespace_spec`).
     """
     path: Sequence[str] | None = None
     spec: importlib.machinery.ModuleSpec | None = None
     parts = name.split(".")
-    for index, part in enumerate(parts):
-        current = ".".join(parts[: index + 1])
-        loaded = sys.modules.get(current)
-        if isinstance(loaded, types.ModuleType):
-            spec = getattr(loaded, "__spec__", None)
-            if not isinstance(spec, importlib.machinery.ModuleSpec):
-                return None
-        else:
-            try:
-                spec = path_spec(part, path, view)
-                if spec is None and index == 0:
-                    spec = _meta_path_spec(part, view)
-            except Exception as error:  # noqa: BLE001 - any finder error means "not found"
-                depth_bound.reached_if(error)
-                spec = None
-            if spec is None:
-                return None
+    for index in range(len(parts)):
+        try:
+            spec = _part_spec(".".join(parts[: index + 1]), path, view, top=index == 0)
+        except Exception as error:  # noqa: BLE001 - any finder error means "not found"
+            depth_bound.reached_if(error)
+            spec = None
+        if spec is None:
+            return None
         path = spec.submodule_search_locations
         if index + 1 < len(parts) and path is None:
             return None
     return spec
 
 
-def _meta_path_spec(name: str, view: state_dir_mod.View) -> importlib.machinery.ModuleSpec | None:
-    """`importlib.util.find_spec` of the top-level `name`: each `sys.meta_path` finder in order.
-    Through a prediction's view, the filesystem finder is left out, since `path_spec` answered
-    for it there, and so is discovery's recorder, which asks the finders after it."""
-    if view is workspace.DISK:
-        return importlib.util.find_spec(name)
-    for finder in tuple(sys.meta_path):
-        if finder is importlib.machinery.PathFinder or type(finder).__module__ == "pivot.discovery":
-            continue
-        find = getattr(finder, "find_spec", None)
-        if find is None:
-            continue
-        spec = find(name, None)
-        if spec is not None:
-            return cast("importlib.machinery.ModuleSpec", spec)
-    return None
-
-
-# The suffixes a directory's filesystem finder tries for a module, each with the loader it takes,
-# in its order: extension modules, then source, then bytecode (`importlib.machinery.FileFinder`).
-_FINDER_LOADERS: Final[tuple[tuple[str, Callable[[str, str], importlib.abc.Loader]], ...]] = (
-    *(
-        (suffix, importlib.machinery.ExtensionFileLoader)
-        for suffix in importlib.machinery.EXTENSION_SUFFIXES
-    ),
-    *(
-        (suffix, importlib.machinery.SourceFileLoader)
-        for suffix in importlib.machinery.SOURCE_SUFFIXES
-    ),
-    *(
-        (suffix, importlib.machinery.SourcelessFileLoader)
-        for suffix in importlib.machinery.BYTECODE_SUFFIXES
-    ),
-)
-
-
-def path_spec(
-    name: str, path: Sequence[str] | None, view: state_dir_mod.View
+def _part_spec(
+    name: str, path: Sequence[str] | None, view: state_dir_mod.View, *, top: bool
 ) -> importlib.machinery.ModuleSpec | None:
-    """`importlib.machinery.PathFinder.find_spec(name, path)` as it answers where `view` reads
-    the workspace. On the disk, its own answer. Through a prediction's view, the finder's answer
-    for each entry of the search path whose entries the run's earlier writes leave as the disk
-    holds them for `name` (`_finder_touched`), and the reads that finder makes of a directory
-    whose entries they touch made through the view (`_directory_spec`); combined as the finder
-    combines its entries: the first module or package wins, and the directories of a namespace
-    package join."""
-    if view is workspace.DISK:
-        return importlib.machinery.PathFinder.find_spec(name, path)
-    portions = list[str]()
-    # Typed as `str`s, but a program can put any object in `sys.path`, which the finder skips.
-    entries = cast("Iterable[object]", sys.path if path is None else path)
-    for entry in entries:
-        if not isinstance(entry, str):
-            continue
-        spec = importlib.machinery.PathFinder.find_spec(name, [entry])
-        if _finder_touched(view, entry, name, spec):
-            spec = _directory_spec(view, entry, name)
-        if spec is None:
-            continue
-        if spec.loader is not None:
-            return spec
-        portions.extend(spec.submodule_search_locations or ())
-    if not portions:
+    """One step of `_module_spec_without_import`: the spec of `name`, a top-level name (`top`)
+    or a submodule searched in its package's directories `path`."""
+    loaded = sys.modules.get(name)
+    if not isinstance(loaded, types.ModuleType):
+        tail = name.rpartition(".")[2]
+        spec = view_finder.path_spec(tail, path, view)
+        return view_finder.meta_path_spec(tail, view) if spec is None and top else spec
+    spec = getattr(loaded, "__spec__", None)
+    if not isinstance(spec, importlib.machinery.ModuleSpec):
         return None
-    namespace = importlib.machinery.ModuleSpec(name, None, is_package=True)
-    namespace.submodule_search_locations = portions
-    return namespace
-
-
-def _search_directory(entry: str) -> pathlib.Path:
-    """The directory a search path entry names, as its filesystem finder takes it: relative to
-    the working directory, `""` the working directory itself."""
-    return pathlib.Path(os.getcwd(), entry)
-
-
-def _finder_touched(
-    view: state_dir_mod.View,
-    entry: str,
-    name: str,
-    found: importlib.machinery.ModuleSpec | None,
-) -> bool:
-    """Whether the run's earlier writes `view` records touch an entry the filesystem finder reads
-    for module `name` in search path entry `entry`: a restore that is, holds, or is reached
-    through a link by a path the finder tries there (the package directory, each `__init__` file
-    in it, each module file, `View.restored`), so a dangling link the run's restore makes whole
-    counts; or a removal of the file or directories of `found`, what the finder finds there on
-    the disk. A removal can only take away what the finder found: where it found nothing, there
-    is nothing through the view either."""
-    directory = _search_directory(entry)
-    tail = name.rpartition(".")[2]
-    package = directory / tail
-    tried = (
-        package,
-        *(package / f"__init__{suffix}" for suffix, _loader in _FINDER_LOADERS),
-        *(directory / f"{tail}{suffix}" for suffix, _loader in _FINDER_LOADERS),
-    )
-    if any(view.restored(path) is not None for path in tried):
-        return True
-    if found is None:
-        return False
-    if found.has_location and found.origin is not None:
-        reached = [found.origin]
-    else:
-        reached = list(found.submodule_search_locations or ())
-    return any(view.removed(pathlib.Path(place)) for place in reached)
-
-
-def _directory_spec(
-    view: state_dir_mod.View, entry: str, name: str
-) -> importlib.machinery.ModuleSpec | None:
-    """`FileFinder.find_spec(name)` of search path entry `entry`, its reads of the directory made
-    through `view`: a package directory holding an `__init__` file, else a module file, else the
-    directory as a portion of a namespace package, each suffix in the finder's order."""
-    directory = _search_directory(entry)
-    tail = name.rpartition(".")[2]
-    base = directory / tail
-    namespace = state_dir_mod.is_dir(view, base)
-    if namespace:
-        for suffix, loader in _FINDER_LOADERS:
-            init = str(base / f"__init__{suffix}")
-            if state_dir_mod.is_file(view, pathlib.Path(init)):
-                return importlib.util.spec_from_file_location(
-                    name, init, loader=loader(name, init), submodule_search_locations=[str(base)]
-                )
-    for suffix, loader in _FINDER_LOADERS:
-        module = str(directory / f"{tail}{suffix}")
-        if state_dir_mod.is_file(view, pathlib.Path(module)):
-            return importlib.util.spec_from_file_location(name, module, loader=loader(name, module))
-    if not namespace:
-        return None
-    portion = importlib.machinery.ModuleSpec(name, None)
-    portion.submodule_search_locations = [str(base)]
-    return portion
+    # Typed as a list, but a namespace package's is the import system's own `_NamespacePath`.
+    search = cast("object", spec.submodule_search_locations)
+    if view is workspace.DISK or isinstance(search, list | tuple | None):
+        return spec
+    return view_finder.namespace_spec(name, path, view)
 
 
 def _mark_module_covered(module_name: str, manifest: dict[str, str]) -> None:
@@ -3975,8 +3899,8 @@ def _is_user_module_name(name: str, view: state_dir_mod.View = workspace.DISK) -
 
 def _locates_user_module(name: str) -> bool:
     """`_is_user_module_name` where the stage being fingerprinted reads the workspace, recorded
-    as a workspace read (`_located`)."""
-    return _located(("user", name), functools.partial(_is_user_module_name, name))
+    as a workspace read (`located`)."""
+    return cast("bool", located(("user", name)))
 
 
 def _process_body_imports(func: Callable[..., Any], tree: ast.Module) -> None:
@@ -8166,11 +8090,9 @@ def _class_identity(cls: type[Any]) -> str:
         return f"^{len(active) - index}"
     known = scope.free.get(key)
     if known is None and (memo := _pass_memo.get()) is not None:
-        remembered = memo.get(("free-class-identity", key))
+        remembered = _memo_hit(memo, ("free-class-identity", key))
         if remembered is not None:
-            for read, answer in remembered[2].items():
-                _record_read_answer(read, answer)
-            return cast("str", remembered[1])
+            return cast("str", remembered.entry)
     if known is not None:
         return known[1]
     contextual = scope.contextual.get((key, active))
@@ -8185,6 +8107,7 @@ def _class_identity(cls: type[Any]) -> str:
 def _computed_class_identity(cls: type[Any]) -> str:
     active = _identity_active.get()
     depth = len(active)
+    written = view_finder.disk_writes()
     token = _enter_identity(cls)
     with _capturing() as captured:
         try:
@@ -8219,10 +8142,10 @@ def _computed_class_identity(cls: type[Any]) -> str:
     if low > depth:
         scope.free[id(cls)] = (cls, identity)
         if (memo := _pass_memo.get()) is not None:
-            memo[("free-class-identity", id(cls))] = (cls, identity, captured)
+            memo[("free-class-identity", id(cls))] = _MemoEntry(cls, identity, captured, written)
             memo.setdefault(
                 ("class-identity", id(cls)),
-                (cls, loaded_source.cache_entry(cls, identity), captured),
+                _MemoEntry(cls, loaded_source.cache_entry(cls, identity), captured, written),
             )
     return identity
 
@@ -8675,8 +8598,14 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
             )
 
         # 5. Queue persistent write under this run's state directory (if source info
-        # available and not skipping)
-        if source_info is not None and qualname is not None and current:
+        # available and not skipping). None under a prediction's view, as for a manifest row:
+        # the key's digest is read through the view, which no other computation shares.
+        if (
+            source_info is not None
+            and qualname is not None
+            and current
+            and scope_view() is workspace.DISK
+        ):
             state_dir = _producing_state_dir()
             if state_dir is not None:
                 rel_path, digest = source_info

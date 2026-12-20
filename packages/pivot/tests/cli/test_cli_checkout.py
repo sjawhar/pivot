@@ -774,7 +774,7 @@ def test_checkout_foresees_a_tracked_restore_through_the_bit_one_started_before_
         for write in restorable.writes
         if isinstance(write.entry, workspace.Restored)
     ]
-    assert [(path, entry.symlinks) for path, entry in restored] == [
+    assert [(path, tuple(entry.links())) for path, entry in restored] == [
         (raw, (("", raw_object),)),
         (images, (("", tree),)),
     ]

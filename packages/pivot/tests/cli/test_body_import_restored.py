@@ -1,5 +1,6 @@
 """Each prediction fingerprints a stage from the workspace the run's writes before the stage leave,
-as the run does at the stage's turn.
+as the run does at the stage's turn, and the run fingerprints it from the workspace its own writes
+left, not from what it read before them.
 
 A body import: stage p/use imports ``gen_mod`` in its body, which ``pipeline.py`` never imports, and
 ``gen_mod`` is tracked and missing, so the start of ``pivot repro --checkout-missing`` restores it
@@ -7,7 +8,7 @@ before p/use's turn. A user module discovery did not load is refused (``fingerpr
 _process_body_imports``); the run finds the restored module and refuses p/use, and so must each
 prediction, made before any restore. The module is a file (``GM``), a package directory (``GP``),
 a file where p/use already has a lock and a manifest-cache row, made by ``pivot commit`` while no
-``gen_mod`` existed (``GL``), whose by-name re-check the prediction takes, or a link
+``gen_mod`` existed (``GL``), whose by-name re-check through the prediction's view misses, or a link
 ``gen_mod.py`` committed in git to the tracked ``lib/gen_mod.py``, which dangles on the disk until
 the restore (``GD``). Each control keeps the module on the disk.
 
@@ -17,10 +18,20 @@ output of an old instance, p/t@x, which the run's start removes before p/s's tur
 the run names ``double`` by the link's own path, not ``lib/helpers.py``, and runs p/s; the
 control's link lies outside every output (``FI0``).
 
-The rows are the tester's probes ``gmd2.py`` (GM, GP, GL) and ``fil2.py`` (FI), and the dangling
-link the review named (GD). A session that predicts and then runs in one process decides each
-stage as a new process's run does
-(``test_a_session_runs_after_its_prediction_as_a_new_process_runs``).
+A stage's restore: in stages p/t, p/u, p/s, p/u restores its missing output in the run, after p/t
+named the module or the function's file that restore changes (``MW``): the run's memo of p/t's
+read gives way to p/u's write, as each prediction reads that write through its view, also where
+the module is reached by a link at the project root.
+
+A module the program that runs Pivot holds, which every interpreter's startup imports, beside a
+namesake the start restores at the project root (``WS``): the interpreter that confirms a
+worker's imports reports the startup module, for each prediction as for the run.
+
+In one process: a session that predicts and then runs decides each stage as a new process's run
+does (``test_a_session_runs_after_its_prediction_as_a_new_process_runs``); an explain whose view
+holds the start's restore of a package or of a ``sys.path`` entry, then that run, leaves the
+import system's caches as it found them (``IC``, ``IP``); and an explain whose view removes a link
+the next run or commit keeps lends that run nothing of its view (``FL``, ``FLC``).
 """
 
 from __future__ import annotations
@@ -68,6 +79,7 @@ with Pipeline("p") as pipeline:
     use()
 """
 _HIT = "fingerprint.manifest_cache.hit:"
+_MOVED = "fingerprint.manifest_cache.origin_moved:"
 
 _S = "p/s"
 _OLD = "p/t@x"
@@ -330,18 +342,19 @@ def _helper_assert_predictions(
     predictions: dict[str, _Prediction], ran: agreement._Ran, focus: str
 ) -> None:
     """Each prediction gives each stage the run decides the run's outcome, run key and waits,
-    and ``focus`` the first line of the run's reason."""
+    and ``focus``, where the run decides it, the first line of the run's reason."""
     for surface, prediction in predictions.items():
         assert {name: prediction.decisions.get(name) for name in ran} == dict(ran), (
             surface,
             prediction,
             ran.events,
         )
-        assert prediction.reasons.get(focus) == _helper_reason(ran, focus), (
-            surface,
-            prediction.reasons,
-            ran.events,
-        )
+        if focus in ran:
+            assert prediction.reasons.get(focus) == _helper_reason(ran, focus), (
+                surface,
+                prediction.reasons,
+                ran.events,
+            )
 
 
 @pytest.mark.parametrize("family", list(_FAMILIES))
@@ -368,7 +381,8 @@ def test_predictions_find_a_body_imported_module_the_start_restores(
     """Every prediction refuses p/use as the run does once its start restored ``gen_mod``: a
     prediction made before the restore finds the module the restore leaves, a package's
     ``__init__.py`` included, and a link to the restored file that dangles on the disk, and does
-    not reuse a cached manifest that named it by name."""
+    not reuse a cached manifest that named it by name: the disk's fingerprint takes the row, and
+    the re-check of that row through the prediction's view finds ``gen_mod`` moved."""
     root = _helper_module_project(projects, tmp_path, form, missing=missing)
     command = _FAMILIES[family]
     extra_env = _helper_metrics_env(form)
@@ -376,10 +390,13 @@ def test_predictions_find_a_body_imported_module_the_start_restores(
     assert (root / form.tracked).exists() != missing, "a prediction changed the module"
     if form.locked and missing:
         for surface, prediction in predictions.items():
-            hits = [
-                line for line in prediction.stderr.splitlines() if line.strip().startswith(_HIT)
-            ]
-            assert hits, (surface, "the prediction took no manifest-cache hit", prediction.stderr)
+            counted = [line.strip() for line in prediction.stderr.splitlines()]
+            for count, what in ((_HIT, "took no hit"), (_MOVED, "re-checked no row in its view")):
+                assert any(line.startswith(count) for line in counted), (
+                    surface,
+                    f"the prediction {what}",
+                    prediction.stderr,
+                )
 
     ran = _helper_run(root, command, extra_env)
 
@@ -518,3 +535,590 @@ def test_a_session_runs_after_its_prediction_as_a_new_process_runs(
         completed,
         ran.events,
     )
+
+
+def _helper_code_manifest(root: pathlib.Path, stage: str) -> dict[str, str] | None:
+    """The code manifest of ``stage``'s lock in ``root``; None where it has no lock."""
+    path = root / ".pivot" / "stages" / f"{stage}.lock"
+    if not path.is_file():
+        return None
+    return cast("dict[str, str]", yaml.safe_load(path.read_text())["code_manifest"])
+
+
+def _helper_first(text: str | None) -> str:
+    return (text or "").split("\n", 1)[0]
+
+
+class _Placed(NamedTuple):
+    """A module p/use imports in its body, in a tracked directory the start restores: package
+    ``gen_pkg/``, of which the body imports ``gen_pkg.sub`` (``IC``), or ``gen/``, an entry of
+    ``sys.path`` (``PYTHONPATH=gen``), which holds ``gen_mod.py`` (``IP``)."""
+
+    name: str
+    code: str
+    directory: str
+    files: dict[str, str]
+    entry: str | None
+
+
+_IC = _Placed(
+    "ic",
+    _USE_CODE.replace("import gen_mod", "import gen_pkg.sub").replace(
+        "gen_mod.VALUE", "gen_pkg.sub.VALUE"
+    ),
+    "gen_pkg",
+    {"__init__.py": "PKG = 1\n", "sub.py": _BODY},
+    None,
+)
+_IP = _Placed("ip", _USE_CODE, "gen", {f"{_MODULE}.py": _BODY}, "gen")
+
+
+def _helper_placed_seed(placed: _Placed, directory: pathlib.Path) -> None:
+    """p/use, with no lock, and ``placed``'s directory, tracked and committed."""
+    root, _ = helpers.git_project(directory)
+    (root / "pipeline.py").write_text(placed.code)
+    (root / placed.directory).mkdir()
+    for name, text in placed.files.items():
+        (root / placed.directory / name).write_text(text)
+    helpers.ok(_helper_pivot(root, "track", placed.directory))
+    helpers.ok(helpers.run_cli(root, agreement._home(root), "git", "add", "-A"))
+    helpers.ok(helpers.run_cli(root, agreement._home(root), "git", "commit", "-qm", "tracked"))
+
+
+def _helper_placed_project(
+    projects: helpers.SharedProjects, directory: pathlib.Path, placed: _Placed, *, missing: bool
+) -> pathlib.Path:
+    root, _ = projects.git_project(
+        f"placed-{placed.name}", lambda base: _helper_placed_seed(placed, base), directory
+    )
+    if missing:
+        for top, _dirs, _files in os.walk(root / placed.directory):
+            os.chmod(top, stat.S_IRWXU)
+        shutil.rmtree(root / placed.directory)
+    return root
+
+
+async def _helper_explain_inside_run(
+    pipeline: api.PipelineLike, stage: str
+) -> tuple[dict[str, Any], dict[str, StageCompleted]]:
+    """In one engine: a one-shot run of every stage with ``--checkout-missing``, and, once the
+    engine took that run and before its start writes (it waits for each reader of the registry),
+    the RPC's explain of ``stage``, which predicts that run through a view of its start's
+    restores."""
+    async with engine.Engine(pipeline=pipeline) as eng:
+        collector = sinks.ResultCollectorSink()
+        eng.add_sink(collector)
+        eng.add_source(
+            sources.OneShotSource(stages=None, force=False, reason="test", checkout_missing=True)
+        )
+        handler = agent_rpc.AgentRpcHandler(engine=eng)
+        explained: object = None
+        async with anyio.create_task_group() as group, eng.reading_registry():
+            group.start_soon(functools.partial(eng.run, exit_on_completion=True))
+            with anyio.fail_after(120):
+                while not eng.run_prediction().request["checkout_missing"]:
+                    await anyio.sleep(0.005)
+            explained = await handler.handle_query("explain", {"stage": stage})
+        return cast("dict[str, Any]", cast("object", explained)), await collector.get_results()
+
+
+@pytest.mark.parametrize(
+    ("placed", "missing"),
+    [
+        pytest.param(_IC, True, id="IC1-restored-package"),
+        pytest.param(_IC, False, id="IC0-package-present"),
+        pytest.param(_IP, True, id="IP1-restored-path-entry"),
+        pytest.param(_IP, False, id="IP0-path-entry-present"),
+    ],
+)
+def test_an_explain_inside_a_run_leaves_the_import_caches_to_the_run(
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects, placed: _Placed, missing: bool
+) -> None:
+    """An explain whose view holds the start's restore of the module's directory, then that run,
+    in one process, each decide p/use as a new process's run does, which leaves the same lock:
+    the explain finds the module through its view and keeps no finder that misses the directory
+    for the run, and the run, once its start restored the directory, finds the module there too,
+    though its own lookups before the restore met no directory."""
+    root = _helper_placed_project(projects, tmp_path / "session", placed, missing=missing)
+    copy = tmp_path / "fresh"
+    helpers.copy_tree(root.parent, copy)
+    extra_env: dict[str, str | None] = {} if placed.entry is None else {"PYTHONPATH": placed.entry}
+    ran = _helper_run(copy / "project", ("repro", "--checkout-missing"), extra_env)
+    assert (copy / "project" / placed.directory).is_dir(), ran.events
+
+    with pytest.MonkeyPatch.context() as patch:
+        if placed.entry is not None:
+            patch.syspath_prepend(str(root / placed.entry))
+        with agreement._loaded(root) as pipeline:
+            explained, results = anyio.run(_helper_explain_inside_run, pipeline, _USE)
+
+    want = (ran[_USE].outcome, ran[_USE].run_key, _helper_reason(ran, _USE))
+    assert (
+        explained.get("outcome"),
+        explained.get("run_key"),
+        _helper_first(explained.get("reason")),
+    ) == want, (explained, ran.events)
+    completed = results[_USE]
+    assert (
+        completed.get("outcome"),
+        completed.get("run_key"),
+        _helper_first(completed.get("reason")),
+    ) == want, (completed, ran.events)
+    assert (root / placed.directory).is_dir(), "the run did not restore or keep the directory"
+    assert _helper_code_manifest(root, _USE) == _helper_code_manifest(copy / "project", _USE)
+
+
+async def _helper_explain_then_step(
+    pipeline: api.PipelineLike, *, commit: bool
+) -> tuple[dict[str, dict[str, Any]], agent_rpc.CommitResult | None, dict[str, StageCompleted]]:
+    """In one engine: the RPC's explain of p/t and p/s, which predicts a run of every stage
+    (whose start removes old instance p/t@x), then the RPC's commit (``commit``), or a one-shot
+    run of p/s alone, whose start removes nothing."""
+    async with engine.Engine(pipeline=pipeline) as eng:
+        handler = agent_rpc.AgentRpcHandler(engine=eng)
+        explained = {
+            stage: cast(
+                "dict[str, Any]",
+                cast("object", await handler.handle_query("explain", {"stage": stage})),
+            )
+            for stage in ("p/t", _S)
+        }
+        if commit:
+            committed = cast("agent_rpc.CommitResult", await handler.handle_query("commit"))
+            return explained, committed, {}
+        collector = sinks.ResultCollectorSink()
+        eng.add_sink(collector)
+        eng.add_source(
+            sources.OneShotSource(stages=[_S], force=False, reason="test", checkout_missing=False)
+        )
+        await eng.run(exit_on_completion=True)
+        return explained, None, await collector.get_results()
+
+
+def _helper_commit_report(stdout: str) -> dict[str, list[str]]:
+    """The stages `pivot commit` names as committed and as failed (``cli.commit._report``)."""
+    report: dict[str, list[str]] = {"committed": [], "failed": []}
+    current: str | None = None
+    for line in stdout.splitlines():
+        if line.startswith("Committed "):
+            current = "committed"
+        elif line.startswith("Failed "):
+            current = "failed"
+        elif line.startswith("  ") and current is not None:
+            report[current].append(line.strip())
+        else:
+            current = None
+    return report
+
+
+@pytest.mark.parametrize("commit", [pytest.param(False, id="FL"), pytest.param(True, id="FLC")])
+@pytest.mark.parametrize(
+    "link",
+    [pytest.param(_REMOVED_LINK, id="link-in-removed-output"), pytest.param(_KEPT_LINK, id="kept")],
+)
+def test_an_explain_lends_the_next_step_nothing_of_its_view(
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects, link: str, commit: bool
+) -> None:
+    """In one process, the explain of p/t and p/s, through a view that removes old instance
+    p/t@x with any link inside it, decides them as a new process's run of every stage does; the
+    run of p/s alone, or the commit, that follows keeps the link, and decides and locks p/s as
+    the same step in a new process does, naming ``double`` by the file the link resolves to."""
+    root = _helper_link_project(projects, tmp_path / "session", link)
+    fresh_all = tmp_path / "fresh-all"
+    fresh_step = tmp_path / "fresh-step"
+    helpers.copy_tree(root.parent, fresh_all)
+    helpers.copy_tree(root.parent, fresh_step)
+    ran_all = _helper_run(fresh_all / "project", ("repro",))
+    want: object
+    if commit:
+        stepped = _helper_pivot(fresh_step / "project", "commit")
+        # It fails p/t, whose output no run has made yet; the RPC's commit must fail it too.
+        want = _helper_commit_report(stepped.stdout)
+    else:
+        ran_step = _helper_run(fresh_step / "project", ("repro", _S))
+        want = (ran_step[_S].outcome, ran_step[_S].run_key, _helper_reason(ran_step, _S))
+
+    with agreement._loaded(root) as pipeline:
+        explained, committed, results = anyio.run(
+            functools.partial(_helper_explain_then_step, pipeline, commit=commit)
+        )
+
+    for stage, answer in explained.items():
+        assert (
+            answer.get("outcome"),
+            answer.get("run_key"),
+            _helper_first(answer.get("reason")),
+        ) == (ran_all[stage].outcome, ran_all[stage].run_key, _helper_reason(ran_all, stage)), (
+            stage,
+            answer,
+            ran_all.events,
+        )
+    if committed is not None:
+        got: object = {key: committed[key] for key in ("committed", "failed")}
+    else:
+        completed = results[_S]
+        got = (
+            completed.get("outcome"),
+            completed.get("run_key"),
+            _helper_first(completed.get("reason")),
+        )
+    assert got == want, (got, want)
+    assert (root / link).is_symlink() and (root / _INSTANCE).is_dir(), "the step removed p/t@x"
+    assert (root / ".pivot" / "stages" / f"{_OLD}.lock").is_file()
+    assert _helper_code_manifest(root, _S) == _helper_code_manifest(fresh_step / "project", _S)
+
+
+_MW_PKG = "data/p/u/pkg"
+_MW_LINK = "gen_pkg"
+_MW_REFUSAL = "imports user module 'gen_pkg' in its body, but pipeline discovery did not load it"
+_MW_BYNAME = """\
+from typing import Annotated, TypedDict
+
+from pivot import Pipeline, directory, stage
+
+
+class Made(TypedDict):
+    pkg: Annotated[dict[str, str], directory]
+    note: str
+
+
+@stage
+def t(raw: str) -> str:
+T_BODY
+
+@stage
+def u(text: str) -> Made:
+    return {"pkg": {"__init__.py": "VALUE = 1\\n"}, "note": text.upper()}
+
+
+@stage
+def s(note: str) -> str:
+    import gen_pkg
+
+    return note + str(gen_pkg.VALUE)
+
+
+with Pipeline("p") as pipeline:
+    made = u(t(pipeline.input("seed.txt")))
+    s(made.note)
+"""
+_MW_PATH = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def t(raw: str) -> str:
+T_BODY
+
+@stage
+def u(text: str) -> Annotated[dict[str, str], directory]:
+    return {"note.txt": text}
+
+
+@stage
+def s(parts: dict[str, str]) -> str:
+    return APPLY(str(len(parts)))
+
+
+with Pipeline("p") as pipeline:
+    s(u(t(pipeline.input("seed.txt"))))
+"""
+_MW_INSIDE = "data/p/u/helpers.py"
+_MW_OUTSIDE = "data/raw/lib/helpers.py"
+
+
+def _helper_mw_byname(directory: pathlib.Path, *, t_imports: bool, present: bool) -> pathlib.Path:
+    """p/t, p/u, p/s, each locked, where p/u writes package ``pkg`` into its directory output,
+    which ``gen_pkg``, a link at the project root, names, and p/s imports ``gen_pkg`` in its
+    body; p/s committed, and p/t too where it imports ``gen_pkg`` (``t_imports``), while ``pkg``
+    was missing, so each of their manifest-cache rows names ``gen_pkg`` by name, found nowhere.
+    ``pkg`` stays missing, for p/u to restore in the run, unless ``present``."""
+    root, _ = helpers.git_project(directory)
+    (root / "data" / "raw").mkdir(parents=True)
+    (root / "data" / "raw" / "seed.txt").write_text("seed\n")
+    body = "    import gen_pkg\n\n    return raw + str(gen_pkg.VALUE)\n"
+    (root / "pipeline.py").write_text(
+        _MW_BYNAME.replace("T_BODY\n", body if t_imports else "    return raw\n")
+    )
+    (root / _MW_PKG).parent.mkdir(parents=True)
+    (root / _MW_LINK).symlink_to(_MW_PKG, target_is_directory=True)
+    if t_imports:
+        (root / "data" / "p" / "t.txt").write_text("seed\n")
+        helpers.ok(_helper_pivot(root, "commit", "p/t"))
+    agreement._seed(root, "p/u")
+    assert (root / _MW_PKG / "__init__.py").read_text() == "VALUE = 1\n"
+    held = directory / "held-pkg"
+    os.rename(root / _MW_PKG, held)
+    (root / "data" / "p" / "s.txt").write_text("x")
+    helpers.ok(_helper_pivot(root, "commit", _S))
+    if present:
+        os.rename(held, root / _MW_PKG)
+    for stage in ("p/t", "p/u", _S):
+        assert (root / ".pivot" / "stages" / f"{stage}.lock").is_file(), stage
+    return root
+
+
+def _helper_mw_path(directory: pathlib.Path, *, t_applies: bool, link: str) -> pathlib.Path:
+    """p/t, p/u, p/s, run once, where ``pipeline.py`` then loads ``helpers`` through ``link`` and
+    p/s, and p/t too where it calls ``APPLY`` (``t_applies``), name ``double`` by its file; a
+    link inside p/u's directory output makes that output differ from its lock, so p/u restores it
+    in the run and removes the link."""
+    root, _ = helpers.git_project(directory)
+    (root / "data" / "raw").mkdir(parents=True)
+    (root / "data" / "raw" / "seed.txt").write_text("seed\n")
+    (root / "lib").mkdir()
+    (root / _REAL).write_text(_HELPERS)
+    stages = _MW_PATH.replace(
+        "T_BODY\n", "    return APPLY(raw)\n" if t_applies else "    return raw\n"
+    )
+    (root / "pipeline.py").write_text(_FI_LOADER.replace("LINK_PATH", repr(link)) + stages)
+    agreement._seed(root)
+    placed = root / link
+    placed.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(placed.parent, stat.S_IMODE(placed.parent.stat().st_mode) | stat.S_IRWXU)
+    placed.symlink_to(_TARGET)
+    assert os.path.realpath(placed) == os.path.realpath(root / _REAL)
+    return root
+
+
+@pytest.mark.parametrize(
+    ("t_imports", "present"),
+    [
+        pytest.param(True, False, id="MW1-named-before-the-restore"),
+        pytest.param(True, True, id="MW0-present"),
+        pytest.param(False, False, id="MW0T-restored-behind-a-root-link"),
+        pytest.param(False, True, id="MW0T0-present"),
+    ],
+)
+def test_a_module_a_stage_restores_behind_a_root_link_is_located_after_the_restore(
+    tmp_path: pathlib.Path, t_imports: bool, present: bool
+) -> None:
+    """p/s imports ``gen_pkg``, a link at the project root to the package p/u's restore brings
+    back after p/t's turn: the run refuses p/s once that restore ran, though p/t named
+    ``gen_pkg`` while it was missing earlier in the same run (``MW1``), and every prediction
+    refuses it as the run does, resolving the link through its view of p/u's restore. Each
+    control keeps the package on the disk, where p/t naming it is refused first."""
+    root = _helper_mw_byname(tmp_path, t_imports=t_imports, present=present)
+    predictions = _helper_ordinary_predictions(root)
+    assert os.path.lexists(root / _MW_PKG) == present, "a prediction wrote"
+
+    ran = _helper_run(root, ("repro",))
+
+    _helper_assert_mw(ran, root / _MW_PKG, _MW_REFUSAL, t_imports=t_imports, present=present)
+    _helper_assert_predictions(predictions, ran, _S)
+
+
+def _helper_assert_mw(
+    ran: agreement._Ran, restored: pathlib.Path, refusal: str, *, t_imports: bool, present: bool
+) -> None:
+    """The run of an ``MW`` row by name: p/u's output ``restored`` stands after it; p/t, which
+    names the module where ``t_imports``, is refused where the module stood from the start;
+    else p/t skips, p/u skips or restores, and p/s is refused with ``refusal``."""
+    assert restored.is_dir(), ran.events
+    if t_imports and present:
+        assert ran["p/t"].outcome == "cannot_run", ran.events
+        return
+    assert ran["p/t"].outcome == "skip", ran.events
+    assert ran["p/u"].outcome == ("skip" if present else "restore"), ran.events
+    assert ran[_S].outcome == "cannot_run", ran.events
+    assert refusal in _helper_reason(ran, _S), ran.events
+
+
+_MD_PACKAGE = "data/p/u"
+_MD_REFUSAL = (
+    "imports user module 'data.p.u.pkg' in its body, but pipeline discovery did not load it"
+)
+_MD_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def t(raw: str) -> str:
+T_BODY
+
+@stage
+def u(text: str) -> Annotated[dict[str, str], directory]:
+    return {"__init__.py": "", "pkg.py": "VALUE = 1\\n"}
+
+
+@stage
+def v(parts: dict[str, str]) -> str:
+    return str(len(parts))
+
+
+@stage
+def s(count: str) -> str:
+    import data.p.u.pkg
+
+    return count + str(data.p.u.pkg.VALUE)
+
+
+with Pipeline("p") as pipeline:
+    s(v(u(t(pipeline.input("seed.txt")))))
+"""
+
+
+def _helper_mw_dotted(directory: pathlib.Path, *, t_imports: bool, present: bool) -> pathlib.Path:
+    """p/t, p/u, p/v, p/s, each locked, under packages ``data`` and ``data.p`` the project
+    holds, where p/u's directory output is package ``data.p.u`` and p/s imports
+    ``data.p.u.pkg`` in its body; p/s committed, and p/t too where it imports it
+    (``t_imports``), while ``data/p/u`` was missing, so each of their manifest-cache rows names
+    ``data.p.u.pkg`` by name, found nowhere. ``data/p/u`` stays missing, for p/u to restore in
+    the run, unless ``present``."""
+    root, _ = helpers.git_project(directory)
+    (root / "data" / "raw").mkdir(parents=True)
+    (root / "data" / "raw" / "seed.txt").write_text("seed\n")
+    (root / "data" / "__init__.py").write_text("")
+    (root / "data" / "p").mkdir()
+    (root / "data" / "p" / "__init__.py").write_text("")
+    body = "    import data.p.u.pkg\n\n    return raw + str(data.p.u.pkg.VALUE)\n"
+    (root / "pipeline.py").write_text(
+        _MD_PIPELINE.replace("T_BODY\n", body if t_imports else "    return raw\n")
+    )
+    if t_imports:
+        (root / "data" / "p" / "t.txt").write_text("seed\n")
+        helpers.ok(_helper_pivot(root, "commit", "p/t"))
+    agreement._seed(root, "p/v")
+    assert (root / _MD_PACKAGE / "pkg.py").read_text() == "VALUE = 1\n"
+    held = directory / "held-package"
+    os.rename(root / _MD_PACKAGE, held)
+    (root / "data" / "p" / "s.txt").write_text("x")
+    helpers.ok(_helper_pivot(root, "commit", _S))
+    if present:
+        os.rename(held, root / _MD_PACKAGE)
+    for stage in ("p/t", "p/u", "p/v", _S):
+        assert (root / ".pivot" / "stages" / f"{stage}.lock").is_file(), stage
+    return root
+
+
+@pytest.mark.parametrize(
+    ("t_imports", "present"),
+    [
+        pytest.param(True, False, id="MW1D-named-before-the-restore"),
+        pytest.param(True, True, id="MW0D-present"),
+        pytest.param(False, False, id="MW0TD-restored-alone"),
+    ],
+)
+def test_a_dotted_module_a_stage_restores_is_located_after_the_restore(
+    tmp_path: pathlib.Path, t_imports: bool, present: bool
+) -> None:
+    """p/s imports ``data.p.u.pkg``, in the package p/u's restore brings back after p/t's turn:
+    the run refuses p/s once that restore ran, though p/t named the module while it was missing
+    earlier in the same run (``MW1D``), as every prediction does through its view of p/u's
+    restore; the controls keep the package on the disk, or have no earlier stage name it."""
+    root = _helper_mw_dotted(tmp_path, t_imports=t_imports, present=present)
+    predictions = _helper_ordinary_predictions(root)
+    assert os.path.lexists(root / _MD_PACKAGE) == present, "a prediction wrote"
+
+    ran = _helper_run(root, ("repro",))
+
+    _helper_assert_mw(ran, root / _MD_PACKAGE, _MD_REFUSAL, t_imports=t_imports, present=present)
+    _helper_assert_predictions(predictions, ran, _S)
+
+
+@pytest.mark.parametrize(
+    ("t_applies", "link", "outcome"),
+    [
+        pytest.param(True, _MW_INSIDE, "run", id="MW1F-resolved-before-the-restore"),
+        pytest.param(False, _MW_INSIDE, "run", id="MW0FT-resolved-after-it-alone"),
+        pytest.param(True, _MW_OUTSIDE, "skip", id="MW0F-link-kept"),
+    ],
+)
+def test_a_function_file_a_stage_restore_unlinks_is_named_by_the_link_after_it(
+    tmp_path: pathlib.Path, t_applies: bool, link: str, outcome: str
+) -> None:
+    """p/s names ``double`` by its file, reached through a link inside p/u's directory output,
+    which p/u's restore removes after p/t's turn: the run names it by the link's own path once
+    the restore ran, though p/t resolved the link earlier in the same run, and so runs p/s, as
+    every prediction does; through a link outside every output, p/s skips."""
+    root = _helper_mw_path(tmp_path, t_applies=t_applies, link=link)
+    predictions = _helper_ordinary_predictions(root)
+    assert (root / link).is_symlink(), "a prediction wrote"
+
+    ran = _helper_run(root, ("repro",))
+
+    assert (root / _REAL).read_text() == _HELPERS
+    assert os.path.lexists(root / link) == (link == _MW_OUTSIDE)
+    assert ran["p/t"].outcome == "skip", ran.events
+    assert ran["p/u"].outcome == ("restore" if link == _MW_INSIDE else "skip"), ran.events
+    assert ran[_S].outcome == outcome, ran.events
+    _helper_assert_predictions(predictions, ran, _S)
+
+
+_STARTUP = "startup_mod"
+_STARTUP_CODE = """\
+import startup_mod
+
+from pivot import Pipeline, stage
+
+
+@stage
+def use() -> str:
+    return startup_mod.TAG
+
+
+with Pipeline("p") as pipeline:
+    use()
+"""
+
+
+def _helper_startup_project(
+    directory: pathlib.Path, *, missing: bool
+) -> tuple[pathlib.Path, dict[str, str | None]]:
+    """A ``sitecustomize`` on ``PYTHONPATH`` that imports ``startup_mod``, library code in a
+    ``site-packages`` directory outside the project, in every interpreter, the program that runs
+    Pivot included; p/use reads it by name and has a lock; a namesake ``startup_mod.py`` at the
+    project root, tracked, deleted where ``missing``. The project and the environment each
+    command runs with. (A user module there would be one no recorder saw compile, which p/use
+    could never reuse.)"""
+    startup = directory / "startup"
+    library = startup / "site-packages"
+    library.mkdir(parents=True)
+    (startup / "sitecustomize.py").write_text(f"import {_STARTUP}  # noqa: F401\n")
+    (library / f"{_STARTUP}.py").write_text('TAG = "startup\\n"\n')
+    env: dict[str, str | None] = {
+        "PYTHONPATH": os.pathsep.join(
+            [str(startup), str(library), os.environ.get("PYTHONPATH", "")]
+        )
+    }
+    root, _ = helpers.git_project(directory)
+    (root / "pipeline.py").write_text(_STARTUP_CODE)
+    (root / f"{_STARTUP}.py").write_text('TAG = "root\\n"\n')
+    helpers.ok(_helper_pivot(root, "track", f"{_STARTUP}.py"))
+    helpers.ok(helpers.run_cli(root, agreement._home(root), "git", "add", "-A"))
+    helpers.ok(helpers.run_cli(root, agreement._home(root), "git", "commit", "-qm", "tracked"))
+    helpers.ok(_helper_pivot(root, "repro", extra_env=env))
+    assert (root / "data" / "p" / "use.txt").read_text() == "startup\n"
+    if missing:
+        (root / f"{_STARTUP}.py").unlink()
+    return root, env
+
+
+@pytest.mark.parametrize("family", list(_FAMILIES))
+@pytest.mark.parametrize(
+    "missing",
+    [
+        pytest.param(True, id="WS1-namesake-restored"),
+        pytest.param(False, id="WS0-namesake-present"),
+    ],
+)
+def test_a_module_every_interpreter_imports_at_startup_is_confirmed_beside_a_restored_namesake(
+    tmp_path: pathlib.Path, missing: bool, family: str
+) -> None:
+    """Every prediction decides p/use as the run does where the start restores a root namesake
+    of a module every interpreter's startup imports: the confirming interpreter reports the
+    startup module, the one this process holds, so neither refuses p/use, which skips."""
+    root, env = _helper_startup_project(tmp_path, missing=missing)
+    command = _FAMILIES[family]
+    predictions = _helper_command_predictions(root, command, env)
+    assert (root / f"{_STARTUP}.py").exists() != missing, "a prediction wrote"
+
+    ran = _helper_run(root, command, env)
+
+    assert (root / f"{_STARTUP}.py").read_text() == 'TAG = "root\\n"\n'
+    assert ran[_USE].outcome == "skip", ran.events
+    _helper_assert_predictions(predictions, ran, _USE)

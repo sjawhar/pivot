@@ -1713,7 +1713,7 @@ def test_a_prediction_of_a_restore_through_an_unmarked_tree_writes_nothing_in_th
 
     assert _helper_cache_entries(tmp_path / "cache") == before, "the prediction wrote the cache"
     assert isinstance(outcome, workspace.Restored), outcome
-    assert outcome.symlinks == (("", tree.resolve()),)
+    assert tuple(outcome.links()) == (("", tree.resolve()),)
     assert (
         foreseen.workspace.lexists(prefix / _KILLED_TEMPORARY),
         foreseen.workspace.bit_kept(prefix),

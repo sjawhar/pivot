@@ -13,12 +13,12 @@ import stat
 import time
 from typing import TYPE_CHECKING, NamedTuple, final
 
+from pivot import config, types
 from pivot import state_dir as state_dir_mod
-from pivot import types
 from pivot.storage import path_forms
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator
+    from collections.abc import Callable, Iterable, Iterator, Mapping
 
     import pygtrie
 
@@ -84,6 +84,21 @@ DISK = Disk()
 """The disk, as the run reads it."""
 
 
+class Checkout(NamedTuple):
+    """How a restore checks one file of its entry, or a directory whole, out of the cache
+    (``Restored.checkouts``)."""
+
+    mode: config.CheckoutMode
+    """SYMLINK: a symlink naming ``target``; HARDLINK: a name of ``target``'s own inode; COPY: a
+    file of its own holding ``target``'s bytes."""
+    target: pathlib.Path
+    """The cache object it checks out, or the cache's whole tree of a directory it links: for a
+    symlink, the real path the link holds."""
+    mtime: float | None = None
+    """For a copy, the modification time it keeps, its object's when it is made, where the
+    cache holds the object; None where a download publishes it then."""
+
+
 class Restored(NamedTuple):
     """An entry a restore of the run writes (``Foreseen.restore``), as the run's reads after it
     find it until a removal of the run deletes it."""
@@ -96,18 +111,26 @@ class Restored(NamedTuple):
     for a file."""
     size: int = 0
     """A single file's byte size (for hashing a directory holding it); 0 for a directory."""
-    symlinks: tuple[tuple[str, pathlib.Path], ...] = ()
-    """Each symlink the restore's checkout writes, by its relpath in the entry (empty for the
-    entry itself), with the real path it names: the cache's whole tree of a directory, or a file's
-    object; none for a copy or a hard link."""
-    mtimes: tuple[tuple[str, float], ...] = ()
-    """The modification time the checkout leaves on each file it copies or hard-links, by its
-    relpath in the entry (empty for the entry itself): its cache object's, which a copy keeps
-    and a hard link shares."""
-    copies: tuple[str, ...] = ()
-    """The relpath in the entry of each file the checkout copies, which it leaves writable by
-    its owner (0o644, or 0o755 where executable); a hard link or a symlink reads with its cache
-    object's mode (0o444 or 0o555)."""
+    checkouts: Mapping[str, Checkout] | None = None
+    """How the restore checks out each file, by its relpath in the entry, empty for the entry
+    itself, and a directory linked as the cache's whole tree; None where nothing says, which
+    reads each file as a link to its object would."""
+
+    def checkout(self, relpath: str) -> Checkout | None:
+        """How the restore checks out the entry at ``relpath`` (``checkouts``), or None."""
+        return None if self.checkouts is None else self.checkouts.get(relpath)
+
+    def links(self) -> Iterator[tuple[str, pathlib.Path]]:
+        """Each symlink the restore writes, by its relpath, with the real path it names."""
+        for relpath, checkout in (self.checkouts or {}).items():
+            if checkout.mode is config.CheckoutMode.SYMLINK:
+                yield relpath, checkout.target
+
+    def hard_links(self) -> Iterator[pathlib.Path]:
+        """The cache object of each hard link the restore makes."""
+        for checkout in (self.checkouts or {}).values():
+            if checkout.mode is config.CheckoutMode.HARDLINK:
+                yield checkout.target
 
 
 class RestoredAt(NamedTuple):
@@ -125,13 +148,24 @@ class RestoredAt(NamedTuple):
         if not self.relpath:
             record = self.entry.record
             return None if record is None or "nfiles" in record else record
+        member = self._member()
+        return (
+            None if member is None else types.FileHash(hash=member["hash"], isexec=member["isexec"])
+        )
+
+    def size(self) -> int:
+        """The byte size of the file the restore leaves at the path; 0 for any other entry."""
+        if not self.relpath:
+            return self.entry.size
+        member = self._member()
+        return 0 if member is None else member["size"]
+
+    def _member(self) -> types.DirManifestEntry | None:
+        """The entry of the restored directory's listing at ``relpath``, or None."""
         members = self.entry.members
         if members is None:
             return None
-        for member in members["files"]:
-            if member["relpath"] == self.relpath:
-                return types.FileHash(hash=member["hash"], isexec=member["isexec"])
-        return None
+        return next((m for m in members["files"] if m["relpath"] == self.relpath), None)
 
     def opened_file(self, path: pathlib.Path) -> types.FileHash | None:
         """The record an open of the file ``path`` reads, where the restore leaves this entry
@@ -211,7 +245,8 @@ def restored_listing(
                 isexec=bool(record["isexec"]),
             )
             continue
-        if any(not name for name, _ in restored.symlinks):
+        linked = restored.checkout("")
+        if linked is not None and linked.mode is config.CheckoutMode.SYMLINK:
             continue
         for member in members["files"]:
             name = f"{inside}{member['relpath']}"
@@ -227,28 +262,66 @@ def restored_listing(
     }
 
 
-class Touched(NamedTuple):
-    """A touch of the run (``Foreseen.touch``): the time ``os.utime`` sets as an entry's access
-    and modification time."""
+def listed_names(directory: pathlib.Path, view: state_dir_mod.View) -> list[str]:
+    """The names ``os.scandir(directory)`` lists once the run's earlier writes ran, as reads
+    through ``view`` tell: of a directory a restore of the run writes, its listing's (with the
+    restores inside it, ``restored_listing``); of one on the disk, its entries but those the
+    writes remove (``View.skipped``), in the disk's order, then the names the restores inside it
+    add. Raises the ``OSError`` the listing meets."""
+    restored = view.restored(directory)
+    if restored is not None:
+        if not restored.holds():
+            raise state_dir_mod.os_error(errno.ENOENT, directory)
+        members = restored.directory()
+        if members is None:
+            raise state_dir_mod.os_error(errno.ENOTDIR, directory)
+        listed = restored_listing(members, view.restored_in(directory))
+        relpaths = (*(entry["relpath"] for entry in listed["files"]), *listed["empty_dirs"])
+        return list(dict.fromkeys(relpath.split("/", 1)[0] for relpath in relpaths))
+    if view.removed(directory):
+        raise state_dir_mod.os_error(errno.ENOENT, directory)
+    skipped = view.skipped(directory)
+    with os.scandir(view.resolve(directory)) as entries:
+        names = [
+            entry.name
+            for entry in entries
+            if skipped is None or not skipped(entry.name, entry.is_dir(follow_symlinks=False))
+        ]
+    names.extend(
+        name
+        for name in dict.fromkeys(
+            relpath.split("/", 1)[0] for relpath, _ in view.restored_in(directory)
+        )
+        if name not in names
+    )
+    return names
+
+
+class TimesSet(NamedTuple):
+    """A time the run sets as an entry's access and modification time (``Foreseen.set_times``,
+    ``os.utime``)."""
 
     mtime: float
+    inode: tuple[int, int] | None
+    """The device and inode numbers of the entry, which each name of it shares, where it stands
+    on the disk; None for an entry only the record holds, which ``Write.at`` names."""
 
 
 class Write(NamedTuple):
-    """One removal, restore or touch of the run, as a view records it (``Effects.writes``), with
-    where it landed at its turn, so a replay (``Foreseen.apply``) puts it there without reading
-    the disk again."""
+    """One removal, restore or time set of the run, as a view records it (``Effects.writes``),
+    with where it landed at its turn, so a replay (``Foreseen.apply``) puts it there without
+    reading the disk again."""
 
     path: pathlib.Path
     """The absolute workspace path as the write names it."""
     at: pathlib.Path
     """Where its entry stood at its turn: its directory resolved through the view, then its
-    name; for a touch, the entry the path resolves to, each symlink followed."""
-    entry: Restored | Touched | None
-    """What a restore writes there, or the time a touch sets; None for a removal."""
+    name; for a time set, the entry the path resolves to, each symlink followed."""
+    entry: Restored | TimesSet | None
+    """What a restore writes there, or the time set there; None for a removal."""
     disk: pathlib.Path
     """For a removal, its entry as the disk's own resolution of its directory names it, by which
-    the view keeps it (``Foreseen.remove``); ``at`` for a restore or a touch."""
+    the view keeps it (``Foreseen.remove``); ``at`` for a restore or a time set."""
 
 
 class Effects(NamedTuple):
@@ -257,7 +330,7 @@ class Effects(NamedTuple):
     where it reaches that stage (``Foreseen.apply``)."""
 
     writes: list[Write]
-    """Each removal, restore and touch, in the run's order (``Write``)."""
+    """Each removal, restore and time set, in the run's order (``Write``)."""
     writable: set[pathlib.Path]
     """Each directory whose owner write bit a chmod of the writes set, by the name the chmod
     reached (``Foreseen.keep_write_bit``)."""
@@ -287,6 +360,26 @@ class _Restore(NamedTuple):
     """Whether the key is where a symlink of the restore leads, not where its entry stands."""
 
 
+class _Times(NamedTuple):
+    """The times the run sets on entries (``Foreseen.set_times``)."""
+
+    inodes: dict[tuple[int, int], float]
+    """By the device and inode numbers of an entry on the disk, which each name of it shares."""
+    entries: pygtrie.Trie[float]
+    """By the parts of the path of an entry only the record holds (a copy a restore writes, an
+    object only a download publishes), until a later removal or restore there."""
+
+
+class _Links(NamedTuple):
+    """The links of cache objects the run's restores make, by the object's path."""
+
+    symlinked: dict[pathlib.Path, list[_Restore]]
+    """For each real path a restore's symlink names, the key of each restore that links there,
+    in the run's order."""
+    hard: dict[pathlib.Path, int]
+    """For each cache object, how many hard links of it the restores make."""
+
+
 def _named(gone: frozenset[str], relpath: str, is_dir: bool) -> bool:
     """The member filter of the entries ``gone``, by relpath."""
     del is_dir
@@ -304,19 +397,30 @@ class Foreseen:
     is gone. An entry the run restores reads as its restore writes it (``restored``) until a
     later removal deletes it; a restore over a path removed before writes it again. A
     directory's owner write bit a chmod of the run set counts as set, under the name of the
-    directory the chmod reached (``keep_write_bit``). An entry the run touches reads with the
-    time the touch set (``touch``) until a later removal or restore replaces it. With nothing
-    recorded, each read is ``DISK``'s, and resolves no path that ``DISK``'s does not."""
+    directory the chmod reached (``keep_write_bit``). An entry the run sets a time on
+    (``set_times``) reads with that time: an inode on the disk under each of its names, an entry
+    only the record holds until a later removal or restore replaces it. With nothing recorded,
+    each read is ``DISK``'s, and resolves no path that ``DISK``'s does not."""
 
-    __slots__ = ("_at", "_bits", "_entries", "_recording", "_removals", "_restores", "_times")
+    __slots__ = (
+        "_at",
+        "_bits",
+        "_entries",
+        "_links",
+        "_recording",
+        "_recordings",
+        "_restores",
+        "_times",
+    )
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - each store of the record
         self,
         at: pygtrie.Trie[Write],
         entries: pygtrie.Trie[Write],
         bits: set[pathlib.Path],
         restores: pygtrie.Trie[_Restore],
-        times: dict[pathlib.Path, float],
+        links: _Links,
+        times: _Times,
     ) -> None:
         self._at: pygtrie.Trie[Write] = at
         """Each removed path, keyed by the parts of both its forms: as given, and where its entry
@@ -328,16 +432,16 @@ class Foreseen:
         symlink below the directory, lists it at."""
         self._restores: pygtrie.Trie[_Restore] = restores
         """Each restore no later removal deleted, keyed by the parts of both forms of its path
-        (``_Restore.path``, ``_Restore.at``)."""
-        self._times: dict[pathlib.Path, float] = times
-        """The time each touch no later removal or restore replaced set, by the entry it
-        reached (``Write.at``)."""
+        (``_Restore.path``, ``_Restore.at``), and at the real path each of its symlinks names,
+        by the last restore that links there (``_Links.symlinked``)."""
+        self._links: _Links = links
+        self._times: _Times = times
         self._bits: set[pathlib.Path] = bits
         self._recording: list[Effects] = list[Effects]()
-        self._removals: tuple[list[Effects], ...] = (self._recording,)
-        """The recordings each removal and restore joins: this view's, then those of each view it
-        is a trial of (``trial``), read live, since it records its removals and restores in
-        theirs."""
+        self._recordings: tuple[list[Effects], ...] = (self._recording,)
+        """Each list of recordings a write joins: this view's (``_recording``), then that of each
+        view it is a trial of (``trial``), read live, since each write a trial records is that
+        view's too."""
 
     @classmethod
     def empty(cls) -> Foreseen:
@@ -348,7 +452,11 @@ class Foreseen:
             path_forms.parts_trie(none),
             set[pathlib.Path](),
             path_forms.parts_trie(list[tuple[pathlib.Path, _Restore]]()),
-            dict[pathlib.Path, float](),
+            _Links(dict[pathlib.Path, list[_Restore]](), dict[pathlib.Path, int]()),
+            _Times(
+                dict[tuple[int, int], float](),
+                path_forms.parts_trie(list[tuple[pathlib.Path, float]]()),
+            ),
         )
 
     @classmethod
@@ -360,13 +468,15 @@ class Foreseen:
         return view
 
     def trial(self) -> Foreseen:
-        """A view over the same removals and restores whose write bits a foreseen write may add
-        to without adding them here: for a write whose bits the run keeps only where it meets
-        nothing (``add_bits`` of its ``bits`` then). Each removal and restore it records is this
-        view's too, and joins this view's recordings, as the run keeps it whatever the write
-        meets after."""
-        view = Foreseen(self._at, self._entries, set(self._bits), self._restores, self._times)
-        view._removals = (view._recording, *self._removals)
+        """A view over the same record of writes whose write bits a foreseen write may add to
+        without adding them here: for a write whose bits the run keeps only where it meets nothing
+        (``add_bits`` of its ``bits`` then). Each removal, restore and time set it records is this
+        view's too, and joins this view's recordings, as the run keeps it whatever the write meets
+        after."""
+        view = Foreseen(
+            self._at, self._entries, set(self._bits), self._restores, self._links, self._times
+        )
+        view._recordings = (view._recording, *self._recordings)
         return view
 
     def copy(self) -> Foreseen:
@@ -378,7 +488,11 @@ class Foreseen:
             self._entries.copy(),
             set(self._bits),
             self._restores.copy(),
-            dict(self._times),
+            _Links(
+                {target: list(aliases) for target, aliases in self._links.symlinked.items()},
+                dict(self._links.hard),
+            ),
+            _Times(dict(self._times.inodes), self._times.entries.copy()),
         )
 
     def bits(self) -> frozenset[pathlib.Path]:
@@ -424,14 +538,20 @@ class Foreseen:
         at = self.resolve(path.parent) / path.name
         self._write(Write(path, at, entry, at))
 
-    def touch(self, path: pathlib.Path) -> None:
+    def set_times(self, path: pathlib.Path) -> None:
         """Record that the run sets the access and modification time of the entry ``path``
-        resolves to, each symlink followed, to now (``os.utime``)."""
-        at = self.resolve(path)
-        self._write(Write(path, at, Touched(time.time()), at))
+        resolves to, each symlink followed, to now (``os.utime``): of its inode where it stands
+        on the disk, which each other name of it shares, a hard link a restore makes included,
+        else of the entry the record holds there. Raises what ``stat`` raises."""
+        found, key = self._stat(path)
+        if key is None:
+            at = self.resolve(path)
+            self._write(Write(path, at, TimesSet(time.time(), (found.st_dev, found.st_ino)), at))
+        else:
+            self._write(Write(path, key, TimesSet(time.time(), None), key))
 
     def apply(self, effects: Effects) -> None:
-        """Record ``effects`` in the order the run made their removals, restores and touches,
+        """Record ``effects`` in the order the run made their removals, restores and time sets,
         each where it landed at its turn (``Write``)."""
         self.add_bits(effects.writable)
         for write in effects.writes:
@@ -440,36 +560,64 @@ class Foreseen:
     def _write(self, write: Write) -> None:
         """Record ``write`` where it landed, and in each open recording."""
         entry = write.entry
-        if isinstance(entry, Touched):
-            self._times[write.at] = entry.mtime
+        if isinstance(entry, TimesSet):
+            if entry.inode is None:
+                self._times.entries[write.at.parts] = entry.mtime
+            else:
+                self._times.inodes[entry.inode] = entry.mtime
         elif entry is None:
             if self._restores:
                 self._forget_restores(write.path, write.disk, write.at)
-            if self._times:
+            if self._times.entries:
                 self._forget_times(write.disk, write.at)
             self._at[write.path.parts] = write
             self._at[write.disk.parts] = write
             self._entries[write.disk.parts] = write
         else:
+            if self._times.inodes:
+                write = write._replace(entry=self._copied_after(entry))
+                entry = write.entry
+                assert isinstance(entry, Restored)
             if self._entries:
                 self._forget_removals(write.path, write.at)
             if self._restores:
                 self._forget_restores(write.path, write.at)
-            if self._times:
+            if self._times.entries:
                 self._forget_times(write.at)
-            self._restores[write.at.parts] = _Restore(write.path, write.at, entry)
-            for relpath, target in entry.symlinks:
-                self._restores[target.parts] = _Restore(
-                    write.path, write.at, entry, relpath, alias=True
-                )
-        for recording in self._removals:
+            stored = _Restore(write.path, write.at, entry)
+            self._restores[write.at.parts] = stored
+            for relpath, target in entry.links():
+                alias = stored._replace(inside=relpath, alias=True)
+                self._restores[target.parts] = alias
+                self._links.symlinked.setdefault(target, []).append(alias)
+            for target in entry.hard_links():
+                self._links.hard[target] = self._links.hard.get(target, 0) + 1
+        for recording in self._recordings:
             for effects in recording:
                 effects.writes.append(write)
 
+    def _copied_after(self, entry: Restored) -> Restored:
+        """``entry`` with each copy it makes of an object the run set a time on before keeping
+        that time, as ``shutil.copy2`` copies it."""
+        if entry.checkouts is None:
+            return entry
+        copies = dict(entry.checkouts)
+        for relpath, checkout in copies.items():
+            if checkout.mode is not config.CheckoutMode.COPY:
+                continue
+            try:
+                found = os.stat(checkout.target)
+            except OSError:
+                continue
+            mtime = self._times.inodes.get((found.st_dev, found.st_ino))
+            if mtime is not None:
+                copies[relpath] = checkout._replace(mtime=mtime)
+        return entry if copies == entry.checkouts else entry._replace(checkouts=copies)
+
     @contextlib.contextmanager
     def recording(self, effects: Effects) -> Iterator[None]:
-        """Also record in ``effects``, a stage's, each path removed, restored or touched and each
-        write bit newly set inside the block, whatever it raises, as the run keeps what its
+        """Also record in ``effects``, a stage's, each path removed or restored, each time set and
+        each write bit newly set inside the block, whatever it raises, as the run keeps what its
         writes did."""
         self._recording.append(effects)
         try:
@@ -520,39 +668,48 @@ class Foreseen:
         return os.path.lexists(path) if found is None else True
 
     def lstat(self, path: pathlib.Path) -> os.stat_result:
-        found = self._lstat(path)
-        return self._timed(found, self.resolve(path.parent) / path.name) if self._times else found
+        return self._timed(*self._lstat(path))
 
-    def _lstat(self, path: pathlib.Path) -> os.stat_result:
+    def _lstat(self, path: pathlib.Path) -> tuple[os.stat_result, pathlib.Path | None]:
+        """``lstat`` of ``path`` and the key of a time set on the entry only the record holds
+        there, None for an entry on the disk (``_timed``)."""
         if self._entries or self._restores:
             found = self._recorded_lstat(path)
             if found is not None:
                 return found
-        return os.lstat(path)
+        return os.lstat(path), None
 
     def stat(self, path: pathlib.Path) -> os.stat_result:
-        found = self._stat(path)
-        return self._timed(found, self.resolve(path)) if self._times else found
+        return self._timed(*self._stat(path))
 
-    def _stat(self, path: pathlib.Path) -> os.stat_result:
+    def _stat(self, path: pathlib.Path) -> tuple[os.stat_result, pathlib.Path | None]:
+        """``stat`` of ``path`` and the key of a time set on the entry only the record holds
+        there, None for an entry on the disk (``_timed``)."""
         if not self._entries and not self._restores:
-            return os.stat(path)
+            return os.stat(path), None
         resolved = self._walk(path, whole=False)
         if not resolved.touched:
-            return os.stat(path)
+            return os.stat(path), None
         if not resolved.reached:
             raise resolved.made or state_dir_mod.os_error(errno.ENOENT, path)
         projected = _restored_mode(resolved.path, self._entries, self._restores)
         if projected is not None:
             return _projected_stat(path, resolved.path, projected, self._restores)
-        return os.stat(resolved.path)
+        return os.stat(resolved.path), None
 
-    def _timed(self, found: os.stat_result, at: pathlib.Path) -> os.stat_result:
-        """``found``, the status of the entry at ``at``, with the time a touch set there."""
-        mtime = self._times.get(at)
+    def _timed(self, found: os.stat_result, key: pathlib.Path | None) -> os.stat_result:
+        """``found`` with the time the run set on its entry: on its inode for an entry on the
+        disk (``key`` None), else on the entry the record keys at ``key``."""
+        times = self._times
+        if not times.inodes and not times.entries:
+            return found
+        if key is None:
+            mtime = times.inodes.get((found.st_dev, found.st_ino))
+        else:
+            mtime = times.entries[key.parts] if key.parts in times.entries else None
         if mtime is None:
             return found
-        return os.stat_result((*found[:7], mtime, mtime, mtime))
+        return _status(found, mtime=mtime, atime=mtime, ctime=mtime)
 
     def access(self, path: pathlib.Path, mode: int) -> bool:
         if not self._entries and not self._restores:
@@ -566,6 +723,9 @@ class Foreseen:
         if projected is not None:
             if projected == 0 or self.removed(path):
                 return False
+            linked = _linked_object(_restore_at(self._restores, resolved.path))
+            if linked is not None:
+                return state_dir_mod.effective_access(linked, mode)
             return not (
                 (mode & os.R_OK and not projected & stat.S_IRUSR)
                 or (mode & os.W_OK and not projected & stat.S_IWUSR)
@@ -593,10 +753,13 @@ class Foreseen:
             return restored_resolution(path, self._entries, self._restores, whole=whole)
         return _resolution(path, self._entries, whole=whole)
 
-    def _recorded_lstat(self, path: pathlib.Path) -> os.stat_result | None:
-        """``lstat`` of ``path`` as the record leaves it, raising as it does, where the resolution
-        of its directory or its entry meets anything the record holds; None where it meets
-        nothing, for the disk's own ``lstat`` of ``path``."""
+    def _recorded_lstat(
+        self, path: pathlib.Path
+    ) -> tuple[os.stat_result, pathlib.Path | None] | None:
+        """``lstat`` of ``path`` as the record leaves it, raising as it does, with the key of a
+        time set on it (``_lstat``), where the resolution of its directory or its entry meets
+        anything the record holds; None where it meets nothing, for the disk's own ``lstat`` of
+        ``path``."""
         parent = self._walk(path.parent, whole=False)
         at = parent.path / path.name
         projected = (
@@ -614,7 +777,7 @@ class Foreseen:
             return _projected_stat(path, at, projected, self._restores)
         if self.deletes_entry(path):
             raise state_dir_mod.os_error(errno.ENOENT, path)
-        return os.lstat(at)
+        return os.lstat(at), None
 
     def untouched(self, path: pathlib.Path) -> bool:
         """Whether an open of ``path``, each symlink on the way followed, meets nothing the
@@ -623,6 +786,29 @@ class Foreseen:
         if not self._entries and not self._restores:
             return True
         return not self._walk(path, whole=True).touched
+
+    def landing(self, path: pathlib.Path) -> pathlib.Path | None:
+        """Where on the disk the inode an open of ``path``, each symlink followed, reaches stands
+        once the run's earlier writes ran: the entry the resolution ends at where it stands on the
+        disk, or the cache object a hard link a restore of the run makes there is; None where it
+        ends at an entry only the record holds (a copy or a directory a restore makes, an object
+        a download publishes) or at nothing."""
+        if not self._entries and not self._restores:
+            return DISK.resolve(path)
+        resolved = self._walk(path, whole=False)
+        if not resolved.reached:
+            return None
+        if not resolved.touched:
+            return DISK.resolve(path)
+        if _restored_mode(resolved.path, self._entries, self._restores) is None:
+            return resolved.path
+        linked = _linked_object(_restore_at(self._restores, resolved.path))
+        return linked if linked is not None and os.path.exists(linked) else None
+
+    def hard_links(self, target: pathlib.Path) -> int:
+        """How many hard links of the cache object at ``target`` the run's restores so far make
+        and no later write of the run removed: each restore's ``HARDLINK`` checkouts of it."""
+        return self._links.hard.get(target, 0)
 
     def skipped(self, directory: pathlib.Path) -> Callable[[str, bool], bool] | None:
         if not self._entries:
@@ -697,8 +883,8 @@ class Foreseen:
     def _forget_restores(self, *forms: pathlib.Path) -> None:
         """Drop each restore at or below a path of ``forms``: a later removal deleted, or a
         later restore replaced, what it wrote. A cache object outside ``forms`` that a dropped
-        restore's symlink names stays keyed to another restore that still links to it, if one
-        does."""
+        restore's symlink names stays keyed to the last restore that still links to it, if one
+        does (``_Links.symlinked``)."""
         gone = dict[pathlib.Path, _Restore]()
         for form in forms:
             if form.parts in self._restores or self._restores.has_subtrie(form.parts):
@@ -707,33 +893,27 @@ class Foreseen:
             for key in (found.path.parts, found.at.parts):
                 if key in self._restores and not self._restores[key].alias:
                     del self._restores[key]
+            for target in found.entry.hard_links():
+                left = self._links.hard.get(target, 0) - 1
+                if left > 0:
+                    self._links.hard[target] = left
+                else:
+                    self._links.hard.pop(target, None)
+        covered = path_forms.parts_trie((form, form) for form in forms)
+        symlinked = self._links.symlinked
         for found in gone.values():
-            for _, target in found.entry.symlinks:
-                key = target.parts
-                if (
-                    key in self._restores
-                    and self._restores[key].alias
-                    and self._restores[key].path == found.path
-                ):
-                    heir = (
-                        None
-                        if any(target.is_relative_to(form) for form in forms)
-                        else self._linking(target)
-                    )
-                    if heir is None:
-                        del self._restores[key]
-                    else:
-                        self._restores[key] = heir
-
-    def _linking(self, target: pathlib.Path) -> _Restore | None:
-        """The alias at ``target`` of a recorded restore one of whose symlinks names it."""
-        for stored in self._restores.values():
-            if stored.alias:
-                continue
-            for relpath, linked in stored.entry.symlinks:
-                if linked == target:
-                    return stored._replace(inside=relpath, alias=True)
-        return None
+            for _, target in found.entry.links():
+                aliases = symlinked.get(target)
+                if aliases is None:
+                    continue
+                left = [alias for alias in aliases if alias.path != found.path]
+                if left and path_forms.enclosing(covered, target) is None:
+                    symlinked[target] = left
+                    self._restores[target.parts] = left[-1]
+                    continue
+                del symlinked[target]
+                if target.parts in self._restores and self._restores[target.parts].alias:
+                    del self._restores[target.parts]
 
     def _forget_removals(self, *forms: pathlib.Path) -> None:
         """Drop each removal at or below a path of ``forms``, under each of its keys: a later
@@ -753,10 +933,13 @@ class Foreseen:
                     del trie[key]
 
     def _forget_times(self, *forms: pathlib.Path) -> None:
-        """Drop the time of each touched entry at or below a path of ``forms``: a later removal
-        deleted it, or a later restore replaced it."""
-        for at in [at for at in self._times if any(at.is_relative_to(form) for form in forms)]:
-            del self._times[at]
+        """Drop the time set on each entry only the record holds at or below a path of
+        ``forms``: a later removal deleted it, or a later restore replaced it."""
+        entries = self._times.entries
+        for form in forms:
+            if form.parts in entries or entries.has_subtrie(form.parts):
+                for key in list(entries.keys(prefix=form.parts)):
+                    del entries[key]
 
     def _add_bit(self, bit: pathlib.Path) -> None:
         """Record the write bit of the directory named ``bit``, and in each recording where it is
@@ -786,7 +969,9 @@ def _restored_mode(
     restore, or None where no restore changes the disk entry. A directory restored as a symlink to
     the cache's whole tree reads as a symlink without ``follow`` (``lstat``) and as a directory
     with ``follow`` (``stat``). Directories on the way to a restored entry are made by that
-    restore, even below a removed directory."""
+    restore, even below a removed directory. What a restore's symlink names in the cache is the
+    cache's own entry where it stands (None); a hard link is its object's inode, with its mode;
+    a copy is its own, writable by its owner."""
     found = _restore_at(restored, path)
     if found is not None:
         if removed is not None and any(
@@ -794,20 +979,23 @@ def _restored_mode(
         ):
             return 0
         stored, relpath = found.restore, found.relpath
+        if stored.alias and _stands(path):
+            return None
         at = RestoredAt(stored.entry, relpath)
         if not at.holds():
             return 0
-        if (
-            not follow
-            and not stored.alias
-            and any(name == relpath for name, _ in stored.entry.symlinks)
-        ):
+        checkout = None if stored.alias else stored.entry.checkout(relpath)
+        if not follow and checkout is not None and checkout.mode is config.CheckoutMode.SYMLINK:
             return stat.S_IFLNK | 0o777
         record = at.file()
-        if record is not None:
-            copied = not stored.alias and relpath in stored.entry.copies
-            return stat.S_IFREG | (0o200 if copied else 0) | (0o555 if record["isexec"] else 0o444)
-        return stat.S_IFDIR | 0o755
+        if record is None:
+            return stat.S_IFDIR | 0o755
+        linked = _linked_object(found)
+        if linked is not None:
+            with contextlib.suppress(FileNotFoundError):
+                return os.stat(linked).st_mode
+        copied = checkout is not None and checkout.mode is config.CheckoutMode.COPY
+        return stat.S_IFREG | (0o200 if copied else 0) | (0o555 if record["isexec"] else 0o444)
     if restored.has_subtrie(path.parts) and (
         (removed is not None and path_forms.enclosing(removed, path) is not None)
         or not os.path.lexists(path)
@@ -844,25 +1032,74 @@ def _restore_at(restores: pygtrie.Trie[_Restore], path: pathlib.Path) -> _Stored
 
 def _link_target(path: pathlib.Path, restores: pygtrie.Trie[_Restore] | None) -> str:
     """What the symlink ``path`` names: a restore's link where one of the run's restores writes
-    it there (``Restored.symlinks``), else the disk's."""
+    it there (``Restored.links``), else the disk's."""
     found = None if restores is None else _restore_at(restores, path)
-    if found is not None and not found.restore.alias:
-        for name, target in found.restore.entry.symlinks:
-            if name == found.relpath:
-                return os.fspath(target)
+    checkout = (
+        None
+        if found is None or found.restore.alias
+        else found.restore.entry.checkout(found.relpath)
+    )
+    if checkout is not None and checkout.mode is config.CheckoutMode.SYMLINK:
+        return os.fspath(checkout.target)
     return os.readlink(path)
+
+
+def _stands(path: pathlib.Path) -> bool:
+    """Whether the disk's lookup of ``path`` meets more than a missing entry: what stands there,
+    or an error the disk's own read of it raises then."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _linked_object(found: _StoredAt | None) -> pathlib.Path | None:
+    """The cache object a hard link the restore ``found`` leaves at its path is, where the
+    restore links it there: that entry is the object's own inode."""
+    if found is None or found.restore.alias:
+        return None
+    checkout = found.restore.entry.checkout(found.relpath)
+    if checkout is None or checkout.mode is not config.CheckoutMode.HARDLINK:
+        return None
+    return checkout.target
 
 
 def _projected_stat(
     path: pathlib.Path, at: pathlib.Path, mode: int, restores: pygtrie.Trie[_Restore]
-) -> os.stat_result:
-    """Metadata of the restored entry the record keys at ``at``, read as ``path``, for checks of
-    its type, size, owner, filesystem and age. A restore creates it as this user on its nearest
-    existing ancestor's filesystem, with the size (``_restored_size``) and modification time
-    (``_restored_mtime``) its checkout leaves and its inode changed now; no inode of the
-    pre-restore entry can identify it as an existing checkout."""
+) -> tuple[os.stat_result, pathlib.Path | None]:
+    """The status of the restored entry of type and mode ``mode`` the record keys at ``at``,
+    read as ``path``, with the key a time the run sets on it goes by (``Foreseen._timed``): a hard
+    link of an object the cache holds is that object's inode, read on the disk (None); any other
+    entry a restore makes as this user on its nearest existing ancestor's filesystem, with the
+    size its record gives (a symlink's, the length of the path it holds), the time a copy keeps
+    (``Checkout.mtime``) or else the time of this read, and its inode changed now, which no
+    inode of the pre-restore entry can identify as an existing checkout (``at``, or the object
+    path a hard link of an object a download publishes goes by)."""
     if mode == 0:
         raise state_dir_mod.os_error(errno.ENOENT, path)
+    found = _restore_at(restores, at)
+    linked = _linked_object(found)
+    if linked is not None:
+        with contextlib.suppress(FileNotFoundError):
+            return os.stat(linked), None
+    checkout = (
+        None
+        if found is None or found.restore.alias
+        else found.restore.entry.checkout(found.relpath)
+    )
+    now = time.time()
+    mtime = now
+    if stat.S_ISLNK(mode):
+        size = len(os.fsencode(_link_target(at, restores)))
+    elif stat.S_ISREG(mode) and found is not None:
+        size = RestoredAt(found.restore.entry, found.relpath).size()
+        if checkout is not None and checkout.mtime is not None:
+            mtime = checkout.mtime
+    else:
+        size = 0
     parent = path.parent
     while True:
         try:
@@ -870,48 +1107,24 @@ def _projected_stat(
             break
         except FileNotFoundError:
             parent = parent.parent
-    size = _restored_size(at, mode, restores)
-    mtime = _restored_mtime(at, restores)
+    found_stat = os.stat_result((mode, 0, device, 1, os.geteuid(), os.getegid(), size, 0, 0, 0))
+    return _status(found_stat, atime=now, mtime=mtime, ctime=now), linked or at
+
+
+def _status(found: os.stat_result, *, atime: float, mtime: float, ctime: float) -> os.stat_result:
+    """``found`` with ``atime``, ``mtime`` and ``ctime`` as its times, in seconds and in
+    nanoseconds."""
     return os.stat_result(
-        (mode, 0, device, 1, os.geteuid(), os.getegid(), size, 0, mtime, time.time())
+        (*found[:7], int(atime), int(mtime), int(ctime)),
+        {
+            "st_atime": atime,
+            "st_mtime": mtime,
+            "st_ctime": ctime,
+            "st_atime_ns": int(atime * 1e9),
+            "st_mtime_ns": int(mtime * 1e9),
+            "st_ctime_ns": int(ctime * 1e9),
+        },
     )
-
-
-def _restored_size(path: pathlib.Path, mode: int, restored: pygtrie.Trie[_Restore]) -> int:
-    """The size of the entry of type ``mode`` the run's restores leave at ``path``: a file's,
-    its record's (``Restored.size``, or its listing entry's in a restored directory), which the
-    cache object a restore's symlink names has too; a symlink's, the length of the path it
-    holds; zero for a directory."""
-    if stat.S_ISLNK(mode):
-        return len(os.fsencode(_link_target(path, restored)))
-    found = _restore_at(restored, path)
-    if not stat.S_ISREG(mode) or found is None:
-        return 0
-    entry = found.restore.entry
-    if not found.relpath:
-        return entry.size
-    for member in [] if entry.members is None else entry.members["files"]:
-        if member["relpath"] == found.relpath:
-            return member["size"]
-    return 0
-
-
-def _restored_mtime(path: pathlib.Path, restored: pygtrie.Trie[_Restore]) -> float:
-    """The modification time of the entry the run's restores leave at ``path``: for a file a
-    checkout copies or hard-links, its cache object's (``Restored.mtimes``); for the cache
-    object a restore's symlink names, the object's own, a read the run's makes through that
-    link; else the time of this read, as the restore makes a symlink or a directory, or a
-    download publishes an object, when it runs."""
-    found = _restore_at(restored, path)
-    if found is not None:
-        if found.restore.alias:
-            with contextlib.suppress(OSError):
-                return os.stat(path).st_mtime
-        else:
-            for name, mtime in found.restore.entry.mtimes:
-                if name == found.relpath:
-                    return mtime
-    return time.time()
 
 
 class _Link(NamedTuple):

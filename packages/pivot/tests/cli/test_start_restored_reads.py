@@ -895,13 +895,6 @@ def test_mapped_incremental_output_check_sees_a_tracked_output_restored_before_i
 
     measured = _helper_measure(root, home, _CHECKOUT, _surfaces(request))
 
-    refused = (
-        "cannot expand over the files of 'p/plan': "
-        + "The following incremental output files exist but are not in cache:\n"
-        + "  - p/cut@a: <root>/data/p/cut@a.txt\n\n"
-        + "Running the pipeline will DELETE these files and they cannot be restored.\n"
-        + "To proceed anyway, use --allow-uncached-incremental or back up these files first."
-    )
     for ran in measured.runs.values():
         assert ran.proc.returncode == 1, ran.proc.stdout + ran.proc.stderr
         decided = agreement._Ran(ran.proc, ("p/cut",))
@@ -909,8 +902,12 @@ def test_mapped_incremental_output_check_sees_a_tracked_output_restored_before_i
             "p/plan": agreement.Seen("skip", decided["p/plan"].run_key, []),
             "p/cut": agreement.Seen("cannot_run", None, []),
         }, ran.proc.stdout
-        reason = str(helpers.completed_stages(ran.proc.stdout)["p/cut"]["reason"])
-        assert keep_going_agreement._normal(reason, (ran.root,)) == refused
+        reason = keep_going_agreement._normal(
+            str(helpers.completed_stages(ran.proc.stdout)["p/cut"]["reason"]), (ran.root,)
+        )
+        assert reason.startswith("cannot expand over the files of 'p/plan': "), reason
+        assert "incremental output files exist but are not in cache" in reason, reason
+        assert "\n  - p/cut@a: <root>/data/p/cut@a.txt\n" in reason, reason
         assert (ran.root / "data/p/cut@a.txt").read_text() == "kept\n"
         assert not (ran.root / ".pivot/stages/p/cut@a.lock").exists()
     _helper_agree_refused(measured, "p/cut")

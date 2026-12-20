@@ -52,11 +52,12 @@ Each read and each write is keyed by its module and the qualified name of the fu
 (``StageLock._load``, ``outer.<locals>.inner``; ``<module>`` outside every function); a lambda or
 a comprehension counts as the function it is in.
 
-A write is a call that changes a path or takes a lock on one:
+A write is a call that changes a path or takes a lock on one, or drops the import system's caches:
 
 - a call of one of ``WRITE_NAMES``, on any receiver (``os.chmod``, ``path.unlink()``,
-  ``fcntl.flock``); ``os.link``, ``os.remove``, ``os.replace``, ``os.truncate`` and a ``replace``
-  with one argument (``Path.replace``); ``shutil.copy`` and ``shutil.move``;
+  ``fcntl.flock``, ``importlib.invalidate_caches``); ``os.link``, ``os.remove``, ``os.replace``,
+  ``os.truncate`` and a ``replace`` with one argument (``Path.replace``); ``shutil.copy`` and
+  ``shutil.move``;
 - an ``open`` for writing: the builtin or ``io.open`` with a mode that holds ``w``, ``a``, ``x``
   or ``+``, a path's ``open`` with such a mode, or ``os.open`` with ``O_WRONLY``, ``O_RDWR``,
   ``O_CREAT``, ``O_TRUNC`` or ``O_APPEND``, where a name its module binds at its top stands for

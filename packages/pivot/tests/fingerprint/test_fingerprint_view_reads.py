@@ -1,23 +1,25 @@
 """Each workspace read a stage's fingerprint makes goes through the view of its stage scope
 (`fingerprint.stage_fingerprint_scope`): the disk for the run, or a prediction's view of the run's
-earlier writes. A module a body import names is located through it (`fingerprint.path_spec`,
+earlier writes. A module a body import names is located through it (`view_finder.path_spec`,
 `loaded_source.find_worker_spec`), a function's file is resolved through it
 (`fingerprint._portable_path`), and each such read is kept with its answer
 (`SourceEvidence.located`), so a memo of the fingerprint asks it again on the disk once the run's
 writes ran (`SourceEvidence.reusable`) or through a prediction's view (`holds_through`); an
-answer read through a prediction's view reaches no other stage's computation and no
-manifest-cache row."""
+answer read through a prediction's view reaches no other stage's computation, no manifest-cache
+or AST-hash row and no cache of the import system; and the run's pass memo of a read gives way to
+the run's own later write (`view_finder.disk_written`)."""
 
 import importlib
 import importlib.machinery
+import importlib.util
 import pathlib
 import shutil
 import sys
 
 import pytest
 
-from pivot import fingerprint, loaded_source, types
-from pivot.storage import listing, workspace
+from pivot import discovery, fingerprint, import_origin, loaded_source, types, view_finder
+from pivot.storage import listing, removal, workspace
 
 _MODULE = "view_read_mod"
 _FILE = workspace.Restored(types.FileHash(hash="0123456789abcdef", isexec=False), None, size=10)
@@ -82,7 +84,7 @@ def test_a_module_a_restore_leaves_is_located_through_the_view(
     view = workspace.Foreseen.empty()
     view.restore(search / entry, restored)
 
-    spec = fingerprint.path_spec(_MODULE, [str(search)], view)
+    spec = view_finder.path_spec(_MODULE, [str(search)], view)
 
     assert spec is not None and spec.origin == str(search / origin), spec
     assert fingerprint._is_user_module_name(_MODULE, view)
@@ -125,7 +127,7 @@ def test_a_dangling_link_a_restore_makes_whole_is_located_through_the_view(
     view = workspace.Foreseen.empty()
     view.restore(target, _FILE)
 
-    spec = fingerprint.path_spec(_MODULE, [str(search)], view)
+    spec = view_finder.path_spec(_MODULE, [str(search)], view)
 
     assert spec is not None and spec.origin == str(search / f"{_MODULE}.py"), spec
     assert fingerprint._is_user_module_name(_MODULE, view)
@@ -150,7 +152,7 @@ def test_a_view_that_touches_no_entry_of_the_module_answers_as_the_disk(
     view = _helper_removed(search / "other.txt")
     view.restore(search / "data.txt", _FILE)
 
-    found = fingerprint.path_spec(_MODULE, [str(search)], view)
+    found = view_finder.path_spec(_MODULE, [str(search)], view)
     on_disk = importlib.machinery.PathFinder.find_spec(_MODULE, [str(search)])
 
     assert found is not None and on_disk is not None
@@ -245,3 +247,175 @@ def test_a_manifest_read_through_a_view_queues_no_cache_row() -> None:
     with fingerprint.stage_fingerprint_scope("t/s"):
         fingerprint.get_stage_fingerprint_cached("t/s", _helper_stage)
     assert any(fingerprint._pending_manifest_writes.values())
+
+
+def test_a_function_hashed_through_a_view_queues_no_ast_row(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A project function's AST hash computed through a prediction's view queues no persistent
+    row, whose key's digest that view reads; the same hash on the disk queues its row."""
+    module_file = same_stat_project / "vr_ast_stage.py"
+    module_file.write_text("def vr_ast_stage():\n    return 42\n")
+    spec = importlib.util.spec_from_file_location(
+        "vr_ast_stage",
+        module_file,
+        loader=discovery._ProjectSourceLoader("vr_ast_stage", str(module_file)),
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "vr_ast_stage", module)
+    spec.loader.exec_module(module)
+
+    with fingerprint.stage_fingerprint_scope("t/s", workspace.Foreseen.empty()):
+        fingerprint.hash_function_ast(module.vr_ast_stage)
+    assert not any(fingerprint._pending_ast_writes.values())
+
+    fingerprint._hash_function_ast_cache.clear()
+    with fingerprint.stage_fingerprint_scope("t/s"):
+        fingerprint.hash_function_ast(module.vr_ast_stage)
+    assert any(fingerprint._pending_ast_writes.values())
+
+
+def _helper_package(*names: str) -> workspace.Restored:
+    """A restored directory holding the files ``names``."""
+    return workspace.Restored(
+        types.DirHash(hash="fedcba9876543210", size=10 * len(names), nfiles=len(names)),
+        listing.DirListing(
+            files=[
+                types.DirManifestEntry(relpath=name, hash="aaaaaaaaaaaaaaaa", size=10, isexec=False)
+                for name in names
+            ],
+            empty_dirs=[],
+        ),
+    )
+
+
+def _helper_importer_cache() -> dict[str, object]:
+    return dict(sys.path_importer_cache)
+
+
+def test_a_lookup_through_a_view_leaves_the_import_caches_as_it_found_them(
+    search: pathlib.Path,
+) -> None:
+    """A module found through a view in a package its restore leaves (``gen.sub``), a module in
+    a search path entry it restores, and a name found nowhere, each for the walk and for a
+    worker, add no finder to `sys.path_importer_cache` and change none it holds, so the run's
+    lookups after the restore find no finder that misses the restored directories."""
+    entry = search.parent / "gen"
+    view = workspace.Foreseen.empty()
+    view.restore(search / "gen", _helper_package("__init__.py", "sub.py"))
+    view.restore(entry / f"{_MODULE}.py", _FILE)
+    before = _helper_importer_cache()
+
+    found = view_finder.path_spec(_MODULE, [str(entry), str(search)], view)
+    walked = [fingerprint._is_user_module_name(name, view) for name in ("gen.sub", "absent_mod")]
+    worker = loaded_source.find_worker_spec("gen.sub", view)
+
+    assert found is not None and found.origin == str(entry / f"{_MODULE}.py"), found
+    assert walked == [True, False]
+    assert worker.origin == ("file", str(search / "gen" / "sub.py")), worker
+    after = _helper_importer_cache()
+    assert after.keys() == before.keys(), set(after.keys()) ^ set(before.keys())
+    assert all(after[key] is before[key] for key in before)
+
+
+def test_an_attempt_after_a_run_removal_takes_no_memo_of_the_removed_module(
+    search: pathlib.Path,
+) -> None:
+    """Inside one fingerprint pass, a memo entry made while a module stood, taken after the run
+    removed it, gives way to the removal (`view_finder.disk_written`), so an attempt never pairs
+    the entry's old answer with the new one a read beside it gets, and `until_current` returns
+    after one attempt instead of retrying without end."""
+    module = search / f"{_MODULE}.py"
+    module.write_text("VALUE = 1\n")
+    importlib.invalidate_caches()
+    attempts = list[int]()
+
+    def locate() -> bool:
+        return fingerprint._locates_user_module(_MODULE)
+
+    def compute() -> tuple[bool, bool]:
+        attempts.append(len(attempts))
+        assert len(attempts) <= 3, "until_current retried without end"
+        return fingerprint._memoized("view-read-test", _helper_stage, locate), locate()
+
+    with fingerprint.fingerprint_pass(), fingerprint.stage_fingerprint_scope("p/s"):
+        assert fingerprint._memoized("view-read-test", _helper_stage, locate)
+        removal.unlink(module)
+        result, _evidence = fingerprint.until_current(compute)
+
+    assert result == (False, False)
+    assert len(attempts) == 1
+
+
+def test_a_run_write_drops_what_its_lookups_kept_of_a_missing_directory(
+    search: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A worker lookup on the disk, made once per fingerprint pass, finds that a search path
+    entry names no directory, which the import system keeps; once the run writes the directory
+    with the module in it (`view_finder.disk_written`), the same lookup in the same pass finds
+    the module, as a new process does."""
+    entry = search.parent / "gen"
+    monkeypatch.syspath_prepend(str(entry))
+    with fingerprint.fingerprint_pass(), fingerprint.stage_fingerprint_scope("p/s"):
+        assert loaded_source.worker_spec(_MODULE).origin is None
+        assert sys.path_importer_cache[str(entry)] is None
+        entry.mkdir()
+        (entry / f"{_MODULE}.py").write_text("VALUE = 1\n")
+        view_finder.disk_written()
+        found = loaded_source.worker_spec(_MODULE).origin
+    assert found == ("file", str(entry / f"{_MODULE}.py"))
+
+
+def test_a_loaded_namespace_package_has_the_portions_the_run_computes_after_its_write(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A loaded namespace package whose new portion a restore of the run makes has that portion
+    through the prediction's view, so a module in it is found there; the run, once it wrote the
+    portion, computes the package's portions again and finds the module too."""
+    first = tmp_path.resolve() / "first"
+    second = tmp_path.resolve() / "second"
+    (first / "vr_ns").mkdir(parents=True)
+    (first / "vr_ns" / "a.py").write_text("VALUE = 1\n")
+    second.mkdir()
+    monkeypatch.syspath_prepend(str(second))
+    monkeypatch.syspath_prepend(str(first))
+    monkeypatch.setitem(sys.modules, "vr_ns", None)
+    del sys.modules["vr_ns"]
+    importlib.import_module("vr_ns")
+    view = workspace.Foreseen.empty()
+    view.restore(second / "vr_ns", _helper_package("b.py"))
+
+    assert fingerprint._is_user_module_name("vr_ns.b", view)
+    assert not fingerprint._is_user_module_name("vr_ns.b")
+    (second / "vr_ns").mkdir()
+    (second / "vr_ns" / "b.py").write_text("VALUE = 2\n")
+    view_finder.disk_written()
+    assert fingerprint._is_user_module_name("vr_ns.b")
+
+
+def test_a_module_under_an_unimported_namespace_package_is_found_in_its_portions(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A dotted name under namespace packages this process never imported is found where an
+    import would find it, each package's portions read from its parent's directories, not from
+    `sys.modules`, on the disk and through a view that restores it."""
+    root = tmp_path.resolve()
+    package = root / "vr_data" / "p" / "u" / "pkg"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("VALUE = 1\n")
+    name = "vr_data.p.u.pkg"
+    assert "vr_data" not in sys.modules
+
+    spec = import_origin.find_spec(name, [str(root)])
+
+    assert spec is not None and spec.origin == str(package / "__init__.py"), spec
+    shutil.rmtree(package)
+    view = workspace.Foreseen.empty()
+    view.restore(package, _helper_package("__init__.py"))
+    found = import_origin.find_spec(
+        name,
+        [str(root)],
+        path_finder=lambda fullname, path: view_finder.path_spec(fullname, path, view),
+    )
+    assert found is not None and found.origin == str(package / "__init__.py"), found

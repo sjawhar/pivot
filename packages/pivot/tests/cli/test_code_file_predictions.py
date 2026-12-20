@@ -120,13 +120,12 @@ _RESTORE_SURFACES = ("dry_run", "explain_text", "leave_out")
 # The surfaces each test reads in the normal test job, by the test's node name: of
 # ``agreement._COMMAND_SURFACES``, ``_RESTORE_SURFACES`` or ``_SESSION_SURFACES``
 _PARTS: dict[str, tuple[str, ...]] = {
-    "test_a_code_file_the_start_removes_fails_the_stage_on_every_surface[own-file]": ("leave_out",),
-    "test_a_code_file_the_start_removes_fails_the_stage_on_every_surface[dotdot-after-a-link]": (
-        "status_explain",
+    "test_a_code_file_the_start_removes_fails_the_stage[own-file]": ("leave_out",),
+    "test_a_code_file_the_start_removes_fails_the_stage[dotdot-after-a-link]": ("status_explain",),
+    "test_a_code_file_the_start_removes_fails_the_stage[own-file-then-a-missing-file]": (
+        "explain_text",
     ),
-    "test_a_code_file_the_start_removes_fails_the_stage_on_every_surface"
-    + "[own-file-then-a-missing-file]": ("explain_text",),
-    "test_a_code_file_the_start_leads_to_another_file_runs_the_stage_on_every_surface": (
+    "test_a_code_file_the_start_leads_to_another_file_runs_the_stage": (
         "status",
         "dry_run",
         "dry_run_text",
@@ -134,12 +133,12 @@ _PARTS: dict[str, tuple[str, ...]] = {
     "test_a_code_file_a_link_target_leads_elsewhere_once_the_start_ran_runs_the_stage": (
         "dry_run",
     ),
-    "test_a_code_file_the_start_restores_takes_the_restored_digest_on_every_surface": ("dry_run",),
-    "test_a_code_file_the_run_still_reads_leaves_the_stage_skipped_on_every_surface"
-    + "[users-file]": ("status",),
-    "test_a_code_file_the_run_still_reads_leaves_the_stage_skipped_on_every_surface"
-    + "[dotdot-after-a-users-link]": ("explain_text",),
-    "test_a_code_file_the_run_still_reads_leaves_the_stage_skipped_on_every_surface"
+    "test_a_code_file_the_start_restores_takes_the_restored_digest": ("dry_run",),
+    "test_a_code_file_the_run_still_reads_leaves_the_stage_skipped[users-file]": ("status",),
+    "test_a_code_file_the_run_still_reads_leaves_the_stage_skipped[dotdot-after-a-users-link]": (
+        "explain_text",
+    ),
+    "test_a_code_file_the_run_still_reads_leaves_the_stage_skipped"
     + "[recorded-module-in-the-removed-output]": ("dry_run",),
     "test_a_watch_session_fails_a_stage_whose_code_file_its_start_removes[own-file]": ("dry_run",),
     "test_a_watch_session_fails_a_stage_whose_code_file_its_start_removes"
@@ -302,7 +301,7 @@ async def _session_run(pipeline: PipelineLike, stage: str) -> tuple[StageComplet
         pytest.param(_OWN_THEN_GONE, id="own-file-then-a-missing-file"),
     ],
 )
-def test_a_code_file_the_start_removes_fails_the_stage_on_every_surface(
+def test_a_code_file_the_start_removes_fails_the_stage(
     tmp_path: pathlib.Path,
     projects: helpers.SharedProjects,
     request: pytest.FixtureRequest,
@@ -334,7 +333,7 @@ def _file_keys(root: pathlib.Path) -> list[str]:
     return sorted(key for key in manifest if key.startswith("file:"))
 
 
-def test_a_code_file_the_start_leads_to_another_file_runs_the_stage_on_every_surface(
+def test_a_code_file_the_start_leads_to_another_file_runs_the_stage(
     tmp_path: pathlib.Path, projects: helpers.SharedProjects, request: pytest.FixtureRequest
 ) -> None:
     """q/n's code file data/q/T@x/lnk/../../helper.txt, through the link data/q/T@x/lnk to
@@ -417,7 +416,7 @@ def _restore_predicted(
     return predicted, expected
 
 
-def test_a_code_file_the_start_restores_takes_the_restored_digest_on_every_surface(
+def test_a_code_file_the_start_restores_takes_the_restored_digest(
     tmp_path: pathlib.Path, projects: helpers.SharedProjects, request: pytest.FixtureRequest
 ) -> None:
     """q/n's code file trk/helper.txt lies in trk/, a tracked directory, missing now; q/n's lock
@@ -445,7 +444,7 @@ def test_a_code_file_the_start_restores_takes_the_restored_digest_on_every_surfa
         pytest.param(_RECORDED, id="recorded-module-in-the-removed-output"),
     ],
 )
-def test_a_code_file_the_run_still_reads_leaves_the_stage_skipped_on_every_surface(
+def test_a_code_file_the_run_still_reads_leaves_the_stage_skipped(
     tmp_path: pathlib.Path,
     projects: helpers.SharedProjects,
     request: pytest.FixtureRequest,
@@ -559,14 +558,12 @@ def test_code_file_predictions_parts_cover_every_surface() -> None:
     ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid."""
     tests = {
         "command": (
-            test_a_code_file_the_start_removes_fails_the_stage_on_every_surface,
-            test_a_code_file_the_start_leads_to_another_file_runs_the_stage_on_every_surface,
+            test_a_code_file_the_start_removes_fails_the_stage,
+            test_a_code_file_the_start_leads_to_another_file_runs_the_stage,
             test_a_code_file_a_link_target_leads_elsewhere_once_the_start_ran_runs_the_stage,
-            test_a_code_file_the_run_still_reads_leaves_the_stage_skipped_on_every_surface,
+            test_a_code_file_the_run_still_reads_leaves_the_stage_skipped,
         ),
-        "restore": (
-            test_a_code_file_the_start_restores_takes_the_restored_digest_on_every_surface,
-        ),
+        "restore": (test_a_code_file_the_start_restores_takes_the_restored_digest,),
         "session": (
             test_a_watch_session_fails_a_stage_whose_code_file_its_start_removes,
             test_a_watch_session_decides_a_stage_on_the_code_file_its_start_leaves,

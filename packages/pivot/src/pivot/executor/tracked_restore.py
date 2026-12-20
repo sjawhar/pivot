@@ -19,7 +19,7 @@ import functools
 import logging
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
-from pivot import config, exceptions, types
+from pivot import config, exceptions, types, view_finder
 from pivot.storage import cache, ownership, track, workspace
 
 if TYPE_CHECKING:
@@ -132,7 +132,8 @@ def restore_tracked(
     fails with ``OSError`` give ``Outcome.FAILED``, leaving the path as it is, missing, each with
     a warning naming the path; a refusal (a ``PivotError``, never an ``OSError``) and a corrupt
     listing still raise. Without it, they raise, and the restore replaces such an entry, as in
-    0.10.4.
+    0.10.4. Once the restore wrote, the run's later lookups of modules and memo of disk reads
+    read the disk again (``view_finder.disk_written``).
     """
     if tolerate_missing and _occupied(path):
         return Outcome.FAILED
@@ -173,6 +174,9 @@ def restore_tracked(
             raise
         _warn_failed(path, e)
         return Outcome.FAILED
+    finally:
+        # Also after a failure: the restore may have written before it.
+        view_finder.disk_written()
     return Outcome.RESTORED if restored else Outcome.ABSENT
 
 

@@ -931,20 +931,32 @@ environment and working directory; `loky.backend.popen_loky_posix` imported befo
 the worker's `sys.path`). That interpreter runs what a worker's start runs, `site` with
 `sitecustomize` and the `.pth` files and loky's own imports, so their code runs once more; it
 imports no project module. It reports the module its start already imported or else the spec an
-import would find, on a file descriptor of its own, since startup code may write to stdout
-(`import_origin.report_worker_origins`). The first such interpreter of a session, for one
+import would find, and which of the two it is, on a file descriptor of its own, since startup code
+may write to stdout (`import_origin.report_worker_origins`). Every suspect goes to that
+interpreter, also one a prediction's view places elsewhere than the disk does (a module file a
+restore of the run's earlier writes leaves, or one they remove): the interpreter reads the disk,
+so for such a module the view's place is taken as the worker's, unless the interpreter's start
+imported it, which a worker's start does too, whatever the run's writes leave on its `sys.path`.
+The first such interpreter of a session, for one
 `sys.path` and working directory, also confirms every other held module the prediction places
 elsewhere (`loaded_source._held_suspects`), so one interpreter serves every stage of the session.
 The check refuses the stage only when that interpreter also places the module elsewhere, naming
 both origins, with the stage's other refusals (`fingerprint.refuse`); the remedy is renaming one
 of the modules, or a new process when the program imported its own module of that name. When the
-interpreter cannot run, the prediction decides and the error says so. Predictions and
-confirmations are kept per `sys.path` and working directory until the session ends. A module
-nothing would find, or whose finder raised, is left alone: the worker's import fails loudly. Pivot
-changes nothing in the program's `sys.modules`.
+interpreter cannot run, the prediction decides and the error says so. A prediction is made once
+per fingerprint pass (one `pivot status` walk, one run), and again after a write of the run that
+changes it, and kept with the stage's fingerprint as a workspace read; a confirmation is kept per
+`sys.path`, working directory and the prediction on the disk until the session ends, so a write
+of the run that changes that prediction (its restore of a module file) confirms again. A module
+nothing would find, or whose finder raised, is left alone: the worker's import fails loudly. A
+submodule of a namespace package is predicted in the package's portions, each a directory of its
+name in its parent's directories, never in the import system's own search path for it, which
+looks the parent up in `sys.modules`, where an unimported parent is not. Pivot changes nothing
+in the program's `sys.modules`.
 
-Cost: every by-name module of every stage is predicted once per import session (memoized by
-name, `sys.path` and working directory). On a 1,000-stage project with three by-name modules per
+Cost: every by-name module of every stage is predicted once per fingerprint pass (memoized by
+name in the pass's memo, and asked again after a write of the run). On a 1,000-stage project with
+three by-name modules per
 stage, `pivot status` took 3.0% longer (95% interval 2.5% to 3.6%) and an all-cached `pivot repro`
 1.7% longer than on main; on `fan-1000` (1,000 stages, each reading one library module, `zlib`),
 `pivot status` took 2.3% longer (95% interval 1.6% to 2.7%; 10 paired runs against main
@@ -956,6 +968,44 @@ prediction above), and a hit re-predicts them: a project file that takes over a 
 held (vendoring `helpers.py` where `helpers` was installed) changes no file the walk read and no
 value it re-reads, so without this the cached manifest of the library would answer for the
 project's code.
+
+Every workspace read a stage's fingerprint makes goes through the view of its stage scope
+(`fingerprint.stage_fingerprint_scope`): the disk for the run, or a prediction's view of the run's
+earlier writes (`storage.workspace.Foreseen`). That covers resolving a function's file
+(`_portable_path`), locating a module by name, for a body import and for a worker
+(`view_finder.path_spec`, through `import_origin.find_spec`), the manifest cache's re-checks of
+source digests and of where each by-name module resolves, and the bytes of a source file the
+process did not load (`_source_digest`). Through a prediction's view, a module file or package a
+restore of the run leaves, or a link the restore makes whole, is found, and one a removal deletes
+is not, as the run finds them at the stage's turn. Each such read is kept with its answer in the
+fingerprint's evidence (`SourceEvidence.located`). The registry's memo is reused only where each
+recorded read answers again on the disk (`SourceEvidence.reusable`), so a session's run after its
+own writes does not take a fingerprint its prediction computed before them; a prediction takes
+the memo only where each read answers the same through its view, and computes the fingerprint
+through the view otherwise (`registry.fingerprint_through`). A value computed through a
+prediction's view never reaches the run or another computation: such a stage scope has a pass
+memo of its own, the manifest cache queues no row from it and the function-hash cache no AST-hash
+row, and the registry keeps the disk's fingerprint. Its module lookups leave the import system's
+caches as they found them: a search path entry where the view touches a path the filesystem
+finder tries for the name (a restore that is, holds, or is reached by a link through it, at any
+depth, or a removal of it) is read through the view alone, and any other by the finder
+`sys.path_importer_cache` holds for the entry, or by one the path hooks make, kept nowhere, so no
+finder that met no directory is kept for a directory only the view holds. A namespace package
+the program loaded has, through the view, the portions the run computes again after its writes,
+never read from its `__path__`.
+
+The run, in turn, reads what its own writes leave. After each restore and removal it makes (the
+start's restore of a tracked path, `executor.tracked_restore.restore_tracked`; a stage's restore
+of its outputs, `storage.stage_files.restore_outputs_to_hashes`; a removal,
+`storage.removal.clear_path` and `unlink`) it drops the import system's caches
+(`importlib.invalidate_caches`, `view_finder.disk_written`), so its next lookup finds a module the
+write left as a new process does, and starts a new generation of disk reads: an entry of its pass
+memo made before the write (a path's resolution, a worker's lookup, a source file's digest, a
+memoized value with the reads its computation made) is taken only where each of those reads
+answers as it did (`fingerprint._memo_hit`), and is made again otherwise. So a stage after an
+earlier stage's restore reads that restore, as each prediction reads it through its view, and an
+attempt never pairs a memo's old answer with the new one a read beside it gets, which would make
+the attempt and each of its retries unusable (`fingerprint.until_current`).
 
 Limits of the comparison:
 
@@ -977,9 +1027,12 @@ Limits of the comparison:
   running the same pipeline object again after the program changes `sys.path` checks nothing
   again; a new discovery does.
 - The parent's `PathFinder` keeps a finder per `sys.path` entry (`sys.path_importer_cache`), made
-  for a relative entry in the working directory of its first use. A relative entry with a `chdir`
-  between two stages of one session is predicted for the new working directory, while the
-  program's own imports still search the old one.
+  for a relative entry in the working directory of its first use, and dropped after each write of
+  the run. A relative entry with a `chdir` between two stages of one session is predicted for the
+  new working directory, while the program's own imports still search the old one.
+- A finder of `sys.meta_path` other than `PathFinder` is asked as it is through a prediction's
+  view too: one that reads the disk itself (setuptools' editable finder checks whether its mapped
+  path stands) reads it as it stands before the run's writes.
 
 A worker imports some user modules itself, from their files: a stage's module discovery does not
 send by value (outside the root, or under it in a `src` layout), a module outside the root that

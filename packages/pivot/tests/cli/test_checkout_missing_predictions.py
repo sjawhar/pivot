@@ -21,8 +21,10 @@ The fixed cases run in the normal test job: each tree of ``_TREES`` with one pre
 (``_FULL``, each tree with each prediction), and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1;
 a range that is empty or reaches past the grid fails the run, in its coverage test
 (``test_checkout_missing_fixed_cases_cover_every_tree_and_prediction``). Each case of the other
-tests sets up a tree of its own and runs in the normal test job; the unsearchable-path test runs
-its control on a part of its predictions (``_LOOKUP_PARTS``), its regression row on every one.
+tests sets up a tree of its own and runs in the normal test job; the unsearchable-path test and
+the test of a restored file a removal deletes run a part of their predictions there
+(``_PARTS``), a regression row every one, and every prediction under any seed range that holds
+their case.
 """
 
 from __future__ import annotations
@@ -589,13 +591,26 @@ _FAMILY_SURFACES = {
 """The dry run and `--explain` of `pivot repro`, of `pivot repro --keep-going` and in leave-out
 mode, each with the run it predicts."""
 
-# The predictions each case of the unsearchable-path test compares in the normal test job: the
-# regression row every one, its control a part
-_LOOKUP_PARTS = {
+# The predictions of the run in leave-out mode and of the restoring run that the test of a
+# restored file a removal deletes compares
+_REMOVAL_SURFACES = ("dry_run", "leave_out_explain")
+
+# The predictions each case of the unsearchable-path test, and the one case of the test of a
+# restored file a removal deletes, compare in the normal test job: the regression row every one
+_PARTS = {
     "unsearchable-parent": tuple(_FAMILY_SURFACES),
     "searchable-parent-control": ("keep_going_explain",),
+    "removal": ("dry_run",),
 }
-_LOOKUP_SEEDED = helpers.seeded_cases(list(_LOOKUP_PARTS), [])
+
+# The cases of ``_PARTS`` the range PIVOT_DIFFERENTIAL_SEEDS names, which compare every prediction
+_PARTS_SEEDED = helpers.seeded_cases(list(_PARTS), [])
+
+
+def _part(case: str, every: tuple[str, ...]) -> tuple[str, ...]:
+    """The predictions case ``case`` of ``_PARTS``, whose test can make ``every``, compares:
+    every one where the range ``PIVOT_DIFFERENTIAL_SEEDS`` names takes it, else its part."""
+    return every if case in _PARTS_SEEDED else _PARTS[case]
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root looks up names in a mode-000 directory")
@@ -635,8 +650,7 @@ def test_checkout_missing_refuses_a_tracked_path_it_cannot_look_up_before_any_re
         (),
         functools.partial(_locked_mode, mode),
     )
-    case = request.node.callspec.id
-    chosen = _LOOKUP_PARTS[case] if case not in _LOOKUP_SEEDED else tuple(_FAMILY_SURFACES)
+    chosen = _part(cast("str", request.node.callspec.id), tuple(_FAMILY_SURFACES))
     surfaces = {name: _FAMILY_SURFACES[name] for name in chosen}
     runs = list(dict.fromkeys(surface.run for surface in surfaces.values()))
     (predicting, home), *copies = _shared_projects(
@@ -757,7 +771,7 @@ def test_checkout_missing_predictions_leave_out_a_restored_file_a_removal_of_the
     (tmp_path / "aside").rename(instance)
     (instance / "meta.txt").unlink()
     every = _surfaces("demo/listed")
-    surfaces = {"dry_run": every["dry_run"]}
+    surfaces = {name: every[name] for name in _part("removal", _REMOVAL_SURFACES)}
     copies = {
         run: _project(root.parent, tmp_path / f"run-{index}")
         for index, run in enumerate(dict.fromkeys(surface.run for surface in surfaces.values()))
@@ -1467,8 +1481,10 @@ def test_checkout_missing_fixed_cases_cover_every_tree_and_prediction() -> None:
     """The fixed cases (``_fixed``) are cases of the full grid and hold between them each tree of
     ``_TREES`` and each prediction of ``_surfaces``, which the full grid pairs with each tree;
     the cases this run takes (``_tree_params``) hold each of them; the unsearchable-path test's
-    regression row holds each of its predictions, and its control a part of them; and a set
-    ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid, at least one."""
+    regression row holds each of its predictions, and its control a part of them; the part of the
+    test of a restored file a removal deletes holds the dry run of the restoring run, which its
+    checks read; and a set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid, at least
+    one."""
     fixed = _fixed()
     taken = {
         (param.values[0], surface)
@@ -1481,6 +1497,7 @@ def test_checkout_missing_fixed_cases_cover_every_tree_and_prediction() -> None:
     assert {pair.surface for pair in _FULL} == set(_surfaces("test/read"))
     assert sorted(_covered(_FULL) - _covered(fixed)) == []
     assert [str(pair) for pair in fixed if (pair.tree, pair.surface) not in taken] == []
-    assert _LOOKUP_PARTS["unsearchable-parent"] == tuple(_FAMILY_SURFACES)
-    assert set(_LOOKUP_PARTS["searchable-parent-control"]) <= set(_FAMILY_SURFACES)
+    assert _PARTS["unsearchable-parent"] == tuple(_FAMILY_SURFACES)
+    assert set(_PARTS["searchable-parent-control"]) <= set(_FAMILY_SURFACES)
+    assert "dry_run" in _PARTS["removal"] and set(_PARTS["removal"]) <= set(_REMOVAL_SURFACES)
     assert outside is None, outside

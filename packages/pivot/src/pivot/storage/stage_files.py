@@ -5,7 +5,7 @@ import os
 import pathlib
 from typing import TYPE_CHECKING, Literal, NamedTuple, overload
 
-from pivot import exceptions, metrics, read_warnings, types
+from pivot import exceptions, metrics, read_warnings, types, view_finder
 from pivot import state_dir as state_dir_mod
 from pivot.storage import cache, listing, ownership, track
 from pivot.types import FileHashEntry, HashInfo, LockData, is_dir_hash
@@ -322,7 +322,9 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
     reads a listing the cache lacks from them, checked against its record (``_ListingOnce``). Once
     ``stop`` is set, a restore's wait for an output's restore lock ends with
     ``exceptions.RunStopped``. A listing that cannot be restored from is named once while the
-    file the read took first is unchanged on disk (``_ListingOnce``).
+    file the read took first is unchanged on disk (``_ListingOnce``). After each restore it
+    makes, the run's later lookups of modules and memo of disk reads read the disk again
+    (``view_finder.disk_written``).
     """
     if isinstance(through, cache.ForeseenRestores):
         foreseen: cache.ForeseenRestores | None = through
@@ -383,16 +385,21 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
                 if register is not None:
                     register()
                     register = None
-                if store.restore_from_cache(
-                    ref,
-                    expected_hash,
-                    state_dir=state_dir,
-                    members=members,
-                    recorded=restored,
-                    claims=claims,
-                    stop=stop,
-                    published=published,
-                ):
+                try:
+                    written = store.restore_from_cache(
+                        ref,
+                        expected_hash,
+                        state_dir=state_dir,
+                        members=members,
+                        recorded=restored,
+                        claims=claims,
+                        stop=stop,
+                        published=published,
+                    )
+                finally:
+                    # Also after a failure: the restore may have written before it.
+                    view_finder.disk_written()
+                if written:
                     outputs_restored = True
                     if file_hash_entries is not None:
                         file_hash_entries.extend(cache.deferred_file_hash_entries(restored))

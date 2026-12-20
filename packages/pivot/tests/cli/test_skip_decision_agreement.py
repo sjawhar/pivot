@@ -5,11 +5,11 @@ The tests of ``_FIXED`` run their fixed cases in the normal test job, which betw
 each fault, read site and mode the cases of the full grid (``_FULL``) reach; a fixed case of
 ``_PARTS`` reads a part of the surfaces. Each test of a row of the Design table
 (``_DESIGN_ROWS``) reads every surface in the normal test job, and the fixed cases of the other
-tests read every surface between them. The tests of several rows read the one prediction and run
-of the ``variants`` project (``_Seeds.variants``). ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs, beside
-the fixed cases, cases 0 to N-1 of the full grid on every surface, and
-``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; a range that is empty or reaches past the grid
-fails ``test_skip_decision_fixed_cases_cover_every_fault_site_and_mode``.
+tests read every surface between them. One test holds several rows, a case each, all reading the
+one prediction and run of the ``variants`` project (``_Seeds.variants``).
+``PIVOT_DIFFERENTIAL_SEEDS=N`` runs, beside the fixed cases, cases 0 to N-1 of the full grid on
+every surface, and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; a range that is empty or
+reaches past the grid fails ``test_skip_decision_fixed_cases_cover_every_fault_site_and_mode``.
 """
 
 from __future__ import annotations
@@ -479,6 +479,9 @@ _VARIANT_OUTCOMES = {
     "test/metric@cached": "run",
 }
 
+# The options of each prediction the ``variants`` project records
+_VARIANT_EXTRAS: tuple[tuple[str, ...], ...] = ((), ("--allow-missing",))
+
 
 def _variants_project(base: pathlib.Path) -> dict[str, Any]:
     """The ``variants`` project, built under ``base``: each variant of ``_VARIANT_VALUES``,
@@ -488,11 +491,11 @@ def _variants_project(base: pathlib.Path) -> dict[str, Any]:
     both), that of test/value@lost gone from the disk and the cache, a rerun mark in the lock of
     test/value@rerun, the metric output of test/metric@changed edited by hand and those of
     test/metric@missing and test/metric@cached deleted, where an unrelated tracked file,
-    copy.json, caches the bytes of the last. Its prediction on every surface (``_prediction``),
-    with and without ``--allow-missing``, then its run. Recorded as its root, relative to
-    ``base``, the run key of each stage the first run reported, both predictions
-    (``_prediction_record``), the run (``_ran_record``) and the text of each output of
-    test/value after the run."""
+    copy.json, caches the bytes of the last. Its prediction on every surface (``_prediction``)
+    with the options of each of ``_VARIANT_EXTRAS``, then its run. Recorded as its root, relative
+    to ``base``, the run key of each stage the first run reported, each prediction
+    (``_prediction_record``), by its options joined with spaces, the run (``_ran_record``) and
+    the text of each output of test/value after the run."""
     base.mkdir()
     root = _project(base, "commit")
     path = root / "pipeline.py"
@@ -538,14 +541,15 @@ def _variants_project(base: pathlib.Path) -> dict[str, Any]:
     for output in metrics.values():
         output.unlink()
     _helper_other_bytes(metrics["test/metric@changed"])
-    predicted = _prediction(root)
-    allowed = _prediction(root, extra=("--allow-missing",))
+    predictions = {extra: _prediction(root, extra=extra) for extra in _VARIANT_EXTRAS}
     ran = _run(root)
     return {
         "root": str(root.relative_to(base)),
         "run_keys": run_keys,
-        "predicted": _prediction_record(predicted),
-        "allowed": _prediction_record(allowed),
+        "predictions": {
+            " ".join(extra): _prediction_record(predicted)
+            for extra, predicted in predictions.items()
+        },
         "ran": _ran_record(ran),
         "outputs": {
             stage: (root / f"data/{stage}.txt").read_text()
@@ -557,13 +561,13 @@ def _variants_project(base: pathlib.Path) -> dict[str, Any]:
 
 class _Variants(NamedTuple):
     """The ``variants`` project as ``_variants_project`` recorded it: its root, the run key of
-    each stage its first run reported, its prediction without and with ``--allow-missing``, the
-    run after them, and the text of each output of test/value after that run, by stage."""
+    each stage its first run reported, its prediction with the options of each of
+    ``_VARIANT_EXTRAS``, by those options, the run after them, and the text of each output of
+    test/value after that run, by stage."""
 
     root: pathlib.Path
     run_keys: dict[str, str]
-    predicted: _Predicted
-    allowed: _Predicted
+    predictions: dict[tuple[str, ...], _Predicted]
     ran: _Ran
     outputs: dict[str, str]
 
@@ -688,8 +692,10 @@ class _Seeds:
         return _Variants(
             root,
             record["run_keys"],
-            _recorded_prediction(root, record["predicted"]),
-            _recorded_prediction(root, record["allowed"]),
+            {
+                tuple(options.split()): _recorded_prediction(root, predicted)
+                for options, predicted in record["predictions"].items()
+            },
             _recorded_ran(record["ran"]),
             record["outputs"],
         )
@@ -1181,16 +1187,12 @@ class _Case(NamedTuple):
 _KEEP_GOING = "mode: keep-going"
 _PRODUCER_CANNOT_RUN = "fault: the producer cannot run"
 
-# The test of each row of the Design table: each runs on every surface in the normal test job,
-# with a fixed case outside ``_PARTS`` where it is a test of ``_FIXED``
+# The test of each row of the Design table, one test holding rows 1 to 7 and 15: each runs on
+# every surface in the normal test job, with a fixed case outside ``_PARTS`` where it is a test
+# of ``_FIXED``
 _DESIGN_ROWS = frozenset(
     {
-        "test_a_matching_lock_with_every_output_on_disk_is_skip",
-        "test_an_output_edited_by_hand_or_missing_from_disk_is_restore",
-        "test_an_output_on_neither_disk_nor_cache_is_run",
-        "test_dry_run_allow_missing_with_an_output_on_neither_disk_nor_cache_is_run",
-        "test_a_changed_or_missing_metric_output_is_run",
-        "test_params_a_b_a_is_run_cache_from_the_local_row",
+        "test_a_variant_is_decided_on_every_surface_as_its_run_decides",
         "test_params_a_b_a_with_an_output_the_cache_lacks_is_run",
         "test_a_remote_row_is_run_cache_from_the_remote",
         "test_a_remote_row_without_the_remote_tier_is_run",
@@ -1198,7 +1200,6 @@ _DESIGN_ROWS = frozenset(
         "test_a_remote_row_miss_is_run_and_named_once",
         "test_an_unreachable_remote_is_run_and_named_once",
         "test_force_is_run",
-        "test_a_lock_with_a_rerun_mark_is_run_and_reads_no_row",
         "test_an_incremental_metric_or_unsafe_stage_with_no_matching_lock_reads_no_row",
         "test_a_missing_dependency_is_cannot_run_and_refused_before_any_stage",
         "test_dry_run_allow_missing_decides_a_missing_dependency_as_if_it_were_back",
@@ -1511,13 +1512,6 @@ def _cases(test: str, params: Sequence[ParameterSet]) -> list[ParameterSet]:
         for param in params
         if param.id in named
     ]
-
-
-def test_a_matching_lock_with_every_output_on_disk_is_skip(seeds: _Seeds) -> None:
-    variants = seeds.variants()
-    _outcome(variants.predicted, _VARIANT_OUTCOMES)
-    _reason(variants.predicted, "test/value@skip", "unchanged")
-    assert_agree(variants.predicted, variants.ran)
 
 
 def _helper_other_bytes(output: pathlib.Path) -> None:
@@ -3652,9 +3646,8 @@ def test_verify_allow_missing_passes_outputs_only_on_the_remote(
     assert first["missing_files"] == ["data/p/first.txt"]
 
 
-# The tests below read the ``variants`` project, as the first test of the module does, which
-# builds it: here, at the end, xdist workers reach them once it is built, not while each waits on
-# that build.
+# Last in the module: a worker that reaches a case while another builds the ``variants`` project
+# waits on that build, and here the other workers are mostly still in longer tests.
 
 
 def _explained_status(text: str, stage: str) -> list[str]:
@@ -3667,82 +3660,116 @@ def _explained_status(text: str, stage: str) -> list[str]:
     return re.findall(r"^  Status: (.+)$", body, re.MULTILINE)
 
 
+def _helper_reason_is(reason: str, predicted: _Predicted, variants: _Variants, stage: str) -> None:
+    """Every row of ``predicted`` and `stage_decisions` give ``stage`` ``reason``."""
+    _reason(predicted, stage, reason)
+
+
+def _helper_restored(predicted: _Predicted, variants: _Variants, stage: str) -> None:
+    """``stage`` is restored from the cache: every row says so, the `--explain` text shows it as
+    ``RESTORE``, and the run brings back the bytes of its own first run."""
+    _reason(predicted, stage, "restore outputs from cache")
+    assert variants.outputs[stage] == _VARIANT_VALUES[stage]
+    assert _explained_status(predicted.commands["explain_text"].stderr, stage) == ["RESTORE"]
+
+
+def _helper_outputs_lost(predicted: _Predicted, variants: _Variants, stage: str) -> None:
+    """``stage`` runs for outputs the cache lacks, and `pivot status` names a pull as its
+    recovery."""
+    _reason(predicted, stage, "Outputs missing from cache")
+    assert predicted.rows["status"][stage]["recovery"] == "pull_outputs"
+
+
+def _helper_agrees(predicted: _Predicted, variants: _Variants, stage: str) -> None:
+    """Hold nothing of ``stage`` beyond the outcome and the agreement every case holds."""
+
+
+def _helper_from_the_local_row(predicted: _Predicted, variants: _Variants, stage: str) -> None:
+    """``stage`` is restored from its local row, at the run key of its first run."""
+    _reason(predicted, stage, "local run cache")
+    assert [
+        (row["source"], row["run_key"]) for row in predicted.api_rows if row["stage"] == stage
+    ] == [("local", variants.run_keys[stage])]
+
+
 @pytest.mark.parametrize(
-    "stage",
+    ("stage", "extra", "check"),
     [
-        pytest.param("test/value@edited", id="edited_by_hand"),
-        pytest.param("test/value@missing", id="missing"),
+        pytest.param(
+            "test/value@skip",
+            (),
+            functools.partial(_helper_reason_is, "unchanged"),
+            id="a_matching_lock_with_every_output_on_disk_is_skip",
+        ),
+        pytest.param(
+            "test/value@edited", (), _helper_restored, id="an_output_edited_by_hand_is_restore"
+        ),
+        pytest.param(
+            "test/value@missing", (), _helper_restored, id="an_output_missing_from_disk_is_restore"
+        ),
+        pytest.param(
+            "test/value@lost",
+            (),
+            _helper_outputs_lost,
+            id="an_output_on_neither_disk_nor_cache_is_run",
+        ),
+        pytest.param(
+            "test/value@lost",
+            ("--allow-missing",),
+            _helper_agrees,
+            id="dry_run_allow_missing_with_an_output_on_neither_disk_nor_cache_is_run",
+        ),
+        pytest.param(
+            "test/metric@changed",
+            (),
+            functools.partial(_helper_reason_is, "Metric output changed: test/metric@changed"),
+            id="a_changed_metric_output_is_run",
+        ),
+        pytest.param(
+            "test/metric@missing",
+            (),
+            functools.partial(_helper_reason_is, "Metric output missing: test/metric@missing"),
+            id="a_missing_metric_output_is_run",
+        ),
+        pytest.param(
+            "test/metric@cached",
+            (),
+            functools.partial(_helper_reason_is, "Metric output missing: test/metric@cached"),
+            id="a_deleted_metric_output_is_run_even_when_the_cache_holds_its_bytes",
+        ),
+        pytest.param(
+            "test/value@row",
+            (),
+            _helper_from_the_local_row,
+            id="params_a_b_a_is_run_cache_from_the_local_row",
+        ),
+        pytest.param(
+            "test/value@rerun",
+            (),
+            functools.partial(
+                _helper_reason_is,
+                "Previous run imported modules its fingerprint does not cover: pipeline",
+            ),
+            id="a_lock_with_a_rerun_mark_is_run_and_reads_no_row",
+        ),
     ],
 )
-def test_an_output_edited_by_hand_or_missing_from_disk_is_restore(
-    seeds: _Seeds, stage: str
-) -> None:
-    variants = seeds.variants()
-    _outcome(variants.predicted, _VARIANT_OUTCOMES)
-    _reason(variants.predicted, stage, "restore outputs from cache")
-    assert_agree(variants.predicted, variants.ran)
-    assert variants.outputs[stage] == _VARIANT_VALUES[stage]
-    explained = variants.predicted.commands["explain_text"].stderr
-    assert _explained_status(explained, stage) == ["RESTORE"]
-
-
-def test_an_output_on_neither_disk_nor_cache_is_run(seeds: _Seeds) -> None:
-    variants = seeds.variants()
-    _outcome(variants.predicted, _VARIANT_OUTCOMES)
-    _reason(variants.predicted, "test/value@lost", "Outputs missing from cache")
-    assert variants.predicted.rows["status"]["test/value@lost"]["recovery"] == "pull_outputs"
-    assert_agree(variants.predicted, variants.ran)
-
-
-def test_dry_run_allow_missing_with_an_output_on_neither_disk_nor_cache_is_run(
+def test_a_variant_is_decided_on_every_surface_as_its_run_decides(
     seeds: _Seeds,
+    stage: str,
+    extra: tuple[str, ...],
+    check: Callable[[_Predicted, _Variants, str], None],
 ) -> None:
+    """Rows 1 to 7 and 15 of the Design table, and a metric output deleted while an unrelated
+    tracked file caches its bytes, which cannot make it restorable: each case reads one variant,
+    ``stage``, of the ``variants`` project (``_Seeds.variants``). Every surface of its prediction
+    with the options ``extra`` decides each variant as ``_VARIANT_OUTCOMES`` names and as the run
+    does (``assert_agree``); ``check`` holds what the case asserts of ``stage`` beyond that."""
     variants = seeds.variants()
-    _outcome(variants.allowed, _VARIANT_OUTCOMES)
-    assert_agree(variants.allowed, variants.ran)
-
-
-@pytest.mark.parametrize("damage", ["changed", "missing"])
-def test_a_changed_or_missing_metric_output_is_run(seeds: _Seeds, damage: str) -> None:
-    variants = seeds.variants()
-    stage = f"test/metric@{damage}"
-    _outcome(variants.predicted, _VARIANT_OUTCOMES)
-    _reason(variants.predicted, stage, f"Metric output {damage}: {stage}")
-    assert_agree(variants.predicted, variants.ran)
-
-
-def test_a_deleted_metric_output_is_run_even_when_the_cache_holds_its_bytes(
-    seeds: _Seeds,
-) -> None:
-    """An unrelated tracked file can cache a metric's bytes, but cannot make it restorable."""
-    variants = seeds.variants()
-    _outcome(variants.predicted, _VARIANT_OUTCOMES)
-    _reason(variants.predicted, "test/metric@cached", "Metric output missing: test/metric@cached")
-    assert_agree(variants.predicted, variants.ran)
-
-
-def test_params_a_b_a_is_run_cache_from_the_local_row(seeds: _Seeds) -> None:
-    variants = seeds.variants()
-    stage = "test/value@row"
-    _outcome(variants.predicted, _VARIANT_OUTCOMES)
-    _reason(variants.predicted, stage, "local run cache")
-    assert [
-        (row["source"], row["run_key"])
-        for row in variants.predicted.api_rows
-        if row["stage"] == stage
-    ] == [("local", variants.run_keys[stage])]
-    assert_agree(variants.predicted, variants.ran)
-
-
-def test_a_lock_with_a_rerun_mark_is_run_and_reads_no_row(seeds: _Seeds) -> None:
-    variants = seeds.variants()
-    _outcome(variants.predicted, _VARIANT_OUTCOMES)
-    _reason(
-        variants.predicted,
-        "test/value@rerun",
-        "Previous run imported modules its fingerprint does not cover: pipeline",
-    )
-    assert_agree(variants.predicted, variants.ran)
+    predicted = variants.predictions[extra]
+    _outcome(predicted, _VARIANT_OUTCOMES)
+    check(predicted, variants, stage)
+    assert_agree(predicted, variants.ran)
 
 
 # What a test the normal test job runs whole reaches of what a case of the full grid reaches

@@ -218,6 +218,83 @@ def test_verify_reads_an_output_below_an_instance_the_start_removes_as_missing(
 
 
 # =============================================================================
+# An Output Missing From the Workspace, Its Object in the Cache
+# =============================================================================
+
+_COPY = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def copy(text: str) -> str:
+    return text
+
+
+with Pipeline("p") as pipeline:
+    copy(pipeline.input("in.txt", t=str))
+"""
+"""`p/copy`, which writes its input's text to `data/p/copy.txt`."""
+
+
+@pytest.mark.parametrize(
+    ("removed", "flags", "verified", "outcome"),
+    [
+        pytest.param((), (), (0, ("passed", "")), "skip", id="present"),
+        pytest.param(
+            ("data/p/copy.txt",),
+            (),
+            (1, ("failed", "Missing files: data/p/copy.txt")),
+            "restore",
+            id="missing",
+        ),
+        pytest.param(
+            (), ("--allow-missing",), (0, ("passed", "")), "skip", id="present-allow-missing"
+        ),
+        pytest.param(
+            ("data/p/copy.txt",),
+            ("--allow-missing",),
+            (0, ("passed", "")),
+            "restore",
+            id="missing-allow-missing",
+        ),
+    ],
+)
+def test_verify_reads_an_output_missing_from_the_workspace_whose_object_the_cache_holds(  # noqa: PLR0913 - the case beside its expected results
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+    removed: tuple[str, ...],
+    flags: tuple[str, ...],
+    verified: tuple[int, tuple[str, str]],
+    outcome: str,
+) -> None:
+    """`p/copy` ran, so its lock matches and the cache holds its output's object. With that
+    output removed from the workspace (``removed``), the walk restores `p/copy` from the cache,
+    and `pivot verify` fails it for the missing file, as it fails a stage whose output a restore
+    must bring back; with `--allow-missing`, which asks only that each object be in the cache or
+    on the remote (here one that holds nothing), verify passes it on the cache's copy. With the
+    output in place the walk skips `p/copy`, and verify passes it with or without the flag."""
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "data" / "raw").mkdir(parents=True)
+        (root / "data" / "raw" / "in.txt").write_text("text\n")
+        (root / "pipeline.py").write_text(_COPY)
+        seeded = runner.invoke(cli.cli, ["repro"])
+        assert seeded.exit_code == 0, seeded.output
+        for path in removed:
+            (root / path).unlink()
+
+        dry = json.loads(runner.invoke(cli.cli, ["repro", *flags, "--dry-run", "--json"]).stdout)
+        test_verify._setup_mock_remote(mocker, files_exist_on_remote=False)
+        result = runner.invoke(cli.cli, ["verify", *flags, "--json"])
+
+    exit_code, row = verified
+    assert {
+        "verify": (result.exit_code, test_verify._verified_stages(result.stdout)),
+        "dry run": dry["stages"]["p/copy"]["outcome"],
+    } == {"verify": (exit_code, {"p/copy": row}), "dry run": outcome}, result.output
+
+
+# =============================================================================
 # A Tracked Directory's Listing, as the Run's Start Reads It
 # =============================================================================
 

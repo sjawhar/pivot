@@ -116,33 +116,41 @@ def _fingerprint(
     otherwise through ``view``). A watch or serve session's run, whose start cached the
     fingerprint before those writes, takes it so as a one-shot run computes it at the stage's
     turn."""
+    hashed = info["hashed_code_files"] if "hashed_code_files" in info else {}
+    if view is workspace.DISK:
+        cached = pipeline.ensure_fingerprint(info["name"])
+        if code_files.current(info, project_root, view, code_files.Cached(cached, hashed)):
+            return _registered(info, cached)
+        return _computed(*registry.refresh_fingerprint(pipeline.get_stage(info["name"])))
     with fingerprint.failed_attempt_located() as failed:
         try:
             cached = pipeline.ensure_fingerprint(info["name"])
         except exceptions.PivotError:
-            if view is workspace.DISK or (
-                not info["no_fingerprint"] and fingerprint.located_hold(failed, view)
-            ):
+            if not info["no_fingerprint"] and fingerprint.located_hold(failed, view):
                 raise
         else:
-            hashed = info["hashed_code_files"] if "hashed_code_files" in info else {}
             if code_files.current(info, project_root, view, code_files.Cached(cached, hashed)) and (
-                view is workspace.DISK
-                or "source_evidence" not in info
-                or info["source_evidence"].holds_through(view)
+                "source_evidence" not in info or info["source_evidence"].holds_through(view)
             ):
-                return _Fingerprint(
-                    cached,
-                    info["unsafe_fingerprint"],
-                    info["read_submodules"] if "read_submodules" in info else (),
-                    info["source_evidence"].records if "source_evidence" in info else None,
-                )
-            if view is workspace.DISK:
-                computed, evidence = registry.refresh_fingerprint(pipeline.get_stage(info["name"]))
-                return _Fingerprint(
-                    computed.manifest, computed.unsafe, computed.read_submodules, evidence.records
-                )
-    computed, evidence = registry.fingerprint_through(info, view)
+                return _registered(info, cached)
+    return _computed(*registry.fingerprint_through(info, view))
+
+
+def _registered(info: registry.RegistryStageInfo, cached: dict[str, str]) -> _Fingerprint:
+    """The registry's fingerprint ``cached`` of the stage ``info`` registers, with what the
+    registry keeps beside it."""
+    return _Fingerprint(
+        cached,
+        info["unsafe_fingerprint"],
+        info["read_submodules"] if "read_submodules" in info else (),
+        info["source_evidence"].records if "source_evidence" in info else None,
+    )
+
+
+def _computed(
+    computed: registry.ComputedFingerprint, evidence: fingerprint.SourceEvidence
+) -> _Fingerprint:
+    """A fingerprint computed now, with the source evidence it was computed from."""
     return _Fingerprint(
         computed.manifest, computed.unsafe, computed.read_submodules, evidence.records
     )

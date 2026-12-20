@@ -89,6 +89,7 @@ from pivot import (
     source_provenance,
     source_retirement,
     source_types,
+    view_finder,
 )
 from pivot.storage import workspace
 
@@ -272,12 +273,14 @@ def _authority(
 
 # The unreadable modules whose reason this process has logged (`check_stage`).
 _warned = set[str]()
-# What a new interpreter started as a worker starts reported for each module name (`_confirm`),
-# by name, the worker's `sys.path`, the working directory and where this process predicts on the
-# disk that a worker would import it, so a write that changes that prediction (the run's restore
-# of a module file) confirms again; `prune` forgets them.
+# What a new interpreter started as a worker starts reported for each module name (`_confirm`):
+# its origin and whether that interpreter's startup imported it; by name, the worker's
+# `sys.path`, the working directory and where this process predicts on the disk that a worker
+# would import it, so a write that changes that prediction (the run's restore of a module file)
+# confirms again; `prune` forgets them.
 _confirmed = dict[
-    tuple[str, tuple[str, ...], str, import_origin.Origin | None], import_origin.Origin | None
+    tuple[str, tuple[str, ...], str, import_origin.Origin | None],
+    tuple[import_origin.Origin | None, bool],
 ]()
 # The `sys.path` and working directory for which this session already confirmed every suspected
 # module the program held (`_held_suspects`); `prune` forgets them.
@@ -1408,10 +1411,11 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
     more. The program's `__main__` is never compared: a worker gets its functions by value.
 
     The prediction looks where the stage being fingerprinted reads the workspace
-    (`fingerprint.scope_view`). A prediction's view that places a module elsewhere than the disk
-    does (a module file a restore of the run's earlier writes leaves, or one they remove) is
-    taken as the worker's answer for it: the confirming interpreter reads the disk, which the
-    run's writes have not changed yet.
+    (`fingerprint.scope_view`). Every suspect goes to the confirming interpreter, which reads the
+    disk. Where a prediction's view places a module elsewhere than the disk does (a module file
+    a restore of the run's earlier writes leaves, or one they remove), the view's place is taken
+    as the worker's answer, unless that interpreter's startup imported the module: a worker's
+    startup imports it too, whatever the run's writes leave on its `sys.path`.
     """
     held_modules = _held
     by_value = cloudpickle.list_registry_pickle_by_value()
@@ -1426,22 +1430,21 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
         for name in suspects
         if (predicted := worker_origin(name)) != _disk_origin(name)
     }
-    to_confirm = [name for name in suspects if name not in foreseen]
+    to_confirm = list(suspects)
     session_key = (tuple(sys.path), os.getcwd())
-    if to_confirm and session_key not in _confirmed_held:
+    if session_key not in _confirmed_held:
         _confirmed_held.add(session_key)
         to_confirm = sorted({*_held_suspects(held_modules, by_value), *to_confirm})
-    confirmed, failure = _confirm(to_confirm) if to_confirm else ({}, None)
+    started = set[str]()
+    confirmed, failure = _confirm(to_confirm, started=started)
     problems = list[str]()
     for name, held in suspects.items():
-        if name in foreseen:
-            worker = foreseen[name]
-        elif failure is None:
-            worker = confirmed[name]
+        if failure is not None:
+            worker = worker_origin(name)
+        else:
+            worker = foreseen[name] if name in foreseen.keys() - started else confirmed[name]
             if worker is None or worker[0] == "unknown" or worker == held:
                 continue
-        else:
-            worker = worker_origin(name)
         assert worker is not None
         problems.append(
             f"module '{name}' is {import_origin.describe(held)} in this process, but a worker "
@@ -1544,10 +1547,8 @@ def worker_spec(name: str) -> WorkerSpec:
     """What a worker would import for module `name` and from which file, predicted in this
     process without importing it, where the stage being fingerprinted reads the workspace
     (`find_worker_spec` through `fingerprint.scope_view`), found once per fingerprint pass and
-    recorded as a workspace read of the fingerprint (`fingerprint.located_worker_spec`). A worker
-    started earlier from a warm pool keeps the `sys.path` and working directory it started
-    with."""
-    return fingerprint.located_worker_spec(name)
+    recorded as a workspace read of the fingerprint (`fingerprint.located`)."""
+    return cast("WorkerSpec", fingerprint.located(("worker", name)))
 
 
 def _disk_origin(name: str) -> import_origin.Origin | None:
@@ -1558,11 +1559,11 @@ def _disk_origin(name: str) -> import_origin.Origin | None:
 def find_worker_spec(name: str, view: state_dir_mod.View) -> WorkerSpec:
     """What a worker would import for module `name` and from which file, predicted in this
     process without importing it (`import_origin.find_spec` on `worker_path()`), its
-    filesystem finder reading the workspace where `view` reads it (`fingerprint.path_spec`), and
+    filesystem finder reading the workspace where `view` reads it (`view_finder.path_spec`), and
     a file's origin resolved there (`View.resolve`)."""
     try:
         spec = import_origin.find_spec(
-            name, worker_path(), path_finder=functools.partial(fingerprint.path_spec, view=view)
+            name, worker_path(), path_finder=functools.partial(view_finder.path_spec, view=view)
         )
     except Exception as exc:  # noqa: BLE001 - a finder's error leaves the origin unknown
         depth_bound.reached_if(exc)
@@ -1593,56 +1594,61 @@ _CONFIRM_TIMEOUT_S = 120
 
 
 def _confirm(
-    names: list[str],
+    names: list[str], *, started: set[str] | None = None
 ) -> tuple[dict[str, import_origin.Origin | None], str | None]:
     """What an interpreter started as a worker starts reports for each of `names`
     (`import_origin.report_worker_origins`), and None; or no results and why it could not run.
+    `started`, when given, receives each name whose module that interpreter's startup imported.
     A report is kept with where this process predicts on the disk that a worker would import the
     module (`_disk_origin`), and asked again once that prediction changes."""
     path = worker_path()
     cwd = os.getcwd()
-    results = dict[str, import_origin.Origin | None]()
+    reports = dict[str, tuple[import_origin.Origin | None, bool]]()
     keys = {name: (name, tuple(path), cwd, _disk_origin(name)) for name in names}
     missing = list[str]()
     for name in names:
         if keys[name] in _confirmed:
-            results[name] = _confirmed[keys[name]]
+            reports[name] = _confirmed[keys[name]]
         else:
             missing.append(name)
-    if not missing:
-        return results, None
-    payload = "\0".join([str(len(missing)), *missing, *path])
-    with tempfile.TemporaryFile() as report:
+    if missing:
+        payload = "\0".join([str(len(missing)), *missing, *path])
+        with tempfile.TemporaryFile() as report:
+            try:
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        _CONFIRM_PROGRAM,
+                        import_origin.__file__,
+                        str(report.fileno()),
+                    ],
+                    input=os.fsencode(payload),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    pass_fds=(report.fileno(),),
+                    timeout=_CONFIRM_TIMEOUT_S,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return {}, f"{type(exc).__name__}: {exc}"
+            if proc.returncode != 0:
+                lines = proc.stderr.decode(errors="replace").strip().splitlines()
+                return {}, f"exit {proc.returncode}: {lines[-1] if lines else 'no output'}"
+            report.seek(0)
+            text = report.read()
         try:
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    "-c",
-                    _CONFIRM_PROGRAM,
-                    import_origin.__file__,
-                    str(report.fileno()),
-                ],
-                input=os.fsencode(payload),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                pass_fds=(report.fileno(),),
-                timeout=_CONFIRM_TIMEOUT_S,
-                check=False,
+            reported = cast(
+                "dict[str, tuple[import_origin.Origin | None, bool]]",
+                ast.literal_eval(text.decode()),
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            return {}, f"{type(exc).__name__}: {exc}"
-        if proc.returncode != 0:
-            lines = proc.stderr.decode(errors="replace").strip().splitlines()
-            return {}, f"exit {proc.returncode}: {lines[-1] if lines else 'no output'}"
-        report.seek(0)
-        text = report.read()
-    try:
-        reported = cast("dict[str, import_origin.Origin | None]", ast.literal_eval(text.decode()))
-    except (ValueError, SyntaxError, UnicodeDecodeError) as exc:
-        return {}, f"unreadable report: {exc}"
-    for name in missing:
-        results[name] = _confirmed[keys[name]] = reported.get(name)
-    return results, None
+        except (ValueError, SyntaxError, UnicodeDecodeError) as exc:
+            return {}, f"unreadable report: {exc}"
+        for name in missing:
+            reports[name] = _confirmed[keys[name]] = reported.get(name, (None, False))
+    if started is not None:
+        started.update(name for name, (_origin, at_start) in reports.items() if at_start)
+    return {name: origin for name, (origin, _at_start) in reports.items()}, None
 
 
 def _warn_unreadable(name: str, reason: str | None) -> None:
