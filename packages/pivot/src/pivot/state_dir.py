@@ -1230,6 +1230,11 @@ def resolver(view: View) -> Callable[[str], str]:
     return lambda path: str(view.resolve(pathlib.Path(path)))
 
 
+def written(view: View, path: pathlib.Path) -> bool:
+    """Whether the run's earlier writes restore or remove what a read of `path` reaches."""
+    return view.removed(path) or view.restored(path) is not None
+
+
 def make_problem(state_dir: pathlib.Path, view: View) -> OSError | None:
     """The error ``make_state_dir`` meets making ``state_dir``, as reads through ``view`` tell,
     or None: the one ``made_dirs_problem`` gives, but an entry standing at ``state_dir`` or at a

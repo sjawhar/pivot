@@ -87,7 +87,6 @@ from pivot.remote import sync as transfer
 from pivot.storage import cache, lock, naming
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
-from pivot.storage import workspace as workspace_mod
 from pivot.types import DeferredWrites, OnError, StageStatus
 from tests import helpers
 from tests.engine import test_start_writes_agree as start_faults
@@ -639,8 +638,7 @@ def _helper_settle_all(
                     info,
                     overrides=started.overrides,
                     project_root=root,
-                    view=workspace_mod.DISK,
-                    published=None,
+                    foresee=None,
                     stop=stop,
                 ),
                 run_id="the-run",

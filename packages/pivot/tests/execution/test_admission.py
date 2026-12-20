@@ -1,5 +1,7 @@
 """`admission`: the check before a run starts its child processes, with real probe interpreters."""
 
+import errno
+import functools
 import importlib
 import importlib.machinery
 import importlib.util
@@ -20,12 +22,20 @@ import types
 import uuid
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, cast, final
+from typing import TYPE_CHECKING, Any, NamedTuple, cast, final
 
 import pytest
 from packaging import specifiers, version
 
-from pivot import discovery, exceptions, loaded_source, loaders
+from pivot import (
+    discovery,
+    exceptions,
+    fingerprint,
+    loaded_source,
+    loaders,
+    restored_load,
+    state_dir,
+)
 from pivot import types as pivot_types
 from pivot.cli import _run_common
 from pivot.executor import admission
@@ -6282,10 +6292,12 @@ def test_an_extension_module_setuptools_maps_runs_from_a_private_copy(
     assert _probe_reason(spy) is None, _probe_reason(spy)
     _assert_hidden_details(str(caught.value), [item])
     context = cast("admission._ProbeContext", spy.call_args.args[4])
-    assert context.mapped == (("_xxhash", str(restored)),)
-    copy = context.payloads[str(restored)]
+    copy = restored_load._record(context.records[str(restored)])[1]
     assert copy.startswith("e") and not os.path.lexists(copy[1:])
-    assert not pathlib.Path(copy[1:]).is_relative_to(tmp_path)
+    if hasattr(os, "memfd_create"):
+        assert copy[1:].startswith("/proc/self/fd/")
+    else:
+        assert not pathlib.Path(copy[1:]).is_relative_to(tmp_path)
 
     with pytest.raises(exceptions.HiddenDependencyError) as on_disk:
         admission.refuse_hidden_dependencies(root, modules, executor_core.POOL_CHILDREN)
@@ -6294,3 +6306,293 @@ def test_an_extension_module_setuptools_maps_runs_from_a_private_copy(
     assert reason is not None and "_xxhash" in reason, reason
     _assert_hidden_details(str(on_disk.value), [item], reason)
     assert not os.path.lexists(restored)
+
+
+def _restore_probe_source(
+    foresee: lock.ForeseenStores, path: pathlib.Path, source: str, key: str
+) -> None:
+    assert foresee.published.cache_dir is not None
+    held = cache.get_cache_path(foresee.published.cache_dir, key)
+    held.parent.mkdir(parents=True, exist_ok=True)
+    held.write_text(source)
+    foresee.view.restore(
+        path,
+        restore_record.Restored(
+            pivot_types.FileHash(hash=key, isexec=False), None, size=held.stat().st_size
+        ),
+    )
+
+
+_ONLY_LOADER_CHILD = {
+    "worker": admission.ChildModules(
+        start=(), other=(), environment=admission.ChildEnvironment.PYTHON, loaders=True
+    )
+}
+
+
+@pytest.mark.parametrize("written", ["restored", "kept"])
+def test_a_namespace_portion_replaces_a_removed_module_in_the_probe(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    written: str,
+) -> None:
+    root = _hidden_project(tmp_path, monkeypatch, {"colorsys.py": ""})
+    library = tmp_path / "library"
+    library.mkdir()
+    (library / "portion_user.py").write_text("import gen.values\n")
+    monkeypatch.syspath_prepend(str(library))
+    view = workspace.Foreseen.empty()
+    foresee = lock.ForeseenStores(cache.Published(tmp_path / "cache"), view)
+    source = "import colorsys\n"
+    generated = root / "gen" / "values.py"
+    if written == "restored":
+        (root / "gen.py").write_text("VALUE = 'before the restore'\n")
+        view.remove([root / "gen.py"])
+        _restore_probe_source(foresee, generated, source, "1234567890abcdef")
+    else:
+        generated.parent.mkdir()
+        generated.write_text(source)
+
+    with pytest.raises(exceptions.HiddenDependencyError) as predicted:
+        admission.refuse_hidden_dependencies(root, ("portion_user",), _ONLY_LOADER_CHILD, foresee)
+
+    if written == "restored":
+        (root / "gen.py").unlink()
+        generated.parent.mkdir()
+        generated.write_text(source)
+    with pytest.raises(exceptions.HiddenDependencyError) as ran:
+        admission.refuse_hidden_dependencies(root, ("portion_user",), _ONLY_LOADER_CHILD)
+    item = f"colorsys.py would replace module 'colorsys' ({_hidden_description('colorsys')})"
+    _assert_hidden_details(str(ran.value), [item])
+    assert str(predicted.value) == str(ran.value)
+
+
+def _scandir_with_unreadable_directory(
+    original: Callable[..., Any], blocked: pathlib.Path, path: Any = "."
+) -> Any:
+    if os.fspath(path) == str(blocked):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(blocked))
+    return original(path)
+
+
+@pytest.mark.parametrize("access", ["unreadable", "readable"])
+def test_an_unreadable_package_directory_does_not_cancel_the_probe(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    access: str,
+) -> None:
+    root = _hidden_project(
+        tmp_path,
+        monkeypatch,
+        {"colorsys.py": "", "pkgc/__init__.py": "", "pkgc/sub.py": "VALUE = 0\n"},
+    )
+    secret = root / "pkgc" / "secret"
+    secret.mkdir()
+    library = tmp_path / "library"
+    library.mkdir()
+    (library / "package_user.py").write_text("import pkgc.sub\nimport colorsys\n")
+    monkeypatch.syspath_prepend(str(library))
+    view = workspace.Foreseen.empty()
+    foresee = lock.ForeseenStores(cache.Published(tmp_path / "cache"), view)
+    _restore_probe_source(foresee, root / "pkgc" / "sub.py", "VALUE = 1\n", "1234567890abcdef")
+
+    with monkeypatch.context() as reads:
+        if access == "unreadable":
+            reads.setattr(
+                os,
+                "scandir",
+                functools.partial(_scandir_with_unreadable_directory, os.scandir, secret),
+            )
+        with pytest.raises(exceptions.HiddenDependencyError) as predicted:
+            admission.refuse_hidden_dependencies(
+                root, ("package_user",), _ONLY_LOADER_CHILD, foresee
+            )
+
+    (root / "pkgc" / "sub.py").write_text("VALUE = 1\n")
+    with pytest.raises(exceptions.HiddenDependencyError) as ran:
+        admission.refuse_hidden_dependencies(root, ("package_user",), _ONLY_LOADER_CHILD)
+    item = f"colorsys.py would replace module 'colorsys' ({_hidden_description('colorsys')})"
+    _assert_hidden_details(str(ran.value), [item])
+    assert str(predicted.value) == str(ran.value)
+
+
+def _exists_with_unreadable_name(
+    original: Callable[..., bool],
+    blocked: pathlib.Path,
+    view: state_dir.View,
+    path: pathlib.Path,
+) -> bool:
+    if path.is_relative_to(blocked):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+    return original(view, path)
+
+
+@pytest.mark.parametrize("access", ["unreadable", "readable"])
+def test_an_unreadable_editable_name_does_not_cancel_other_probe_imports(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    access: str,
+) -> None:
+    root = _hidden_project(tmp_path, monkeypatch, {"colorsys.py": ""})
+    inaccessible = tmp_path / "secret" / "unused"
+    editable_finders.install_setuptools(
+        monkeypatch, "unreadable", {"unused_mapped_module": str(inaccessible)}
+    )
+    if access == "unreadable":
+        monkeypatch.setattr(
+            state_dir,
+            "exists",
+            functools.partial(_exists_with_unreadable_name, state_dir.exists, inaccessible),
+        )
+    with pytest.raises(exceptions.HiddenDependencyError) as predicted:
+        admission.refuse_hidden_dependencies(
+            root,
+            ("colorsys",),
+            _ONLY_LOADER_CHILD,
+            lock.ForeseenStores.apart(None, view=workspace.Foreseen.empty()),
+        )
+    with pytest.raises(exceptions.HiddenDependencyError) as ran:
+        admission.refuse_hidden_dependencies(root, ("colorsys",), _ONLY_LOADER_CHILD)
+    item = f"colorsys.py would replace module 'colorsys' ({_hidden_description('colorsys')})"
+    _assert_hidden_details(str(ran.value), [item])
+    assert str(predicted.value) == str(ran.value)
+
+
+class _MonitoringCase(NamedTuple):
+    parts: frozenset[str]
+    held: int
+    alias: bool
+    imports: bool
+
+
+# MON5C: five ids held with a candidate the attribution must watch; MON6A: six held with only an
+# alias, which needs no attribution; MON6C: six held with a candidate, which the run and the
+# prediction both refuse. Each `0` row is its control, whose generated module imports nothing
+# hidden.
+_MONITORING_CASES = {
+    "MON5C": _MonitoringCase(frozenset({"five", "candidate", "imported"}), 5, False, True),
+    "MON5C0": _MonitoringCase(frozenset({"five", "candidate", "unused"}), 5, False, False),
+    "MON6A": _MonitoringCase(frozenset({"six", "alias", "imported"}), 6, True, True),
+    "MON6A0": _MonitoringCase(frozenset({"six", "alias", "unused"}), 6, True, False),
+    "MON6C": _MonitoringCase(frozenset({"six", "candidate", "unused"}), 6, False, False),
+}
+
+
+def test_monitoring_rows_cover_each_resource_boundary_and_its_control() -> None:
+    parts = {part for row in _MONITORING_CASES.values() for part in row.parts}
+    assert parts == {"five", "six", "candidate", "alias", "unused", "imported"}
+    assert {(row.held, row.alias) for row in _MONITORING_CASES.values()} == {
+        (5, False),
+        (6, True),
+        (6, False),
+    }
+    assert {(row.held, row.alias) for row in _MONITORING_CASES.values() if not row.imports} >= {
+        (row.held, row.alias) for row in _MONITORING_CASES.values() if row.imports
+    }
+
+
+@pytest.mark.parametrize("case", _MONITORING_CASES.values(), ids=_MONITORING_CASES)
+def test_the_prediction_uses_no_more_monitoring_tools_than_the_runs_probe(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, case: _MonitoringCase
+) -> None:
+    root = _hidden_project(tmp_path, monkeypatch, {"colorsys.py": ""})
+    if case.alias:
+        candidate = root / "colorsys.py"
+        candidate.unlink()
+        candidate.symlink_to(_hidden_description("colorsys"))
+    library = tmp_path / "library"
+    library.mkdir()
+    (library / "monitoring_user.py").write_text("import generated_monitoring\n")
+    monkeypatch.syspath_prepend(str(library))
+    monkeypatch.setattr(
+        admission,
+        "_CHILD_PROBE_PROGRAM",
+        "import sys\n"
+        + f"for held_id in range({case.held}):\n"
+        + "    sys.monitoring.use_tool_id(held_id, 'already held')\n"
+        + admission._CHILD_PROBE_PROGRAM,
+    )
+    source = "import colorsys\n" if case.imports else "VALUE = 1\n"
+    generated = root / "generated_monitoring.py"
+    stores = lock.ForeseenStores.apart(tmp_path / "cache", view=workspace.Foreseen.empty())
+    _restore_probe_source(stores, generated, source, "1234567890abcdef")
+    messages = list[str | None]()
+    for foresee in (stores, None):
+        if foresee is None:
+            generated.write_text(source)
+        try:
+            admission.refuse_hidden_dependencies(
+                root, ("monitoring_user",), _ONLY_LOADER_CHILD, foresee
+            )
+        except exceptions.HiddenDependencyError as error:
+            messages.append(str(error))
+        else:
+            messages.append(None)
+
+    assert messages[0] == messages[1]
+    if case.held == 6 and not case.alias:
+        assert messages[0] is not None
+        assert (
+            "every sys.monitoring tool id is in use, so no loading entry is observed"
+            in (messages[0])
+        )
+    elif case.imports and not case.alias:
+        assert messages[0] is not None and "could not start an interpreter" not in messages[0]
+    else:
+        assert messages == [None, None]
+
+
+# MON6R: with six ids held the confirmation fails on both sides, and the fallback lookup reads the
+# restored module through the prediction's view; MON6R0 is its control with the file kept on disk.
+@pytest.mark.parametrize("written", ["restored", "kept"], ids=["MON6R", "MON6R0"])
+def test_a_confirmation_without_a_free_tool_falls_back_through_the_same_workspace_view(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: "MockerFixture",
+    written: str,
+) -> None:
+    library = tmp_path / "library"
+    library.mkdir()
+    held_path = tmp_path / "program" / "monitoring_confirm.py"
+    held_path.parent.mkdir()
+    held_path.write_text("VALUE = 1\n")
+    spec = importlib.util.spec_from_file_location("monitoring_confirm", held_path)
+    assert spec is not None and spec.loader is not None
+    held = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(held)
+    monkeypatch.setitem(sys.modules, "monitoring_confirm", held)
+    monkeypatch.setattr(loaded_source, "_held", {"monitoring_confirm": held})
+    monkeypatch.setattr(loaded_source, "_confirmed", {})
+    monkeypatch.setattr(loaded_source, "_confirmed_held", set[tuple[tuple[str, ...], str]]())
+    monkeypatch.setattr(loaded_source, "worker_path", lambda: [str(library)])
+    monkeypatch.setattr(
+        loaded_source,
+        "_CONFIRM_PROGRAM",
+        "import sys\n"
+        + "for held_id in range(6):\n"
+        + "    sys.monitoring.use_tool_id(held_id, 'already held')\n"
+        + loaded_source._CONFIRM_PROGRAM,
+    )
+    target = library / "monitoring_confirm.py"
+    stores = lock.ForeseenStores.apart(tmp_path / "cache", view=workspace.Foreseen.empty())
+    if written == "restored":
+        _restore_probe_source(stores, target, "VALUE = 2\n", "1234567890abcdef")
+    else:
+        target.write_text("VALUE = 2\n")
+    confirm = mocker.spy(loaded_source, "_confirm")
+    messages = list[str]()
+    for foresee in (stores, None):
+        if foresee is None and written == "restored":
+            target.write_text("VALUE = 2\n")
+        with (
+            pytest.raises(exceptions.StageDefinitionError) as caught,
+            fingerprint.stage_fingerprint_scope("p/s", foresee),
+        ):
+            loaded_source.check_worker_imports({"byname:monitoring_confirm": ""}, ())
+        messages.append(str(caught.value))
+        assert confirm.spy_return is not None
+        assert "every sys.monitoring tool id" in confirm.spy_return[1]
+
+    assert confirm.call_count == 2
+    assert messages[0] == messages[1]
+    assert str(target) in messages[0]

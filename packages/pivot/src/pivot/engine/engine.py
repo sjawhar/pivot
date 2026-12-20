@@ -76,7 +76,7 @@ from pivot.engine.types import (
 from pivot.executor import core as executor_core
 from pivot.executor import settle, worker
 from pivot.remote import protocol, run_cache
-from pivot.storage import artifact_lock, cache, lock, workspace
+from pivot.storage import artifact_lock, cache, lock, run_writes, workspace
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import (
@@ -3012,8 +3012,7 @@ class Engine:
                         stage_info,
                         overrides=scope.overrides,
                         project_root=scope.project_root,
-                        view=workspace.DISK,
-                        published=None,
+                        foresee=None,
                         stop=self._settle_stop,
                     ),
                     run_id=scope.run_id,
@@ -3355,6 +3354,9 @@ class Engine:
         pending = self._futures.pop(future)
         stage_name = pending.stage_name
         start_time = scope.start_times.get(stage_name, time.perf_counter())
+        # Workers write in another process, including partial outputs on failure; their notes
+        # cannot invalidate this coordinator's fingerprint memo before dependents settle.
+        run_writes.disk_written()
         try:
             result = future.result()
         except Exception as e:

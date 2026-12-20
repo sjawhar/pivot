@@ -19,7 +19,7 @@ import shutil
 import sys
 import threading
 import time
-from typing import TYPE_CHECKING, Annotated, NamedTuple, cast, final, override
+from typing import TYPE_CHECKING, Annotated, Any, NamedTuple, cast, final, override
 from unittest.mock import MagicMock
 
 import anyio
@@ -37,6 +37,7 @@ from pivot import (
     decision_inputs,
     discovery,
     exceptions,
+    fingerprint,
     loaders,
     parameters,
     project,
@@ -68,7 +69,7 @@ from pivot.engine.types import (
 from pivot.engine.worker_pool import WorkerPool
 from pivot.executor import admission, settle, worker
 from pivot.executor import core as executor_core
-from pivot.storage import artifact_lock, cache, listing, lock, stage_files, workspace
+from pivot.storage import artifact_lock, cache, listing, lock, run_writes, stage_files, workspace
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import LockData, OnError, StageStatus
@@ -6348,3 +6349,182 @@ async def test_reload_propagates_unexpected_config_loader_failure(
         assert engine._require_pipeline() is pipeline, "the reload replaced the pipeline"
         assert engine.pipeline_error is None, "the reload was rejected"
     assert config.get_merged_config() is previous_config, "the merged config changed"
+
+
+# p/a writes FILE into its directory output data/p/a, which p/b reads, so the DAG orders p/b after
+# it. p/b drops its worker's import caches first: a worker that met data/p/a missing still finds
+# what p/a wrote.
+_WRITTEN_MODULE_PIPELINE = """\
+import importlib
+from typing import Annotated
+
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def a() -> Annotated[dict[str, str], directory]:
+A_LOOKUP    return {"FILE": "VALUE = 1\\n"}
+
+
+@stage
+def b(files: dict[str, str]) -> str:
+    importlib.invalidate_caches()
+    import B_MODULE
+
+    return str(len(files)) + B_MODULE.__name__
+
+
+with Pipeline("p") as pipeline:
+    b(a())
+"""
+_WRITTEN_MODULE_REFUSAL = (
+    "imports user module 'vrgen_mod' in its body, but pipeline discovery did not load it"
+)
+
+
+class _WrittenModuleRow(NamedTuple):
+    lookup: str
+    """The module p/a's body looks up before it returns, or none."""
+    module: str
+    """The module p/b's body imports."""
+    file: str
+    """The file p/a writes into data/p/a."""
+    on_path: bool
+    """data/p/a is on every command's PYTHONPATH; else a root link vrgen_mod names it."""
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        pytest.param(_WrittenModuleRow("", "vrgen_mod", "vrgen_mod.py", True), id="WM1"),
+        pytest.param(_WrittenModuleRow("vrgen_mod", "vrgen_mod", "vrgen_mod.py", True), id="WM1A"),
+        pytest.param(_WrittenModuleRow("json", "json", "vrgen_mod.py", True), id="WM0"),
+        pytest.param(_WrittenModuleRow("vrgen_mod", "vrgen_mod", "__init__.py", False), id="WL1A"),
+    ],
+)
+def test_a_workers_output_is_located_before_the_next_stages_body_import(
+    tmp_path: pathlib.Path, row: _WrittenModuleRow
+) -> None:
+    """On a first run, p/a's worker writes vrgen_mod where nothing stood: a module in a
+    PYTHONPATH directory (``WM1``), also after p/a's own lookup found it missing (``WM1A``), or a
+    package behind a root link (``WL1A``). The run decides p/b as a fresh ``pivot run p/b``
+    does once the module stands: it refuses p/b's body import. ``WM0`` imports a library module
+    instead: the run runs p/b, and the fresh run skips it with the run's key."""
+    root, home = helpers.git_project(tmp_path)
+    lookup = (
+        f"    try:\n        import {row.lookup}\n    except ModuleNotFoundError:\n        pass\n"
+        if row.lookup
+        else ""
+    )
+    (root / "pipeline.py").write_text(
+        _WRITTEN_MODULE_PIPELINE.replace("A_LOOKUP", lookup)
+        .replace("FILE", row.file)
+        .replace("B_MODULE", row.module)
+    )
+    output = root / "data" / "p" / "a"
+    env = dict[str, str | None]()
+    if row.on_path:
+        env["PYTHONPATH"] = os.pathsep.join([str(output), os.environ["PYTHONPATH"]])
+    else:
+        (root / "vrgen_mod").symlink_to("data/p/a", target_is_directory=True)
+
+    ran = helpers.run_pivot(root, home, "repro", "--jsonl", extra_env=env)
+    fresh = helpers.run_pivot(root, home, "run", "p/b", "--jsonl", extra_env=env)
+
+    shown = ran.stdout + ran.stderr + fresh.stdout + fresh.stderr
+    first = helpers.completed_stages(ran.stdout)
+    assert first["p/a"]["outcome"] == "run", shown
+    assert (output / row.file).read_text() == "VALUE = 1\n"
+    again = helpers.completed_stages(fresh.stdout)["p/b"]
+    if row.module == "vrgen_mod":
+        assert again["outcome"] == "cannot_run", shown
+        assert _WRITTEN_MODULE_REFUSAL in str(again["reason"]), shown
+        decided = [first["p/b"].get(key) for key in ("outcome", "run_key", "reason")]
+        assert decided == [again.get(key) for key in ("outcome", "run_key", "reason")], shown
+    else:
+        assert first["p/b"]["outcome"] == "run", shown
+        assert (again["outcome"], again["run_key"]) == ("skip", first["p/b"]["run_key"]), shown
+
+
+@pytest.mark.parametrize(
+    ("fails", "invalidation_fails"),
+    [
+        pytest.param(False, False, id="published"),
+        pytest.param(True, False, id="failed-after-publication"),
+        pytest.param(True, True, id="publication-and-invalidation-fail"),
+    ],
+)
+def test_a_coordinator_checkout_is_located_after_the_output_is_published(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fails: bool,
+    invalidation_fails: bool,
+) -> None:
+    """A commit beside a running pass replaces p/a's directory by a link to its cache tree.
+    A settle in the gap after the removal records vrgen_mod missing; once the link is published,
+    the next settle must refuse its body import, as a new pass does."""
+    pipeline = helpers.discover_project(
+        tmp_path,
+        monkeypatch,
+        {},
+        _WRITTEN_MODULE_PIPELINE.replace("A_LOOKUP", "")
+        .replace("FILE", "vrgen_mod.py")
+        .replace("B_MODULE", "vrgen_mod"),
+    )
+    root = tmp_path / "project"
+    store = store_mod.WorkspaceStore(
+        root,
+        pipeline.name,
+        pipeline.input_bindings,
+        cache_dir=root / ".pivot" / "cache" / "files",
+        checkout_modes=[config.CheckoutMode.SYMLINK],
+    )
+    (ref,) = pipeline.get_stage("p/a")["outs"]
+    output = store.resolve_display_path(ref)
+    output.mkdir(parents=True)
+    (output / "vrgen_mod.py").write_text("VALUE = 1\n")
+    monkeypatch.syspath_prepend(str(output))
+    prepared = store.prepare_commit(ref, output)
+    removed = cache._remove_checked
+    before = list[dict[str, str]]()
+
+    def remove_then_settle(
+        path: pathlib.Path, check: Callable[[pathlib.Path], None], token: str | None
+    ) -> None:
+        removed(path, check, token)
+        assert path == output and not output.exists()
+        before.append(pipeline.ensure_fingerprint("p/b"))
+
+    monkeypatch.setattr(cache, "_remove_checked", remove_then_settle)
+    failure = OSError(errno.ENOSPC, "checkout failed after publication")
+    if fails:
+        publish = cache.store_hashed_output
+        note = run_writes.disk_written
+
+        def note_then_fail() -> None:
+            note()
+            raise RuntimeError("finder refused invalidation")
+
+        def publish_then_fail(*args: Any, **kwargs: Any) -> None:
+            publish(*args, **kwargs)
+            if invalidation_fails:
+                monkeypatch.setattr(run_writes, "disk_written", note_then_fail)
+            raise failure
+
+        monkeypatch.setattr(cache, "store_hashed_output", publish_then_fail)
+
+    with fingerprint.fingerprint_pass():
+        if fails:
+            with pytest.raises(OSError) as raised:
+                store.finish_commit(ref, output, prepared)
+            assert raised.value is failure
+        else:
+            store.finish_commit(ref, output, prepared)
+        assert output.is_symlink()
+        assert (output / "vrgen_mod.py").read_text() == "VALUE = 1\n"
+        assert len(before) == 1
+        with pytest.raises(exceptions.PivotError, match="imports user module 'vrgen_mod'"):
+            pipeline.ensure_fingerprint("p/b")
+
+    with pytest.raises(exceptions.PivotError, match="imports user module 'vrgen_mod'"):
+        pipeline.ensure_fingerprint("p/b")

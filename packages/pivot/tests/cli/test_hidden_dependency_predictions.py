@@ -27,7 +27,7 @@ file whose bytes a restore changes at the same path
 (``test_each_prediction_probes_what_its_run_probes_beside_a_mapped_module``).
 
 The normal test job runs each case on a part of the predictions (``_PARTS``): between them the
-parts hold each prediction that makes the check. The Design rows (``_DESIGN_ROWS``) read each
+parts hold each prediction that makes the check. The c-tests rows (``_C_TEST_ROWS``) read each
 listed prediction instead. ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs cases 0 to N-1 of the full grid
 (``_FULL``, each case on every prediction), and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1;
 a range that is empty or reaches past the grid fails
@@ -36,6 +36,7 @@ a range that is empty or reaches past the grid fails
 
 from __future__ import annotations
 
+import errno
 import functools
 import json
 import os
@@ -44,20 +45,24 @@ import py_compile
 import re
 import shutil
 import stat
+import tempfile
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import pytest
 
 from pivot import compose, status
+from pivot import types as pivot_types
 from pivot.cli import helpers as cli_helpers
-from pivot.storage import workspace
-from tests import helpers
+from pivot.storage import cache, lock, restore_record, workspace
+from tests import editable_finders, helpers
 from tests.cli import test_shared_run_cache as shared
 from tests.cli import test_skip_decision_agreement as agreement
 
 if TYPE_CHECKING:
     import subprocess
     from collections.abc import Callable
+
+    from pytest_mock import MockerFixture
 
 # p/use reads data/raw/seed.txt
 _USE = """\
@@ -566,10 +571,11 @@ _TEST = "test_each_prediction_refuses_where_its_run_refuses"
 _FINDER_TEST = "test_each_prediction_answers_a_module_setuptools_maps_as_its_run_does"
 _REMOTE_TEST = "test_each_prediction_reads_a_mapped_module_a_remote_row_restores"
 _PROBE_TEST = "test_each_prediction_probes_what_its_run_probes_beside_a_mapped_module"
+_SEARCH_TEST = "test_each_prediction_probes_generated_modules_on_the_workers_search_path"
 
 # The rows that read each of ``_LISTED`` in the normal test job, not a part: setuptools' finder
 # rows whose probe the run's writes change, the restore and the removal, each beside its control
-_DESIGN_ROWS = frozenset(
+_C_TEST_ROWS = frozenset(
     {
         f"{_FINDER_TEST}[mapped-restored]",
         f"{_FINDER_TEST}[mapped-kept]",
@@ -578,7 +584,7 @@ _DESIGN_ROWS = frozenset(
     }
 )
 
-# What a Design row reads: the dry run's JSON and text and `repro --explain`, each against
+# What a c-tests row reads: the dry run's JSON and text and `repro --explain`, each against
 # `repro --json`, and the leave-out dry run against the leave-out run
 _LISTED = ("dry_run", "dry_run_text", "explain", "leave_out")
 
@@ -604,10 +610,22 @@ _PARTS: dict[str, tuple[str, ...]] = {
     f"{_PROBE_TEST}[kept-mapped-package]": ("explain",),
     f"{_PROBE_TEST}[restored-mapped-output]": ("dry_run", "leave_out"),
     f"{_PROBE_TEST}[kept-mapped-output]": ("run_explain",),
+    f"{_SEARCH_TEST}[regular-link-restored]": ("dry_run",),
+    f"{_SEARCH_TEST}[regular-link-kept]": ("explain",),
+    f"{_SEARCH_TEST}[mapped-link-restored]": ("leave_out",),
+    f"{_SEARCH_TEST}[mapped-link-kept]": ("dry_run_text",),
+    f"{_SEARCH_TEST}[namespace-root-restored]": ("dry_run", "run_explain"),
+    f"{_SEARCH_TEST}[namespace-root-kept]": ("explain",),
+    f"{_SEARCH_TEST}[namespace-cwd-restored]": ("dry_run_text",),
+    f"{_SEARCH_TEST}[namespace-cwd-kept]": ("leave_out",),
+    f"{_SEARCH_TEST}[pythonpath-restored]": ("explain",),
+    f"{_SEARCH_TEST}[pythonpath-kept]": ("dry_run",),
+    f"{_SEARCH_TEST}[static-pth-restored]": ("leave_out", "run_dry_run"),
+    f"{_SEARCH_TEST}[static-pth-kept]": ("dry_run_text",),
 }
 
 # The full grid: each case, on every prediction
-_FULL = [*_PARTS, *sorted(_DESIGN_ROWS)]
+_FULL = [*_PARTS, *sorted(_C_TEST_ROWS)]
 
 # The cases of the range PIVOT_DIFFERENTIAL_SEEDS names, which read every prediction
 _SEEDED = helpers.seeded_cases(_FULL, [])
@@ -623,11 +641,11 @@ def _surfaces(
 ) -> tuple[str, ...]:
     """The predictions the test of ``request`` reads: each of ``every``, its test's, where the
     range ``PIVOT_DIFFERENTIAL_SEEDS`` names takes its case, else each of ``_LISTED`` for a
-    Design row (``_DESIGN_ROWS``), else its part (``_PARTS``)."""
+    c-tests row (``_C_TEST_ROWS``), else its part (``_PARTS``)."""
     case = request.node.name
     if case in _SEEDED:
         return every
-    return _LISTED if case in _DESIGN_ROWS else _PARTS[case]
+    return _LISTED if case in _C_TEST_ROWS else _PARTS[case]
 
 
 def _command(case: _Case, surface: str) -> tuple[str, ...]:
@@ -860,8 +878,8 @@ def test_each_prediction_answers_a_module_setuptools_maps_as_its_run_does(
     run's probe fails on that import and its pool refuses every suspect; the root's random.py is
     one, as no probe runs without a suspect, so the removal would leave nothing to compare. Each
     prediction's probe fails the import as the run's does. Each control keeps the mapped file on
-    the disk throughout. The restore and the removal, with their controls, are Design rows
-    (``_DESIGN_ROWS``)."""
+    the disk throughout. The restore and the removal, with their controls, are c-tests rows
+    (``_C_TEST_ROWS``)."""
     _install_mapped_finder(monkeypatch, tmp_path, _MAPPED_MODULE)
     case = _FINDER_CASES[name]
     surfaces = _surfaces(request)
@@ -938,10 +956,101 @@ def test_each_prediction_reads_a_mapped_module_a_remote_row_restores(
     _agreed(roots, case, surfaces)
 
 
+_SEARCH_CASES = {
+    f"{kind}-{state}": (kind, state == "restored")
+    for kind in (
+        "regular-link",
+        "mapped-link",
+        "namespace-root",
+        "namespace-cwd",
+        "pythonpath",
+        "static-pth",
+    )
+    for state in ("restored", "kept")
+}
+
+
+def _search_project(kind: str, edited: bool, directory: pathlib.Path) -> None:
+    root, _ = helpers.git_project(directory)
+    _seed_file(root)
+    source = _GENERATED.replace('"VALUE = 1\\n"', '"import colorsys\\nVALUE = 1\\n"')
+    (root / "pipeline.py").write_text(source)
+    agreement._seed(root, "p/gen")
+    generated = root / _GENERATED_MODULE
+    if kind in ("regular-link", "mapped-link"):
+        package = root / ("pkgc" if kind == "regular-link" else "src/gen_mod")
+        package.mkdir(parents=True)
+        (package / "__init__.py").write_text("")
+        (package / "values.py").symlink_to(os.path.relpath(generated, package))
+    elif kind in ("namespace-root", "namespace-cwd"):
+        package = root / ("gen" if kind == "namespace-root" else "sub/gen")
+        package.mkdir(parents=True)
+        (package / "values.py").symlink_to(os.path.relpath(generated, package))
+    else:
+        (root / "src").mkdir()
+        (root / "src" / "srcmod.py").symlink_to(os.path.relpath(generated, root / "src"))
+        if kind == "static-pth":
+            (root / "install").mkdir()
+            (root / "install" / "project.pth").write_text("../src\n")
+    (root / "colorsys.py").write_text("")
+    if edited:
+        _replace(generated, "VALUE = 1\n")
+
+
+def _search_startup(monkeypatch: pytest.MonkeyPatch, directory: pathlib.Path, kind: str) -> None:
+    importer = {
+        "regular-link": "import pkgc.values\n",
+        "mapped-link": "import gen_mod.values\n",
+        "namespace-root": "import gen.values\n",
+        "namespace-cwd": "import gen.values\n",
+        "pythonpath": "import srcmod\n",
+        "static-pth": "import srcmod\n",
+    }[kind]
+    if kind == "mapped-link":
+        _install_mapped_finder(monkeypatch, directory, "src/gen_mod/__init__.py", importer)
+        return
+    library = directory / "library"
+    library.mkdir()
+    (library / "gen_ext.py").write_text(importer)
+    text = "import os\nimport sys\n" + f"sys.path.append({str(library)!r})\n"
+    if kind == "pythonpath":
+        held = os.environ.get("PYTHONPATH")
+        monkeypatch.setenv("PYTHONPATH", os.pathsep.join([held, "src"]) if held else "src")
+    elif kind == "static-pth":
+        text += 'import site\nsite.addsitedir(os.path.join(os.getcwd(), "install"))\n'
+    elif kind == "namespace-cwd":
+        text += "sys.path.append(os.getcwd())\n"
+    agreement._finder_startup(monkeypatch, directory, text)
+
+
+@pytest.mark.parametrize("name", list(_SEARCH_CASES))
+def test_each_prediction_probes_generated_modules_on_the_workers_search_path(
+    tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    name: str,
+) -> None:
+    """Only the generated module imports colorsys, so the refusal depends on the bytes the
+    cached stage restores, not on the probe's ordinary startup imports."""
+    kind, edited = _SEARCH_CASES[name]
+    _search_startup(monkeypatch, tmp_path, kind)
+    case = _Case(
+        name,
+        functools.partial(_search_project, kind, edited),
+        (),
+        "p/use",
+        cwd="sub" if kind == "namespace-cwd" else ".",
+        refused=(("colorsys.py", "colorsys"),),
+    )
+    surfaces = _surfaces(request)
+    _agreed(_copies(projects, case, tmp_path, surfaces), case, surfaces)
+
+
 def test_hidden_dependency_prediction_parts_cover_every_surface() -> None:
     """Each part (``_PARTS``) names a case of a test of this module and is a part of that test's
-    predictions, and between them the parts hold each prediction. Each other case is a Design
-    row (``_DESIGN_ROWS``), which reads each of ``_LISTED``, its test's. A set
+    predictions, and between them the parts hold each prediction. Each other case is a c-tests
+    row (``_C_TEST_ROWS``), which reads each of ``_LISTED``, its test's. A set
     ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid."""
     tests = {
         test_each_prediction_refuses_where_its_run_refuses.__name__: (_CASES, _SURFACES),
@@ -957,6 +1066,10 @@ def test_hidden_dependency_prediction_parts_cover_every_surface() -> None:
             _PROBE_CASES,
             _SURFACES,
         ),
+        test_each_prediction_probes_generated_modules_on_the_workers_search_path.__name__: (
+            _SEARCH_CASES,
+            _SURFACES,
+        ),
     }
     outside = helpers.seeded_range_outside(_FULL)
     held = set[str]()
@@ -965,15 +1078,15 @@ def test_hidden_dependency_prediction_parts_cover_every_surface() -> None:
         test, _, _ = case.partition("[")
         assert part and set(part) <= set(tests[test][1]), case
         held |= set(part)
-    for case in _DESIGN_ROWS:
+    for case in _C_TEST_ROWS:
         test, _, _ = case.partition("[")
         assert set(_LISTED) <= set(tests[test][1]), case
 
-    assert set(_PARTS).isdisjoint(_DESIGN_ROWS)
-    assert set(_PARTS) | _DESIGN_ROWS == {
+    assert set(_PARTS).isdisjoint(_C_TEST_ROWS)
+    assert set(_PARTS) | _C_TEST_ROWS == {
         f"{test}[{name}]" for test, (cases, _every) in tests.items() for name in cases
     }
-    assert sorted(_FULL) == sorted(set(_PARTS) | _DESIGN_ROWS)
+    assert sorted(_FULL) == sorted(set(_PARTS) | _C_TEST_ROWS)
     assert held == set(_SURFACES)
     assert outside is None, outside
 
@@ -997,3 +1110,45 @@ def test_a_working_directory_the_run_deletes_refuses_no_prediction(
         )
         is None
     )
+
+
+@pytest.mark.parametrize("number", [errno.EACCES, errno.ENOSPC])
+def test_an_extension_preparation_error_is_not_a_successful_prediction(
+    set_project_root: pathlib.Path,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+    number: int,
+) -> None:
+    """The run makes no private copy; a failure to prepare one must not erase its pool check."""
+    root = set_project_root
+    monkeypatch.chdir(root)
+    monkeypatch.syspath_prepend(str(root))
+    (root / "random.py").write_text("")
+    mapped = tmp_path / "mapped" / "_xxhash.so"
+    editable_finders.install_setuptools(
+        monkeypatch, "preparation", {"_xxhash": str(mapped.with_suffix(""))}
+    )
+    published = cache.Published(tmp_path / "cache")
+    assert published.cache_dir is not None
+    key = "1234567890abcdef"
+    held = cache.get_cache_path(published.cache_dir, key)
+    held.parent.mkdir(parents=True)
+    held.write_bytes(b"extension bytes are not loaded before preparation")
+    view = workspace.Foreseen.empty()
+    view.restore(
+        mapped,
+        restore_record.Restored(
+            pivot_types.FileHash(hash=key, isexec=False), None, size=held.stat().st_size
+        ),
+    )
+    error = OSError(number, os.strerror(number))
+    mocker.patch.object(tempfile, "TemporaryDirectory", autospec=True, side_effect=error)
+    if hasattr(os, "memfd_create"):
+        mocker.patch.object(os, "memfd_create", autospec=True, side_effect=error)
+    walked = status.no_walk()._replace(pool_start=view, stores=lock.ForeseenStores(published, view))
+
+    with pytest.raises(OSError) as caught:
+        cli_helpers.refuse_as_the_pool_start(compose.Pipeline("p"), walked)
+
+    assert caught.value is error

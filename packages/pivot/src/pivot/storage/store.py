@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, NamedTuple, TypedDict
 
 from pivot import config, ignore, loaders, types
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, listing, ownership, restore_record, workspace
+from pivot.storage import cache, listing, ownership, restore_record, run_writes, workspace
 from pivot.storage import state as state_mod
 
 if TYPE_CHECKING:
@@ -420,15 +420,29 @@ class WorkspaceStore:
         """
         if self._cache_dir is not None and ref.tag is not types.ArtifactTag.METRIC:
             target = self._write_target(ref, claims, written)
-            cache.store_hashed_output(
-                path,
-                hashed,
-                self._cache_dir,
-                self._checkout_modes,
-                state_dir=state_dir,
-                verify=True,
-                before_remove=functools.partial(ownership.refuse_swap, self._project_root, target),
-            )
+            completed = False
+            try:
+                cache.store_hashed_output(
+                    path,
+                    hashed,
+                    self._cache_dir,
+                    self._checkout_modes,
+                    state_dir=state_dir,
+                    verify=True,
+                    before_remove=functools.partial(
+                        ownership.refuse_swap, self._project_root, target
+                    ),
+                )
+                completed = True
+            finally:
+                # A checkout can replace only part of an output before it fails. A removal's
+                # earlier note does not cover the links made after that removal.
+                try:
+                    run_writes.disk_written()
+                except BaseException:
+                    # Keep the checkout's failure if an import finder also refuses invalidation.
+                    if completed:
+                        raise
         return hashed["record"] if "listing" in hashed else hashed
 
     def cached_listing(
@@ -494,7 +508,6 @@ class WorkspaceStore:
         claims: ownership.StageClaims | None = None,
         foreseen: cache.ForeseenRestores,
         published: cache.Published,
-        changed: Mapping[tuple[int, int], str] | None = None,
     ) -> None:
         """Raise what ``restore_from_cache`` of ``ref`` meets before it writes anything, as reads
         tell: a prediction, which restores nothing, ends where and as the restore ends, reading
@@ -506,8 +519,7 @@ class WorkspaceStore:
         through ``foreseen``'s view (``cache.ForeseenRestores.workspace``), as the run's writes
         before it leave it; where they pass, that view records the entry the restore writes
         (``workspace.Foreseen.restore``), with each symlink its checkout makes, which the run's
-        reads after it find. ``changed`` gives, by device and inode, the content hash the check
-        read of each file of the output it found changed (``cache.restore_problem``)."""
+        reads after it find."""
         stale_cleanup = workspace.Effects.none()
         checked = self._restore_target(
             ref, output_hash, members, claims, foreseen, published, stale_cleanup
@@ -527,7 +539,6 @@ class WorkspaceStore:
                 ownership.refuse_swap, self._project_root, checked.target
             ),
             stale_cleanup=stale_cleanup,
-            changed=changed,
         )
         if not isinstance(found, restore_record.Restored):
             raise found

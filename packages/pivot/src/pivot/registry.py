@@ -35,7 +35,7 @@ from pivot import (
     stage_def,
     types,
 )
-from pivot.storage import lock, workspace
+from pivot.storage import lock
 from pivot.storage import store as store_mod
 
 if TYPE_CHECKING:
@@ -44,7 +44,7 @@ if TYPE_CHECKING:
     from networkx import DiGraph
 
     from pivot import state_dir as state_dir_mod
-    from pivot.storage import cache
+
 
 logger = logging.getLogger(__name__)
 
@@ -706,19 +706,17 @@ def refresh_fingerprint(
 
 
 def fingerprint_through(
-    info: RegistryStageInfo, view: state_dir_mod.View, published: cache.Published | None
+    info: RegistryStageInfo, foresee: lock.ForeseenStores | None
 ) -> tuple[ComputedFingerprint, fingerprint.SourceEvidence]:
     """The fingerprint of the stage ``info`` registers, and the source evidence it was computed
     from, as the run computes it at the stage's turn: each workspace read of it made where
-    ``view`` reads the workspace, with the cache the run's downloads leave (``published``,
-    ``fingerprint.stage_fingerprint_scope``), a ``@no_fingerprint`` stage's code files among
+    ``foresee`` reads the workspace and downloaded archives
+    (``fingerprint.stage_fingerprint_scope``), a ``@no_fingerprint`` stage's code files among
     them, each file an earlier restore writes taking the digest the view records
     (``code_files.file_entries``). Kept in no cache: the registry's fingerprint stays the disk's
     (``StageRegistry.ensure_fingerprint``)."""
     (computed, _hashed), evidence = fingerprint.until_current(
-        functools.partial(
-            _fingerprint_through_view, info["name"], info, view=view, published=published
-        )
+        functools.partial(_fingerprint_through_view, info["name"], info, foresee=foresee)
     )
     return computed, evidence
 
@@ -734,8 +732,7 @@ def _fingerprint_and_hashed(
         stage_name,
         info,
         use_manifest_cache=use_manifest_cache,
-        view=workspace.DISK,
-        published=None,
+        foresee=None,
     )
 
 
@@ -744,11 +741,10 @@ def _fingerprint_through_view(
     info: RegistryStageInfo,
     *,
     use_manifest_cache: bool = True,
-    view: state_dir_mod.View,
-    published: cache.Published | None,
+    foresee: lock.ForeseenStores | None,
 ) -> tuple[ComputedFingerprint, dict[str, code_files.Hashed]]:
     """`_fingerprint_and_hashed` with each workspace read of the stage's fingerprint made through
-    ``view``, with ``published``, at the caller's depth or again at a fixed depth
+    ``foresee``, at the caller's depth or again at a fixed depth
     (`depth_bound`)."""
     return depth_bound.first_at_caller_depth(
         functools.partial(
@@ -756,8 +752,7 @@ def _fingerprint_through_view(
             stage_name,
             info,
             use_manifest_cache=use_manifest_cache,
-            view=view,
-            published=published,
+            foresee=foresee,
         )
     )
 
@@ -767,15 +762,14 @@ def _compute_stage_fingerprint(
     info: RegistryStageInfo,
     *,
     use_manifest_cache: bool,
-    view: state_dir_mod.View,
-    published: cache.Published | None,
+    foresee: lock.ForeseenStores | None,
 ) -> tuple[ComputedFingerprint, dict[str, code_files.Hashed]]:
     """`_fingerprint_and_hashed`, read from the whole manifest on a manifest-cache hit or miss
     alike; each error wrapped in the one that names the stage
     (`fingerprint.fingerprinting_failed`)."""
     hashed = dict[str, code_files.Hashed]()
     try:
-        with fingerprint.stage_fingerprint_scope(stage_name, view, published) as scope:
+        with fingerprint.stage_fingerprint_scope(stage_name, foresee) as scope:
             no_fp = info["no_fingerprint"]
             if no_fp:
                 read = code_files.file_entries(
@@ -783,7 +777,7 @@ def _compute_stage_fingerprint(
                     info["code_deps"],
                     project.get_project_root(),
                     stage_name,
-                    view,
+                    lock.view_of(foresee),
                     None,
                 )
                 result, hashed = read.entries, read.hashed

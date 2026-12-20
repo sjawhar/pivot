@@ -657,6 +657,90 @@ def test_a_foreseen_directory_restore_meets_an_edit_made_through_its_object(
         assert failure in ran, ran
 
 
+@pytest.mark.parametrize("directory", [False, True], ids=["file-checked", "directory-checked"])
+@pytest.mark.parametrize(
+    "mode",
+    [config.CheckoutMode.HARDLINK, config.CheckoutMode.COPY],
+    ids=["shared-inode", "copy-control"],
+)
+def test_cross_output_restore_uses_an_earlier_checks_changed_inode(
+    tmp_path: pathlib.Path, directory: bool, mode: config.CheckoutMode
+) -> None:
+    """A's check reads an edit made through its checkout; B is missing and restores the same
+    object into a directory. A hard link of that object changed it, so B's staging fails its
+    listing check. A copy leaves the object intact. A and B have separate output checks, as
+    stages in a prediction walk do."""
+    files = tmp_path / ".pivot" / "cache" / "files"
+    files.mkdir(parents=True)
+    store = store_mod.WorkspaceStore(
+        project_root=tmp_path,
+        pipeline_name="skip",
+        input_bindings={},
+        cache_dir=files,
+        checkout_modes=[mode],
+    )
+    first = helpers.artifact_ref(
+        "skip/first",
+        tag=types.ArtifactTag.DIRECTORY if directory else types.ArtifactTag.DATA,
+    )
+    first_path = store.prepare_output(first)
+    edited = first_path / "out.txt" if directory else first_path
+    edited.write_bytes(b"SEED\n")
+    first_hash = cache.save_to_cache(first_path, files, checkout_modes=[mode])
+    second = helpers.artifact_ref("skip/second", tag=types.ArtifactTag.DIRECTORY)
+    second_path = store.prepare_output(second)
+    (second_path / "out.txt").write_bytes(b"SEED\n")
+    second_hash = cache.save_to_cache(second_path, files, checkout_modes=[mode])
+    cache.remove_output(second_path)
+    edited.chmod(0o644)
+    with edited.open("r+b") as handle:
+        handle.truncate(0)
+        handle.write(b"EDIT\n")
+    foresight = _helper_foreseen(tmp_path)
+
+    assert (
+        stage_files.restore_outputs_to_hashes(
+            store,
+            [first],
+            {first.identity: first_hash},
+            None,
+            restore=False,
+            published=cache.Published(files),
+            through=foresight.workspace,
+        )
+        is True
+    )
+    predicted = _helper_outcome(
+        lambda: stage_files.restore_outputs_to_hashes(
+            store,
+            [second],
+            {second.identity: second_hash},
+            None,
+            restore=False,
+            published=cache.Published(files),
+            through=foresight,
+        )
+    )
+    ran = _helper_outcome(
+        lambda: stage_files.restore_outputs_to_hashes(
+            store,
+            [second],
+            {second.identity: second_hash},
+            None,
+            published=cache.Published(files),
+            through=workspace.DISK,
+        )
+    )
+
+    expected = (
+        f"Cannot restore {second_path}: staged directory does not match its recorded listing: "
+        + "file 'out.txt' has content hash d7f68d278f2e0ff2, expected 6002832ea470648f"
+        if mode is config.CheckoutMode.HARDLINK
+        else True
+    )
+    assert predicted == ran == expected
+
+
 def _helper_file_output(store: store_mod.WorkspaceStore) -> tuple[types.ArtifactRef, pathlib.Path]:
     """A file output of ``helpers.WORKER_STAGE``, written."""
     ref = helpers.artifact_ref(helpers.WORKER_STAGE)

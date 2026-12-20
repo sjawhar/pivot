@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, overload
 
 from pivot import exceptions, metrics, read_warnings, types
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, listing, ownership, run_writes, track
+from pivot.storage import cache, listing, ownership, run_writes, track, workspace
 from pivot.types import FileHashEntry, HashInfo, LockData, is_dir_hash
 
 if TYPE_CHECKING:
@@ -314,7 +314,9 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
     output it cannot get or that holds empty directories its listing does not record: a
     prediction of the restore ends as it ends. The check hashes an output as they leave it
     (``_checked_hash``), the listing committed beside ``listing_lock`` is read through it
-    (``_ListingOnce``), and the restore's checks read through it.
+    (``_ListingOnce``), and the restore's checks read through it. A prediction's view
+    (``workspace.Foreseen``) keeps the content hash the check read of each file it found unlike
+    the record (``_record_changed``), for each later restore of the walk that stages that inode.
     ``published`` is what the run's downloads put into the cache before it reads
     (``cache.Published``; the run's is empty): the check hashes an output as they leave it, with
     the listing it compares with read first for the size of an object a link names, asks the
@@ -357,6 +359,10 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
             if actual_hash == expected_hash:
                 continue
             members = None if listed is None else listed.members()
+            if isinstance(view, workspace.Foreseen) and actual_hash is not None:
+                _record_changed(
+                    output_path, expected_hash, actual_hash, members, actual_listing, view
+                )
             if (
                 members is not None
                 and actual_listing is not None
@@ -379,11 +385,6 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
                             claims=claims,
                             foreseen=foreseen,
                             published=published,
-                            changed=(
-                                None
-                                if members is None or actual_listing is None
-                                else _changed_files(output_path, members, actual_listing, view)
-                            ),
                         )
                     continue
                 restored = list[tuple[pathlib.Path, os.stat_result, str]]()
@@ -424,27 +425,38 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
     return available
 
 
-def _changed_files(
+def _record_changed(  # noqa: PLR0913 - the output beside its record and what its check read
     output: pathlib.Path,
-    members: listing.DirListing,
-    found: listing.DirListing,
-    view: state_dir_mod.View,
-) -> dict[tuple[int, int], str]:
-    """By the device and inode numbers of each file the check of the directory ``output`` found
-    (``found``) unlike its listing (``members``), as reads through ``view`` tell, the content hash
-    the check read: a cache object that is the same inode, edited through a hard link, holds
-    those bytes."""
-    recorded = {entry["relpath"]: entry["hash"] for entry in members["files"]}
-    changed = dict[tuple[int, int], str]()
-    for entry in found["files"]:
-        if recorded.get(entry["relpath"]) == entry["hash"]:
-            continue
+    recorded: HashInfo,
+    found: HashInfo,
+    members: listing.DirListing | None,
+    found_listing: listing.DirListing | None,
+    view: workspace.Foreseen,
+) -> None:
+    """Record in ``view`` the content hash the check of ``output`` read (``found``, a directory's
+    with its listing ``found_listing``) of each file it found unlike the record (``recorded``, a
+    directory's with its listing ``members``): the file itself, or each member the listing holds
+    another hash for, by its status as reads through ``view`` tell
+    (``workspace.Foreseen.record_changed``)."""
+    if found_listing is None:
+        if is_dir_hash(recorded) or found["hash"] == recorded["hash"]:
+            return
+        changed = [(output, found["hash"])]
+    elif members is None:
+        return
+    else:
+        hashes = {entry["relpath"]: entry["hash"] for entry in members["files"]}
+        changed = [
+            (output / entry["relpath"], entry["hash"])
+            for entry in found_listing["files"]
+            if hashes.get(entry["relpath"]) != entry["hash"]
+        ]
+    for path, digest in changed:
         try:
-            held = view.stat(output / entry["relpath"])
+            held = view.stat(path)
         except OSError:
             continue
-        changed[(held.st_dev, held.st_ino)] = entry["hash"]
-    return changed
+        view.record_changed(held, digest)
 
 
 def hash_output(

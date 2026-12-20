@@ -978,8 +978,9 @@ run's restore of it, behind a row any earlier command wrote) makes the row miss,
 refuses the import as it would without the row.
 
 Every workspace read a stage's fingerprint makes goes through the view of its stage scope
-(`fingerprint.stage_fingerprint_scope`): the disk for the run, or a prediction's view of the run's
-earlier writes (`storage.workspace.Foreseen`). That covers resolving a function's file
+(`fingerprint.stage_fingerprint_scope`): one `storage.lock.ForeseenStores` holds a prediction's
+view of earlier writes and its model of downloaded cache objects; None means the run's disk.
+That covers resolving a function's file
 (`_portable_path`), locating a module by name, for a body import and for a worker
 (`view_finder.path_spec`, through `import_origin.find_spec`), whether a file stands at a code
 object's file name, which decides whether its code is user code or a library's
@@ -1007,33 +1008,40 @@ is current outside the stage scope too. A fingerprint computed with no pass open
 its own, which makes each read once, and once it ends each read is made again with no memo, so
 a write no run notes during it makes it compute again (`until_current`); inside an open pass
 it takes the pass's answers. Inside a pass, a re-check of a memo's reads through the stage
-scope's own view takes the pass's answers too (`SourceEvidence.holds_through`), and
-`api.stage_decisions` decides every stage in one pass, its source check made after it on the
-disk itself. A prediction's module lookups
+scope's own view takes the pass's answers too (`SourceEvidence.holds_through`).
+`status.walk_plan` shares one pass across the stages of status, dry-run and explain walks.
+`api.stage_decisions` also decides every stage in one pass, its source check made after it on
+the disk itself. A prediction's module lookups
 leave the import system's caches as they found them: a search path entry where the view touches
 a path the filesystem finder tries for the name (a restore that is, holds, or is reached by a link
 through it, at any depth, or a removal of it) is read through the view alone, and any other by
 the finder `sys.path_importer_cache` holds for the entry, or by one the path hooks make, kept
-nowhere, so no finder that met no directory is kept for a directory only the view holds. A
-namespace package the program loaded has, through the view, the portions the run computes again
-after its writes, never read from its `__path__`; so has a namespace package the program held
-before the session, in the check above, where the view's writes touch a path the finder tries
-for it (`view_finder.held_origin`).
+nowhere, so no finder that met no directory is kept for a directory only the view holds.
+A namespace package the program loaded has, through the view, the portions the run computes
+again after its writes (`view_finder.held_origin`). If lookup finds a regular package instead,
+Python keeps the held namespace's stored portions; the prediction reads that stored list
+without iterating or recomputing the program's lazy namespace path.
 
 The run, in turn, reads what its own writes leave. After each restore and removal it makes (the
 start's restore of a tracked path, `executor.tracked_restore.restore_tracked`; a stage's restore
 of its outputs, `storage.stage_files.restore_outputs_to_hashes`; a removal,
-`storage.removal.clear_path` and `unlink`) it drops the import system's caches
+`storage.removal.clear_path` and `unlink`), after output checkout
+(`storage.store.WorkspaceStore.finish_commit`, also after a partial failure), and when each worker
+result reaches the coordinator (`engine.Engine._collect`), it drops the import system's caches
 (`importlib.invalidate_caches`, `storage.run_writes.disk_written`, one note at a time, as the
 checkout restores note from many threads), so its next lookup finds a module the write left as a
 new process does, and starts a new generation of disk reads: an entry of its pass memo made
 before the write (a path's resolution, a worker's lookup, a source file's digest, a memoized value
 with the reads its computation made) is taken only where each of those reads answers as it did
-(`fingerprint._memo_hit`), and is made again otherwise. So a stage after an earlier stage's
-restore reads that restore, as each prediction reads it through its view, and an attempt never
-pairs a memo's old answer with the new one a read beside it gets, which would make the attempt and
-each of its retries unusable (`fingerprint.until_current`). A read that a write no generation
-counts keeps changing (a user's edit during the run) ends the fingerprint after eight attempts
+(`fingerprint._memo_hit`), and is made again otherwise. An output checkout's removal note
+precedes its new links, so the checkout notes again once those links stand. A worker can leave
+partial outputs even when it fails, so every worker completion starts a generation before
+dependents are released.
+A later stage reads an earlier stage's outputs or restore, as each prediction reads a restore
+through its view, and an attempt never pairs a memo's old answer with the new one a read beside
+it gets, which would make the attempt and each of its retries unusable
+(`fingerprint.until_current`). A read that a write no generation counts keeps changing (a user's
+edit during the run) ends the fingerprint after eight attempts
 with an error that names each read that changed.
 
 Limits of the comparison:
@@ -1051,13 +1059,24 @@ Limits of the comparison:
   spec, not of the loaded package. A submodule found elsewhere is then confirmed in a new
   interpreter, which imports the package as a worker does, its `__init__` run, and searches the
   `__path__` that import leaves, so an `__init__`'s extension counts there and a later append by
-  the program does not. That interpreter imports from the disk. Where a prediction's view changes
-  such a package, it is given each `__init__` file the run's writes restore or remove as they
-  leave it (`restored_load`, the loader the pool check's probe uses too); and for a package whose
-  `__init__` extended its `__path__`, where those writes write or delete a directory
-  `pkgutil.extend_path` scans, the prediction's worker lookup searches the path that call gives
-  once the writes ran, read through the view (`view_finder.extended_package_path`), and its place
-  is taken. Another change an `__init__` makes from what it reads is not foreseen.
+  the program does not. Through a prediction's view, that interpreter is given every change the
+  run's earlier writes make, as they leave each path (`view_finder.overlay_records`, read by
+  `restored_load`'s overlay, the one the pool check's probe reads too): it runs an `__init__`
+  those writes restore from its restored bytes, finds none they remove, and its
+  `pkgutil.extend_path` lists the portion directories and reads the `.pkg` files as those
+  writes leave them. The confirming interpreter's executed-parent result decides; this process's
+  spec-list prediction does not replace it. The shared overlay records the actual entries,
+  links, directory searches and listings, and bytes that the import consults, after each read
+  (`fingerprint.record_import_answer`). An archive the run's writes do not touch keeps
+  zipimport's own loader; its table and each member's bytes are recorded as zipimport returned
+  them, a member by the table entry zipimport read it through, and replayed through
+  `restored_archive.directory` and `restored_archive.member`. The parent hashes the exact
+  returned bytes, including initializers, bytecode, archive members and `.pkg` files, without
+  adopting them as a loaded-source baseline. Reads under `.pkg`-listed directories and
+  empty-overlay disk imports are included.
+  A conflicting answer invalidates the attempt; a cached fingerprint or confirmation is checked
+  again when any recorded answer changes. Arbitrary filesystem reads made directly by the
+  package's own code are not import lookups.
 - A worker of a warm pool keeps the `sys.path` it started with, while the check reads the current
   one; the two differ only when the program changes `sys.path` between runs and loky reuses the
   pool. In the same way, a pipeline object's fingerprints are kept (`ensure_fingerprint`), so
@@ -1075,13 +1094,24 @@ Limits of the comparison:
   package's submodule in the mapped path too (`view_finder.find_spec`), in the user-module
   lookup and the worker's alike, so a file the run's start or an earlier stage restores, or a
   removal deletes, under a mapped path is found as the run finds it; a table of another form is
-  asked as it is. Any other finder of `sys.meta_path` but `PathFinder` is asked as it is:
+  asked as it is. The parent and probe use one recognition rule (`restored_load.editable_mapping`).
+  Probe answers are keyed by finder module and name, in `sys.meta_path` order, so a finder that
+  finds nothing falls through to the next, including another editable finder mapping that name.
+  The parent and both children share the filesystem directory walk
+  (`restored_load.directory_spec`), each with its own suffix table and existence tests.
+  Any other finder of `sys.meta_path` but `PathFinder` is asked as it is:
   editables' finder and setuptools' namespace path hook read no file, and one Pivot does not
   know that reads the disk itself reads it as it stands before the run's writes. Of the path
   entries, one the run's writes remove has no finder, and a zip archive a restore of them leaves
   is read as zipimport reads it, from the cache object the restore checks it out of, its modules
-  named under the archive's own path; of the path entry finders, only one whose `find_spec` is
-  Python's `FileFinder.find_spec`, whichever hook made it, reads a directory through the view,
+  named under the archive's own path. Where only a download of the run publishes that object,
+  its bytes are read from the remote and looked up in memory by the shared `restored_archive.spec`
+  implementation of zipimport's reads, not `zipfile`'s, and no file is written: no
+  member's CRC is checked, a member of any compression method is inflated as deflate (so bzip2
+  and lzma raise `zlib.error`), a member with no local header gives the module no file, and
+  every other error zipimport raises is raised. Of the path entry finders, only one whose
+  `find_spec` is Python's `FileFinder.find_spec`, whichever hook made it, reads a directory
+  through the view,
   with its own suffixes in its order (the default suffixes read when used, so one a program adds
   counts); any other (zipimport's of an archive the writes do not touch, a subclass with a
   `find_spec` of its own, a third-party hook's) is asked as the disk stands.

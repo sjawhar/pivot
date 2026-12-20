@@ -36,6 +36,10 @@ restores, is refused after any earlier command in the same project: a dry run th
 (``ENS1``), the reverse (``ENSX``), a dry run alone (``ENSD``) or a commit (``ENSC``); with the
 file present the commit refuses p/use as the run does (``ENSC0``), and ``ENS0`` is the control.
 
+Seeded full products also retain a locked mapped-file restore at the start (``EDL``;
+control ``EDL0``) and a held library module beside the mapped file the start restores (``EW1``;
+control ``EW0``), in each checkout family, including ``--keep-going --checkout-missing``.
+
 The program that runs Pivot holds a namespace package whose portion lies in an output the run
 restores, which removes it (``VN1``; control ``VN0``), or in a zip archive (``ZN1``; control
 ``ZN0``, a directory): no prediction or run refuses a stage that uses it. The same where the held
@@ -50,11 +54,17 @@ run-cache row restores is found in the object read from the remote (``ZR1``; ``Z
 before), and one a filesystem finder takes by its own ``.nbpy`` suffix is refused as the start
 restores it (``NB1``; ``NB0``).
 
+A function compiled under the name of a file the start restores is classified from that file's
+presence after the restore, whether it is a default (``SK1R``, ``SK1M``, ``SK0F`` and the
+``SK1R0`` control) or called by the stage (``CV1``; control ``CV0F``).
+
 In one process: a session that predicts and then runs decides each stage as a new process's run
 does (``test_a_session_runs_after_its_prediction_as_a_new_process_runs``); an explain whose view
 holds the start's restore of a package or of a ``sys.path`` entry, then that run, leaves the
 import system's caches as it found them (``IC``, ``IP``); and an explain whose view removes a link
-the next run or commit keeps lends that run nothing of its view (``FL``, ``FLC``).
+the next run or commit keeps lends that run nothing of its view (``FL``, ``FLC``). A CV
+function's classification and fingerprint stay local to the explain's view or the run's disk
+in both orders, including an explain inside the run (``CV1``; control ``CV1C``).
 
 The families of runs the other rows predict (``_COMMANDS``): `pivot repro` plain, with
 ``--keep-going``, and in leave-out mode (``--all --keep-going``), each also with
@@ -72,9 +82,11 @@ from __future__ import annotations
 import functools
 import json
 import os
+import py_compile
 import re
 import shutil
 import stat
+import time
 import zipfile
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
@@ -82,6 +94,7 @@ import anyio
 import pytest
 import yaml
 
+from pivot import loaded_source
 from pivot.engine import agent_rpc, engine, sinks, sources
 from pivot.storage import state
 from tests import editable_finders, helpers
@@ -619,10 +632,21 @@ _DRY_RUN_SEEN = (
     f"{_CF_TEST}[CV1-called-function-restored]",
 )
 
-# The full grid: each case, on every prediction of its runs
-_FULL = list(_PARTS)
+_EDITABLE_START_TEST = (
+    "test_an_editable_start_restore_keeps_the_locked_and_held_lookup_combinations"
+)
+_EDITABLE_START_ROWS = [
+    pytest.param(False, True, id="EDL-locked-mapped-file-restored"),
+    pytest.param(False, False, id="EDL0-locked-mapped-file-present"),
+    pytest.param(True, True, id="EW1-mapped-file-restored"),
+    pytest.param(True, False, id="EW0-present"),
+]
+_EDITABLE_START_CASES = [f"{_EDITABLE_START_TEST}[{param.id}]" for param in _EDITABLE_START_ROWS]
 
-# The cases of the range PIVOT_DIFFERENTIAL_SEEDS names, which read every prediction
+# The full grid: each case, on every prediction of its runs.
+_FULL = [*list(_PARTS), *_EDITABLE_START_CASES]
+
+# The cases of the range PIVOT_DIFFERENTIAL_SEEDS names, which read every prediction.
 _SEEDED = helpers.seeded_cases(_FULL, [])
 
 _MODULE_ROWS = [
@@ -1514,6 +1538,111 @@ def test_a_held_module_no_startup_imports_is_placed_through_the_view_beside_a_re
         _helper_assert_predictions(predictions, ran, _USE)
 
 
+_EDITABLE_HELD_CODE = """\
+import gen_mod
+from pivot import Pipeline, stage
+
+
+@stage
+def use() -> str:
+    return str(gen_mod.VALUE)
+
+
+with Pipeline("p") as pipeline:
+    use()
+"""
+
+
+def _helper_editable_startup(directory: pathlib.Path, held: bool) -> dict[str, str | None]:
+    """setuptools' editable finder mapping ``gen_mod`` to ``src/gen_mod.py``, outside the
+    command's search path. Where ``held``, the Pivot command alone loads a library namesake from
+    ``held/site-packages`` before its recorder starts; a worker sees only the mapped file."""
+    startup = directory / "startup"
+    text = editable_finders.setuptools_site(
+        startup / "site-packages", "gen", {_MODULE: "src/gen_mod"}, under_cwd=True
+    )
+    if held:
+        library = directory / "held" / "site-packages" / "gen_mod.py"
+        library.parent.mkdir(parents=True, exist_ok=True)
+        library.write_text("VALUE = 2\n")
+        text += (
+            "import importlib.util\nimport os\nimport sys\n\n"
+            + "if len(sys.orig_argv) > 1 and os.path.basename(sys.orig_argv[1]) == 'pivot':\n"
+            + f"    _spec = importlib.util.spec_from_file_location({_MODULE!r}, {str(library)!r})\n"
+            + "    _held = importlib.util.module_from_spec(_spec)\n"
+            + "    _spec.loader.exec_module(_held)\n"
+            + f"    sys.modules[{_MODULE!r}] = _held\n"
+        )
+    (startup / "sitecustomize.py").write_text(text)
+    return {
+        "PYTHONPATH": os.pathsep.join([str(startup), os.environ.get("PYTHONPATH", "")]),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+
+
+def _helper_editable_start_seed(held: bool, directory: pathlib.Path) -> None:
+    """A tracked mapped file, and p/use reading it by name where ``held``; else importing it
+    in its body, committed before the mapped file exists so its lock and manifest-cache row
+    record that absent lookup."""
+    env = _helper_editable_startup(directory, held)
+    root, _ = helpers.git_project(directory)
+    (root / "pipeline.py").write_text(_EDITABLE_HELD_CODE if held else _USE_CODE)
+    if not held:
+        output = root / "data" / "p" / "use.txt"
+        output.parent.mkdir(parents=True)
+        output.write_text("1")
+        helpers.ok(_helper_pivot(root, "commit", _USE, extra_env=env))
+        assert _helper_names_absent(root, _USE, _MODULE)
+    mapped = root / "src" / "gen_mod.py"
+    mapped.parent.mkdir()
+    mapped.write_text(_BODY)
+    helpers.ok(_helper_pivot(root, "track", "src/gen_mod.py", extra_env=env))
+    helpers.ok(helpers.run_cli(root, agreement._home(root), "git", "add", "-A"))
+    helpers.ok(helpers.run_cli(root, agreement._home(root), "git", "commit", "-qm", "tracked"))
+
+
+@pytest.mark.parametrize(
+    ("held", "missing"),
+    [param for param in _EDITABLE_START_ROWS if f"{_EDITABLE_START_TEST}[{param.id}]" in _SEEDED],
+)
+def test_an_editable_start_restore_keeps_the_locked_and_held_lookup_combinations(
+    tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
+    projects: helpers.SharedProjects,
+    held: bool,
+    missing: bool,
+) -> None:
+    """The seeded full products retain the start restore of a mapped file behind an existing
+    lock/cache row (EDL), and beside a held library module (EW), with their file-present
+    controls. Each reads the dry run and explain of all three checkout families. The locked
+    layout is built in place: copying its source to another path would miss its manifest row."""
+    for chosen in _helper_chosen(request, tmp_path, _CHECKOUT_EVERY):
+        if held:
+            root, _ = projects.git_project(
+                "editable-start-held",
+                functools.partial(_helper_editable_start_seed, True),
+                chosen.directory,
+            )
+        else:
+            _helper_editable_start_seed(False, chosen.directory)
+            root = chosen.directory / "project"
+        env = _helper_editable_startup(chosen.directory, held)
+        if missing:
+            (root / "src" / "gen_mod.py").unlink()
+        _helper_compile_libraries(chosen.directory)
+        _helper_past_change_margin()
+        predictions = _helper_predictions(root, chosen, env)
+        assert (root / "src" / "gen_mod.py").exists() != missing, "a prediction wrote"
+
+        ran = _helper_run(root, chosen.command, env)
+
+        assert (root / "src" / "gen_mod.py").read_text() == _BODY
+        assert ran[_USE].outcome == "cannot_run", ran.events
+        refusal = "in this process, but a worker would import" if held else _REFUSAL
+        assert refusal in _helper_reason(ran, _USE), ran.events
+        _helper_assert_predictions(predictions, ran, _USE)
+
+
 _ENS_FILE = "nsroot/ns_impl/sub/mod.py"
 _ENS_REFUSAL = (
     "imports user module 'gen_ns.sub.mod' in its body, but pipeline discovery did not load it"
@@ -1652,12 +1781,37 @@ def _helper_hold_startup(directory: pathlib.Path, held: str) -> None:
 
 def _helper_hold_env(directory: pathlib.Path, entries: list[pathlib.Path]) -> dict[str, str | None]:
     """The environment of every command over a project in ``directory`` with a
-    `_helper_hold_startup`: its ``hold`` directory, then ``entries``, on ``PYTHONPATH``."""
+    `_helper_hold_startup`: its ``hold`` directory, then ``entries``, on ``PYTHONPATH``; and no
+    bytecode written. A held package can lie in an output that a stage loads file by file, and a
+    bytecode file written during one command would change after the next command started, so
+    Pivot could trust the held module in one command and not in another."""
     return {
         "PYTHONPATH": os.pathsep.join(
             [str(directory / "hold"), *map(str, entries), os.environ.get("PYTHONPATH", "")]
-        )
+        ),
+        "PYTHONDONTWRITEBYTECODE": "1",
     }
+
+
+def _helper_compile_libraries(directory: pathlib.Path) -> None:
+    """Give copied library packages checked-hash bytecode before their source-trust wait.
+    Outputs stay bytecode-free because p/use loads their files as text."""
+    for name in ("liba", "libb", "held"):
+        for source in (directory / name).rglob("*.py"):
+            py_compile.compile(
+                str(source),
+                doraise=True,
+                invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH,
+            )
+
+
+def _helper_past_change_margin() -> None:
+    """Wait until each file written or copied before this call is older, as each later command
+    reads its own start, than the margin within which Pivot cannot trust a module the program
+    imported before Pivot's recorder from that file (`loaded_source._CHANGE_TIME_SLACK_NS`, with
+    more than the clock tick that reading may lose): a command started at once would rerun a stage
+    that uses such a module, which a run started later in the same test reuses."""
+    time.sleep((loaded_source._CHANGE_TIME_SLACK_NS + 100_000_000) / 1e9)
 
 
 _VN_CODE = """\
@@ -1814,6 +1968,8 @@ def _helper_parent_seed(parent: _Parent, in_output: bool, directory: pathlib.Pat
     code = _PARENT_CODE.replace("MODULE", parent.module)
     (root / "pipeline.py").write_text(code.replace("OUTPUT", repr({"other.txt": "o"})))
     env = _helper_hold_env(directory, [liba, second])
+    _helper_compile_libraries(directory)
+    _helper_past_change_margin()
     helpers.ok(_helper_pivot(root, "repro", extra_env=env))
 
 
@@ -1856,6 +2012,8 @@ def test_a_held_namespace_package_is_compared_over_its_parents_path_as_the_run_r
             other = root / "data" / "p" / "mk" / "other.txt"
             other.unlink()
             other.write_text("edited")
+        _helper_compile_libraries(chosen.directory)
+        _helper_past_change_margin()
         predictions = _helper_predictions(root, chosen, env)
 
         ran = _helper_run(root, chosen.command, env)
@@ -1968,15 +2126,14 @@ _PACKAGE_ROWS = [
 
 def _helper_package_env(package: _Package, directory: pathlib.Path) -> dict[str, str | None]:
     """The environment of every command over a seed of `_helper_package_seed` in ``directory``:
-    its ``hold`` directory, then `package`'s directories, on ``PYTHONPATH``; and no bytecode
-    written, since ``pp`` can be imported from p/mk's output, which p/use loads file by file."""
+    `_helper_hold_env` with `package`'s directories."""
     places = {
         "liba": directory / "liba",
         "libb": directory / "libb",
         "mk": directory / "project" / _OUTPUT_DIR,
     }
     entries = [places[entry] for entry in package.entries]
-    return {**_helper_hold_env(directory, entries), "PYTHONDONTWRITEBYTECODE": "1"}
+    return _helper_hold_env(directory, entries)
 
 
 def _helper_package_seed(package: _Package, directory: pathlib.Path) -> None:
@@ -1992,6 +2149,8 @@ def _helper_package_seed(package: _Package, directory: pathlib.Path) -> None:
     (root / "pipeline.py").write_text(code)
     env = _helper_package_env(package, directory)
     helpers.ok(_helper_pivot(root, "repro", "p/mk", extra_env=env))
+    _helper_compile_libraries(directory)
+    _helper_past_change_margin()
     helpers.ok(_helper_pivot(root, "repro", extra_env=env))
 
 
@@ -2027,6 +2186,8 @@ def test_a_package_above_a_held_namespace_package_is_read_as_the_run_leaves_it(
                 continue
             (root / relpath).unlink(missing_ok=True)
             (root / relpath).write_text(text)
+        _helper_compile_libraries(chosen.directory)
+        _helper_past_change_margin()
         predictions = _helper_predictions(root, chosen, env)
 
         ran = _helper_run(root, chosen.command, env)
@@ -2653,7 +2814,7 @@ def test_body_import_parts_cover_every_prediction() -> None:
     module, so every family of ``_COMMANDS`` and every kind of prediction; an ENS row's part
     holds, for each run it names, every prediction of the row's order; each part of
     ``_DRY_RUN_SEEN`` holds a dry run. A set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full
-    grid."""
+    grid, including the locked and held editable start-restore products kept only in that grid."""
     outside = helpers.seeded_range_outside(_FULL)
     every = {
         f"{test.__name__}[{param.id}]": surfaces
@@ -2746,6 +2907,14 @@ def test_body_import_parts_cover_every_prediction() -> None:
     every |= {case: _every(_FAMILIES, kinds=order) for case, order in orders.items()}
 
     assert set(_PARTS) == set(every)
+    seeded_test = (
+        test_an_editable_start_restore_keeps_the_locked_and_held_lookup_combinations.__name__
+    )
+    seeded_only = {f"{seeded_test}[{param.id}]" for param in _EDITABLE_START_ROWS}
+    assert set(_EDITABLE_START_CASES) == seeded_only
+    assert not seeded_only & set(_PARTS)
+    assert set(_FULL) == set(every) | seeded_only
+    assert len(_FULL) == len(set(_FULL))
     for case, part in _PARTS.items():
         assert part and set(part) <= set(every[case]), case
     met = {surface for part in _PARTS.values() for surface in part}

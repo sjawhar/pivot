@@ -16,16 +16,21 @@ import pathlib
 import subprocess
 import sys
 import tempfile
-from typing import TYPE_CHECKING, NamedTuple, cast, final
+from typing import TYPE_CHECKING, NamedTuple, cast
 
-from pivot import exceptions, import_origin, loaded_source, restored_load, view_finder
+from pivot import (
+    exceptions,
+    import_origin,
+    loaded_source,
+    restored_archive,
+    restored_load,
+    view_finder,
+)
 from pivot import state_dir as state_dir_mod
-from pivot.storage import lock, restore_record, workspace
+from pivot.storage import lock, restore_record
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Mapping
-
-    from pivot.storage import cache
 
 
 class ChildEnvironment(enum.Enum):
@@ -83,22 +88,18 @@ class _ChildCandidate(NamedTuple):
 
 
 class _ProbeContext(NamedTuple):
-    """The replay inputs and candidate classifications shared by child probes, and the answers
-    the parent gives them for lookups the run's earlier writes change (`_Answers`): a filesystem
-    finder's in the project and working directories (`_foreseen_places`), setuptools' editable
-    finder's (`_foreseen_finders`), each package directory of those answers as reads through
-    the view list it, for its submodules (`_Answers.walk`), and the payload of each file they
-    name (`restored_load`)."""
+    """The replay inputs and candidate classifications shared by child probes, and the records
+    a prediction's probes read the workspace through once the run's earlier writes ran
+    (`view_finder.overlay_records`, `restored_load.Overlay`), with the file descriptors their
+    extension modules load from; none for the run's probes."""
 
     main: Mapping[str, str]
     worker_path: list[str]
     argv: tuple[str, ...]
     flags: tuple[str, ...]
     candidates: tuple[tuple[str, str, ChildImportKind], ...]
-    foreseen: tuple[tuple[str, str, str], ...]
-    mapped: tuple[tuple[str, str], ...]
-    directories: tuple[str, ...]
-    payloads: Mapping[str, str]
+    records: Mapping[str, str]
+    fds: tuple[int, ...]
 
 
 def refuse_hidden_dependencies(
@@ -113,10 +114,9 @@ def refuse_hidden_dependencies(
     pool, or a prediction's view of the writes the run makes before its pool starts, with its
     model of the cache as the run's downloads leave it. A working directory those writes
     delete fails the check as the run's `os.getcwd()` fails (`_working_directory`). The probe
-    interpreters read the disk; a prediction gives them its own answer, and what runs it, for
-    each lookup that its view changes (`_Answers`)."""
+    interpreters of a prediction read the workspace through the records of its view's writes
+    (`view_finder.overlay_records`), as the run's read the disk once those writes ran."""
     view = lock.view_of(foresee)
-    published = None if foresee is None else foresee.published
     if getattr(multiprocessing.process.current_process(), "_inheriting", False):
         raise RuntimeError(
             "An attempt has been made to start Pivot's child processes before the current "
@@ -138,7 +138,7 @@ def refuse_hidden_dependencies(
     candidate_kinds = dict[tuple[str, str], ChildImportKind]()
     for candidate in candidates:
         try:
-            spec = view_finder.find_spec(candidate.module, path, view, published)
+            spec = view_finder.find_spec(candidate.module, path, foresee)
         except Exception:
             # A finder failing to locate a library does not establish that this name hides one.
             continue
@@ -148,7 +148,7 @@ def refuse_hidden_dependencies(
                 suspects.append((candidate, origin))
                 candidate_kinds[(candidate.module, str(candidate.folder))] = (
                     ChildImportKind.ALIAS
-                    if _same_import_target(candidate, spec, view, published, realpath)
+                    if _same_import_target(candidate, spec, foresee, realpath)
                     else ChildImportKind.CANDIDATE
                 )
     if not suspects:
@@ -165,10 +165,8 @@ def refuse_hidden_dependencies(
             + f"({read_failure}), so it refuses each one. ",
         )
     child_environments = {name: environments[child.environment] for name, child in children.items()}
-    with contextlib.ExitStack() as copies:
-        answers = None if foresee is None else _Answers(foresee, copies)
-        foreseen = () if answers is None else _foreseen_places(candidates, folders, answers)
-        mapped = () if answers is None else _foreseen_finders(answers)
+    with contextlib.ExitStack() as scratch:
+        changes = view_finder.overlay_records(foresee, scratch)
         context = _ProbeContext(
             main=_main_preparation() if any(child.runs_main for child in children.values()) else {},
             worker_path=worker,
@@ -177,10 +175,8 @@ def refuse_hidden_dependencies(
             candidates=tuple(
                 (name, folder, kind) for (name, folder), kind in candidate_kinds.items()
             ),
-            foreseen=foreseen,
-            mapped=mapped,
-            directories=() if answers is None else tuple(answers.directories),
-            payloads={} if answers is None else answers.payloads,
+            records=changes.records,
+            fds=changes.fds,
         )
         # Every child is probed at each check, and no child's names are kept for the next: they
         # depend on code that can read any file, the coordinator's main module that the manager
@@ -334,164 +330,8 @@ def _child_candidates(folder: pathlib.Path, view: state_dir_mod.View) -> list[_C
     return candidates
 
 
-def _foreseen_places(
-    candidates: Iterable[_ChildCandidate], folders: Iterable[pathlib.Path], answers: _Answers
-) -> tuple[tuple[str, str, str], ...]:
-    """Each top-level module of `folders`, as the view lists them (`candidates`) or the disk
-    does, whose lookup in its folder the run's earlier writes change (`_Answers.changed`): its
-    name, its folder, and the file found through the view (`_Answers.answer`)."""
-    view = answers.foresee.view
-    published = answers.foresee.published
-    modules = {(str(candidate.folder), candidate.module) for candidate in candidates}
-    for folder in folders:
-        modules.update(
-            (str(folder), candidate.module)
-            for candidate in _child_candidates(folder, workspace.DISK)
-        )
-    places = list[tuple[str, str, str]]()
-    for folder, module in sorted(modules):
-        try:
-            seen = view_finder.path_spec(module, [folder], view, published)
-            disk = view_finder.path_spec(module, [folder], workspace.DISK, None)
-        except Exception:
-            # A finder that raises shows no lookup the view changes: the probe reads the disk.
-            continue
-        if answers.changed(seen, disk):
-            places.append((module, folder, answers.answer(seen)))
-    return tuple(places)
-
-
-def _foreseen_finders(answers: _Answers) -> tuple[tuple[str, str], ...]:
-    """Each name setuptools' editable finder maps whose answer the run's earlier writes change
-    (`view_finder.editable_answers`, `_Answers.changed`): its name, and the file the answer
-    through the view loads (`_Answers.answer`)."""
-    foresee = answers.foresee
-    return tuple(
-        (name, answers.answer(seen))
-        for name, (seen, disk) in sorted(
-            view_finder.editable_answers(foresee.view, foresee.published).items()
-        )
-        if answers.changed(seen, disk)
-    )
-
-
-@final
-class _Answers:
-    """What a prediction's probe runs in place of the files the run's earlier writes change, as
-    `foresee` reads them: each file's payload (`restored_load`), kept in `payloads`, and each
-    package directory of those answers as its view lists it (`walk`, kept in `directories`), so
-    the probe runs what the run's probe runs, a package's submodules included. An extension
-    module runs from a private copy, in a temporary directory of its own that `copies` removes
-    once the probes end."""
-
-    def __init__(self, foresee: lock.ForeseenStores, copies: contextlib.ExitStack) -> None:
-        self.foresee = foresee
-        self.payloads = dict[str, str]()
-        self.directories = list[str]()
-        self._walked = set[str]()
-        self._copies = copies
-        self._directory: pathlib.Path | None = None
-
-    def changed(
-        self,
-        seen: importlib.machinery.ModuleSpec | None,
-        disk: importlib.machinery.ModuleSpec | None,
-    ) -> bool:
-        """Whether the probe is given `seen`, a lookup's answer through the view, in place of
-        `disk`, its answer on the disk: they load other files, or the run's writes touch the
-        file `seen` loads, or for a package a path at or below its directory, so its bytes or
-        its submodules can differ at the same path."""
-        file = _loaded(seen)
-        if file != _loaded(disk):
-            return True
-        if seen is None or file is None:
-            return False
-        view = self.foresee.view
-        path = pathlib.Path(file)
-        if seen.submodule_search_locations is None:
-            return view.restored(path) is not None
-        directory = path.parent
-        return (
-            view.restored(directory) is not None
-            or bool(view.restored_in(directory))
-            or view.skipped(directory) is not None
-        )
-
-    def answer(self, spec: importlib.machinery.ModuleSpec | None) -> str:
-        """The file `spec`, an answer through the view, loads, its payload kept (`keep`), `""`
-        where it loads none; a package's directory is walked (`walk`)."""
-        file = _loaded(spec)
-        if spec is None or file is None:
-            return ""
-        if spec.submodule_search_locations is not None:
-            self.walk(pathlib.Path(file).parent)
-        self.keep(pathlib.Path(file))
-        return file
-
-    def keep(self, path: pathlib.Path) -> None:
-        """Keep the payload of the file at `path` as the run's writes and downloads leave it
-        (`_answer_bytes`): its bytes, an extension module's private copy, or an unreadable
-        file's mark, which fails its load."""
-        key = str(path)
-        if key in self.payloads:
-            return
-        held = _answer_bytes(self.foresee, path)
-        if held is None or not key.endswith(tuple(importlib.machinery.EXTENSION_SUFFIXES)):
-            self.payloads[key] = restored_load.payload(held)
-            return
-        if self._directory is None:
-            self._directory = pathlib.Path(
-                self._copies.enter_context(tempfile.TemporaryDirectory(prefix="pivot-probe-"))
-            )
-        copy = self._directory / str(len(self.payloads)) / path.name
-        copy.parent.mkdir()
-        copy.write_bytes(held)
-        self.payloads[key] = restored_load.extension_payload(str(copy))
-
-    def walk(self, directory: pathlib.Path) -> None:
-        """Keep in `directories` `directory` and each directory below it a submodule's import
-        can search, as reads through the view list them, and the payload of each module file in
-        them (`keep`). The probe answers a lookup in them from these alone, as the run's lookup
-        reads them once its writes ran."""
-        view = self.foresee.view
-        pending = [directory]
-        while pending:
-            current = pending.pop()
-            if str(current) in self._walked:
-                continue
-            self._walked.add(str(current))
-            self.directories.append(str(current))
-            for name in restore_record.listed_names(current, view):
-                entry = current / name
-                stem, dot, suffix = name.partition(".")
-                if not stem.isidentifier():
-                    continue
-                if not dot:
-                    # A `__pycache__` holds only the bytecode its sources' own loads read.
-                    if name != "__pycache__" and state_dir_mod.is_dir(view, entry):
-                        pending.append(entry)
-                elif f".{suffix}" in importlib.machinery.all_suffixes() and state_dir_mod.is_file(
-                    view, entry
-                ):
-                    self.keep(entry)
-
-
-def _loaded(spec: importlib.machinery.ModuleSpec | None) -> str | None:
-    """The file an import loads with `spec` (`import_origin.file_of_spec`); None for no spec."""
-    return None if spec is None else import_origin.file_of_spec(spec)
-
-
-def _answer_bytes(foresee: lock.ForeseenStores, path: pathlib.Path) -> bytes | None:
-    """The bytes of the file at `path` once the run's earlier writes ran, as `foresee` reads
-    them: those of the file a restore of the run leaves there (`view_finder.restored_bytes`),
-    else the disk's own; None where they cannot be read."""
-    restored = foresee.view.restored(path)
-    if restored is not None:
-        return view_finder.restored_bytes(restored, foresee.published)
-    try:
-        return foresee.view.resolve(path).read_bytes()
-    except OSError:
-        return None
+class DeletedWorkingDirectoryError(FileNotFoundError):
+    """The run's writes delete the directory from which its pool check starts."""
 
 
 def _working_directory(view: state_dir_mod.View) -> pathlib.Path:
@@ -500,8 +340,8 @@ def _working_directory(view: state_dir_mod.View) -> pathlib.Path:
     above it, the run's process works in a deleted directory, whose `os.getcwd()` fails; this
     raises the error that call raises then."""
     cwd = pathlib.Path.cwd()
-    if view.removed(cwd) or view.restored(cwd) is not None:
-        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT))
+    if state_dir_mod.written(view, cwd):
+        raise DeletedWorkingDirectoryError(errno.ENOENT, os.strerror(errno.ENOENT))
     return view.resolve(cwd)
 
 
@@ -528,17 +368,15 @@ def _launcher_flags() -> list[str]:
 def _same_import_target(
     candidate: _ChildCandidate,
     library: importlib.machinery.ModuleSpec,
-    view: state_dir_mod.View,
-    published: cache.Published | None,
+    foresee: lock.ForeseenStores | None,
     realpath: Callable[[str], str],
 ) -> bool:
-    """Whether `candidate`'s module, as an import finds it in its folder through `view` (with
-    `published`, its model of the cache's objects), is an alias of `library`, the spec found
-    for its name on the check's path: the same kind of loader, the same origin file after
-    `realpath` (the view's), and for a package the same submodule search locations resolved the
-    same way. Each probe measures the alias's normal imports."""
+    """Whether `candidate`'s module, found in its folder through `foresee`, is an alias of
+    `library`, the spec found for its name on the check's path: the same kind of loader, its
+    origin resolved by `realpath` (the view's), and for a package the same submodule search
+    locations resolved the same way. Each probe measures the alias's normal imports."""
     try:
-        own = view_finder.path_spec(candidate.module, [str(candidate.folder)], view, published)
+        own = view_finder.path_spec(candidate.module, [str(candidate.folder)], foresee)
     except Exception:
         # A finder that raises cannot show that the folder's module is the library's.
         return False
@@ -569,12 +407,15 @@ import sys
 # Kept apart first: the coordinator's main, which the manager's probe runs, may change sys.argv.
 report_fd = int(sys.argv[1])
 loader_file = sys.argv[2]
+archive_file = sys.argv[3]
 start_path = list(sys.path)
-held = {name.split(".", 1)[0] for name in sys.modules}
-# Runs a file from the payload the parent gives for it; its module imports nothing.
 restored_load = type(sys)("_pivot_restored_load")
 with open(loader_file, encoding="utf-8") as loader_source:
     exec(compile(loader_source.read(), loader_file, "exec"), vars(restored_load))
+restored_archive = type(sys)("_pivot_restored_archive")
+with open(archive_file, encoding="utf-8") as archive_source:
+    exec(compile(archive_source.read(), archive_file, "exec"), vars(restored_archive))
+held = {name.split(".", 1)[0] for name in sys.modules}
 # Selection metadata belongs to the returned spec, not its name: a lookup alone loads nothing.
 # Retain the spec object so a discarded query's identity cannot be reused for a later load. Each
 # selection also keeps the loader and name it was selected for, which a loading entry must match.
@@ -643,7 +484,7 @@ fields = iter(
     .split("\\0")
 )
 sections = []
-for _ in range(16):
+for _ in range(10):
     sections.append([next(fields) for _ in range(int(next(fields)))])
 (
     path,
@@ -656,14 +497,12 @@ for _ in range(16):
     candidate_names,
     candidate_folders,
     candidate_kinds,
-    foreseen_names,
-    foreseen_folders,
-    foreseen_origins,
-    mapped_names,
-    mapped_origins,
-    directories,
 ) = sections
-payloads = restored_load.read_fields(fields)
+# A prediction's records of the run's earlier writes, which this child cannot see on the disk.
+overlay = restored_load.Overlay(
+    restored_load.RecordsBackend(restored_load.read_fields(fields)),
+    archive_spec=restored_archive.spec,
+)
 main = dict(zip(fields, fields))
 sys.path[:] = path
 external = sys.modules["_frozen_importlib_external"]
@@ -671,40 +510,13 @@ path_finder = external.PathFinder
 # PathFinder's built-in filesystem module needs no helper imports that would affect measurement.
 path_os = external._os
 path_split = external._path_split
-path_join = external._path_join
 # The suffixes of the files Python's path finder imports, as `importlib.machinery.all_suffixes()`.
 suffixes = external.SOURCE_SUFFIXES + external.BYTECODE_SUFFIXES + external.EXTENSION_SUFFIXES
-# The same suffixes in the order Python's default filesystem finder tries them.
-finder_suffixes = (
-    external.EXTENSION_SUFFIXES + external.SOURCE_SUFFIXES + external.BYTECODE_SUFFIXES
-)
 init_files = {"__init__" + suffix for suffix in suffixes}
 candidates = {}
 for name, folder, kind in zip(candidate_names, candidate_folders, candidate_kinds):
     status = path_os.stat(folder)
     candidates.setdefault(name, {})[(status.st_dev, status.st_ino)] = (folder, kind)
-# The parent's answer for each lookup in a candidate folder that the writes a run makes before
-# its children start change, which this child cannot see on the disk: by name and folder
-# identity, the file of the module found there, "" for none.
-foreseen = {}
-for name, folder, origin in zip(foreseen_names, foreseen_folders, foreseen_origins):
-    status = path_os.stat(folder)
-    foreseen.setdefault(name, {})[(status.st_dev, status.st_ino)] = origin
-# The parent's answer for each name setuptools' editable finder maps whose answer those writes
-# change: the file of the module they leave, None where they leave none.
-mapped = {name: origin or None for name, origin in zip(mapped_names, mapped_origins)}
-# Each package directory of those answers as the writes leave it, by path: its module files'
-# names and the directories in it the parent walked too. Every file these answers name runs
-# from its payload.
-trees = {directory: (set(), set()) for directory in directories}
-for file in payloads:
-    parent, tail = path_split(file)
-    if parent in trees:
-        trees[parent][0].add(tail)
-for directory in trees:
-    parent, tail = path_split(directory)
-    if parent in trees:
-        trees[parent][1].add(tail)
 main_top = main.get("init_main_from_name", "").partition(".")[0]
 running_main = False
 
@@ -900,7 +712,7 @@ def observe_loader(loader):
             known = entry_codes[id(code)] = {
                 "code": code, "bound": {}, "unbound": [], "next_order": 0
             }
-            monitoring.set_local_events(tool, code, monitoring.events.PY_START)
+            add_local(code)
         order = known["next_order"]
         known["next_order"] = order + 1
         record = (order, entry, function.__closure__ or (), bound, loader, source)
@@ -1141,8 +953,18 @@ def record_load_start(frame, code):
             return
     start_candidate(selection[3], spec, selection[1])
 
-def entry_started(code, instruction_offset):
-    frame = sys._getframe(1)
+def add_local(code):
+    # The overlay may share this tool: keep any event it set on the same code object.
+    held = monitoring.get_local_events(tool, code)
+    monitoring.set_local_events(tool, code, held | monitoring.events.PY_START)
+
+def drop_local(code):
+    held = monitoring.get_local_events(tool, code)
+    monitoring.set_local_events(tool, code, held & ~monitoring.events.PY_START)
+
+def entry_started(code, instruction_offset, frame=None):
+    if frame is None:
+        frame = sys._getframe(1)
     try:
         if load_starts.get(id(code)) is code:
             record_load_start(frame, code)
@@ -1161,144 +983,31 @@ if "candidate" in candidate_kinds:
     if tool is None:
         raise SystemExit("every sys.monitoring tool id is in use, so no loading entry is observed")
     monitoring.use_tool_id(tool, "pivot admission probe")
-    monitoring.register_callback(tool, monitoring.events.PY_START, entry_started)
+    if not overlay:
+        monitoring.register_callback(tool, monitoring.events.PY_START, entry_started)
     for code in load_starts.values():
-        monitoring.set_local_events(tool, code, monitoring.events.PY_START)
-
-def foreseen_origin(name, entry):
-    # The parent's answer for `name` in the folder of path entry `entry`; None where it gave none.
-    places = foreseen.get(name)
-    if places is None:
-        return None
-    try:
-        status = path_os.stat(entry or ".")
-    except OSError:
-        return None
-    return places.get((status.st_dev, status.st_ino))
-
-def answered_spec(name, origin):
-    # The spec of module `name` at `origin`, a file the parent named, run from its payload.
-    return restored_load.spec(name, origin, payloads[origin])
+        add_local(code)
+if overlay:
+    overlay.install(path_finder, tool, entry_started if tool is not None else None)
 
 def entry_lookup(name, entry):
-    # The module `name` that path entry `entry` holds, as its spec and origin, or None: the
-    # parent's answer where it gave one, run from its payload; else the path finder's.
-    origin = foreseen_origin(name, entry)
-    if origin is None:
-        spec = path_finder.find_spec(name, [entry])
-        return None if spec is None or spec.loader is None else (spec, spec.origin)
-    return (answered_spec(name, origin), origin) if origin else None
-
-def search_path(name):
-    # sys.path without each entry where the parent found no module `name`; None, the path
-    # finder's sys.path itself, where it gave no such answer.
-    if name not in foreseen:
-        return None
-    return [
-        entry
-        for entry in sys.path
-        if not isinstance(entry, str) or foreseen_origin(name, entry) != ""
-    ]
-
-def view_path_spec(name):
-    # The path finder's answer for top-level `name` over sys.path with each lookup the parent
-    # answered taken from its answer (entry_lookup): the first module or package, else the
-    # namespace portions on the disk without each entry where the parent found no module.
-    if name not in foreseen:
-        return path_finder.find_spec(name)
-    for entry in sys.path:
-        if isinstance(entry, str):
-            looked = entry_lookup(name, entry)
-            if looked is not None:
-                return looked[0]
-    return path_finder.find_spec(name, search_path(name))
-
-def tree_spec(name, directory):
-    # FileFinder.find_spec(name) of `directory` as the parent walked it: a package holding an
-    # __init__ file, else a module file, each suffix in the default finder's order, else the
-    # directory as a namespace portion.
-    files, directories = trees[directory]
-    tail = name.rpartition(".")[2]
-    base = path_join(directory, tail)
-    if tail in directories:
-        for suffix in finder_suffixes:
-            if "__init__" + suffix in trees[base][0]:
-                return answered_spec(name, path_join(base, "__init__" + suffix))
-    for suffix in finder_suffixes:
-        if tail + suffix in files:
-            return answered_spec(name, path_join(directory, tail + suffix))
-    if tail in directories:
-        spec = bootstrap.ModuleSpec(name, None, is_package=True)
-        spec.submodule_search_locations = [base]
-        return spec
-    return None
-
-def tree_path_spec(name, search):
-    # The path finder's answer for submodule `name` in the directories `search`, each one the
-    # parent walked answered from its walk (tree_spec), each other one on the disk: the first
-    # module or package, else a namespace package of the portions found.
-    portions = []
-    for entry in search:
-        if not isinstance(entry, str):
-            continue
-        spec = tree_spec(name, entry) if entry in trees else path_finder.find_spec(name, [entry])
-        if spec is None:
-            continue
-        if spec.loader is not None:
-            return spec
-        portions.extend(spec.submodule_search_locations or ())
-    if not portions:
-        return None
-    spec = bootstrap.ModuleSpec(name, None, is_package=True)
-    spec.submodule_search_locations = portions
-    return spec
-
-def editable_table(finder):
-    # The table of setuptools' editable finder `finder` (the MAPPING of the module setuptools
-    # generates for it), None for any other finder.
-    if not isinstance(finder, type) or finder.__name__ != "_EditableFinder":
-        return None
-    module = sys.modules.get(finder.__module__)
-    table = None if module is None else vars(module).get("MAPPING")
-    return table if type(table) is dict else None
-
-def later_spec(name, search):
-    # What the finders after the path finder in sys.meta_path answer, asked in order as the
-    # import system asks them once the path finder found nothing; setuptools' editable finder's
-    # answer read from the parent's table for a top-level name it changed, and for an immediate
-    # submodule the path finder's in the mapped directory (tree_path_spec). Where none answers,
-    # the import's own error.
-    finders = sys.meta_path
-    for finder in finders[finders.index(path_finder) + 1 :]:
-        table = editable_table(finder)
-        parent = name.rpartition(".")[0]
-        if table is not None and search is None and name in mapped and name in table:
-            origin = mapped[name]
-            spec = None if origin is None else answered_spec(name, origin)
-        elif table is not None and search is not None and parent in table:
-            spec = tree_path_spec(name, [table[parent]])
-        else:
-            find = getattr(finder, "find_spec", None)
-            spec = None if find is None else find(name, search)
-        if spec is not None:
-            return spec
-    raise ModuleNotFoundError("No module named " + repr(name), name=name)
+    # The module or regular package `name` that path entry `entry` holds, or None; read through
+    # a prediction's records where the overlay is installed, as every path finder lookup is.
+    spec = path_finder.find_spec(name, [entry])
+    return None if spec is None or spec.loader is None else spec
 
 class ProbeImports:
     @staticmethod
     def find_spec(name, target_path=None, target=None):
         if target_path is not None:
-            # A submodule's lookup: the parent's walk answers it in each directory it walked.
-            if not any(isinstance(entry, str) and entry in trees for entry in target_path):
-                return None
-            return tree_path_spec(name, target_path) or later_spec(name, target_path)
+            # A submodule's lookup stays the path finder's.
+            return None
         if running_main and name == main_top:
             spec = path_finder.find_spec(name)
             # A later meta-path finder may supply main from an editable install.
             if spec is not None:
                 selections[id(spec)] = (spec, (spec.origin, "library", None), spec.loader, name)
             return spec
-        changed = name in foreseen or name in mapped
         found = None
         winner = None
         kind = "library"
@@ -1308,10 +1017,9 @@ class ProbeImports:
             for entry in sys.path:
                 if not isinstance(entry, str):
                     continue
-                looked = entry_lookup(name, entry)
-                if looked is None:
+                found = entry_lookup(name, entry)
+                if found is None:
                     continue
-                found, origin = looked
                 folder = None
                 try:
                     status = path_os.stat(entry or ".")
@@ -1321,22 +1029,21 @@ class ProbeImports:
                     candidate = candidates[name].get((status.st_dev, status.st_ino))
                     if candidate is not None:
                         folder, kind = candidate
-                winner = (origin, kind, folder)
+                winner = (found.origin, kind, folder)
                 break
         if winner is None:
-            found = view_path_spec(name)
+            found = path_finder.find_spec(name)
             if found is None:
-                # Keep later meta-path finders, including editable and synthetic-module
-                # importers; where the parent's answers change this name, the path finder after
-                # this one would read the disk, so they are asked here.
-                return later_spec(name, None) if changed else None
+                # Later meta-path finders, editable and synthetic-module importers among them,
+                # answer as the import system asks them.
+                return None
             winner = (found.origin, kind, None)
         if kind == "candidate":
             # The clean module loads in the candidate's place. Where there is none, the import
             # goes on to the path finder over sys.path, which finds this winner, unselected.
             found = path_finder.find_spec(name, path)
             if found is None:
-                return view_path_spec(name) if name in foreseen else None
+                return None
         selections[id(found)] = (found, winner, found.loader, name)
         if kind == "candidate":
             observe_loader(found.loader)
@@ -1375,10 +1082,14 @@ if tool is not None:
     # Measurement ends here: nothing that runs while the report is written or at exit is a
     # child's import.
     for code in load_starts.values():
-        monitoring.set_local_events(tool, code, monitoring.events.NO_EVENTS)
+        drop_local(code)
     for known in entry_codes.values():
-        monitoring.set_local_events(tool, known["code"], monitoring.events.NO_EVENTS)
-    monitoring.register_callback(tool, monitoring.events.PY_START, None)
+        drop_local(known["code"])
+    if not overlay:
+        monitoring.register_callback(tool, monitoring.events.PY_START, None)
+if overlay:
+    overlay.close()
+if tool is not None:
     monitoring.free_tool_id(tool)
 if attribution_failures:
     # The parent refuses every suspect, with this reason, the last line of stderr.
@@ -1454,17 +1165,11 @@ def _probe_child(
         tuple(module for module, _, _ in context.candidates),
         tuple(folder for _, folder, _ in context.candidates),
         tuple(kind.value for _, _, kind in context.candidates),
-        tuple(module for module, _, _ in context.foreseen),
-        tuple(folder for _, folder, _ in context.foreseen),
-        tuple(origin for _, _, origin in context.foreseen),
-        tuple(name for name, _ in context.mapped),
-        tuple(origin for _, origin in context.mapped),
-        context.directories,
     )
     fields = list[str]()
     for section in sections:
         fields.extend((str(len(section)), *section))
-    fields.extend(restored_load.fields(context.payloads))
+    fields.extend(restored_load.fields(context.records))
     if child.runs_main:
         for key, value in sorted(context.main.items()):
             fields.extend((key, value))
@@ -1479,11 +1184,11 @@ def _probe_child(
     try:
         with tempfile.TemporaryFile() as report:
             proc = subprocess.run(
-                [*command, str(report.fileno()), restored_load.__file__],
+                [*command, str(report.fileno()), restored_load.__file__, restored_archive.__file__],
                 input=os.fsencode("\0".join(fields)),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
-                pass_fds=(report.fileno(),),
+                pass_fds=(report.fileno(), *context.fds),
                 env=environment,
                 # The deadline `loaded_source._confirm` gives its interpreter, shared so a probe
                 # waits as long.
@@ -1492,7 +1197,14 @@ def _probe_child(
             )
             if proc.returncode != 0:
                 lines = proc.stderr.decode(errors="replace").strip().splitlines()
-                return None, f"exit {proc.returncode}: {lines[-1] if lines else 'no output'}"
+                limit = next(
+                    (line for line in lines if line.startswith("Pivot prediction platform limit:")),
+                    None,
+                )
+                return (
+                    None,
+                    limit or f"exit {proc.returncode}: {lines[-1] if lines else 'no output'}",
+                )
             report.seek(0)
             text = report.read()
     except (OSError, subprocess.TimeoutExpired) as exc:

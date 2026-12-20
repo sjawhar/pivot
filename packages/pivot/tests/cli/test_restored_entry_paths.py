@@ -94,6 +94,7 @@ _DIRECTORY_LINK_TEST = "test_an_output_holding_a_link_to_a_directory_the_start_r
 _EDITED_OBJECT_TEST = (
     "test_a_directory_restore_from_an_object_edited_through_its_hard_link_fails_as_foreseen"
 )
+_CROSS_OUTPUT_TEST = "test_a_restore_meets_the_edit_another_outputs_check_read_in_their_object"
 
 # The predictions each test case compares in the normal test job, by the case's node name
 _PARTS: dict[str, tuple[str, ...]] = {
@@ -113,6 +114,7 @@ _PARTS: dict[str, tuple[str, ...]] = {
     f"{_DIRECTORY_LINK_TEST}[present-target-control-keep-going]": ("explain",),
     f"{_DIRECTORY_LINK_TEST}[present-target-control-leave-out]": ("dry_run",),
     f"{_EDITED_OBJECT_TEST}[copy-control]": ("dry_run",),
+    f"{_CROSS_OUTPUT_TEST}[private-copy-control]": ("dry_run",),
     # Regression rows: each test's rows between them hold every prediction it makes, and a lone
     # row the prediction its defect was first seen on
     f"{_RECREATED_OUTPUT_TEST}[recreated-parent]": ("dry_run",),
@@ -122,6 +124,7 @@ _PARTS: dict[str, tuple[str, ...]] = {
     f"{_DIRECTORY_LINK_TEST}[restored-target-keep-going]": ("explain",),
     f"{_DIRECTORY_LINK_TEST}[restored-target-leave-out]": ("dry_run",),
     f"{_EDITED_OBJECT_TEST}[hard-link-edited]": _ORDINARY,
+    f"{_CROSS_OUTPUT_TEST}[shared-object]": _ORDINARY,
 }
 
 # The regression rows of each test with more than one, which hold every prediction of their
@@ -142,6 +145,7 @@ _REGRESSION_GROUPS = {
 _FIRST_SEEN = {
     f"{_SIDECAR_LINK_TEST}[restored-target]": "dry_run",
     f"{_EDITED_OBJECT_TEST}[hard-link-edited]": "dry_run",
+    f"{_CROSS_OUTPUT_TEST}[shared-object]": "dry_run",
 }
 
 # The full grid: each test case, on every prediction
@@ -151,7 +155,13 @@ _FULL = list(_PARTS)
 _SEEDED = helpers.seeded_cases(_FULL, [])
 
 # The tests that predict `pivot repro` itself, on every prediction of ``_ORDINARY``
-_ORDINARY_TESTS = (_LINKS_TEST, _PARENT_CODE_TEST, _SIDECAR_LINK_TEST, _EDITED_OBJECT_TEST)
+_ORDINARY_TESTS = (
+    _LINKS_TEST,
+    _PARENT_CODE_TEST,
+    _SIDECAR_LINK_TEST,
+    _EDITED_OBJECT_TEST,
+    _CROSS_OUTPUT_TEST,
+)
 
 
 def _surfaces(request: pytest.FixtureRequest, every: tuple[str, ...]) -> tuple[str, ...]:
@@ -822,6 +832,108 @@ def test_a_directory_restore_from_an_object_edited_through_its_hard_link_fails_a
             prediction,
         )
         assert prediction.decisions["p/b"].waits_on == ["p/a"], (surface, prediction)
+
+
+_CROSS_OUTPUT = """\
+from typing import Annotated, TypedDict
+
+from pivot import Pipeline, directory, stage
+
+
+class Made(TypedDict):
+    a_missing: Annotated[dict[str, str], directory]
+    z_evidence: Annotated[dict[str, str], directory]
+
+
+@stage
+def a(raw: str) -> Made:
+    return {"a_missing": {"member.txt": raw.upper()}, "z_evidence": {"member.txt": raw.upper()}}
+
+
+@stage
+def use_missing(files: dict[str, str]) -> str:
+    return files["member.txt"] + "missing"
+
+
+@stage
+def use_evidence(files: dict[str, str]) -> str:
+    return files["member.txt"] + "evidence"
+
+
+with Pipeline("p") as pipeline:
+    made = a(pipeline.input("seed.txt"))
+    use_missing(made.a_missing)
+    use_evidence(made.z_evidence)
+"""
+
+
+def _helper_cross_output_seed(directory: pathlib.Path) -> None:
+    """p/a writes the directories data/p/a/a_missing and data/p/a/z_evidence, each holding
+    member.txt with the same bytes, hard links of one cache object; both consumers ran."""
+    root, _ = helpers.git_project(directory)
+    agreement._configure(root, {"cache.checkout_mode": ["hardlink"]})
+    raw = root / "data" / "raw"
+    raw.mkdir(parents=True)
+    (raw / "seed.txt").write_text("seed\n")
+    (root / "pipeline.py").write_text(_CROSS_OUTPUT)
+    agreement._seed(root)
+
+
+@pytest.mark.parametrize(
+    "private",
+    [pytest.param(False, id="shared-object"), pytest.param(True, id="private-copy-control")],
+)
+def test_a_restore_meets_the_edit_another_outputs_check_read_in_their_object(
+    tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
+    projects: helpers.SharedProjects,
+    private: bool,
+) -> None:
+    """p/a's directory outputs a_missing and z_evidence hold member.txt, both hard links of one
+    cache object. a_missing is deleted and z_evidence/member.txt edited in place. p/a's check of
+    its outputs reads the edit in z_evidence before its restore of a_missing, the first output,
+    stages member.txt from that object: the edit changed the object, so the restore fails and
+    both consumers are blocked. Where member.txt was first made a private copy, the object stays
+    intact: the run restores both outputs and the consumers skip. Each prediction foresees the
+    same."""
+    root, _ = projects.git_project("cross-output", _helper_cross_output_seed, tmp_path / "case")
+    missing = root / "data" / "p" / "a" / "a_missing"
+    evidence = root / "data" / "p" / "a" / "z_evidence" / "member.txt"
+    assert evidence.samefile(missing / "member.txt")
+    removal.clear_path(missing)
+    if private:
+        evidence.unlink()
+        evidence.write_bytes(b"SEED\n")
+    evidence.chmod(0o644)
+    with evidence.open("r+b") as handle:
+        handle.truncate(0)
+        handle.write(b"EDIT\n")
+
+    predictions = restored._helper_ordinary_predictions(root, _surfaces(request, _ORDINARY))
+    assert not missing.exists()
+    ran = restored._helper_run(root, ("repro",))
+
+    if private:
+        assert ran.returncode == 0, ran.stderr
+        assert (ran["p/a"].outcome, ran["p/use_missing"].outcome) == ("restore", "skip"), ran.events
+        assert (missing / "member.txt").read_bytes() == b"SEED\n"
+        restored._helper_assert_predictions(predictions, ran)
+        return
+    reason = (
+        f"Cannot restore {missing}: staged directory does not match its recorded listing: "
+        + "file 'member.txt' has content hash d7f68d278f2e0ff2, expected 6002832ea470648f"
+    )
+    assert ran.returncode == 1, ran.stderr
+    assert _helper_completed(ran, "p/a")["status"] == "failed", ran.events
+    assert str(_helper_completed(ran, "p/a")["reason"]).split("\n", 1)[0] == reason
+    assert "p/use_missing" not in ran and "p/use_evidence" not in ran, ran.events
+    for surface, prediction in predictions.items():
+        assert (prediction.decisions["p/a"], prediction.reasons["p/a"]) == (ran["p/a"], reason), (
+            surface,
+            prediction,
+        )
+        for consumer in ("p/use_missing", "p/use_evidence"):
+            assert prediction.decisions[consumer].waits_on == ["p/a"], (surface, prediction)
 
 
 def test_restored_entry_parts_cover_every_prediction() -> None:

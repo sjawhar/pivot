@@ -439,6 +439,26 @@ class Restores:
             if len(key) > depth and not self._trie[key].alias
         )
 
+    def entries(self) -> tuple[tuple[pathlib.Path, Restored], ...]:
+        """Each restore the record keeps, by where its entry stands, in path order."""
+        return tuple(
+            sorted(
+                ((stored.at, stored.entry) for stored in self._trie.values() if not stored.alias),
+                key=lambda item: item[0].parts,
+            )
+        )
+
+    def records(self) -> tuple[tuple[pathlib.Path, RestoredAt, bool], ...]:
+        """Each final key, its restored entry and whether it is a symlink target's projection."""
+        return tuple(
+            (
+                pathlib.Path(*key),
+                RestoredAt(self._trie[key].entry, self._trie[key].inside),
+                self._trie[key].alias,
+            )
+            for key in sorted(self._trie.keys())
+        )
+
     def mode[T](
         self, path: pathlib.Path, removed: pygtrie.Trie[T] | None, *, follow: bool = True
     ) -> Projected | None:

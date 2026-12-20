@@ -139,6 +139,30 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   download publishes, including one inside a restored directory, is read in memory from the
   downloaded bytes with zipimport's member and bytecode precedence; missing downloads, failed
   reads and invalid archives find no module and write no cache object.
+- **`test_confirmed_parent_lookups.py`** - Real confirming interpreters and the real confirmation
+  cache compare a prediction with the disk after the run's writes and with a fresh disk check:
+  a restored namespace portion, a parent initializer edited at the same path, simultaneous
+  initializer and portion restores, a `.pkg` file restored alone, removal of the first of two
+  extending initializers, an extending initializer restored into a namespace parent, and relative
+  or absolute search entries containing `.` components. Plain-initializer and ordinary-path
+  controls keep each refusal tied to the parent's import result. A confirming child whose
+  sitecustomize installs a `.custom`-only `FileFinder` or a non-`FileFinder` hook keeps that
+  finder's answer (default-finder control). A kept confirmation whose child imported from an
+  untouched zip archive is reused only while the archive's table and the member bytes read
+  through the recorded table entry replay the same; an added member changes the table alone.
+- **`test_memory_zip_lookup.py`** - A zip archive only a download of the run publishes is looked
+  up in memory and answers as CPython's `zipimport` answers for the same bytes in a file: stored,
+  deflated and bytecode controls; a member whose CRC is wrong (found); a bzip2 or lzma member,
+  also a source a checked hash reads (zipimport's `zlib.error`); data cut short (`OSError`); a
+  missing local header (found with no file); a bytecode header cut short, bytecode of no code
+  object and source that does not compile (raised); an end record that counts other entries (no
+  archive); a name marked UTF-8 that is not (raised). Nothing is written.
+- **`../test_restored_archive.py`** - Actual imports through the shared overlay/archive loader,
+  paired with disk `zipimport` controls: stored, deflated and wrong-CRC source; sourceless,
+  preferred, stale and checked-hash bytecode; regular and namespace package children; bzip2,
+  lzma, invalid source, short bytecode and bad-magic failures. Source inspection reads
+  zipimport's sibling source when bytecode runs, while `get_code` and execution keep the selected
+  bytecode. Loading the child helper imports only `sys`.
 - **`../storage/test_run_writes.py`** - Notes of the run's writes from many threads at once each
   start a generation and never drop the import caches at the same time.
 - **`../cli/test_body_import_restored.py`** - Every prediction of `pivot repro --checkout-missing`
@@ -168,7 +192,10 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   filesystem finder takes by its own `.nbpy` suffix is refused as the start restores it (`NB`),
   each with a control. Functions compiled under the name of a tracked file are classified after
   its restore, both as defaults sharing a manifest key (`SK1R`, `SK1M`, `SK0F`; file-present
-  control `SK1R0`) and as called functions (`CV1`; `CV0F`). The runs these rows predict are `pivot repro`
+  control `SK1R0`) and as called functions (`CV1`; `CV0F`). Seeded full products also retain a
+  mapped-file restore at the start behind an existing lock/cache row (`EDL`, `EDL0`) and beside
+  a held library namesake (`EW1`, `EW0`), in all three checkout families, including
+  `--keep-going --checkout-missing`. The runs these rows predict are `pivot repro`
   plain, with `--keep-going` and in leave-out mode, each also with `--checkout-missing`; each case
   reads a part of their predictions in the normal test job (`_PARTS`), between them every
   prediction of every family, and a case of the range `PIVOT_DIFFERENTIAL_SEEDS` names reads every

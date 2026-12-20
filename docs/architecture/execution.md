@@ -1314,10 +1314,11 @@ later paths and stages (`MissingTrackedFiles.effects`). Each whole-pipeline repo
 A directory restored file by file checks its staging against the listing before it swaps it in
 (`cache._directory_restore_mismatch`): each member's size, then its content hash. The
 prediction reads each member's object size, and takes the content hash where the object shares
-its inode with a workspace file its output check found changed, the hash that check read: an
-edit through a hard link of the object changed the object too, so the run's staged member holds
-the edited bytes and the restore fails with the run's reason. An object changed any other way
-only the restore's own read tells.
+its inode with a workspace file that an earlier output check of the walk found changed, of any
+output, the hash that check read (`workspace.Foreseen.changed_hash`): an edit through a hard
+link of the object changed the object too, so the run's staged member holds the edited bytes
+and the restore fails with the run's reason. An object changed any other way, or through a
+file no check before the restore read, only the restore's own read tells.
 
 An untargeted `pivot checkout` starts tracked restores in discovery order and, with `--force`,
 also replaces present paths. Its mapped-stage expansion foresees those restores in start order

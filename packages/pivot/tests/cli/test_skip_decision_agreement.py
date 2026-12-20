@@ -1245,6 +1245,7 @@ _C_TESTS_ROWS = frozenset(
         "test_read_objects_known_on_the_current_remote_are_skip",
         "test_a_chain_below_a_stage_that_runs_waits",
         "test_a_mapped_stage_whose_producer_is_not_current_waits",
+        "test_a_mapped_stage_that_waits_names_each_producer_of_its_inputs_not_current",
         "test_a_mapped_stage_whose_producer_is_current_or_restored_from_a_row_is_expanded",
         "test_a_stage_reading_a_path_of_a_mapped_stage_the_run_never_expands_is_decided_as_it_runs",
         "test_a_mapped_stage_reading_a_stage_that_cannot_run_waits_and_removes_nothing",
@@ -1507,23 +1508,13 @@ _PARTS: dict[str, dict[str, tuple[str, ...]]] = {
         "row": ("leave_out",),
     },
     "test_a_stage_reading_a_path_a_waiting_mapped_stage_may_remove_waits_on_it": {
-        "producer_params_changed": ("api", "leave_out"),
+        "producer_params_changed": ("api", "status", "dry_run", "dry_run_text", "leave_out"),
     },
     "test_a_stage_reading_a_path_an_expanded_mapped_stage_keeps_does_not_wait": {
         "producer_current": ("status",),
     },
     "test_a_prediction_refuses_a_hidden_module_where_its_run_sends_that_reader_to_a_worker": {
         "json_py_in_the_project": ("dry_run",),
-    },
-    "test_a_mapped_stage_that_waits_names_each_producer_of_its_inputs_not_current": {
-        "producer_and_shared_input_not_current": ("api", "status"),
-        "mapped_over_a_mapped_stage_that_waits": ("api", "status"),
-        "mapped_over_a_mapped_stage_and_its_producer": (
-            "api",
-            "status",
-            "dry_run",
-            "dry_run_text",
-        ),
     },
 }
 

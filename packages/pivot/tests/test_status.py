@@ -4,12 +4,14 @@ import json
 import os
 import shutil
 import stat
+import sys
+import types
 from typing import TYPE_CHECKING, Any
 
 import lmdb
 import pytest
 
-from pivot import cli, config, discovery, exceptions, executor, registry, status
+from pivot import cli, config, discovery, exceptions, executor, fingerprint, registry, status
 from pivot.engine import graph as engine_graph
 from pivot.engine import start
 from pivot.executor import core as executor_core
@@ -1233,3 +1235,71 @@ def test_expand_current_refuses_over_an_unfingerprintable_producer_with_its_step
     assert "globals()" in reason, reason
     assert result["refused"] == {"p/mapped"}
     assert result["not_expanded"] == {"p/mapped": reason}
+
+
+_SHARED_BODY_IMPORT = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def a() -> str:
+    import vr_missing_status_library
+
+    return str(vr_missing_status_library.VALUE)
+
+
+@stage
+def b() -> str:
+    import vr_missing_status_library
+
+    return str(vr_missing_status_library.VALUE)
+
+
+with Pipeline("p") as pipeline:
+    a()
+    b()
+"""
+
+
+@pytest.mark.parametrize("dry_run", [False, True], ids=["status", "dry-run"])
+def test_a_plan_walk_shares_its_disk_module_lookups_across_stages(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture, dry_run: bool
+) -> None:
+    """Both stages read one missing library name and one unloaded project's source digest.
+    Each disk read is shared, not asked again after every stage's separate attempt."""
+    pipeline = helpers.discover_project(tmp_path, monkeypatch, {}, _SHARED_BODY_IMPORT)
+    source = tmp_path / "project" / "vr_status_source.py"
+    source.write_text("VALUE = 1\n")
+    module = types.ModuleType("vr_status_source")
+    module.__file__ = str(source)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    answered = mocker.spy(fingerprint, "_answer")
+    if dry_run:
+        plan = start.plan(
+            pipeline,
+            None,
+            single_stage=False,
+            force=False,
+            on_error=OnError.FAIL,
+            all_pipelines=False,
+            allow_uncached_incremental=False,
+            checkout_missing=False,
+            resource_capacity={},
+            cpu_capacity=1,
+            cache_dir=config.locate_cache_dir(),
+            writes=False,
+        )
+        walked = status.walk_plan(pipeline, plan, None, force=False, writes=False)
+    else:
+        _, walked = status.walk_decisions(
+            pipeline, None, None, None, single_stage=False, force=False
+        )
+    assert set(walked.explanations) == {"p/a", "p/b"}
+    reads = {
+        read: sum(
+            call.args[0] == read and lock.view_of(call.args[1]) is workspace.DISK
+            for call in answered.call_args_list
+        )
+        for read in (("user", "vr_missing_status_library"), ("digest", str(source)))
+    }
+    assert reads == {("user", "vr_missing_status_library"): 1, ("digest", str(source)): 1}

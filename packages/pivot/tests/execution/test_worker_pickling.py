@@ -107,7 +107,6 @@ from pivot import types as pivot_types
 from pivot.executor import core as executor_core
 from pivot.executor import worker
 from pivot.storage import store as store_mod
-from pivot.storage import workspace
 from tests import helpers, shared_wrappers
 
 if TYPE_CHECKING:
@@ -10351,7 +10350,7 @@ def _helper_submission_info(
     stage_info = pipeline.get_stage("transport/_helper_submission_stage")
     return executor_core.prepare_worker_info(
         stage_info,
-        stage_code.stage_code(pipeline, stage_info, tmp_path, view=workspace.DISK, published=None),
+        stage_code.stage_code(pipeline, stage_info, tmp_path, foresee=None),
         parameters.ParamsOverrides(),
         "transport-run",
         True,

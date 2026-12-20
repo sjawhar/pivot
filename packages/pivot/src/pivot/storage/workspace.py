@@ -13,7 +13,7 @@ import stat
 import time
 from typing import TYPE_CHECKING, NamedTuple, final
 
-from pivot import config
+from pivot import config, restored_load
 from pivot import state_dir as state_dir_mod
 from pivot.storage import path_forms, restore_record
 
@@ -21,10 +21,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
 
     import pygtrie
-
-# The links one resolution follows before the kernel refuses it with ``ELOOP`` (Linux's
-# ``MAXSYMLINKS``)
-_MAX_LINKS = 40
 
 
 def _no_bit(directory: pathlib.Path) -> bool:
@@ -133,6 +129,18 @@ class Effects(NamedTuple):
         self.writable.update(effects.writable)
 
 
+class ChangedEntries(NamedTuple):
+    """The entries the run's writes a view records leave changed (``Foreseen.changed_entries``),
+    each where it stands."""
+
+    removed: tuple[pathlib.Path, ...]
+    """Each removed entry, as the disk's own resolution of its directory names it, in path
+    order; all below it is gone too, but for the restores below it."""
+    restored: tuple[tuple[pathlib.Path, restore_record.Restored], ...]
+    """Each restored entry by where it stands (its directory resolved through the view, then its
+    name), in path order; one inside another replaces what that one wrote there."""
+
+
 class _Times(NamedTuple):
     """The times the run sets on entries (``Foreseen.set_times``)."""
 
@@ -163,11 +171,14 @@ class Foreseen:
     directory the chmod reached (``keep_write_bit``). An entry the run sets a time on
     (``set_times``) reads with that time: an inode on the disk under each of its names, an entry
     only the record holds until a later removal or restore replaces it. With nothing recorded,
-    each read is ``DISK``'s, and resolves no path that ``DISK``'s does not."""
+    each read is ``DISK``'s, and resolves no path that ``DISK``'s does not. Beside the writes it
+    keeps what the walk's output checks read of each file they found unlike its record
+    (``changed_hash``)."""
 
     __slots__ = (
         "_at",
         "_bits",
+        "_changed",
         "_entries",
         "_recording",
         "_recordings",
@@ -200,6 +211,10 @@ class Foreseen:
         """Each list of recordings a write joins: this view's (``_recording``), then that of each
         view it is a trial of (``trial``), read live, since each write a trial records is that
         view's too."""
+        self._changed: dict[tuple[int, int], str] = dict[tuple[int, int], str]()
+        """The content hash an output check of the walk read of each file it found unlike its
+        record, by the device and inode numbers of the file: a cache object that is that inode
+        holds those bytes, whichever of the paths naming it the run's writes then remove."""
 
     @classmethod
     def empty(cls) -> Foreseen:
@@ -232,23 +247,37 @@ class Foreseen:
         after."""
         view = Foreseen(self._at, self._entries, set(self._bits), self._restores, self._times)
         view._recordings = (view._recording, *self._recordings)
+        view._changed = self._changed
         return view
 
     def copy(self) -> Foreseen:
         """A view of its own that starts from this view's record, which nothing it records
         joins, and no recording: a walk's view, from the start's (``status._walk``), whose later
         writes the start's own reads never see."""
-        return Foreseen(
+        view = Foreseen(
             self._at.copy(),
             self._entries.copy(),
             set(self._bits),
             self._restores.copy(),
             _Times(dict(self._times.inodes), self._times.entries.copy()),
         )
+        view._changed = dict(self._changed)
+        return view
 
     def bits(self) -> frozenset[pathlib.Path]:
         """Each directory whose owner write bit the record holds set."""
         return frozenset(self._bits)
+
+    def record_changed(self, held: os.stat_result, digest: str) -> None:
+        """Record that an output check read ``digest`` of the file whose status is ``held``,
+        which it found unlike its record."""
+        self._changed[(held.st_dev, held.st_ino)] = digest
+
+    def changed_hash(self, held: os.stat_result) -> str | None:
+        """The content hash an output check of the walk read of the file that is the inode whose
+        status is ``held``, where it found that file unlike its record (``record_changed``); else
+        None."""
+        return self._changed.get((held.st_dev, held.st_ino))
 
     def add_bits(self, bits: Iterable[pathlib.Path]) -> None:
         """Record the write bits ``bits``, each named as ``bits`` names them."""
@@ -606,6 +635,29 @@ class Foreseen:
             return ()
         return self._restores.inside(self._form(directory))
 
+    def changed_entries(self) -> ChangedEntries:
+        """Each entry the record removes and each it restores, as they stand now: a later write
+        at or above an earlier one's path has replaced it. A snapshot, which no later write
+        changes."""
+        removed = sorted({write.disk for write in self._entries.values()}, key=lambda p: p.parts)
+        return ChangedEntries(tuple(removed), self._restores.entries())
+
+    def restore_records(self) -> tuple[tuple[pathlib.Path, restore_record.RestoredAt, bool], ...]:
+        """Each final restore key, including symlink-target projections."""
+        return self._restores.records()
+
+    def import_entry(self, path: pathlib.Path) -> tuple[int | None, bool, bool]:
+        """The no-follow component fact used by the shared import resolver."""
+        return resolution_entry(path, self._entries, self._restores)
+
+    def import_searchable(self, path: pathlib.Path) -> tuple[bool, bool]:
+        """Search permission before `.` or `..` in the shared import resolver."""
+        return resolution_searchable(path, self._entries, self._restores)
+
+    def import_link(self, path: pathlib.Path) -> str:
+        """The link target used by the shared import resolver."""
+        return self._restores.link_target(path)
+
     def standing(self, path: pathlib.Path) -> bool:
         if self.removed(path):
             return False
@@ -663,15 +715,6 @@ def _reached(directory: pathlib.Path) -> pathlib.Path:
     return pathlib.Path(os.path.realpath(directory))
 
 
-class _Link(NamedTuple):
-    """A symlink the walk (``_resolution``) follows, held on its stack below the parts of its
-    target, so the walk knows where that target is resolved: the link, and the count of links
-    followed before it."""
-
-    path: pathlib.Path
-    links: int
-
-
 class _Resolution(NamedTuple):
     """What resolving a path meets (``_resolution``)."""
 
@@ -718,6 +761,37 @@ def restored_resolution(
     return _resolution(path, entries, whole=whole, restores=restores)
 
 
+def resolution_entry(
+    path: pathlib.Path,
+    entries: pygtrie.Trie[Write] | None,
+    restores: restore_record.Restores | None,
+) -> tuple[int | None, bool, bool]:
+    """The component's mode, removal mark and whether the view decided either."""
+    gone = entries is not None and path_forms.enclosing(entries, path) is not None
+    try:
+        projected = None if restores is None else restores.mode(path, entries, follow=False)
+        if projected is not None:
+            return projected.mode or None, projected.mode == 0, True
+        return None if gone else os.lstat(path).st_mode, gone, gone
+    except FileNotFoundError:
+        return None, gone, False
+
+
+def resolution_searchable(
+    path: pathlib.Path,
+    entries: pygtrie.Trie[Write] | None,
+    restores: restore_record.Restores | None,
+) -> tuple[bool, bool]:
+    """Search permission before `.` or `..`, and whether a restore supplied the mode."""
+    projected = None if restores is None else restores.mode(path, entries)
+    can_search = (
+        bool(projected.mode & stat.S_IXUSR)
+        if projected is not None
+        else state_dir_mod.effective_access(path, os.X_OK)
+    )
+    return can_search, projected is not None
+
+
 def _resolution(
     path: pathlib.Path,
     entries: pygtrie.Trie[Write] | None,
@@ -726,124 +800,26 @@ def _resolution(
     walked: list[pathlib.Path] | None = None,
     restores: restore_record.Restores | None = None,
 ) -> _Resolution:
-    """Resolve ``path`` as Python 3.13's ``os.path.realpath`` does, step for step, where each
-    entry ``entries`` holds (``Foreseen._entries``) is absent with all below it: realpath goes on
-    past an absent component by name. On the way, note where the kernel's resolution stops
-    instead, both for a lookup (``os.stat``) and for an open that makes the entry (``O_CREAT``):
-    a missing or removed component (for the open, one with more after it), one that is no
-    directory with more after it, a directory this user cannot search (``os.lstat``'s error, or
-    ``effective_access`` before ``.`` or ``..``), a loop or more than ``_MAX_LINKS`` links; and,
-    for the open, a last name written as a directory, which it refuses before looking it up.
-    Each resolution stops at the first; unless ``whole``, the walk stops once both have. Each
-    component the walk finds standing joins ``walked``, where given, each time the walk meets
-    it."""
-    text = os.fspath(path)
-    current = pathlib.Path("/" if text.startswith("/") else os.getcwd())
-    rest = list[str | _Link](reversed(text.split("/")))
-    parts = len(rest)
-    names = parts - rest.count("")
-    seen = dict[pathlib.Path, pathlib.Path | None]()
-    inside = dict[pathlib.Path, int]()
-    links = 0
-    looked: int | None = None
-    removed = False
-    made: int | None = None
-    touched = False
-    while parts and (whole or looked is None or made is None):
-        part = rest.pop()
-        if isinstance(part, _Link):
-            seen[part.path] = current
-            inside[part.path] = links - part.links
-            continue
-        parts -= 1
-        if not part:
-            continue
-        names -= 1
-        last = not names
-        if part in (".", ".."):
-            projected = None if restores is None else restores.mode(current, entries)
-            touched = touched or projected is not None
-            searchable = (
-                bool(projected.mode & stat.S_IXUSR)
-                if projected is not None
-                else state_dir_mod.effective_access(current, os.X_OK)
-            )
-            if not (looked and made) and not searchable:
-                looked, made = looked or errno.EACCES, made or errno.EACCES
-            elif last:
-                made = made or errno.EISDIR
-            if part == "..":
-                current = current.parent
-            continue
-        candidate = current / part
-        gone = entries is not None and path_forms.enclosing(entries, candidate) is not None
-        try:
-            projected = (
-                None if restores is None else restores.mode(candidate, entries, follow=False)
-            )
-            if projected is not None:
-                mode = projected.mode or None
-                gone = projected.mode == 0
-                touched = True
-            else:
-                mode = None if gone else os.lstat(candidate).st_mode
-                touched = touched or gone
-        except FileNotFoundError:
-            mode = None
-        except OSError as error:
-            looked, made = looked or error.errno, made or error.errno
-            current = candidate
-            continue
-        # Only empty parts after the last name: a trailing slash writes it as a directory
-        as_dir = last and parts > 0
-        if as_dir:
-            made = made or errno.EISDIR
-        if walked is not None and mode is not None:
-            walked.append(candidate)
-        if mode is None:
-            if looked is None:
-                looked, removed = errno.ENOENT, gone
-            if not last:
-                made = made or errno.ENOENT
-            current = candidate
-        elif not stat.S_ISLNK(mode):
-            if not stat.S_ISDIR(mode):
-                if not last or as_dir:
-                    looked = looked or errno.ENOTDIR
-                if not last:
-                    made = made or errno.ENOTDIR
-            current = candidate
-        elif candidate in seen:
-            # realpath takes what the link resolved to, or the link itself inside its own
-            # resolution, where the kernel follows it again and never ends
-            resolved = seen[candidate]
-            if resolved is None:
-                looked, made = looked or errno.ELOOP, made or errno.ELOOP
-                current = candidate
-            else:
-                links += inside[candidate]
-                if links > _MAX_LINKS:
-                    looked, made = looked or errno.ELOOP, made or errno.ELOOP
-                current = resolved
-        else:
-            links += 1
-            if links > _MAX_LINKS:
-                looked, made = looked or errno.ELOOP, made or errno.ELOOP
-            try:
-                target = (
-                    os.readlink(candidate) if restores is None else restores.link_target(candidate)
-                )
-            except OSError as error:
-                looked, made = looked or error.errno, made or error.errno
-                current = candidate
-                continue
-            if target.startswith("/"):
-                current = pathlib.Path("/")
-            seen[candidate] = None
-            rest.append(_Link(candidate, links - 1))
-            body = target.split("/")
-            rest.extend(reversed(body))
-            parts += len(body)
-            names += len(body) - body.count("")
-    problem = None if made is None else state_dir_mod.os_error(made, path)
-    return _Resolution(current, removed, looked is None, problem, touched)
+    """The shared realpath walk, with the view's component and permission projections."""
+
+    def entry(candidate: str) -> tuple[int | None, bool, bool]:
+        return resolution_entry(pathlib.Path(candidate), entries, restores)
+
+    def link(candidate: str) -> str:
+        at = pathlib.Path(candidate)
+        return os.readlink(at) if restores is None else restores.link_target(at)
+
+    def searchable(candidate: str) -> tuple[bool, bool]:
+        return resolution_searchable(pathlib.Path(candidate), entries, restores)
+
+    def record(candidate: str) -> None:
+        if walked is not None:
+            walked.append(pathlib.Path(candidate))
+
+    found = restored_load.resolve_path(
+        os.fspath(path), whole, entry, link, searchable, None if walked is None else record
+    )
+    problem = None if found.made is None else state_dir_mod.os_error(found.made, path)
+    return _Resolution(
+        pathlib.Path(found.path), found.removed, found.reached, problem, found.touched
+    )

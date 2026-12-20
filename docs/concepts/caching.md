@@ -594,6 +594,13 @@ under gVisor, `access(2)` refuses a write on a read-only mount for a FIFO or a
 device, which Linux allows as the open does, so a prediction there refuses a
 lock the run opens.
 
+The child interpreters a prediction starts load a restored extension module from
+an anonymous memory file on Linux, or a private temporary copy elsewhere, rather
+than from the workspace. A platform that forbids executing that scratch file
+(a kernel that forbids executable memory files, or a `noexec` temporary
+filesystem) can prevent the prediction's check from loading it although the
+run can. The prediction names that platform limit once.
+
 A prediction looks up a module a stage imports in its body as the run does, with
 Python's own finder reading through its view: each path entry's finder whose
 lookup is Python's `FileFinder`, whichever path hook made it, tries the suffixes
@@ -618,15 +625,22 @@ The first stage a run sends to a worker starts its worker pool, which first
 refuses a project file that would hide a module its workers import. A prediction
 of a one-shot run makes the same check when a stage it decides would go to a
 worker, on the workspace as its view holds it at that point: after the start's
-writes and the settles of the stages before that one. Its probe interpreters take
-the prediction's answer for each module of the project folder and the working
-directory, and each name setuptools' editable finder maps, whose lookup the view
-changes; every other import a probe interpreter makes reads the disk as it stands
-before the run, which is outside the rule above. It refuses with the run's
-error. A watch session's run fails each such stage instead, so its
-prediction does not refuse. A watch session fingerprints every stage before its
-first run and waits, with its pipeline invalid, where one fails; its prediction
-refuses with the errors the session shows.
+writes and the settles of the stages before that one. Its probe interpreters
+read each changed entry from that view: restored modules run their cached bytes
+in the child, and removed names are absent. Python's filesystem finder uses
+each search entry's own suffixes, including entries added by a static `.pth`
+file or `PYTHONPATH`, and follows links inside regular packages and namespace
+portions through those changes. Setuptools' recognized editable finder reads
+the same changes. Unchanged files and ZIP archives keep their native loaders;
+restored ZIP archives run the member Python's ZIP importer would select from
+their cached bytes. Custom finders keep the boundary described above. The
+probe's overlay shares the run's one monitoring tool when import attribution
+needs it, and uses none when it records no observations. The prediction refuses
+with the run's error. A watch
+session's run fails each such stage instead, so its prediction does not refuse.
+A watch session fingerprints every stage before its first run and waits, with
+its pipeline invalid, where one fails; its prediction refuses with the errors
+the session shows.
 
 | Outcome | Meaning |
 |---------|---------|

@@ -1,7 +1,7 @@
-"""The generation of the run's writes to the workspace in this process. Each batch of them (a
-restore or a removal) drops the import system's caches, so the run's next module lookup reads the
-disk as a new process does, and starts a new generation, at which the run's memo asks a disk read
-made at an earlier one again (`fingerprint`)."""
+"""The generation of the run's writes to the workspace in this process. Each restore, removal,
+output checkout or completed worker's output batch drops the import system's caches, so the
+run's next module lookup reads the disk as a new process does, and starts a new generation, at
+which the run's memo asks a disk read made at an earlier one again (`fingerprint`)."""
 
 from __future__ import annotations
 

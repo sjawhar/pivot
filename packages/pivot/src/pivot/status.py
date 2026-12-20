@@ -1380,8 +1380,7 @@ class _Walk:
             info,
             overrides=self.overrides,
             project_root=self.project_root,
-            view=self.foresight.workspace,
-            published=self.foresight.published,
+            foresee=self.foresight.lock_stores(),
         )
 
     def _prepare_kept(self, info: RegistryStageInfo) -> stage_code.Prepared:
@@ -1687,40 +1686,43 @@ def walk_plan(  # noqa: PLR0913 - the plan beside the run's options
     the others' (``_Walk.shown``)."""
     _t = metrics.start()
     try:
-        templates = set(plan.run_templates)
-        return _walk(
-            pipeline,
-            plan.execution_order,
-            _WalkInputs(
-                stages={name: info for name, info in plan.stages.items() if name not in templates},
-                templates=templates,
-                graph=plan.graph,
-                stage_dag=plan.stage_dag,
-                overrides=plan.overrides,
-                checks=plan.checks,
-                no_commit=plan.no_commit,
-                removes=plan.removes,
-                tracked=plan.tracked,
-                foresight=plan.foresight,
-                restorable=plan.found.effects,
-                refusal=plan.refusal,
-                links_refused=plan.links_refused,
-                old_instances=plan.old_instances,
-            ),
-            remote,
-            force=force,
-            allow_missing=allow_missing,
-            known=None,
-            jobs=batch.DEFAULT_CONCURRENCY,
-            foresee_downloads=True,
-            single_stage=single_stage,
-            targets=targets,
-            pull_current=pull_current,
-            writes=writes,
-            fingerprinting=fingerprinting,
-            shown=shown,
-            remote_reads=remote_reads,
-        )
+        with fingerprint.fingerprint_pass():
+            templates = set(plan.run_templates)
+            return _walk(
+                pipeline,
+                plan.execution_order,
+                _WalkInputs(
+                    stages={
+                        name: info for name, info in plan.stages.items() if name not in templates
+                    },
+                    templates=templates,
+                    graph=plan.graph,
+                    stage_dag=plan.stage_dag,
+                    overrides=plan.overrides,
+                    checks=plan.checks,
+                    no_commit=plan.no_commit,
+                    removes=plan.removes,
+                    tracked=plan.tracked,
+                    foresight=plan.foresight,
+                    restorable=plan.found.effects,
+                    refusal=plan.refusal,
+                    links_refused=plan.links_refused,
+                    old_instances=plan.old_instances,
+                ),
+                remote,
+                force=force,
+                allow_missing=allow_missing,
+                known=None,
+                jobs=batch.DEFAULT_CONCURRENCY,
+                foresee_downloads=True,
+                single_stage=single_stage,
+                targets=targets,
+                pull_current=pull_current,
+                writes=writes,
+                fingerprinting=fingerprinting,
+                shown=shown,
+                remote_reads=remote_reads,
+            )
     finally:
         metrics.end("status.walk_plan", _t)
 

@@ -488,7 +488,7 @@ def _helper_worker_info(root: pathlib.Path, pipeline: compose.Pipeline) -> worke
     stage_info = pipeline.get_stage("row23/stage")
     info = core.prepare_worker_info(
         stage_info,
-        stage_code.stage_code(pipeline, stage_info, root, view=workspace.DISK, published=None),
+        stage_code.stage_code(pipeline, stage_info, root, foresee=None),
         overrides={},
         run_id="untrusted-owner",
         force=False,
