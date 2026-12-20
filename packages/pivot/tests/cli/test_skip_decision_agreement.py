@@ -1243,6 +1243,15 @@ _DESIGN_ROWS = frozenset(
     }
 )
 
+# The tests that read none of ``_prediction``'s surfaces, so take no part of them: one reads a
+# prediction of its own (`pivot status --remote`), and the coverage test reads none
+_NO_SURFACES = frozenset(
+    {
+        "test_status_remote_decides_on_the_remote_index_it_corrects",
+        "test_skip_decision_fixed_cases_cover_every_fault_site_and_mode",
+    }
+)
+
 # What each case of the full grid reaches, by test, in the order of the module, and by id
 _REACHES: dict[str, dict[str, frozenset[str]]] = {
     "test_params_a_b_a_with_an_output_the_cache_lacks_is_run": {
@@ -4650,7 +4659,9 @@ def test_skip_decision_fixed_cases_cover_every_fault_site_and_mode(
     the `--dry-run` text (``_prediction``). Each test of ``_DESIGN_ROWS`` reads every surface:
     one of ``_FIXED`` has a fixed case outside ``_PARTS``, and any other takes no surfaces. Each
     test that takes surfaces is one of ``_FIXED``, and the fixed cases of those outside
-    ``_DESIGN_ROWS`` read every surface between them. A set ``PIVOT_DIFFERENTIAL_SEEDS`` names
+    ``_DESIGN_ROWS`` read every surface between them. Each other test that takes no surfaces is
+    one of ``_NO_SURFACES``, which make no prediction of ``_prediction``'s, so no test reads
+    every surface without the label of a Design row. A set ``PIVOT_DIFFERENTIAL_SEEDS`` names
     one or more cases of the full grid and none past it, and the tests run those on every
     surface beside their fixed cases (``_cases``): a range of one case that is not fixed runs it
     and every fixed case, and a range of one fixed case of ``_PARTS`` reads it on every
@@ -4685,6 +4696,18 @@ def test_skip_decision_fixed_cases_cover_every_fault_site_and_mode(
             assert "surfaces" not in tests[test], test
     assert (
         sorted(test for test, takes in tests.items() if "surfaces" in takes and test not in _FIXED)
+        == []
+    )
+    assert sorted(_NO_SURFACES - set(tests)) == []
+    assert _NO_SURFACES.isdisjoint(_DESIGN_ROWS)
+    for test in _NO_SURFACES:
+        assert "_prediction" not in globals()[test].__code__.co_names, test
+    assert (
+        sorted(
+            test
+            for test, takes in tests.items()
+            if "surfaces" not in takes and test not in _DESIGN_ROWS | _NO_SURFACES
+        )
         == []
     )
     met = {
