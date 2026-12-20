@@ -40,14 +40,13 @@ import anyio
 import pydantic
 import pytest
 import yaml
-from editables import redirector
 
 import pivot
 from pivot import api, compose, discovery, parameters, run_history, skip, stage_def, types
 from pivot.engine import agent_rpc, engine, sinks, sources
 from pivot.remote import keys
 from pivot.storage import cache, listing, lock, state, workspace
-from tests import helpers
+from tests import editable_finders, helpers
 from tests.cli import keep_going_agreement
 from tests.cli import test_cli_params as params_tests
 from tests.cli import test_shared_run_cache as shared
@@ -1209,6 +1208,7 @@ class _Case(NamedTuple):
 
 _KEEP_GOING = "mode: keep-going"
 _PRODUCER_CANNOT_RUN = "fault: the producer cannot run"
+_CHECKOUT_MISSING = "mode: --checkout-missing"
 
 # The test of each row of the Design table, one test holding rows 1 to 7 and 15: each runs on
 # every surface in the normal test job, with a fixed case outside ``_PARTS`` where it is a test
@@ -1235,11 +1235,6 @@ _DESIGN_ROWS = frozenset(
         "test_a_chain_below_a_stage_that_runs_waits",
         "test_a_mapped_stage_whose_producer_is_not_current_waits",
         "test_a_mapped_stage_whose_producer_is_current_or_restored_from_a_row_is_expanded",
-        "test_a_module_setuptools_editable_finder_maps_is_found_as_its_run_finds_it",
-        "test_a_held_module_setuptools_editable_finder_maps_is_placed_for_a_worker_as_its_run_does",
-        "test_a_root_file_hiding_a_module_setuptools_editable_finder_maps_is_refused_as_its_run_does",
-        "test_a_module_the_editables_finder_maps_is_found_as_its_run_finds_it",
-        "test_a_setuptools_finder_table_pivot_does_not_read_is_asked_as_the_disk_stands",
         "test_pivot_run_after_an_upstream_output_edited_by_hand_is_run",
         "test_commit_with_no_stage_named_commits_what_the_decision_does_not_skip_or_restore",
         "test_commit_commits_a_stage_with_a_no_commit_record",
@@ -1362,6 +1357,70 @@ _REACHES: dict[str, dict[str, frozenset[str]]] = {
             {"fault: a project file that hides a module the workers import", _KEEP_GOING}
         ),
     },
+    "test_a_module_setuptools_editable_finder_maps_is_found_as_its_run_finds_it": {
+        "restored_at_start": frozenset(
+            {"fault: a setuptools-mapped file restored at the start", _CHECKOUT_MISSING}
+        ),
+        "present_at_start": frozenset(
+            {"site: a setuptools-mapped file present at the start", _CHECKOUT_MISSING}
+        ),
+        "restored_by_a_stage": frozenset(
+            {"fault: a setuptools-mapped package restored by an earlier stage"}
+        ),
+        "present_for_a_stage": frozenset({"site: a setuptools-mapped package present"}),
+        "restored_behind_a_lock": frozenset(
+            {"fault: a setuptools-mapped package restored behind a lock naming it absent"}
+        ),
+        "present_behind_a_lock": frozenset(
+            {"site: a setuptools-mapped package present behind a lock naming it absent"}
+        ),
+        "removed_with_an_instance": frozenset(
+            {"fault: a setuptools-mapped package removed with an old instance"}
+        ),
+        "kept_outside_the_instance": frozenset(
+            {"site: a setuptools-mapped package outside every removal"}
+        ),
+    },
+    "test_a_held_module_setuptools_editable_finder_maps_is_placed_for_a_worker_as_its_run_does": {
+        "restored_by_a_stage": frozenset(
+            {"fault: a held module's setuptools-mapped worker file restored by a stage"}
+        ),
+        "present_for_a_stage": frozenset(
+            {"site: a held module's setuptools-mapped worker file present"}
+        ),
+    },
+    "test_a_root_file_hiding_a_module_setuptools_editable_finder_maps_is_refused_as_its_run_does": {
+        "restored_at_start": frozenset(
+            {"fault: a setuptools-mapped module a root file hides, restored", _CHECKOUT_MISSING}
+        ),
+        "present_at_start": frozenset(
+            {"site: a setuptools-mapped module a root file hides, present", _CHECKOUT_MISSING}
+        ),
+    },
+    "test_a_module_the_editables_finder_maps_is_found_as_its_run_finds_it": {
+        "restored_at_start": frozenset(
+            {"site: an editables-mapped file restored at the start", _CHECKOUT_MISSING}
+        ),
+        "present_at_start": frozenset(
+            {"site: an editables-mapped file present at the start", _CHECKOUT_MISSING}
+        ),
+        "restored_by_a_stage": frozenset(
+            {"site: an editables-mapped package restored by an earlier stage"}
+        ),
+        "present_for_a_stage": frozenset({"site: an editables-mapped package present"}),
+        "removed_with_an_instance": frozenset(
+            {"site: an editables-mapped package removed with an old instance"}
+        ),
+        "kept_outside_the_instance": frozenset(
+            {"site: an editables-mapped package outside every removal"}
+        ),
+    },
+    "test_a_setuptools_finder_table_pivot_does_not_read_is_asked_as_the_disk_stands": {
+        "restored_by_a_stage": frozenset(
+            {"fault: an unread setuptools table's package restored by an earlier stage"}
+        ),
+        "present_for_a_stage": frozenset({"site: an unread setuptools table's package present"}),
+    },
     "test_a_mapped_stage_reading_a_stage_that_cannot_run_waits_and_removes_nothing": {
         "shared_input_cannot_run": frozenset(
             {"fault: the producer of a mapped stage's shared input cannot run", _KEEP_GOING}
@@ -1387,6 +1446,16 @@ _REACHES: dict[str, dict[str, frozenset[str]]] = {
         ),
     },
 }
+
+# The tests of a module that an editable install's import finder maps, each case of which the
+# normal test job runs on a part of the surfaces (``_PARTS``)
+_FINDER_TESTS = (
+    "test_a_module_setuptools_editable_finder_maps_is_found_as_its_run_finds_it",
+    "test_a_held_module_setuptools_editable_finder_maps_is_placed_for_a_worker_as_its_run_does",
+    "test_a_root_file_hiding_a_module_setuptools_editable_finder_maps_is_refused_as_its_run_does",
+    "test_a_module_the_editables_finder_maps_is_found_as_its_run_finds_it",
+    "test_a_setuptools_finder_table_pivot_does_not_read_is_asked_as_the_disk_stands",
+)
 
 _FULL = tuple(
     _Case(test, case, reaches)
@@ -1442,6 +1511,8 @@ _FIXED: dict[str, frozenset[str]] = {
     "test_a_prediction_refuses_a_hidden_module_where_its_run_sends_that_reader_to_a_worker": (
         frozenset({"json_py_in_the_project"})
     ),
+    # Every case of the finder tests: each case whose red failed, and its control
+    **{test: frozenset(_REACHES[test]) for test in _FINDER_TESTS},
     "test_a_mapped_stage_reading_a_stage_that_cannot_run_waits_and_removes_nothing": frozenset(
         {"shared_input_cannot_run", "shared_input_current"}
     ),
@@ -1501,6 +1572,47 @@ _PARTS: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "test_a_prediction_refuses_a_hidden_module_where_its_run_sends_that_reader_to_a_worker": {
         "json_py_in_the_project": ("dry_run",),
+    },
+    # Each finder case that fails before its fix, or under a mutant of the finder model, holds
+    # the surface it failed on first: the leave-out dry run against its run, or the
+    # hidden-dependency case's `--dry-run --json`. Between them each finder test's cases read each
+    # surface it reads; a `--checkout-missing` case reads none of those that take no such option
+    # (``_prediction``)
+    "test_a_module_setuptools_editable_finder_maps_is_found_as_its_run_finds_it": {
+        "restored_at_start": ("explain_text", "leave_out"),
+        "present_at_start": ("dry_run",),
+        "restored_by_a_stage": ("api", "leave_out"),
+        "present_for_a_stage": ("rpc", "status"),
+        "restored_behind_a_lock": ("status_explain", "leave_out"),
+        "present_behind_a_lock": ("status", "dry_run", "dry_run_text"),
+        "removed_with_an_instance": ("rpc", "leave_out"),
+        "kept_outside_the_instance": ("api", "explain_text"),
+    },
+    "test_a_held_module_setuptools_editable_finder_maps_is_placed_for_a_worker_as_its_run_does": {
+        "restored_by_a_stage": ("api", "rpc", "leave_out"),
+        "present_for_a_stage": (
+            "status",
+            "status_explain",
+            "explain_text",
+            "dry_run",
+            "dry_run_text",
+        ),
+    },
+    "test_a_root_file_hiding_a_module_setuptools_editable_finder_maps_is_refused_as_its_run_does": {
+        "restored_at_start": ("dry_run", "leave_out"),
+        "present_at_start": ("explain_text",),
+    },
+    "test_a_module_the_editables_finder_maps_is_found_as_its_run_finds_it": {
+        "restored_at_start": ("dry_run", "explain_text"),
+        "present_at_start": ("leave_out",),
+        "restored_by_a_stage": ("api", "status"),
+        "present_for_a_stage": ("rpc", "status_explain"),
+        "removed_with_an_instance": ("status", "dry_run", "dry_run_text", "leave_out"),
+        "kept_outside_the_instance": ("api", "rpc"),
+    },
+    "test_a_setuptools_finder_table_pivot_does_not_read_is_asked_as_the_disk_stands": {
+        "restored_by_a_stage": ("api", "status_explain", "leave_out"),
+        "present_for_a_stage": ("rpc", "status", "dry_run", "dry_run_text", "explain_text"),
     },
     "test_a_mapped_stage_reading_a_stage_that_cannot_run_waits_and_removes_nothing": {
         "shared_input_cannot_run": ("status", "dry_run"),
@@ -3391,28 +3503,12 @@ with Pipeline("p") as pipeline:
     plan()
     use(cut())
 """
-# setuptools' editable finder as the installed setuptools writes it into an editable install of
-# distribution gen 0.1 (`setuptools.command.editable_wheel._TopLevelFinder`): the finder's module,
-# named for the finder, and the `.pth` file that installs it
-_EDITABLE = "__editable__.gen-0.1"
-_FINDER_NAME = f"{_EDITABLE}.finder"
-# Each interpreter makes the finder's table for the project it starts in, which its working
-# directory names: the leave-out run starts in a copy of the project, and restores and removes
-# that copy's files, so the finder must look for them there
-_SETUPTOOLS_STARTUP = """\
-import os
-import pathlib
-import site
-import sys
-
-site.addsitedir({site!r})
-finder = sys.modules[{module!r}]
-finder.MAPPING = {{name: {path}(os.getcwd(), relpath) for name, relpath in finder.MAPPING.items()}}
-"""
 # The program that runs Pivot holds gen_mod from a library file that no worker's sys.path
 # reaches; neither a worker nor an interpreter that checks a worker's imports holds it
 _HELD_STARTUP = """\
 import importlib.util
+import os
+import sys
 
 if len(sys.orig_argv) > 1 and os.path.basename(sys.orig_argv[1]) == "pivot":
     spec = importlib.util.spec_from_file_location("gen_mod", {path!r})
@@ -3420,16 +3516,22 @@ if len(sys.orig_argv) > 1 and os.path.basename(sys.orig_argv[1]) == "pivot":
     spec.loader.exec_module(held)
     sys.modules["gen_mod"] = held
 """
-# The bootstrap module an editables install generates, the path made in each interpreter for
-# the project it starts in, as ``_SETUPTOOLS_STARTUP`` makes the table
-_EDITABLES_STARTUP = """\
-import os
+# setuptools' finder with a table of `pathlib.Path`s, a form Pivot does not read, from which the
+# finder answers as it does from strings
+_UNREAD_STARTUP = """\
+import pathlib
+import sys
 
-from editables import redirector
-
-redirector.RedirectingFinder.install()
-redirector.RedirectingFinder.map_module("gen_mod", os.path.join(os.getcwd(), {module!r}))
+_unread = sys.modules[{module!r}]
+_unread.MAPPING = {{name: pathlib.Path(path) for name, path in _unread.MAPPING.items()}}
 """
+# The directory of a test's own that its project is copied into
+_SEEDED = "seeded"
+
+
+def _finder_root(directory: pathlib.Path) -> pathlib.Path:
+    """The root of the project a finder test copies into its ``directory``."""
+    return directory / _SEEDED / "project"
 
 
 def _finder_startup(monkeypatch: pytest.MonkeyPatch, directory: pathlib.Path, text: str) -> None:
@@ -3462,35 +3564,23 @@ def _helper_setuptools_finder(
     unread: bool = False,
     held: bool = False,
 ) -> None:
-    """setuptools' editable finder (``_FINDER_NAME``), its module rendered by the installed
-    setuptools, its table mapping ``gen_mod`` to the project file ``module`` without its suffix,
-    or to its package's directory: installed in this process for the project in ``directory``,
-    and in every interpreter a command starts for the project that interpreter starts in. With
-    ``unread``, the table holds `pathlib.Path`s, a form Pivot does not read, from which the finder
-    answers as it does from strings. With ``held``, this process and each `pivot` command hold
-    module ``gen_mod`` from a library file outside every ``sys.path`` (``_HELD_STARTUP``)."""
-    # setuptools is loaded only by the tests that install its finder, not by every module that
-    # imports this one; its type stubs leave out the private names read here
-    editable_wheel = importlib.import_module("setuptools.command.editable_wheel")
-    normalization = importlib.import_module("setuptools._normalization")
-
-    name: str = normalization.safe_identifier(_FINDER_NAME)
+    """setuptools' editable finder as the installed setuptools writes it (``editable_finders``),
+    its table mapping ``gen_mod`` to the project file ``module`` without its suffix, or to its
+    package's directory: installed in this process for the project of ``directory``
+    (``_finder_root``), and in every interpreter a command starts for the project that
+    interpreter starts in. With ``unread``, the table holds `pathlib.Path`s
+    (``_UNREAD_STARTUP``). With ``held``, this process and each `pivot` command hold module
+    ``gen_mod`` from a library file outside every ``sys.path`` (``_HELD_STARTUP``)."""
     file = pathlib.PurePosixPath(module)
     relpath = str(file.parent if file.name == "__init__.py" else file.with_suffix(""))
-    site = directory / "startup" / "site-packages"
-    site.mkdir(parents=True)
-    source = site / f"{name}.py"
-    source.write_text(editable_wheel._finder_template(_FINDER_NAME, {"gen_mod": relpath}, {}))
-    (site / f"{_EDITABLE}.pth").write_text(f"import {name}; {name}.install()\n")
-    text = _SETUPTOOLS_STARTUP.format(
-        site=str(site), module=name, path="pathlib.Path" if unread else "os.path.join"
+    path = _finder_root(directory) / relpath
+    finder = editable_finders.install_setuptools(monkeypatch, "gen", {"gen_mod": str(path)})
+    text = editable_finders.setuptools_site(
+        directory / "startup" / "site-packages", "gen", {"gen_mod": relpath}, under_cwd=True
     )
-    path = directory / "project" / relpath
-    finder = _module_from(name, source)
-    vars(finder)["MAPPING"] = {"gen_mod": path if unread else str(path)}
-    monkeypatch.setitem(sys.modules, name, finder)
-    monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
-    finder.install()
+    if unread:
+        monkeypatch.setattr(finder, "MAPPING", {"gen_mod": path})
+        text += _UNREAD_STARTUP.format(module=editable_finders.setuptools_module("gen"))
     if held:
         library = directory / "held" / "site-packages" / "gen_mod.py"
         library.parent.mkdir(parents=True)
@@ -3503,24 +3593,54 @@ def _helper_setuptools_finder(
 def _helper_editables_finder(
     monkeypatch: pytest.MonkeyPatch, directory: pathlib.Path, module: str
 ) -> None:
-    """The ``editables`` package's finder, mapping ``gen_mod`` to the project file ``module`` as
-    the module an editables install generates maps it: installed in this process for the project
-    in ``directory``, and in every interpreter a command starts for the project that interpreter
-    starts in."""
-    monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
-    monkeypatch.setattr(redirector.RedirectingFinder, "_redirections", {})
-    redirector.RedirectingFinder.install()
-    redirector.RedirectingFinder.map_module("gen_mod", str(directory / "project" / module))
-    _finder_startup(monkeypatch, directory, _EDITABLES_STARTUP.format(module=module))
+    """The ``editables`` package's finder (``editable_finders``), mapping ``gen_mod`` to the
+    project file ``module``: installed in this process for the project of ``directory``
+    (``_finder_root``), and in every interpreter a command starts for the project that
+    interpreter starts in."""
+    editable_finders.install_editables(
+        monkeypatch, "gen", {"gen_mod": str(_finder_root(directory) / module)}
+    )
+    site = editable_finders.editables_site(
+        directory / "startup" / "site-packages", "gen", {"gen_mod": module}, under_cwd=True
+    )
+    _finder_startup(monkeypatch, directory, site)
+
+
+class _Finder(NamedTuple):
+    """The editable finder a test installs: its kind, which keys the projects seeded with it
+    installed (``_seeded``), and ``install``, given the project file it maps ``gen_mod`` to."""
+
+    kind: str
+    install: Callable[[str], None]
 
 
 class _FinderProject(NamedTuple):
-    """A project of a finder row: its root, the options of its run, and the file of the module
+    """A project of a finder test: its root, the options of its run, and the file of the module
     the finder maps, relative to the root."""
 
     root: pathlib.Path
     extra: tuple[str, ...]
     module: str
+
+
+@pytest.fixture(scope="module")
+def finder_projects(tmp_path_factory: pytest.TempPathFactory) -> helpers.SharedProjects:
+    return helpers.SharedProjects(tmp_path_factory, "skip-decision-finder-projects")
+
+
+def _seeded(
+    projects: helpers.SharedProjects,
+    directory: pathlib.Path,
+    finder: _Finder,
+    form: str,
+    build: Callable[[pathlib.Path], object],
+) -> pathlib.Path:
+    """A copy into ``directory`` (``_finder_root``) of the project ``build`` makes, built once
+    for each kind of finder (``projects``) with that finder installed, as each test installs it
+    before it asks; the copy's root. A copy maps the finder's names to its own files: each
+    interpreter makes the finder's table for the project it starts in."""
+    root, _ = projects.git_project(f"finder-{finder.kind}-{form}", build, directory / _SEEDED)
+    return root
 
 
 def _committed(root: pathlib.Path, message: str) -> None:
@@ -3529,97 +3649,136 @@ def _committed(root: pathlib.Path, message: str) -> None:
         helpers.ok(helpers.run_cli(root, _home(root), *args))
 
 
-def _helper_at_start(
-    directory: pathlib.Path, install: Callable[[str], None], changed: bool
-) -> _FinderProject:
-    """p/use imports ``gen_mod`` in its body, which the finder ``install`` installs maps to
-    src/gen_mod.py, a tracked file outside ``sys.path``. Where ``changed``, the file is deleted,
-    so the start of `pivot repro --checkout-missing` restores it before any stage."""
-    module = "src/gen_mod.py"
-    install(module)
+def _seed_at_start(directory: pathlib.Path) -> None:
+    """p/use, which imports ``gen_mod`` in its body, and src/gen_mod.py, tracked; committed."""
     root, _ = helpers.git_project(directory)
     (root / "pipeline.py").write_text(_FINDER_USE)
     (root / "src").mkdir()
-    (root / module).write_text(_FINDER_BODY)
-    helpers.ok(_cli(root, "track", module))
+    (root / "src/gen_mod.py").write_text(_FINDER_BODY)
+    helpers.ok(_cli(root, "track", "src/gen_mod.py"))
     _committed(root, "tracked")
+
+
+def _helper_at_start(
+    projects: helpers.SharedProjects, directory: pathlib.Path, finder: _Finder, changed: bool
+) -> _FinderProject:
+    """p/use imports ``gen_mod`` in its body, which ``finder`` alone maps, to src/gen_mod.py, a
+    tracked file outside ``sys.path`` (``_seed_at_start``, copied by ``_seeded``). Where
+    ``changed``, the file is deleted, so the start of `pivot repro --checkout-missing` restores it
+    before any stage."""
+    module = "src/gen_mod.py"
+    finder.install(module)
+    root = _seeded(projects, directory, finder, "at-start", _seed_at_start)
     if changed:
         (root / module).unlink()
     return _FinderProject(root, ("--checkout-missing",), module)
 
 
-def _helper_by_stage(
-    directory: pathlib.Path,
-    install: Callable[[str], None],
-    changed: bool,
-    *,
-    locked: bool = False,
-    code: str = _FINDER_STAGE,
-) -> _FinderProject:
-    """p/s imports ``gen_mod`` in its body (or, with ``code`` ``_FINDER_NAMED``, reads by name
-    the ``gen_mod`` that ``pipeline.py`` imports), which the finder ``install`` installs maps to
-    package ``pkg``, the directory output of p/u, which ran. Then ``pkg`` is taken away; with
-    ``locked``, p/s is committed while ``gen_mod`` is found nowhere, so its lock names it by
-    name, absent. Where ``changed``, ``pkg`` stays away, so the run's p/u restores it before
-    p/s's turn."""
-    module = "data/p/u/pkg/__init__.py"
-    install(module)
+def _seed_by_stage(
+    directory: pathlib.Path, *, code: str = _FINDER_STAGE, locked: bool = False
+) -> None:
+    """``code``'s p/u and p/s: p/u run, then its package ``pkg`` moved out of the project, to
+    ``held-pkg`` beside it; with ``locked``, p/s committed while ``gen_mod`` was found nowhere,
+    so its lock and manifest-cache row name it by name, absent."""
     root, _ = helpers.git_project(directory)
     (root / "data/raw").mkdir(parents=True)
     (root / "data/raw/seed.txt").write_text("seed\n")
     (root / "pipeline.py").write_text(code)
     _seed(root, "p/u")
-    package = root / "data/p/u/pkg"
-    held = directory / "held-pkg"
-    os.rename(package, held)
+    os.rename(root / "data/p/u/pkg", directory / "held-pkg")
     if locked:
         (root / "data/p/s.txt").write_text("x")
         helpers.ok(_cli(root, "commit", "p/s"))
+
+
+def _by_stage(root: pathlib.Path, changed: bool, module: str) -> _FinderProject:
+    """The project of ``_seed_by_stage`` at ``root``: where ``changed``, ``pkg`` stays away, so
+    the run's p/u restores it before p/s's turn; else it is put back."""
     if not changed:
-        os.rename(held, package)
+        os.rename(root.parent / "held-pkg", root / "data/p/u/pkg")
     return _FinderProject(root, (), module)
 
 
+def _helper_by_stage(
+    projects: helpers.SharedProjects, directory: pathlib.Path, finder: _Finder, changed: bool
+) -> _FinderProject:
+    """p/s imports ``gen_mod`` in its body, which ``finder`` alone maps, to package ``pkg``, the
+    directory output of p/u (``_seed_by_stage``, copied by ``_seeded``; ``_by_stage``)."""
+    module = "data/p/u/pkg/__init__.py"
+    finder.install(module)
+    root = _seeded(projects, directory, finder, "by-stage", _seed_by_stage)
+    return _by_stage(root, changed, module)
+
+
 def _helper_behind_a_lock(
-    directory: pathlib.Path, install: Callable[[str], None], changed: bool
+    projects: helpers.SharedProjects, directory: pathlib.Path, finder: _Finder, changed: bool
 ) -> _FinderProject:
-    return _helper_by_stage(directory, install, changed, locked=True)
+    """``_helper_by_stage`` where p/s's lock and manifest-cache row name ``gen_mod`` by name,
+    absent (``_seed_by_stage`` with ``locked``). Built in place, not copied: the row records its
+    source's provenance, which a copy of the project at another path does not match, so a copy's
+    prediction would take no hit and never re-ask the row's lookup."""
+    del projects
+    module = "data/p/u/pkg/__init__.py"
+    finder.install(module)
+    (directory / _SEEDED).mkdir()
+    _seed_by_stage(directory / _SEEDED, locked=True)
+    return _by_stage(_finder_root(directory), changed, module)
 
 
-def _helper_with_an_instance(
-    directory: pathlib.Path, install: Callable[[str], None], changed: bool
+def _helper_named_by_stage(
+    projects: helpers.SharedProjects, directory: pathlib.Path, finder: _Finder, changed: bool
 ) -> _FinderProject:
+    """``_helper_by_stage`` where p/s reads by name the ``gen_mod`` that ``pipeline.py`` imports
+    (``_FINDER_NAMED``)."""
+    module = "data/p/u/pkg/__init__.py"
+    finder.install(module)
+    build = functools.partial(_seed_by_stage, code=_FINDER_NAMED)
+    root = _seeded(projects, directory, finder, "named-by-stage", build)
+    return _by_stage(root, changed, module)
+
+
+def _seed_with_an_instance(directory: pathlib.Path) -> None:
     """p/cut, mapped over p/plan's ``g.txt``, wrote package ``gen_mod`` into the output of its
-    instance p/cut@g; then p/cut is no longer mapped, so the run's start removes that old
-    instance, and p/use, which reads p/cut's output, imports ``gen_mod`` in its body, returning
-    "absent" where no module is found. The unmapped p/cut is committed by hand, so the run
-    decides p/use after it. Where ``changed``, the finder ``install`` installs maps ``gen_mod``
-    into p/cut@g's output; else to a package outside every path the run removes."""
-    module = "data/p/cut@g/gen_mod/__init__.py" if changed else "edsrc/gen_mod/__init__.py"
-    install(module)
+    instance p/cut@g; then p/cut is no longer mapped, so a run's start removes that old instance,
+    and p/use, which reads p/cut's output, imports ``gen_mod`` in its body, returning "absent"
+    where no module is found. The unmapped p/cut is committed by hand, so the run decides p/use
+    after it. A package ``gen_mod`` stands in edsrc too, outside every path the run removes."""
     root, _ = helpers.git_project(directory)
     (root / "pipeline.py").write_text(_FINDER_MAPPED_CUT)
     _seed(root)
     assert (root / "data/p/cut@g/gen_mod/__init__.py").is_file()
-    if not changed:
-        (root / module).parent.mkdir(parents=True)
-        (root / module).write_text(_FINDER_BODY)
+    (root / "edsrc/gen_mod").mkdir(parents=True)
+    (root / "edsrc/gen_mod/__init__.py").write_text(_FINDER_BODY)
     (root / "pipeline.py").write_text(_FINDER_UNMAPPED_CUT)
     (root / "data/p/cut.txt").write_text("unmapped\n")
     helpers.ok(_cli(root, "commit", "p/cut"))
     _committed(root, "unmapped")
+
+
+def _helper_with_an_instance(
+    projects: helpers.SharedProjects, directory: pathlib.Path, finder: _Finder, changed: bool
+) -> _FinderProject:
+    """The project of ``_seed_with_an_instance`` (copied by ``_seeded``). Where ``changed``,
+    ``finder`` maps ``gen_mod`` into p/cut@g's output, which the run's start removes; else to
+    edsrc's package."""
+    module = "data/p/cut@g/gen_mod/__init__.py" if changed else "edsrc/gen_mod/__init__.py"
+    finder.install(module)
+    root = _seeded(projects, directory, finder, "with-an-instance", _seed_with_an_instance)
     return _FinderProject(root, (), module)
 
 
 def _assert_finder_row(
-    project: _FinderProject, decided: Mapping[str, str], refusal: str = _FINDER_REFUSAL
+    project: _FinderProject,
+    decided: Mapping[str, str],
+    surfaces: tuple[str, ...],
+    refusal: str = _FINDER_REFUSAL,
 ) -> None:
-    """Every surface predicts the run of ``project`` (``_prediction``), leaving the module's file
-    as it stood, and decides each stage as the run does (``assert_agree``). The run decides each
-    stage as ``decided`` names, and refuses each stage it cannot run with ``refusal``: by default
-    that over its body import."""
+    """Each surface of ``surfaces`` predicts the run of ``project`` (``_prediction``), leaving the
+    module's file as it stood, and decides each stage as the run does (``assert_agree``). The run
+    decides each stage as ``decided`` names, and refuses each stage it cannot run with
+    ``refusal``: by default that over its body import."""
     stood = os.path.lexists(project.root / project.module)
-    predicted = _prediction(project.root, extra=project.extra)
+    predicted = _prediction(project.root, extra=project.extra, surfaces=surfaces)
     assert os.path.lexists(project.root / project.module) == stood, "a prediction wrote"
     ran = _run(project.root, extra=project.extra)
     assert isinstance(ran, _Ran)
@@ -3635,125 +3794,161 @@ _PRESENT_FOR_A_STAGE = {"p/u": "skip", "p/s": "cannot_run"}
 
 
 @pytest.mark.parametrize(
-    ("build", "changed", "decided"),
-    [
-        pytest.param(_helper_at_start, True, {"p/use": "cannot_run"}, id="restored_at_start"),
-        pytest.param(_helper_at_start, False, {"p/use": "cannot_run"}, id="present_at_start"),
-        pytest.param(_helper_by_stage, True, _RESTORED_BY_A_STAGE, id="restored_by_a_stage"),
-        pytest.param(_helper_by_stage, False, _PRESENT_FOR_A_STAGE, id="present_for_a_stage"),
-        pytest.param(
-            _helper_behind_a_lock, True, _RESTORED_BY_A_STAGE, id="restored_behind_a_lock"
-        ),
-        pytest.param(
-            _helper_behind_a_lock, False, _PRESENT_FOR_A_STAGE, id="present_behind_a_lock"
-        ),
-        pytest.param(
-            _helper_with_an_instance,
-            True,
-            {"p/plan": "skip", "p/cut": "skip", "p/use": "run"},
-            id="removed_with_an_instance",
-        ),
-        pytest.param(
-            _helper_with_an_instance,
-            False,
-            {"p/plan": "skip", "p/cut": "skip", "p/use": "cannot_run"},
-            id="kept_outside_the_instance",
-        ),
-    ],
+    ("build", "changed", "decided", "surfaces"),
+    _cases(
+        "test_a_module_setuptools_editable_finder_maps_is_found_as_its_run_finds_it",
+        [
+            pytest.param(_helper_at_start, True, {"p/use": "cannot_run"}, id="restored_at_start"),
+            pytest.param(_helper_at_start, False, {"p/use": "cannot_run"}, id="present_at_start"),
+            pytest.param(_helper_by_stage, True, _RESTORED_BY_A_STAGE, id="restored_by_a_stage"),
+            pytest.param(_helper_by_stage, False, _PRESENT_FOR_A_STAGE, id="present_for_a_stage"),
+            pytest.param(
+                _helper_behind_a_lock, True, _RESTORED_BY_A_STAGE, id="restored_behind_a_lock"
+            ),
+            pytest.param(
+                _helper_behind_a_lock, False, _PRESENT_FOR_A_STAGE, id="present_behind_a_lock"
+            ),
+            pytest.param(
+                _helper_with_an_instance,
+                True,
+                {"p/plan": "skip", "p/cut": "skip", "p/use": "run"},
+                id="removed_with_an_instance",
+            ),
+            pytest.param(
+                _helper_with_an_instance,
+                False,
+                {"p/plan": "skip", "p/cut": "skip", "p/use": "cannot_run"},
+                id="kept_outside_the_instance",
+            ),
+        ],
+    ),
 )
 def test_a_module_setuptools_editable_finder_maps_is_found_as_its_run_finds_it(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
-    build: Callable[[pathlib.Path, Callable[[str], None], bool], _FinderProject],
+    finder_projects: helpers.SharedProjects,
+    build: Callable[[helpers.SharedProjects, pathlib.Path, _Finder, bool], _FinderProject],
     changed: bool,
     decided: dict[str, str],
+    surfaces: tuple[str, ...],
 ) -> None:
     """A stage imports ``gen_mod`` in its body, which setuptools' editable finder alone maps to
     a project file. Where ``changed``, the run restores that file before the stage: at its start
     (`--checkout-missing`), by p/u's restore, or by p/u's restore where p/s's lock names
-    ``gen_mod`` by name, absent; or it removes the file with an old instance. Every surface reads
-    the finder's table and resolves the files the finder tries through its view of those writes,
-    so it decides each stage as the run does (``_assert_finder_row``): the run refuses the stage
-    once the file stands, and runs it once the removal ran. Each control keeps the file as it
-    stands, outside every restore and removal, and every surface refuses the stage as the run
-    does."""
-    install = functools.partial(_helper_setuptools_finder, monkeypatch, tmp_path)
-    _assert_finder_row(build(tmp_path, install, changed), decided)
+    ``gen_mod`` by name, absent; or it removes the file with an old instance. Every surface the
+    case reads (``_cases``) reads the finder's table and resolves the files the finder tries
+    through its view of those writes, so it decides each stage as the run does
+    (``_assert_finder_row``): the run refuses the stage once the file stands, and runs it once
+    the removal ran. Each control keeps the file as it stands, outside every restore and removal,
+    and every surface refuses the stage as the run does."""
+    finder = _Finder(
+        "setuptools", functools.partial(_helper_setuptools_finder, monkeypatch, tmp_path)
+    )
+    _assert_finder_row(build(finder_projects, tmp_path, finder, changed), decided, surfaces)
 
 
 _WORKER_REFUSAL = "in this process, but a worker would import"
 
 
 @pytest.mark.parametrize(
-    ("changed", "decided"),
-    [
-        pytest.param(True, _RESTORED_BY_A_STAGE, id="restored_by_a_stage"),
-        pytest.param(False, _PRESENT_FOR_A_STAGE, id="present_for_a_stage"),
-    ],
+    ("changed", "decided", "surfaces"),
+    _cases(
+        "test_a_held_module_setuptools_editable_finder_maps_is_placed_for_a_worker_as_its_run_does",
+        [
+            pytest.param(True, _RESTORED_BY_A_STAGE, id="restored_by_a_stage"),
+            pytest.param(False, _PRESENT_FOR_A_STAGE, id="present_for_a_stage"),
+        ],
+    ),
 )
 def test_a_held_module_setuptools_editable_finder_maps_is_placed_for_a_worker_as_its_run_does(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    finder_projects: helpers.SharedProjects,
     changed: bool,
     decided: dict[str, str],
+    surfaces: tuple[str, ...],
 ) -> None:
     """The program that runs Pivot (this process, and each `pivot` command) holds ``gen_mod``
     from a library file that no worker's ``sys.path`` reaches, and p/s reads it by name, while
     setuptools' editable finder alone maps ``gen_mod`` to p/u's package, which a worker would
-    import (``_helper_by_stage`` with ``_FINDER_NAMED``). Where ``changed``, p/u's restore brings
-    the package back before p/s's turn: the run's lookup of where a worker would import
-    ``gen_mod`` finds it there and refuses p/s, and every surface's same lookup reads the
+    import (``_helper_named_by_stage``). Where ``changed``, p/u's restore brings the package back
+    before p/s's turn: the run's lookup of where a worker would import ``gen_mod`` finds it there
+    and refuses p/s, and the same lookup of every surface the case reads (``_cases``) reads the
     finder's table through its view of that restore and refuses p/s as the run does. The
     control keeps the package on the disk."""
-    install = functools.partial(_helper_setuptools_finder, monkeypatch, tmp_path, held=True)
-    project = _helper_by_stage(tmp_path, install, changed, code=_FINDER_NAMED)
-    _assert_finder_row(project, decided, refusal=_WORKER_REFUSAL)
+    finder = _Finder(
+        "held", functools.partial(_helper_setuptools_finder, monkeypatch, tmp_path, held=True)
+    )
+    project = _helper_named_by_stage(finder_projects, tmp_path, finder, changed)
+    _assert_finder_row(project, decided, surfaces, refusal=_WORKER_REFUSAL)
 
 
-@pytest.mark.parametrize(
-    "changed",
-    [pytest.param(True, id="restored_at_start"), pytest.param(False, id="present_at_start")],
-)
-def test_a_root_file_hiding_a_module_setuptools_editable_finder_maps_is_refused_as_its_run_does(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, changed: bool
-) -> None:
-    """The project file ``gen_mod.py`` at the root is named like ``gen_mod``, which setuptools'
-    editable finder alone maps, to src/gen_mod.py, a tracked file. p/use writes with a writer
-    whose first save imports ``gen_ext``, a library module that imports ``gen_mod``, so a worker,
-    which starts with the project root first on its path, would import the root's file in its
-    place. Where ``changed``, src/gen_mod.py is deleted, so the start of
-    `pivot repro --checkout-missing` restores it before the run's pool starts: the pool's check
-    then finds ``gen_mod`` through the finder and refuses to start. Each prediction makes that
-    check asking the finder through its view of the restore, and refuses with its run's exit code
-    and error: the dry run, its text and `--explain` as `pivot repro` does, and the leave-out dry
-    run as the leave-out run does. Each run starts from a copy of its own. The control keeps
-    src/gen_mod.py on the disk."""
-    module = "src/gen_mod.py"
-    _helper_setuptools_finder(monkeypatch, tmp_path, module)
-    (tmp_path / "startup" / "site-packages" / "gen_ext.py").write_text("import gen_mod\n")
-    root, _ = helpers.git_project(tmp_path)
+def _seed_hiding(directory: pathlib.Path) -> None:
+    """p/use, which writes with ``Noted`` (``_FINDER_WRITER``); the project file gen_mod.py at
+    the root; and src/gen_mod.py, tracked; committed."""
+    root, _ = helpers.git_project(directory)
     (root / "data/raw").mkdir(parents=True)
     (root / "data/raw/seed.txt").write_text("seed\n")
     (root / "pipeline.py").write_text(_FINDER_WRITER)
     (root / "gen_mod.py").write_text(_FINDER_BODY)
     (root / "src").mkdir()
-    (root / module).write_text(_FINDER_BODY)
-    helpers.ok(_cli(root, "track", module))
+    (root / "src/gen_mod.py").write_text(_FINDER_BODY)
+    helpers.ok(_cli(root, "track", "src/gen_mod.py"))
     _committed(root, "tracked")
+
+
+@pytest.mark.parametrize(
+    ("changed", "surfaces"),
+    _cases(
+        "test_a_root_file_hiding_a_module_setuptools_editable_finder_maps_is_refused_as_its_run_does",
+        [pytest.param(True, id="restored_at_start"), pytest.param(False, id="present_at_start")],
+    ),
+)
+def test_a_root_file_hiding_a_module_setuptools_editable_finder_maps_is_refused_as_its_run_does(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    finder_projects: helpers.SharedProjects,
+    changed: bool,
+    surfaces: tuple[str, ...],
+) -> None:
+    """The project file ``gen_mod.py`` at the root is named like ``gen_mod``, which setuptools'
+    editable finder alone maps, to src/gen_mod.py, a tracked file (``_seed_hiding``, copied by
+    ``_seeded``). p/use writes with a writer whose first save imports ``gen_ext``, a library
+    module that imports ``gen_mod``, so a worker, which starts with the project root first on its
+    path, would import the root's file in its place. Where ``changed``, src/gen_mod.py is
+    deleted, so the start of `pivot repro --checkout-missing` restores it before the run's pool
+    starts: the pool's check then finds ``gen_mod`` through the finder and refuses to start. Each
+    prediction the case reads (``_cases``: the dry run, its text and `--explain` of
+    `pivot repro`, and the leave-out dry run of the leave-out run) makes that check asking the
+    finder through its view of the restore, and refuses with its run's exit code and error. Each
+    run starts from a copy of its own. The control keeps src/gen_mod.py on the disk."""
+    module = "src/gen_mod.py"
+    finder = _Finder(
+        "setuptools", functools.partial(_helper_setuptools_finder, monkeypatch, tmp_path)
+    )
+    finder.install(module)
+    (tmp_path / "startup" / "site-packages" / "gen_ext.py").write_text("import gen_mod\n")
+    root = _seeded(finder_projects, tmp_path, finder, "hiding", _seed_hiding)
     if changed:
         (root / module).unlink()
     restore = ("--checkout-missing",)
     predictions = {
-        ("repro", *restore, "--json"): (
-            ("repro", *restore, "--dry-run", "--json"),
-            ("repro", *restore, "--dry-run"),
-            ("repro", *restore, "--explain"),
-        ),
-        ("repro", "--all", "--keep-going", *restore, "--json"): (
-            ("repro", "--all", "--keep-going", *restore, "--dry-run", "--json"),
-        ),
+        ("repro", *restore, "--json"): {
+            "dry_run": ("repro", *restore, "--dry-run", "--json"),
+            "dry_run_text": ("repro", *restore, "--dry-run"),
+            "explain_text": ("repro", *restore, "--explain"),
+        },
+        ("repro", "--all", "--keep-going", *restore, "--json"): {
+            "leave_out": ("repro", "--all", "--keep-going", *restore, "--dry-run", "--json"),
+        },
     }
-    for run, predicted in predictions.items():
+    read = {
+        run: [args for surface, args in commands.items() if surface in surfaces]
+        for run, commands in predictions.items()
+        if not commands.keys().isdisjoint(surfaces)
+    }
+    assert read != {}
+    for run, predicted in read.items():
         copied = pathlib.Path(tempfile.mkdtemp(dir=root.parent)) / "project"
         shutil.copytree(root, copied, symlinks=True)
         ran = _Ran(_cli(copied, *run))
@@ -3771,63 +3966,85 @@ def test_a_root_file_hiding_a_module_setuptools_editable_finder_maps_is_refused_
 
 
 @pytest.mark.parametrize(
-    ("build", "changed", "decided"),
-    [
-        pytest.param(_helper_at_start, True, {"p/use": "cannot_run"}, id="restored_at_start"),
-        pytest.param(_helper_at_start, False, {"p/use": "cannot_run"}, id="present_at_start"),
-        pytest.param(_helper_by_stage, True, _RESTORED_BY_A_STAGE, id="restored_by_a_stage"),
-        pytest.param(_helper_by_stage, False, _PRESENT_FOR_A_STAGE, id="present_for_a_stage"),
-        pytest.param(
-            _helper_with_an_instance,
-            True,
-            {"p/plan": "skip", "p/cut": "skip", "p/use": "cannot_run"},
-            id="removed_with_an_instance",
-        ),
-        pytest.param(
-            _helper_with_an_instance,
-            False,
-            {"p/plan": "skip", "p/cut": "skip", "p/use": "cannot_run"},
-            id="kept_outside_the_instance",
-        ),
-    ],
+    ("build", "changed", "decided", "surfaces"),
+    _cases(
+        "test_a_module_the_editables_finder_maps_is_found_as_its_run_finds_it",
+        [
+            pytest.param(_helper_at_start, True, {"p/use": "cannot_run"}, id="restored_at_start"),
+            pytest.param(_helper_at_start, False, {"p/use": "cannot_run"}, id="present_at_start"),
+            pytest.param(_helper_by_stage, True, _RESTORED_BY_A_STAGE, id="restored_by_a_stage"),
+            pytest.param(_helper_by_stage, False, _PRESENT_FOR_A_STAGE, id="present_for_a_stage"),
+            pytest.param(
+                _helper_with_an_instance,
+                True,
+                {"p/plan": "skip", "p/cut": "skip", "p/use": "cannot_run"},
+                id="removed_with_an_instance",
+            ),
+            pytest.param(
+                _helper_with_an_instance,
+                False,
+                {"p/plan": "skip", "p/cut": "skip", "p/use": "cannot_run"},
+                id="kept_outside_the_instance",
+            ),
+        ],
+    ),
 )
 def test_a_module_the_editables_finder_maps_is_found_as_its_run_finds_it(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
-    build: Callable[[pathlib.Path, Callable[[str], None], bool], _FinderProject],
+    finder_projects: helpers.SharedProjects,
+    build: Callable[[helpers.SharedProjects, pathlib.Path, _Finder, bool], _FinderProject],
     changed: bool,
     decided: dict[str, str],
+    surfaces: tuple[str, ...],
 ) -> None:
     """The forms of ``test_a_module_setuptools_editable_finder_maps_is_found_as_its_run_finds_it``
     but the lock's, with the ``editables`` package's finder, which maps ``gen_mod`` to its file
-    and answers with that file whether or not it stands. Every surface asks the finder as it is
-    and decides each stage as the run does (``_assert_finder_row``): the run refuses the stage in
-    each form, also once the removal ran, since the finder still names the file."""
-    install = functools.partial(_helper_editables_finder, monkeypatch, tmp_path)
-    _assert_finder_row(build(tmp_path, install, changed), decided)
+    and answers with that file whether or not it stands. Every surface the case reads
+    (``_cases``) asks the finder as it is and decides each stage as the run does
+    (``_assert_finder_row``): the run refuses the stage in each form, also once the removal ran,
+    since the finder still names the file."""
+    finder = _Finder(
+        "editables", functools.partial(_helper_editables_finder, monkeypatch, tmp_path)
+    )
+    _assert_finder_row(build(finder_projects, tmp_path, finder, changed), decided, surfaces)
 
 
 @pytest.mark.parametrize(
-    "changed",
-    [pytest.param(True, id="restored_by_a_stage"), pytest.param(False, id="present_for_a_stage")],
+    ("changed", "surfaces"),
+    _cases(
+        "test_a_setuptools_finder_table_pivot_does_not_read_is_asked_as_the_disk_stands",
+        [
+            pytest.param(True, id="restored_by_a_stage"),
+            pytest.param(False, id="present_for_a_stage"),
+        ],
+    ),
 )
 def test_a_setuptools_finder_table_pivot_does_not_read_is_asked_as_the_disk_stands(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, changed: bool
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    finder_projects: helpers.SharedProjects,
+    changed: bool,
+    surfaces: tuple[str, ...],
 ) -> None:
     """setuptools' editable finder, its table of `pathlib.Path`s, a form Pivot does not read,
-    maps ``gen_mod`` to p/u's package (``_helper_by_stage``). Every surface completes, with the
-    finder's answer as the disk stands before the run. With the package present, that is the
-    run's answer, and every surface decides each stage as the run does. Where p/u's restore
-    brings the package back, every surface gives p/s the outcome it gives with the module absent,
-    `run`, at one run key, while the run refuses p/s: the difference `docs/concepts/caching.md`
-    names for such a finder. Every surface decides p/u as the run does."""
-    install = functools.partial(_helper_setuptools_finder, monkeypatch, tmp_path, unread=True)
-    project = _helper_by_stage(tmp_path, install, changed)
+    maps ``gen_mod`` to p/u's package (``_helper_by_stage``). Every surface the case reads
+    (``_cases``) completes, with the finder's answer as the disk stands before the run. With the
+    package present, that is the run's answer, and every surface decides each stage as the run
+    does. Where p/u's restore brings the package back, every surface gives p/s the outcome it
+    gives with the module absent, `run`, at one run key, while the run refuses p/s: the
+    difference `docs/concepts/caching.md` names for such a finder. Every surface decides p/u as
+    the run does."""
+    finder = _Finder(
+        "unread",
+        functools.partial(_helper_setuptools_finder, monkeypatch, tmp_path, unread=True),
+    )
+    project = _helper_by_stage(finder_projects, tmp_path, finder, changed)
     if not changed:
-        _assert_finder_row(project, _PRESENT_FOR_A_STAGE)
+        _assert_finder_row(project, _PRESENT_FOR_A_STAGE, surfaces)
         return
     refused = Seen("cannot_run", None, [])
-    predicted = _prediction(project.root, unforeseen={"p/s": refused})
+    predicted = _prediction(project.root, unforeseen={"p/s": refused}, surfaces=surfaces)
     ran = _run(project.root)
     assert isinstance(predicted, _Predicted)
     assert isinstance(ran, _Ran)

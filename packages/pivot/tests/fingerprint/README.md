@@ -127,30 +127,42 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
 - **`../cli/test_body_import_restored.py`** - Every prediction of `pivot repro --checkout-missing`
   refuses a stage whose body imports a tracked module the start restores (a file, a package, a
   file under a lock whose manifest-cache row named it by name, whose re-check through the view
-  misses, and a link the restore makes whole); every prediction of `pivot repro` names a function
-  by its file as the start leaves the link it was loaded through; each with a control. A stage
-  restore of the run (p/u, after p/t's turn) is read at p/s's turn by the run and every
-  prediction: a module behind a root link, a dotted module (also under namespace packages never
-  imported), and a function's file whose link the restore removes, each also where p/t read it
-  before the restore, in every family, with the seeded rows naming the module by name with no
-  origin (`MW`). A module every interpreter's startup imports beside a namesake the start
+  misses, and a link the restore makes whole: `GM`, `GP`, `GL`, `GD`); every prediction of
+  `pivot repro` names a function by its file as the start leaves the link it was loaded through
+  (`FI`); each with a control. A stage restore of the run (p/u, after p/t's turn) is read at p/s's
+  turn by the run and every prediction: a module behind a root link, a dotted module (also under
+  namespace packages never imported), and a function's file whose link the restore removes, each
+  also where p/t read it before the restore, with the seeded rows naming the module by name with
+  no origin (`MW`). A module every interpreter's startup imports beside a namesake the start
   restores is confirmed, so neither the run nor any prediction refuses it (`WS`); one no startup
-  imports is placed through the view (`WN`). setuptools' editable finder maps a module the start
-  restores, also under a lock (`ED`, `EDL`), editables' finder is asked as it is (`EE`), an
-  earlier stage restores the mapped package (`EDM`), an orphan removal deletes it (`EDR`), a held
-  module the finder maps elsewhere is refused by the worker lookup (`EW`), and a module under
-  setuptools' namespaces is refused after any earlier command, a commit included (`ENS1`,
-  `ENSX`, `ENSD`, `ENSC`); a held namespace package whose portion the run's restore removes is
-  compared by the portions the run computes (`VN`), and one inside a zip archive keeps its
-  portion (`ZN`); a module of a tracked zip archive the start restores is refused (`ZT`), one in
-  an archive a stage restore deletes is not found (`ZD`), and a module a filesystem finder takes
-  by its own `.nbpy` suffix is refused as the start restores it (`NB`), each with a control. In
-  one process: a session that explains a stage and then
-  runs decides it as a new process's run does; an explain inside a run whose view holds the
-  start's restore of a package or a `sys.path` entry, then that run, decide and lock the stage
-  as a new process does (`IC`, `IP`); an explain whose view removes a link, then a run of one
-  stage or a commit that keeps it, decide and lock it as the same step in a new process (`FL`,
-  `FLC`).
+  imports is placed through the view (`WN`). A module under setuptools' namespaces, reached
+  through setuptools' editable finder (`../editable_finders.py`), is refused after any earlier
+  command, a commit included (`ENS1`, `ENSX`, `ENSD`, `ENSC`; controls `ENS0`, `ENSC0`); a held
+  namespace package whose portion the run's restore removes is compared by the portions the run
+  computes (`VN`), and one inside a zip archive keeps its portion (`ZN`); a module of a tracked
+  zip archive the start restores is refused (`ZT`), one in an archive a stage restore deletes is
+  not found (`ZD`), and a module a filesystem finder takes by its own `.nbpy` suffix is refused as
+  the start restores it (`NB`), each with a control. The runs these rows predict are `pivot repro`
+  plain, with `--keep-going` and in leave-out mode, each also with `--checkout-missing`; each case
+  reads a part of their predictions in the normal test job (`_PARTS`), between them every
+  prediction of every family, and a case of the range `PIVOT_DIFFERENTIAL_SEEDS` names reads every
+  prediction of its test's runs (`test_body_import_parts_cover_every_prediction`). In one process:
+  a session that explains a stage and then runs decides it as a new process's run does; an
+  explain inside a run whose view holds the start's restore of a package or a `sys.path` entry,
+  then that run, decide and lock the stage as a new process does (`IC`, `IP`); an explain whose
+  view removes a link, then a run of one stage or a commit that keeps it, decide and lock it as
+  the same step in a new process (`FL`, `FLC`).
+- **`../cli/test_skip_decision_agreement.py`** (its finder tests, `_FINDER_TESTS`) - Every
+  surface decides a stage as its run does where an editable install's finder alone maps the module
+  the stage reads: setuptools' editable finder, whose file the start restores
+  (`--checkout-missing`), an earlier stage restores, an earlier stage restores behind a lock that
+  names the module absent, or the start removes with an old instance; a held module the finder
+  maps elsewhere, placed by the worker lookup; a project-root file hiding a module the finder maps,
+  refused by the pool's hidden-dependency check; editables' finder, asked as it is; and a
+  setuptools table Pivot does not read, asked as the disk stands, with the difference
+  `docs/concepts/caching.md` names. Each with a control. Each case reads a part of the surfaces in
+  the normal test job (`_PARTS`), each case that fails before its fix holding the surface it
+  failed on first, and every surface under `PIVOT_DIFFERENTIAL_SEEDS`.
 - **`test_fingerprint_properties.py`** - Hypothesis properties over generated stage bodies: fresh-process determinism, formatting insensitivity, one-token sensitivity, and `params.yaml` overrides vs. the run-cache key
 - **`test_reload_execution.py`** - Per-run function provenance under sequential and overlapping reloads: a fresh module object reads its own source; kept functions and code objects read the run that compiled them, and identical stage bodies over kept and fresh code get different manifests; code no recorder saw compile, or kept code without compilation provenance, takes the native unreadable path; reentrant, concurrent and after-body `exec_module` overlaps stay unreadable after a later clean reload; a transparent recording wrapper delegates one readable execution; one project loader shared by two module objects keeps each body's source; carried records keep an unreadable loader's identity.
 - **`test_reload_class_markers.py`** - Per-run class provenance: kept and new classes read the runs that built them; each run's own class marker, also after a checked-hash bytecode read and in a copied namespace after a third run; shared-slot preservation of a class constant's identity on one run; classes without marker or admitted line evidence are unreadable, on their first run and after a reload; common class builders keep their body marker and source. Line-evidence controls cover in-bounds methodless and borrowed-method forgeries, late verified and shared-slot factories, and a replaced marker's transition from admitted to unreadable while its method keeps independent provenance, with stage-level reuse and invalidation for admitted class identities. Also covers verified initial authority retiring before a shared-slot reload, and reclamation of dead class-bearing and fresh-module shared-slot runs without losing live markers or retired-origin exclusions.
@@ -196,6 +208,7 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   - `test_the_observer_counts_the_positional_arguments_a_call_unpacks`: argument unpacking
     counts the tuple copy without counting an existing tuple twice.
 - **`source_races.py`** - Event-controlled observers of real recorder and scanner boundaries, and the loader test helpers the modules above share: project and zip helper routes, stage loading and fingerprinting, reuse and native-unreadable checks, source-free modules and declared-file pipelines. Used by the loaded-source, covered-thread, file-hash, reload and source-origin tests.
+- **`../editable_finders.py`** - Editable installs' import finders as the installed packages make them: setuptools' editable finder, rendered by the installed setuptools' own `editable_wheel` template, and the `editables` package's `RedirectingFinder`, installed by the bootstrap module `editables.EditableProject` writes; each installed in the test's process or in a site directory a `sitecustomize` adds, its paths optionally relative to each interpreter's working directory, so a copy of a project maps its own files. Used by `test_fingerprint_view_reads.py`, `../cli/test_body_import_restored.py` and the finder tests of `../cli/test_skip_decision_agreement.py`.
 - **`conftest.py`** - The `same_stat_project` and `isolated_record` fixtures. Neither is autouse: a module whose tests need an empty loaded-source record sets `pytestmark = pytest.mark.usefixtures("isolated_record")`.
 - **`test_worker_imports.py`** - A module the program that runs Pivot holds must be the module a stage's worker imports by name (`loaded_source.check_worker_imports`): prediction, confirmation in a new interpreter, the CLI cases that must not fail; and, in-process, the submodules a stage reads through a library package that the walk follows and records, for the coordinator to send with the stage (a plain module bound on the package and held in `sys.modules`, not a lazy module subclass, built in the test as six's `six.moves` is, or a module with no file; one name however many parts of the walk read it; re-read on a manifest cache hit; not walked once an import session removed it), the trial pickle of such a module, once in an engine run and again in the next, the scan of a `@no_fingerprint` stage's own code for them (a lambda, a closure cell, also beside a cell its factory left empty, which it skips), and discovery's registration of the project's modules for pickling by value (every module under the root, the project's part of a library's package included, `pipeline.py` also loaded from a directory of the root; not the library's package)
 - **`test_loaded_source.py`** - The source each user module was loaded from (`loaded_source`), in-process: what each kind of loader records, stale or replaced bytecode, modules imported before the recorder, and a worker's judgement after a stage. Loaded text, digests and module-object ownership: immutable publication of recorder records across scanner races and prune; atomic unseen ownership for fallback records; deferral of unexecuted exact Pivot source modules; consistent worker and stage snapshots without a source lock. Covers provisional wrappers, reloads, replacement objects, stale prune decisions, reentrant imports, owner finalizers and forked readers.
