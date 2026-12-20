@@ -122,6 +122,19 @@ class RestoredAt(NamedTuple):
             raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), os.fspath(path))
         return None
 
+    def cache_object(self) -> pathlib.Path | None:
+        """The cache object, as the cache holds it now, that the file the restore leaves at the
+        path is checked out of: its checkout's (``Checkout.target``), or the member at the path
+        of the cache's whole tree a directory restore links; None where the restore records no
+        checkout of it."""
+        checkout = self.entry.checkout(self.relpath)
+        if checkout is not None:
+            return checkout.target
+        linked = self.entry.checkout("")
+        if self.relpath and linked is not None and linked.mode is config.CheckoutMode.SYMLINK:
+            return linked.target / self.relpath
+        return None
+
     def holds(self) -> bool:
         """Whether the restore leaves an entry at the path: the restored entry itself, or a file,
         an empty directory or a directory on the way to one that its listing holds."""
@@ -437,15 +450,6 @@ class Restores:
             ("/".join(key[depth:]), self._trie[key].entry)
             for key in self._trie.keys(prefix=root)
             if len(key) > depth and not self._trie[key].alias
-        )
-
-    def entries(self) -> tuple[tuple[pathlib.Path, Restored], ...]:
-        """Each restore the record keeps, by where its entry stands, in path order."""
-        return tuple(
-            sorted(
-                ((stored.at, stored.entry) for stored in self._trie.values() if not stored.alias),
-                key=lambda item: item[0].parts,
-            )
         )
 
     def records(self) -> tuple[tuple[pathlib.Path, RestoredAt, bool], ...]:

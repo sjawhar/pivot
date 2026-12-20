@@ -1252,15 +1252,16 @@ class Published:
 
     A walk's row reader writes it (``status._WalkRows``): at each row read, what the run's read of
     that row downloads (``add_row``), and the index entries once the stage's step succeeded
-    (``add_index``); the walk's read of a lock an older pivot wrote adds that lock's inline
-    listings (``add_row``, ``lock.ForeseenStores``); a later walk of the command writes a kept
-    stage's where it reaches that stage (``status._Walk.decide``). Each read of it is a presence,
-    hash, listing or byte read the run makes of the cache at that point (``holds``, ``link_key``,
-    ``linked_bytes``, ``sizes_of``), or the index read (``remote_hashes``,
-    ``reads.unavailable``), so a later stage reads what an earlier one's download or lock read
-    leaves, as the run reads it where it settles the earlier stage first: for the later one's
-    ancestors, and for every stage with one worker. The run's is empty, and then every read gives
-    the cache's own answer."""
+    (``add_index``); the walk's read of a lock an older pivot wrote adds each listing that lock
+    holds inline whose object the run's read stores, after that store's own checks: none the
+    cache already holds, and none whose staging fails (``lock._foresee_store``, ``add_row``); a
+    later walk of the command writes a kept stage's where it reaches that stage
+    (``status._Walk.decide``). Each read of it is a presence, hash, listing or byte read the run
+    makes of the cache at that point (``holds``, ``link_key``, ``linked_bytes``, ``sizes_of``),
+    or the index read (``remote_hashes``, ``reads.unavailable``), so a later stage reads what an
+    earlier one's download or lock read leaves, as the run reads it where it settles the earlier
+    stage first: for the later one's ancestors, and for every stage with one worker. The run's is
+    empty, and then every read gives the cache's own answer."""
 
     cache_dir: pathlib.Path | None
     read_sizes: SizeReader | None = None

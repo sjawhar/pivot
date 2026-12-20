@@ -637,9 +637,10 @@ portions through those changes. Setuptools' recognized editable finder reads
 the same changes. Unchanged files and ZIP archives keep their native loaders;
 restored ZIP archives run the member Python's ZIP importer would select from
 their cached bytes. Custom finders keep the boundary described above, and a file
-the code they run reads itself keeps the boundary described below. The
-probe's overlay shares the run's one monitoring tool when import attribution
-needs it, and uses none when it records no observations. The prediction refuses
+that code in the probe interpreters reads itself keeps the boundary described
+below. The overlay in a probe interpreter shares that interpreter's one
+monitoring tool when import attribution needs it, and uses none when it records
+no observations. The prediction refuses
 with the run's error. A watch
 session's run fails each such stage instead, so its prediction does not refuse.
 A watch session fingerprints every stage before its first run and waits, with

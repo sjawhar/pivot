@@ -201,14 +201,18 @@ def _unavailable_outputs_reason(
 
 
 def _current_stage_lock(
-    stage_name: str, state_dir: pathlib.Path, view: state_dir_mod.View
+    stage_name: str,
+    state_dir: pathlib.Path,
+    view: state_dir_mod.View,
+    published: cache.Published,
 ) -> lock.StageLock:
     """A ``StageLock`` on the stages directory of the stage's current lock in ``state_dir`` or
-    the project's other state directory, as ``view`` reads both (``lock.current_stages_dir``),
-    for a caller that read the lock already: its ``path``, listings and restart proof are those
-    of that lock."""
+    the project's other state directory, as ``view`` and ``published`` read both
+    (``lock.current_stages_dir``), for a caller that read the lock already: its ``path``,
+    listings and restart proof are those of that lock."""
     return lock.StageLock(
-        stage_name, lock.current_stages_dir(lock.get_stages_dir(state_dir), stage_name, view)
+        stage_name,
+        lock.current_stages_dir(lock.get_stages_dir(state_dir), stage_name, view, published),
     )
 
 
@@ -307,7 +311,7 @@ class Observer:
         self, name: str, outs: Sequence[types.ArtifactRef], lock_data: LockData
     ) -> str | None:
         return lock.current_lock_restart_reason(
-            lock.get_stages_dir(self.state_dir), name, outs, lock_data, self.view
+            lock.get_stages_dir(self.state_dir), name, outs, lock_data, self.view, self.published
         )
 
     def unavailable_reads(self, lock_data: LockData) -> UnavailableReads | None:
@@ -317,7 +321,7 @@ class Observer:
         self, stage: skip.DecisionStage, lock_data: LockData
     ) -> stage_files.OutputRestoreResult:
         listing_lock = (
-            _current_stage_lock(stage.name, self.state_dir, self.view)
+            _current_stage_lock(stage.name, self.state_dir, self.view, self.published)
             if "older_format" not in lock_data
             and any(types.is_dir_hash(record) for record in lock_data["output_hashes"].values())
             else None

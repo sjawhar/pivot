@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from pivot.remote.run_cache import RemoteRef, RowPush
     from pivot.state_dir import View
     from pivot.status import RemoteReads, WalkResult
-    from pivot.storage import listing, lock, track
+    from pivot.storage import cache, listing, lock, track
     from pivot.storage.store import WorkspaceStore
     from pivot.storage.workspace import Effects
     from pivot.types import ArtifactIdentity, OnError
@@ -391,15 +391,17 @@ def refuse_as_the_pool_start(pipeline: PipelineLike, walked: WalkResult) -> None
 
 def run_removed_instances(
     targets: list[str] | None, remote: RemoteRef | None, remote_reads: RemoteReads | None
-) -> tuple[dict[str, str], View]:
+) -> tuple[dict[str, str], View, cache.Published | None]:
     """The instances no plan holds that a ``pivot repro`` of ``targets``, names as ``pivot
     status`` takes them, removes (``status.removed_instances``), each with its mapped stage or
     stage, by the plan that run starts with (``predicted_start``) and that plan's walk
     (``status.walk_plan``), both made silently on a copy of the pipeline, so the instances the
     command's own walk added stay; none where that run refuses before any stage. Beside them,
     that walk's view of the workspace as the run's writes leave it (``WalkResult.workspace``),
-    which every removal it foresees, kept or failed partway, deletes from; the disk
-    (``workspace.DISK``) where that run refuses before any stage. The walk reads the command's
+    which every removal it foresees, kept or failed partway, deletes from, and its model of the
+    cache (``WalkResult.stores.published``), through which a lock its restores leave is read;
+    the disk (``workspace.DISK``) and the cache's own objects (None) where that run refuses
+    before any stage. The walk reads the command's
     run-cache remote ``remote``, as the run reads its rows, so a producer the run restores from a
     remote row expands its mapped stage here too, through the command's own walk's reads of it
     (``remote_reads``): it reads no row, size or bytes that walk read, and no row of a remote that
@@ -438,11 +440,11 @@ def run_removed_instances(
             pipeline=copy,
         )
     except (exceptions.PivotError, OSError):
-        return {}, workspace.DISK
+        return {}, workspace.DISK, None
     walked = status_mod.walk_plan(
         copy, started, remote, force=False, writes=False, remote_reads=remote_reads
     )
-    return status_mod.removed_instances(copy, walked), walked.workspace
+    return status_mod.removed_instances(copy, walked), walked.workspace, walked.stores.published
 
 
 def get_workspace_store() -> WorkspaceStore | None:

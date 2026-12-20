@@ -35,7 +35,7 @@ from pivot import (
     stage_def,
     types,
 )
-from pivot.storage import lock
+from pivot.storage import lock, run_writes
 from pivot.storage import store as store_mod
 
 if TYPE_CHECKING:
@@ -87,6 +87,12 @@ class RegistryStageInfo(TypedDict):
             (`code_files.FileEntries.hashed`), set with the fingerprint: a decision hashes such a
             file again only where its view resolves it elsewhere (`code_files.current`). Absent
             before computing or in a pickle.
+        confirmed_at: The generation of the run's writes (`run_writes.disk_writes`) read before
+            the fingerprint was computed, set with it where its worker-import check took a
+            confirming interpreter's report (`loaded_source.confirmations`): that interpreter's
+            own code can read any file, which no source evidence records, so `ensure_fingerprint`
+            reuses the fingerprint only at that generation. Absent where the check took none,
+            before computing or in a pickle.
         instance_of: For an instance of a mapped stage (``instantiate``), that stage's name,
             which every lock and ``--no-commit`` record of the instance records; absent for
             every other stage.
@@ -112,6 +118,7 @@ class RegistryStageInfo(TypedDict):
     read_submodules: NotRequired[tuple[str, ...]]
     source_evidence: NotRequired[fingerprint.SourceEvidence]
     hashed_code_files: NotRequired[dict[str, code_files.Hashed]]
+    confirmed_at: NotRequired[int]
     instance_of: NotRequired[str]
 
 
@@ -141,6 +148,7 @@ def pickle_stage_info(info: RegistryStageInfo) -> RegistryStageInfo:
     result.pop("source_evidence", None)
     result.pop("read_submodules", None)
     result.pop("hashed_code_files", None)
+    result.pop("confirmed_at", None)
     result["fingerprint"] = None
     result["unsafe_fingerprint"] = False
     return result
@@ -358,13 +366,17 @@ class StageRegistry:
         """Ensure a stage fingerprint is computed and cached. Reuse requires current source, each
         function whose defaults the computation listed still having defaults of exactly the same
         names, none included, each default argument still matching its recorded value, source
-        literal or identity, and each workspace read it made (a code file's resolution, a module
+        literal or identity, each workspace read it made (a code file's resolution, a module
         located by name, a source file's bytes, whether a file stands at a code object's file
-        name) answering as it did on the disk now (`fingerprint.SourceEvidence.reusable`), so a
-        run's own writes since are seen."""
+        name) answering as it did on the disk now (`fingerprint.SourceEvidence.reusable`), and,
+        where its worker-import check took a confirming interpreter's report, whose own reads
+        nothing records, no write of the run since (`confirmed_at`): so a run's own writes since
+        are seen."""
         info = self._stages[stage_name]
-        if info["fingerprint"] is None or (
-            "source_evidence" in info and not info["source_evidence"].reusable()
+        if (
+            info["fingerprint"] is None
+            or ("confirmed_at" in info and info["confirmed_at"] != run_writes.disk_writes())
+            or ("source_evidence" in info and not info["source_evidence"].reusable())
         ):
             return refresh_fingerprint(info)[0].manifest
         return info["fingerprint"]
@@ -694,14 +706,21 @@ def refresh_fingerprint(
     ``StageRegistry.ensure_fingerprint`` and for the run's own disk view once a code file moved
     or changed since the session cached it (``stage_code._fingerprint``). Never called for a
     prediction's view."""
-    (computed, hashed), evidence = fingerprint.until_current(
-        functools.partial(_fingerprint_and_hashed, info["name"], info)
-    )
+    # Read before: a write made while the check's interpreter runs ends the fingerprint's reuse.
+    writes = run_writes.disk_writes()
+    with loaded_source.confirmations() as confirmed:
+        (computed, hashed), evidence = fingerprint.until_current(
+            functools.partial(_fingerprint_and_hashed, info["name"], info)
+        )
     info["fingerprint"] = computed.manifest
     info["unsafe_fingerprint"] = computed.unsafe
     info["read_submodules"] = computed.read_submodules
     info["hashed_code_files"] = hashed
     info["source_evidence"] = evidence
+    if confirmed.reached:
+        info["confirmed_at"] = writes
+    else:
+        info.pop("confirmed_at", None)
     return computed, evidence
 
 

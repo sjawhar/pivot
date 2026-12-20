@@ -2962,21 +2962,21 @@ class Engine:
                     break
 
     async def _start_ready_pass(self, scope: _RunScope) -> int:
-        """One pass over the schedule: start each ready stage whose resources are free while the
-        stages settling and running stay within the worker count, as a settle task of the run's
-        task group. A template adds its instances, which the pass reaches. Returns how many
-        stages it started."""
+        """One pass over the ready stages (``Scheduler.ready_in_order``): start each whose
+        resources are free while the stages settling and running stay within the worker count,
+        as a settle task of the run's task group. A template adds its instances, which the pass
+        reaches. Returns how many stages it started."""
         if self._scheduler.stop_starting_new or (
             self._pool_refusal is not None and self._exit_on_completion
         ):
             return 0
         pipeline = self._require_pipeline()
-        # A full worker count admits nothing: return before the schedule's names are copied. The
-        # loop checks again before each stage, since each stage the pass starts takes a place.
+        # A full worker count admits nothing. The loop checks again before each stage, since
+        # each stage the pass starts takes a place.
         if self._effective_max_workers - len(self._futures) - len(self._settling) <= 0:
             return 0
         started = 0
-        for stage_name in self._scheduler.unfinished_in_order():
+        for stage_name in self._scheduler.ready_in_order():
             if self._effective_max_workers - len(self._futures) - len(self._settling) <= 0:
                 break
             if self._cancel_event.is_set() or self._scheduler.stop_starting_new:
@@ -3350,15 +3350,17 @@ class Engine:
         self, future: concurrent.futures.Future[StageResult], scope: _RunScope
     ) -> None:
         """Take a worker's result through the path every result takes. A future that raised
-        fails its stage with the error (a submission's own refusal for a pickling failure)."""
+        fails its stage with the error (a submission's own refusal for a pickling failure), and
+        so does a note of the worker's writes that fails after a result."""
         pending = self._futures.pop(future)
         stage_name = pending.stage_name
         start_time = scope.start_times.get(stage_name, time.perf_counter())
-        # Workers write in another process, including partial outputs on failure; their notes
-        # cannot invalidate this coordinator's fingerprint memo before dependents settle.
-        run_writes.disk_written()
         try:
-            result = future.result()
+            # Workers write in another process, including partial outputs on failure; their
+            # notes cannot invalidate this coordinator's fingerprint memo before dependents
+            # settle.
+            with run_writes.noting():
+                result = future.result()
         except Exception as e:
             # A service manager can SIGTERM the worker cgroup at the same time it stops pivot.
             # Let cancellation win over a late TerminatedWorkerError so a deliberate stop is not

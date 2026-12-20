@@ -114,8 +114,9 @@ def _fingerprint(
     a file the disk lacks, or the run fails first on a code file its start removes (for a stage
     that is not ``@no_fingerprint``, where a workspace read the failed fingerprint made answers
     otherwise through ``view``). A watch or serve session's run, whose start cached the
-    fingerprint before those writes, takes it so as a one-shot run computes it at the stage's
-    turn."""
+    fingerprint before those writes, takes the one a one-shot run computes at the stage's turn:
+    ``ensure_fingerprint`` computes it again where a read it made answers otherwise, or, where
+    its worker-import check took a confirming interpreter's report, after any write of the run."""
     view = lock.view_of(foresee)
     if foresee is None:
         cached = pipeline.ensure_fingerprint(info["name"])

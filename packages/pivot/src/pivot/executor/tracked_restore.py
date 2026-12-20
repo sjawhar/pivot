@@ -133,7 +133,7 @@ def restore_tracked(
     a warning naming the path; a refusal (a ``PivotError``, never an ``OSError``) and a corrupt
     listing still raise. Without it, they raise, and the restore replaces such an entry, as in
     0.10.4. Once the restore wrote, the run's later lookups of modules and memo of disk reads
-    read the disk again (``run_writes.disk_written``).
+    read the disk again (``run_writes.noting``).
     """
     if tolerate_missing and _occupied(path):
         return Outcome.FAILED
@@ -158,25 +158,23 @@ def restore_tracked(
         target["restored_members"] = source.members
 
     checkout_modes = config.get_checkout_mode_order()
-    try:
-        restored = cache.restore_from_cache(
-            path,
-            source.hash,
-            cache_dir,
-            checkout_modes=checkout_modes,
-            state_dir=state_dir,
-            members=source.members,
-            before_swap=functools.partial(ownership.refuse_swap, project_root, target),
-            recorded=recorded,
-        )
-    except OSError as e:
-        if not tolerate_missing:
-            raise
-        _warn_failed(path, e)
-        return Outcome.FAILED
-    finally:
-        # Also after a failure: the restore may have written before it.
-        run_writes.disk_written()
+    with run_writes.noting():
+        try:
+            restored = cache.restore_from_cache(
+                path,
+                source.hash,
+                cache_dir,
+                checkout_modes=checkout_modes,
+                state_dir=state_dir,
+                members=source.members,
+                before_swap=functools.partial(ownership.refuse_swap, project_root, target),
+                recorded=recorded,
+            )
+        except OSError as e:
+            if not tolerate_missing:
+                raise
+            _warn_failed(path, e)
+            return Outcome.FAILED
     return Outcome.RESTORED if restored else Outcome.ABSENT
 
 

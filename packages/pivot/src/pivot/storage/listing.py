@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import contextlib
 import enum
-import errno
 import logging
 import operator
 import os
@@ -36,7 +35,7 @@ import xxhash
 
 from pivot import display, exceptions, read_warnings
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache
+from pivot.storage import cache, workspace
 from pivot.types import ArtifactIdentity, DirHash, DirManifestEntry
 
 if TYPE_CHECKING:
@@ -674,21 +673,21 @@ def _read_located(
     published: cache.Published | None = None,
 ) -> tuple[CheckedBytes, pathlib.Path | str]:
     """``_resolve`` for the listing file at ``committed`` in the workspace, read through ``view``
-    (the run's, ``workspace.DISK``, or a prediction's walk's). An entry there that cannot give its
-    bytes (a directory or a symlink to one, a file this user cannot read, a symlink loop) is
-    treated as a file that does not hash to its record, named by ``_unreadable_reason``. A
-    symlink whose target does not exist, or whose resolution meets an entry the run's writes
-    before the read remove (``View.removed``), is read as no entry there, as is an entry those
-    writes remove; ``_resolve`` names a link left standing, with its target, only when no place
-    gives the listing."""
+    (the run's, ``workspace.DISK``, or a prediction's walk's) with ``published``
+    (``workspace.read_bytes``: one a restore of the run's earlier writes leaves reads as its
+    cache object once the run's downloads ran). An entry there that cannot give its bytes (a
+    directory or a symlink to one, a file this user cannot read, a symlink loop) is treated as a
+    file that does not hash to its record, named by ``_unreadable_reason``. A symlink whose
+    target does not exist, or whose resolution meets an entry the run's writes before the read
+    remove (``View.removed``), is read as no entry there, as is an entry those writes remove;
+    ``_resolve`` names a link left standing, with its target, only when no place gives the
+    listing."""
     found: bytes | None = None
     problem: exceptions.CorruptListingError | None = None
     dangling_target: str | None = None
     if committed is not None:
         try:
-            if view.removed(committed):
-                raise state_dir_mod.os_error(errno.ENOENT, committed)
-            found = committed.read_bytes()
+            found = workspace.read_bytes(view, committed, published)
         except FileNotFoundError:
             # No entry, or a symlink whose target is gone: only a link left standing has a target
             # to name. One removed, or replaced by a file, since the read leaves the plain message
@@ -736,19 +735,18 @@ def read_bytes_if_matching(
     view: state_dir_mod.View,
     recorded_by: str = LOCK_OR_PVT_RECORDS,
 ) -> CheckedBytes | None:
-    """The bytes of the listing file at ``committed``, read through ``view``, when they hash to
-    ``record``, else None. A path whose read fails (no entry, a symlink whose target does not
-    exist, one whose resolution meets an entry the run's writes before the read remove
-    (``View.removed``), a directory, no permission), or whose bytes do not hash, is passed over
-    with one debug record naming it and why, a failed read as ``_unreadable_reason`` names it.
-    Matching bytes still go through ``_resolve``: bytes that differ from the cache's object at
-    the same hash raise ``CorruptListingError`` (an XXH64 collision), a cache object whose bytes
-    do not hash to ``record`` is refused naming ``recorded_by``, and its cache lookup may report
-    the legacy state directory."""
+    """The bytes of the listing file at ``committed``, read through ``view``
+    (``workspace.read_bytes``: one a restore of the run's earlier writes leaves reads as the
+    cache's own object), when they hash to ``record``, else None. A path whose read fails (no
+    entry, a symlink whose target does not exist, one whose resolution meets an entry the run's
+    writes before the read remove (``View.removed``), a directory, no permission), or whose
+    bytes do not hash, is passed over with one debug record naming it and why, a failed read as
+    ``_unreadable_reason`` names it. Matching bytes still go through ``_resolve``: bytes that
+    differ from the cache's object at the same hash raise ``CorruptListingError`` (an XXH64
+    collision), a cache object whose bytes do not hash to ``record`` is refused naming
+    ``recorded_by``, and its cache lookup may report the legacy state directory."""
     try:
-        if view.removed(committed):
-            raise state_dir_mod.os_error(errno.ENOENT, committed)
-        found = committed.read_bytes()
+        found = workspace.read_bytes(view, committed, None)
     except OSError as e:
         # The reason for a directory costs an os.readlink, which only debug output needs
         if logger.isEnabledFor(logging.DEBUG):

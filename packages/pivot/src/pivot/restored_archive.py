@@ -10,6 +10,9 @@ _bootstrap = sys.modules["_frozen_importlib"]
 _external = sys.modules["_frozen_importlib_external"]
 _imp = sys.modules["_imp"]
 _marshal = sys.modules["marshal"]
+# Python's path hooks install zipimport at interpreter start, before any child measures imports.
+_zipimport = sys.modules["zipimport"]
+_CODE_TYPE = type(compile("", "<code type>", "exec"))
 _ArchiveMember = dict[str, int]
 # zipimport's table entry: path, compression, data size, file size, offset, time, date, crc.
 TocEntry = tuple[str, int, int, int, int, int, int, int]
@@ -27,26 +30,13 @@ _ARCHIVE_TAIL = 0xFFFF + 22 + 56 + 20
 _IN_ZIP64_EXTRA = 0xFFFFFFFF
 
 
-def is_finder(finder: object) -> bool:
-    """Recognize zipimport's own lookup without importing it ahead of a child's snapshot."""
-    held = sys.modules.get("zipimport")
-    return (
-        held is not None and getattr(type(finder), "find_spec", None) is held.zipimporter.find_spec
-    )
-
-
-_CODE_TYPE = type(is_finder.__code__)
-
-
 def spec(
     data: bytes, archive: str, inside: str, name: str
 ) -> "importlib.machinery.ModuleSpec | None":
     """Find and select zipimport's code in `data`, without executing it or writing an archive."""
-    import zipimport
-
     try:
         members = _archive_members(data)
-    except zipimport.ZipImportError:
+    except _zipimport.ZipImportError:
         return None
     tail = name.rpartition(".")[2]
     module = f"{inside}/{tail}" if inside else tail
@@ -71,11 +61,9 @@ def spec(
 def directory(data: bytes, archive: str) -> tuple[tuple[str, TocEntry], ...]:
     """The table `zipimporter._get_files` returns for an archive at `archive` holding `data`,
     sorted by name; empty where zipimport refuses the archive, as `_get_files` is."""
-    import zipimport
-
     try:
         members = _archive_members(data)
-    except zipimport.ZipImportError:
+    except _zipimport.ZipImportError:
         return ()
     return tuple(
         sorted(
@@ -171,8 +159,6 @@ class Loader:
 
 def _archive_members(data: bytes) -> dict[str, _ArchiveMember]:
     """Read zipimport's directory, including its count, offset, filename and zip64 rules."""
-    import zipimport
-
     start = max(len(data) - _ARCHIVE_TAIL, 0)
     tail = data[start:]
     end = tail.rfind(b"PK\x05\x06")
@@ -188,11 +174,11 @@ def _archive_members(data: bytes) -> dict[str, _ArchiveMember]:
         position = _external._unpack_uint32(tail[end + 16 : end + 20])
         directory_end = start + end
     else:
-        raise zipimport.ZipImportError("not a Zip file")
+        raise _zipimport.ZipImportError("not a Zip file")
     at = directory_end - size
     shift = at - position
     if at < 0 or directory_end < position or shift < 0:
-        raise zipimport.ZipImportError("bad central directory size or offset")
+        raise _zipimport.ZipImportError("bad central directory size or offset")
     members = dict[str, _ArchiveMember]()
     count = 0
     while True:
@@ -201,7 +187,7 @@ def _archive_members(data: bytes) -> dict[str, _ArchiveMember]:
             raise EOFError("EOF read where not expected")
         if entry[:4] != b"PK\x01\x02":
             if count != entries:
-                raise zipimport.ZipImportError(f"mismatched num_entries: {count} not {entries}")
+                raise _zipimport.ZipImportError(f"mismatched num_entries: {count} not {entries}")
             return members
         if len(entry) != 46:
             raise EOFError("EOF read where not expected")
@@ -221,18 +207,18 @@ def _archive_members(data: bytes) -> dict[str, _ArchiveMember]:
         at = name_end + extra_size + comment_size
         extra = data[name_end:at]
         if len(raw_name) != name_size or len(extra) != extra_size + comment_size:
-            raise zipimport.ZipImportError("can't read Zip file")
+            raise _zipimport.ZipImportError("can't read Zip file")
         if flags & 0x800:
             name = raw_name.decode()
         else:
             try:
                 name = raw_name.decode("ascii")
             except UnicodeDecodeError:
-                name = raw_name.decode("latin1").translate(vars(zipimport)["cp437_table"])
+                name = raw_name.decode("latin1").translate(vars(_zipimport)["cp437_table"])
         if _IN_ZIP64_EXTRA in (file_size, data_size, offset):
             file_size, data_size, offset = _zip64_sizes(extra, file_size, data_size, offset)
         if offset > position:
-            raise zipimport.ZipImportError("bad local header offset")
+            raise _zipimport.ZipImportError("bad local header offset")
         members[name] = _ArchiveMember(
             compress=compress,
             data_size=data_size,
@@ -247,19 +233,17 @@ def _archive_members(data: bytes) -> dict[str, _ArchiveMember]:
 
 def _zip64_sizes(extra: bytes, file_size: int, data_size: int, offset: int) -> tuple[int, int, int]:
     """Take deferred sizes/offset from zipimport's first zip64 extra, counted to its buffer end."""
-    import zipimport
-
     while extra:
         if len(extra) < 4:
-            raise zipimport.ZipImportError("can't read header extra")
+            raise _zipimport.ZipImportError("can't read header extra")
         tag = _external._unpack_uint16(extra[:2])
         size = _external._unpack_uint16(extra[2:4])
         if len(extra) < 4 + size:
-            raise zipimport.ZipImportError("can't read header extra")
+            raise _zipimport.ZipImportError("can't read header extra")
         if tag == 1:
             count, left = divmod(len(extra) - 4, 8)
             if left or count > 3:
-                raise zipimport.ZipImportError("can't read header extra")
+                raise _zipimport.ZipImportError("can't read header extra")
             import struct
 
             values = list(struct.unpack_from(f"<{count}Q", extra, 4))
@@ -276,14 +260,12 @@ def _zip64_sizes(extra: bytes, file_size: int, data_size: int, offset: int) -> t
 
 def _member_bytes(data: bytes, member: _ArchiveMember) -> bytes:
     """Read the local header and exact data, without CRC checks; inflate any nonzero method."""
-    import zipimport
-
     offset = member["offset"]
     header = data[offset : offset + 30]
     if len(header) != 30:
         raise EOFError("EOF read where not expected")
     if header[:4] != b"PK\x03\x04":
-        raise zipimport.ZipImportError("bad local file header")
+        raise _zipimport.ZipImportError("bad local file header")
     name_size = _external._unpack_uint16(header[26:28])
     extra_size = _external._unpack_uint16(header[28:30])
     start = offset + 30 + name_size + extra_size
@@ -293,9 +275,9 @@ def _member_bytes(data: bytes, member: _ArchiveMember) -> bytes:
     if member["compress"] == 0:
         return raw
     try:
-        decompress = vars(zipimport)["_get_decompress_func"]()
+        decompress = vars(_zipimport)["_get_decompress_func"]()
     except Exception:
-        raise zipimport.ZipImportError("can't decompress data; zlib not available") from None
+        raise _zipimport.ZipImportError("can't decompress data; zlib not available") from None
     return decompress(raw, -15)
 
 
@@ -303,8 +285,6 @@ def _module_code(
     data: bytes, members: dict[str, _ArchiveMember], module: str, name: str, archive: str
 ) -> "tuple[types.CodeType, str]":
     """Select zipimport's first acceptable source/bytecode and retain the code for execution."""
-    import zipimport
-
     import_error: ImportError | None = None
     for suffix, bytecode, _package in _ARCHIVE_FORMS:
         member = members.get(module + suffix)
@@ -328,10 +308,10 @@ def _module_code(
         if code is not None:
             return code, origin
     if import_error is not None:
-        raise zipimport.ZipImportError(
+        raise _zipimport.ZipImportError(
             f"module load failed: {import_error}", name=name
         ) from import_error
-    raise zipimport.ZipImportError(f"can't find module {name!r}", name=name)
+    raise _zipimport.ZipImportError(f"can't find module {name!r}", name=name)
 
 
 def _bytecode_code(
@@ -347,10 +327,8 @@ def _bytecode_code(
             source_hash = _imp.source_hash(_external._RAW_MAGIC_NUMBER, source_bytes)
             _external._validate_hash_pyc(code, source_hash, name, details)
     elif source is not None:
-        import zipimport
-
         date, dos_time = source["date"], source["time"]
-        mtime = vars(zipimport)["time"].mktime(
+        mtime = vars(_zipimport)["time"].mktime(
             (
                 (date >> 9) + 1980,
                 (date >> 5) & 0xF,

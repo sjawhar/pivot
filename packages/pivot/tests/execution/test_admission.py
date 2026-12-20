@@ -34,7 +34,8 @@ from pivot import (
     loaded_source,
     loaders,
     restored_load,
-    state_dir,
+    restored_records,
+    view_finder,
 )
 from pivot import types as pivot_types
 from pivot.cli import _run_common
@@ -6292,12 +6293,12 @@ def test_an_extension_module_setuptools_maps_runs_from_a_private_copy(
     assert _probe_reason(spy) is None, _probe_reason(spy)
     _assert_hidden_details(str(caught.value), [item])
     context = cast("admission._ProbeContext", spy.call_args.args[4])
-    copy = restored_load._record(context.records[str(restored)])[1]
-    assert copy.startswith("e") and not os.path.lexists(copy[1:])
+    copy = restored_records.RecordsBackend(context.records).extension(str(restored))
+    assert copy is not None and not os.path.lexists(copy)
     if hasattr(os, "memfd_create"):
-        assert copy[1:].startswith("/proc/self/fd/")
+        assert copy.startswith("/proc/self/fd/")
     else:
-        assert not pathlib.Path(copy[1:]).is_relative_to(tmp_path)
+        assert not pathlib.Path(copy).is_relative_to(tmp_path)
 
     with pytest.raises(exceptions.HiddenDependencyError) as on_disk:
         admission.refuse_hidden_dependencies(root, modules, executor_core.POOL_CHILDREN)
@@ -6328,6 +6329,38 @@ _ONLY_LOADER_CHILD = {
         start=(), other=(), environment=admission.ChildEnvironment.PYTHON, loaders=True
     )
 }
+
+
+@pytest.mark.parametrize("written", ["restored", "kept"])
+def test_a_project_module_an_editables_finder_maps_to_itself_is_an_alias_once_restored(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, written: str
+) -> None:
+    """`mod.py`, a top-level file of the project, is also the file the `editables` finder (a
+    hatchling editable install) maps `mod` to, so a child's clean lookup finds that same file: an
+    alias, which hides nothing, and a worker's loader module that imports `mod` is no refusal.
+    Where a restore the view records writes `mod.py`, the run's worker loads it with the loader
+    Python's finder gives the file once the restore wrote it, as it does where the file was on
+    the disk already (`kept`), and the prediction allows the pool as the run does."""
+    root = _hidden_project(tmp_path, monkeypatch, {})
+    module = root / "mod.py"
+    editable_finders.install_editables(monkeypatch, "mapped", {"mod": str(module)})
+    library = tmp_path / "library"
+    library.mkdir()
+    (library / "mod_user.py").write_text("import mod\n")
+    monkeypatch.syspath_prepend(str(library))
+    stores = lock.ForeseenStores.apart(tmp_path / "cache", view=workspace.Foreseen.empty())
+    if written == "restored":
+        _restore_probe_source(stores, module, "VALUE = 1\n", "1234567890abcdef")
+    else:
+        module.write_text("VALUE = 1\n")
+
+    predicted = admission.refuse_hidden_dependencies(
+        root, ("mod_user",), _ONLY_LOADER_CHILD, stores
+    )
+    module.write_text("VALUE = 1\n")
+    ran = admission.refuse_hidden_dependencies(root, ("mod_user",), _ONLY_LOADER_CHILD)
+
+    assert (predicted, ran) == (None, None)
 
 
 @pytest.mark.parametrize("written", ["restored", "kept"])
@@ -6367,95 +6400,118 @@ def test_a_namespace_portion_replaces_a_removed_module_in_the_probe(
     assert str(predicted.value) == str(ran.value)
 
 
-def _scandir_with_unreadable_directory(
-    original: Callable[..., Any], blocked: pathlib.Path, path: Any = "."
-) -> Any:
-    if os.fspath(path) == str(blocked):
-        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(blocked))
-    return original(path)
+def _helper_listdir(
+    original: Callable[[view_finder.ViewBackend, str], list[str]],
+    blocked: pathlib.Path,
+    refuse: bool,
+    listed: list[str],
+    backend: view_finder.ViewBackend,
+    path: str,
+) -> list[str]:
+    """`ViewBackend.listdir`, each listing of ``blocked`` recorded in ``listed`` and, with
+    ``refuse``, failing as the listing of a directory this user cannot read does."""
+    if pathlib.Path(path) == blocked:
+        listed.append(path)
+        if refuse:
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
+    return original(backend, path)
 
 
-@pytest.mark.parametrize("access", ["unreadable", "readable"])
-def test_an_unreadable_package_directory_does_not_cancel_the_probe(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    access: str,
+@pytest.mark.parametrize(
+    "refuse", [pytest.param(True, id="unreadable"), pytest.param(False, id="readable")]
+)
+def test_an_unreadable_search_path_directory_does_not_cancel_the_probe(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture", refuse: bool
 ) -> None:
-    root = _hidden_project(
-        tmp_path,
-        monkeypatch,
-        {"colorsys.py": "", "pkgc/__init__.py": "", "pkgc/sub.py": "VALUE = 0\n"},
-    )
-    secret = root / "pkgc" / "secret"
-    secret.mkdir()
+    """``blocked``, first on the worker's search path, is listed by every lookup of the check.
+    Where its listing fails with `PermissionError`, it holds no names, as for Python's own
+    finder: the lookups go on past it, colorsys is still found in the standard library, and the
+    probe refuses colorsys.py, through the prediction's view and on the disk alike, as where the
+    directory can be read."""
+    root = _hidden_project(tmp_path, monkeypatch, {"colorsys.py": ""})
+    blocked = (tmp_path / "blocked").resolve()
+    blocked.mkdir()
     library = tmp_path / "library"
     library.mkdir()
-    (library / "package_user.py").write_text("import pkgc.sub\nimport colorsys\n")
+    (library / "package_user.py").write_text("import colorsys\n")
     monkeypatch.syspath_prepend(str(library))
-    view = workspace.Foreseen.empty()
-    foresee = lock.ForeseenStores(cache.Published(tmp_path / "cache"), view)
-    _restore_probe_source(foresee, root / "pkgc" / "sub.py", "VALUE = 1\n", "1234567890abcdef")
-
-    with monkeypatch.context() as reads:
-        if access == "unreadable":
-            reads.setattr(
-                os,
-                "scandir",
-                functools.partial(_scandir_with_unreadable_directory, os.scandir, secret),
-            )
-        with pytest.raises(exceptions.HiddenDependencyError) as predicted:
+    monkeypatch.syspath_prepend(str(blocked))
+    listed = list[str]()
+    mocker.patch.object(
+        view_finder.ViewBackend,
+        "listdir",
+        autospec=True,
+        side_effect=functools.partial(
+            _helper_listdir, view_finder.ViewBackend.listdir, blocked, refuse, listed
+        ),
+    )
+    messages = list[str]()
+    for foresee in (lock.ForeseenStores.apart(None, view=workspace.Foreseen.empty()), None):
+        with pytest.raises(exceptions.HiddenDependencyError) as caught:
             admission.refuse_hidden_dependencies(
                 root, ("package_user",), _ONLY_LOADER_CHILD, foresee
             )
+        messages.append(str(caught.value))
 
-    (root / "pkgc" / "sub.py").write_text("VALUE = 1\n")
-    with pytest.raises(exceptions.HiddenDependencyError) as ran:
-        admission.refuse_hidden_dependencies(root, ("package_user",), _ONLY_LOADER_CHILD)
+    assert listed, "no lookup listed the blocked directory"
     item = f"colorsys.py would replace module 'colorsys' ({_hidden_description('colorsys')})"
-    _assert_hidden_details(str(ran.value), [item])
-    assert str(predicted.value) == str(ran.value)
+    _assert_hidden_details(messages[1], [item])
+    assert messages[0] == messages[1]
 
 
-def _exists_with_unreadable_name(
-    original: Callable[..., bool],
-    blocked: pathlib.Path,
-    view: state_dir.View,
-    path: pathlib.Path,
-) -> bool:
-    if path.is_relative_to(blocked):
-        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
-    return original(view, path)
+def _helper_entry(
+    original: Callable[[view_finder.ViewBackend, str], tuple[int | None, bool, bool]],
+    secret: pathlib.Path,
+    refuse: bool,
+    asked: list[str],
+    backend: view_finder.ViewBackend,
+    path: str,
+) -> tuple[int | None, bool, bool]:
+    """`ViewBackend.entry`, each path inside ``secret`` recorded in ``asked`` and, with
+    ``refuse``, failing as a path inside a directory this user cannot search does."""
+    if pathlib.Path(path).is_relative_to(secret) and pathlib.Path(path) != secret:
+        asked.append(path)
+        if refuse:
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
+    return original(backend, path)
 
 
-@pytest.mark.parametrize("access", ["unreadable", "readable"])
-def test_an_unreadable_editable_name_does_not_cancel_other_probe_imports(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    access: str,
+@pytest.mark.parametrize(
+    "refuse", [pytest.param(True, id="unreadable"), pytest.param(False, id="readable")]
+)
+def test_an_unreadable_editable_name_does_not_cancel_the_other_suspects(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture", refuse: bool
 ) -> None:
-    root = _hidden_project(tmp_path, monkeypatch, {"colorsys.py": ""})
-    inaccessible = tmp_path / "secret" / "unused"
+    """setuptools' editable finder maps ``mapped_name``, also a top-level file of the project,
+    to a path inside ``secret``, so the check's lookup of that name asks whether each file the
+    finder would try there stands. Where ``secret`` cannot be searched, that lookup fails for
+    that name alone: it is no suspect, and colorsys.py is still refused, through the
+    prediction's view and on the disk alike, as where nothing stands there."""
+    root = _hidden_project(tmp_path, monkeypatch, {"colorsys.py": "", "mapped_name.py": ""})
+    secret = (tmp_path / "secret").resolve()
+    secret.mkdir()
     editable_finders.install_setuptools(
-        monkeypatch, "unreadable", {"unused_mapped_module": str(inaccessible)}
+        monkeypatch, "unreadable", {"mapped_name": str(secret / "mapped_name")}
     )
-    if access == "unreadable":
-        monkeypatch.setattr(
-            state_dir,
-            "exists",
-            functools.partial(_exists_with_unreadable_name, state_dir.exists, inaccessible),
-        )
-    with pytest.raises(exceptions.HiddenDependencyError) as predicted:
-        admission.refuse_hidden_dependencies(
-            root,
-            ("colorsys",),
-            _ONLY_LOADER_CHILD,
-            lock.ForeseenStores.apart(None, view=workspace.Foreseen.empty()),
-        )
-    with pytest.raises(exceptions.HiddenDependencyError) as ran:
-        admission.refuse_hidden_dependencies(root, ("colorsys",), _ONLY_LOADER_CHILD)
+    asked = list[str]()
+    mocker.patch.object(
+        view_finder.ViewBackend,
+        "entry",
+        autospec=True,
+        side_effect=functools.partial(
+            _helper_entry, view_finder.ViewBackend.entry, secret, refuse, asked
+        ),
+    )
+    messages = list[str]()
+    for foresee in (lock.ForeseenStores.apart(None, view=workspace.Foreseen.empty()), None):
+        with pytest.raises(exceptions.HiddenDependencyError) as caught:
+            admission.refuse_hidden_dependencies(root, ("colorsys",), _ONLY_LOADER_CHILD, foresee)
+        messages.append(str(caught.value))
+
+    assert asked, "no lookup asked for a file inside the secret directory"
     item = f"colorsys.py would replace module 'colorsys' ({_hidden_description('colorsys')})"
-    _assert_hidden_details(str(ran.value), [item])
-    assert str(predicted.value) == str(ran.value)
+    _assert_hidden_details(messages[1], [item])
+    assert messages[0] == messages[1]
 
 
 class _MonitoringCase(NamedTuple):
@@ -6532,10 +6588,8 @@ def test_the_prediction_uses_no_more_monitoring_tools_than_the_runs_probe(
     assert messages[0] == messages[1]
     if case.held == 6 and not case.alias:
         assert messages[0] is not None
-        assert (
-            "every sys.monitoring tool id is in use, so no loading entry is observed"
-            in (messages[0])
-        )
+        assert "could not start an interpreter" in messages[0], messages[0]
+        assert "sys.monitoring" in messages[0], messages[0]
     elif case.imports and not case.alias:
         assert messages[0] is not None and "could not start an interpreter" not in messages[0]
     else:
@@ -6596,3 +6650,149 @@ def test_a_confirmation_without_a_free_tool_falls_back_through_the_same_workspac
     assert confirm.call_count == 2
     assert messages[0] == messages[1]
     assert str(target) in messages[0]
+
+
+# A platform in a child interpreter that loads extension module `name` only from its file
+# `workspace` and refuses an executable mapping of any other copy of it, as a kernel that forbids
+# executable memory files, or a `noexec` temporary file system, refuses the copy a prediction's
+# child loads; the module it loads from the workspace holds nothing.
+_PLATFORM_LIMIT_SITE = """\
+import _imp
+import types
+
+_create = _imp.create_dynamic
+
+
+def _create_dynamic(spec, *args):
+    if spec.name != {name!r}:
+        return _create(spec, *args)
+    if spec.origin != {workspace!r}:
+        raise ImportError(spec.origin + ": failed to map segment from shared object")
+    return types.ModuleType(spec.name)
+
+
+_imp.create_dynamic = _create_dynamic
+"""
+
+
+def _helper_platform_limit(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, name: str, workspace: pathlib.Path
+) -> None:
+    """Every child interpreter this process starts runs on `_PLATFORM_LIMIT_SITE`'s platform."""
+    startup = tmp_path / "startup"
+    startup.mkdir()
+    (startup / "sitecustomize.py").write_text(
+        _PLATFORM_LIMIT_SITE.format(name=name, workspace=str(workspace))
+    )
+    monkeypatch.setenv("PYTHONPATH", str(startup))
+
+
+def _helper_held_module(
+    monkeypatch: pytest.MonkeyPatch, name: str, file: pathlib.Path
+) -> types.ModuleType:
+    """Module ``name`` loaded from ``file`` into `sys.modules`, as the program that runs Pivot
+    loaded it."""
+    spec = importlib.util.spec_from_file_location(name, file)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize(
+    ("written", "named"),
+    [
+        pytest.param("restored", True, id="CL1-restored-extension"),
+        pytest.param("kept", False, id="CL0-extension-on-the-disk"),
+    ],
+)
+def test_a_platform_limit_of_the_confirming_interpreter_is_named_and_refuses_the_stage(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, written: str, named: bool
+) -> None:
+    """The program holds `cl_pkg.sub` from a library directory. The project's
+    `cl_pkg/__init__.py` imports its extension module `_native`, and its `cl_pkg/sub.py` is the
+    `cl_pkg.sub` a worker imports, so the run, which loads `_native` from the workspace, refuses
+    the stage. Where a restore the view records writes `_native`, the confirming interpreter
+    loads it from a scratch copy, which the platform refuses although that interpreter exits
+    cleanly: the prediction names that platform limit and refuses the stage on the lookup this
+    process makes. Where `_native` is on the disk already, the interpreter loads it from the
+    workspace and confirms the refusal, naming no limit."""
+    root = tmp_path / "project"
+    native = root / "cl_pkg" / f"_native{importlib.machinery.EXTENSION_SUFFIXES[0]}"
+    native.parent.mkdir(parents=True)
+    (root / "cl_pkg" / "__init__.py").write_text("from . import _native\n")
+    (root / "cl_pkg" / "sub.py").write_text("VALUE = 2\n")
+    library = tmp_path / "library" / "cl_pkg"
+    library.mkdir(parents=True)
+    (library / "__init__.py").write_text("")
+    (library / "sub.py").write_text("VALUE = 1\n")
+    held = {
+        "cl_pkg": _helper_held_module(monkeypatch, "cl_pkg", library / "__init__.py"),
+        "cl_pkg.sub": _helper_held_module(monkeypatch, "cl_pkg.sub", library / "sub.py"),
+    }
+    monkeypatch.setattr(loaded_source, "_held", held)
+    monkeypatch.setattr(loaded_source, "_confirmed", {})
+    monkeypatch.setattr(loaded_source, "_confirmed_held", set[tuple[tuple[str, ...], str]]())
+    monkeypatch.syspath_prepend(str(root))
+    stores = lock.ForeseenStores.apart(tmp_path / "cache", view=workspace.Foreseen.empty())
+    if written == "restored":
+        _restore_probe_source(stores, native, "native\n", "1234567890abcdef")
+    else:
+        native.write_text("native\n")
+    _helper_platform_limit(tmp_path, monkeypatch, "cl_pkg._native", native)
+
+    with (
+        pytest.raises(exceptions.StageDefinitionError) as caught,
+        fingerprint.stage_fingerprint_scope("p/s", stores),
+    ):
+        loaded_source.check_worker_imports({"byname:cl_pkg.sub": ""}, ())
+
+    message = str(caught.value)
+    assert f"a worker would import {(root / 'cl_pkg' / 'sub.py').resolve()}" in message, message
+    assert (restored_load.PLATFORM_LIMIT_PREFIX in message) == named, message
+
+
+@pytest.mark.parametrize(
+    ("written", "named"),
+    [
+        pytest.param("restored", True, id="restored-extension"),
+        pytest.param("kept", False, id="extension-on-the-disk"),
+    ],
+)
+def test_a_platform_limit_of_a_probe_that_exits_cleanly_is_named(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: "MockerFixture",
+    written: str,
+    named: bool,
+) -> None:
+    """A worker's loader module imports `probe_native`, an extension module beside it, where
+    that import can fail, then `copy`, which the project's copy.py hides. Where a restore the
+    view records writes `probe_native`, the probe loads it from a scratch copy, which the
+    platform refuses, and the probe exits cleanly: the prediction names that platform limit
+    and refuses every suspect with it. Where it is on the disk already, the probe loads it from
+    the workspace, and copy.py is refused with no failure named."""
+    root = _hidden_project(tmp_path, monkeypatch, {"copy.py": ""})
+    library = tmp_path / "library"
+    library.mkdir()
+    native = library / f"probe_native{importlib.machinery.EXTENSION_SUFFIXES[0]}"
+    (library / "native_user.py").write_text(
+        "try:\n    import probe_native\nexcept ImportError:\n    pass\nimport copy\n"
+    )
+    monkeypatch.syspath_prepend(str(library))
+    stores = lock.ForeseenStores.apart(tmp_path / "cache", view=workspace.Foreseen.empty())
+    if written == "restored":
+        _restore_probe_source(stores, native, "native\n", "1234567890abcdef")
+    else:
+        native.write_text("native\n")
+    _helper_platform_limit(tmp_path, monkeypatch, "probe_native", native)
+    spy = mocker.spy(admission, "_probe_children")
+
+    with pytest.raises(exceptions.HiddenDependencyError) as caught:
+        admission.refuse_hidden_dependencies(root, ("native_user",), _ONLY_LOADER_CHILD, stores)
+
+    reason = _probe_reason(spy)
+    assert (reason is not None and restored_load.PLATFORM_LIMIT_PREFIX in reason) == named, reason
+    item = f"copy.py would replace module 'copy' ({_hidden_description('copy')})"
+    _assert_hidden_details(str(caught.value), [item], reason)

@@ -62,11 +62,12 @@ def commit_stages(
 
     Args:
         pipeline: The pipeline whose stages are committed.
-        stage_names: Specific stages to commit. None means all stale stages.
+        stage_names: Specific stages to commit. None means each stage whose decision from the
+            workspace as it stands, each stage decided alone, is not skip or restore.
         force: If True, commit even if lock file is unchanged.
-        stale_only: Commit only the stale stages of ``stage_names``, as None commits only the
-            stale stages of all: ``pivot commit`` commits the instances of mapped stages
-            (``Pipeline.map``) this way once their producers are committed.
+        stale_only: Commit only those of ``stage_names`` whose decision is not skip or restore,
+            as None does for every stage: ``pivot commit`` commits the instances of mapped
+            stages (``Pipeline.map``) this way once their producers are committed.
         warn_left_out_symlinks: Log the warning naming symlinks a directory output leaves
             out. A quiet command turns it off.
         fingerprinting: Held around each stage's fingerprint alone, where given

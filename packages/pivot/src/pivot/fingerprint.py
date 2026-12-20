@@ -393,27 +393,17 @@ class _ExpectedDefaults:
         return self
 
 
+# An import fact the shared overlay reads (`restored_load.Overlay.fact`): an entry's kind, a
+# link's target, search permission, a directory's names, a file's bytes, and the directories and
+# members native zipimport reads from an archive.
+type _ImportFact = typing.Literal[
+    "entry", "link", "search", "listing", "bytes", "archive-directory", "archive-member"
+]
+_IMPORT_FACTS = frozenset(typing.get_args(_ImportFact.__value__))
 # A workspace read a fingerprint makes through its stage's stores (`located`): a path's
-# resolution, a module lookup, a file's digest, whether a file or entry stands, or the entry
-# facts consulted by the shared import overlay (kind, links and directory-read constraints), and
-# the directories and members native zipimport read from an archive.
+# resolution, a module lookup, a file's digest, whether a file or entry stands, or an import fact.
 type _Read = tuple[
-    typing.Literal[
-        "path",
-        "user",
-        "worker",
-        "digest",
-        "file",
-        "stands",
-        "entry",
-        "link",
-        "search",
-        "listing",
-        "import-bytes",
-        "archive-directory",
-        "archive-member",
-    ],
-    str,
+    typing.Literal["path", "user", "worker", "digest", "file", "stands"] | _ImportFact, str
 ]
 
 
@@ -1492,20 +1482,7 @@ def located(read: tuple[typing.Literal["user", "file", "stands"], str]) -> bool:
 @typing.overload
 def located(read: tuple[typing.Literal["worker"], str]) -> "loaded_source.WorkerSpec": ...
 @typing.overload
-def located(
-    read: tuple[
-        typing.Literal[
-            "entry",
-            "link",
-            "search",
-            "listing",
-            "import-bytes",
-            "archive-directory",
-            "archive-member",
-        ],
-        str,
-    ],
-) -> object: ...
+def located(read: tuple[_ImportFact, str]) -> object: ...
 def located(read: _Read) -> object:
     """The answer to the workspace read `read` where the stage being fingerprinted reads the
     workspace (`_answer` through `scope_view`), recorded with it (`_record_read_answer`), so a
@@ -1528,19 +1505,16 @@ def located(read: _Read) -> object:
     return answer
 
 
-def _import_read(op: str, path: str) -> _Read:
-    """The fingerprint read corresponding to one exact operation the import overlay performs."""
-    match op:
-        case "bytes":
-            return "import-bytes", path
-        case "entry" | "link" | "search" | "listing" | "archive-directory" | "archive-member":
-            return op, path
-        case _:
-            raise AssertionError(op)
+def _import_fact(op: str, path: str) -> _Read:
+    """The fingerprint read of the import fact `op` of `path` the shared overlay reads."""
+    if op not in _IMPORT_FACTS:
+        raise AssertionError(op)
+    return cast("_Read", (op, path))
 
 
 def import_answer(op: str, answer: object) -> object:
-    """Keep a consulted import fact structurally, hashing only the exact bytes actually read."""
+    """Keep a consulted import fact structurally, bytes read as their digest: the answer a
+    restored file's bytes have (`restored_load.Overlay`), its object's digest."""
     if op in ("bytes", "archive-member") and isinstance(answer, bytes):
         return xxhash.xxh64(answer).hexdigest()
     return answer
@@ -1549,19 +1523,19 @@ def import_answer(op: str, answer: object) -> object:
 def record_import_answer(op: str, path: str, answer: object) -> None:
     """Record an overlay operation's actual answer, without reading the workspace again.
     Conflicting observations invalidate the attempt; these facts do not authorize loaded source."""
-    read = _import_read(op, path)
+    read = _import_fact(op, path)
     found = import_answer(op, answer)
     _record_read_answer(read, found)
 
 
 def import_read(op: str, path: str) -> object:
     """Replay one observed import operation through the stage's stores, recording its answer."""
-    return located(_import_read(op, path))
+    return located(_import_fact(op, path))
 
 
 def invalidate_import_reads(observed: Iterable[tuple[str, str]]) -> None:
     """Reject an attempt whose import overlay observed conflicting answers for one operation."""
-    _invalidate_source_evidence({_import_read(op, path) for op, path in observed})
+    _invalidate_source_evidence({_import_fact(op, path) for op, path in observed})
 
 
 def _pass_answer(read: _Read) -> object:
@@ -1615,7 +1589,8 @@ def _ask(
     foresee: lock.ForeseenStores | None,
     observe: Callable[[str, str, object], None] | None,
 ) -> object:
-    """The workspace read's answer through `foresee`, made now."""
+    """The workspace read's answer through `foresee`, made now: an import fact asked again by
+    the overlay step that records it (`restored_load.Overlay.fact`)."""
     view = lock.view_of(foresee)
     kind, argument = read
     match kind:
@@ -1631,22 +1606,16 @@ def _ask(
             return state_dir_mod.is_file(view, pathlib.Path(argument))
         case "stands":
             return _stands(argument, view)
-        case "entry":
-            return view_finder.entry_answer(argument, foresee)
-        case "listing":
-            return view_finder.listing_answer(argument, foresee)
-        case "link":
-            return view_finder.link_answer(argument, foresee)
-        case "search":
-            return view_finder.search_answer(argument, foresee)
-        case "archive-directory" | "archive-member":
-            return import_answer(kind, view_finder.archive_answer(kind, argument, foresee))
-        case "import-bytes":
-            try:
-                data = view_finder.overlay(foresee).read_bytes(argument)
-            except OSError as error:
-                return "error", type(error).__name__, error.errno
-            return import_answer("bytes", data)
+        case (
+            "entry"
+            | "link"
+            | "search"
+            | "listing"
+            | "bytes"
+            | "archive-directory"
+            | "archive-member"
+        ):
+            return import_answer(kind, view_finder.overlay(foresee).fact(kind, argument))
 
 
 def _stands(file: str, view: state_dir_mod.View) -> bool:

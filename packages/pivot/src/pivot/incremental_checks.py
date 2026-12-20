@@ -63,16 +63,20 @@ def check_uncached_incremental_outputs(
 @final
 class _StagesDirProofs:
     """The restart proofs beside a stage's current lock, which its configured stages directory
-    or the project's other one holds, read through a view (``lock.current_lock_restart_reason``)."""
+    or the project's other one holds, read through a view and, for a lock a restore of the run
+    leaves, the walk's model of the cache (``lock.current_lock_restart_reason``)."""
 
-    def __init__(self, stages_dir: pathlib.Path, view: state_dir.View) -> None:
+    def __init__(self, stages_dir: pathlib.Path, foresee: lock.ForeseenStores | None) -> None:
         self._stages_dir = stages_dir
-        self._view = view
+        self._view = lock.view_of(foresee)
+        self._published = None if foresee is None else foresee.published
 
     def restart_refusal(
         self, name: str, outs: Sequence[types.ArtifactRef], lock_data: LockData
     ) -> str | None:
-        return lock.current_lock_restart_reason(self._stages_dir, name, outs, lock_data, self._view)
+        return lock.current_lock_restart_reason(
+            self._stages_dir, name, outs, lock_data, self._view, self._published
+        )
 
 
 def check_restarted_incremental_outputs(
@@ -108,7 +112,7 @@ def check_restarted_incremental_outputs(
             stage_name,
             stage_info["outs"],
             lock_data,
-            _StagesDirProofs(stages_dir, lock.view_of(foresee)),
+            _StagesDirProofs(stages_dir, foresee),
             force=force,
         )
         if reason is not None:

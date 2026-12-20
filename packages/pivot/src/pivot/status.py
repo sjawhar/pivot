@@ -925,15 +925,13 @@ class _Walk:
         carried = self.carried.pop(stage_name, None)
         if carried is not None:
             _apply(self.foresight, carried)
-        selected = (
-            set(self.stage_dag.successors(stage_name))
-            if not self.single_stage
-            else (
-                set(self.stage_dag.successors(stage_name))
-                & set(self.targets or ())
-                & self.result.explanations.keys()
-            )
-        )
+        selected = set(self.stage_dag.successors(stage_name))
+        if self.single_stage:
+            # ``pivot run`` takes a producer's result only for a stage it names, decided before
+            # this one; no targets name every stage
+            selected &= self.result.explanations.keys()
+            if self.targets is not None:
+                selected &= set(self.targets)
         waits_on = [
             name
             for name in self.stage_dag.successors(stage_name)
@@ -1673,13 +1671,16 @@ def walk_plan(  # noqa: PLR0913 - the plan beside the run's options
     under ``allow_missing`` every tracked file (``Start.tracked``), counts as present with its
     ``.pvt``'s hash, however the stage reads it (``explain.dependency_hashes``).
 
-    ``single_stage`` hashes dependencies outside ``targets`` from workspace bytes; with no
-    targets each stage is decided alone. ``pull_current`` takes a stage a pull recovers as
-    current, for verify's own batched remote-object check. ``writes`` saves the file hashes the
-    walk read; a prediction of a run passes False and writes nothing. ``remote_reads`` takes on
-    an earlier walk of the same command's reads of the same remote, the remote's answer to each
-    question they asked (``RemoteReads``), keeping none of its decisions: this walk checks each
-    row it reads against its own model of the cache (``_WalkRows``).
+    ``single_stage`` decides as ``pivot run`` naming ``targets``, every stage where there are
+    none: a stage waits on each named producer decided before it that is not current, and reads
+    each other dependency from the workspace as the walk's earlier writes leave it, a restore
+    among them. ``pivot commit`` decides each stage alone from the workspace bytes, through no
+    walk. ``pull_current`` takes a stage a pull recovers as current, for verify's own batched
+    remote-object check. ``writes`` saves the file hashes the walk read; a prediction of a run
+    passes False and writes nothing. ``remote_reads`` takes on an earlier walk of the same
+    command's reads of the same remote, the remote's answer to each question they asked
+    (``RemoteReads``), keeping none of its decisions: this walk checks each row it reads against
+    its own model of the cache (``_WalkRows``).
     ``fingerprinting``, where given, is held around each stage's fingerprint alone
     (``engine.Engine.fingerprinting``). ``shown``, where given, says of each stage and mapped
     stage whether the walk gives the warnings logged while it decides that one, holding back
@@ -2383,17 +2384,62 @@ def _pluralize(count: int, singular: str) -> str:
     return singular if count == 1 else f"{singular}s"
 
 
+def lock_report_scope(
+    pipeline: registry.PipelineLike,
+    walked: expansion.Expansion,
+    copy: registry.PipelineLike,
+    everything: expansion.Expansion,
+) -> tuple[dict[str, RegistryStageInfo], expansion.Expansion]:
+    """The stages and the expansion the lock-file report of a run of targets takes
+    (``find_orphaned_lock_files``), so it counts the files that run leaves: each mapped stage the
+    targets' walk reached (``walked``, whose instances ``pipeline`` registers) as that walk decided
+    it, since the run expands it so whatever the whole plan's removals and restores would change;
+    each other mapped stage, which that run does not reach, as the walk of every stage decided it
+    (``everything``, whose instances ``copy``, ``pipeline.expansion_copy``, registers); and every
+    stage that is no instance."""
+    templates = pipeline.list_templates()
+    reached = walked["expanded"].keys() | walked["not_expanded"].keys()
+    stages = {
+        name: pipeline.get_stage(name)
+        for name in pipeline.list_stages()
+        if registry.template_of(name, templates) is None
+    }
+    scope = expansion.empty_expansion()
+    for template in templates:
+        registered, result = (pipeline, walked) if template in reached else (copy, everything)
+        if template in result["expanded"]:
+            scope["expanded"][template] = result["expanded"][template]
+            scope["listed"][template] = result["listed"][template]
+            stages.update(
+                (instance, registered.get_stage(instance))
+                for instance in result["expanded"][template]
+            )
+        if template in result["not_expanded"]:
+            scope["not_expanded"][template] = result["not_expanded"][template]
+        if template in result["listings"]:
+            scope["listings"][template] = result["listings"][template]
+        if template in result["waits_on"]:
+            scope["waits_on"][template] = result["waits_on"][template]
+        if template in result["refused"]:
+            scope["refused"].add(template)
+    return stages, scope
+
+
 def find_orphaned_lock_files(
     all_stages: dict[str, RegistryStageInfo],
     pipeline: registry.PipelineLike,
     orphans: Mapping[str, str],
     result: expansion.Expansion,
     view: state_dir_mod.View,
+    published: cache.Published | None = None,
 ) -> list[str]:
     """Find lock and listing files in the registered stages' state dirs that belong to no
     registered stage, output or input, each as ``view`` reads it: the walk of the run's plan's
     (``WalkResult.workspace``), so a file its removals unlink is gone, those of a removal that
-    fails partway included, as the run leaves them; the disk where no removal is foreseen.
+    fails partway included, as the run leaves them; the disk where no removal is foreseen. A lock
+    a restore of that walk leaves is read through its model of the cache (``published``,
+    ``WalkResult.stores.published``; None, the cache's own objects). For a run of targets,
+    ``all_stages`` and ``result`` are ``lock_report_scope``'s.
 
     A lock and listings of a stage the pipeline no longer registers are its files, whatever its
     name, with two exceptions. Files of ``orphans`` (``orphaned_instances``, for the same
@@ -2439,7 +2485,7 @@ def find_orphaned_lock_files(
         stages_dir = explain.stages_dir(templates[template], default_state_dir)
         try:
             lock_data = lock.StageLock(instance, stages_dir).read_through(
-                view, warn_old_format=False
+                view, published=published, warn_old_format=False
             )
         except OSError:
             lock_data = None

@@ -1324,10 +1324,13 @@ def test_commit_with_no_stage_named_commits_exactly_what_stage_decisions_does_no
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
     """A bare `pivot commit` commits each stage that `pivot.api.stage_decisions` with
-    `single_stage` (every stage decided alone, as `pivot run` decides it) neither skips nor
-    restores, a stage whose metric output was edited by hand under its matching lock included,
-    and the stage whose lock matches while it holds a `--no-commit` record. Each lock it writes
-    records the run key of the stage's inputs on disk (``_helper_inputs_key``), which
+    `single_stage` and no target (as `pivot run` naming every stage decides them) neither skips
+    nor restores, a stage whose metric output was edited by hand under its matching lock
+    included, and the stage whose lock matches while it holds a `--no-commit` record. No stage
+    here reads another, so each decision is the one commit makes deciding the stage alone; where
+    one does, the decisions differ
+    (``test_commit_decides_each_stage_of_a_chain_alone_from_the_workspace_bytes``). Each lock it
+    writes records the run key of the stage's inputs on disk (``_helper_inputs_key``), which
     `stage_decisions` gave the stage before and gives it as it skips it after. The stages it
     skips or restores, and their locks, it leaves as they are, an output edited by hand
     included."""
@@ -1378,6 +1381,127 @@ def test_commit_with_no_stage_named_commits_exactly_what_stage_decisions_does_no
         assert (root / "data" / "demo" / "edited.txt").read_text() == "HAND EDITED"
         with state.StateDB(root / ".pivot", readonly=True) as db:
             assert db.get_no_commit_record("demo/recorded") is None
+
+
+_THREE_STAGE_PIPELINE = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def a(text: str) -> str:
+    return text.upper()
+
+
+@stage
+def b(text: str) -> str:
+    return text + "!"
+
+
+@stage
+def c(text: str) -> str:
+    return text + "?"
+
+
+with Pipeline("test") as pipeline:
+    c(b(a(pipeline.input("input.txt"))))
+"""
+"""test/a reads data/raw/input.txt, test/b reads test/a's output, test/c reads test/b's."""
+
+_THREE_STAGES = ("test/a", "test/b", "test/c")
+
+
+def _helper_edit_by_hand(output: pathlib.Path) -> None:
+    output.unlink()  # the output links to a read-only cache object
+    output.write_text("HAND EDITED")
+
+
+def _helper_leave(output: pathlib.Path) -> None:
+    del output
+
+
+@pytest.mark.parametrize(
+    ("edit", "alone", "together", "committed", "a_text"),
+    [
+        pytest.param(
+            _helper_edit_by_hand,
+            {"test/a": "restore", "test/b": "run", "test/c": "skip"},
+            {"test/a": "restore", "test/b": "skip", "test/c": "skip"},
+            {"test/b"},
+            "HAND EDITED",
+            id="a-output-edited",
+        ),
+        pytest.param(
+            _helper_leave,
+            dict.fromkeys(_THREE_STAGES, "skip"),
+            dict.fromkeys(_THREE_STAGES, "skip"),
+            set[str](),
+            "ALPHA",
+            id="control-no-edit",
+        ),
+    ],
+)
+def test_commit_decides_each_stage_of_a_chain_alone_from_the_workspace_bytes(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    edit: Callable[[pathlib.Path], None],
+    alone: dict[str, str],
+    together: dict[str, str],
+    committed: set[str],
+    a_text: str,
+) -> None:
+    """After a run of the chain test/a -> test/b -> test/c, test/a's output is edited by hand and
+    the cache holds the version its lock records. A bare `pivot commit` commits exactly each
+    stage that `stage_decisions([stage], single_stage=True)`, each stage decided alone from the
+    workspace bytes, names neither skip nor restore, plus each stage with a `--no-commit` record
+    (none here): test/b, which reads the edited bytes. Decided with every stage named, a model of
+    test/a's restore first, test/b skips, so a commit that modelled that restore would commit
+    nothing; a commit that compared each lock on its own would also commit test/a, whose output
+    differs from its lock. It leaves test/a's lock and edited output as they are. Control: with
+    no edit, every stage skips and commit commits nothing."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(_THREE_STAGE_PIPELINE)
+        raw = root / "data" / "raw" / "input.txt"
+        raw.parent.mkdir(parents=True)
+        raw.write_text("alpha")
+        _helper_repro(runner, "3 ran, 0 cached")
+        pipeline = discovery.discover_pipeline(root)
+        assert pipeline is not None, "the project defines a pipeline"
+        output_a = helpers.get_output_path("test/a", pipeline=pipeline)
+        edit(output_a)
+        decided_alone = {
+            stage: {
+                row["stage"]: row["outcome"]
+                for row in api.stage_decisions(pipeline, [stage], single_stage=True)
+            }[stage]
+            for stage in _THREE_STAGES
+        }
+        decided_together = {
+            row["stage"]: row["outcome"] for row in api.stage_decisions(pipeline, single_stage=True)
+        }
+        with state.StateDB(root / ".pivot", readonly=True) as db:
+            recorded = {
+                stage for stage in _THREE_STAGES if db.get_no_commit_record(stage) is not None
+            }
+        locks = {
+            stage: lock.StageLock(stage, root / ".pivot" / "stages").path for stage in _THREE_STAGES
+        }
+        locks_before = {stage: path.read_bytes() for stage, path in locks.items()}
+
+        result = runner.invoke(cli.cli, ["commit"])
+
+        assert result.exit_code == 0, result.output
+        assert (decided_alone, decided_together, recorded) == (alone, together, set())
+        expected = {
+            stage for stage, outcome in decided_alone.items() if outcome not in ("skip", "restore")
+        } | recorded
+        assert expected == committed
+        assert {stage for stage in _THREE_STAGES if f"  {stage}\n" in result.output} == committed, (
+            result.output
+        )
+        assert {
+            stage for stage, path in locks.items() if path.read_bytes() != locks_before[stage]
+        } == committed
+        assert output_a.read_text() == a_text
 
 
 def test_commit_of_a_left_no_commit_record_keeps_the_code_its_lock_records(

@@ -1100,7 +1100,7 @@ def _helper_prepare_w28a(path: pathlib.Path) -> _Call:
     stage_lock.path.write_text(_helper_storage_yaml(550))
     return functools.partial(
         _helper_with_safeloader,
-        functools.partial(stage_lock._load, warn=True, view=workspace.DISK),
+        functools.partial(stage_lock._load, warn=True, view=workspace.DISK, published=None),
     )
 
 
@@ -1112,7 +1112,7 @@ def _helper_error_w28a(path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase
     return _helper_error(
         functools.partial(
             _helper_with_safeloader,
-            functools.partial(stage_lock._load, warn=True, view=workspace.DISK),
+            functools.partial(stage_lock._load, warn=True, view=workspace.DISK, published=None),
         ),
         (None, None, ""),
     )
@@ -1122,7 +1122,7 @@ def _helper_run_w28b(lock_path: pathlib.Path) -> object:
     info = lock_path.stat()
     identity = (info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns)
     with _helper_safeloader():
-        return lock._LockFile(lock_path, identity).committed()
+        return lock._LockFile(lock_path, identity, workspace.DISK, None).committed()
 
 
 def _helper_prepare_w28b(path: pathlib.Path) -> _Call:

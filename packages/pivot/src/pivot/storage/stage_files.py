@@ -325,8 +325,8 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
     ``stop`` is set, a restore's wait for an output's restore lock ends with
     ``exceptions.RunStopped``. A listing that cannot be restored from is named once while the
     file the read took first is unchanged on disk (``_ListingOnce``). After each restore it
-    makes, the run's later lookups of modules and memo of disk reads read the disk again
-    (``run_writes.disk_written``).
+    makes, failed ones too, the run's later lookups of modules and memo of disk reads read the
+    disk again (``run_writes.noting``).
     """
     if isinstance(through, cache.ForeseenRestores):
         foreseen: cache.ForeseenRestores | None = through
@@ -391,7 +391,7 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
                 if register is not None:
                     register()
                     register = None
-                try:
+                with run_writes.noting():
                     written = store.restore_from_cache(
                         ref,
                         expected_hash,
@@ -402,9 +402,6 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
                         stop=stop,
                         published=published,
                     )
-                finally:
-                    # Also after a failure: the restore may have written before it.
-                    run_writes.disk_written()
                 if written:
                     outputs_restored = True
                     if file_hash_entries is not None:

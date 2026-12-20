@@ -22,8 +22,10 @@ from pivot import (
     exceptions,
     import_origin,
     loaded_source,
+    path_walk,
     restored_archive,
     restored_load,
+    restored_records,
     view_finder,
 )
 from pivot import state_dir as state_dir_mod
@@ -91,7 +93,9 @@ class _ProbeContext(NamedTuple):
     """The replay inputs and candidate classifications shared by child probes, and the records
     a prediction's probes read the workspace through once the run's earlier writes ran
     (`view_finder.overlay_records`, `restored_load.Overlay`), with the file descriptors their
-    extension modules load from; none for the run's probes."""
+    extension modules load from; none for the run's probes. A file the code a probe runs reads
+    itself, outside the import system, a prediction's probe reads as the disk stands before the
+    run: an accepted exception (`docs/concepts/caching.md`, "The skip decision")."""
 
     main: Mapping[str, str]
     worker_path: list[str]
@@ -115,7 +119,10 @@ def refuse_hidden_dependencies(
     model of the cache as the run's downloads leave it. A working directory those writes
     delete fails the check as the run's `os.getcwd()` fails (`_working_directory`). The probe
     interpreters of a prediction read the workspace through the records of its view's writes
-    (`view_finder.overlay_records`), as the run's read the disk once those writes ran."""
+    (`view_finder.overlay_records`), as the run's read the disk once those writes ran, except a
+    file the code they run reads itself, outside the import system, which they read as the disk
+    stands before the run: an accepted exception (`docs/concepts/caching.md`, "The skip
+    decision")."""
     view = lock.view_of(foresee)
     if getattr(multiprocessing.process.current_process(), "_inheriting", False):
         raise RuntimeError(
@@ -372,21 +379,33 @@ def _same_import_target(
     realpath: Callable[[str], str],
 ) -> bool:
     """Whether `candidate`'s module, found in its folder through `foresee`, is an alias of
-    `library`, the spec found for its name on the check's path: the same kind of loader, its
-    origin resolved by `realpath` (the view's), and for a package the same submodule search
-    locations resolved the same way. Each probe measures the alias's normal imports."""
+    `library`, the spec found for its name on the check's path: the same kind of loader as the
+    run's worker gives each (`_run_loader`), its origin resolved by `realpath` (the view's), and
+    for a package the same submodule search locations resolved the same way. Each probe measures
+    the alias's normal imports."""
     try:
         own = view_finder.path_spec(candidate.module, [str(candidate.folder)], foresee)
     except Exception:
         # A finder that raises cannot show that the folder's module is the library's.
         return False
-    if own is None or type(own.loader) is not type(library.loader):
+    if own is None or _run_loader(own) is not _run_loader(library):
         return False
     if import_origin.file_of_spec(own) is None or import_origin.file_of_spec(library) is None:
         return False
     return import_origin.of_spec(own, realpath=realpath) == import_origin.of_spec(
         library, realpath=realpath
     ) and (_search_locations(own, realpath) == _search_locations(library, realpath))
+
+
+def _run_loader(spec: importlib.machinery.ModuleSpec) -> type:
+    """The type of the loader the run's worker gives `spec`'s module. A file a restore the view
+    records writes runs from the restored object in a prediction (`restored_load.Loader`); the
+    run's finder, once the restore wrote it, gives it the loader `spec_from_file_location` gives
+    that file."""
+    if isinstance(spec.loader, restored_load.Loader) and spec.origin is not None:
+        found = importlib.util.spec_from_file_location(spec.name, spec.origin)
+        return type(None if found is None else found.loader)
+    return type(spec.loader)
 
 
 def _search_locations(
@@ -406,15 +425,18 @@ _CHILD_PROBE_PROGRAM = """\
 import sys
 # Kept apart first: the coordinator's main, which the manager's probe runs, may change sys.argv.
 report_fd = int(sys.argv[1])
-loader_file = sys.argv[2]
-archive_file = sys.argv[3]
 start_path = list(sys.path)
-restored_load = type(sys)("_pivot_restored_load")
-with open(loader_file, encoding="utf-8") as loader_source:
-    exec(compile(loader_source.read(), loader_file, "exec"), vars(restored_load))
-restored_archive = type(sys)("_pivot_restored_archive")
-with open(archive_file, encoding="utf-8") as archive_source:
-    exec(compile(archive_source.read(), archive_file, "exec"), vars(restored_archive))
+
+def run_file(name, file):
+    module = type(sys)(name)
+    with open(file, encoding="utf-8") as source:
+        exec(compile(source.read(), file, "exec"), vars(module))
+    return module
+
+restored_load = run_file("_pivot_restored_load", sys.argv[2])
+restored_records = run_file("_pivot_restored_records", sys.argv[3])
+path_walk = run_file("_pivot_path_walk", sys.argv[4])
+restored_archive = run_file("_pivot_restored_archive", sys.argv[5])
 held = {name.split(".", 1)[0] for name in sys.modules}
 # Selection metadata belongs to the returned spec, not its name: a lookup alone loads nothing.
 # Retain the spec object so a discarded query's identity cannot be reused for a later load. Each
@@ -500,8 +522,9 @@ for _ in range(10):
 ) = sections
 # A prediction's records of the run's earlier writes, which this child cannot see on the disk.
 overlay = restored_load.Overlay(
-    restored_load.RecordsBackend(restored_load.read_fields(fields)),
-    archive_spec=restored_archive.spec,
+    restored_records.RecordsBackend(restored_records.read_fields(fields)),
+    path_walk.resolve_path,
+    archive=restored_archive,
 )
 main = dict(zip(fields, fields))
 sys.path[:] = path
@@ -1097,6 +1120,7 @@ if attribution_failures:
 reported = {
     "start": {name: loaded[2] for name, loaded in after_start.items() if name not in held},
     "other": {},
+    "platform_limits": list(restored_load.PLATFORM_LIMITS),
 }
 for name, (module, spec, winner) in names().items():
     previous = after_start.get(name)
@@ -1169,7 +1193,7 @@ def _probe_child(
     fields = list[str]()
     for section in sections:
         fields.extend((str(len(section)), *section))
-    fields.extend(restored_load.fields(context.records))
+    fields.extend(restored_records.fields(context.records))
     if child.runs_main:
         for key, value in sorted(context.main.items()):
             fields.extend((key, value))
@@ -1184,7 +1208,14 @@ def _probe_child(
     try:
         with tempfile.TemporaryFile() as report:
             proc = subprocess.run(
-                [*command, str(report.fileno()), restored_load.__file__, restored_archive.__file__],
+                [
+                    *command,
+                    str(report.fileno()),
+                    restored_load.__file__,
+                    restored_records.__file__,
+                    path_walk.__file__,
+                    restored_archive.__file__,
+                ],
                 input=os.fsencode("\0".join(fields)),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
@@ -1195,16 +1226,6 @@ def _probe_child(
                 timeout=loaded_source._CONFIRM_TIMEOUT_S,  # pyright: ignore[reportPrivateUsage]
                 check=False,
             )
-            if proc.returncode != 0:
-                lines = proc.stderr.decode(errors="replace").strip().splitlines()
-                limit = next(
-                    (line for line in lines if line.startswith("Pivot prediction platform limit:")),
-                    None,
-                )
-                return (
-                    None,
-                    limit or f"exit {proc.returncode}: {lines[-1] if lines else 'no output'}",
-                )
             report.seek(0)
             text = report.read()
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -1212,11 +1233,21 @@ def _probe_child(
     try:
         reported = cast("object", ast.literal_eval(text.decode()))
     except (ValueError, SyntaxError, UnicodeDecodeError) as exc:
-        return None, f"unreadable report: {exc}"
-    if not isinstance(reported, dict):
+        reported = exc
+    values = cast("dict[object, object]", reported) if isinstance(reported, dict) else None
+    # A limit the probe met is named whether or not it exited cleanly: the code it runs can
+    # catch the import the limit failed.
+    limit = restored_load.named_limit(cast("Mapping[str, object] | None", values), proc.stderr)
+    if limit is not None:
+        return None, limit
+    if proc.returncode != 0:
+        lines = proc.stderr.decode(errors="replace").strip().splitlines()
+        return None, f"exit {proc.returncode}: {lines[-1] if lines else 'no output'}"
+    if isinstance(reported, Exception):
+        return None, f"unreadable report: {reported}"
+    if values is None:
         return None, "unreadable report: expected import winners"
-    values = cast("dict[object, object]", reported)
-    if values.keys() != {"start", "other"}:
+    if values.keys() != {"start", "other", "platform_limits"}:
         return None, "unreadable report: expected both import phases"
     kinds = {kind.value: kind for kind in ChildImportKind}
     phases = list[dict[str, ChildImport]]()

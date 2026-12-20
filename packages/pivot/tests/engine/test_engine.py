@@ -69,7 +69,7 @@ from pivot.engine.types import (
 from pivot.engine.worker_pool import WorkerPool
 from pivot.executor import admission, settle, worker
 from pivot.executor import core as executor_core
-from pivot.storage import artifact_lock, cache, listing, lock, run_writes, stage_files, workspace
+from pivot.storage import artifact_lock, cache, listing, lock, stage_files, workspace
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import LockData, OnError, StageStatus
@@ -6446,12 +6446,30 @@ def test_a_workers_output_is_located_before_the_next_stages_body_import(
         assert (again["outcome"], again["run_key"]) == ("skip", first["p/b"]["run_key"]), shown
 
 
+@final
+class _RefusingFinder:
+    """A meta path finder whose first cache drop raises, as a third-party finder's can; later
+    drops pass, so the test's cleanup can drop the caches."""
+
+    def __init__(self) -> None:
+        self.refused = False
+
+    def find_spec(self, *_args: object) -> None:
+        return None
+
+    def invalidate_caches(self) -> None:
+        if not self.refused:
+            self.refused = True
+            raise RuntimeError("finder refused invalidation")
+
+
 @pytest.mark.parametrize(
-    ("fails", "invalidation_fails"),
+    ("fails", "invalidation_fails", "raised"),
     [
-        pytest.param(False, False, id="published"),
-        pytest.param(True, False, id="failed-after-publication"),
-        pytest.param(True, True, id="publication-and-invalidation-fail"),
+        pytest.param(False, False, None, id="published"),
+        pytest.param(True, False, "checkout failed", id="failed-after-publication"),
+        pytest.param(False, True, "finder refused", id="published-and-invalidation-fails"),
+        pytest.param(True, True, "checkout failed", id="publication-and-invalidation-fail"),
     ],
 )
 def test_a_coordinator_checkout_is_located_after_the_output_is_published(
@@ -6459,10 +6477,13 @@ def test_a_coordinator_checkout_is_located_after_the_output_is_published(
     monkeypatch: pytest.MonkeyPatch,
     fails: bool,
     invalidation_fails: bool,
+    raised: str | None,
 ) -> None:
     """A commit beside a running pass replaces p/a's directory by a link to its cache tree.
     A settle in the gap after the removal records vrgen_mod missing; once the link is published,
-    the next settle must refuse its body import, as a new pass does."""
+    the next settle must refuse its body import, as a new pass does. That holds also where an
+    import finder refuses to drop its caches once the link is published: the commit raises the
+    checkout's own failure, else the finder's."""
     pipeline = helpers.discover_project(
         tmp_path,
         monkeypatch,
@@ -6496,30 +6517,23 @@ def test_a_coordinator_checkout_is_located_after_the_output_is_published(
         before.append(pipeline.ensure_fingerprint("p/b"))
 
     monkeypatch.setattr(cache, "_remove_checked", remove_then_settle)
-    failure = OSError(errno.ENOSPC, "checkout failed after publication")
-    if fails:
-        publish = cache.store_hashed_output
-        note = run_writes.disk_written
+    publish = cache.store_hashed_output
 
-        def note_then_fail() -> None:
-            note()
-            raise RuntimeError("finder refused invalidation")
+    def publish_then(*args: Any, **kwargs: Any) -> None:
+        publish(*args, **kwargs)
+        if invalidation_fails:
+            monkeypatch.setattr(sys, "meta_path", [*sys.meta_path, _RefusingFinder()])
+        if fails:
+            raise OSError(errno.ENOSPC, "checkout failed after publication")
 
-        def publish_then_fail(*args: Any, **kwargs: Any) -> None:
-            publish(*args, **kwargs)
-            if invalidation_fails:
-                monkeypatch.setattr(run_writes, "disk_written", note_then_fail)
-            raise failure
-
-        monkeypatch.setattr(cache, "store_hashed_output", publish_then_fail)
+    monkeypatch.setattr(cache, "store_hashed_output", publish_then)
 
     with fingerprint.fingerprint_pass():
-        if fails:
-            with pytest.raises(OSError) as raised:
-                store.finish_commit(ref, output, prepared)
-            assert raised.value is failure
-        else:
+        if raised is None:
             store.finish_commit(ref, output, prepared)
+        else:
+            with pytest.raises(Exception, match=raised):
+                store.finish_commit(ref, output, prepared)
         assert output.is_symlink()
         assert (output / "vrgen_mod.py").read_text() == "VALUE = 1\n"
         assert len(before) == 1
@@ -6528,3 +6542,49 @@ def test_a_coordinator_checkout_is_located_after_the_output_is_published(
 
     with pytest.raises(exceptions.PivotError, match="imports user module 'vrgen_mod'"):
         pipeline.ensure_fingerprint("p/b")
+
+
+def _helper_worker_died() -> concurrent.futures.Future[types.StageResult]:
+    future = concurrent.futures.Future[types.StageResult]()
+    future.set_exception(RuntimeError("worker died"))
+    return future
+
+
+def _helper_worker_ran() -> concurrent.futures.Future[types.StageResult]:
+    future = concurrent.futures.Future[types.StageResult]()
+    future.set_result(_helper_ran())
+    return future
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("result", "reason"),
+    [
+        pytest.param(_helper_worker_died, "worker died", id="worker-failed"),
+        pytest.param(_helper_worker_ran, "finder refused invalidation", id="worker-ran"),
+    ],
+)
+async def test_a_workers_result_is_taken_where_the_note_of_its_writes_is_refused(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    result: Callable[[], concurrent.futures.Future[types.StageResult]],
+    reason: str,
+) -> None:
+    """An import finder refuses the cache drop of the note of first's worker's writes. first
+    fails with its worker's own error where the worker raised, else with the finder's; other
+    still runs, and the run ends."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
+    pool = _HelperRunPool(futures={_HELPER_FIRST: result()})
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+    finder = _RefusingFinder()
+    monkeypatch.setattr(sys, "meta_path", [*sys.meta_path, finder])
+
+    async with Engine(pipeline=pipeline) as engine:
+        with anyio.fail_after(30):
+            results = await _helper_orchestrate(engine, tmp_path, max_workers=1)
+
+    assert finder.refused, "the note of first's worker's writes was made"
+    assert pool.submitted == [_HELPER_FIRST, _HELPER_OTHER], pool.submitted
+    assert results[_HELPER_FIRST]["status"] == StageStatus.FAILED, results
+    assert reason in results[_HELPER_FIRST]["reason"], results
+    assert results[_HELPER_OTHER]["status"] == StageStatus.RAN, results

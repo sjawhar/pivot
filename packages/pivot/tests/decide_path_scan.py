@@ -20,36 +20,48 @@ weak reference ``fingerprint._ExpectedDefaults`` holds). A read is also:
   or a ``Disk()`` made, under any module prefix or imported alias (``d = workspace.DISK``,
   ``view=workspace.Disk()``, ``view if view is not None else workspace.DISK``, a parameter's
   default, which counts in the function that takes it), and a name a module binds at its top to
-  an expression that holds the disk, where it is used (``explain.UNTRACKED``);
-- a call that gives None, or a name bound to None alone, for a required foresight parameter
-  (below) of the function it calls, which then takes the run's branch and reads the disk
-  (``lock.StageLock(name, stages_dir).read(foresee=None)``); where the scan cannot tell the
+  an expression that holds the disk, where it is used (``explain.UNTRACKED``); keyed by where it
+  stands: the call that takes it (``workspace.DISK in listing.read(path, view=workspace.DISK)``),
+  else its statement, or the expression of a compound one (``workspace.DISK in view is
+  workspace.DISK``), or a default with its parameter (``view=workspace.DISK``);
+- a call that gives None, or a name each binding of which can be None, for a required foresight
+  parameter (below) of the function it calls, which then takes the run's branch and reads the
+  disk (``lock.StageLock(name, stages_dir).read(foresee=None)``); where the scan cannot tell the
   receiver's class, a method call that gives None by keyword for a parameter that a method of
-  pivot by that name takes as a required foresight (``locks[name].read(foresee=None)``);
+  pivot by that name takes as a required foresight (``locks[name].read(foresee=None)``). A value
+  can be None where it is the constant, a conditional either branch of which can be, an ``and``
+  any of whose values can be, or an ``or`` whose last value can be; a binding can be, where it
+  assigns such a value, or is the target of a loop or a comprehension over a literal tuple, list
+  or set an element of which can be (``for stores in (foresee, None)``);
 - a call of a function of the standard library that reads files by a name the guard's ``NAMES``
   cannot hold on any receiver (``MODULE_READS``: ``inspect.getsourcefile``,
   ``importlib.metadata.distribution``), and any call of ``subprocess``, whose process reads the
   disk itself (``loaded_source._confirm``'s interpreter);
-- a call of a name a function binds to ``getattr(finder, "find_spec")``, a read of that name;
+- a call of a name a function binds to ``getattr(finder, "find_spec")`` (by ``=`` or ``:=``), a
+  read of that name, and of a path hook, a name a function binds to an element of
+  ``sys.path_hooks`` (``hook(entry)``), which makes a search path entry's finder as the disk
+  stands;
 - a parameter's default that names a read (``realpath=os.path.realpath``,
   ``path_finder=PathFinder.find_spec``), at the default, in the function that takes it: a call
   that leaves the parameter out reads by it; and the None default of a foresight its holder reads
   the workspace through (``CARRIER_TYPES``: ``foresee: ForeseenStores | None = None``), keyed
   ``foresee=None``: a call that leaves it out reads the disk (``lock.view_of(None)``);
 - a None that a function whose return annotation is a foresight returns outside the run's branch
-  (the constant, a bare ``return``, a name bound to None alone, either branch of a conditional),
-  keyed by the ``return`` as written: a caller that gives it on, or reads through it, reads the
-  disk (``fingerprint.scope_foresee`` outside every stage scope);
+  (the constant, a bare ``return``, a name each binding of which can be None, either branch of a
+  conditional, an ``and``'s values, an ``or``'s last), keyed by the ``return`` as written: a
+  caller that gives it on, or reads through it, reads the disk (``fingerprint.scope_foresee``
+  outside every stage scope);
 - a call of a reader: the guard gives the readers (``ReadContext.readers``), so each new caller
   answers for the reader's reason.
 
 A read goes through the view when it is a call on a view (``view.lstat(path)``), or a call that
 gives the view as any argument (``state_dir.is_dir(view, path)``,
 ``listing.read_bytes(path, record, cache_dir, view=view)``), a callable made around it among
-them (``functools.partial(path_spec, view=view)``, ``lambda path: view.resolve(path)``), or a
-parameter that holds a foresight its holder reads through (``CARRIER_TYPES``), and gives no None
-for a required foresight parameter. ``DISK``, or a ``Disk()`` made, is the view
-only in the view's own module (``storage/workspace.py``).
+them (``functools.partial(path_spec, view=view)``, ``lambda path: view.resolve(path)``), a
+parameter that holds a foresight its holder reads through (``CARRIER_TYPES``), but one its
+function binds anew, or such a foresight made in place (``lock.ForeseenStores(published,
+view)``), and gives no None for a required foresight parameter. ``DISK``, or a ``Disk()`` made,
+is the view only in the view's own module (``storage/workspace.py``).
 
 A read in the run's branch of a write switch (below), or in a function no prediction calls
 (``ReadContext.run_alone``), is the run's, which reads the disk itself: the scan holds none
@@ -57,7 +69,8 @@ there.
 
 Each read and each write is keyed by its module and the qualified name of the function around it
 (``StageLock._load``, ``outer.<locals>.inner``; ``<module>`` outside every function); a lambda or
-a comprehension counts as the function it is in.
+a comprehension counts as the function it is in. In its function a read is keyed as written
+(``Call.key``), each making of it counted (``keyed``).
 
 A write is a call that changes a path or takes a lock on one, or drops the import system's caches:
 
@@ -76,20 +89,22 @@ A write is a call that changes a path or takes a lock on one, or drops the impor
   binds to such a function; so a write moved into a function of its own still counts where that
   function is called.
 
-A write through a file or a descriptor already open (``write``, ``os.fdopen``) is the open's. A
-call on a view, or with a view as its first argument, is the view's (``view.remove(paths)``).
+A write through a file or a descriptor already open (``write`` on a file the function opens, a
+standard stream or a descriptor, ``os.write``; ``os.fdopen``) is the open's. A call on a view,
+or with a view as its first argument, is the view's (``view.remove(paths)``).
 
 A write is a foreseen write point where it is in the run's branch of a write switch in its own
 function. A write switch is an ``if``, or a conditional expression, that tests whether a
 prediction's foresight or the run's writes is None: a parameter with no default, or an attribute
-a guarded module declares, annotated ``Foreseen``, ``ForeseenRestores`` or ``ForeseenStores`` (a
-foresight) or ``RunWrites`` (the run's writes). Its run's branch is the one taken where the
-foresight is None (``if foresee is None:``) or the run's writes are given
-(``if self.run is not None:``), and, where the other branch ends in ``return`` or ``raise``, the
-rest of the block after the ``if``. A caller that gives a foresight foresees the writes and makes
-none (a prediction, or a plan made before the run writes), and a prediction gives one; it gives
-no ``RunWrites`` (``settle.StepWrites``, ``orphans.RemovalWrites``,
-``cache._ensure_tree_complete``)."""
+its receiver's class, or a base of it, in a guarded module sets itself (a ``self`` attribute
+annotated in a method, a property; ``decide_path_resolution.switch_attributes``), annotated
+``Foreseen``, ``ForeseenRestores`` or ``ForeseenStores`` (a foresight) or ``RunWrites`` (the
+run's writes). Its run's branch is the one taken where the foresight is None
+(``if foresee is None:``) or the run's writes are given (``if self.run is not None:``), and,
+where the other branch ends in ``return`` or ``raise``, the rest of the block after the ``if``.
+A caller that gives a foresight foresees the writes and makes none (a prediction, or a plan made
+before the run writes), and a prediction gives one; it gives no ``RunWrites``
+(``settle.StepWrites``, ``orphans.RemovalWrites``, ``cache._ensure_tree_complete``)."""
 
 from __future__ import annotations
 
@@ -99,7 +114,7 @@ from typing import TYPE_CHECKING, NamedTuple
 from tests import decide_path_resolution
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping, Sequence
+    from collections.abc import Collection, Iterable, Mapping, Sequence
 
     from tests.decide_path_resolution import (
         Call,
@@ -126,11 +141,14 @@ WRITE_SCAN = (
     + "the function's name in its own module, by an imported module or name (imported at the "
     + "module's top or in the function), through `self` or `cls`, and as a method of an instance "
     + "whose class it can tell (made in place, returned by a function annotated with the class, "
-    + "or bound to a name annotated with it), a class's `__init__` included. A function listed "
-    + "with a write reason that holds wherever it is called (`FLOCK_PROBE`, `CONTROL_WRITES`, "
-    + "`TEMPORARY_FILES`, `CHILD_CACHES`, `HANDLE_RELEASE`) makes its callers no write helpers; "
-    + "one listed `RUN_ONLY`, `TURNED_OFF` or `DATABASE_WRITE` does, so each caller answers for "
-    + "it."
+    + "bound to a name annotated with it, an element of a literal container or a comprehension "
+    + "of instances of the class, or the target of a loop over one), a class's `__init__` "
+    + "included; a method call on a receiver of no class it can tell is a write where a method "
+    + "listed `RUN_ONLY`, `TURNED_OFF` or `DATABASE_WRITE` has its name (`write` included), but "
+    + "on a file already open. A function listed with a write reason that holds wherever it is "
+    + "called (`FLOCK_PROBE`, `CONTROL_WRITES`, `TEMPORARY_FILES`, `CHILD_CACHES`, "
+    + "`HANDLE_RELEASE`) makes its callers no write helpers; one listed `RUN_ONLY`, `TURNED_OFF` "
+    + "or `DATABASE_WRITE` does, so each caller answers for it."
 )
 """What the write scan follows a call of a write helper through, as the pull request body says
 it."""
@@ -395,13 +413,10 @@ def _is_module_read(receiver: ast.expr | None, name: str) -> bool:
     return functions is None or name in functions
 
 
-def _carrier_defaults(function: Function) -> list[tuple[str, ast.expr]]:
-    """Each parameter of ``function`` that holds a foresight its holder reads the workspace
-    through (``CARRIER_TYPES``) with a None default, with that default: a call that leaves it
-    out reads the disk (``lock.view_of(None)``), as one that leaves out a ``view=DISK`` does."""
-    arguments = function.args
+def _default_pairs(arguments: ast.arguments) -> list[tuple[ast.arg, ast.expr]]:
+    """Each parameter of ``arguments`` that has a default, with that default."""
     positional = [*arguments.posonlyargs, *arguments.args]
-    pairs = [
+    return [
         *zip(
             positional[len(positional) - len(arguments.defaults) :], arguments.defaults, strict=True
         ),
@@ -411,9 +426,15 @@ def _carrier_defaults(function: Function) -> list[tuple[str, ast.expr]]:
             if default is not None
         ),
     ]
+
+
+def _carrier_defaults(function: Function) -> list[tuple[str, ast.expr]]:
+    """Each parameter of ``function`` that holds a foresight its holder reads the workspace
+    through (``CARRIER_TYPES``) with a None default, with that default: a call that leaves it
+    out reads the disk (``lock.view_of(None)``), as one that leaves out a ``view=DISK`` does."""
     return [
         (parameter.arg, default)
-        for parameter, default in pairs
+        for parameter, default in _default_pairs(function.args)
         if decide_path_resolution.is_none(default)
         and decide_path_resolution.is_type(
             parameter.annotation, decide_path_resolution.CARRIER_TYPES
@@ -421,12 +442,30 @@ def _carrier_defaults(function: Function) -> list[tuple[str, ast.expr]]:
     ]
 
 
+def _makes_carrier(node: ast.expr) -> bool:
+    """Whether ``node`` makes in place a foresight its holder reads through (``CARRIER_TYPES``:
+    ``lock.ForeseenStores(published, view)``, ``lock.ForeseenStores.apart(cache_dir)``), whose
+    view is the one it is made with, or an empty one: never None."""
+    match node:
+        case ast.Call(func=ast.Name(id=name) | ast.Attribute(attr=name)) if (
+            name in decide_path_resolution.CARRIER_TYPES
+        ):
+            return True
+        case ast.Call(func=ast.Attribute(value=ast.Name(id=name) | ast.Attribute(attr=name))) if (
+            name in decide_path_resolution.CARRIER_TYPES
+        ):
+            return True
+        case _:
+            return False
+
+
 def _returned_nones(function: Function, nodes: Sequence[ast.AST]) -> dict[int, ast.Return]:
     """Each place ``function``, where its return annotation is a foresight, returns None from,
     by node identity, with its ``return``: a bare ``return``, and in a returned value the
-    constant and each name, either branch of a conditional included (``None if s is None else
-    s.foresee``). A caller that gives the value on, or reads through it (``lock.view_of``), takes
-    the run's branch and reads the disk, as where it gives None itself."""
+    constant and each name, either branch of a conditional, each value of an ``and`` and the
+    last of an ``or`` included (``None if s is None else s.foresee``). A caller that gives the
+    value on, or reads through it (``lock.view_of``), takes the run's branch and reads the disk,
+    as where it gives None itself."""
     if not decide_path_resolution.is_type(function.returns, decide_path_resolution.FORESIGHT_TYPES):
         return {}
     found = dict[int, ast.Return]()
@@ -438,6 +477,10 @@ def _returned_nones(function: Function, nodes: Sequence[ast.AST]) -> dict[int, a
             match part := pending.pop():
                 case ast.IfExp(body=body, orelse=orelse):
                     pending.extend((body, orelse))
+                case ast.BoolOp(op=ast.And(), values=values):
+                    pending.extend(values)
+                case ast.BoolOp(op=ast.Or(), values=[*_, last]):
+                    pending.append(last)
                 case ast.Return() | ast.Name() | ast.Constant(value=None):
                     found[id(part)] = node
                 case _:
@@ -458,9 +501,9 @@ def _names_a_read(node: ast.expr, names: frozenset[str]) -> bool:
 
 
 def _read_aliases(nodes: Sequence[ast.AST], names: frozenset[str]) -> frozenset[str]:
-    """The names a function whose own nodes are ``nodes`` binds to an attribute of a name of
-    ``names`` that ``getattr`` takes (``find = getattr(finder, "find_spec", None)``), each call of
-    which is that read or write."""
+    """The names a function whose own nodes are ``nodes`` binds, by ``=`` or ``:=``, to an
+    attribute of a name of ``names`` that ``getattr`` takes (``find = getattr(finder,
+    "find_spec", None)``), each call of which is that read or write."""
     found = set[str]()
     for node in nodes:
         match node:
@@ -471,17 +514,56 @@ def _read_aliases(nodes: Sequence[ast.AST], names: frozenset[str]) -> frozenset[
                 ),
             ) if name in names:
                 found.update(target.id for target in targets if isinstance(target, ast.Name))
+            case ast.NamedExpr(
+                target=ast.Name(id=target),
+                value=ast.Call(
+                    func=ast.Name(id="getattr"), args=[_, ast.Constant(value=str(name)), *_]
+                ),
+            ) if name in names:
+                found.add(target)
             case _:
                 pass
     return frozenset(found)
 
 
+def _path_hooks(nodes: Sequence[ast.AST]) -> frozenset[str]:
+    """The names a function whose own nodes are ``nodes`` binds to an element of the path hooks
+    (``for hook in sys.path_hooks``, or a copy of them, ``tuple(sys.path_hooks)``), each call of
+    which makes a search path entry's finder as the disk stands (``zipimporter`` reads the
+    archive's directory as it is made): a read."""
+    found = set[str]()
+    for node in nodes:
+        match node:
+            case (
+                ast.For(target=ast.Name(id=name), iter=iterable)
+                | ast.AsyncFor(target=ast.Name(id=name), iter=iterable)
+                | ast.comprehension(target=ast.Name(id=name), iter=iterable)
+            ) if isinstance(iterable, ast.Call) and len(iterable.args) == 1:
+                held = iterable.args[0]
+            case (
+                ast.For(target=ast.Name(id=name), iter=held)
+                | ast.AsyncFor(target=ast.Name(id=name), iter=held)
+                | ast.comprehension(target=ast.Name(id=name), iter=held)
+            ):
+                pass
+            case _:
+                continue
+        if isinstance(held, ast.Attribute) and held.attr == "path_hooks":
+            found.add(name)
+    return frozenset(found)
+
+
 def _is_given_none(value: ast.expr | None, nones: frozenset[str]) -> bool:
-    """Whether ``value`` can be None: the constant, a name bound to None alone
-    (``_bound_nones``), or a conditional either branch of which can be (``None if d else d``)."""
+    """Whether ``value`` can be None: the constant, a name each binding of which can be
+    (``_bound_nones``), a conditional either branch of which can be (``None if d else d``), an
+    ``and`` any of whose values can be, or an ``or`` whose last value can be."""
     match value:
         case ast.IfExp(body=body, orelse=orelse):
             return _is_given_none(body, nones) or _is_given_none(orelse, nones)
+        case ast.BoolOp(op=ast.And(), values=values):
+            return any(_is_given_none(part, nones) for part in values)
+        case ast.BoolOp(op=ast.Or(), values=[*_, last]):
+            return _is_given_none(last, nones)
         case ast.Name(id=name):
             return name in nones
         case _:
@@ -543,28 +625,66 @@ def foresight_methods(known: Mapping[Key, Definition]) -> dict[str, frozenset[st
     return found
 
 
-def _bound_nones(
-    function: Function, outer: frozenset[str], nodes: Sequence[ast.AST]
-) -> frozenset[str]:
-    """The names bound to None alone inside ``function``: each name whose every binding there is
-    an assignment of None, and each of ``outer`` it neither takes as a parameter nor binds."""
-    taken = {parameter.arg for parameter in decide_path_resolution.parameters(function)}
-    nones = dict[str, int]()
-    stores = dict[str, int]()
+def _none_bindings(nodes: Sequence[ast.AST], nones: frozenset[str]) -> dict[str, int]:
+    """How often a function whose own nodes are ``nodes`` binds each name to a value that can be
+    None (``_is_given_none`` with ``nones``): an assignment of one, or the target of a loop or a
+    comprehension over a literal tuple, list or set an element of which can be."""
+    found = dict[str, int]()
     for node in nodes:
         match node:
             case (
                 ast.Assign(targets=[ast.Name(id=name)], value=value)
                 | ast.AnnAssign(target=ast.Name(id=name), value=value)
                 | ast.NamedExpr(target=ast.Name(id=name), value=value)
-            ) if decide_path_resolution.is_none(value):
-                nones[name] = nones.get(name, 0) + 1
-            case ast.Name(id=name, ctx=ast.Store()):
-                stores[name] = stores.get(name, 0) + 1
+            ) if _is_given_none(value, nones):
+                found[name] = found.get(name, 0) + 1
+            case (
+                ast.For(
+                    target=ast.Name(id=name),
+                    iter=ast.List(elts=elements)
+                    | ast.Tuple(elts=elements)
+                    | ast.Set(elts=elements),
+                )
+                | ast.AsyncFor(
+                    target=ast.Name(id=name),
+                    iter=ast.List(elts=elements)
+                    | ast.Tuple(elts=elements)
+                    | ast.Set(elts=elements),
+                )
+                | ast.comprehension(
+                    target=ast.Name(id=name),
+                    iter=ast.List(elts=elements)
+                    | ast.Tuple(elts=elements)
+                    | ast.Set(elts=elements),
+                )
+            ) if any(_is_given_none(element, nones) for element in elements):
+                found[name] = found.get(name, 0) + 1
             case _:
                 pass
-    found = {name for name, count in nones.items() if stores.get(name) == count}
-    return frozenset({name for name in outer if name not in taken | stores.keys()} | found)
+    return found
+
+
+def _bound_nones(
+    function: Function, outer: frozenset[str], nodes: Sequence[ast.AST]
+) -> frozenset[str]:
+    """The names each binding of which inside ``function`` can be None (``_none_bindings``, a
+    name such a binding gives included: ``nothing = None``, ``held = nothing``), and each of
+    ``outer`` it neither takes as a parameter nor binds."""
+    taken = {parameter.arg for parameter in decide_path_resolution.parameters(function)}
+    stores = dict[str, int]()
+    for node in nodes:
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            stores[node.id] = stores.get(node.id, 0) + 1
+    known = frozenset(name for name in outer if name not in taken | stores.keys())
+    while True:
+        found = known | {
+            name
+            for name, count in _none_bindings(nodes, known).items()
+            if stores.get(name) == count
+        }
+        if found == known:
+            return known
+        known = found
 
 
 class _ReadScan:
@@ -574,7 +694,11 @@ class _ReadScan:
     reads: Reads
     resolution: Resolution
     aliases: dict[str, frozenset[str]]
-    """The names each function binds to a read (``_read_aliases``), by qualified name."""
+    """The names each function binds to a read (``_read_aliases``, ``_path_hooks``), by
+    qualified name."""
+    parents: dict[int, ast.AST]
+    """Each node of the module, by identity, with the node around it: where a use of the disk
+    stands (``_stands_in``)."""
     callees: set[int]
     """The nodes, by identity, that name a function without giving it as a value: the callee of a
     call, and a name the module binds at its top to another (``decide_path_resolution.aliases``
@@ -590,6 +714,9 @@ class _ReadScan:
         self.reads = reads
         self.resolution = context.resolution
         self.aliases = {}
+        self.parents = {
+            id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)
+        }
         self.callees = {
             id(statement.value)
             for statement in tree.body
@@ -602,7 +729,8 @@ class _ReadScan:
         """The scope of ``function``'s body: the run's where the scope around is, or where no
         prediction calls it (``ReadContext.run_alone``); each default of a parameter that names
         a read, and each None default of a foresight its holder reads through, which is the disk
-        (``_carrier_defaults``), is a read of the function outside the run's."""
+        (``_carrier_defaults``), is a read of the function outside the run's; and a parameter that
+        holds such a foresight gives the view only where the function binds it nowhere anew."""
         self.reads.functions[qualname] = function
         nodes = tuple(decide_path_resolution.own_nodes(function))
         inner = decide_path_resolution.function_scope(
@@ -617,7 +745,7 @@ class _ReadScan:
         taken = frozenset(
             parameter.arg for parameter in decide_path_resolution.parameters(function)
         )
-        self.aliases[qualname] = _read_aliases(nodes, self.context.names)
+        self.aliases[qualname] = _read_aliases(nodes, self.context.names) | _path_hooks(nodes)
         self.returned.update(_returned_nones(function, nodes))
         named = [
             decide_path_resolution.Call(default.lineno, ast.unparse(default))
@@ -634,13 +762,20 @@ class _ReadScan:
             matches=_bound_matches(function, inner, self.resolution, nodes),
             nones=_bound_nones(function, scope.nones, nodes),
             disk_names=scope.disk_names - taken,
-            carriers=(scope.carriers - taken)
-            | {
-                parameter.arg
-                for parameter in decide_path_resolution.parameters(function)
-                if decide_path_resolution.is_type(
-                    parameter.annotation, decide_path_resolution.CARRIER_TYPES
-                )
+            carriers=(
+                (scope.carriers - taken)
+                | {
+                    parameter.arg
+                    for parameter in decide_path_resolution.parameters(function)
+                    if decide_path_resolution.is_type(
+                        parameter.annotation, decide_path_resolution.CARRIER_TYPES
+                    )
+                }
+            )
+            - {
+                node.id
+                for node in nodes
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
             },
         )
 
@@ -659,7 +794,9 @@ class _ReadScan:
         ):
             if not scope.run:
                 self.reads.raw.setdefault(scope.qualname or "<module>", []).append(
-                    decide_path_resolution.Call(node.lineno, ast.unparse(node), disk=True)
+                    decide_path_resolution.Call(
+                        node.lineno, ast.unparse(node), disk=True, written=self._stands_in(node)
+                    )
                 )
             return True
         if not scope.run:
@@ -710,9 +847,9 @@ class _ReadScan:
                 return False
 
     def _reference(self, node: ast.Name | ast.Attribute, scope: Scope) -> Key | None:
-        """The function of pivot ``node`` names as a value, not called
-        (``import_origin.entry_spec`` given to ``combined``), where it is a reader, or, in the
-        scan that finds the readers, any function the scan can tell; else None."""
+        """The function of pivot ``node`` names as a value, not called (a reader given to a call
+        as its argument, such as ``import_origin.find_spec``'s ``path_finder``), where it is a
+        reader, or, in the scan that finds the readers, any function the scan can tell; else None."""
         match node:
             case ast.Name(id=name) if name not in scope.parameters:
                 found = decide_path_resolution.callee(None, name, scope, self.resolution)
@@ -729,11 +866,37 @@ class _ReadScan:
         readers = self.context.readers
         return found.key if readers is None or found.key in readers else None
 
+    def _stands_in(self, node: ast.expr) -> str:
+        """What a use of the disk, ``node``, is keyed by: ``<use> in <where>``, ``<where>`` the
+        innermost call that takes it, else its statement, or, in a compound one (or an ``except``
+        or ``case`` clause), the expression it is in (an ``if``'s test); or, for a parameter's
+        default, the parameter with it."""
+        child: ast.AST = node
+        parent = self.parents.get(id(node))
+        while parent is not None:
+            match parent:
+                case ast.Call():
+                    return f"{ast.unparse(node)} in {ast.unparse(parent)}"
+                case ast.arguments():
+                    for parameter, default in _default_pairs(parent):
+                        if default is child:
+                            return f"{parameter.arg}={ast.unparse(child)}"
+                    return ast.unparse(node)
+                case ast.excepthandler() | ast.match_case():
+                    return f"{ast.unparse(node)} in {ast.unparse(child)}"
+                case ast.stmt():
+                    where = child if hasattr(parent, "body") else parent
+                    return f"{ast.unparse(node)} in {ast.unparse(where)}"
+                case _:
+                    child, parent = parent, self.parents.get(id(parent))
+        return ast.unparse(node)
+
     def _gives_view(self, value: ast.expr, scope: Scope) -> bool:
         """Whether ``value``, given to a read, gives it the view: a view, a foresight its holder
         reads through (``Scope.carriers``; a None in it comes from a caller's None or a None
-        default, each a read of the disk where it is given), or a callable made around one
-        (``functools.partial`` given it, a ``lambda`` whose body uses it)."""
+        default, each a read of the disk where it is given), one made in place
+        (``_makes_carrier``), or a callable made around one (``functools.partial`` given it, a
+        ``lambda`` whose body uses it)."""
         match value:
             case ast.Call(func=func, args=args, keywords=keywords) if (
                 decide_path_resolution.decorator_name(func) == "partial"
@@ -745,6 +908,7 @@ class _ReadScan:
                 given = [value]
         return any(
             (isinstance(node, ast.Name) and node.id in scope.carriers)
+            or _makes_carrier(node)
             or decide_path_resolution.is_view(node, scope, self.resolution, disk=self.context.disk)
             for node in given
         )
@@ -867,6 +1031,19 @@ def module_reads(context: ReadContext, tree: ast.Module) -> Reads:
     )
     decide_path_resolution.walk_block(tree.body, scope, _ReadScan(context, reads, tree))
     return reads
+
+
+def keyed(calls: Iterable[Call]) -> list[tuple[str, Call]]:
+    """Each of ``calls``, a function's reads, with the key the guard's outside list holds it by:
+    its own (``Call.key``), and from its second making on ``key #n`` for the ``n``-th, so a read
+    made once more than its entry lists is unlisted."""
+    made = dict[str, int]()
+    found = list[tuple[str, decide_path_resolution.Call]]()
+    for call in calls:
+        made[call.key] = made.get(call.key, 0) + 1
+        count = made[call.key]
+        found.append((call.key if count == 1 else f"{call.key} #{count}", call))
+    return found
 
 
 def _scanned(
@@ -1002,14 +1179,54 @@ def _writes_path(
             return True
 
 
+_OPENERS = frozenset({"open", "fdopen", "TemporaryFile", "NamedTemporaryFile"})
+"""The calls that give an open file (the builtin ``open``, ``io.open``, a path's ``open``,
+``os.fdopen``, ``tempfile.TemporaryFile``), a write to which is the open's."""
+
+
+def _opened_files(nodes: Sequence[ast.AST]) -> frozenset[str]:
+    """The names a function whose own nodes are ``nodes`` binds to a file it opens
+    (``_OPENERS``), by an assignment or a ``with``."""
+    found = set[str]()
+    for node in nodes:
+        match node:
+            case (
+                ast.Assign(targets=[ast.Name(id=name)], value=ast.Call(func=func))
+                | ast.NamedExpr(target=ast.Name(id=name), value=ast.Call(func=func))
+                | ast.withitem(context_expr=ast.Call(func=func), optional_vars=ast.Name(id=name))
+            ) if decide_path_resolution.decorator_name(func) in _OPENERS:
+                found.add(name)
+            case _:
+                pass
+    return frozenset(found)
+
+
+def _is_file(receiver: ast.expr, files: frozenset[str]) -> bool:
+    """Whether ``receiver`` is a file or a descriptor already open, a write to which is the
+    open's: a name its function binds to a file it opens (``files``), a standard stream
+    (``sys.stderr``), or ``os``, whose ``write`` takes a descriptor."""
+    match receiver:
+        case ast.Name(id=name):
+            return name in files or name == "os"
+        case ast.Attribute(value=ast.Name(id="sys"), attr="stdout" | "stderr"):
+            return True
+        case _:
+            return False
+
+
 def _write(
-    call: ast.Call, scope: Scope, context: WriteContext, aliases: frozenset[str]
+    call: ast.Call,
+    scope: Scope,
+    context: WriteContext,
+    aliases: frozenset[str],
+    files: frozenset[str],
 ) -> Call | None:
     """``call``, where it is a write, else None: one of a name the function binds to a write by
     ``getattr`` (``aliases``) included; where ``context`` gives no write helpers, a call of each
     function the scan can tell (``decide_path_resolution.callee``) counts as one of a write
     helper; where it gives them, a method call on a receiver whose class the scan cannot tell,
-    of a name ``WriteContext.fallback`` holds, is a write."""
+    of a name ``WriteContext.fallback`` holds, is a write, but on a file already open (``files``
+    the function opens, ``_is_file``)."""
     match call.func:
         case ast.Name(id=name):
             receiver = None
@@ -1039,6 +1256,7 @@ def _write(
         and receiver is not None
         and context.helpers is not None
         and name in context.fallback
+        and not _is_file(receiver, files)
     ):
         return decide_path_resolution.Call(call.lineno, written)
     return None
@@ -1053,12 +1271,16 @@ class _WriteScan:
     aliases: dict[str, frozenset[str]]
     """The names each function binds to a write by ``getattr`` (``_read_aliases``), by
     qualified name."""
+    files: dict[str, frozenset[str]]
+    """The names each function binds to a file it opens (``_opened_files``), by qualified
+    name."""
 
     def __init__(self, context: WriteContext, writes: Writes) -> None:
         self.context = context
         self.writes = writes
         self.resolution = context.resolution
         self.aliases = {}
+        self.files = {}
 
     def enter(self, function: Function, qualname: str, scope: Scope) -> Scope:
         """The scope of ``function``'s body, which no write switch around it reaches: a write is a
@@ -1066,6 +1288,7 @@ class _WriteScan:
         self.writes.functions[qualname] = function
         nodes = tuple(decide_path_resolution.own_nodes(function))
         self.aliases[qualname] = _read_aliases(nodes, self.context.names)
+        self.files[qualname] = _opened_files(nodes)
         return decide_path_resolution.function_scope(
             function, qualname, scope, self.resolution, disk=True, run=False, nodes=nodes
         )
@@ -1073,7 +1296,13 @@ class _WriteScan:
     def visit(self, node: ast.AST, scope: Scope) -> bool:
         """Note ``node`` where it is a write: a foreseen write point in the run's branch."""
         if isinstance(node, ast.Call):
-            call = _write(node, scope, self.context, self.aliases.get(scope.qualname, frozenset()))
+            call = _write(
+                node,
+                scope,
+                self.context,
+                self.aliases.get(scope.qualname, frozenset()),
+                self.files.get(scope.qualname, frozenset()),
+            )
             if call is not None:
                 found = self.writes.foreseen if scope.run else self.writes.raw
                 found.setdefault(scope.qualname or "<module>", []).append(call)

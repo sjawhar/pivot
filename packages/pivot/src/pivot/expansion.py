@@ -501,8 +501,9 @@ def read_keys(  # noqa: PLR0913 - the source and its producer beside where its l
     """The (instance key, file key) of each file of directory output ``source``, by the listing
     ``producer``'s lock (``lock_data``) records for it: the listing committed beside the lock
     that is current (``lock.current_stages_dir``), the choice and the listing both read through
-    ``view``, else the cache's copy as the run's downloads leave it, also past a committed
-    listing the read refuses (``listing.read`` with ``published``; the run's is empty).
+    ``view`` and ``published``, else the cache's copy as the run's downloads leave it, also past
+    a committed listing the read refuses (``listing.read`` with ``published``; the run's is
+    empty).
 
     Raises:
         ListingMissingError: The lock records no such directory, or neither the committed
@@ -517,7 +518,7 @@ def read_keys(  # noqa: PLR0913 - the source and its producer beside where its l
             + f"'{types.identity_key(source)}'"
         )
     stages_dir = lock.get_stages_dir(registry.get_stage_state_dir(producer, default_state_dir))
-    current = lock.current_stages_dir(stages_dir, producer["name"], view)
+    current = lock.current_stages_dir(stages_dir, producer["name"], view, published)
     committed = lock.committed_listing(lock_data, listing.output_listing_path(current, source))
     return keys_of(listing.read(committed, record, cache_dir, view=view, published=published))
 

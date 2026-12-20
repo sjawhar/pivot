@@ -32,6 +32,7 @@ from pivot import (
     loaders,
     project,
     registry,
+    stage_def,
 )
 from pivot import exceptions as pivot_exceptions
 from tests import helpers, installed_dists
@@ -1159,6 +1160,34 @@ def _seeded_decision_project(
     return root, home, helpers.run_keys((tmp_path / _SEEDED_RUN).read_text())
 
 
+class _ChainParams(stage_def.StageParams):
+    value: str = "a"
+
+
+_CHAIN_PARAMS_CODE = 'class _ChainParams(stage_def.StageParams):\n    value: str = "a"\n'
+
+
+def _helper_chain_value(params: _ChainParams) -> str:
+    return params.value
+
+
+def _helper_chain_tail(raw: str) -> str:
+    return raw + "!"
+
+
+def _build_seeded_chain_project(directory: pathlib.Path) -> None:
+    """test/a, whose output test/b reads, whose output test/c reads, after one `pivot repro`."""
+    root, home = helpers.git_project(directory)
+    helpers.create_pipeline_py(
+        [_helper_chain_value, _helper_decision_read, _helper_chain_tail],
+        path=root,
+        names={"_helper_chain_value": "a", "_helper_decision_read": "b", "_helper_chain_tail": "c"},
+        extra_code=_CHAIN_PARAMS_CODE,
+        args={"b": {"raw": "a_out"}, "c": {"raw": "b_out"}},
+    )
+    helpers.ok(helpers.run_pivot(root, home, "repro"))
+
+
 def _decisions(
     pipeline: api.PipelineLike, targets: list[str] | None = None, **options: Any
 ) -> list[dict[str, Any]]:
@@ -1800,6 +1829,47 @@ def test_stage_decisions_names_a_stage_below_a_change_waits(
     assert rows[1]["reason"] == "Upstream stale (test/value)"
 
 
+@pytest.mark.parametrize(
+    ("params", "expected"),
+    [
+        pytest.param(
+            {"test/a": {"value": "new"}},
+            [
+                ("test/a", "run", list[str]()),
+                ("test/b", "waits", ["test/a"]),
+                ("test/c", "waits", ["test/b"]),
+            ],
+            id="first-stage-runs",
+        ),
+        pytest.param(
+            None,
+            [(stage, "skip", list[str]()) for stage in ("test/a", "test/b", "test/c")],
+            id="unchanged",
+        ),
+    ],
+)
+def test_stage_decisions_single_stage_with_no_targets_decides_as_a_run_naming_every_stage(
+    projects: helpers.SharedProjects,
+    tmp_path: pathlib.Path,
+    params: dict[str, dict[str, str]] | None,
+    expected: list[tuple[str, str, list[str]]],
+) -> None:
+    """With no targets, `stage_decisions(single_stage=True)` decides the chain test/a, test/b,
+    test/c as with every stage named, as `pivot run` of all three decides it: below a test/a
+    that runs, its params changed, test/b waits on it and test/c on test/b, though the workspace
+    still holds the output test/b's lock records; in the unchanged chain each skips."""
+    root, _home = projects.git_project("chain-seeded", _build_seeded_chain_project, tmp_path)
+    if params is not None:
+        (root / "params.yaml").write_text(yaml.safe_dump(params))
+    with api.project_scope(root):
+        pipeline = _load_decision_pipeline(root)
+        unnamed = _decisions(pipeline, single_stage=True)
+        named = _decisions(pipeline, ["test/a", "test/b", "test/c"], single_stage=True)
+
+    assert [(row["stage"], row["outcome"], row["waits_on"]) for row in unnamed] == expected
+    assert unnamed == named
+
+
 def test_stage_decisions_lists_the_execution_order_with_a_mapped_stage_in_place(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -1841,14 +1911,15 @@ with Pipeline("p") as pipeline:
 """
 
 
-def test_stage_decisions_single_stage_expands_a_mapped_stage_whose_producer_alone_is_current(
+def test_stage_decisions_single_stage_expands_a_mapped_stage_once_its_producer_is_current(
     tmp_path: pathlib.Path,
 ) -> None:
-    """p/source's code changes but not its output, so p/plan, decided alone, is current while
-    p/source above it would run. `stage_decisions(single_stage=True)`, `pivot run`'s surface,
-    decides each stage alone, as `pivot run p/plan --dry-run` decides p/plan: p/plan skips and
-    p/cut expands, with each instance decided as `stage_decisions` decides it once `pivot
-    commit` has recorded p/source, which makes p/plan current with its upstream too."""
+    """p/source's code changes but not its output. `stage_decisions(single_stage=True)` with no
+    targets decides as `pivot run` naming every stage: p/source runs, p/plan, which reads its
+    output, waits on it, and p/cut waits on p/plan, unexpanded. Named alone, p/plan reads
+    p/source's output from the workspace and skips, as `pivot run p/plan --dry-run` decides it.
+    Once `pivot commit` has recorded p/source, which makes p/plan current with its upstream, the
+    call with no targets expands p/cut, each instance decided as `stage_decisions` decides it."""
     root, home = helpers.git_project(tmp_path)
     path = root / "pipeline.py"
     path.write_text(_UPSTREAM_MAPPED_PIPELINE)
@@ -1856,21 +1927,31 @@ def test_stage_decisions_single_stage_expands_a_mapped_stage_whose_producer_alon
     path.write_text(path.read_text().replace('return "ab"', 'return "a" + "b"'))
 
     with api.project_scope(root):
-        alone = _decisions(_load_decision_pipeline(root), single_stage=True)
+        every = _decisions(_load_decision_pipeline(root), single_stage=True)
+    with api.project_scope(root):
+        alone = _decisions(_load_decision_pipeline(root), ["p/plan"], single_stage=True)
     run_plan = helpers.run_pivot(root, home, "run", "p/plan", "--dry-run", "--json")
     helpers.ok(run_plan)
     helpers.ok(helpers.run_pivot(root, home, "commit"))
     with api.project_scope(root):
+        expanded = _decisions(_load_decision_pipeline(root), single_stage=True)
+    with api.project_scope(root):
         committed = _decisions(_load_decision_pipeline(root))
 
-    assert [(row["stage"], row["outcome"]) for row in alone] == [
-        ("p/source", "run"),
+    assert [(row["stage"], row["outcome"], row["waits_on"]) for row in every] == [
+        ("p/source", "run", []),
+        ("p/plan", "waits", ["p/source"]),
+        ("p/cut", "waits", ["p/plan"]),
+    ], every
+    assert [(row["stage"], row["outcome"]) for row in alone] == [("p/plan", "skip")], alone
+    assert json.loads(run_plan.stdout)["stages"]["p/plan"]["would_run"] is False, run_plan.stdout
+    assert [(row["stage"], row["outcome"]) for row in expanded] == [
+        ("p/source", "skip"),
         ("p/plan", "skip"),
         ("p/cut@a", "skip"),
         ("p/cut@b", "skip"),
-    ], alone
-    assert json.loads(run_plan.stdout)["stages"]["p/plan"]["would_run"] is False, run_plan.stdout
-    assert [row for row in alone if row["stage"].startswith("p/cut")] == [
+    ], expanded
+    assert [row for row in expanded if row["stage"].startswith("p/cut")] == [
         row for row in committed if row["stage"].startswith("p/cut")
     ], committed
 

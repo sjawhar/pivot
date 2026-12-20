@@ -817,7 +817,6 @@ def test_the_predicted_pre_flight_says_what_the_cache_restores_and_restores_noth
                     restore_record.Restored(
                         file_record, None, size=11, checkouts=checkouts[cached_file]
                     ),
-                    landed / cached_file.name,
                 ),
                 workspace.Write(
                     cached_dir,
@@ -827,7 +826,6 @@ def test_the_predicted_pre_flight_says_what_the_cache_restores_and_restores_noth
                         cached_members,
                         checkouts=checkouts[cached_dir],
                     ),
-                    landed / cached_dir.name,
                 ),
             ],
             writable=set(),

@@ -360,26 +360,28 @@ def status(  # noqa: PLR0913 - one value per option
     orphaned_locks = list[str]()
 
     if show_stages and pipeline is not None:
-        # The lock-file report takes the expansion of a walk of every stage, whatever the
-        # targets: a file of a mapped stage the targets' walk leaves out is no orphan otherwise.
-        # That walk decides every stage again under the whole plan, whose removals and restores
-        # can change what a stage of the targets' closure reads, through the targets' walk's
-        # reads of the command's remote: no row, size or byte that walk read is read again, nor
-        # any of a remote it found unreachable. It warns about nothing (``_warnings_held_back``):
-        # the targets' walk named each warning of the stages shown once, and a stage outside the
-        # targets is not shown. A size or byte read it meets first can still fail, and that
-        # remote is named once; a row it reads first names nothing, as the run of the targets
-        # never reads it. It walks a copy of the pipeline (``PipelineLike.expansion_copy``): its
-        # plan resets the expansions, and it registers only the instances it expands, which can
-        # leave out one the targets' walk expanded and the rows of the targets name.
-        expanded = pipeline
+        # The lock-file report counts the files the run of the targets leaves
+        # (``status.lock_report_scope``): each mapped stage the targets' walk reached as that walk
+        # expanded it, as that run does, whatever the whole plan's removals and restores change of
+        # what a stage of the targets' closure reads; each other one as a walk of every stage
+        # expands it, since a file of a mapped stage the targets' walk leaves out is no orphan
+        # otherwise. That walk decides every stage again under the whole plan, through the
+        # targets' walk's reads of the command's remote: no row, size or byte that walk read is
+        # read again, nor any of a remote it found unreachable. It warns about nothing
+        # (``_warnings_held_back``): the targets' walk named each warning of the stages shown
+        # once, and a stage outside the targets is not shown. A size or byte read it meets first
+        # can still fail, and that remote is named once; a row it reads first names nothing, as
+        # the run of the targets never reads it. It walks a copy of the pipeline
+        # (``PipelineLike.expansion_copy``), as its plan resets the expansions: the instances the
+        # targets' walk registered stay, for the rows shown and the report.
+        reported_stages = {name: pipeline.get_stage(name) for name in pipeline.list_stages()}
         reported = expansion_result
         reads = walked.remote_reads
         if resolved is not None:
-            expanded = pipeline.expansion_copy()
+            copy = pipeline.expansion_copy()
             with _warnings_held_back(reads):
                 _, everything = status_mod.walk_decisions(
-                    expanded,
+                    copy,
                     None,
                     None,
                     run_cache_remote,
@@ -387,7 +389,9 @@ def status(  # noqa: PLR0913 - one value per option
                     force=False,
                     remote_reads=reads,
                 )
-            reported = everything.mapped
+            reported_stages, reported = status_mod.lock_report_scope(
+                pipeline, expansion_result, copy, everything.mapped
+            )
         not_expanded = status_mod.not_expanded_status(expansion_result)
         unexpanded_rows = explain_rows(walked, pipeline)
         # An instance no plan holds that a run of the same targets removes, by that run's own
@@ -401,20 +405,17 @@ def status(  # noqa: PLR0913 - one value per option
         # neither report hides one.
         orphans = status_mod.orphaned_instances(pipeline, expansion_result)
         view: state_dir_mod.View = workspace.DISK
+        published = None
         if orphans:
             # A run's plan and walk, for its promise alone: it warns about nothing either, and a
             # remote read it meets first is named once
             with _warnings_held_back(reads):
-                orphans, view = cli_helpers.run_removed_instances(
+                orphans, view, published = cli_helpers.run_removed_instances(
                     given_targets, run_cache_remote, reads
                 )
         orphaned = status_mod.orphaned_status(pipeline, orphans)
         orphaned_locks = status_mod.find_orphaned_lock_files(
-            {name: expanded.get_stage(name) for name in expanded.list_stages()},
-            expanded,
-            orphans,
-            reported,
-            view,
+            reported_stages, pipeline, orphans, reported, view, published
         )
         explanations = status_mod.explanations_shown(pipeline, walked, resolved, run_cache_remote)
         if explain:

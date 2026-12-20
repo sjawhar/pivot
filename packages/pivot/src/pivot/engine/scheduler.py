@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import collections
 import heapq
 import itertools
@@ -37,7 +38,7 @@ class Scheduler:
     _stage_states: dict[str, StageExecutionState]
     _order: list[str]
     _position: dict[str, int]
-    _completed_prefix: int
+    _ready: list[int]
     _upstream_unfinished: dict[str, set[str]]
     _downstream: dict[str, list[str]]
     _stage_resources: dict[str, dict[str, int]]
@@ -48,11 +49,11 @@ class Scheduler:
 
     def __init__(self) -> None:
         self._stage_states = dict[str, StageExecutionState]()
-        # The stages in ``_stage_states`` order, each one's place there, and how many leading
-        # stages of that order are known COMPLETED (``unfinished_in_order``)
+        # The stages in ``_stage_states`` order, each one's place there, and the places of the
+        # READY stages, sorted (``ready_in_order``)
         self._order = list[str]()
         self._position = dict[str, int]()
-        self._completed_prefix = 0
+        self._ready = list[int]()
         self._upstream_unfinished = dict[str, set[str]]()
         self._downstream = dict[str, list[str]]()
         self._stage_resources = dict[str, dict[str, int]]()
@@ -104,7 +105,7 @@ class Scheduler:
         self._stage_states.clear()
         self._order.clear()
         self._position.clear()
-        self._completed_prefix = 0
+        self._ready.clear()
         self._failed.clear()
         self._stop_starting_new = False
 
@@ -239,28 +240,26 @@ class Scheduler:
         if is_new:
             self._position[stage] = len(self._order)
             self._order.append(stage)
-        elif (
-            old_state == StageExecutionState.COMPLETED
-            and self._position[stage] < self._completed_prefix
-        ):
-            self._completed_prefix = self._position[stage]
+        if new_state == StageExecutionState.READY:
+            bisect.insort(self._ready, self._position[stage])
+        elif old_state == StageExecutionState.READY:
+            del self._ready[bisect.bisect_left(self._ready, self._position[stage])]
         return old_state, True
 
-    def unfinished_in_order(self) -> Iterator[str]:
-        """Each stage in ``_stage_states`` order from the first that is not COMPLETED, then each
-        stage the schedule adds while this iterates. Every stage before that place is COMPLETED,
-        so none of them can start: a pass over these finds the stages a pass over every stage
-        finds, in the same order, without reading the run's finished stages again."""
-        while (
-            self._completed_prefix < len(self._order)
-            and self._stage_states[self._order[self._completed_prefix]]
-            == StageExecutionState.COMPLETED
-        ):
-            self._completed_prefix += 1
-        position = self._completed_prefix
-        while position < len(self._order):
-            yield self._order[position]
-            position += 1
+    def ready_in_order(self) -> Iterator[str]:
+        """Each READY stage in ``_stage_states`` order, with each stage that becomes READY while
+        this iterates at a place after the last one given, a stage the schedule adds included.
+        Only a READY stage can start (``can_start``), so a pass over these starts the stages a
+        pass over every stage starts, in the same order, without reading the others."""
+        ready = self._ready
+        order = self._order
+        given = -1
+        while True:
+            index = bisect.bisect_right(ready, given)
+            if index == len(ready):
+                return
+            given = ready[index]
+            yield order[given]
 
     def can_start(self, stage: str) -> bool:
         """Return whether all scheduler-held resources are available for a ready stage."""

@@ -151,7 +151,9 @@ def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can com
         recorded_by = listing.RUN_CACHE_ROW_RECORDS
         if walked is None:
             committed = listing.output_listing_path(
-                lock.current_stages_dir(stages_dirs[directory.producer], directory.producer, view),
+                lock.current_stages_dir(
+                    stages_dirs[directory.producer], directory.producer, view, published
+                ),
                 directory,
             )
             recorded_by = listing.LOCK_OR_PVT_RECORDS

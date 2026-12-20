@@ -1030,6 +1030,98 @@ def test_a_removed_link_cannot_reach_a_restore_through_its_old_target(
     assert state_dir.exists(view, link / "a.txt") is False
 
 
+def _helper_q_layout(root: pathlib.Path, linked: bool) -> pathlib.Path:
+    """root/ext/T@x/f, a project file, and root/data/q: a user's symlink to ../ext
+    (``linked``), else a directory holding a T@x/f of its own. Returns root/data/q."""
+    (root / "ext" / "T@x").mkdir(parents=True)
+    (root / "ext" / "T@x" / "f").write_text("ext")
+    q = root / "data" / "q"
+    if linked:
+        q.parent.mkdir()
+        q.symlink_to("../ext")
+    else:
+        (q / "T@x").mkdir(parents=True)
+        (q / "T@x" / "f").write_text("q")
+    return q
+
+
+def _helper_q_listing(*relpaths: str) -> restore_record.Restored:
+    """The restore of a directory listing the files ``relpaths``."""
+    files = [
+        types.DirManifestEntry(relpath=relpath, hash="aaaaaaaaaaaaaaaa", size=1, isexec=False)
+        for relpath in relpaths
+    ]
+    return restore_record.Restored(
+        types.DirHash(hash="0011223344556677", size=len(files), nfiles=len(files)),
+        listing.DirListing(files=files, empty_dirs=[]),
+    )
+
+
+def _helper_restore_on_disk(path: pathlib.Path, entry: restore_record.Restored) -> None:
+    """What the run's restore of the directory ``entry`` leaves at ``path``: whatever stood there
+    replaced, a symlink by the directory, its target untouched."""
+    removal.clear_path(path)
+    assert entry.members is not None
+    for member in entry.members["files"]:
+        (path / member["relpath"]).parent.mkdir(parents=True, exist_ok=True)
+        (path / member["relpath"]).write_text("restored")
+
+
+def _helper_q_reads(view: state_dir.View, root: pathlib.Path) -> tuple[bool, ...]:
+    """Whether ext/T@x/f, data/q/T@x/f and data/q/keys/y stand, read through ``view``."""
+    return tuple(
+        view.lexists(root / relpath) for relpath in ("ext/T@x/f", "data/q/T@x/f", "data/q/keys/y")
+    )
+
+
+@pytest.mark.parametrize("linked", [True, False], ids=["over-a-link", "directory-control"])
+def test_a_removal_below_a_directory_restored_over_a_link_deletes_what_the_restore_wrote(
+    tmp_path: pathlib.Path, linked: bool
+) -> None:
+    """data/q, a user's symlink to ../ext (a directory in the control), is restored as a
+    directory holding T@x/f, then the run removes data/q/T@x: the restored T@x goes, and
+    ext/T@x/f, which no path through data/q reaches any more, stands. The view keys the removal
+    where its entry stands once the restore ran, as it resolves every read."""
+    q = _helper_q_layout(tmp_path, linked)
+    restored = _helper_q_listing("T@x/f", "keys/y")
+    view = workspace.Foreseen.empty()
+    view.restore(q, restored)
+    view.remove([q / "T@x"])
+    foreseen = _helper_q_reads(view, tmp_path)
+
+    _helper_restore_on_disk(q, restored)
+    removal.clear_path(q / "T@x")
+
+    assert foreseen == _helper_q_reads(workspace.DISK, tmp_path) == (True, False, True)
+
+
+@pytest.mark.parametrize(
+    ("linked", "expected"),
+    [
+        pytest.param(True, (False, False, True), id="through-a-link"),
+        pytest.param(False, (True, False, True), id="directory-control"),
+    ],
+)
+def test_a_restore_over_a_link_keeps_a_removal_made_through_that_link(
+    tmp_path: pathlib.Path, linked: bool, expected: tuple[bool, ...]
+) -> None:
+    """The run removes data/q/T@x, then restores data/q as a directory holding keys/y. Through
+    the user's link the removal deleted ext/T@x, which the restore, replacing the link and
+    nothing it names, leaves deleted; in the control it deleted data/q's own T@x, and ext/T@x/f
+    stands."""
+    q = _helper_q_layout(tmp_path, linked)
+    restored = _helper_q_listing("keys/y")
+    view = workspace.Foreseen.empty()
+    view.remove([q / "T@x"])
+    view.restore(q, restored)
+    foreseen = _helper_q_reads(view, tmp_path)
+
+    removal.clear_path(q / "T@x")
+    _helper_restore_on_disk(q, restored)
+
+    assert foreseen == _helper_q_reads(workspace.DISK, tmp_path) == expected
+
+
 def test_a_linked_restored_directory_reads_as_a_symlink_to_a_directory(
     tmp_path: pathlib.Path,
 ) -> None:

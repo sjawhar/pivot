@@ -2619,10 +2619,11 @@ def test_params_too_deep_to_serialize_are_refused_before_any_write(
 
 
 def test_a_restart_proof_is_cannot_run_and_refused_before_any_stage(
-    tmp_path: pathlib.Path,
-    seeds: _Seeds,
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path, seeds: _Seeds
 ) -> None:
+    """An older pivot rewrote test/grow's lock after this pivot wrote it, beside its restart
+    proof: the run refuses before any stage with a reason naming the lock, the proof and the
+    forced rerun, and every prediction gives the run's own reason."""
     root, _ = seeds.copy(tmp_path, "incremental", seeded=False, beside=True)
     _seed(root, "test/grow")
     path = root / ".pivot/stages/test/grow.lock"
@@ -2630,12 +2631,21 @@ def test_a_restart_proof_is_cannot_run_and_refused_before_any_stage(
     body.update(body.pop("records", {}))
     body["schema_version"] = 2
     path.write_text(yaml.safe_dump(body, sort_keys=False))
-    monkeypatch.chdir(root)
-    stage_lock = lock.StageLock("test/grow", pathlib.Path(".pivot/stages"))
-    reason = lock.restarted_reason(
-        stage_lock, [pathlib.Path(".pivot/stages/test/grow.incremental")]
-    )
     predicted = _prediction(root, refused=True)
+    ran = _cli(root, "repro", "--json")
+    assert ran.returncode == 1, ran.stdout + ran.stderr
+    (line,) = [
+        line.strip()
+        for line in (ran.stdout + ran.stderr).splitlines()
+        if line.strip().startswith("- test/grow: ")
+    ]
+    reason = line.removeprefix("- test/grow: ")
+    for named in (
+        ".pivot/stages/test/grow.lock",
+        ".pivot/stages/test/grow.incremental",
+        "pivot repro --force test/grow",
+    ):
+        assert named in reason, reason
     _assert_first_runs(predicted, "test/grow")
     for surface in ("status", "status_explain", "rpc", "api"):
         assert predicted[surface]["test/first"] == predicted["api"]["test/first"], surface
@@ -2761,13 +2771,27 @@ def test_status_remote_decides_on_the_remote_index_it_corrects(
 
 
 def test_a_chain_below_a_stage_that_runs_waits(tmp_path: pathlib.Path, seeds: _Seeds) -> None:
+    """test/a's params change, so it runs: every prediction of `pivot repro`, and of `pivot run`
+    naming every stage, names test/b waiting on test/a and test/c on test/b, and so does
+    `stage_decisions(single_stage=True)` with no target, which decides as that `pivot run`.
+    Each run agrees with its predictions."""
     root, _ = seeds.copy(tmp_path, "chain")
     _params(root, {"test/a": {"value": "new"}})
+    no_target = {
+        row["stage"]: _seen(row, row["waits_on"]) for row in _api_rows(root, run_mode=True)
+    }
+    every = ("test/a", "test/b", "test/c")
+    named = _prediction(root, targets=every, run_mode=True)
     predicted = _prediction(root)
-    for rows in predicted.values():
+    for rows in (*predicted.values(), *named.values(), no_target):
         assert rows["test/b"] == Seen("waits", None, ["test/a"])
         assert rows["test/c"] == Seen("waits", None, ["test/b"])
         assert rows["test/a"].outcome == "run"
+    assert all(rows == no_target for rows in named.values()), (no_target, dict(named))
+    with tempfile.TemporaryDirectory(dir=root.parent) as scratch:
+        copied = pathlib.Path(scratch) / "project"
+        shutil.copytree(root, copied, symlinks=True)
+        assert_agree(named, _run(copied, targets=every, run_mode=True))
     assert_agree(predicted, _run(root))
 
 

@@ -420,8 +420,9 @@ class WorkspaceStore:
         """
         if self._cache_dir is not None and ref.tag is not types.ArtifactTag.METRIC:
             target = self._write_target(ref, claims, written)
-            completed = False
-            try:
+            # A checkout can replace only part of an output before it fails. A removal's
+            # earlier note does not cover the links made after that removal.
+            with run_writes.noting():
                 cache.store_hashed_output(
                     path,
                     hashed,
@@ -433,16 +434,6 @@ class WorkspaceStore:
                         ownership.refuse_swap, self._project_root, target
                     ),
                 )
-                completed = True
-            finally:
-                # A checkout can replace only part of an output before it fails. A removal's
-                # earlier note does not cover the links made after that removal.
-                try:
-                    run_writes.disk_written()
-                except BaseException:
-                    # Keep the checkout's failure if an import finder also refuses invalidation.
-                    if completed:
-                        raise
         return hashed["record"] if "listing" in hashed else hashed
 
     def cached_listing(

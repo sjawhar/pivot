@@ -776,14 +776,14 @@ def _helper_pass(
 
 
 @pytest.mark.parametrize("seed", range(24))
-def test_a_pass_from_the_first_unfinished_stage_starts_what_a_pass_over_every_stage_starts(
+def test_a_pass_over_the_ready_stages_starts_what_a_pass_over_every_stage_starts(
     seed: int,
 ) -> None:
     """Two schedulers take the same random run, one pass after another: out-of-order
     completions, failures, a template ``t`` whose instances join the schedule in the middle of a
     pass, a completed stage that becomes ready again, a cancel in some runs, then a watch rerun
-    of part of the pipeline. Each pass over ``unfinished_in_order`` starts the stages, in the
-    order, that a pass over every stage of the schedule starts."""
+    of part of the pipeline. Each pass over ``ready_in_order`` starts the stages, in the order,
+    that a pass over every stage of the schedule starts."""
     rng = random.Random(seed)
     order = [f"s{i}" for i in range(12)]
     edges = [
@@ -814,7 +814,7 @@ def test_a_pass_from_the_first_unfinished_stage_starts_what_a_pass_over_every_st
         running = list[str]()
         reopened = False
         for step in range(200):
-            started = _helper_pass(first, first.unfinished_in_order(), expand)
+            started = _helper_pass(first, first.ready_in_order(), expand)
             assert started == _helper_pass(every, _helper_every_stage_as_added(every), expand), (
                 seed,
                 step,
@@ -847,3 +847,26 @@ def test_a_pass_from_the_first_unfinished_stage_starts_what_a_pass_over_every_st
 
     run([*order[:4], "t", *order[4:]])
     run(order[::2])
+
+
+def test_ready_in_order_gives_only_ready_stages_and_those_ready_later_in_the_order() -> None:
+    """With stages running, finished out of order, pending and ready: only the ready ones, in
+    schedule order. A stage made ready behind the last one given is left to the next pass; one
+    made ready, or added, after it is given in its place."""
+    scheduler = _helper_init_scheduler(
+        execution_order=["a", "b", "c", "d", "e", "f"],
+        edges=[("a", "f")],
+    )
+    scheduler.set_state("b", StageExecutionState.RUNNING)
+    scheduler.set_state("c", StageExecutionState.COMPLETED)
+    given = list[str]()
+    for name in scheduler.ready_in_order():
+        given.append(name)
+        if name == "d":
+            scheduler.set_state("b", StageExecutionState.READY)
+            scheduler.set_state("e", StageExecutionState.PREPARING)
+            scheduler.set_state("f", StageExecutionState.READY)
+            scheduler.set_state("g", StageExecutionState.READY)
+
+    assert given == ["a", "d", "f", "g"]
+    assert list(scheduler.ready_in_order()) == ["a", "b", "d", "f", "g"]

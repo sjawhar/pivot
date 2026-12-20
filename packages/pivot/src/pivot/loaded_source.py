@@ -84,8 +84,10 @@ from pivot import (
     fingerprint,
     gc_guard,
     import_origin,
+    path_walk,
     restored_archive,
     restored_load,
+    restored_records,
     skip,
     source_compilation,
     source_provenance,
@@ -312,6 +314,34 @@ _held: Mapping[str, types.ModuleType] = {}
 # Whether this process was forked without exec from one that imported this module: it holds
 # modules its parent loaded before this process started (`_note_fork`).
 _forked = False
+
+
+@dataclasses.dataclass(slots=True)
+class Confirmations:
+    """Whether a worker-import check inside `confirmations` took a confirming interpreter's
+    report (`_confirm`), kept or new."""
+
+    reached: bool = False
+
+
+_confirmations: contextvars.ContextVar[Confirmations | None] = contextvars.ContextVar(
+    "loaded_source_confirmations", default=None
+)
+
+
+@contextlib.contextmanager
+def confirmations() -> Iterator[Confirmations]:
+    """Note whether a worker-import check inside the block took a confirming interpreter's
+    report. That interpreter's own code can read any file, which nothing records, so a
+    fingerprint whose check took one holds only at the generation of the run's writes read
+    before it was computed (`registry.StageRegistry.ensure_fingerprint`)."""
+    noted = Confirmations()
+    token = _confirmations.set(noted)
+    try:
+        yield noted
+    finally:
+        _confirmations.reset(token)
+
 
 # Manifest key kinds whose entry hashes code or a value of a user module. `ext:` records a
 # function by name only (its body is not hashed), and `module:` only marks an import as covered.
@@ -1435,24 +1465,34 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
     interpreter is given every change the run's earlier writes make, as they leave each path
     (`view_finder.overlay_records`, run by `restored_load`): it imports each package as a worker
     does after those writes, its `__init__` run from the restored bytes where they change it, and
-    `pkgutil.extend_path` reading the directories and `.pkg` files as they leave them. The
-    confirming interpreter's executed-parent answer decides; a spec-list lookup in this process
-    cannot override it. A worker's startup imports still win over every later path lookup.
-    The filesystem facts the shared overlay actually consults during parent lookups
-    and the confirming imports are recorded as fingerprint evidence (`fingerprint.record_import_answer`)
-    and kept with each confirmation. A cached fingerprint is therefore made again once a write
-    changes a consulted entry or byte read, including the empty-overlay disk case. A cached
-    confirmation is made again after any write of the run: the files that interpreter's own
-    code reads at import (an `__init__` that opens a data file) are not recorded. A held
-    namespace package whose portions those writes touch has the portions the run computes again
-    after them (`view_finder.held_origin`).
+    `pkgutil.extend_path` reading the directories and `.pkg` files as they leave them. A file
+    that code reads itself, outside the import system (an `__init__` that opens a data file), a
+    prediction's interpreter reads as the disk stands before the run: an accepted exception
+    (`docs/concepts/caching.md`, "The skip decision"). The confirming interpreter's
+    executed-parent answer decides; a spec-list lookup in this process cannot override it. A
+    worker's startup imports still win over every later path lookup. The filesystem facts the
+    shared overlay actually consults during parent lookups and the confirming imports are
+    recorded as fingerprint evidence (`fingerprint.record_import_answer`) and kept with each
+    confirmation, so a cached fingerprint is made again once a write changes a consulted entry
+    or byte read, including the empty-overlay disk case. The files that interpreter's own code
+    reads are not recorded, so neither a kept confirmation nor a cached fingerprint whose check
+    took one (`confirmations`) is reused after a write of the run. A held namespace package
+    whose portions those writes touch has the portions the run computes again after them
+    (`view_finder.held_origin`).
     """
     held_modules = _held
     by_value = cloudpickle.list_registry_pickle_by_value()
     foresee = fingerprint.scope_foresee()
     suspects = dict[str, import_origin.Origin]()
     for name in sorted(fingerprint.by_name_modules(manifest, outputs)):
-        held = _suspect_origin(name, held_modules, by_value, worker_origin, foresee)
+        held = _suspect_origin(
+            name,
+            held_modules,
+            by_value,
+            worker_origin,
+            foresee,
+            observe=fingerprint.record_import_answer,
+        )
         if held is not None:
             suspects[name] = held
     if not suspects:
@@ -1500,10 +1540,12 @@ def _suspect_origin(
     by_value: set[str],
     origin_of: Callable[[str], import_origin.Origin | None],
     foresee: lock.ForeseenStores | None,
+    *,
+    observe: Callable[[str, str, object], None] | None = None,
 ) -> import_origin.Origin | None:
-    """The held module's origin through `foresee` (`view_finder.held_origin`), when `origin_of`
-    places the module a worker imports elsewhere; None when the module is not compared, or a
-    worker would import the same one."""
+    """The held module's origin through `foresee` (`view_finder.held_origin`), each filesystem
+    fact its lookup reads given to `observe`, when `origin_of` places the module a worker imports
+    elsewhere; None when the module is not compared, or a worker would import the same one."""
     module = sys.modules.get(name)
     if (
         name == "__main__"
@@ -1512,7 +1554,6 @@ def _suspect_origin(
         or pickled_by_value(name, by_value)
     ):
         return None
-    observe = fingerprint.record_import_answer if foresee is fingerprint.scope_foresee() else None
     held = view_finder.held_origin(module, foresee, observe=observe)
     return None if origin_of(name) in (None, held) else held
 
@@ -1616,9 +1657,9 @@ def find_worker_spec(
 # A new interpreter started as a loky worker starts (`python -m loky.backend.popen_loky_posix`,
 # with this process's environment and working directory): it imports what that module imports
 # before `prepare()` gives it the worker's `sys.path`, then reports from `import_origin`. The
-# shared filesystem and archive readers are loaded by file before the report's startup snapshot,
-# so neither imports pivot. The report goes to its own file descriptor in `sys.argv[2]`, since
-# startup code may write to stdout.
+# shared lookup, its record codec, path walk and archive reader are loaded by file before the
+# report's startup snapshot, so none imports pivot. The report goes to its own file descriptor in
+# `sys.argv[2]`, since startup code may write to stdout.
 _CONFIRM_PROGRAM = """\
 import sys
 import argparse, loky.backend.popen_loky_posix
@@ -1632,8 +1673,10 @@ def loaded(name, path):
 
 origins = loaded("_pivot_import_origin", sys.argv[1])
 restored = loaded("_pivot_restored_load", sys.argv[3])
-archive = loaded("_pivot_restored_archive", sys.argv[4])
-origins.report_worker_origins(int(sys.argv[2]), restored, archive)
+records = loaded("_pivot_restored_records", sys.argv[4])
+walk = loaded("_pivot_path_walk", sys.argv[5])
+archive = loaded("_pivot_restored_archive", sys.argv[6])
+origins.report_worker_origins(int(sys.argv[2]), restored, records, walk, archive)
 """
 _CONFIRM_TIMEOUT_S = 120
 
@@ -1647,7 +1690,9 @@ def _confirm(
     made at: a write can change a file the interpreter's own code read, which nothing records.
     A prediction makes no write; the changes its view gives the interpreter (`changed`) choose
     its report. Those answers also become fingerprint evidence, on a cache hit and miss alike,
-    including when `changed` is empty."""
+    including when `changed` is empty. The enclosing `confirmations` notes the call."""
+    if (noted := _confirmations.get()) is not None:
+        noted.reached = True
     path = worker_path()
     cwd = os.getcwd()
     # Read before the interpreter starts: a write made while it runs ends the report's reuse.
@@ -1670,7 +1715,7 @@ def _confirm(
             missing.append(name)
     if not missing:
         return reports, None
-    payload = "\0".join([str(len(missing)), *missing, *restored_load.fields(changed), *path])
+    payload = "\0".join([str(len(missing)), *missing, *restored_records.fields(changed), *path])
     with tempfile.TemporaryFile() as report:
         try:
             proc = subprocess.run(
@@ -1681,6 +1726,8 @@ def _confirm(
                     import_origin.__file__,
                     str(report.fileno()),
                     restored_load.__file__,
+                    restored_records.__file__,
+                    path_walk.__file__,
                     restored_archive.__file__,
                 ],
                 input=os.fsencode(payload),
@@ -1692,21 +1739,28 @@ def _confirm(
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             return {}, f"{type(exc).__name__}: {exc}"
-        if proc.returncode != 0:
-            lines = proc.stderr.decode(errors="replace").strip().splitlines()
-            reason = next(
-                (line for line in lines if line.startswith("Pivot prediction platform limit:")),
-                lines[-1] if lines else "no output",
-            )
-            return {}, f"exit {proc.returncode}: {reason}"
         report.seek(0)
         text = report.read()
     try:
-        envelope = cast("dict[str, Any]", ast.literal_eval(text.decode()))
+        parsed = cast("object", ast.literal_eval(text.decode()))
+    except (ValueError, SyntaxError, UnicodeDecodeError) as exc:
+        parsed = exc
+    envelope = cast("dict[str, Any]", parsed) if isinstance(parsed, dict) else None
+    # A limit the interpreter met is named whether or not it exited cleanly: its per-name
+    # handler reports the import the limit failed as an unknown origin.
+    limit = restored_load.named_limit(envelope, proc.stderr)
+    if limit is not None:
+        return {}, limit
+    if proc.returncode != 0:
+        lines = proc.stderr.decode(errors="replace").strip().splitlines()
+        return {}, f"exit {proc.returncode}: {lines[-1] if lines else 'no output'}"
+    if envelope is None:
+        return {}, f"unreadable report: {parsed}"
+    try:
         reported = cast("dict[str, tuple[import_origin.Origin | None, bool]]", envelope["origins"])
         observed = cast("tuple[tuple[str, str, object], ...]", envelope["observed"])
         conflicts = cast("tuple[tuple[str, str], ...]", envelope["conflicts"])
-    except (ValueError, SyntaxError, UnicodeDecodeError, KeyError, TypeError) as exc:
+    except KeyError as exc:
         return {}, f"unreadable report: {exc}"
     for op, found, answer in observed:
         fingerprint.record_import_answer(op, found, answer)

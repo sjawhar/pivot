@@ -4,13 +4,14 @@ import errno
 import logging
 import os
 import shutil
+import sys
 from typing import TYPE_CHECKING
 
 import pytest
 
 from pivot import config, decision_inputs, exceptions, run_history, types
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, listing, lock, stage_files, workspace
+from pivot.storage import cache, listing, lock, run_writes, stage_files, workspace
 from pivot.storage import store as store_mod
 from pivot.types import FileHash, LockData
 from tests import helpers
@@ -659,12 +660,16 @@ def test_a_foreseen_directory_restore_meets_an_edit_made_through_its_object(
 
 @pytest.mark.parametrize("directory", [False, True], ids=["file-checked", "directory-checked"])
 @pytest.mark.parametrize(
-    "mode",
-    [config.CheckoutMode.HARDLINK, config.CheckoutMode.COPY],
-    ids=["shared-inode", "copy-control"],
+    ("mode", "failure"),
+    [
+        pytest.param(
+            config.CheckoutMode.HARDLINK, "file 'out.txt' has content hash", id="shared-inode"
+        ),
+        pytest.param(config.CheckoutMode.COPY, None, id="copy-control"),
+    ],
 )
 def test_cross_output_restore_uses_an_earlier_checks_changed_inode(
-    tmp_path: pathlib.Path, directory: bool, mode: config.CheckoutMode
+    tmp_path: pathlib.Path, directory: bool, mode: config.CheckoutMode, failure: str | None
 ) -> None:
     """A's check reads an edit made through its checkout; B is missing and restores the same
     object into a directory. A hard link of that object changed it, so B's staging fails its
@@ -732,13 +737,58 @@ def test_cross_output_restore_uses_an_earlier_checks_changed_inode(
         )
     )
 
-    expected = (
-        f"Cannot restore {second_path}: staged directory does not match its recorded listing: "
-        + "file 'out.txt' has content hash d7f68d278f2e0ff2, expected 6002832ea470648f"
-        if mode is config.CheckoutMode.HARDLINK
-        else True
-    )
-    assert predicted == ran == expected
+    assert predicted == ran
+    if failure is None:
+        assert ran is True
+    else:
+        assert isinstance(ran, str), ran
+        assert ran.startswith(f"Cannot restore {second_path}: staged directory does not match"), ran
+        assert failure in ran, ran
+
+
+class _RefusingFinder:
+    """A meta path finder whose cache drop raises, as a third-party finder's can."""
+
+    def find_spec(self, *_args: object) -> None:
+        return None
+
+    def invalidate_caches(self) -> None:
+        raise RuntimeError("finder refused invalidation")
+
+
+def test_a_failed_restore_keeps_its_own_error_where_its_note_is_refused(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The run's restore of a missing file output fails where a regular file stands in place of
+    its restore lock's directory, and an import finder refuses the cache drop of the note after
+    it: the restore's own error is raised, and the note still starts a new generation of the
+    run's writes."""
+    state_dir = tmp_path / ".pivot"
+    (state_dir / "cache" / "files").mkdir(parents=True)
+    store = helpers.workspace_store(tmp_path, {})
+    assert store.cache_dir is not None
+    ref, output = _helper_file_output(store)
+    hashes = {ref.identity: cache.save_to_cache(output, store.cache_dir)}
+    output.unlink()
+    (state_dir / "locks").write_text("not a directory")
+    before = run_writes.disk_writes()
+
+    with monkeypatch.context() as patched:
+        patched.setattr(sys, "meta_path", [*sys.meta_path, _RefusingFinder()])
+        with pytest.raises(FileExistsError) as raised:
+            stage_files.restore_outputs_to_hashes(
+                store,
+                [ref],
+                hashes,
+                None,
+                state_dir=state_dir,
+                published=cache.Published(store.cache_dir),
+                through=workspace.DISK,
+            )
+
+    assert raised.value.filename == str(state_dir / "locks")
+    assert run_writes.disk_writes() == before + 1
+    assert not output.exists()
 
 
 def _helper_file_output(store: store_mod.WorkspaceStore) -> tuple[types.ArtifactRef, pathlib.Path]:

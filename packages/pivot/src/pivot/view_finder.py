@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import ast
 import contextlib
+import errno
 import importlib.machinery
 import os
 import pathlib
@@ -13,28 +13,31 @@ import tempfile
 import zipimport
 from typing import TYPE_CHECKING, NamedTuple, cast
 
-from pivot import import_origin, restored_archive, restored_load
+from pivot import (
+    config,
+    import_origin,
+    path_walk,
+    restored_archive,
+    restored_load,
+    restored_records,
+)
 from pivot import state_dir as state_dir_mod
-from pivot.storage import lock, restore_record, workspace
+from pivot.storage import cache, lock, restore_record, workspace
 
 if TYPE_CHECKING:
     import types
     from collections.abc import Callable, Iterator, Sequence
 
-    from pivot.storage import cache
-
     Observer = Callable[[str, str, object], None]
 
 
 class ViewBackend:
-    """Component facts and bytes from the parent's view, for the shared Overlay algorithm."""
+    """Component facts and bytes from the parent's view, for the shared Overlay algorithm
+    (`restored_load.Backend`)."""
 
     def __init__(self, foresee: lock.ForeseenStores | None) -> None:
         self.foresee: lock.ForeseenStores | None = foresee
         self.view: state_dir_mod.View = lock.view_of(foresee)
-
-    def __bool__(self) -> bool:
-        return self.foresee is not None
 
     def entry(self, path: str) -> tuple[int | None, bool, bool]:
         candidate = pathlib.Path(path)
@@ -59,15 +62,10 @@ class ViewBackend:
     def listdir(self, path: str) -> list[str]:
         return restore_record.listed_names(pathlib.Path(path), self.view)
 
-    def payload(self, path: str) -> str | None:
-        if self.foresee is None:
-            return None
+    def digest(self, path: str) -> str | None:
         restored = self.view.restored(pathlib.Path(path))
-        return (
-            None
-            if restored is None
-            else restored_load.payload(restored_bytes(restored, self.foresee.published))
-        )
+        record = None if restored is None else restored.file()
+        return None if record is None else record["hash"]
 
     def read_bytes(self, path: str) -> bytes:
         if self.foresee is not None:
@@ -75,9 +73,13 @@ class ViewBackend:
             if restored is not None:
                 record = restored.file()
                 if record is None:
-                    raise IsADirectoryError(path)
+                    raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
                 return self.foresee.published.file_bytes(record["hash"])
         return pathlib.Path(path).read_bytes()
+
+    def extension(self, path: str) -> str | None:
+        """None: the parent's lookup runs no module it finds, so it makes no copy to run one."""
+        del path
 
 
 def overlay(
@@ -88,70 +90,11 @@ def overlay(
     relative entry's finder this process holds searches the directory it was made in."""
     return restored_load.Overlay(
         ViewBackend(foresee),
-        observe,
-        archive_spec=restored_archive.spec,
-        importer=_worker_entry_finder,
+        path_walk.resolve_path,
+        restored_archive,
+        observe=observe,
+        importer=import_origin.entry_finder,
     )
-
-
-def _worker_entry_finder(entry: str) -> object:
-    return import_origin.entry_finder(entry)[0]
-
-
-def entry_answer(path: str, foresee: lock.ForeseenStores | None) -> object:
-    """The no-follow mode actually consulted by the shared resolver."""
-    return _import_answer(path, foresee, "entry")
-
-
-def link_answer(path: str, foresee: lock.ForeseenStores | None) -> object:
-    """The link target actually consulted by the shared resolver."""
-    return _import_answer(path, foresee, "link")
-
-
-def search_answer(path: str, foresee: lock.ForeseenStores | None) -> object:
-    """The search permission actually consulted before dot or dot-dot."""
-    return _import_answer(path, foresee, "search")
-
-
-def listing_answer(path: str, foresee: lock.ForeseenStores | None) -> object:
-    """The directory listing actually consulted by an import."""
-    return _import_answer(path, foresee, "listing")
-
-
-def _import_answer(path: str, foresee: lock.ForeseenStores | None, op: str) -> object:
-    backend = ViewBackend(foresee)
-    try:
-        if op == "entry":
-            return backend.entry(path)[0]
-        if op == "link":
-            return backend.link(path)
-        if op == "search":
-            return backend.searchable(path)[0]
-        return tuple(sorted(backend.listdir(path)))
-    except OSError as error:
-        return "error", type(error).__name__, error.errno
-
-
-def archive_answer(op: str, key: str, foresee: lock.ForeseenStores | None) -> object:
-    """What a native zip archive read gives now: the directory zipimport lists for the archive
-    named as `key` names it, or the bytes of the member at the stored directory entry `key`
-    holds, read from the archive's current bytes. The entry is kept, not looked up again, as
-    zipimport reads a member through the directory it cached."""
-    archive, argument = cast("tuple[str, object]", ast.literal_eval(key))
-    reads = overlay(foresee)
-    if op == "archive-directory":
-        try:
-            data = reads.read_bytes(archive)
-        except OSError:
-            # zipimport lists no members of an archive it cannot open.
-            return ()
-        return restored_archive.directory(data, cast("str", argument))
-    try:
-        return restored_archive.member(
-            reads.read_bytes(archive), cast("restored_archive.TocEntry", argument)
-        )
-    except Exception as error:  # noqa: BLE001 - zipimport's own failure is the answer
-        return "error", type(error).__name__, getattr(error, "errno", None)
 
 
 def find_spec(
@@ -206,20 +149,19 @@ def namespace_spec(
     *,
     observe: Observer | None = None,
 ) -> importlib.machinery.ModuleSpec:
+    """The spec of the held namespace package `name` once the run's earlier writes ran, its
+    portions computed again in its parent's search locations `parent` (None: `sys.path`), as
+    its `_NamespacePath` computes them: the portions found, else, where nothing or a regular
+    package is found, the portions it holds."""
     namespace = importlib.machinery.ModuleSpec(name, None, is_package=True)
-    namespace.submodule_search_locations = []
-    for stores in (foresee, None):
-        found = path_spec(name, parent, stores, observe=observe if stores is foresee else None)
-        if found is not None and found.loader is None and found.submodule_search_locations:
-            namespace.submodule_search_locations = list(found.submodule_search_locations)
-            break
-        if found is not None and found.loader is not None:
-            # _NamespacePath retains its stored portions when a regular package appears.
-            held_path = getattr(sys.modules.get(name), "__path__", None)
-            namespace.submodule_search_locations = list(
-                cast("Sequence[str]", getattr(held_path, "_path", ()))
-            )
-            break
+    found = path_spec(name, parent, foresee, observe=observe)
+    if found is not None and found.loader is None and found.submodule_search_locations:
+        namespace.submodule_search_locations = list(found.submodule_search_locations)
+        return namespace
+    held_path = getattr(sys.modules.get(name), "__path__", None)
+    namespace.submodule_search_locations = list(
+        cast("Sequence[str]", getattr(held_path, "_path", ()))
+    )
     return namespace
 
 
@@ -255,23 +197,6 @@ def _search_locations(
     )
 
 
-def view_bytes(path: pathlib.Path, foresee: lock.ForeseenStores | None) -> bytes | None:
-    try:
-        return overlay(foresee).read_bytes(str(path))
-    except OSError:
-        return None
-
-
-def restored_bytes(restored: restore_record.RestoredAt, published: cache.Published) -> bytes | None:
-    record = restored.file()
-    if record is None:
-        return None
-    try:
-        return published.file_bytes(record["hash"])
-    except OSError:
-        return None
-
-
 @contextlib.contextmanager
 def _zip_directories_kept() -> Iterator[None]:
     held = cast("dict[str, object]", vars(zipimport)["_zip_directory_cache"])
@@ -291,12 +216,15 @@ class OverlayRecords(NamedTuple):
 def overlay_records(
     foresee: lock.ForeseenStores | None, scratch: contextlib.ExitStack
 ) -> OverlayRecords:
-    """Final view records only, including checkout links and cache-target projections."""
+    """Final view records only, including checkout links and cache-target projections. A
+    restored file's record names its object's digest; its bytes a child reads where an import
+    reads them (`_payload`)."""
     if foresee is None:
         return OverlayRecords({}, ())
     view = foresee.view
-    records = {str(path): restored_load.record(0) for path in view.changed_entries().removed}
+    records = {str(path): restored_records.record(0) for path in view.removed_entries()}
     extensions = _Extensions(scratch)
+    readable = _ImportReads()
     for root, restored, alias in sorted(
         view.restore_records(), key=lambda item: len(item[0].parts), reverse=True
     ):
@@ -333,21 +261,86 @@ def overlay_records(
                 continue
             checkout = None if alias else at.entry.checkout(at.relpath)
             file = at.file()
-            if checkout is not None and checkout.mode.value == "symlink":
+            if checkout is not None and checkout.mode is config.CheckoutMode.SYMLINK:
                 mode, link, payload = stat.S_IFLNK | 0o777, str(checkout.target), ""
             elif file is None:
                 mode, link, payload = stat.S_IFDIR | 0o755, "", ""
             else:
                 mode = stat.S_IFREG | (0o555 if file["isexec"] else 0o444)
-                if checkout is not None and checkout.mode.value == "copy":
+                if checkout is not None and checkout.mode is config.CheckoutMode.COPY:
                     mode |= 0o200
                 link = ""
-                held = restored_bytes(at, foresee.published)
-                payload = restored_load.payload(held)
-                if held is not None and key.endswith(tuple(importlib.machinery.EXTENSION_SUFFIXES)):
-                    payload = restored_load.extension_payload(extensions.place(path.name, held))
-            records[key] = restored_load.record(mode, payload, link, alias)
+                payload = _payload(path, file["hash"], foresee.published, extensions, readable)
+            records[key] = restored_records.record(mode, payload, link, alias)
     return OverlayRecords(records, tuple(extensions.fds))
+
+
+def _payload(
+    path: pathlib.Path,
+    digest: str,
+    published: cache.Published,
+    extensions: _Extensions,
+    readable: _ImportReads,
+) -> str:
+    """The payload of the file of object `digest` a restore leaves at `path`: an extension
+    module's private copy; else the cache's file of the object, which a child reads only where
+    an import reads it; else, where only a download publishes the object or a lock read stores
+    it, its bytes, for a file a child's imports can read (`_ImportReads`); else its digest alone,
+    which is all a child records of it."""
+    if path.name.endswith(tuple(importlib.machinery.EXTENSION_SUFFIXES)):
+        data = _object_bytes(published, digest)
+        if data is None:
+            return restored_records.digest_payload(digest)
+        return restored_records.extension_payload(digest, extensions.place(path.name, data))
+    location = _object_file(published, digest)
+    if location is not None:
+        return restored_records.file_payload(digest, str(location))
+    data = _object_bytes(published, digest) if readable(path) else None
+    if data is None:
+        return restored_records.digest_payload(digest)
+    return restored_records.bytes_payload(digest, data)
+
+
+def _object_file(published: cache.Published, digest: str) -> pathlib.Path | None:
+    """The cache's own file of object `digest`, the one a read of a file a restore checks out of
+    the cache reads (`cache.Published.file_bytes`); None where the cache lacks it, or a lock read
+    stores it."""
+    if published.cache_dir is None or digest in published.listings:
+        return None
+    return cache.resolve_cache_object_path(published.cache_dir, digest)
+
+
+def _object_bytes(published: cache.Published, digest: str) -> bytes | None:
+    """The bytes of object `digest` once the run's downloads ran; None where none gives them."""
+    try:
+        return published.file_bytes(digest)
+    except OSError:
+        return None
+
+
+class _ImportReads:
+    """Whether a child's imports can read the bytes of a file: a module, bytecode, extension or
+    `.pkg` file by its suffix in a loader table a path hook gives a filesystem finder, or a file
+    at or above a search path entry, which zipimport reads as an archive."""
+
+    def __init__(self) -> None:
+        tables = (restored_load.path_hook_loaders(hook) for hook in sys.path_hooks)
+        self.suffixes: tuple[str, ...] = (
+            ".pkg",
+            *importlib.machinery.all_suffixes(),
+            *(suffix for table in tables if table is not None for suffix, _loader in table),
+        )
+        # Typed `list[str]`, but a program can put any object in `sys.path`.
+        entries = cast("list[object]", sys.path)
+        self.entries: tuple[str, ...] = tuple(
+            os.path.abspath(entry) for entry in entries if isinstance(entry, str)
+        )
+
+    def __call__(self, path: pathlib.Path) -> bool:
+        text = str(path)
+        return text.endswith(self.suffixes) or any(
+            entry == text or entry.startswith(text + "/") for entry in self.entries
+        )
 
 
 class _Extensions:

@@ -177,8 +177,11 @@ def stage_decisions(
 
     ``single_stage`` predicts ``pivot run <targets>`` from workspace input bytes, in the run's
     order (each target after the targets it reads from, else as given), waiting only on a
-    selected target. With ``targets=None`` it decides every stage alone, as commit does. It
-    reads no remote row. Otherwise ``remote_run_cache=None`` reads ``remote.run_cache``.
+    selected target. With ``targets=None`` it decides as ``pivot run`` with every stage named:
+    every stage is selected, so a stage that reads a stage that runs waits on it, and a later
+    stage reads what an earlier one's restore leaves. ``pivot commit`` is the caller that decides
+    each stage alone from the workspace bytes. Single-stage mode reads no remote row. Otherwise
+    ``remote_run_cache=None`` reads ``remote.run_cache``.
 
     The project is the one at the pipeline's own root. Raises ``PipelineConfigError`` where the
     run refuses the pipeline: a pipeline it includes sets a ``root=`` other than that project's,

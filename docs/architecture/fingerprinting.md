@@ -442,8 +442,10 @@ pipeline again; this API never reloads it. A state-directory move since load
 also refuses the call.
 
 `single_stage=True` predicts `pivot run` from workspace input bytes. Selected
-targets wait only on an earlier selected target; with `targets=None`, each
-stage is decided alone. It never reads remote rows, and combining it with
+targets wait only on an earlier selected target; with `targets=None`, it
+decides as `pivot run` with every stage named, so a reader of a stage that runs
+waits on it, and later stages read what earlier restores leave. It never reads
+remote rows, and combining it with
 `remote_run_cache=True` raises `ValueError`. Otherwise `remote_run_cache=None`
 uses `remote.run_cache`; false disables only remote rows, never local rows.
 Unknown targets raise `StageNotFoundError`, mapped targets refuse single-stage
@@ -944,9 +946,10 @@ in a worker, whatever the run's writes leave on its `sys.path`. A file that code
 itself, outside the import system, it reads from the disk: through a prediction's view, as the
 disk stands before the run (an accepted case of
 [the skip decision](../concepts/caching.md#the-skip-decision)).
-The first such interpreter of a session, for one
-`sys.path` and working directory, also confirms every other held module the prediction places
-elsewhere (`loaded_source._held_suspects`), so one interpreter serves every stage of the session.
+The first such interpreter for one `sys.path`, working directory and set of changes also
+confirms every other held module the prediction places elsewhere (`loaded_source._held_suspects`),
+so a prediction starts one interpreter for each distinct set of changes its view gives the stages
+it checks, and a run one for each stage check that follows a write of its own.
 The check refuses the stage only when that interpreter also places the module elsewhere, naming
 both origins, with the stage's other refusals (`fingerprint.refuse`); the remedy is renaming one
 of the modules, or a new process when the program imported its own module of that name. When the
@@ -956,8 +959,11 @@ changes it, and kept with the stage's fingerprint as a workspace read; a confirm
 `sys.path`, working directory, the prediction on the disk and the changes a prediction's view
 gives it, and only until the run's next write (`run_writes.disk_writes`): the files that
 interpreter's own code reads at import (an `__init__` that opens a data file) are not recorded,
-and any write of the run can change one. A prediction makes no write, so its confirmations are
-kept for the session. A module
+and any write of the run can change one. A stage fingerprint whose check took such a
+confirmation is reused only at the write generation it was computed at
+(`RegistryStageInfo.confirmed_at`), so a run that wrote since checks it again, also in a session
+whose snapshot or explain computed it first. A prediction makes no write, so its confirmations
+are kept for the session. A module
 nothing would find, or whose finder raised, is left alone: the worker's import fails loudly. A
 submodule of a namespace package is predicted in the package's portions, those each entry's
 finder of its parent's directories reports for it (a directory, a directory inside a zip archive,
@@ -971,10 +977,10 @@ three by-name modules per
 stage, `pivot status` took 3.0% longer (95% interval 2.5% to 3.6%) and an all-cached `pivot repro`
 1.7% longer than on main; on `fan-1000` (1,000 stages, each reading one library module, `zlib`),
 `pivot status` took 2.3% longer (95% interval 1.6% to 2.7%; 10 paired runs against main
-64c5db6c). An interpreter start, only when a held module is suspect, comes once per session in a
-prediction and once per stage check that follows a write in a run. In the worst case, 20 stages
-that each cover such a module and restore their output, a run started 9 to 18 interpreters
-instead of 2 and took 4.34 s instead of 2.50 s (median of nine runs in a gVisor Job); a program
+64c5db6c). An interpreter starts only when a held module is suspect: in a prediction once for
+each distinct set of changes, in a run once for each stage check that follows a write. In the
+worst case measured, 20 stages that each cover such a module and restore their output, a run
+started 9 to 18 interpreters and took 4.34 s (median of nine runs in a gVisor Job); a program
 that holds no suspect module starts none. The count varies with the schedule: stages with no order
 between them settle on several threads at once, each checking its stage before it restores, so
 how many checks come after another stage's restore ended differs from run to run. A stage's
@@ -1011,12 +1017,14 @@ on the disk in code of its own is asked as the disk stands before the run, and a
 a prediction's child interpreter runs reads itself, outside the import system, is read as the
 disk stands. Each such read is kept with its answer in the fingerprint's evidence
 (`SourceEvidence.located`). The registry's memo is reused only where each
-recorded read answers again on the disk (`SourceEvidence.reusable`), so a session's run after its
-own writes does not take a fingerprint its prediction computed before them; a prediction takes
-the memo only where each read answers the same through its view, and computes the fingerprint
-through the view otherwise (`registry.fingerprint_through`). A value computed through a
-prediction's view never reaches the run or another stage's computation: such a stage scope has a
-pass memo of its own, the manifest cache queues no row from it, the function-hash cache neither
+recorded read answers again on the disk (`SourceEvidence.reusable`), and one whose check took a
+worker-import confirmation only at the write generation it was computed at, so a session's run
+after its own writes does not take a fingerprint its prediction computed before them; a
+prediction takes the memo only where each read answers the same through its view, and computes
+the fingerprint through the view otherwise (`registry.fingerprint_through`). A value computed
+through a prediction's view never reaches the run or another stage's computation: such a stage
+scope has a pass memo of its own, the manifest cache queues no row from it, the function-hash
+cache neither
 reads nor queues an AST-hash row, the memory caches of function hashes and of user-code verdicts
 (`_hash_function_ast_cache`, `_is_user_code_cache`) neither keep nor give a value there (on
 the disk each entry keeps the reads it rests on, which a hit asks as the attempt asks its own
@@ -1054,10 +1062,14 @@ of its outputs, `storage.stage_files.restore_outputs_to_hashes`; a removal,
 result reaches the coordinator (`engine.Engine._collect`), it drops the import system's caches
 (`importlib.invalidate_caches`, `storage.run_writes.disk_written`, one note at a time, as the
 checkout restores note from many threads), so its next lookup finds a module the write left as a
-new process does, and starts a new generation of disk reads: an entry of its pass memo made
-before the write (a path's resolution, a worker's lookup, a source file's digest, a memoized value
-with the reads its computation made) is taken only where each of those reads answers as it did
-(`fingerprint._memo_hit`), and is made again otherwise. An output checkout's removal note
+new process does, and starts a new generation of disk reads, also where a finder refuses the
+drop: the generation moves after the drop, so no read takes the new generation through caches
+not yet dropped. Each such site notes its writes whatever they raise (`run_writes.noting`), and
+keeps the write's own error, a refused note raised only after a write that succeeded. An entry of
+its pass memo made before the write (a path's resolution, a worker's lookup, a source file's
+digest, a memoized value with the reads its computation made) is taken only where each of those
+reads answers as it did (`fingerprint._memo_hit`), and is made again otherwise. An output
+checkout's removal note
 precedes its new links, so the checkout notes again once those links stand. A worker can leave
 partial outputs even when it fails, so every worker completion starts a generation before
 dependents are released.
@@ -1097,17 +1109,22 @@ Limits of the comparison:
   `restored_archive.directory` and `restored_archive.member`. The parent hashes the exact
   returned bytes, including initializers, bytecode, archive members and `.pkg` files, without
   adopting them as a loaded-source baseline. Reads under `.pkg`-listed directories and
-  empty-overlay disk imports are included.
+  empty-overlay disk imports are included. Both sides record a restored file's bytes as its
+  object's digest. The interpreter is given a restored file's bytes only where only a download
+  of the run publishes the object and the import system can read it (a suffix of a path hook's
+  loaders, a `.pkg` file, a file at or above a `sys.path` entry); otherwise it gets the cache
+  file's path, read only when an import reads it, or the digest alone.
   A conflicting answer invalidates the attempt; a cached fingerprint is checked again when any
   recorded answer changes, and a run confirms again after each of its writes. Files the
-  package's own code reads at import (an `__init__` that opens a data file) are not import
-  lookups and are not recorded: through a prediction's view, the confirming interpreter reads
-  them from the disk, not as the run's earlier writes leave them.
+  package's own code reads at import (an `__init__` that opens a data file, or a resource read
+  through its loader's `get_data`, as `pkgutil.get_data` makes it) are not import lookups and
+  are not recorded: through a prediction's view, the confirming interpreter reads them from the
+  disk, not as the run's earlier writes leave them.
 - A worker of a warm pool keeps the `sys.path` it started with, while the check reads the current
   one; the two differ only when the program changes `sys.path` between runs and loky reuses the
   pool. In the same way, a pipeline object's fingerprints are kept (`ensure_fingerprint`), so
   running the same pipeline object again after the program changes `sys.path` checks nothing
-  again; a new discovery does.
+  again unless the run wrote since a stage's check took a confirmation; a new discovery does.
 - The parent's `PathFinder` keeps a finder per `sys.path` entry (`sys.path_importer_cache`), made
   for a relative entry in the working directory of its first use, and dropped after each write of
   the run. The prediction asks a relative entry through a finder made in the current working
@@ -1123,8 +1140,9 @@ Limits of the comparison:
   asked as it is. The parent and probe use one recognition rule (`restored_load.editable_mapping`).
   Probe answers are keyed by finder module and name, in `sys.meta_path` order, so a finder that
   finds nothing falls through to the next, including another editable finder mapping that name.
-  The parent and both children share the filesystem directory walk
-  (`restored_load.directory_spec`), each with its own suffix table and existence tests.
+  The parent and both children share the filesystem directory walk (`restored_load.Overlay`):
+  each search entry is listed with the suffix table of the path hook that takes it, asked in
+  `sys.path_hooks` order, and existence tests of its own.
   Any other finder of `sys.meta_path` but `PathFinder` is asked as it is:
   editables' finder and setuptools' namespace path hook read no file, and one Pivot does not
   know that reads the disk itself reads it as it stands before the run's writes. Of the path

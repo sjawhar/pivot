@@ -8,18 +8,20 @@ import; a method of the class around through ``self`` or ``cls``; and a method o
 through the class, or through an instance of it: one made in place
 (``lock.StageLock(name, stages_dir).read``), one returned by a function whose annotation names
 the class (``expansion.stage_lock(...).read``), or a name bound to one (a parameter or variable
-annotated with the class, alone or in a union with None, a variable assigned one made, or a
-value taken from a mapping whose values a class around it declares of the class:
-``held = evidence.defaults.get(key)``, a loop over ``evidence.defaults.values()``). A call of a
-class calls its ``__init__``.
+annotated with the class, alone or in a union with None, a variable assigned one made, a value
+taken from a mapping whose values a class around it declares of the class:
+``held = evidence.defaults.get(key)``, a loop over ``evidence.defaults.values()``, an element of
+a variable assigned a literal container or a comprehension of instances of one class, or the
+target of a loop or a comprehension over one). A call of a class calls its ``__init__``.
 
 An expression is a view when it is:
 
 - a name that the function around it, or a function around that one, binds to a view: a parameter
-  or a variable annotated with a view type (``View``, ``Foreseen`` or ``Disk``, under any module
+  or a variable annotated with a view type (``View``, ``Foreseen`` or ``Disk``, or the shared
+  import overlay's backend, ``Backend``, ``ViewBackend`` or ``RecordsBackend``, under any module
   prefix, also in a union with None), the first parameter of a method of a view type (``self``
-  in ``workspace.Foreseen``), or a variable assigned a view (each branch of a conditional a view
-  or None);
+  in ``workspace.Foreseen``, ``restored_records.RecordsBackend``), or a variable assigned a view
+  (each branch of a conditional a view or None);
 - a call of a function of pivot whose return annotation is a view (``fingerprint.scope_view()``,
   ``lock.view_of(foresee)``), or of a method of a view that returns one
   (``foreseen.workspace.trial()``);
@@ -37,7 +39,8 @@ An expression is a view when it is:
 
 Both scans walk a module the same way (``walk``): a class's body and each function's in a scope
 of their own, a function's defaults in its scope, and each branch of a write switch (an ``if``,
-or a conditional expression, that tests whether a foresight or the run's writes is None) with
+or a conditional expression, that tests whether a foresight or the run's writes is None: a
+parameter, or an attribute its receiver's class sets itself, ``switch_attributes``) with
 whether the run alone takes it; after a switch whose other branch than the run's ends in
 ``return`` or ``raise``, the rest of the block is the run's alone."""
 
@@ -58,7 +61,10 @@ SOURCE = pathlib.Path(pivot.__file__).parent
 VIEW_MODULE = "storage/workspace.py"
 """The view's own module, where ``DISK`` is the view in every function."""
 
-VIEW_TYPES = frozenset({"View", "Foreseen", "Disk"})
+VIEW_TYPES = frozenset({"View", "Foreseen", "Disk", "Backend", "ViewBackend", "RecordsBackend"})
+"""The types of a view: ``state_dir.View`` and its kinds, and the shared import overlay's backend
+(``restored_load.Backend``: ``view_finder.ViewBackend`` over a prediction's view,
+``restored_records.RecordsBackend`` over a child's records), which the overlay reads through."""
 
 _VIEW_CLASSES = ((VIEW_MODULE, "Foreseen"), (VIEW_MODULE, "Disk"), ("state_dir.py", "View"))
 """The view's classes, by module and name, whose methods a view's method call resolves to."""
@@ -100,7 +106,7 @@ class Call(NamedTuple):
     """One read or write: its line, the callee as written, for a call of a reader or a write
     helper that function by module and qualified name, whether it reads the disk where the disk
     is not the view (``DISK`` used, or None given for a required foresight), and, for a call, the
-    call as written with its arguments."""
+    call as written with its arguments, or, for a use of the disk, where it stands."""
 
     line: int
     call: str
@@ -111,8 +117,9 @@ class Call(NamedTuple):
     @property
     def key(self) -> str:
         """What the guard's outside list keys this read by: the call as written with its
-        arguments, or, for a use of the disk, a reader named as a value or a default, the
-        expression itself."""
+        arguments, a use of the disk with where it stands (``workspace.DISK in
+        listing.read(path, view=workspace.DISK)``, ``view=workspace.DISK``), or, for a reader
+        named as a value or a default that names a read, the expression itself."""
         return self.call if self.written is None else self.written
 
 
@@ -161,21 +168,22 @@ class Resolution(NamedTuple):
     factories: Mapping[Key, Key]
     """Each function whose return annotation names a class, with that class."""
     classes: Classes
-    switches: Mapping[str, bool]
-    """The attribute names a guarded module declares as a write switch, each with whether the run
-    gives it as None (a foresight) or not (the run's writes)."""
+    switches: Mapping[Key, Mapping[str, bool]]
+    """The attributes each class of a guarded module sets itself as a write switch
+    (``switch_attributes``), by class, each with whether the run gives it as None (a foresight)
+    or not (the run's writes)."""
 
 
 class Scope(NamedTuple):
     """Where a node of a scan is: the qualified name around it, whether that is a function's, the
-    class whose methods ``self`` and ``cls`` reach, the names bound there to a view and to a write
-    switch (as ``Resolution.switches`` gives them), whether the run alone takes it (in the run's
-    branch of a write switch, or, for the reads, in a function no prediction calls), what the
-    imports there bind, the names bound there to an instance of a class, with the class; and, for
-    the reads, the names a function around it takes as a parameter, those bound to a regex match,
-    those bound to None alone, those its module binds at its top to an expression that holds
-    the disk, and the parameters that hold a foresight a read is given the view by
-    (``CARRIER_TYPES``)."""
+    class whose methods ``self`` and ``cls`` reach, the names bound there to a view and the
+    parameters bound there to a write switch (``_bound_switches``), whether the run alone takes
+    it (in the run's branch of a write switch, or, for the reads, in a function no prediction
+    calls), what the imports there bind, the names bound there to an instance of a class, with
+    the class; and, for the reads, the names a function around it takes as a parameter, those
+    bound to a regex match, those each binding of which can be None, those its module binds at
+    its top to an expression that holds the disk, and the parameters that hold a foresight a
+    read is given the view by (``CARRIER_TYPES``), but where their function binds them anew."""
 
     qualname: str
     in_function: bool
@@ -294,43 +302,49 @@ def _is_property(function: Function) -> bool:
     )
 
 
-def _switch_names(trees: Iterable[ast.Module], types: frozenset[str]) -> frozenset[str]:
-    """Each attribute name ``trees`` declare as one of ``types``: a class field or a ``self``
-    attribute annotated with one, or a property whose return annotation is one."""
-    names = set[str]()
-    for tree in trees:
-        for node in ast.walk(tree):
-            match node:
-                case ast.ClassDef(body=body):
-                    for statement in body:
-                        match statement:
-                            case ast.AnnAssign(target=ast.Name(id=name), annotation=annotation):
-                                if is_type(annotation, types):
-                                    names.add(name)
-                            case ast.FunctionDef(name=name, returns=returns):
-                                if is_type(returns, types) and _is_property(statement):
-                                    names.add(name)
-                            case _:
-                                pass
+def _set_attributes(node: ast.ClassDef) -> Iterator[tuple[str, ast.expr | None]]:
+    """Each attribute class ``node`` sets itself, with its annotation: a ``self`` attribute
+    annotated in a method, and a property, with its return annotation."""
+    for statement in node.body:
+        if not isinstance(statement, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        if _is_property(statement):
+            yield statement.name, statement.returns
+            continue
+        positional = [*statement.args.posonlyargs, *statement.args.args]
+        if not positional:
+            continue
+        for inner in own_nodes(statement):
+            match inner:
                 case ast.AnnAssign(
-                    target=ast.Attribute(value=ast.Name(id="self"), attr=name),
+                    target=ast.Attribute(value=ast.Name(id=bound), attr=name),
                     annotation=annotation,
-                ):
-                    if is_type(annotation, types):
-                        names.add(name)
+                ) if bound == positional[0].arg:
+                    yield name, annotation
                 case _:
                     pass
-    return frozenset(names)
 
 
-def switch_attributes(guarded: Iterable[ast.Module]) -> dict[str, bool]:
-    """Each attribute name ``guarded`` declares as a write switch, with whether the run gives it
-    as None (a foresight) or not (the run's writes)."""
-    trees = list(guarded)
-    return {
-        **dict.fromkeys(_switch_names(trees, RUN_TYPES), False),
-        **dict.fromkeys(_switch_names(trees, FORESIGHT_TYPES), True),
-    }
+def switch_attributes(guarded: Mapping[str, ast.Module]) -> dict[Key, dict[str, bool]]:
+    """Each attribute a class of ``guarded`` sets itself (``_set_attributes``) annotated with a
+    foresight (True: the run gives it as None) or the run's writes (False), by class: a write
+    switch where its receiver is of that class or one derived from it. A field the class's body
+    declares (a ``NamedTuple``'s, a dataclass's) is none: whoever makes the record fills it, a
+    prediction among them (``status._WalkInputs.foresight``, which ``walk_run_cache`` gives as
+    None), or the class fills it later (``_Planning.foresight``, at a prediction's first need)."""
+    found = dict[Key, dict[str, bool]]()
+    for key, node in definitions(guarded).items():
+        if not isinstance(node, ast.ClassDef):
+            continue
+        switches = dict[str, bool]()
+        for name, annotation in _set_attributes(node):
+            if is_type(annotation, FORESIGHT_TYPES):
+                switches[name] = True
+            elif is_type(annotation, RUN_TYPES):
+                switches[name] = False
+        if switches:
+            found[key] = switches
+    return found
 
 
 def own_nodes(function: Function) -> Iterator[ast.AST]:
@@ -814,13 +828,21 @@ def _mapped_value(func: ast.expr, method: str, scope: Scope, resolution: Resolut
 def _container_class(
     value: ast.expr, module: str, imports: Imports, resolution: Resolution
 ) -> Key | None:
-    """The class of each instance a list, tuple, set or dict literal holds, where each is one made
-    of that same class (``{0: lock.StageLock('s', d)}``)."""
+    """The class of each instance a list, tuple, set or dict literal, or a comprehension, holds,
+    where each is one made of that same class (``{0: lock.StageLock('s', d)}``,
+    ``{n: lock.StageLock(n, d) for n in names}``)."""
     match value:
         case ast.List(elts=held) | ast.Tuple(elts=held) | ast.Set(elts=held):
             pass
         case ast.Dict(values=held):
             pass
+        case (
+            ast.ListComp(elt=item)
+            | ast.SetComp(elt=item)
+            | ast.GeneratorExp(elt=item)
+            | ast.DictComp(value=item)
+        ):
+            held = [item]
         case _:
             return None
     made = {
@@ -830,6 +852,20 @@ def _container_class(
         for item in held
     }
     return next(iter(made)) if len(made) == 1 else None
+
+
+def _element_class(iterable: ast.expr, scope: Scope, resolution: Resolution) -> Key | None:
+    """The class of each element a loop over ``iterable`` takes, where the scan can tell: a value
+    of a mapping whose values the class around it declares (``_mapped_value``), an element of a
+    literal container or a comprehension of instances of one class (``_container_class``), or of
+    a name bound to one."""
+    match iterable:
+        case ast.Name(id=name):
+            return scope.instances.get(f"{name}[]")
+        case ast.Call(func=func):
+            return _mapped_value(func, "values", scope, resolution)
+        case _:
+            return _container_class(iterable, resolution.module, scope.imports, resolution)
 
 
 def _entered_class(func: ast.expr, scope: Scope, resolution: Resolution) -> Key | None:
@@ -853,13 +889,12 @@ def _bound_instances(
     """The names bound to an instance of a class inside ``function``, defined in ``scope`` with
     its own imports: each parameter or variable annotated with a class; each variable assigned an
     instance made by a constructor or factory, an attribute or a subscript whose class the scan
-    can tell (``held = self.store``), or a value a mapping's ``get`` gives; each target of a loop
-    over a mapping's ``values``, where the class around the mapping declares the class of its
-    values (``_mapped_value``); each name a ``with`` binds to an instance whose ``__enter__``
-    gives it (``with state.StateDB(...) as db``); for a variable assigned a literal list, tuple,
-    set or dict of instances of one class, its elements (under the name and ``[]``, which
-    ``class_of`` reads for a subscript of it); and those around it it does not take as a
-    parameter."""
+    can tell (``held = self.store``), or a value a mapping's ``get`` gives; each name a ``with``
+    binds to an instance whose ``__enter__`` gives it (``with state.StateDB(...) as db``); for a
+    variable assigned a literal list, tuple, set or dict, or a comprehension, of instances of one
+    class, its elements (under the name and ``[]``, which ``class_of`` reads for a subscript of
+    it); then each target of a loop or a comprehension over elements whose class the scan can
+    tell (``_element_class``); and those around it it does not take as a parameter."""
     taken = parameters(function)
     given = {parameter.arg for parameter in taken}
     names = {
@@ -890,8 +925,6 @@ def _bound_instances(
             case ast.Assign(targets=[ast.Name(id=bound)], value=value):
                 key = _container_class(value, module, imports, resolution)
                 name = f"{bound}[]"
-            case ast.For(target=ast.Name(id=name), iter=ast.Call(func=func)):
-                key = _mapped_value(func, "values", scope._replace(instances=names), resolution)
             case ast.With(items=items) | ast.AsyncWith(items=items):
                 for item in items:
                     match item:
@@ -908,6 +941,18 @@ def _bound_instances(
                 continue
         if key is not None:
             names[name] = key
+    for node in nodes:
+        match node:
+            case (
+                ast.For(target=ast.Name(id=name), iter=iterable)
+                | ast.AsyncFor(target=ast.Name(id=name), iter=iterable)
+                | ast.comprehension(target=ast.Name(id=name), iter=iterable)
+            ):
+                key = _element_class(iterable, scope._replace(instances=names), resolution)
+                if key is not None:
+                    names[name] = key
+            case _:
+                pass
     return names
 
 
@@ -1037,7 +1082,7 @@ def resolutions(sources: Mapping[str, ast.Module], guarded: Iterable[str]) -> di
     known = definitions(sources)
     factories = factory_classes(sources, known)
     found = classes(sources, known, factories)
-    switches = switch_attributes(sources[module] for module in guarded)
+    switches = switch_attributes({module: sources[module] for module in guarded})
     return {
         module: Resolution(module, imported(tree), known, factories, found, switches)
         for module, tree in sources.items()
@@ -1089,24 +1134,43 @@ def reaching(
             return known
 
 
-def run_branch(
-    test: ast.expr, names: Mapping[str, bool], attributes: Mapping[str, bool]
+def _attribute_switch(
+    receiver: ast.expr, name: str, scope: Scope, resolution: Resolution
 ) -> bool | None:
-    """Which branch of a test the run takes, where the test is a write switch (a name of
-    ``names`` or an attribute of ``attributes``, each with whether the run gives it as None):
-    True for the body, False for the other; None where ``test`` is not one."""
+    """Whether the run gives the attribute ``name`` of ``receiver`` as None, where the class of
+    ``receiver``, or a base of it, sets it as a write switch (``Resolution.switches``); else
+    None."""
+    held = class_of(receiver, scope, resolution)
+    if held is None:
+        return None
+    for current in _lineage(resolution.classes, held):
+        found = resolution.switches.get(current, {}).get(name)
+        if found is not None:
+            return found
+    return None
+
+
+def run_branch(test: ast.expr, scope: Scope, resolution: Resolution) -> bool | None:
+    """Which branch of a test the run takes, where the test is a write switch (a parameter of
+    ``Scope.switches``, or an attribute its receiver's class sets as one, each with whether the
+    run gives it as None): True for the body, False for the other; None where ``test`` is not
+    one."""
     match test:
         case ast.Compare(
-            left=ast.Name(id=key) | ast.Attribute(attr=key) as left,
+            left=ast.Name(id=name),
             ops=[ast.Is() | ast.IsNot() as op],
             comparators=[ast.Constant(value=None)],
         ):
-            known = names if isinstance(left, ast.Name) else attributes
-            if key in known:
-                return known[key] == isinstance(op, ast.Is)
-            return None
+            given = scope.switches.get(name)
+        case ast.Compare(
+            left=ast.Attribute(value=receiver, attr=name),
+            ops=[ast.Is() | ast.IsNot() as op],
+            comparators=[ast.Constant(value=None)],
+        ):
+            given = _attribute_switch(receiver, name, scope, resolution)
         case _:
             return None
+    return None if given is None else given == isinstance(op, ast.Is)
 
 
 def _evaluated_outside(node: Definition) -> list[ast.expr]:
@@ -1151,7 +1215,7 @@ def walk(node: ast.AST, scope: Scope, visitor: Visitor) -> None:
         case _ if visitor.visit(node, scope):
             return
         case ast.IfExp(test=test, body=body, orelse=orelse):
-            branch = run_branch(test, scope.switches, visitor.resolution.switches)
+            branch = run_branch(test, scope, visitor.resolution)
             walk(test, scope, visitor)
             walk(body, scope._replace(run=scope.run or branch is True), visitor)
             walk(orelse, scope._replace(run=scope.run or branch is False), visitor)
@@ -1179,7 +1243,7 @@ def walk_block(block: list[ast.stmt], scope: Scope, visitor: Visitor) -> None:
         if not isinstance(statement, ast.If):
             walk(statement, here, visitor)
             continue
-        branch = run_branch(statement.test, here.switches, visitor.resolution.switches)
+        branch = run_branch(statement.test, here, visitor.resolution)
         walk(statement.test, here, visitor)
         walk_block(statement.body, here._replace(run=run or branch is True), visitor)
         walk_block(statement.orelse, here._replace(run=run or branch is False), visitor)

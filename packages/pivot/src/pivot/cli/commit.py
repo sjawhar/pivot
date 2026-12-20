@@ -61,7 +61,8 @@ def commit_command(ctx: click.Context, stages: tuple[str, ...]) -> None:
     """Commit current workspace state for stages.
 
     Hashes current deps and outputs, writes lock files and cache.
-    Without arguments, commits all stale stages. A stage mapped over a directory output
+    Without arguments, commits each stage whose decision from the workspace as it stands, each
+    stage decided alone, is not skip or restore. A stage mapped over a directory output
     (`pipeline.map`) is committed as its instances once its producer is current, so its
     producer is committed first; a target may name the mapped stage or one of its instances.
     Without arguments, a mapped stage whose producer is current but which cannot expand (its

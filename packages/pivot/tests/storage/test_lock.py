@@ -1924,7 +1924,7 @@ def test_stage_lock_load_and_committed_deep_yaml_under_safeloader(
     else:
         info = stage_lock.path.stat()
         identity = (info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns)
-        assert lock._LockFile(stage_lock.path, identity).committed() is None
+        assert lock._LockFile(stage_lock.path, identity, workspace.DISK, None).committed() is None
     deep_input_support.assert_no_generic_report(caplog.text)
     assert stage_lock.path.read_bytes() == content
 
@@ -2062,7 +2062,7 @@ def test_stage_lock_stack_allowed_yaml_reads_nested_params(
     assert data is not None and data["params"] == params, f"Depth {depth} lock must read"
     info = stage_lock.path.stat()
     identity = (info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns)
-    committed = lock._LockFile(stage_lock.path, identity).committed()
+    committed = lock._LockFile(stage_lock.path, identity, workspace.DISK, None).committed()
     assert committed is not None and committed.data["params"] == params, (
         f"Depth {depth} lock must decode"
     )
