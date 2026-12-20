@@ -121,7 +121,24 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   a directory through a view, with its own suffixes (a `.nbpy` hook; a suffix added after
   import), while a third-party hook's finder and a subclass with its own `find_spec` are asked
   as they are; a zip archive a restore leaves is read from its cache object, one a removal
-  deletes has no finder, each with a control.
+  deletes has no finder, each with a control. Code-file reads used by function classification,
+  sourceless-function hashing and fingerprint reuse stay inside their view: a view computation
+  and a disk computation give their own hash and user-code verdict in either order, and the
+  registry recomputes after the run restores the file. A user-module lookup is memoized once per
+  fingerprint pass and asked again after a run write; evidence reused inside that pass takes the
+  pass's answer until then. A path-entry spec without a loader follows Python's rule: no search
+  locations raises `ImportError`, while an empty location list lets the search continue.
+  Nested held namespace packages recompute their portions over the parent's path (`VN2`); a
+  regular parent that extends its `__path__` uses that path rather than its spec's directories
+  (`VN3`). Restored or removed parent initializers, and directories `pkgutil.extend_path` scans,
+  affect the worker check and its confirming interpreter: the interpreter runs the supplied
+  restored initializer bytes, skips a removed initializer, and reports unreadable bytes as an
+  unknown origin. Those parent-initializer reads also invalidate fingerprint reuse when they
+  change. A submodule uses a held parent's `__path__` only when the lookup finds that parent's
+  own file. Held-namespace lookups leave zipimport's directory cache unchanged. An archive a
+  download publishes, including one inside a restored directory, is read in memory from the
+  downloaded bytes with zipimport's member and bytecode precedence; missing downloads, failed
+  reads and invalid archives find no module and write no cache object.
 - **`../storage/test_run_writes.py`** - Notes of the run's writes from many threads at once each
   start a generation and never drop the import caches at the same time.
 - **`../cli/test_body_import_restored.py`** - Every prediction of `pivot repro --checkout-missing`
@@ -137,12 +154,21 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   restores is confirmed, so neither the run nor any prediction refuses it (`WS`); one no startup
   imports is placed through the view (`WN`). A module under setuptools' namespaces, reached
   through setuptools' editable finder (`../editable_finders.py`), is refused after any earlier
-  command, a commit included (`ENS1`, `ENSX`, `ENSD`, `ENSC`; controls `ENS0`, `ENSC0`); a held
+  command, a commit included (`ENS1`, `ENSX`, `ENSD`, `ENSC`; controls `ENS0`, `ENSC0`). A held
   namespace package whose portion the run's restore removes is compared by the portions the run
-  computes (`VN`), and one inside a zip archive keeps its portion (`ZN`); a module of a tracked
-  zip archive the start restores is refused (`ZT`), one in an archive a stage restore deletes is
-  not found (`ZD`), and a module a filesystem finder takes by its own `.nbpy` suffix is refused as
-  the start restores it (`NB`), each with a control. The runs these rows predict are `pivot repro`
+  computes (`VN1`), also under a namespace parent (`VN2`) or a regular parent that extends its
+  `__path__` (`VN3`); the controls leave its portions untouched. A restore that replaces that
+  parent's initializer (`PI1`), removes it (`PR1`) or creates a directory its
+  `pkgutil.extend_path` scans (`PS1`) is reflected in each prediction's worker check and
+  confirming interpreter, with unchanged-package controls `PI0`, `PR0` and `PS0`. A held
+  namespace package inside a zip archive keeps its portion (`ZN`). A module of a tracked zip
+  archive the start restores is refused (`ZT`), one in an archive a stage restore deletes is
+  not found (`ZD`), and one in an archive a remote run-cache row restores is found in the
+  downloaded bytes (`ZR1`; `ZR0` restores the archive before the commands). A module a
+  filesystem finder takes by its own `.nbpy` suffix is refused as the start restores it (`NB`),
+  each with a control. Functions compiled under the name of a tracked file are classified after
+  its restore, both as defaults sharing a manifest key (`SK1R`, `SK1M`, `SK0F`; file-present
+  control `SK1R0`) and as called functions (`CV1`; `CV0F`). The runs these rows predict are `pivot repro`
   plain, with `--keep-going` and in leave-out mode, each also with `--checkout-missing`; each case
   reads a part of their predictions in the normal test job (`_PARTS`), between them every
   prediction of every family, and a case of the range `PIVOT_DIFFERENTIAL_SEEDS` names reads every
@@ -151,7 +177,10 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   explain inside a run whose view holds the start's restore of a package or a `sys.path` entry,
   then that run, decide and lock the stage as a new process does (`IC`, `IP`); an explain whose
   view removes a link, then a run of one stage or a commit that keeps it, decide and lock it as
-  the same step in a new process (`FL`, `FLC`).
+  the same step in a new process (`FL`, `FLC`). A CV explain inside a run, or after that run with
+  the compiled function's file deleted again, gives the fresh-process result and the same lock
+  (`CV1`, `CV1C`, both orders); neither the view's classification nor the disk's contaminates the
+  other computation.
 - **`../cli/test_skip_decision_agreement.py`** (its finder tests, `_FINDER_TESTS`) - Every
   surface decides a stage as its run does where an editable install's finder alone maps the module
   the stage reads: setuptools' editable finder, whose file the start restores
@@ -160,9 +189,12 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   maps elsewhere, placed by the worker lookup; a project-root file hiding a module the finder maps,
   refused by the pool's hidden-dependency check; editables' finder, asked as it is; and a
   setuptools table Pivot does not read, asked as the disk stands, with the difference
-  `docs/concepts/caching.md` names. Each with a control. Each case reads a part of the surfaces in
-  the normal test job (`_PARTS`), each case that fails before its fix holding the surface it
-  failed on first, and every surface under `PIVOT_DIFFERENTIAL_SEEDS`.
+  `docs/concepts/caching.md` names. Each has a control. These are c-tests rows
+  (`_C_TESTS_ROWS`), alongside the spec's Design rows: every applicable prediction surface is
+  read in the default test job, not only under `PIVOT_DIFFERENTIAL_SEEDS`. The hidden-dependency
+  row and its control compare exit code and error because the worker-pool check refuses the
+  whole run: dry run JSON and text and `repro --explain` against `repro --json`, and the
+  leave-out dry run against the leave-out run.
 - **`test_fingerprint_properties.py`** - Hypothesis properties over generated stage bodies: fresh-process determinism, formatting insensitivity, one-token sensitivity, and `params.yaml` overrides vs. the run-cache key
 - **`test_reload_execution.py`** - Per-run function provenance under sequential and overlapping reloads: a fresh module object reads its own source; kept functions and code objects read the run that compiled them, and identical stage bodies over kept and fresh code get different manifests; code no recorder saw compile, or kept code without compilation provenance, takes the native unreadable path; reentrant, concurrent and after-body `exec_module` overlaps stay unreadable after a later clean reload; a transparent recording wrapper delegates one readable execution; one project loader shared by two module objects keeps each body's source; carried records keep an unreadable loader's identity.
 - **`test_reload_class_markers.py`** - Per-run class provenance: kept and new classes read the runs that built them; each run's own class marker, also after a checked-hash bytecode read and in a copied namespace after a third run; shared-slot preservation of a class constant's identity on one run; classes without marker or admitted line evidence are unreadable, on their first run and after a reload; common class builders keep their body marker and source. Line-evidence controls cover in-bounds methodless and borrowed-method forgeries, late verified and shared-slot factories, and a replaced marker's transition from admitted to unreadable while its method keeps independent provenance, with stage-level reuse and invalidation for admitted class identities. Also covers verified initial authority retiring before a shared-slot reload, and reclamation of dead class-bearing and fresh-module shared-slot runs without losing live markers or retired-origin exclusions.
@@ -208,7 +240,17 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   - `test_the_observer_counts_the_positional_arguments_a_call_unpacks`: argument unpacking
     counts the tuple copy without counting an existing tuple twice.
 - **`source_races.py`** - Event-controlled observers of real recorder and scanner boundaries, and the loader test helpers the modules above share: project and zip helper routes, stage loading and fingerprinting, reuse and native-unreadable checks, source-free modules and declared-file pipelines. Used by the loaded-source, covered-thread, file-hash, reload and source-origin tests.
-- **`../editable_finders.py`** - Editable installs' import finders as the installed packages make them: setuptools' editable finder, rendered by the installed setuptools' own `editable_wheel` template, and the `editables` package's `RedirectingFinder`, installed by the bootstrap module `editables.EditableProject` writes; each installed in the test's process or in a site directory a `sitecustomize` adds, its paths optionally relative to each interpreter's working directory, so a copy of a project maps its own files. Used by `test_fingerprint_view_reads.py`, `../cli/test_body_import_restored.py` and the finder tests of `../cli/test_skip_decision_agreement.py`.
+- **`../editable_finders.py`** - Editable installs' import finders as the installed packages make
+  them: setuptools' editable finder, rendered by the installed setuptools' own `editable_wheel`
+  template, and the `editables` package's `RedirectingFinder`, installed by the bootstrap module
+  `editables.EditableProject` writes. Each is installed in the test's process or in a site
+  directory a `sitecustomize` adds, with paths optionally relative to each interpreter's working
+  directory, so a copy of a project maps its own files. Direct users are
+  `test_fingerprint_view_reads.py`, `../cli/test_body_import_restored.py`,
+  `../cli/test_skip_decision_agreement.py`, `../cli/test_hidden_dependency_predictions.py`,
+  `../execution/test_admission.py` and `../test_editable_probe_order.py`; the
+  hidden-dependency file also installs a setuptools finder in each command's interpreters
+  through the agreement file's `_helper_setuptools_finder`.
 - **`conftest.py`** - The `same_stat_project` and `isolated_record` fixtures. Neither is autouse: a module whose tests need an empty loaded-source record sets `pytestmark = pytest.mark.usefixtures("isolated_record")`.
 - **`test_worker_imports.py`** - A module the program that runs Pivot holds must be the module a stage's worker imports by name (`loaded_source.check_worker_imports`): prediction, confirmation in a new interpreter, the CLI cases that must not fail; and, in-process, the submodules a stage reads through a library package that the walk follows and records, for the coordinator to send with the stage (a plain module bound on the package and held in `sys.modules`, not a lazy module subclass, built in the test as six's `six.moves` is, or a module with no file; one name however many parts of the walk read it; re-read on a manifest cache hit; not walked once an import session removed it), the trial pickle of such a module, once in an engine run and again in the next, the scan of a `@no_fingerprint` stage's own code for them (a lambda, a closure cell, also beside a cell its factory left empty, which it skips), and discovery's registration of the project's modules for pickling by value (every module under the root, the project's part of a library's package included, `pipeline.py` also loaded from a directory of the root; not the library's package)
 - **`test_loaded_source.py`** - The source each user module was loaded from (`loaded_source`), in-process: what each kind of loader records, stale or replaced bytecode, modules imported before the recorder, and a worker's judgement after a stage. Loaded text, digests and module-object ownership: immutable publication of recorder records across scanner races and prune; atomic unseen ownership for fallback records; deferral of unexecuted exact Pivot source modules; consistent worker and stage snapshots without a source lock. Covers provisional wrappers, reloads, replacement objects, stale prune decisions, reentrant imports, owner finalizers and forked readers.

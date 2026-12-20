@@ -1246,6 +1246,9 @@ _C_TESTS_ROWS = frozenset(
         "test_a_chain_below_a_stage_that_runs_waits",
         "test_a_mapped_stage_whose_producer_is_not_current_waits",
         "test_a_mapped_stage_whose_producer_is_current_or_restored_from_a_row_is_expanded",
+        "test_a_stage_reading_a_path_of_a_mapped_stage_the_run_never_expands_is_decided_as_it_runs",
+        "test_a_mapped_stage_reading_a_stage_that_cannot_run_waits_and_removes_nothing",
+        "test_a_mapped_stage_whose_expansion_its_steps_refuse_cannot_run",
         "test_pivot_run_after_an_upstream_output_edited_by_hand_is_run",
         "test_commit_with_no_stage_named_commits_what_the_decision_does_not_skip_or_restore",
         "test_commit_commits_a_stage_with_a_no_commit_record",
@@ -1509,18 +1512,8 @@ _PARTS: dict[str, dict[str, tuple[str, ...]]] = {
     "test_a_stage_reading_a_path_an_expanded_mapped_stage_keeps_does_not_wait": {
         "producer_current": ("status",),
     },
-    "test_a_stage_reading_a_path_of_a_mapped_stage_the_run_never_expands_is_decided_as_it_runs": {
-        "producer_cannot_run": ("status", "dry_run"),
-        "through_a_stage_that_waits": ("status", "dry_run"),
-        "through_a_mapped_stage_that_waits": ("status", "dry_run"),
-        "producer_step_fails": ("status", "dry_run"),
-    },
     "test_a_prediction_refuses_a_hidden_module_where_its_run_sends_that_reader_to_a_worker": {
         "json_py_in_the_project": ("dry_run",),
-    },
-    "test_a_mapped_stage_reading_a_stage_that_cannot_run_waits_and_removes_nothing": {
-        "shared_input_cannot_run": ("status", "dry_run"),
-        "shared_input_current": ("status", "dry_run"),
     },
     "test_a_mapped_stage_that_waits_names_each_producer_of_its_inputs_not_current": {
         "producer_and_shared_input_not_current": ("api", "status"),
@@ -1531,9 +1524,6 @@ _PARTS: dict[str, dict[str, tuple[str, ...]]] = {
             "dry_run",
             "dry_run_text",
         ),
-    },
-    "test_a_mapped_stage_whose_expansion_its_steps_refuse_cannot_run": {
-        "a_key_that_cannot_name_a_stage": ("api", "status"),
     },
 }
 
