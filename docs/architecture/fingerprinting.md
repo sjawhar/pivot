@@ -931,14 +931,19 @@ namespace package by its sorted resolved directories. Only where the prediction 
 held module does it start an interpreter as loky starts a worker (the same executable,
 environment and working directory; `loky.backend.popen_loky_posix` imported before it is given
 the worker's `sys.path`). That interpreter runs what a worker's start runs, `site` with
-`sitecustomize` and the `.pth` files and loky's own imports, so their code runs once more; it
-imports no project module. It reports the module its start already imported or else the spec an
-import would find, and which of the two it is, on a file descriptor of its own, since startup code
-may write to stdout (`import_origin.report_worker_origins`). Every suspect goes to that
+`sitecustomize` and the `.pth` files and loky's own imports, so their code runs once more. It
+reports the module its start already imported or else the spec an import would find, and which
+of the two it is, on a file descriptor of its own, since startup code may write to stdout
+(`import_origin.report_worker_origins`). To find a submodule it imports the packages holding it,
+as a worker's import does, so their `__init__` runs there. Every suspect goes to that
 interpreter, also one a prediction's view places elsewhere than the disk does (a module file a
-restore of the run's earlier writes leaves, or one they remove): the interpreter reads the disk,
-so for such a module the view's place is taken as the worker's, unless the interpreter's start
-imported it, which a worker's start does too, whatever the run's writes leave on its `sys.path`.
+restore of the run's earlier writes leaves, or one they remove): the interpreter is given every
+change those writes make (`view_finder.overlay_records`), and each of its import lookups reads a
+changed path as they leave it. A module the interpreter's start imported keeps that origin, as
+in a worker, whatever the run's writes leave on its `sys.path`. A file that code it runs reads
+itself, outside the import system, it reads from the disk: through a prediction's view, as the
+disk stands before the run (an accepted case of
+[the skip decision](../concepts/caching.md#the-skip-decision)).
 The first such interpreter of a session, for one
 `sys.path` and working directory, also confirms every other held module the prediction places
 elsewhere (`loaded_source._held_suspects`), so one interpreter serves every stage of the session.
@@ -993,8 +998,12 @@ source file or a source Pivot cannot read (`loaded_source._no_source_file`, whic
 of source digests and of where each by-name module resolves, and the bytes of a source file the
 process did not load (`_source_digest`). Through a prediction's view, a module file or package a
 restore of the run leaves, or a link the restore makes whole, is found, and one a removal deletes
-is not, as the run finds them at the stage's turn. Each such read is kept with its answer in the
-fingerprint's evidence (`SourceEvidence.located`). The registry's memo is reused only where each
+is not, as the run finds them at the stage's turn, except in the two accepted cases of
+[the skip decision](../concepts/caching.md#the-skip-decision): a finder that looks a module up
+on the disk in code of its own is asked as the disk stands before the run, and a file that code
+a prediction's child interpreter runs reads itself, outside the import system, is read as the
+disk stands. Each such read is kept with its answer in the fingerprint's evidence
+(`SourceEvidence.located`). The registry's memo is reused only where each
 recorded read answers again on the disk (`SourceEvidence.reusable`), so a session's run after its
 own writes does not take a fingerprint its prediction computed before them; a prediction takes
 the memo only where each read answers the same through its view, and computes the fingerprint

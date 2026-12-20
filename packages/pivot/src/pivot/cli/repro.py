@@ -1039,7 +1039,9 @@ def _run_oneshot_mode(
     + "Wherever they look a module up, --dry-run and --explain ask as the disk stands each "
     + "import finder that looks for files on the disk and whose lookup they do not model: any "
     + "finder that is neither Python's nor Pivot's own other than setuptools' editable finder, "
-    + "and that finder where they do not recognise its table.",
+    + "and that finder where they do not recognise its table; and a file that code of a stage's "
+    + "modules reads itself, outside the import system, in a child interpreter they start is "
+    + "read as the disk stands.",
 )
 @click.option(
     "--allow-missing",

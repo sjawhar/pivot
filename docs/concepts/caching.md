@@ -471,11 +471,13 @@ run's outcome wherever that outcome is fixed before the run starts: by the state
 before the run, by Pivot's own checks of that state (a prediction's own reads of
 a state the run meets in a step of its own included), and by the effects of work
 the DAG orders earlier, the run's own fixed actions included, such as the
-removal of the instances no plan holds. An import finder that is neither Python's
+removal of the instances no plan holds. Two cases a person accepted are outside
+both, as are the other cases below: an import finder that is neither Python's
 nor Pivot's own, that looks for a module's file on the disk in its own code or
 through Python's own finder that it calls, and whose lookup Pivot does not model
 (any such finder but setuptools' editable finder, and that finder where Pivot
-does not recognise its table) is outside both, as are the other cases below.
+does not recognise its table); and a file that code of a stage's modules reads
+itself, outside the import system, in a child interpreter a prediction starts.
 
 One foresight follows the prediction from its start into its stage walk. Its workspace view
 records restored entries, removals and write bits in the run's order. A restored entry keeps its
@@ -619,7 +621,8 @@ removes, before the stage, a file such a finder would try, the prediction decide
 with that file as it stood: for a module the restore brings back, it gives the
 outcome it would give with the module absent (`run`, or `skip`, `restore` or
 `run_cache` where a lock or a row recorded it absent), while the run refuses the
-stage.
+stage. A difference in a stage's outcome or run key, or in what a prediction
+says the run removes or leaves, that follows from this case is part of it.
 
 The first stage a run sends to a worker starts its worker pool, which first
 refuses a project file that would hide a module its workers import. A prediction
@@ -633,7 +636,8 @@ file or `PYTHONPATH`, and follows links inside regular packages and namespace
 portions through those changes. Setuptools' recognized editable finder reads
 the same changes. Unchanged files and ZIP archives keep their native loaders;
 restored ZIP archives run the member Python's ZIP importer would select from
-their cached bytes. Custom finders keep the boundary described above. The
+their cached bytes. Custom finders keep the boundary described above, and a file
+the code they run reads itself keeps the boundary described below. The
 probe's overlay shares the run's one monitoring tool when import attribution
 needs it, and uses none when it records no observations. The prediction refuses
 with the run's error. A watch
@@ -641,6 +645,24 @@ session's run fails each such stage instead, so its prediction does not refuse.
 A watch session fingerprints every stage before its first run and waits, with
 its pipeline invalid, where one fails; its prediction refuses with the errors
 the session shows.
+
+A prediction runs code of a stage's modules in two child interpreters: the
+probe interpreters of that check, and the interpreter that confirms where a
+worker would import a module, where the module's packages are imported and
+their `__init__` runs. Each import lookup there reads a path as the run's
+earlier writes leave it, `pkgutil.extend_path`'s reads of directories and `.pkg`
+files included. That code can also read the disk itself, outside the import
+system, for example through `open`, `os.stat`, `os.listdir`, `os.path.exists`, a
+read beside `Path(__file__)`, a package resource, an `__init__` that builds its
+`__path__` from its own reads of the disk, C code, or a process the code starts.
+Such a read in a prediction's child sees the disk as it stands before the run,
+while the run's child sees it as the run's earlier steps leave it, so where it
+reaches a path the run restores or removes, the outcome or the run key can
+differ. That case is outside the rule above. A difference in a stage's outcome
+or run key, or in what a prediction says the run removes or leaves, that follows
+from such a read is part of it. The run itself confirms a worker's imports
+again after each of its writes (a restore, a removal or an output publication),
+so no confirmation it keeps answers from a file a write since changed.
 
 | Outcome | Meaning |
 |---------|---------|
