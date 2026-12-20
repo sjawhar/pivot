@@ -916,11 +916,15 @@ Ready-stage passes are serialized. A settle failure fails its own stage through
 the normal result path, without cancelling sibling settles. Fail-fast still
 applies: settles already in flight finish, cached results can apply, and a
 result that would start a worker after scheduling stops releases its locks. A
-stage settled ahead and not started ends as the ready stage it is: fail-fast
-blocks it and a cancel cancels it, and the run ends only once its settle has
-ended. A settle that decided to run lets its locks go and saves none of the
-hashes it read; one still under way keeps what its own steps write (a restore,
-the hashes a failure or a stop saves), as any settle under way does.
+stage settled ahead to run and not started ends as the ready stage it is:
+fail-fast blocks it and a cancel cancels it, its settle's locks are let go and
+none of the hashes it read is saved. A settle ahead still under way when
+fail-fast or a cancel lands goes on as a settle in its turn does, and fail-fast
+reports nothing for its stage meanwhile: a cached or failed result completes
+the stage, its records written; a decision to run ends it then as a ready stage
+no settle reached, blocked or cancelled, nothing it read saved. The run ends
+only once such a settle has returned; the run's stop ends its waits as it ends
+any settle's.
 The worker pool starts only when a decision needs execution, under a pool-start
 lock so concurrent settles start one pool. Its check of the workers' imports and
 its output-queue manager's spawn run on worker threads, so the event loop goes

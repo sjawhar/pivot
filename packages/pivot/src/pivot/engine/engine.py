@@ -2609,8 +2609,8 @@ class Engine:
         try:
             # The run's task group holds every settle task, the reads of output summaries and
             # the workers' output drain. The main loop runs while a stage settles, ahead of its
-            # start or in its turn, runs, or a start pass is under way: a settle ahead that the run
-            # dropped still ends before the run's stop flag is set, so it ends as it decided. A
+            # start or in its turn, runs, or a start pass is under way: a settle ahead under way
+            # when fail-fast lands still ends before the run's stop flag is set, as it decides. A
             # cancellation of the group sets the run's stop flag (``_stop_when_cancelled``).
             async with _run_task_group() as tasks:
                 scope = _RunScope(
@@ -2806,8 +2806,10 @@ class Engine:
         self, results: dict[str, executor_core.ExecutionSummary], run_id: str
     ) -> None:
         """Once a stage of the run has failed, start no stage (``OnError.FAIL``): block each
-        one not started, a stage settled ahead of its start among them (``_drop_ahead``),
-        reporting the failure above it, or the first failure of the run."""
+        one not started, a stage settled ahead to run among them (``_drop_ahead``), reporting the
+        failure above it, or the first failure of the run. A stage whose settle ahead is under
+        way stays ready, as a settle in its turn under way goes on: once it returns, the stage
+        completes as such a settle does, or is blocked here (``_take_turn``)."""
         first_failed = next(
             (
                 name
@@ -2821,8 +2823,15 @@ class Engine:
         if first_failed is None:
             return
         blocked = self._scheduler.apply_fail_fast()
+        settling = {
+            name for name, ahead in self._ahead.items() if not ahead.started and not ahead.returned
+        }
+        for name in settling:
+            _ = self._scheduler.set_state(name, StageExecutionState.READY)
         self._drop_ahead()
         for name, old_state in blocked:
+            if name in settling:
+                continue
             await self.emit(
                 StageStateChanged(
                     type="stage_state_changed",
@@ -3179,30 +3188,35 @@ class Engine:
         ahead.turn.set()
 
     async def _take_turn(
-        self, stage_name: str, ahead: _Ahead, settled: settle.Settled | None
+        self, stage_name: str, ahead: _Ahead, settled: settle.Settled | None, scope: _RunScope
     ) -> bool:
         """Whether ``stage_name``, whose settle ahead returned ``settled`` (None: it raised), is
         started, so that its task does what the settle decided: at once where that needs no
-        worker (a cached or failed result, an error), else once the start pass starts it
-        (``_start_followers``). False where the run dropped it first (``_drop_ahead``)."""
+        worker (a cached or failed result, an error), also once the run starts no more stages,
+        as a settle in its turn does; else once the start pass starts it
+        (``_start_followers``). False where the run dropped it (``_drop_ahead``), or stopped
+        starting stages while this settle was under way: the stage then ends as the ready stage
+        it still is, blocked by fail-fast now or cancelled with the run's other ready stages."""
         ahead.returned = True
-        if (
-            not ahead.started
-            and not ahead.dropped
-            and (settled is None or settled.result is not None)
-        ):
-            await self._start_ahead_stage(stage_name, ahead)
         if not ahead.started and not ahead.dropped:
-            await ahead.turn.wait()
+            if settled is None or settled.result is not None:
+                await self._start_ahead_stage(stage_name, ahead)
+            elif self._cancel_event.is_set() or self._scheduler.stop_starting_new:
+                ahead.dropped = True
+                if scope.on_error == OnError.FAIL:
+                    await self._apply_fail_fast(scope.results, scope.run_id)
+            else:
+                await ahead.turn.wait()
         return ahead.started
 
     def _drop_ahead(self) -> None:
-        """Drop each stage settled ahead and not started, once the run starts no more stages: its
-        settle task lets its artifact locks go and keeps none of the hashes its settle read, and
-        the stage ends as the ready stage it still is (``_apply_fail_fast``,
-        ``_finalize_cancelled_stages``)."""
+        """Drop each stage settled ahead to run and not started, once the run starts no more
+        stages: its settle task lets its artifact locks go and keeps none of the hashes its
+        settle read, and the stage ends as the ready stage it still is (``_apply_fail_fast``,
+        ``_finalize_cancelled_stages``). A stage whose settle is under way is left to finish as a
+        settle in its turn does (``_take_turn``)."""
         for ahead in self._ahead.values():
-            if not ahead.started:
+            if not ahead.started and ahead.returned:
                 ahead.dropped = True
                 ahead.turn.set()
 
@@ -3269,9 +3283,10 @@ class Engine:
         settle takes its dependency hashes from.
 
         With ``ahead``, the stage settles ahead of its start (``_settle_ahead``): what its settle
-        decided waits for that start (``_take_turn``), and a stage the run drops first ends here
-        with no event and no failure line, its artifact locks let go and none of the hashes its
-        settle read kept, as a ready stage no settle reached."""
+        decided waits for that start (``_take_turn``). A stage the run drops before it starts ends
+        as a ready stage no settle reached: no failure line, its artifact locks let go, none of
+        the hashes its settle read kept, and the events fail-fast or the run's cancel give a
+        ready stage."""
         settled: settle.Settled | None = None
         try:
             try:
@@ -3293,7 +3308,9 @@ class Engine:
                 # Its settle's read of the remote happened, and a remote found unreachable is not
                 # read again in this run, whether or not a stage settled ahead starts
                 self._report_remote_read(settled)
-                if ahead is not None and not await self._take_turn(stage_name, ahead, settled):
+                if ahead is not None and not await self._take_turn(
+                    stage_name, ahead, settled, scope
+                ):
                     return
                 if settled.file_hash_entries:
                     self._unsaved_file_hashes[stage_name] = (
@@ -3331,7 +3348,7 @@ class Engine:
                 await anyio.lowlevel.checkpoint_if_cancelled()
                 if self._submitted(stage_name):
                     raise
-                if ahead is not None and not await self._take_turn(stage_name, ahead, None):
+                if ahead is not None and not await self._take_turn(stage_name, ahead, None, scope):
                     return
                 await self._fail_stage(
                     stage_name, exc, scope, None if settled is None else settled.decision

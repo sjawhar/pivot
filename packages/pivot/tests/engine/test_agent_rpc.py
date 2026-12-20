@@ -49,7 +49,7 @@ from pivot.types import (
     OnError,
     StageExplanation,
 )
-from tests import deep_input_support, helpers, recursion_gc_support
+from tests import buckets, deep_input_support, helpers, recursion_gc_support
 from tests import test_incremental_checks as incremental_cases
 from tests import test_orphan_removal as orphan_removal
 from tests.cli import test_shared_run_cache as shared
@@ -3630,7 +3630,7 @@ def test_explain_names_the_serving_sessions_run_of_a_stage_only_the_remote_has_a
     remote row (`Engine.session_request`), so the RPC `explain` names what that session's run
     of the stage does: it runs, at its inputs' key, not `run_cache` from the remote's row."""
     monkeypatch.chdir(set_project_root)
-    bucket = helpers.reached_s3_bucket(moto_services["s3"], monkeypatch)
+    bucket = buckets.reached_s3_bucket(moto_services["s3"], monkeypatch)
     (set_project_root / ".pivot" / "config.yaml").write_text(
         yaml.safe_dump(
             {

@@ -66,7 +66,7 @@ from pivot import cli, run_history, types
 from pivot.cli import _run_common
 from pivot.remote import keys, storage
 from pivot.storage import listing, lock, state, workspace
-from tests import conftest, helpers
+from tests import buckets, conftest, helpers
 from tests.cli import test_shared_run_cache as shared
 
 if TYPE_CHECKING:
@@ -390,11 +390,11 @@ def test_every_command_is_classed_for_the_remote_run_cache() -> None:
 @pytest.fixture
 def bucket(
     moto_services: dict[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> helpers.S3Bucket:
-    """A fresh bucket on the in-process moto server (``helpers.reached_s3_bucket``), as the
+) -> buckets.S3Bucket:
+    """A fresh bucket on the in-process moto server (``buckets.reached_s3_bucket``), as the
     remote ``s3://<bucket>/cache``. HOME is a directory of the test's own, so no user config
     turns ``remote.run_cache`` on."""
-    made = helpers.reached_s3_bucket(moto_services["s3"], monkeypatch)
+    made = buckets.reached_s3_bucket(moto_services["s3"], monkeypatch)
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -408,7 +408,7 @@ def _ok(result: click.testing.Result) -> click.testing.Result:
 
 @contextlib.contextmanager
 def _clone(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path, bucket: helpers.S3Bucket
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, bucket: buckets.S3Bucket
 ) -> Iterator[pathlib.Path]:
     """A clone of the chain project at a path of its own, the working directory while it is
     open: its pipeline.py, its input in.txt holding ``hello``, and its one remote, ``origin``,
@@ -425,7 +425,7 @@ def _clone(
 
 
 def _place_rows(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path, bucket: helpers.S3Bucket
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, bucket: buckets.S3Bucket
 ) -> dict[str, bytes]:
     """A valid row at each stage's current key: clone A runs the chain and sends its objects
     (`pivot push`), then each stage's local row is put on the remote at the stage's 64-hex run
@@ -503,7 +503,7 @@ class _Outcome(NamedTuple):
 def _run_form(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    bucket: helpers.S3Bucket,
+    bucket: buckets.S3Bucket,
     before: tuple[tuple[str, ...], ...],
     argv: tuple[str, ...],
 ) -> _Outcome:
@@ -532,7 +532,7 @@ def _run_form(
 def test_without_the_option_no_command_touches_a_remote_row(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    bucket: helpers.S3Bucket,
+    bucket: buckets.S3Bucket,
     before: tuple[tuple[str, ...], ...],
     argv: tuple[str, ...],
 ) -> None:

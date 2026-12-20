@@ -248,6 +248,14 @@ def _helper_hash_directory_cpu_ns(root: pathlib.Path) -> int:
     return time.process_time_ns() - start
 
 
+def _helper_cpu_tick_ns() -> int:
+    """The step ``time.process_time_ns`` takes once it changes: 10 ms under gVisor."""
+    start = time.process_time_ns()
+    while (now := time.process_time_ns()) == start:
+        pass
+    return now - start
+
+
 def test_hash_directory_costs_little_more_than_reading_its_files(tmp_path: pathlib.Path) -> None:
     """Warm, a directory of 2,000 small files hashes within 4 times the CPU cost of reading and
     hashing each file, and reads the bytes of each file once.
@@ -262,7 +270,11 @@ def test_hash_directory_costs_little_more_than_reading_its_files(tmp_path: pathl
     runner is left out. It runs 10 interleaved rounds of the four measurements and takes the
     median of the 10 per-round ratios and of the 10 per-round slopes: in CPU time a round runs up
     to 1.8 times faster while the other hyperthread of its core is idle, and the minimum of each
-    measurement would mix fast and slow rounds."""
+    measurement would mix fast and slow rounds. Where the CPU clock steps by more than 1 ms, a
+    floor can read 0 or the same for both trees, so the test does not run there."""
+    tick = _helper_cpu_tick_ns()
+    if tick > 1_000_000:
+        pytest.skip(f"process CPU time steps by {tick / 1e6:.0f} ms here")
     small_root = tmp_path / "small"
     large_root = tmp_path / "large"
     small = _helper_write_files(small_root, 1024)

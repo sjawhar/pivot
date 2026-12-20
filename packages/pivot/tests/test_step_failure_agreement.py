@@ -43,7 +43,7 @@ from pivot import api, cli, discovery, registry, types
 from pivot.engine import agent_rpc
 from pivot.engine import engine as engine_mod
 from pivot.storage import cache
-from tests import conftest, helpers
+from tests import buckets, conftest, helpers
 from tests.cli import keep_going_agreement
 
 if TYPE_CHECKING:
@@ -57,7 +57,7 @@ if TYPE_CHECKING:
 
 # The remote of a project with one
 _REMOTE = "origin"
-# Where every bucket here holds its run-cache rows (``helpers.s3_bucket``'s ``<bucket>/cache``)
+# Where every bucket here holds its run-cache rows (``buckets.s3_bucket``'s ``<bucket>/cache``)
 _ROWS_PREFIX = "cache/ac/"
 
 # p/first -> p/second -> p/third over the input in.txt
@@ -177,10 +177,10 @@ _READ_FILES = {
 
 
 @pytest.fixture
-def bucket(moto_services: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> helpers.S3Bucket:
-    """A fresh bucket on the in-process moto server (``helpers.reached_s3_bucket``), as the
+def bucket(moto_services: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> buckets.S3Bucket:
+    """A fresh bucket on the in-process moto server (``buckets.reached_s3_bucket``), as the
     remote ``s3://<bucket>/cache``."""
-    return helpers.reached_s3_bucket(moto_services["s3"], monkeypatch)
+    return buckets.reached_s3_bucket(moto_services["s3"], monkeypatch)
 
 
 @pytest.fixture(scope="module")
@@ -201,7 +201,7 @@ def _loaded(root: pathlib.Path) -> tuple[PipelineLike, list[str]]:
     return pipeline, pipeline.list_stages()
 
 
-def _pushed_keys(bucket: helpers.S3Bucket) -> dict[str, str]:
+def _pushed_keys(bucket: buckets.S3Bucket) -> dict[str, str]:
     """The 64-hex run key of each row on the remote, by stage, from the bucket's own listing."""
     listed = bucket.client.list_objects_v2(Bucket=bucket.name, Prefix=_ROWS_PREFIX)
     pushed = dict[str, str]()
@@ -1107,7 +1107,7 @@ def _completed(
 
 
 def _key_departures(
-    asked: _Asked, bucket: helpers.S3Bucket, producer: str, run_key: str
+    asked: _Asked, bucket: buckets.S3Bucket, producer: str, run_key: str
 ) -> list[str]:
     """In a project with a remote, ``producer``'s ``run_key`` is the key of its row there."""
     if not asked.remote:
@@ -1218,7 +1218,7 @@ def test_a_step_that_fails_after_its_decision_ends_alike_on_every_surface(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
-    bucket: helpers.S3Bucket,
+    bucket: buckets.S3Bucket,
     projects: helpers.SharedProjects,
     case: _Input,
     surfaces: tuple[str, ...],

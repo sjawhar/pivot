@@ -548,6 +548,10 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
             "workspace.DISK in listing.read(None, output_hash, files_dir, view=workspace.DISK, published=published)": CACHE_OBJECTS
         },
         "_current_hash": {"path.is_file()": PAST_VIEW},
+        "_lstat_mode": {
+            "os.lstat(path)": VIEW,
+            "workspace.DISK in view is workspace.DISK": DISK_IDENTITY,
+        },
         "_metadata_controls": {
             "(root / '.pivot').resolve()": CONTROL_PATHS,
             "control.resolve()": CONTROL_PATHS,
@@ -774,6 +778,10 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
             "os.path.realpath(written)": CONTROL_PATHS,
         },
         "_ordering_databases": {"(state_dir / 'state.lmdb').is_dir()": CONTROL_PATHS},
+        "_read_text": {
+            "open(path, 'rb')": VIEW,
+            "workspace.DISK in view is workspace.DISK": DISK_IDENTITY,
+        },
         "find_orphaned_locks": {
             "stages_dir.rglob(f'*{_RESTART_PROOF_SUFFIX}')": PAST_VIEW,
             "stages_dir.rglob(f'*{listing.SUFFIX}')": PAST_VIEW,
@@ -863,7 +871,7 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
             "lmdb.open(str(lmdb_path), map_size=_MAP_SIZE, max_spare_txns=0, readonly=True)": CONTROL_PATHS,
             "workspace.DISK in _write_refusal(lmdb_path, workspace.DISK)": CONTROL_PATHS,
         },
-        "has_database": {"os.path.exists(state_dir / 'state.lmdb')": CONTROL_PATHS},
+        "has_database": {"os.path.exists(os.path.join(state_dir, 'state.lmdb'))": CONTROL_PATHS},
         "open_readonly": {
             "(state_dir / 'state.lmdb').exists()": CONTROL_PATHS,
             "os.statvfs(lmdb_path)": CONTROL_PATHS,
@@ -1424,6 +1432,7 @@ CHECKS: dict[str, dict[str, tuple[str, ...]]] = {
             "view.removed",
             "view.restored",
         ),
+        "_lstat_mode": ("view.lstat",),
         "_walk_viewed": (
             "_restored_entries",
             "_walk_meets",
@@ -1542,6 +1551,7 @@ CHECKS: dict[str, dict[str, tuple[str, ...]]] = {
             "view.restored",
             "view.restored_in",
         ),
+        "_read_text": ("workspace.read_bytes",),
         "find_orphaned_locks": (
             "state_dir_mod.is_dir",
             "state_dir_mod.is_file",

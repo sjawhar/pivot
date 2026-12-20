@@ -10,7 +10,7 @@ import pytest
 
 from pivot import exceptions, explain, loaders, types
 from pivot.storage import cache, listing, lock, stage_files, workspace
-from tests import helpers
+from tests import buckets, helpers
 from tests import test_status_run_cache_walk as walk
 from tests.cli import test_shared_run_cache as shared
 from tests.remote import test_remote_run_cache as restores
@@ -439,7 +439,7 @@ _REFUSED_LISTINGS = [
 def test_a_refused_committed_listing_gives_way_to_the_listing_an_earlier_row_downloaded(  # noqa: PLR0913 - the listing and output beside each outcome
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    bucket: helpers.S3Bucket,
+    bucket: buckets.S3Bucket,
     refuse: Callable[[pathlib.Path], None],
     arrange_output: Callable[[pathlib.Path], object],
     outcomes: dict[str, str],
@@ -513,12 +513,12 @@ _NOT_A_LISTING_PIPELINE = _EMPTY_FILE_PIPELINE.replace('return ""', 'return "not
 _BOTH_RESTORED = {"p/a": "run_cache", "p/b": "run_cache"}
 
 
-def _helper_keep_row(bucket: helpers.S3Bucket, row_key: str, object_hash: str) -> None:
+def _helper_keep_row(bucket: buckets.S3Bucket, row_key: str, object_hash: str) -> None:
     """Leave the row at ``row_key`` as its run pushed it."""
     del bucket, row_key, object_hash
 
 
-def _helper_directory_row_at(bucket: helpers.S3Bucket, row_key: str, object_hash: str) -> None:
+def _helper_directory_row_at(bucket: buckets.S3Bucket, row_key: str, object_hash: str) -> None:
     """Make the row at ``row_key`` record its directory output as a directory of no files at
     ``object_hash``, p/a's file object: an empty directory where that file is empty, whose
     listing is those bytes, as a stage cannot return an empty directory (``stage_def``); a
@@ -566,10 +566,10 @@ _FILE_OBJECT_ROWS = [
 def test_a_directory_whose_listing_an_earlier_row_downloaded_as_a_file_is_read_as_the_run_reads_it(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    bucket: helpers.S3Bucket,
+    bucket: buckets.S3Bucket,
     pipeline: str,
     written: bytes,
-    edit: Callable[[helpers.S3Bucket, str, str], None],
+    edit: Callable[[buckets.S3Bucket, str, str], None],
     outcomes: dict[str, str],
     named: str,
     request: pytest.FixtureRequest,

@@ -47,7 +47,7 @@ from pivot import api, compose, discovery, parameters, run_history, skip, stage_
 from pivot.engine import agent_rpc, engine, sinks, sources
 from pivot.remote import keys
 from pivot.storage import cache, listing, lock, state, workspace
-from tests import editable_finders, helpers
+from tests import buckets, editable_finders, helpers
 from tests.cli import keep_going_agreement
 from tests.cli import test_cli_params as params_tests
 from tests.cli import test_shared_run_cache as shared
@@ -1686,7 +1686,7 @@ def test_a_deepest_param_changed_only_at_its_innermost_level_runs_and_back_is_ru
     assert_agree(back, _run(root))
 
 
-def _bucket_record(bucket: helpers.S3Bucket) -> dict[str, Any]:
+def _bucket_record(bucket: buckets.S3Bucket) -> dict[str, Any]:
     """``bucket`` as a seed's record holds it: its name, its remote's URL and each object it
     holds, by key, in base64."""
     return {
@@ -1706,7 +1706,7 @@ def _chain_project(base: pathlib.Path, endpoint: str, length: int) -> dict[str, 
     (``shared._run_and_push``). Recorded as the path of each of ``shared._Clones``, relative
     to ``base``, the run key of each stage clone A ran, and the bucket after the push
     (``_bucket_record``)."""
-    bucket = helpers.s3_bucket(endpoint)
+    bucket = buckets.s3_bucket(endpoint)
     source = base / "source"
     source.mkdir(parents=True)
     stages = [_helper_read, _helper_tail, _helper_last][:length]
@@ -1738,7 +1738,7 @@ def _missing_read_project(base: pathlib.Path, endpoint: str) -> dict[str, Any]:
     ``base``, and the bucket after the push (``_bucket_record``)."""
     base.mkdir()
     root = _project(base, "hash")
-    bucket = helpers.s3_bucket(endpoint)
+    bucket = buckets.s3_bucket(endpoint)
     remote = bucket.remote
     _configure(root, {"remotes.origin": remote.url, "default_remote": "origin"})
     snapshot = root / "snapshot.txt"
@@ -1761,17 +1761,17 @@ def _missing_read_project(base: pathlib.Path, endpoint: str) -> dict[str, Any]:
     return {"cold": str(cold.relative_to(base)), **_bucket_record(bucket)}
 
 
-def _helper_index_nothing(root: pathlib.Path, remote: helpers.Remote) -> None:
+def _helper_index_nothing(root: pathlib.Path, remote: buckets.Remote) -> None:
     """Leave the remote index of the clone at ``root`` empty."""
 
 
-def _helper_index_for_another_url(root: pathlib.Path, remote: helpers.Remote) -> None:
+def _helper_index_for_another_url(root: pathlib.Path, remote: buckets.Remote) -> None:
     """Record in the remote index of the clone at ``root`` the object test/read reads, for a URL
     other than ``remote``'s."""
     _index_read_object(root, remote.url + "-other")
 
 
-def _helper_index_for_the_remote(root: pathlib.Path, remote: helpers.Remote) -> None:
+def _helper_index_for_the_remote(root: pathlib.Path, remote: buckets.Remote) -> None:
     """Record in the remote index of the clone at ``root`` the object test/read reads, for
     ``remote``'s URL."""
     _index_read_object(root, remote.url)
@@ -1793,7 +1793,7 @@ class _Chain(NamedTuple):
 
     base: pathlib.Path
     made: shared._Clones
-    bucket: helpers.S3Bucket
+    bucket: buckets.S3Bucket
     run_keys: dict[str, str]
     objects: dict[str, bytes]
 
@@ -1807,8 +1807,8 @@ class _RemoteSeeds:
     _base: pathlib.Path
     _endpoint: str
     _chains: dict[int, _Chain]
-    _missing_read: tuple[pathlib.Path, helpers.Remote] | None
-    _reach: helpers.S3Bucket | None
+    _missing_read: tuple[pathlib.Path, buckets.Remote] | None
+    _reach: buckets.S3Bucket | None
 
     def __init__(self, base: pathlib.Path, endpoint: str) -> None:
         self._base = base
@@ -1817,24 +1817,24 @@ class _RemoteSeeds:
         self._missing_read = None
         self._reach = None
 
-    def _bucket(self, record: Mapping[str, Any]) -> tuple[helpers.S3Bucket, dict[str, bytes]]:
+    def _bucket(self, record: Mapping[str, Any]) -> tuple[buckets.S3Bucket, dict[str, bytes]]:
         """The bucket a seed's ``record`` names (``_bucket_record``) on this process's moto
         server, holding the record's objects, and those objects. The bucket of a seed this
         process built is there already, and making it again keeps it."""
         if self._reach is None:
             # A client of the server, and the environment that reaches it
-            self._reach = helpers.s3_bucket(self._endpoint)
+            self._reach = buckets.s3_bucket(self._endpoint)
         client, name = self._reach.client, record["bucket"]
         objects = {key: base64.b64decode(body) for key, body in record["objects"].items()}
         client.create_bucket(Bucket=name)
         for key, body in objects.items():
             client.put_object(Bucket=name, Key=key, Body=body)
-        remote = helpers.Remote(record["url"], self._reach.remote.env)
-        return helpers.S3Bucket(remote, client, name), objects
+        remote = buckets.Remote(record["url"], self._reach.remote.env)
+        return buckets.S3Bucket(remote, client, name), objects
 
     def chain(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, length: int
-    ) -> tuple[shared._Clones, helpers.S3Bucket, dict[str, str]]:
+    ) -> tuple[shared._Clones, buckets.S3Bucket, dict[str, str]]:
         """A copy in ``tmp_path`` of the chain of ``length`` stages (``_chain_project``), whose
         bucket holds again what clone A's push left there, which this process's environment
         reaches; and the run key of each stage clone A ran."""
@@ -1868,8 +1868,8 @@ class _RemoteSeeds:
         self,
         tmp_path: pathlib.Path,
         monkeypatch: pytest.MonkeyPatch,
-        index: Callable[[pathlib.Path, helpers.Remote], None],
-    ) -> tuple[pathlib.Path, helpers.Remote]:
+        index: Callable[[pathlib.Path, buckets.Remote], None],
+    ) -> tuple[pathlib.Path, buckets.Remote]:
         """A copy in ``tmp_path`` of the fresh clone ``_missing_read_project`` makes, whose
         remote this process's environment reaches, and that remote. ``index`` sets up the copy's
         remote index for that remote (``_helper_index_nothing``, ``_helper_index_for_the_remote``,
@@ -1907,7 +1907,7 @@ def _remote_project(
     *,
     asked: bool = True,
     length: int = 3,
-) -> tuple[shared._Clones, helpers.S3Bucket, dict[str, str]]:
+) -> tuple[shared._Clones, buckets.S3Bucket, dict[str, str]]:
     """The chain of ``length`` stages that clone A ran and pushed (``_RemoteSeeds.chain``),
     with the remote run cache on in clone B where ``asked``."""
     made, bucket, run_keys = remote_seeds.chain(tmp_path, monkeypatch, length)
@@ -2134,11 +2134,11 @@ def _serving[S: http.server.ThreadingHTTPServer](server: S) -> Iterator[S]:
 # How a test spoils p/first's row read: given clone A and B, their bucket, p/first's run key, the
 # test's exit stack and its monkeypatch, it returns the cause each surface names for the miss
 type _RowMiss = Callable[
-    [shared._Clones, helpers.S3Bucket, str, contextlib.ExitStack, pytest.MonkeyPatch], str
+    [shared._Clones, buckets.S3Bucket, str, contextlib.ExitStack, pytest.MonkeyPatch], str
 ]
 
 
-def _helper_put_row(bucket: helpers.S3Bucket, key: str, body: bytes) -> None:
+def _helper_put_row(bucket: buckets.S3Bucket, key: str, body: bytes) -> None:
     """Put ``body`` on the remote as p/first's row at run key ``key``."""
     row_key = keys.run_cache_key(shared._PREFIX, "p/first", key)
     bucket.client.put_object(Bucket=bucket.name, Key=row_key, Body=body)
@@ -2146,7 +2146,7 @@ def _helper_put_row(bucket: helpers.S3Bucket, key: str, body: bytes) -> None:
 
 def _helper_row_not_json(
     made: shared._Clones,
-    bucket: helpers.S3Bucket,
+    bucket: buckets.S3Bucket,
     key: str,
     stack: contextlib.ExitStack,
     monkeypatch: pytest.MonkeyPatch,
@@ -2157,7 +2157,7 @@ def _helper_row_not_json(
 
 def _helper_row_of_other_outputs(
     made: shared._Clones,
-    bucket: helpers.S3Bucket,
+    bucket: buckets.S3Bucket,
     key: str,
     stack: contextlib.ExitStack,
     monkeypatch: pytest.MonkeyPatch,
@@ -2171,7 +2171,7 @@ def _helper_row_of_other_outputs(
 
 def _helper_row_object_missing(
     made: shared._Clones,
-    bucket: helpers.S3Bucket,
+    bucket: buckets.S3Bucket,
     key: str,
     stack: contextlib.ExitStack,
     monkeypatch: pytest.MonkeyPatch,
@@ -2194,7 +2194,7 @@ def _helper_fault_endpoint(
 
 def _helper_row_read_refused(
     made: shared._Clones,
-    bucket: helpers.S3Bucket,
+    bucket: buckets.S3Bucket,
     key: str,
     stack: contextlib.ExitStack,
     monkeypatch: pytest.MonkeyPatch,
@@ -2205,7 +2205,7 @@ def _helper_row_read_refused(
 
 def _helper_row_read_error(
     made: shared._Clones,
-    bucket: helpers.S3Bucket,
+    bucket: buckets.S3Bucket,
     key: str,
     stack: contextlib.ExitStack,
     monkeypatch: pytest.MonkeyPatch,
@@ -2365,7 +2365,7 @@ def test_an_incremental_metric_or_unsafe_stage_with_no_matching_lock_reads_no_ro
                 run_cache_entry=entry,
             ),
         )
-    bucket = helpers.reached_s3_bucket(request.getfixturevalue("moto_services")["s3"], monkeypatch)
+    bucket = buckets.reached_s3_bucket(request.getfixturevalue("moto_services")["s3"], monkeypatch)
     bucket.client.put_object(
         Bucket=bucket.name,
         Key=keys.run_cache_key(shared._PREFIX, stage, key),
@@ -2668,7 +2668,7 @@ def test_absent_objects_read_by_hash_are_run(
     tmp_path: pathlib.Path,
     remote_seeds: _RemoteSeeds,
     monkeypatch: pytest.MonkeyPatch,
-    index: Callable[[pathlib.Path, helpers.Remote], None],
+    index: Callable[[pathlib.Path, buckets.Remote], None],
     surfaces: tuple[str, ...],
 ) -> None:
     """The fresh clone's cache lacks the object test/read read by hash, and no remote index entry
@@ -2756,7 +2756,7 @@ def test_status_remote_decides_on_the_remote_index_it_corrects(
     that entry, before it decides the stages it shows: it runs test/read, as the `pivot repro`
     after it does, at the same run key."""
     root, remote = remote_seeds.missing_read(tmp_path, monkeypatch, _helper_index_nothing)
-    lost = helpers.s3_bucket(remote.env["AWS_ENDPOINT_URL"]).remote
+    lost = buckets.s3_bucket(remote.env["AWS_ENDPOINT_URL"]).remote
     _configure(root, {"remotes.origin": lost.url})
     _index_read_object(root, lost.url)
     assert [(row["stage"], row["outcome"]) for row in _api_rows(root)] == [("test/read", "skip")]

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from pivot import discovery
-from tests import conftest
+from tests import conftest, owner_access
 
 if TYPE_CHECKING:
     import pathlib
@@ -38,7 +38,7 @@ def test_restore_owner_access_makes_locked_directories_deletable_and_changes_not
     unreadable.chmod(0)
     (root / "link").symlink_to(outside, target_is_directory=True)
 
-    conftest.restore_owner_access(root)
+    owner_access.restore_owner_access(root)
 
     shutil.rmtree(root)
     assert stat.S_IMODE(locked.stat().st_mode) == 0o555, "Should not follow a symlink out"

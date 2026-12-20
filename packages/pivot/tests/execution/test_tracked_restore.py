@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import contextlib
 import errno
 import fcntl
 import functools
-import logging
 import os
 import pathlib
 import shutil
@@ -114,31 +112,6 @@ def _helper_found_in_reverse(monkeypatch: pytest.MonkeyPatch) -> None:
         )
 
 
-@contextlib.contextmanager
-def _caught_warnings(caplog: pytest.LogCaptureFixture) -> Generator[list[str]]:
-    """The message of each warning the pre-flight's modules (``executor.core`` and the restore's,
-    ``executor.tracked_restore``) log in the block, filled in when the block ends. `pivot track`
-    sets up the CLI's logging, which takes every handler off the root logger, caplog's among
-    them, so the block puts caplog's back on for its length when it is not there."""
-    root = logging.getLogger()
-    added = caplog.handler not in root.handlers
-    if added:
-        root.addHandler(caplog.handler)
-    caught = list[str]()
-    try:
-        with caplog.at_level(logging.WARNING):
-            caplog.clear()
-            yield caught
-    finally:
-        if added:
-            root.removeHandler(caplog.handler)
-    caught.extend(
-        record.getMessage()
-        for record in caplog.records
-        if record.name in (executor_core.logger.name, tracked_restore.logger.name)
-    )
-
-
 def _tracked_images(
     runner: click.testing.CliRunner, root: pathlib.Path, *, cached_listing: bool
 ) -> tuple[pathlib.Path, track.PvtData, pathlib.Path]:
@@ -180,9 +153,9 @@ def test_a_lost_listing_leaves_its_directory_missing_in_leave_out_mode_and_stops
         + f"not to the directory hash {record['hash']} its lock or .pvt records"
     )
 
-    with _caught_warnings(caplog) as dry_run_warnings:
+    with helpers.caught_warnings(caplog) as dry_run_warnings:
         found = _predicted(pipeline_dir)
-    with _caught_warnings(caplog) as run_warnings:
+    with helpers.caught_warnings(caplog) as run_warnings:
         missing = _restored(pipeline_dir)
     with pytest.raises(exceptions.ListingUnavailableError) as exc_info:
         _refused(pipeline_dir)
@@ -231,7 +204,7 @@ def test_any_other_corrupt_listing_stops_the_dry_run_as_it_stops_the_leave_out_r
             + f"directory hash {record['hash']} its lock or .pvt records"
         )
 
-    with _caught_warnings(caplog) as warnings:
+    with helpers.caught_warnings(caplog) as warnings:
         with pytest.raises(exceptions.CorruptListingError) as dry_run_error:
             _predicted(pipeline_dir)
         with pytest.raises(exceptions.CorruptListingError) as run_error:
@@ -279,9 +252,9 @@ def test_an_unreadable_cached_listing_leaves_its_directory_missing_in_leave_out_
 
     locked.chmod(0)
     try:
-        with _caught_warnings(caplog) as dry_run_warnings:
+        with helpers.caught_warnings(caplog) as dry_run_warnings:
             found = _predicted(pipeline_dir)
-        with _caught_warnings(caplog) as run_warnings:
+        with helpers.caught_warnings(caplog) as run_warnings:
             missing = _restored(pipeline_dir)
         with pytest.raises((exceptions.ListingUnavailableError, PermissionError)) as exc_info:
             _refused(pipeline_dir)
@@ -393,9 +366,9 @@ def test_a_restore_that_cannot_write_leaves_its_path_missing_in_leave_out_mode_o
 
     locked.chmod(0o555)
     try:
-        with _caught_warnings(caplog) as dry_run_warnings:
+        with helpers.caught_warnings(caplog) as dry_run_warnings:
             found = _predicted(pipeline_dir)
-        with _caught_warnings(caplog) as run_warnings:
+        with helpers.caught_warnings(caplog) as run_warnings:
             missing = _restored(pipeline_dir)
         with pytest.raises(PermissionError) as predicted:
             _predicted(pipeline_dir, tolerate_failed_restore=False)
@@ -473,9 +446,9 @@ def test_a_tracked_restore_s_chmod_reaches_no_tracked_restore_before_it(
     _helper_found_in_reverse(monkeypatch)
     data.chmod(0o555)
     try:
-        with _caught_warnings(caplog) as predicted_warnings:
+        with helpers.caught_warnings(caplog) as predicted_warnings:
             found = _predicted(pipeline_dir)
-        with _caught_warnings(caplog) as run_warnings:
+        with helpers.caught_warnings(caplog) as run_warnings:
             missing = _restored(pipeline_dir)
     finally:
         data.chmod(0o755)
@@ -512,9 +485,9 @@ def test_a_failed_tracked_restore_s_chmod_reaches_no_later_tracked_restore(
     orphan.chmod(0)
     data.chmod(0o555)
     try:
-        with _caught_warnings(caplog) as predicted_warnings:
+        with helpers.caught_warnings(caplog) as predicted_warnings:
             found = _predicted(pipeline_dir)
-        with _caught_warnings(caplog) as run_warnings:
+        with helpers.caught_warnings(caplog) as run_warnings:
             missing = _restored(pipeline_dir)
         mode = stat.S_IMODE(data.stat().st_mode)
     finally:
@@ -559,9 +532,9 @@ def test_a_tracked_directory_restore_writes_where_its_stale_temporaries_removal_
     os.utime(stale, (old, old))
     data.chmod(0o555)
     try:
-        with _caught_warnings(caplog) as predicted_warnings:
+        with helpers.caught_warnings(caplog) as predicted_warnings:
             found = _predicted(pipeline_dir)
-        with _caught_warnings(caplog) as run_warnings:
+        with helpers.caught_warnings(caplog) as run_warnings:
             missing = _restored(pipeline_dir)
     finally:
         data.chmod(0o755)
@@ -615,9 +588,9 @@ def test_a_restore_that_cannot_read_its_cache_object_leaves_its_path_missing_in_
 
     locked.chmod(0)
     try:
-        with _caught_warnings(caplog) as dry_run_warnings:
+        with helpers.caught_warnings(caplog) as dry_run_warnings:
             found = _predicted(pipeline_dir)
-        with _caught_warnings(caplog) as run_warnings:
+        with helpers.caught_warnings(caplog) as run_warnings:
             missing = _restored(pipeline_dir)
         with pytest.raises(PermissionError):
             _refused(pipeline_dir)
@@ -680,13 +653,13 @@ def test_a_link_only_restore_refuses_an_unreadable_object_before_opening_it(
     cache_object.chmod(0)
     try:
         with (
-            _caught_warnings(caplog) as dry_run_warnings,
+            helpers.caught_warnings(caplog) as dry_run_warnings,
             pytest.raises(exceptions.CacheModeCollisionError) as dry_run_error,
         ):
             _predicted(pipeline_dir)
         assert not os.path.lexists(data_path)
         with (
-            _caught_warnings(caplog) as run_warnings,
+            helpers.caught_warnings(caplog) as run_warnings,
             pytest.raises(exceptions.CacheModeCollisionError) as run_error,
         ):
             _restored(pipeline_dir)
@@ -729,11 +702,11 @@ def test_an_entry_the_restore_does_not_replace_leaves_its_path_missing_in_leave_
     helpers.occupy(data_path, occupant)
     entry = stat.S_IFMT(os.lstat(data_path).st_mode)
 
-    with _caught_warnings(caplog) as dry_run_warnings:
+    with helpers.caught_warnings(caplog) as dry_run_warnings:
         found = helpers.call_without_waiting(
             lambda: _predicted(pipeline_dir), lambda: helpers.free_fifo(data_path)
         )
-    with _caught_warnings(caplog) as run_warnings:
+    with helpers.caught_warnings(caplog) as run_warnings:
         missing = helpers.call_without_waiting(
             lambda: _restored(pipeline_dir), lambda: helpers.free_fifo(data_path)
         )
@@ -856,9 +829,9 @@ def test_a_hardlink_only_restore_across_devices_fails_the_prediction_as_it_fails
     config_io.clear_config_cache()
 
     if tolerate:
-        with _caught_warnings(caplog) as dry_run_warnings:
+        with helpers.caught_warnings(caplog) as dry_run_warnings:
             found = _predicted(pipeline_dir)
-        with _caught_warnings(caplog) as run_warnings:
+        with helpers.caught_warnings(caplog) as run_warnings:
             missing = _restored(pipeline_dir)
         assert found.missing == missing == _failed(data_path)
         assert len(run_warnings) == 1, run_warnings
@@ -904,9 +877,9 @@ def test_a_restore_whose_lock_file_cannot_be_opened_fails_the_prediction_as_it_f
         lock_file.write_text("")
         lock_file.chmod(0)
 
-    with _caught_warnings(caplog) as dry_run_warnings:
+    with helpers.caught_warnings(caplog) as dry_run_warnings:
         found = _predicted(pipeline_dir)
-    with _caught_warnings(caplog) as run_warnings:
+    with helpers.caught_warnings(caplog) as run_warnings:
         missing = _restored(pipeline_dir)
     with pytest.raises(OSError) as foreseen:
         _predicted(pipeline_dir, tolerate_failed_restore=False)
@@ -949,9 +922,9 @@ def test_a_tracked_restores_flock_refusal_fails_the_prediction_as_it_fails_the_r
         fcntl, "flock", functools.partial(_refuse_restore_flock, lock_file, fcntl.flock)
     )
 
-    with _caught_warnings(caplog) as dry_run_warnings:
+    with helpers.caught_warnings(caplog) as dry_run_warnings:
         found = _predicted(pipeline_dir)
-    with _caught_warnings(caplog) as run_warnings:
+    with helpers.caught_warnings(caplog) as run_warnings:
         missing = _restored(pipeline_dir)
     with pytest.raises(OSError) as foreseen:
         _predicted(pipeline_dir, tolerate_failed_restore=False)
@@ -995,9 +968,9 @@ def test_an_invalid_tree_meets_the_restore_lock_before_its_missing_member(
     lock_dir = state_dir / "locks"
     lock_dir.write_text("not a directory")
 
-    with _caught_warnings(caplog) as predicted_warnings:
+    with helpers.caught_warnings(caplog) as predicted_warnings:
         predicted = _predicted(pipeline_dir)
-    with _caught_warnings(caplog) as direct_warnings:
+    with helpers.caught_warnings(caplog) as direct_warnings:
         direct = tracked_restore.restore_tracked(
             images, record, cache_dir, pipeline_dir, state_dir, [], tolerate_missing=True
         )
@@ -1037,7 +1010,7 @@ def test_a_missing_file_object_is_absent_before_the_restore_lock(
     lock_dir = state_dir / "locks"
     lock_dir.write_text("not a directory")
 
-    with _caught_warnings(caplog) as predicted_warnings:
+    with helpers.caught_warnings(caplog) as predicted_warnings:
         predicted = tracked_restore.check_tracked(
             data_path,
             record,
@@ -1048,7 +1021,7 @@ def test_a_missing_file_object_is_absent_before_the_restore_lock(
             project_root=pipeline_dir,
             tolerate_failed=False,
         )
-    with _caught_warnings(caplog) as direct_warnings:
+    with helpers.caught_warnings(caplog) as direct_warnings:
         direct = tracked_restore.restore_tracked(
             data_path, record, cache_dir, pipeline_dir, state_dir, [], tolerate_missing=False
         )
@@ -1095,7 +1068,7 @@ def test_a_tree_link_a_read_only_directory_refuses_falls_back_to_an_absent_membe
 
     data.chmod(0o555)
     try:
-        with _caught_warnings(caplog) as predicted_warnings:
+        with helpers.caught_warnings(caplog) as predicted_warnings:
             predicted = tracked_restore.check_tracked(
                 images,
                 record,
@@ -1106,7 +1079,7 @@ def test_a_tree_link_a_read_only_directory_refuses_falls_back_to_an_absent_membe
                 project_root=pipeline_dir,
                 tolerate_failed=False,
             )
-        with _caught_warnings(caplog) as direct_warnings:
+        with helpers.caught_warnings(caplog) as direct_warnings:
             direct = tracked_restore.restore_tracked(
                 images, record, cache_dir, pipeline_dir, state_dir, [], tolerate_missing=False
             )

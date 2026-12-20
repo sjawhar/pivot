@@ -13,7 +13,7 @@ import yaml
 
 from pivot import cli, types
 from pivot.storage import cache, listing
-from tests import conftest, helpers
+from tests import buckets, conftest, helpers
 from tests.cli import test_skip_decision_agreement as agreement
 from tests.storage import test_cache_tree_links as tree_links
 
@@ -180,9 +180,9 @@ with Pipeline("p") as pipeline:
 
 
 @pytest.fixture
-def bucket(moto_services: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> helpers.S3Bucket:
+def bucket(moto_services: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> buckets.S3Bucket:
     """A fresh bucket on the in-process moto server, as the remote ``s3://<bucket>/cache``."""
-    return helpers.reached_s3_bucket(moto_services["s3"], monkeypatch)
+    return buckets.reached_s3_bucket(moto_services["s3"], monkeypatch)
 
 
 def _helper_cli(
@@ -201,7 +201,7 @@ def _helper_restored(result: click.testing.Result, output: pathlib.Path) -> tupl
 
 
 def test_each_command_that_expands_finds_the_listing_two_older_locks_hold(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path, bucket: helpers.S3Bucket
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, bucket: buckets.S3Bucket
 ) -> None:
     """p/plan's and p/mirror's locks are an older pivot's, each listing its directory inline, and
     both directories list the same files, so they record one listing L; no listing file stands

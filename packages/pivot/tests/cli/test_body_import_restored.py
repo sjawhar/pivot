@@ -74,7 +74,9 @@ The families of runs the other rows predict (``_COMMANDS``): `pivot repro` plain
 job (``_PARTS``): the predictions, as ``family:kind``, of the runs that part names, each run
 predicted and made in a project of its own. Between them the cases read every prediction of
 every family, and each case of the range ``PIVOT_DIFFERENTIAL_SEEDS`` names reads every
-prediction of its test's runs.
+prediction of its test's runs. The controls and the pairs of ``_SEEDED_ONLY``, no regression
+row, run only in that range: each value each takes of its test's parameters is another case's of
+the normal test job.
 """
 
 from __future__ import annotations
@@ -97,14 +99,16 @@ import yaml
 from pivot import loaded_source
 from pivot.engine import agent_rpc, engine, sinks, sources
 from pivot.storage import state
-from tests import editable_finders, helpers
+from tests import buckets, editable_finders, helpers
 from tests.cli import test_shared_run_cache as shared
 from tests.cli import test_skip_decision_agreement as agreement
 
 if TYPE_CHECKING:
     import pathlib
     import subprocess
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
+
+    from _pytest.mark import ParameterSet
 
     from pivot import api
     from pivot.engine.types import StageCompleted
@@ -532,6 +536,9 @@ _NB_TEST = (
     "test_a_module_a_filesystem_finder_takes_by_its_own_suffix_is_refused_as_the_start_restores_it"
 )
 _CF_TEST = "test_a_function_compiled_under_a_file_the_start_restores_is_classified_as_the_run_does"
+_IC_TEST = "test_an_explain_inside_a_run_leaves_the_import_caches_to_the_run"
+_FL_TEST = "test_an_explain_lends_the_next_step_nothing_of_its_view"
+_CV_TEST = "test_a_function_classified_through_an_explain_reaches_no_run_in_one_process"
 
 # The predictions each case of a test that compares several reads in the normal test job
 # (``family:kind``), by the case's node name. An ENS row's part holds, for each run it names,
@@ -540,21 +547,13 @@ _PARTS: dict[str, tuple[str, ...]] = {
     f"{_GM_TEST}[GM1-restored-file]": ("checkout:dry_run",),
     f"{_GM_TEST}[GM0-file-present]": ("checkout_keep_going:explain",),
     f"{_GM_TEST}[GP1-restored-package]": ("checkout_leave_out:dry_run",),
-    f"{_GM_TEST}[GP0-package-present]": ("checkout:explain",),
     f"{_GM_TEST}[GL1-locked-restored-file]": ("checkout_keep_going:dry_run",),
-    f"{_GM_TEST}[GL0-locked-file-present]": ("checkout_leave_out:explain",),
     f"{_GM_TEST}[GD1-dangling-link-restored]": ("checkout:dry_run",),
-    f"{_GM_TEST}[GD0-link-target-present]": ("checkout_keep_going:explain",),
     f"{_FI_TEST}[FI1-link-in-removed-output]": ("plain:dry_run",),
     f"{_FI_TEST}[FI0-link-kept]": ("plain:status_explain",),
-    f"{_MW_TEST}[MW1-named-before-the-restore]": ("plain:api",),
-    f"{_MW_TEST}[MW0-present]": ("checkout_leave_out:explain",),
-    f"{_MW_TEST}[MW0T-restored-behind-a-root-link]": ("plain:status",),
+    f"{_MW_TEST}[MW1-named-before-the-restore]": ("plain:api", "plain:status"),
     f"{_MW_TEST}[MW0T0-present]": ("checkout:dry_run",),
     f"{_MD_TEST}[MW1D-named-before-the-restore]": ("plain:rpc",),
-    f"{_MD_TEST}[MW0D-present]": ("checkout_keep_going:dry_run",),
-    f"{_MD_TEST}[MW0TD-restored-alone]": ("plain:explain",),
-    f"{_MD_TEST}[MW1DN-under-unimported-namespaces]": ("checkout_leave_out:dry_run",),
     f"{_MD_TEST}[MW0DN-present-under-namespaces]": ("plain:status_explain",),
     f"{_MF_TEST}[MW1F-resolved-before-the-restore]": ("plain:dry_run",),
     f"{_MF_TEST}[MW0FT-resolved-after-it-alone]": ("checkout:explain",),
@@ -573,7 +572,6 @@ _PARTS: dict[str, tuple[str, ...]] = {
         "checkout_leave_out:dry_run",
         "checkout_leave_out:explain",
     ),
-    f"{_ENS_TEST}[ENS0-present]": ("checkout_keep_going:dry_run", "checkout_keep_going:explain"),
     f"{_ENS_TEST}[ENSC0-present-commit]": ("checkout:dry_run", "checkout:explain"),
     f"{_VN_TEST}[VN1-portion-in-a-restored-output]": ("leave_out:dry_run",),
     f"{_VN_TEST}[VN0-portion-untouched]": ("keep_going:explain",),
@@ -584,15 +582,12 @@ _PARTS: dict[str, tuple[str, ...]] = {
     f"{_ZD_TEST}[ZD1-archive-in-a-restored-output]": ("plain:dry_run",),
     f"{_ZD_TEST}[ZD0-archive-untouched]": ("leave_out:explain",),
     f"{_PN_TEST}[VN2-nested-portion-in-a-restored-output]": ("plain:dry_run",),
-    f"{_PN_TEST}[VN2C-nested-portion-untouched]": ("leave_out:explain",),
     f"{_PN_TEST}[VN3-extended-parent-portion-in-a-restored-output]": ("keep_going:dry_run",),
     f"{_PN_TEST}[VN3C-extended-parent-portion-untouched]": ("plain:explain",),
     f"{_PC_TEST}[PI1-init-restored-with-other-bytes]": ("leave_out:dry_run",),
     f"{_PC_TEST}[PI0-init-restored-as-it-stands]": ("keep_going:explain",),
     f"{_PC_TEST}[PR1-init-removed]": ("plain:dry_run",),
-    f"{_PC_TEST}[PR0-init-kept]": ("leave_out:explain",),
     f"{_PC_TEST}[PS1-scanned-portion-restored]": ("keep_going:dry_run",),
-    f"{_PC_TEST}[PS0-scanned-portion-kept]": ("plain:explain",),
     f"{_ZR_TEST}[ZR1-archive-object-only-on-the-remote]": ("plain:dry_run",),
     f"{_ZR_TEST}[ZR0-archive-restored-before]": ("keep_going:explain",),
     f"{_NB_TEST}[NB1-nbpy-file-restored]": ("checkout_leave_out:dry_run",),
@@ -602,7 +597,6 @@ _PARTS: dict[str, tuple[str, ...]] = {
     f"{_CF_TEST}[SK0F-both-restored]": ("checkout_leave_out:dry_run",),
     f"{_CF_TEST}[SK1R0-file-present]": ("checkout:explain",),
     f"{_CF_TEST}[CV1-called-function-restored]": ("checkout_keep_going:dry_run",),
-    f"{_CF_TEST}[CV0F-file-present]": ("checkout_leave_out:explain",),
 }
 
 # The regression rows whose defect was first seen on the dry run, the first prediction each
@@ -643,11 +637,63 @@ _EDITABLE_START_ROWS = [
 ]
 _EDITABLE_START_CASES = [f"{_EDITABLE_START_TEST}[{param.id}]" for param in _EDITABLE_START_ROWS]
 
+# The controls and pairs that run only where the range PIVOT_DIFFERENTIAL_SEEDS names them: no
+# regression row, and each value each takes of its test's parameters (``_helper_values``) is
+# another case's of the normal test job
+_SEEDED_ONLY = frozenset(
+    {
+        f"{_GM_TEST}[GP0-package-present]",
+        f"{_GM_TEST}[GL0-locked-file-present]",
+        f"{_GM_TEST}[GD0-link-target-present]",
+        f"{_MW_TEST}[MW0-present]",
+        f"{_MW_TEST}[MW0T-restored-behind-a-root-link]",
+        f"{_MD_TEST}[MW0D-present]",
+        f"{_MD_TEST}[MW0TD-restored-alone]",
+        f"{_MD_TEST}[MW1DN-under-unimported-namespaces]",
+        f"{_ENS_TEST}[ENS0-present]",
+        f"{_PN_TEST}[VN2C-nested-portion-untouched]",
+        f"{_PC_TEST}[PR0-init-kept]",
+        f"{_PC_TEST}[PS0-scanned-portion-kept]",
+        f"{_CF_TEST}[CV0F-file-present]",
+        f"{_IC_TEST}[IC0-package-present]",
+        f"{_IC_TEST}[IP1-restored-path-entry]",
+        f"{_FL_TEST}[link-in-removed-output-FLC]",
+        f"{_FL_TEST}[kept-FL]",
+        f"{_CV_TEST}[CV1-restored-order-B]",
+        f"{_CV_TEST}[CV1C-present-order-A-explain-inside-the-run]",
+    }
+)
+
 # The full grid: each case, on every prediction of its runs.
-_FULL = [*list(_PARTS), *_EDITABLE_START_CASES]
+_FULL = [*list(_PARTS), *_EDITABLE_START_CASES, *sorted(_SEEDED_ONLY)]
 
 # The cases of the range PIVOT_DIFFERENTIAL_SEEDS names, which read every prediction.
 _SEEDED = helpers.seeded_cases(_FULL, [])
+
+
+def _helper_taken(test: str, rows: Sequence[ParameterSet]) -> list[ParameterSet]:
+    """Each of ``rows``, the params of ``test``, this run takes: each but a case of
+    ``_SEEDED_ONLY`` outside the range ``PIVOT_DIFFERENTIAL_SEEDS`` names."""
+    return [
+        param
+        for param in rows
+        if f"{test}[{param.id}]" not in _SEEDED_ONLY or f"{test}[{param.id}]" in _SEEDED
+    ]
+
+
+def _helper_values(param: ParameterSet) -> set[str]:
+    """Each value the case ``param`` takes of its test's parameters, by the parameter's place: a
+    package layout (``_Package``) field by field but its name, which is each row's own."""
+    found = set[str]()
+    for index, given in enumerate(param.values):
+        fields = (
+            {f".{field}": value for field, value in given._asdict().items() if field != "name"}
+            if isinstance(given, _Package)
+            else {"": given}
+        )
+        found |= {f"{index}{field} {value!r}" for field, value in fields.items()}
+    return found
+
 
 _MODULE_ROWS = [
     pytest.param(_GM, True, id="GM1-restored-file"),
@@ -661,7 +707,7 @@ _MODULE_ROWS = [
 ]
 
 
-@pytest.mark.parametrize(("form", "missing"), _MODULE_ROWS)
+@pytest.mark.parametrize(("form", "missing"), _helper_taken(_GM_TEST, _MODULE_ROWS))
 def test_predictions_find_a_body_imported_module_the_start_restores(
     tmp_path: pathlib.Path,
     request: pytest.FixtureRequest,
@@ -921,15 +967,15 @@ async def _helper_explain_inside_run(
         return cast("dict[str, Any]", cast("object", explained)), await collector.get_results()
 
 
-@pytest.mark.parametrize(
-    ("placed", "missing"),
-    [
-        pytest.param(_IC, True, id="IC1-restored-package"),
-        pytest.param(_IC, False, id="IC0-package-present"),
-        pytest.param(_IP, True, id="IP1-restored-path-entry"),
-        pytest.param(_IP, False, id="IP0-path-entry-present"),
-    ],
-)
+_PLACED_ROWS = [
+    pytest.param(_IC, True, id="IC1-restored-package"),
+    pytest.param(_IC, False, id="IC0-package-present"),
+    pytest.param(_IP, True, id="IP1-restored-path-entry"),
+    pytest.param(_IP, False, id="IP0-path-entry-present"),
+]
+
+
+@pytest.mark.parametrize(("placed", "missing"), _helper_taken(_IC_TEST, _PLACED_ROWS))
 def test_an_explain_inside_a_run_leaves_the_import_caches_to_the_run(
     tmp_path: pathlib.Path, projects: helpers.SharedProjects, placed: _Placed, missing: bool
 ) -> None:
@@ -1010,11 +1056,15 @@ def _helper_commit_report(stdout: str) -> dict[str, list[str]]:
     return report
 
 
-@pytest.mark.parametrize("commit", [pytest.param(False, id="FL"), pytest.param(True, id="FLC")])
-@pytest.mark.parametrize(
-    "link",
-    [pytest.param(_REMOVED_LINK, id="link-in-removed-output"), pytest.param(_KEPT_LINK, id="kept")],
-)
+_LENT_ROWS = [
+    pytest.param(_REMOVED_LINK, False, id="link-in-removed-output-FL"),
+    pytest.param(_REMOVED_LINK, True, id="link-in-removed-output-FLC"),
+    pytest.param(_KEPT_LINK, False, id="kept-FL"),
+    pytest.param(_KEPT_LINK, True, id="kept-FLC"),
+]
+
+
+@pytest.mark.parametrize(("link", "commit"), _helper_taken(_FL_TEST, _LENT_ROWS))
 def test_an_explain_lends_the_next_step_nothing_of_its_view(
     tmp_path: pathlib.Path, projects: helpers.SharedProjects, link: str, commit: bool
 ) -> None:
@@ -1205,7 +1255,7 @@ _MW_BYNAME_ROWS = [
 ]
 
 
-@pytest.mark.parametrize(("t_imports", "present"), _MW_BYNAME_ROWS)
+@pytest.mark.parametrize(("t_imports", "present"), _helper_taken(_MW_TEST, _MW_BYNAME_ROWS))
 def test_a_module_a_stage_restores_behind_a_root_link_is_located_after_the_restore(
     tmp_path: pathlib.Path, request: pytest.FixtureRequest, t_imports: bool, present: bool
 ) -> None:
@@ -1325,7 +1375,9 @@ _MW_DOTTED_ROWS = [
 ]
 
 
-@pytest.mark.parametrize(("t_imports", "present", "packaged"), _MW_DOTTED_ROWS)
+@pytest.mark.parametrize(
+    ("t_imports", "present", "packaged"), _helper_taken(_MD_TEST, _MW_DOTTED_ROWS)
+)
 def test_a_dotted_module_a_stage_restores_is_located_after_the_restore(
     tmp_path: pathlib.Path,
     request: pytest.FixtureRequest,
@@ -1735,7 +1787,7 @@ _ENS_ROWS = [
 ]
 
 
-@pytest.mark.parametrize(("missing", "seeded", "order"), _ENS_ROWS)
+@pytest.mark.parametrize(("missing", "seeded", "order"), _helper_taken(_ENS_TEST, _ENS_ROWS))
 def test_a_module_under_setuptools_namespaces_is_refused_after_any_earlier_command(
     tmp_path: pathlib.Path,
     request: pytest.FixtureRequest,
@@ -1981,7 +2033,7 @@ _PARENT_ROWS = [
 ]
 
 
-@pytest.mark.parametrize(("parent", "in_output"), _PARENT_ROWS)
+@pytest.mark.parametrize(("parent", "in_output"), _helper_taken(_PN_TEST, _PARENT_ROWS))
 def test_a_held_namespace_package_is_compared_over_its_parents_path_as_the_run_reads_it(
     tmp_path: pathlib.Path,
     request: pytest.FixtureRequest,
@@ -2154,7 +2206,7 @@ def _helper_package_seed(package: _Package, directory: pathlib.Path) -> None:
     helpers.ok(_helper_pivot(root, "repro", extra_env=env))
 
 
-@pytest.mark.parametrize("package", _PACKAGE_ROWS)
+@pytest.mark.parametrize("package", _helper_taken(_PC_TEST, _PACKAGE_ROWS))
 def test_a_package_above_a_held_namespace_package_is_read_as_the_run_leaves_it(
     tmp_path: pathlib.Path,
     request: pytest.FixtureRequest,
@@ -2498,7 +2550,7 @@ class _RemoteZip(NamedTuple):
     """A bucket holding the run-cache row of p/gen that clone A of the remote-zip project ran
     and pushed, and clone B, in which no command ran."""
 
-    remote: helpers.Remote
+    remote: buckets.Remote
     b: pathlib.Path
 
 
@@ -2508,7 +2560,7 @@ def remote_zip(
 ) -> _RemoteZip:
     """`_RemoteZip`, made once for the module: no case writes to the bucket, whose rows a run
     only reads, nor to clone B, which a case copies for each run it predicts."""
-    remote = helpers.s3_bucket(moto_services["s3"]).remote
+    remote = buckets.s3_bucket(moto_services["s3"]).remote
     made = shared._clones(
         tmp_path_factory.mktemp("remote-zip"),
         remote,
@@ -2729,7 +2781,7 @@ _CODE_FILE_ROWS = [
 _SHARED_KEY_REFUSAL = "objects under the manifest key"
 
 
-@pytest.mark.parametrize(("label", "missing", "outcome"), _CODE_FILE_ROWS)
+@pytest.mark.parametrize(("label", "missing", "outcome"), _helper_taken(_CF_TEST, _CODE_FILE_ROWS))
 def test_a_function_compiled_under_a_file_the_start_restores_is_classified_as_the_run_does(
     tmp_path: pathlib.Path,
     request: pytest.FixtureRequest,
@@ -2782,13 +2834,15 @@ async def _helper_run_then_explain(
         return cast("dict[str, Any]", cast("object", explained)), results
 
 
-@pytest.mark.parametrize(
-    "explain_first",
-    [pytest.param(True, id="order-A-explain-inside-the-run"), pytest.param(False, id="order-B")],
-)
-@pytest.mark.parametrize(
-    "missing", [pytest.param(True, id="CV1-restored"), pytest.param(False, id="CV1C-present")]
-)
+_ORDER_ROWS = [
+    pytest.param(True, True, id="CV1-restored-order-A-explain-inside-the-run"),
+    pytest.param(True, False, id="CV1-restored-order-B"),
+    pytest.param(False, True, id="CV1C-present-order-A-explain-inside-the-run"),
+    pytest.param(False, False, id="CV1C-present-order-B"),
+]
+
+
+@pytest.mark.parametrize(("missing", "explain_first"), _helper_taken(_CV_TEST, _ORDER_ROWS))
 def test_a_function_classified_through_an_explain_reaches_no_run_in_one_process(
     tmp_path: pathlib.Path, projects: helpers.SharedProjects, missing: bool, explain_first: bool
 ) -> None:
@@ -2838,111 +2892,139 @@ def test_a_function_classified_through_an_explain_reaches_no_run_in_one_process(
 
 
 def test_body_import_parts_cover_every_prediction() -> None:
-    """Each case of a test that compares several predictions has a part (``_PARTS``) of the
-    predictions of its runs; between them the parts hold every prediction of every run of the
-    module, so every family of ``_COMMANDS`` and every kind of prediction; an ENS row's part
-    holds, for each run it names, every prediction of the row's order; each part of
-    ``_DRY_RUN_SEEN`` holds a dry run. A set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full
-    grid, including the locked and held editable start-restore products kept only in that grid."""
+    """Each case of a test that compares several predictions but those of ``_SEEDED_ONLY`` has a
+    part (``_PARTS``) of the predictions of its runs; between them the parts hold every
+    prediction of every run of the module, so every family of ``_COMMANDS`` and every kind of
+    prediction; an ENS row's part holds, for each run it names, every prediction of the row's
+    order; each part of ``_DRY_RUN_SEEN`` holds a dry run. ``_SEEDED_ONLY`` names cases of this
+    module's tests and no case of ``_DRY_RUN_SEEN``, and the other cases of each test hold
+    between them each value each of its cases takes of its parameters (``_helper_values``). A
+    set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid, including the locked and held
+    editable start-restore products and the cases of ``_SEEDED_ONLY`` kept only in that grid."""
     outside = helpers.seeded_range_outside(_FULL)
+    compared = (
+        (
+            test_predictions_find_a_body_imported_module_the_start_restores,
+            _MODULE_ROWS,
+            _CHECKOUT_EVERY,
+        ),
+        (
+            test_predictions_name_a_function_by_its_file_as_the_start_leaves_its_link,
+            _LINK_ROWS,
+            _LINK_EVERY,
+        ),
+        (
+            test_a_module_a_stage_restores_behind_a_root_link_is_located_after_the_restore,
+            _MW_BYNAME_ROWS,
+            _MW_EVERY,
+        ),
+        (
+            test_a_dotted_module_a_stage_restores_is_located_after_the_restore,
+            _MW_DOTTED_ROWS,
+            _MW_EVERY,
+        ),
+        (
+            test_a_function_file_a_stage_restore_unlinks_is_named_by_the_link_after_it,
+            _MW_PATH_ROWS,
+            _MW_EVERY,
+        ),
+        (
+            test_a_module_every_interpreter_imports_at_startup_is_confirmed_beside_a_restored_namesake,
+            _STARTUP_ROWS,
+            _CHECKOUT_EVERY,
+        ),
+        (
+            test_a_held_module_no_startup_imports_is_placed_through_the_view_beside_a_restored_namesake,
+            _HELD_NAMESAKE_ROWS,
+            _CHECKOUT_EVERY,
+        ),
+        (
+            test_a_held_namespace_package_is_compared_by_the_portions_the_run_computes,
+            _HELD_NAMESPACE_ROWS,
+            _HELD_EVERY,
+        ),
+        (
+            test_a_held_namespace_package_in_a_zip_archive_keeps_its_portion,
+            _ZIP_NAMESPACE_ROWS,
+            _HELD_EVERY,
+        ),
+        (
+            test_a_module_in_a_zip_archive_the_start_restores_is_refused_by_every_prediction,
+            _ZIP_ROWS,
+            _CHECKOUT_EVERY,
+        ),
+        (
+            test_a_zip_archive_a_restore_of_the_run_deletes_has_no_finder_for_any_prediction,
+            _ZIP_OUTPUT_ROWS,
+            _HELD_EVERY,
+        ),
+        (
+            test_a_held_namespace_package_is_compared_over_its_parents_path_as_the_run_reads_it,
+            _PARENT_ROWS,
+            _HELD_EVERY,
+        ),
+        (
+            test_a_package_above_a_held_namespace_package_is_read_as_the_run_leaves_it,
+            _PACKAGE_ROWS,
+            _HELD_EVERY,
+        ),
+        (
+            test_a_module_in_a_zip_a_remote_row_restores_is_found_in_the_downloaded_bytes,
+            _REMOTE_ZIP_ROWS,
+            _HELD_EVERY,
+        ),
+        (
+            test_a_module_a_filesystem_finder_takes_by_its_own_suffix_is_refused_as_the_start_restores_it,
+            _NBPY_ROWS,
+            _CHECKOUT_EVERY,
+        ),
+        (
+            test_a_function_compiled_under_a_file_the_start_restores_is_classified_as_the_run_does,
+            _CODE_FILE_ROWS,
+            _CHECKOUT_EVERY,
+        ),
+    )
     every = {
         f"{test.__name__}[{param.id}]": surfaces
-        for test, params, surfaces in (
-            (
-                test_predictions_find_a_body_imported_module_the_start_restores,
-                _MODULE_ROWS,
-                _CHECKOUT_EVERY,
-            ),
-            (
-                test_predictions_name_a_function_by_its_file_as_the_start_leaves_its_link,
-                _LINK_ROWS,
-                _LINK_EVERY,
-            ),
-            (
-                test_a_module_a_stage_restores_behind_a_root_link_is_located_after_the_restore,
-                _MW_BYNAME_ROWS,
-                _MW_EVERY,
-            ),
-            (
-                test_a_dotted_module_a_stage_restores_is_located_after_the_restore,
-                _MW_DOTTED_ROWS,
-                _MW_EVERY,
-            ),
-            (
-                test_a_function_file_a_stage_restore_unlinks_is_named_by_the_link_after_it,
-                _MW_PATH_ROWS,
-                _MW_EVERY,
-            ),
-            (
-                test_a_module_every_interpreter_imports_at_startup_is_confirmed_beside_a_restored_namesake,
-                _STARTUP_ROWS,
-                _CHECKOUT_EVERY,
-            ),
-            (
-                test_a_held_module_no_startup_imports_is_placed_through_the_view_beside_a_restored_namesake,
-                _HELD_NAMESAKE_ROWS,
-                _CHECKOUT_EVERY,
-            ),
-            (
-                test_a_held_namespace_package_is_compared_by_the_portions_the_run_computes,
-                _HELD_NAMESPACE_ROWS,
-                _HELD_EVERY,
-            ),
-            (
-                test_a_held_namespace_package_in_a_zip_archive_keeps_its_portion,
-                _ZIP_NAMESPACE_ROWS,
-                _HELD_EVERY,
-            ),
-            (
-                test_a_module_in_a_zip_archive_the_start_restores_is_refused_by_every_prediction,
-                _ZIP_ROWS,
-                _CHECKOUT_EVERY,
-            ),
-            (
-                test_a_zip_archive_a_restore_of_the_run_deletes_has_no_finder_for_any_prediction,
-                _ZIP_OUTPUT_ROWS,
-                _HELD_EVERY,
-            ),
-            (
-                test_a_held_namespace_package_is_compared_over_its_parents_path_as_the_run_reads_it,
-                _PARENT_ROWS,
-                _HELD_EVERY,
-            ),
-            (
-                test_a_package_above_a_held_namespace_package_is_read_as_the_run_leaves_it,
-                _PACKAGE_ROWS,
-                _HELD_EVERY,
-            ),
-            (
-                test_a_module_in_a_zip_a_remote_row_restores_is_found_in_the_downloaded_bytes,
-                _REMOTE_ZIP_ROWS,
-                _HELD_EVERY,
-            ),
-            (
-                test_a_module_a_filesystem_finder_takes_by_its_own_suffix_is_refused_as_the_start_restores_it,
-                _NBPY_ROWS,
-                _CHECKOUT_EVERY,
-            ),
-            (
-                test_a_function_compiled_under_a_file_the_start_restores_is_classified_as_the_run_does,
-                _CODE_FILE_ROWS,
-                _CHECKOUT_EVERY,
-            ),
-        )
+        for test, params, surfaces in compared
         for param in params
     }
     ens = test_a_module_under_setuptools_namespaces_is_refused_after_any_earlier_command.__name__
     orders = {f"{ens}[{param.id}]": cast("tuple[str, ...]", param.values[2]) for param in _ENS_ROWS}
     every |= {case: _every(_FAMILIES, kinds=order) for case, order in orders.items()}
+    rows = (
+        *((test.__name__, params) for test, params, _ in compared),
+        (ens, _ENS_ROWS),
+        (test_an_explain_inside_a_run_leaves_the_import_caches_to_the_run.__name__, _PLACED_ROWS),
+        (test_an_explain_lends_the_next_step_nothing_of_its_view.__name__, _LENT_ROWS),
+        (
+            test_a_function_classified_through_an_explain_reaches_no_run_in_one_process.__name__,
+            _ORDER_ROWS,
+        ),
+    )
 
-    assert set(_PARTS) == set(every)
+    assert set(_PARTS) == set(every) - _SEEDED_ONLY
+    assert (
+        sorted(_SEEDED_ONLY - {f"{test}[{param.id}]" for test, params in rows for param in params})
+        == []
+    )
+    assert _SEEDED_ONLY.isdisjoint(_DRY_RUN_SEEN)
+    for test, params in rows:
+        held = {value for param in params for value in _helper_values(param)}
+        normal = {
+            value
+            for param in params
+            if f"{test}[{param.id}]" not in _SEEDED_ONLY
+            for value in _helper_values(param)
+        }
+        assert sorted(held - normal) == [], test
     seeded_test = (
         test_an_editable_start_restore_keeps_the_locked_and_held_lookup_combinations.__name__
     )
     seeded_only = {f"{seeded_test}[{param.id}]" for param in _EDITABLE_START_ROWS}
     assert set(_EDITABLE_START_CASES) == seeded_only
-    assert not seeded_only & set(_PARTS)
-    assert set(_FULL) == set(every) | seeded_only
+    assert not seeded_only & (set(_PARTS) | _SEEDED_ONLY)
+    assert set(_FULL) == set(every) | seeded_only | _SEEDED_ONLY
     assert len(_FULL) == len(set(_FULL))
     for case, part in _PARTS.items():
         assert part and set(part) <= set(every[case]), case
@@ -2950,9 +3032,9 @@ def test_body_import_parts_cover_every_prediction() -> None:
     assert met == {surface for surfaces in every.values() for surface in surfaces}
     assert {surface.partition(":")[0] for surface in met} == set(_COMMANDS)
     assert {surface.partition(":")[2] for surface in met} == set(_ORDINARY_KINDS)
-    for case, order in orders.items():
+    for case in orders.keys() & _PARTS.keys():
         for family in {surface.partition(":")[0] for surface in _PARTS[case]}:
-            assert {f"{family}:{kind}" for kind in order} <= set(_PARTS[case]), case
+            assert {f"{family}:{kind}" for kind in orders[case]} <= set(_PARTS[case]), case
     for case in _DRY_RUN_SEEN:
         assert any(surface.endswith(":dry_run") for surface in _PARTS[case]), case
     assert outside is None, outside

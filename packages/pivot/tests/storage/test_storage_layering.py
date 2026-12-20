@@ -25,6 +25,7 @@ _BELOW = frozenset(
         "pivot.loaders",
         "pivot.metrics",
         "pivot.path_policy",
+        "pivot.path_walk",
         "pivot.project",
         "pivot.read_warnings",
         "pivot.registry",

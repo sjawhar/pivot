@@ -29,7 +29,7 @@ from pivot.types import (
 from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support, xxh64_forge
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator
     from pathlib import Path
 
     from pytest_mock import MockerFixture
@@ -1611,6 +1611,69 @@ def test_a_stage_lock_read_through_a_view_reads_a_link_into_a_removed_output_as_
 
     assert before == _helper_lock_without_code("now")
     assert foreseen is after is None
+
+
+def _helper_valid_lock(path: Path) -> None:
+    lock.StageLock(path.stem, path.parent).write(_helper_lock_without_code("now"))
+
+
+def _helper_unparseable_lock(path: Path) -> None:
+    path.write_bytes(b"outs: [unclosed\n")
+
+
+def _helper_undecodable_lock(path: Path) -> None:
+    path.write_bytes(b"outs: \xff\n")
+
+
+def _helper_directory_lock(path: Path) -> None:
+    path.mkdir()
+
+
+def _helper_no_lock(path: Path) -> None:
+    del path
+
+
+def _helper_read_ending(
+    stage_lock: lock.StageLock, view: state_dir_mod.View, caplog: pytest.LogCaptureFixture
+) -> tuple[object, list[str]]:
+    """How ``stage_lock``'s read through ``view`` ends, its lock's path written ``<lock>``: the
+    data, or the class, number and file of the error it raises, beside the warnings it gives."""
+    caplog.clear()
+    shown = str(stage_lock.path)
+    try:
+        ending: object = stage_lock.read_through(view)
+    except OSError as error:
+        ending = (type(error), error.errno, str(error.filename).replace(shown, "<lock>"))
+    return ending, [message.replace(shown, "<lock>") for message in caplog.messages]
+
+
+@pytest.mark.parametrize(
+    "place",
+    [
+        pytest.param(_helper_valid_lock, id="valid"),
+        pytest.param(_helper_unparseable_lock, id="unparseable"),
+        pytest.param(_helper_undecodable_lock, id="not-utf-8"),
+        pytest.param(_helper_directory_lock, id="a-directory"),
+        pytest.param(_helper_no_lock, id="missing"),
+    ],
+)
+def test_a_lock_read_on_the_disk_ends_as_its_read_through_an_empty_view(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, place: Callable[[Path], None]
+) -> None:
+    """The run's read of a lock on the disk (``workspace.DISK``, which reads the file itself) and
+    a read of the same bytes through a view that records no write of the run (an empty
+    ``workspace.Foreseen``, which reads them through ``workspace.read_bytes``) end alike: the
+    same data, the same warning word for word, or the same error with its number and file."""
+    stages_dir = tmp_path / ".pivot" / "stages"
+    stages_dir.mkdir(parents=True)
+    on_disk = lock.StageLock("a", stages_dir)
+    through_view = lock.StageLock("b", stages_dir)
+    place(on_disk.path)
+    place(through_view.path)
+
+    assert _helper_read_ending(on_disk, workspace.DISK, caplog) == _helper_read_ending(
+        through_view, workspace.Foreseen.empty(), caplog
+    )
 
 
 # =============================================================================

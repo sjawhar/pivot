@@ -92,7 +92,7 @@ from pivot.storage import cache, naming, restore_record, track, workspace
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import OnError
-from tests import conftest, helpers
+from tests import helpers, owner_access
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Iterator
@@ -1210,7 +1210,7 @@ def _helper_keyed(relative: str, entries: dict[str, str]) -> str:
 
 def _helper_discard(*roots: pathlib.Path) -> None:
     for root in roots:
-        conftest.restore_owner_access(root)
+        owner_access.restore_owner_access(root)
         shutil.rmtree(root)
 
 

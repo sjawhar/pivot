@@ -13,7 +13,7 @@ from aiobotocore import client as aiobotocore_client
 from pivot import exceptions, status
 from pivot.remote import batch, keys, run_cache, storage
 from pivot.types import TransferResult
-from tests import helpers
+from tests import buckets
 from tests.remote import test_run_cache_rows as rows
 
 if TYPE_CHECKING:
@@ -31,9 +31,9 @@ _FAILED = exceptions.RemoteConnectionError("S3 bulk_exists failed: the batch fai
 
 
 @pytest.fixture
-def bucket(moto_services: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> helpers.S3Bucket:
+def bucket(moto_services: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> buckets.S3Bucket:
     """A fresh bucket on the in-process moto server, as the remote ``s3://<bucket>/cache``."""
-    return helpers.reached_s3_bucket(moto_services["s3"], monkeypatch)
+    return buckets.reached_s3_bucket(moto_services["s3"], monkeypatch)
 
 
 def _helper_reads(mocker: MockerFixture, remote: object) -> status.RemoteReads:
@@ -149,7 +149,7 @@ async def _helper_refuse_head_of(
 )
 async def test_each_request_is_answered_by_the_strategy_its_size_picks(  # noqa: PLR0913 - the strategies beside the fixtures
     mocker: MockerFixture,
-    bucket: helpers.S3Bucket,
+    bucket: buckets.S3Bucket,
     question: str,
     first: list[str],
     second: list[str],

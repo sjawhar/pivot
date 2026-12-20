@@ -15,7 +15,6 @@ from pivot import cli, config, exceptions, executor, project
 from pivot.executor import core as executor_core
 from pivot.storage import cache, ownership, restore_record, track, workspace
 from tests import helpers
-from tests.execution import test_tracked_restore as tracked_restore_tests
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -143,7 +142,7 @@ def test_run_warns_on_a_tracked_file_whose_bit_changed(
     data_file.chmod(changed_mode)
     _register_data_stage(_process_simple)
 
-    with tracked_restore_tests._caught_warnings(caplog) as warnings:
+    with helpers.caught_warnings(caplog) as warnings:
         results = executor.run(pipeline=test_pipeline)
 
     assert warnings == [

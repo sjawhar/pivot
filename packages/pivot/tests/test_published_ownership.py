@@ -12,7 +12,7 @@ import yaml
 
 from pivot import exceptions, types
 from pivot.storage import cache, listing, ownership, state, workspace
-from tests import helpers
+from tests import buckets, helpers
 from tests import test_status_run_cache_walk as walk
 from tests.cli import test_shared_run_cache as shared
 
@@ -140,7 +140,7 @@ def _helper_pending_ownership(
 def test_downloaded_ownership_evidence_matches_repro(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    bucket: helpers.S3Bucket,
+    bucket: buckets.S3Bucket,
     evidence: _Evidence,
     request: pytest.FixtureRequest,
 ) -> None:
@@ -173,7 +173,7 @@ def test_downloaded_ownership_evidence_matches_repro(
 def test_downloaded_ownership_evidence_does_not_claim_an_unlisted_user_sidecar(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    bucket: helpers.S3Bucket,
+    bucket: buckets.S3Bucket,
     request: pytest.FixtureRequest,
 ) -> None:
     """A user's tracked file and its sidecar sit in p/b's output, recorded by no lock, row or
@@ -268,7 +268,7 @@ def _helper_linked_sidecar(runner: click.testing.CliRunner, root: pathlib.Path) 
 def test_a_sidecar_linked_to_an_object_an_earlier_row_downloads_is_read_as_repro_reads_it(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    bucket: helpers.S3Bucket,
+    bucket: buckets.S3Bucket,
     text: str,
     refused: bool,
     request: pytest.FixtureRequest,

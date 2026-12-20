@@ -38,10 +38,11 @@ prediction's check rather than passing it
 
 The normal test job runs each case on a part of the predictions (``_PARTS``): between them the
 parts hold each prediction that makes the check. The c-tests rows (``_C_TEST_ROWS``) read each
-listed prediction instead. ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs cases 0 to N-1 of the full grid
-(``_FULL``, each case on every prediction), and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1;
-a range that is empty or reaches past the grid fails
-``test_hidden_dependency_prediction_parts_cover_every_surface``.
+listed prediction instead. The controls of ``_SEEDED_ONLY``, each of whose values of its test's
+dimensions another case holds, run only under a range. ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs cases
+0 to N-1 of the full grid (``_FULL``, each case on every prediction), and
+``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; a range that is empty or reaches past the grid
+fails ``test_hidden_dependency_prediction_parts_cover_every_surface``.
 """
 
 from __future__ import annotations
@@ -64,13 +65,13 @@ from pivot import compose, status
 from pivot import types as pivot_types
 from pivot.cli import helpers as cli_helpers
 from pivot.storage import cache, lock, restore_record, workspace
-from tests import editable_finders, helpers
+from tests import buckets, editable_finders, helpers
 from tests.cli import test_shared_run_cache as shared
 from tests.cli import test_skip_decision_agreement as agreement
 
 if TYPE_CHECKING:
     import subprocess
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
     from pytest_mock import MockerFixture
 
@@ -601,44 +602,61 @@ _LISTED = ("dry_run", "dry_run_text", "explain", "leave_out")
 # The predictions each other case reads in the normal test job, by the test's node name
 _PARTS: dict[str, tuple[str, ...]] = {
     f"{_TEST}[restored-at-the-root]": ("dry_run", "run_explain"),
-    f"{_TEST}[kept-at-the-root]": ("explain",),
     f"{_TEST}[restored-in-the-cwd]": ("dry_run_text", "run_dry_run"),
-    f"{_TEST}[kept-in-the-cwd]": ("leave_out",),
     f"{_TEST}[restored-in-the-cwd-imported-by-workers]": ("explain",),
     f"{_TEST}[removed-with-an-old-instance]": ("leave_out", "explain"),
     f"{_TEST}[kept-outside-every-output]": ("dry_run",),
     f"{_TEST}[restored-by-a-cached-stage]": ("dry_run", "explain"),
-    f"{_TEST}[kept-by-a-cached-stage]": ("dry_run_text",),
     f"{_FINDER_TEST}[mapped-bytecode-restored]": ("explain", "run_dry_run"),
-    f"{_FINDER_TEST}[mapped-bytecode-kept]": ("dry_run",),
     f"{_REMOTE_TEST}[mapped-restored-from-the-remote]": ("dry_run", "leave_out"),
     f"{_REMOTE_TEST}[mapped-kept-from-the-remote]": ("explain",),
     f"{_PROBE_TEST}[kept-root-module-beside-a-restored-mapped-file]": ("dry_run", "run_explain"),
     f"{_PROBE_TEST}[restored-root-module-beside-a-kept-mapped-file]": ("explain", "leave_out"),
-    f"{_PROBE_TEST}[kept-root-module-beside-a-kept-mapped-file]": ("dry_run_text",),
     f"{_PROBE_TEST}[restored-mapped-package]": ("dry_run_text", "run_dry_run"),
-    f"{_PROBE_TEST}[kept-mapped-package]": ("explain",),
     f"{_PROBE_TEST}[restored-mapped-output]": ("dry_run", "leave_out"),
     f"{_PROBE_TEST}[kept-mapped-output]": ("run_explain",),
     f"{_SEARCH_TEST}[regular-link-restored]": ("dry_run",),
     f"{_SEARCH_TEST}[regular-link-kept]": ("explain",),
     f"{_SEARCH_TEST}[mapped-link-restored]": ("leave_out",),
-    f"{_SEARCH_TEST}[mapped-link-kept]": ("dry_run_text",),
     f"{_SEARCH_TEST}[namespace-root-restored]": ("dry_run", "run_explain"),
-    f"{_SEARCH_TEST}[namespace-root-kept]": ("explain",),
     f"{_SEARCH_TEST}[namespace-cwd-restored]": ("dry_run_text",),
-    f"{_SEARCH_TEST}[namespace-cwd-kept]": ("leave_out",),
     f"{_SEARCH_TEST}[pythonpath-restored]": ("explain",),
-    f"{_SEARCH_TEST}[pythonpath-kept]": ("dry_run",),
     f"{_SEARCH_TEST}[static-pth-restored]": ("leave_out", "run_dry_run"),
-    f"{_SEARCH_TEST}[static-pth-kept]": ("dry_run_text",),
 }
 
+# The controls that run only where the range PIVOT_DIFFERENTIAL_SEEDS names them: another case of
+# the normal test job takes each value each takes of its test's dimensions (``_dimension_values``)
+_SEEDED_ONLY = frozenset(
+    {
+        f"{_TEST}[kept-at-the-root]",
+        f"{_TEST}[kept-in-the-cwd]",
+        f"{_TEST}[kept-by-a-cached-stage]",
+        f"{_FINDER_TEST}[mapped-bytecode-kept]",
+        f"{_PROBE_TEST}[kept-root-module-beside-a-kept-mapped-file]",
+        f"{_PROBE_TEST}[kept-mapped-package]",
+        f"{_SEARCH_TEST}[mapped-link-kept]",
+        f"{_SEARCH_TEST}[namespace-root-kept]",
+        f"{_SEARCH_TEST}[namespace-cwd-kept]",
+        f"{_SEARCH_TEST}[pythonpath-kept]",
+        f"{_SEARCH_TEST}[static-pth-kept]",
+    }
+)
+
 # The full grid: each case, on every prediction
-_FULL = [*_PARTS, *sorted(_C_TEST_ROWS)]
+_FULL = [*_PARTS, *sorted(_C_TEST_ROWS), *sorted(_SEEDED_ONLY)]
 
 # The cases of the range PIVOT_DIFFERENTIAL_SEEDS names, which read every prediction
 _SEEDED = helpers.seeded_cases(_FULL, [])
+
+
+def _taken(test: str, names: Iterable[str]) -> list[str]:
+    """Each of ``names``, cases of ``test``, this run takes: each but a control of
+    ``_SEEDED_ONLY`` outside the range ``PIVOT_DIFFERENTIAL_SEEDS`` names."""
+    return [
+        name
+        for name in names
+        if f"{test}[{name}]" not in _SEEDED_ONLY or f"{test}[{name}]" in _SEEDED
+    ]
 
 
 @pytest.fixture(scope="module")
@@ -836,7 +854,7 @@ def _copies(
     }
 
 
-@pytest.mark.parametrize("name", list(_CASES))
+@pytest.mark.parametrize("name", _taken(_TEST, _CASES))
 def test_each_prediction_refuses_where_its_run_refuses(
     tmp_path: pathlib.Path,
     projects: helpers.SharedProjects,
@@ -868,7 +886,7 @@ def _install_mapped_finder(
     (directory / "startup" / "site-packages" / "gen_ext.py").write_text(importer)
 
 
-@pytest.mark.parametrize("name", list(_FINDER_CASES))
+@pytest.mark.parametrize("name", _taken(_FINDER_TEST, _FINDER_CASES))
 def test_each_prediction_answers_a_module_setuptools_maps_as_its_run_does(
     tmp_path: pathlib.Path,
     projects: helpers.SharedProjects,
@@ -896,7 +914,7 @@ def test_each_prediction_answers_a_module_setuptools_maps_as_its_run_does(
     _agreed(_copies(projects, case, tmp_path, surfaces), case, surfaces)
 
 
-@pytest.mark.parametrize("name", list(_PROBE_CASES))
+@pytest.mark.parametrize("name", _taken(_PROBE_TEST, _PROBE_CASES))
 def test_each_prediction_probes_what_its_run_probes_beside_a_mapped_module(
     tmp_path: pathlib.Path,
     projects: helpers.SharedProjects,
@@ -933,7 +951,7 @@ class _RemoteMapped(NamedTuple):
     ran and pushed with setuptools' editable finder of ``finder`` installed in each interpreter;
     and clone B, holding a root random.py, in which no command ran."""
 
-    remote: helpers.Remote
+    remote: buckets.Remote
     finder: pathlib.Path
     b: pathlib.Path
 
@@ -945,7 +963,7 @@ def remote_mapped(
     """`_RemoteMapped`, made once for the module: no case writes to the bucket, whose rows a run
     only reads, nor to clone B, which a case copies; each case's commands run with the same
     finder, so p/gen's run key there is the one clone A pushed."""
-    remote = helpers.s3_bucket(moto_services["s3"]).remote
+    remote = buckets.s3_bucket(moto_services["s3"]).remote
     base = tmp_path_factory.mktemp("remote-mapped")
     with pytest.MonkeyPatch.context() as patch:
         for variable, value in remote.env.items():
@@ -1062,7 +1080,7 @@ def _search_startup(monkeypatch: pytest.MonkeyPatch, directory: pathlib.Path, ki
     agreement._finder_startup(monkeypatch, directory, text)
 
 
-@pytest.mark.parametrize("name", list(_SEARCH_CASES))
+@pytest.mark.parametrize("name", _taken(_SEARCH_TEST, _SEARCH_CASES))
 def test_each_prediction_probes_generated_modules_on_the_workers_search_path(
     tmp_path: pathlib.Path,
     projects: helpers.SharedProjects,
@@ -1091,10 +1109,33 @@ def test_each_prediction_probes_generated_modules_on_the_workers_search_path(
     _agreed(_copies(projects, case, tmp_path, surfaces), case, surfaces)
 
 
+def _dimension_values(test: str, name: str) -> set[str]:
+    """Each value case ``name`` of ``test`` takes of that test's dimensions: each field of its
+    project (``_Case``) but the build, which its key names, and for a probe case the file the
+    finder maps and the library's text; a remote form's commands; a search case's kind and
+    whether its stage restores the generated module."""
+    if test == _REMOTE_TEST:
+        return {f"commands {_REMOTE_FORMS[name]!r}"}
+    if test == _SEARCH_TEST:
+        kind, restored = _SEARCH_CASES[name]
+        return {f"kind {kind}", f"restored {restored}"}
+    found = set[str]()
+    if test == _PROBE_TEST:
+        module, importer, case = _PROBE_CASES[name]
+        found |= {f"module {module}", f"importer {importer!r}"}
+    else:
+        case = {_TEST: _CASES, _FINDER_TEST: _FINDER_CASES}[test][name]
+    return found | {
+        f"{field} {value!r}" for field, value in case._asdict().items() if field != "build"
+    }
+
+
 def test_hidden_dependency_prediction_parts_cover_every_surface() -> None:
     """Each part (``_PARTS``) names a case of a test of this module and is a part of that test's
     predictions, and between them the parts hold each prediction. Each other case is a c-tests
-    row (``_C_TEST_ROWS``), which reads each of ``_LISTED``, its test's. A set
+    row (``_C_TEST_ROWS``), which reads each of ``_LISTED``, its test's, or a control of
+    ``_SEEDED_ONLY``, no c-tests row; between them the cases of each test but those controls hold
+    each value of each of its dimensions (``_dimension_values``). A set
     ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid."""
     tests = {
         test_each_prediction_refuses_where_its_run_refuses.__name__: (_CASES, _SURFACES),
@@ -1125,12 +1166,22 @@ def test_hidden_dependency_prediction_parts_cover_every_surface() -> None:
     for case in _C_TEST_ROWS:
         test, _, _ = case.partition("[")
         assert set(_LISTED) <= set(tests[test][1]), case
+    for test, (cases, _) in tests.items():
+        every = {value for name in cases for value in _dimension_values(test, name)}
+        normal = {
+            value
+            for name in cases
+            if f"{test}[{name}]" not in _SEEDED_ONLY
+            for value in _dimension_values(test, name)
+        }
+        assert sorted(every - normal) == [], test
 
     assert set(_PARTS).isdisjoint(_C_TEST_ROWS)
-    assert set(_PARTS) | _C_TEST_ROWS == {
+    assert _SEEDED_ONLY.isdisjoint(set(_PARTS) | _C_TEST_ROWS)
+    assert set(_PARTS) | _C_TEST_ROWS | _SEEDED_ONLY == {
         f"{test}[{name}]" for test, (cases, _every) in tests.items() for name in cases
     }
-    assert sorted(_FULL) == sorted(set(_PARTS) | _C_TEST_ROWS)
+    assert sorted(_FULL) == sorted(set(_PARTS) | _C_TEST_ROWS | _SEEDED_ONLY)
     assert held == set(_SURFACES)
     assert outside is None, outside
 

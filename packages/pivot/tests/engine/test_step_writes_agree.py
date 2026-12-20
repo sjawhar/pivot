@@ -42,7 +42,8 @@ apply, which commit does not take. Only a failure of a write that the attempt al
 
 Status takes no refusal of the run's start. At each read of its silent start, a fault that
 refuses the run's start makes status refuse with the same error, or name that error as the
-``cannot_run`` reason of a stage; a fault the run starts under ends each stage alike
+``cannot_run`` reason of a stage; a fault the run starts under ends each stage alike, or ends
+status with the error that ends the run's steps
 (``test_status_starts_silently_as_the_run_starts_under_each_read_fault``).
 
 The normal test job runs each fault of ``_FULL`` (``start_faults._FAULTS``) at its paths of one
@@ -74,7 +75,6 @@ import click.testing
 import pytest
 import yaml
 
-from conftest import restore_owner_access
 from pivot import cli, compose, config, decision_inputs, expansion, loaders, registry, stage_code
 from pivot import state_dir as state_dir_mod
 from pivot import status as status_mod
@@ -88,7 +88,7 @@ from pivot.storage import cache, lock, naming
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import DeferredWrites, OnError, StageStatus
-from tests import helpers
+from tests import buckets, helpers, owner_access
 from tests.engine import test_start_writes_agree as start_faults
 
 if TYPE_CHECKING:
@@ -951,6 +951,15 @@ def _helper_compare(
     return _Compared(departures, run, dry, status, committed)
 
 
+def _helper_run_end(raised: tuple[str, str]) -> start_faults._Outcome:
+    """How a prediction ends that meets ``raised``, the error that ended the run's steps
+    (``_Ended.raised``), as a start ends (``_helper_raised``): it waits at the same FIFO, or
+    raises the same error."""
+    if raised[0] == "blocks":
+        return start_faults._Outcome("blocks", raised[1:])
+    return start_faults._Outcome("raised", raised)
+
+
 def _helper_departures(
     run: _Ran, dry: _Ran | None, status: _Ran | None, committed: _Ran | None, sources: set[str]
 ) -> list[str]:
@@ -979,11 +988,7 @@ def _helper_departures(
     if raised is not None:
         if dry is not None and "" not in own and dry.ended.raised != raised:
             departures.append(f"the end: run {raised}, dry run {dry.ended.raised}")
-        ended = (
-            start_faults._Outcome("blocks", raised[1:])
-            if raised[0] == "blocks"
-            else start_faults._Outcome("raised", raised)
-        )
+        ended = _helper_run_end(raised)
         if (
             status is not None
             and status.ended.start.kind != "decided"
@@ -1063,7 +1068,7 @@ class _Baseline(NamedTuple):
 
     project: pathlib.Path
     fault_free: _Compared
-    remote: helpers.Remote
+    remote: buckets.Remote
 
 
 @pytest.fixture(scope="module")
@@ -1073,7 +1078,7 @@ def baseline_store(
     """The module's directory for ``baseline``, and the one baseline made there once made."""
     root = tmp_path_factory.mktemp("step-writes")
     yield root, list[_Baseline]()
-    restore_owner_access(root)
+    owner_access.restore_owner_access(root)
 
 
 @pytest.fixture
@@ -1090,7 +1095,7 @@ def baseline(
     test (``_record_assertion_rewritten_test_source``), and before that record pivot trusts none
     of the stages defined here, so it would reuse none."""
     root, made = baseline_store
-    remote = made[0].remote if made else helpers.s3_bucket(moto_services["s3"]).remote
+    remote = made[0].remote if made else buckets.s3_bucket(moto_services["s3"]).remote
     for name, value in remote.env.items():
         monkeypatch.setenv(name, value)
     if not made:
@@ -1415,10 +1420,15 @@ def _helper_silent_cases(project: pathlib.Path, silent: _StepRecorder) -> list[t
 def _helper_silent_departures(run: _Ran, status: _Ran) -> list[str]:
     """How status departs from the run under one fault of its silent start: where the run's
     start refuses, status refuses with the same error or names it the ``cannot_run`` reason of a
-    stage; where the run starts, each stage it reaches ends alike in status."""
+    stage; where the run starts, status ends with the error that ends the run's steps, if one
+    does (``_helper_run_end``), or decides each stage the run reaches alike."""
     if run.ended.start.kind == "started":
+        raised = run.ended.raised
         if status.ended.start.kind != "decided":
-            return [f"status refused {status.ended.start}, the run started"]
+            if raised is not None and status.ended.start == _helper_run_end(raised):
+                return []
+            ended = "" if raised is None else f" and its steps ended {raised}"
+            return [f"status refused {status.ended.start}, the run started{ended}"]
         return [
             f"{name}: run {ran}, status {status.ended.stages.get(name)}"
             for name, ran in run.ended.stages.items()
@@ -1439,6 +1449,12 @@ def _helper_silent_departures(run: _Ran, status: _Ran) -> list[str]:
 # whichever paths the covering set takes
 _PINNED_REFUSAL = ("directory_for_file", "params.yaml")
 
+# A fault of status's silent start that the run starts under, whichever paths the covering set
+# takes: the run's expansion of test/_helper_cut and status's walk wait at one FIFO, the one the
+# listing of test/_helper_plan's output leads to
+_PINNED_END = ("symlink_to_fifo", ".pivot/stages/test/_helper_plan=.listing")
+_PINNED_SILENT = [_PINNED_REFUSAL, _PINNED_END]
+
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
 def test_status_starts_silently_as_the_run_starts_under_each_read_fault(
@@ -1447,24 +1463,27 @@ def test_status_starts_silently_as_the_run_starts_under_each_read_fault(
     """Under each fault a read shows, made at each path status's silent start
     (``start.decision_plan``) reads, and a read-only mount at each directory it touches
     (``start_faults._helper_to_make``: in the normal test job, a covering set of them), status
-    ends as the run's start refuses it, or each stage the run reaches ends alike
-    (``_helper_silent_departures``). ``_PINNED_REFUSAL`` is made in every run: both refuse with
-    the error of reading a directory as params.yaml."""
+    ends as the run's start refuses it, or as an error that ends the run's steps ends them, or
+    each stage the run reaches ends alike (``_helper_silent_departures``). ``_PINNED_SILENT`` is
+    made in every run: at ``_PINNED_REFUSAL`` both refuse with the error of reading a directory
+    as params.yaml, and at ``_PINNED_END`` the run starts and both wait at that FIFO."""
     project = baseline.project
     silent = _helper_silent_reads(project, tmp_path / "silent")
     cases = start_faults._helper_to_make(
         _helper_silent_cases(project, silent),
-        [_PINNED_REFUSAL],
+        _PINNED_SILENT,
         whole=helpers.seeded_range() is not None,
     )
     departures = list[str]()
     starts = dict[tuple[str, str], tuple[start_faults._Outcome, start_faults._Outcome]]()
+    run_ends = dict[tuple[str, str], tuple[str, str] | None]()
     for name, relative in cases:
         made = functools.partial(start_faults._helper_at, start_faults._FAULTS[name], relative)
         run = _helper_mode(project, tmp_path / "run", _helper_run_mode, fault=made)
         status = _helper_mode(project, tmp_path / "status", _helper_status_mode, fault=made)
         start_faults._helper_discard(tmp_path / "run", tmp_path / "status")
         starts[name, relative] = (run.ended.start, status.ended.start)
+        run_ends[name, relative] = run.ended.raised
         error = run.ended.error
         if error is not None and any(
             error is refusal
@@ -1486,6 +1505,13 @@ def test_status_starts_silently_as_the_run_starts_under_each_read_fault(
         "raised", ("ParamsError", f"Failed to read <root>/params.yaml: {unread}")
     )
     assert starts.get(_PINNED_REFUSAL) == (refusal, refusal), starts
+    wait = _PINNED_END[1]
+    pinned_start, pinned_status = starts[_PINNED_END]
+    assert (pinned_start.kind, run_ends[_PINNED_END], pinned_status) == (
+        "started",
+        ("blocks", wait),
+        start_faults._Outcome("blocks", (wait,)),
+    ), (starts[_PINNED_END], run_ends[_PINNED_END])
     assert departures == [], "\n".join(departures)
 
 
@@ -1504,7 +1530,7 @@ def test_step_writes_fixed_cases_cover_every_path_and_fault(
     the run (``_helper_modes``); of the write-only faults, each and one at each path the run
     writes in its steps, ``_PINNED_WRITE`` among them, each fault with the dry run at one path at
     least (``_helper_dry_at``); and of status's silent start, each fault and one at each path,
-    ``_PINNED_REFUSAL`` among them."""
+    ``_PINNED_SILENT`` among them."""
     outside = helpers.seeded_range_outside(_FULL)
     assert outside is None, outside
     project, fault_free = baseline.project, baseline.fault_free
@@ -1515,7 +1541,7 @@ def test_step_writes_fixed_cases_cover_every_path_and_fault(
     writes = start_faults._helper_write_cases(written)
     made_writes = start_faults._helper_covering(writes, [_PINNED_WRITE])
     silent = _helper_silent_cases(project, _helper_silent_reads(project, tmp_path / "silent"))
-    made_silent = start_faults._helper_covering(silent, [_PINNED_REFUSAL])
+    made_silent = start_faults._helper_covering(silent, _PINNED_SILENT)
 
     assert {name for name, _ in made} == set(start_faults._FAULTS)
     assert {relative for _, relative in made} == {relative for _, relative in every}
@@ -1523,7 +1549,7 @@ def test_step_writes_fixed_cases_cover_every_path_and_fault(
     assert _PINNED_WRITE in writes
     assert {name for name, _ in made_writes} == set(start_faults._WRITE_ONLY_BY_NAME)
     assert {relative for _, relative in made_writes} == written
-    assert _PINNED_REFUSAL in silent
+    assert set(_PINNED_SILENT) <= set(silent), silent
     assert {name for name, _ in made_silent} == {name for name, _ in silent}
     assert {relative for _, relative in made_silent} == {relative for _, relative in silent}
     paths = {fault: [relative for name, relative in made if name == fault] for fault in _FULL}

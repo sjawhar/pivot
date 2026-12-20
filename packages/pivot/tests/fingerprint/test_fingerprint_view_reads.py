@@ -253,6 +253,43 @@ def test_an_answer_read_through_a_view_stays_in_its_stage_computation(
     assert (first, foreseen, again) == ("lib/helpers.py", "data/x/helpers.py", "lib/helpers.py")
 
 
+def _helper_relative_to(path: str, root: str) -> str | None:
+    """`str(pathlib.PurePosixPath(path).relative_to(root))`, None where it raises `ValueError`."""
+    try:
+        return str(pathlib.PurePosixPath(path).relative_to(root))
+    except ValueError:
+        return None
+
+
+@pytest.mark.parametrize(
+    ("path", "root"),
+    [
+        pytest.param("/", "/", id="slash-root-itself"),
+        pytest.param("/a/b", "/", id="under-slash-root"),
+        pytest.param("//a", "/", id="double-slash-path-under-slash-root"),
+        pytest.param("//", "//", id="double-slash-root-itself"),
+        pytest.param("//a/b", "//", id="under-double-slash-root"),
+        pytest.param("/a", "//", id="slash-path-under-double-slash-root"),
+        pytest.param(".", ".", id="dot-root-itself"),
+        pytest.param("a/b", ".", id="relative-under-dot-root"),
+        pytest.param("/a", ".", id="absolute-under-dot-root"),
+        pytest.param("/a", "/a", id="path-equal-to-root"),
+        pytest.param("/ab", "/a", id="sibling-sharing-a-prefix"),
+        pytest.param("/a/b/c", "/a", id="nested"),
+        pytest.param("/a", "/a/b", id="parent-of-root"),
+        pytest.param("a/b", "a", id="relative-under-relative-root"),
+        pytest.param("ab", "a", id="relative-sibling-sharing-a-prefix"),
+        pytest.param("../x", "..", id="under-a-parent-reference"),
+    ],
+)
+def test_relative_text_answers_as_pathlib_relative_to(path: str, root: str) -> None:
+    """`fingerprint.relative_text`, which names a function's file relative to the project root
+    (`_portable_path`, `_get_func_source_info`) and finds whether the stage's module lies in it
+    (`stage_code.used_modules`), gives on the texts of two paths what `relative_to` gives, and
+    None where `relative_to` raises `ValueError`."""
+    assert fingerprint.relative_text(path, root) == _helper_relative_to(path, root), (path, root)
+
+
 def _helper_view_paths(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
     """A file and a directory on the disk, under the resolved `tmp_path`."""
     root = tmp_path.resolve()

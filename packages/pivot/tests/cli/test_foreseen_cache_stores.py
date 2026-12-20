@@ -12,7 +12,7 @@ import yaml
 
 from pivot import types
 from pivot.storage import cache, listing
-from tests import conftest, helpers
+from tests import helpers, owner_access
 from tests.cli import test_skip_decision_agreement as agreement
 from tests.storage import test_cache_tree_links as tree_links
 
@@ -205,7 +205,7 @@ def _helper_remove_path(path: pathlib.Path) -> None:
     if path.is_symlink() or path.is_file():
         path.unlink()
     elif path.exists():
-        conftest.restore_owner_access(path)
+        owner_access.restore_owner_access(path)
         shutil.rmtree(path)
 
 

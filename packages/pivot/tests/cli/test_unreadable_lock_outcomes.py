@@ -590,6 +590,10 @@ def _refuse_removal_recheck(
     *args: Any,
     **kwargs: Any,
 ) -> Any:
+    """Open ``file`` as ``real_open`` does, but raise EACCES for ``producer_lock`` while
+    ``_remove_orphans`` is on the stack. Patched in as both ``builtins.open`` and ``io.open``: a
+    read of the lock by ``open`` meets the first, and one by ``pathlib.Path.read_bytes`` the
+    second, which a patch of ``builtins.open`` does not reach."""
     if (
         isinstance(file, (str, os.PathLike))
         and str(file) == str(producer_lock)
@@ -618,6 +622,7 @@ def test_an_unreadable_producer_lock_at_the_removal_recheck_keeps_its_orphans_an
     monkeypatch.syspath_prepend(str(root))
     monkeypatch.setattr(project, "_project_root_cache", root)
     mocker.patch("builtins.open", autospec=True, side_effect=fault)
+    mocker.patch("io.open", autospec=True, side_effect=fault)
 
     result = runner.invoke(cli.cli, ["repro", "--keep-going", "--jsonl"])
 

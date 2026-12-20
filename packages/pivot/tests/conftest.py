@@ -14,7 +14,6 @@ import pathlib
 import shutil
 import signal
 import socket
-import stat
 import subprocess
 import sys
 import tempfile
@@ -31,6 +30,8 @@ import _pytest.assertion.rewrite as pytest_rewrite
 import click.testing
 import pytest
 from moto import server as moto_server
+
+from tests import owner_access
 
 # shell_isolation.py runs before the first `from pivot` below: pivot.metrics reads PIVOT_METRICS
 # when it is imported. pivot-tui's conftest loads it under the same name, so in a run of both
@@ -155,28 +156,7 @@ def tmp_path(tmp_path: pathlib.Path) -> Generator[pathlib.Path]:
     stopped the next run that reused the same ``--basetemp`` at start.
     """
     yield tmp_path
-    restore_owner_access(tmp_path)
-
-
-def restore_owner_access(root: pathlib.Path) -> None:
-    """Give the owner read, write and search on ``root`` and on every directory under it.
-
-    Directories only: removing an entry needs its directory's bits, never its own, and a file can
-    be a hardlink to a file outside ``root``, which a chmod would change too. Symlinks are not
-    followed, so nothing outside ``root`` changes. A directory a straggling process removed needs
-    nothing.
-    """
-    pending = [str(root)]
-    while pending:
-        directory = pending.pop()
-        with contextlib.suppress(FileNotFoundError):
-            mode = os.lstat(directory).st_mode
-            if mode & stat.S_IRWXU != stat.S_IRWXU:
-                os.chmod(directory, mode | stat.S_IRWXU)
-            with os.scandir(directory) as entries:
-                pending.extend(
-                    entry.path for entry in entries if entry.is_dir(follow_symlinks=False)
-                )
+    owner_access.restore_owner_access(tmp_path)
 
 
 @pytest.fixture

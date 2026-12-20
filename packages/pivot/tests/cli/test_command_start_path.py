@@ -4,12 +4,13 @@
 refusals the start makes in place of the command, and a project file that hides a module the
 run's workers or resource trackers import.
 
-The fixed cases (``_fixed``) run in the normal test job. ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs,
-beside them, cases 0 to N-1 of the full grid (``_FULL``), and ``PIVOT_DIFFERENTIAL_SEEDS=A:B``
-cases A to B-1; a range that is empty or reaches past the grid fails the run, in its coverage
-test (``test_command_start_path_fixed_cases_cover_every_row_surface_mode_and_prediction``). A
-step case of the range traces both predictions beside its run, and each other step case one,
-each surface taking each in turn (``_step_predictions``). A read-fault case of the range makes
+The fixed cases (``_fixed``) run in the normal test job: of the step guard, a covering set of the
+dimensions of its rows (``_STEP_FIXED``). ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs, beside them, cases
+0 to N-1 of the full grid (``_FULL``), and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; a range
+that is empty or reaches past the grid fails the run, in its coverage test
+(``test_command_start_path_fixed_cases_cover_every_row_dimension_mode_and_prediction``). A step
+case of the range traces both predictions beside its run, and each other step case one, each
+surface taking each in turn (``_step_predictions``). A read-fault case of the range makes
 every fault at every path its commands read and holds both predictions to the run there, and
 each other read-fault case a covering set of them (``read_faults._helper_covering``), with one
 prediction at each, taken in turn.
@@ -42,13 +43,13 @@ import yaml
 
 import pivot
 import pivot_tui.run
-from conftest import isolated_pivot_dir, restore_owner_access
+from conftest import isolated_pivot_dir
 from pivot import cli, compose, exceptions, project, state_dir
 from pivot.cli import _run_common, repro, run
 from pivot.cli import helpers as cli_helpers
 from pivot.engine import agent_rpc, engine, start
 from pivot.storage import mounts
-from tests import helpers
+from tests import buckets, helpers, owner_access
 from tests.cli import test_skip_decision_agreement as agreement
 from tests.cli import tui_stub_runner
 from tests.engine import test_start_writes_agree as read_faults
@@ -772,6 +773,50 @@ _STEP_ROWS = {
     "serve": _StepRow("serve", ("repro", "--watch", "--serve"), _CHAIN_PIPELINE, {}),
 }
 
+# The name of each value of a step row's target and pipeline (``_step_values``)
+_TARGET_NAMES = {
+    "test/downstream": "stage",
+    **{target: form for form, target in _TARGET_FORMS.items()},
+}
+_PIPELINE_NAMES = {
+    _CHAIN_PIPELINE: "chain",
+    _MAPPED_PIPELINE: "mapped",
+    _EMPTY_PIPELINE: "no stage",
+}
+
+
+def _step_values(step: _StepRow) -> set[str]:
+    """Each value ``step`` takes of the step rows' dimensions: its surface, the form of the
+    target it names (none where it names none), its pipeline, each `remote` setting it turns on
+    (none where it turns none on), and whether it restores missing tracked files first."""
+    targets = [_TARGET_NAMES[arg] for arg in step.command if arg in _TARGET_NAMES]
+    settings = list(step.settings) or ["none"]
+    return {
+        f"surface {step.surface}",
+        f"target {' '.join(targets) or 'none'}",
+        f"pipeline {_PIPELINE_NAMES[step.pipeline]}",
+        *(f"setting {name}" for name in settings),
+        f"checkout-missing {'--checkout-missing' in step.command}",
+    }
+
+
+# The step cases the normal test job runs, by row and mode: between them each value of each
+# dimension of the rows (``_step_values``), and each surface in each mode
+_STEP_FIXED = (
+    ("repro-unknown", "text"),
+    ("repro-path", "json"),
+    ("repro-remote-run-cache", "text"),
+    ("run-instance", "text"),
+    ("run-checkout-missing", "json"),
+    ("leave-out-mapped", "json"),
+    ("leave-out-no-stage", "text"),
+    ("leave-out-push-on-repro", "json"),
+    ("watch", "text"),
+    ("watch", "json"),
+    ("serve", "text"),
+    ("serve", "json"),
+)
+
 # The commands the read-fault guard runs, by name
 _FAULT_COMMANDS = {
     "repro": ("repro",),
@@ -842,21 +887,11 @@ _FULL = [
 
 
 def _fixed() -> list[_GridCase]:
-    """The cases the normal test job runs: each step row once, the modes taken in turn, then the
-    first row of each surface in each mode it still lacks; each read-fault command; the row of a
-    run that starts workers that refuses with each prediction the deleted metric does not take,
-    each other row of it with one, and the deleted metric with two; and each `--tui` row with
-    the predictions of one command."""
-    modes = list(_MODES)
-    found = [
-        _GridCase("steps", row, modes[index % len(modes)]) for index, row in enumerate(_STEP_ROWS)
-    ]
-    shown = {(_STEP_ROWS[case.row].surface, case.variant) for case in found}
-    for row, step in _STEP_ROWS.items():
-        for mode in modes:
-            if (step.surface, mode) not in shown:
-                shown.add((step.surface, mode))
-                found.append(_GridCase("steps", row, mode))
+    """The cases the normal test job runs: the step cases of ``_STEP_FIXED``; each read-fault
+    command; the row of a run that starts workers that refuses with each prediction the deleted
+    metric does not take, each other row of it with one, and the deleted metric with two; and
+    each `--tui` row with the predictions of one command."""
+    found = [_GridCase("steps", row, mode) for row, mode in _STEP_FIXED]
     metric = ("repro --dry-run", "repro --all --keep-going --dry-run --json")
     found += [
         *(_GridCase("read-faults", row) for row in _FAULT_COMMANDS),
@@ -933,15 +968,14 @@ def _predictions(test: str) -> dict[str, tuple[tuple[str, ...], ...]]:
 
 
 def _covered(cases: list[_GridCase]) -> set[str]:
-    """What ``cases`` hold between them: each row of each test, each surface of the step guard in
-    each mode, and each prediction."""
+    """What ``cases`` hold between them: each row of each test but the step guard, each value of
+    each dimension of the step guard's rows (``_step_values``), each surface of the step guard
+    in each mode, and each prediction."""
+    steps = [case for case in cases if case.test == "steps"]
     return {
-        *(f"{case.test} {case.row}" for case in cases),
-        *(
-            f"{_STEP_ROWS[case.row].surface} {case.variant}"
-            for case in cases
-            if case.test == "steps"
-        ),
+        *(f"{case.test} {case.row}" for case in cases if case.test != "steps"),
+        *(value for case in steps for value in _step_values(_STEP_ROWS[case.row])),
+        *(f"{_STEP_ROWS[case.row].surface} {case.variant}" for case in steps),
         *(
             f"prediction {case.variant}"
             for case in cases
@@ -952,9 +986,9 @@ def _covered(cases: list[_GridCase]) -> set[str]:
 
 @pytest.fixture
 def remote(moto_services: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> str:
-    """A fresh bucket on the in-process moto server (``helpers.reached_s3_bucket``), as the URL
+    """A fresh bucket on the in-process moto server (``buckets.reached_s3_bucket``), as the URL
     of a remote that this process's environment reaches."""
-    return helpers.reached_s3_bucket(moto_services["s3"], monkeypatch).remote.url
+    return buckets.reached_s3_bucket(moto_services["s3"], monkeypatch).remote.url
 
 
 @pytest.mark.parametrize(("command", "pipeline", "settings", "mode", "predictions"), _step_params())
@@ -976,9 +1010,10 @@ def test_each_prediction_takes_its_runs_steps_to_the_start(
     refuse, with the arguments it decides by, in the order and with the outcome that each
     prediction of them (`--dry-run`, `--explain`) takes it, up to the run's start
     (`engine.start.plan`); and after the run leaves its prediction's path, it takes no such step
-    before that start. The normal test job runs each row of `_STEP_ROWS` in one mode, and each
-    surface in each mode (`_fixed`), each case with one of `predictions`, each surface with
-    each in turn (`_step_predictions`).
+    before that start. The normal test job runs a covering set of the rows (`_STEP_FIXED`): each
+    value of each of their dimensions (`_step_values`) and each surface in each mode, each case
+    with one of `predictions`, each surface with each in turn (`_step_predictions`); the rest of
+    the full grid runs under `PIVOT_DIFFERENTIAL_SEEDS`.
 
     The trace (`_trace`) records each call into the pivot package, on any thread
     (`sys.monitoring`'s start of a Python function), from the entry of the command's function
@@ -1107,7 +1142,7 @@ def test_the_start_and_the_decision_plan_each_take_every_step_of_the_one_tuple(
 def _restore(root: pathlib.Path, pristine: pathlib.Path) -> None:
     """Put the project at ``root``, the working directory, back as ``pristine`` holds it."""
     os.chdir(root.parent)
-    restore_owner_access(root)
+    owner_access.restore_owner_access(root)
     shutil.rmtree(root)
     shutil.copytree(pristine, root, symlinks=True)
     os.chdir(root)
@@ -1517,11 +1552,12 @@ def test_each_tui_prediction_refuses_a_hidden_dependency_before_its_start(
         assert "test/value" not in predicted.stdout, (args, predicted.stdout)
 
 
-def test_command_start_path_fixed_cases_cover_every_row_surface_mode_and_prediction() -> None:
+def test_command_start_path_fixed_cases_cover_every_row_dimension_mode_and_prediction() -> None:
     """The fixed cases (``_fixed``) are cases of the full grid and hold between them each row of
-    each test, each surface of the step guard in each mode, and each prediction of
-    ``_PREDICTED_RUNS`` and ``_TUI_PREDICTED_RUNS`` (``_covered``) that the full grid holds, each
-    of ``_PREDICTED_RUNS`` on a row whose run refuses; the step cases trace each surface with each
+    each test but the step guard, each value of each dimension of the step guard's rows, each
+    surface of the step guard in each mode, and each prediction of ``_PREDICTED_RUNS`` and
+    ``_TUI_PREDICTED_RUNS`` (``_covered``) that the full grid holds, each of
+    ``_PREDICTED_RUNS`` on a row whose run refuses; the step cases trace each surface with each
     prediction (``_step_predictions``); the cases this run takes (``_SELECTED``) hold each of
     them; and a set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid, at least one."""
     fixed = _fixed()

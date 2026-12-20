@@ -122,6 +122,21 @@ def _helper_cancel_late() -> str:
     return "late"
 
 
+@stage
+def _helper_ahead_spare() -> str:
+    return "spare"
+
+
+@stage
+def _helper_ahead_extra() -> str:
+    return "extra"
+
+
+@stage
+def _helper_ahead_reader(note: str) -> str:
+    return note
+
+
 @stage(resources={"gpu": 1})
 def _helper_gpu_first() -> str:
     return "gpu first"
@@ -783,7 +798,6 @@ async def test_engine_ignores_its_completed_output_write(
                 "output_lines": [],
             },
             time.perf_counter(),
-            tmp_path / ".pivot",
         )
         engine._execute_affected_stages = _capture_execution
         await engine._handle_data_artifact_changed(
@@ -847,7 +861,6 @@ async def test_engine_distinguishes_own_and_external_directory_output_writes(
                 "output_lines": [],
             },
             time.perf_counter(),
-            tmp_path / ".pivot",
         )
         engine._execute_affected_stages = _capture_execution
         await engine._handle_data_artifact_changed(
@@ -2718,6 +2731,9 @@ _HELPER_SECOND = "settle/_helper_cancel_second"
 _HELPER_THIRD = "settle/_helper_cancel_third"
 _HELPER_OTHER = "settle/_helper_cancel_other"
 _HELPER_LATE = "settle/_helper_cancel_late"
+_HELPER_SPARE = "settle/_helper_ahead_spare"
+_HELPER_EXTRA = "settle/_helper_ahead_extra"
+_HELPER_READER = "settle/_helper_ahead_reader"
 _HELPER_GPU_FIRST = "settle/_helper_gpu_first"
 _HELPER_GPU_SECOND = "settle/_helper_gpu_second"
 _HELPER_HIDDEN = "A project module hides a module Pivot's child processes import"
@@ -2732,11 +2748,15 @@ def _helper_settle_pipeline(
     chain: bool = False,
     consumers: bool = False,
     late: bool = False,
+    spares: bool = False,
+    reader: bool = False,
 ) -> Pipeline:
     """Pipeline ``settle`` in a project at ``tmp_path``, whose stages first and other read
     nothing. With ``chain``, second reads first's output and third reads second's; with
     ``consumers``, second reads first's output and third reads other's; with ``late``, a third
-    stage that reads nothing, late, is beside them."""
+    stage that reads nothing, late, is beside them; with ``spares``, two more that read nothing,
+    spare and extra, follow; with ``reader``, a stage that reads the pipeline input note.txt,
+    reader, is last."""
     (tmp_path / ".pivot").mkdir()
     (tmp_path / ".git").mkdir()
     monkeypatch.setattr(project, "_project_root_cache", tmp_path)
@@ -2750,6 +2770,12 @@ def _helper_settle_pipeline(
             _helper_cancel_third(other)
         if late:
             _helper_cancel_late()
+        if spares:
+            _helper_ahead_spare()
+            _helper_ahead_extra()
+        if reader:
+            (tmp_path / "note.txt").write_text("note")
+            _helper_ahead_reader(pipeline.input("note", t=str, path="note.txt"))
     return pipeline
 
 
@@ -6588,3 +6614,1144 @@ async def test_a_workers_result_is_taken_where_the_note_of_its_writes_is_refused
     assert results[_HELPER_FIRST]["status"] == StageStatus.FAILED, results
     assert reason in results[_HELPER_FIRST]["reason"], results
     assert results[_HELPER_OTHER]["status"] == StageStatus.RAN, results
+
+
+# =============================================================================
+# Settling ahead while every worker is busy, and the output summary read
+# =============================================================================
+
+
+def _helper_take_read(tmp_path: pathlib.Path, key: str) -> artifact_lock.LockHandle:
+    """READ on artifact ``key`` in the project at ``tmp_path``, as a stage that reads it holds."""
+    service = artifact_lock.LocalFlockLockService(tmp_path / ".pivot" / "locks")
+    return service.acquire_many(
+        [artifact_lock.LockRequest(key=key, mode=artifact_lock.LockMode.READ)]
+    )
+
+
+def _helper_hash_entry(path: pathlib.Path) -> types.FileHashEntry:
+    """A hash of ``path`` as it is on disk, as a settle that read it hands it back."""
+    stat = path.stat()
+    return (str(path), stat.st_mtime_ns, stat.st_size, stat.st_dev, stat.st_ino, "0123456789abcdef")
+
+
+def _helper_hash_saved(tmp_path: pathlib.Path, path: pathlib.Path) -> bool:
+    """Whether the state database of the project at ``tmp_path`` holds a hash of ``path`` as it
+    is on disk."""
+    with state_mod.StateDB(tmp_path / ".pivot", readonly=True) as state_db:
+        return state_db.get(path, path.stat()) is not None
+
+
+def _helper_worker_failed() -> types.StageResult:
+    """What a worker whose stage raised returns."""
+    return types.StageResult(
+        status=StageStatus.FAILED, reason="worker failed", input_hash=None, output_lines=[]
+    )
+
+
+def _helper_ran_writing(stage_name: str) -> types.StageResult:
+    """What a worker that ran ``stage_name`` returns, filing its run-cache row
+    (``_helper_row_writes``)."""
+    return types.StageResult(
+        status=StageStatus.RAN,
+        reason="worker completed",
+        input_hash=None,
+        output_lines=[],
+        deferred_writes=_helper_row_writes(stage_name),
+    )
+
+
+def _helper_lifecycle(events: _HelperEvents, stage_name: str) -> list[tuple[object, ...]]:
+    """What a consumer reads of ``stage_name``'s course, in order: each state it entered with the
+    one it left, its start, and its end with its status and reason."""
+    seen = list[tuple[object, ...]]()
+    for event in events.events:
+        if event["type"] == "stage_state_changed" and event["stage"] == stage_name:
+            seen.append((event["type"], event["state"], event["previous_state"]))
+        elif event["type"] == "stage_started" and event["stage"] == stage_name:
+            seen.append((event["type"],))
+        elif event["type"] == "stage_completed" and event["stage"] == stage_name:
+            seen.append((event["type"], event["status"], event["reason"]))
+    return seen
+
+
+def _helper_states(events: _HelperEvents, stage_name: str) -> list[StageExecutionState]:
+    """Each state ``stage_name`` entered, in order."""
+    return [
+        event["state"]
+        for event in events.events
+        if event["type"] == "stage_state_changed" and event["stage"] == stage_name
+    ]
+
+
+async def _helper_called(settles: _HelperSettles, count: int) -> None:
+    """Wait until ``count`` settles were called, then a while longer, in which a further settle
+    the engine would start is called too."""
+    with anyio.fail_after(10):
+        while len(settles.calls) < count:
+            await anyio.sleep(0.01)
+    await anyio.sleep(0.3)
+
+
+@final
+class _HelperAheadSettles:
+    """Stands for ``settle.settle_stage``: each stage ``settles`` names settles as its function
+    there says; every other settles as ``real`` settles it, telling ``waiting`` each time an
+    artifact lock is not free before the engine's own status callback, and the outcome of its
+    decision, or the name of the error it raised, is recorded."""
+
+    def __init__(
+        self, real: Callable[..., settle.Settled], settles: dict[str, Callable[[], settle.Settled]]
+    ) -> None:
+        self.real = real
+        self.settles = settles
+        self.waiting = threading.Event()
+        self.outcomes = dict[str, str]()
+        self._lock = threading.Lock()
+
+    def __call__(
+        self,
+        stage_name: str,
+        request: settle.SettleRequest,
+        cache_dir: pathlib.Path,
+        *,
+        remote: run_cache.RemoteRef | None,
+        remote_unreachable: threading.Event,
+        producers: decision_inputs.Producers | None = None,
+        on_lock_status: artifact_lock.StatusCallback | None = None,
+        read_dbs: decision_inputs.StateDBs | None = None,
+        stop: threading.Event | None = None,
+    ) -> settle.Settled:
+        if stage_name in self.settles:
+            return self.settles[stage_name]()
+
+        def _status(key: str, mode: artifact_lock.LockMode, elapsed: float) -> None:
+            self.waiting.set()
+            if on_lock_status is not None:
+                on_lock_status(key, mode, elapsed)
+
+        try:
+            settled = self.real(
+                stage_name,
+                request,
+                cache_dir,
+                remote=remote,
+                remote_unreachable=remote_unreachable,
+                producers=producers,
+                on_lock_status=_status,
+                read_dbs=read_dbs,
+                stop=stop,
+            )
+        except BaseException as error:
+            with self._lock:
+                self.outcomes[stage_name] = type(error).__name__
+            raise
+        with self._lock:
+            self.outcomes[stage_name] = settled.decision.outcome
+        return settled
+
+
+@pytest.mark.anyio
+async def test_a_stage_settles_ahead_while_every_worker_is_busy_and_starts_as_one_frees(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two workers and five stages that read nothing. While first and other run, late and spare
+    settle, one for each running stage, and stay ready; extra does not settle. Once first's worker
+    returns, the stage that settled for it starts, and extra settles for that stage. A stage that
+    settled ahead is announced and runs as any stage is, after the result that freed its worker."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, late=True, spares=True)
+    names = [_HELPER_FIRST, _HELPER_OTHER, _HELPER_LATE, _HELPER_SPARE, _HELPER_EXTRA]
+    futures = {name: concurrent.futures.Future[types.StageResult]() for name in names}
+    extra_after_first = list[bool]()
+
+    def _extra() -> settle.Settled:
+        extra_after_first.append(futures[_HELPER_FIRST].done())
+        return _helper_settled_run(_HELPER_EXTRA)
+
+    settles = _HelperSettles(
+        {
+            **{name: functools.partial(_helper_settled_run, name) for name in names},
+            _HELPER_EXTRA: _extra,
+        }
+    )
+    monkeypatch.setattr(settle, "settle_stage", settles)
+    pool = _HelperRunPool(futures=futures)
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+    observed = list[tuple[object, ...]]()
+
+    async with Engine(pipeline=pipeline) as engine:
+        events = _HelperEvents(engine)
+
+        async def _step() -> None:
+            try:
+                await events.wait_for(
+                    lambda: events.started(_HELPER_FIRST) and events.started(_HELPER_OTHER)
+                )
+                await _helper_called(settles, 4)
+                observed.append(
+                    (
+                        sorted(settles.calls),
+                        [engine._get_stage_state(name) for name in names[2:]],
+                        sorted(pool.submitted),
+                    )
+                )
+                futures[_HELPER_FIRST].set_result(_helper_ran())
+                await _helper_called(settles, 5)
+            finally:
+                for future in futures.values():
+                    if not future.done():
+                        future.set_result(_helper_ran())
+
+        results = dict[str, executor_core.ExecutionSummary]()
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                tg.start_soon(_step)
+                results = await _helper_orchestrate(engine, tmp_path, max_workers=2)
+                await events.close()
+
+    assert observed == [
+        (
+            sorted([_HELPER_FIRST, _HELPER_OTHER, _HELPER_LATE, _HELPER_SPARE]),
+            [StageExecutionState.READY] * 3,
+            sorted([_HELPER_FIRST, _HELPER_OTHER]),
+        )
+    ], "a stage settled ahead left the ready state, or more stages settled ahead than ran"
+    assert extra_after_first == [True], "extra settled before a worker returned"
+    first_end = next(
+        index for index, event in enumerate(events.events) if event["type"] == "stage_completed"
+    )
+    for name in (_HELPER_LATE, _HELPER_SPARE):
+        assert _helper_states(events, name) == [
+            StageExecutionState.READY,
+            StageExecutionState.PREPARING,
+            StageExecutionState.RUNNING,
+            StageExecutionState.COMPLETED,
+        ], name
+        assert events.lifecycle(name) == ["stage_started", "stage_completed"], name
+        preparing = next(
+            index
+            for index, event in enumerate(events.events)
+            if event["type"] == "stage_state_changed"
+            and event["stage"] == name
+            and event["state"] == StageExecutionState.PREPARING
+        )
+        assert preparing > first_end, f"{name} was announced before a worker returned"
+    assert _helper_statuses(results) == dict.fromkeys(names, (StageStatus.RAN, "worker completed"))
+    assert sorted(pool.submitted) == sorted(names)
+
+
+async def _helper_fail_first(
+    _engine: Engine, _run: anyio.CancelScope, first: concurrent.futures.Future[types.StageResult]
+) -> None:
+    """Fail first's worker, so the run starts no more stages (fail-fast)."""
+    first.set_result(_helper_worker_failed())
+
+
+async def _helper_cancel_requested(
+    engine: Engine, run: anyio.CancelScope, _first: concurrent.futures.Future[types.StageResult]
+) -> None:
+    """Cancel the run as a `cancel` request does."""
+    await _helper_request_a_cancel(engine, run)
+
+
+async def _helper_run_stopped(
+    engine: Engine, run: anyio.CancelScope, _first: concurrent.futures.Future[types.StageResult]
+) -> None:
+    """Cancel the run's task, which stops the run (``Engine._settle_stop``)."""
+    await _helper_cancel_the_task(engine, run)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("end", "ended"),
+    [
+        pytest.param(
+            _helper_fail_first,
+            (StageStatus.BLOCKED, f"upstream '{_HELPER_FIRST}' failed"),
+            id="fail-fast",
+        ),
+        pytest.param(_helper_cancel_requested, (StageStatus.CANCELLED, "cancelled"), id="cancel"),
+        pytest.param(_helper_run_stopped, None, id="stop"),
+    ],
+)
+async def test_a_stage_settled_ahead_and_never_started_ends_as_one_never_settled(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    end: Callable[
+        [Engine, anyio.CancelScope, concurrent.futures.Future[types.StageResult]],
+        Awaitable[None],
+    ],
+    ended: tuple[StageStatus, str] | None,
+) -> None:
+    """Two workers and five stages that read nothing; first and other run. late's settle sends it
+    to run holding WRITE on its output, with a hash it read; spare's sends it to run; extra never
+    settles. A fail-fast, a cancel or a stop of the run then lands while late waits for a worker:
+    late gets the events and the result extra gets, never reaches the pool, its lock is let go
+    and the hash it read is not saved."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, late=True, spares=True)
+    note = tmp_path / "note.txt"
+    note.write_text("note")
+    late_key = _helper_out_key(pipeline, _HELPER_LATE)
+
+    def _late() -> settle.Settled:
+        return _helper_settled_run(_HELPER_LATE, _helper_take_write(tmp_path, late_key))._replace(
+            file_hash_entries=[_helper_hash_entry(note)]
+        )
+
+    names = [_HELPER_FIRST, _HELPER_OTHER, _HELPER_LATE, _HELPER_SPARE, _HELPER_EXTRA]
+    settles = _HelperSettles(
+        {
+            **{name: functools.partial(_helper_settled_run, name) for name in names},
+            _HELPER_LATE: _late,
+        }
+    )
+    monkeypatch.setattr(settle, "settle_stage", settles)
+    first_future = concurrent.futures.Future[types.StageResult]()
+    other_future = concurrent.futures.Future[types.StageResult]()
+    pool = _HelperRunPool(futures={_HELPER_FIRST: first_future, _HELPER_OTHER: other_future})
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+    observed = list[tuple[object, ...]]()
+
+    async with Engine(pipeline=pipeline) as engine:
+        engine._run_state = engine_mod._RunState.RUNNING
+        events = _HelperEvents(engine)
+        run = anyio.CancelScope()
+
+        async def _step() -> None:
+            try:
+                await events.wait_for(
+                    lambda: events.started(_HELPER_FIRST) and events.started(_HELPER_OTHER)
+                )
+                await _helper_called(settles, 4)
+                observed.append(
+                    (
+                        sorted(settles.calls),
+                        engine._get_stage_state(_HELPER_LATE),
+                        _helper_write_free(tmp_path, late_key),
+                        sorted(pool.submitted),
+                    )
+                )
+                await end(engine, run, first_future)
+            finally:
+                for future in (first_future, other_future):
+                    if not future.done():
+                        future.set_result(_helper_ran())
+
+        results = dict[str, executor_core.ExecutionSummary]()
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                tg.start_soon(_step)
+                with run:
+                    results = await _helper_orchestrate(engine, tmp_path, on_error=OnError.FAIL)
+                await events.close()
+
+    assert observed == [
+        (
+            sorted([_HELPER_FIRST, _HELPER_OTHER, _HELPER_LATE, _HELPER_SPARE]),
+            StageExecutionState.READY,
+            False,
+            sorted([_HELPER_FIRST, _HELPER_OTHER]),
+        )
+    ], "late did not settle ahead holding its lock, or left the ready state"
+    assert _helper_lifecycle(events, _HELPER_LATE) == _helper_lifecycle(events, _HELPER_EXTRA), (
+        "late's events differ from those of extra, which never settled"
+    )
+    statuses = _helper_statuses(results)
+    assert (statuses.get(_HELPER_LATE), statuses.get(_HELPER_EXTRA)) == (ended, ended), results
+    assert _HELPER_EXTRA not in settles.calls, settles.calls
+    assert _HELPER_LATE not in pool.submitted, pool.submitted
+    assert _helper_write_free(tmp_path, late_key), "late's lock stayed held"
+    assert not _helper_hash_saved(tmp_path, note), "the hash late's settle read was saved"
+
+
+def _helper_late_cached(
+    _tmp_path: pathlib.Path, _late_key: str, _note: pathlib.Path
+) -> settle.Settled:
+    """late cached on its lock, filing its run-cache row (``_helper_row_writes``)."""
+    return _helper_settled_cached(_HELPER_LATE, _helper_row_writes(_HELPER_LATE))
+
+
+def _helper_late_to_run(
+    tmp_path: pathlib.Path, late_key: str, note: pathlib.Path
+) -> settle.Settled:
+    """late sent to run holding WRITE on its output (``late_key``), with a hash of ``note`` it
+    read."""
+    return _helper_settled_run(_HELPER_LATE, _helper_take_write(tmp_path, late_key))._replace(
+        file_hash_entries=[_helper_hash_entry(note)]
+    )
+
+
+_HELPER_LATE_CACHED = [
+    ("stage_state_changed", StageExecutionState.READY, StageExecutionState.PENDING),
+    ("stage_state_changed", StageExecutionState.PREPARING, StageExecutionState.READY),
+    ("stage_state_changed", StageExecutionState.COMPLETED, StageExecutionState.PREPARING),
+    ("stage_completed", StageStatus.CACHED, "unchanged"),
+]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("end", "decided", "lifecycle", "ended", "filed"),
+    [
+        pytest.param(
+            _helper_fail_first,
+            _helper_late_cached,
+            _HELPER_LATE_CACHED,
+            (StageStatus.CACHED, "unchanged"),
+            True,
+            id="fail-fast-cached",
+        ),
+        pytest.param(
+            _helper_cancel_requested,
+            _helper_late_cached,
+            _HELPER_LATE_CACHED,
+            (StageStatus.CACHED, "unchanged"),
+            True,
+            id="cancel-cached",
+        ),
+        pytest.param(
+            _helper_fail_first,
+            _helper_late_to_run,
+            [
+                ("stage_state_changed", StageExecutionState.READY, StageExecutionState.PENDING),
+                ("stage_state_changed", StageExecutionState.BLOCKED, StageExecutionState.READY),
+                ("stage_completed", StageStatus.BLOCKED, f"upstream '{_HELPER_FIRST}' failed"),
+            ],
+            (StageStatus.BLOCKED, f"upstream '{_HELPER_FIRST}' failed"),
+            False,
+            id="fail-fast-run",
+        ),
+        pytest.param(
+            _helper_cancel_requested,
+            _helper_late_to_run,
+            [
+                ("stage_state_changed", StageExecutionState.READY, StageExecutionState.PENDING),
+                ("stage_state_changed", StageExecutionState.COMPLETED, StageExecutionState.READY),
+                ("stage_completed", StageStatus.CANCELLED, "cancelled"),
+            ],
+            (StageStatus.CANCELLED, "cancelled"),
+            False,
+            id="cancel-run",
+        ),
+    ],
+)
+async def test_a_settle_ahead_under_way_when_the_run_stops_starting_stages_ends_as_in_its_turn(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    end: Callable[
+        [Engine, anyio.CancelScope, concurrent.futures.Future[types.StageResult]],
+        Awaitable[None],
+    ],
+    decided: Callable[[pathlib.Path, str, pathlib.Path], settle.Settled],
+    lifecycle: list[tuple[object, ...]],
+    ended: tuple[StageStatus, str],
+    *,
+    filed: bool,
+) -> None:
+    """Two workers; first and other run, and late's settle ahead is under way when a fail-fast
+    or a cancel lands: late gets no event then. Once its settle returns, a cached late completes
+    as a settle in its turn does, its run-cache row filed; a late sent to run is dropped and ends
+    as a ready stage no settle reached: blocked by fail-fast or cancelled with the run, never
+    sent to the pool, its lock let go, its row not filed and the hash it read not saved."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, late=True)
+    note = tmp_path / "note.txt"
+    note.write_text("note")
+    late_key = _helper_out_key(pipeline, _HELPER_LATE)
+    entered, release = threading.Event(), threading.Event()
+    settles = _HelperSettles(
+        {
+            _HELPER_FIRST: functools.partial(_helper_settled_run, _HELPER_FIRST),
+            _HELPER_OTHER: functools.partial(_helper_settled_run, _HELPER_OTHER),
+            _HELPER_LATE: _helper_held_until(
+                entered, release, functools.partial(decided, tmp_path, late_key, note)
+            ),
+        }
+    )
+    monkeypatch.setattr(settle, "settle_stage", settles)
+    first_future = concurrent.futures.Future[types.StageResult]()
+    other_future = concurrent.futures.Future[types.StageResult]()
+    pool = _HelperRunPool(futures={_HELPER_FIRST: first_future, _HELPER_OTHER: other_future})
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+    observed = list[list[tuple[object, ...]]]()
+
+    async with Engine(pipeline=pipeline) as engine:
+        engine._run_state = engine_mod._RunState.RUNNING
+        events = _HelperEvents(engine)
+        run = anyio.CancelScope()
+
+        async def _step() -> None:
+            try:
+                await events.wait_for(
+                    lambda: events.started(_HELPER_FIRST) and events.started(_HELPER_OTHER)
+                )
+                assert await anyio.to_thread.run_sync(entered.wait, 10), "late settled ahead"
+                await end(engine, run, first_future)
+                await anyio.sleep(0.3)
+                observed.append(_helper_lifecycle(events, _HELPER_LATE)[1:])
+            finally:
+                release.set()
+                for future in (first_future, other_future):
+                    if not future.done():
+                        future.set_result(_helper_ran())
+
+        results = dict[str, executor_core.ExecutionSummary]()
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                tg.start_soon(_step)
+                results = await _helper_orchestrate(engine, tmp_path, on_error=OnError.FAIL)
+                await events.close()
+
+    assert observed == [[]], "late was ended while its settle was under way"
+    assert _helper_lifecycle(events, _HELPER_LATE) == lifecycle
+    assert _helper_statuses(results)[_HELPER_LATE] == ended, results
+    assert _helper_row_filed(tmp_path, _HELPER_LATE) is filed, "late's records are not as ended"
+    assert _HELPER_LATE not in pool.submitted, pool.submitted
+    assert _helper_write_free(tmp_path, late_key), "late's lock stayed held"
+    assert not _helper_hash_saved(tmp_path, note), "the hash late's settle read was saved"
+
+
+@pytest.mark.anyio
+async def test_a_run_waits_for_a_settle_ahead_under_way_at_fail_fast_and_saves_nothing_it_read(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two workers; first and other run. reader, which reads note.txt, settles ahead as the run
+    settles it: it hashes note.txt, decides to run, and waits for WRITE on its output, on which
+    the test holds READ. first's worker fails and other's returns: fail-fast blocks no stage
+    whose settle is under way, and the run does not end while reader's settle waits. Once the
+    test lets its lock go, the settle decides again to run, and reader ends as a stage never
+    settled does: blocked by fail-fast, never sent to the pool, its lock let go, no lock file
+    written and the hash it read not saved."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, reader=True)
+    note = tmp_path / "note.txt"
+    reader_key = _helper_out_key(pipeline, _HELPER_READER)
+    holder = _helper_take_read(tmp_path, reader_key)
+    settles = _HelperAheadSettles(
+        settle.settle_stage,
+        {
+            _HELPER_FIRST: functools.partial(_helper_settled_run, _HELPER_FIRST),
+            _HELPER_OTHER: functools.partial(_helper_settled_run, _HELPER_OTHER),
+        },
+    )
+    monkeypatch.setattr(settle, "settle_stage", settles)
+    first_future = concurrent.futures.Future[types.StageResult]()
+    other_future = concurrent.futures.Future[types.StageResult]()
+    pool = _HelperRunPool(futures={_HELPER_FIRST: first_future, _HELPER_OTHER: other_future})
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+    run_ended = anyio.Event()
+    observed = list[tuple[bool, list[tuple[object, ...]]]]()
+
+    async with Engine(pipeline=pipeline) as engine:
+        events = _HelperEvents(engine)
+
+        async def _step() -> None:
+            try:
+                assert await anyio.to_thread.run_sync(settles.waiting.wait, 10), (
+                    "reader's settle did not wait for its output's lock"
+                )
+                first_future.set_result(_helper_worker_failed())
+                await events.wait_for(
+                    lambda: (_HELPER_FIRST, StageStatus.FAILED) in events.completed()
+                )
+                other_future.set_result(_helper_ran())
+                await events.wait_for(
+                    lambda: (_HELPER_OTHER, StageStatus.RAN) in events.completed()
+                )
+                await anyio.sleep(0.5)
+                observed.append((run_ended.is_set(), _helper_lifecycle(events, _HELPER_READER)[1:]))
+            finally:
+                holder.release()
+                for future in (first_future, other_future):
+                    if not future.done():
+                        future.set_result(_helper_ran())
+
+        results = dict[str, executor_core.ExecutionSummary]()
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                tg.start_soon(_step)
+                results = await _helper_orchestrate(engine, tmp_path, on_error=OnError.FAIL)
+                run_ended.set()
+                await events.close()
+
+    blocked = (StageStatus.BLOCKED, f"upstream '{_HELPER_FIRST}' failed")
+    assert observed == [(False, [])], (
+        "the run ended, or reader was blocked, while reader's settle still waited"
+    )
+    assert settles.outcomes == {_HELPER_READER: "run"}, "reader's settle did not decide again"
+    assert _helper_lifecycle(events, _HELPER_READER) == [
+        ("stage_state_changed", StageExecutionState.READY, StageExecutionState.PENDING),
+        ("stage_state_changed", StageExecutionState.BLOCKED, StageExecutionState.READY),
+        ("stage_completed", *blocked),
+    ]
+    assert _helper_statuses(results)[_HELPER_READER] == blocked, results
+    assert _HELPER_READER not in pool.submitted, pool.submitted
+    assert _helper_write_free(tmp_path, reader_key), "reader's lock stayed held"
+    stages_dir = lock.get_stages_dir(tmp_path / ".pivot")
+    assert not lock.StageLock(_HELPER_READER, stages_dir).path.exists(), "reader's lock was written"
+    assert not _helper_hash_saved(tmp_path, note), "the hash reader's settle read was saved"
+    assert _helper_resources_free(engine)
+
+
+@pytest.mark.anyio
+async def test_a_stage_settled_ahead_as_cached_ends_without_waiting_for_a_worker(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two workers; first and other run. late settles ahead and is cached on its lock: it ends
+    while both workers still run, announced and ended as a stage cached in its turn is, and never
+    reaches the pool."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, late=True)
+    settles = _HelperSettles(
+        {
+            _HELPER_FIRST: functools.partial(_helper_settled_run, _HELPER_FIRST),
+            _HELPER_OTHER: functools.partial(_helper_settled_run, _HELPER_OTHER),
+            _HELPER_LATE: functools.partial(_helper_settled_cached, _HELPER_LATE),
+        }
+    )
+    monkeypatch.setattr(settle, "settle_stage", settles)
+    first_future = concurrent.futures.Future[types.StageResult]()
+    other_future = concurrent.futures.Future[types.StageResult]()
+    pool = _HelperRunPool(futures={_HELPER_FIRST: first_future, _HELPER_OTHER: other_future})
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+    observed = list[tuple[bool, ...]]()
+
+    async with Engine(pipeline=pipeline) as engine:
+        events = _HelperEvents(engine)
+
+        async def _step() -> None:
+            try:
+                await events.wait_for(
+                    lambda: events.started(_HELPER_FIRST) and events.started(_HELPER_OTHER)
+                )
+                with anyio.move_on_after(10):
+                    await events.wait_for(
+                        lambda: (_HELPER_LATE, StageStatus.CACHED) in events.completed()
+                    )
+                observed.append(
+                    (
+                        (_HELPER_LATE, StageStatus.CACHED) in events.completed(),
+                        first_future.done(),
+                        other_future.done(),
+                    )
+                )
+            finally:
+                for future in (first_future, other_future):
+                    if not future.done():
+                        future.set_result(_helper_ran())
+
+        results = dict[str, executor_core.ExecutionSummary]()
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                tg.start_soon(_step)
+                results = await _helper_orchestrate(engine, tmp_path, max_workers=2)
+                await events.close()
+
+    assert observed == [(True, False, False)], "late waited for a worker to return"
+    assert _helper_states(events, _HELPER_LATE) == [
+        StageExecutionState.READY,
+        StageExecutionState.PREPARING,
+        StageExecutionState.COMPLETED,
+    ]
+    assert _helper_statuses(results)[_HELPER_LATE] == (StageStatus.CACHED, "unchanged"), results
+    assert sorted(pool.submitted) == sorted([_HELPER_FIRST, _HELPER_OTHER]), pool.submitted
+    assert _helper_resources_free(engine)
+
+
+@pytest.mark.anyio
+async def test_with_one_worker_no_stage_settles_while_another_runs(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One worker; first runs. other does not settle ahead while first runs: it settles once
+    first's worker has returned, as each stage of a one-worker run settles once the stage before
+    it ended."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
+    first_future = concurrent.futures.Future[types.StageResult]()
+    other_after_first = list[bool]()
+
+    def _other() -> settle.Settled:
+        other_after_first.append(first_future.done())
+        return _helper_settled_run(_HELPER_OTHER)
+
+    settles = _HelperSettles(
+        {
+            _HELPER_FIRST: functools.partial(_helper_settled_run, _HELPER_FIRST),
+            _HELPER_OTHER: _other,
+        }
+    )
+    monkeypatch.setattr(settle, "settle_stage", settles)
+    pool = _HelperRunPool(futures={_HELPER_FIRST: first_future})
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+    observed = list[list[str]]()
+
+    async with Engine(pipeline=pipeline) as engine:
+        events = _HelperEvents(engine)
+
+        async def _step() -> None:
+            try:
+                await events.wait_for(lambda: events.started(_HELPER_FIRST))
+                await anyio.sleep(0.3)
+                observed.append(list(settles.calls))
+            finally:
+                if not first_future.done():
+                    first_future.set_result(_helper_ran())
+
+        results = dict[str, executor_core.ExecutionSummary]()
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                tg.start_soon(_step)
+                results = await _helper_orchestrate(engine, tmp_path, max_workers=1)
+                await events.close()
+
+    assert observed == [[_HELPER_FIRST]], "other settled while first ran"
+    assert other_after_first == [True], "other settled before first's worker returned"
+    assert _helper_statuses(results) == dict.fromkeys(
+        [_HELPER_FIRST, _HELPER_OTHER], (StageStatus.RAN, "worker completed")
+    )
+
+
+@pytest.mark.anyio
+async def test_a_stage_settles_ahead_only_for_a_running_stage_whose_resources_hold_its_own(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two workers and one gpu; first, then gpu_first, go to workers. gpu_second, which asks for
+    the gpu, settles ahead for gpu_first, whose resources hold its own, not for first, which went
+    to a worker before it; late settles for first. Once first's worker returns, late starts in
+    its place, and gpu_second does not start while gpu_first holds the gpu."""
+    pipeline = _helper_gpu_pipeline(tmp_path, monkeypatch)
+    names = [_HELPER_GPU_FIRST, _HELPER_FIRST, _HELPER_GPU_SECOND, _HELPER_LATE]
+    gpu_entered, release_gpu = threading.Event(), threading.Event()
+    settles = _HelperSettles(
+        {
+            **{name: functools.partial(_helper_settled_run, name) for name in names},
+            _HELPER_GPU_FIRST: _helper_held_until(
+                gpu_entered,
+                release_gpu,
+                functools.partial(_helper_settled_run, _HELPER_GPU_FIRST),
+            ),
+        }
+    )
+    monkeypatch.setattr(settle, "settle_stage", settles)
+    gpu_future = concurrent.futures.Future[types.StageResult]()
+    first_future = concurrent.futures.Future[types.StageResult]()
+    pool = _HelperRunPool(futures={_HELPER_GPU_FIRST: gpu_future, _HELPER_FIRST: first_future})
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+    observed = list[tuple[object, ...]]()
+
+    async with Engine(pipeline=pipeline) as engine:
+        events = _HelperEvents(engine)
+
+        async def _step() -> None:
+            try:
+                await events.wait_for(lambda: events.started(_HELPER_FIRST))
+                release_gpu.set()
+                await events.wait_for(lambda: events.started(_HELPER_GPU_FIRST))
+                await _helper_called(settles, 4)
+                observed.append((list(pool.submitted), engine._get_stage_state(_HELPER_GPU_SECOND)))
+                first_future.set_result(_helper_ran())
+                with anyio.move_on_after(10):
+                    await events.wait_for(lambda: events.started(_HELPER_LATE))
+                observed.append(
+                    (
+                        events.started(_HELPER_LATE),
+                        events.started(_HELPER_GPU_SECOND),
+                        gpu_future.done(),
+                    )
+                )
+            finally:
+                release_gpu.set()
+                for future in (gpu_future, first_future):
+                    if not future.done():
+                        future.set_result(_helper_ran())
+
+        results = dict[str, executor_core.ExecutionSummary]()
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                tg.start_soon(_step)
+                results = await _helper_orchestrate(
+                    engine, tmp_path, max_workers=2, resource_capacity={"gpu": 1, "cpu": 4}
+                )
+                await events.close()
+
+    assert gpu_entered.is_set()
+    assert observed == [
+        ([_HELPER_FIRST, _HELPER_GPU_FIRST], StageExecutionState.READY),
+        (True, False, False),
+    ], "gpu_second settled for first and took the gpu while gpu_first held it"
+    assert pool.submitted == [_HELPER_FIRST, _HELPER_GPU_FIRST, _HELPER_LATE, _HELPER_GPU_SECOND]
+    assert _helper_statuses(results) == dict.fromkeys(names, (StageStatus.RAN, "worker completed"))
+
+
+@pytest.mark.anyio
+async def test_a_stage_settles_ahead_only_once_its_producer_ended_and_its_writes_applied(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two workers. first and other run, and late settles ahead; second reads first's output and
+    third reads other's. Neither settles while its producer runs: each settles once its
+    producer's result is taken, its run-cache row filed and the producer completed."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, consumers=True, late=True)
+    written = {_HELPER_FIRST: threading.Event(), _HELPER_OTHER: threading.Event()}
+    apply = state_mod.StateDB.apply_deferred_writes
+
+    def _apply(
+        state_db: state_mod.StateDB, stage_name: str, deferred: types.DeferredWrites
+    ) -> None:
+        apply(state_db, stage_name, deferred)
+        if stage_name in written:
+            written[stage_name].set()
+
+    monkeypatch.setattr(state_mod.StateDB, "apply_deferred_writes", _apply)
+    engines = list[Engine]()
+    seen = dict[str, tuple[bool, StageExecutionState]]()
+
+    def _consumer(stage_name: str, producer: str) -> settle.Settled:
+        seen[stage_name] = (written[producer].is_set(), engines[0]._get_stage_state(producer))
+        return _helper_settled_run(stage_name)
+
+    settles = _HelperSettles(
+        {
+            _HELPER_FIRST: functools.partial(_helper_settled_run, _HELPER_FIRST),
+            _HELPER_OTHER: functools.partial(_helper_settled_run, _HELPER_OTHER),
+            _HELPER_LATE: functools.partial(_helper_settled_run, _HELPER_LATE),
+            _HELPER_SECOND: functools.partial(_consumer, _HELPER_SECOND, _HELPER_FIRST),
+            _HELPER_THIRD: functools.partial(_consumer, _HELPER_THIRD, _HELPER_OTHER),
+        }
+    )
+    monkeypatch.setattr(settle, "settle_stage", settles)
+    futures = {
+        name: concurrent.futures.Future[types.StageResult]()
+        for name in (_HELPER_FIRST, _HELPER_OTHER)
+    }
+    pool = _HelperRunPool(futures=futures)
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+    observed = list[list[str]]()
+
+    async with Engine(pipeline=pipeline) as engine:
+        engines.append(engine)
+        events = _HelperEvents(engine)
+
+        async def _step() -> None:
+            try:
+                await events.wait_for(
+                    lambda: events.started(_HELPER_FIRST) and events.started(_HELPER_OTHER)
+                )
+                await _helper_called(settles, 3)
+                observed.append(sorted(settles.calls))
+                for name, future in futures.items():
+                    future.set_result(_helper_ran_writing(name))
+            finally:
+                for future in futures.values():
+                    if not future.done():
+                        future.set_result(_helper_ran())
+
+        results = dict[str, executor_core.ExecutionSummary]()
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                tg.start_soon(_step)
+                results = await _helper_orchestrate(engine, tmp_path, max_workers=2)
+                await events.close()
+
+    assert observed == [sorted([_HELPER_FIRST, _HELPER_OTHER, _HELPER_LATE])], (
+        "a stage settled while its producer ran"
+    )
+    assert seen == {
+        _HELPER_SECOND: (True, StageExecutionState.COMPLETED),
+        _HELPER_THIRD: (True, StageExecutionState.COMPLETED),
+    }, "a stage settled before its producer's writes were applied or before it completed"
+    names = [_HELPER_FIRST, _HELPER_OTHER, _HELPER_SECOND, _HELPER_THIRD, _HELPER_LATE]
+    assert _helper_statuses(results) == dict.fromkeys(names, (StageStatus.RAN, "worker completed"))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "failing",
+    [
+        pytest.param(_HELPER_OTHER, id="settled-in-turn"),
+        pytest.param(_HELPER_LATE, id="settled-ahead"),
+    ],
+)
+async def test_a_settle_that_fails_ahead_fails_its_stage_as_one_in_its_turn_does(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    """Two workers; first runs. The settle of ``failing`` raises: other's in its turn, or late's
+    ahead while first and other run. Its stage fails as an error of its settle fails it, with the
+    same events and result either way, and the other stages run."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, late=True)
+    error = RuntimeError("settle failed")
+
+    def _raise() -> settle.Settled:
+        raise error
+
+    names = [_HELPER_FIRST, _HELPER_OTHER, _HELPER_LATE]
+    settles = _HelperSettles(
+        {
+            **{name: functools.partial(_helper_settled_run, name) for name in names},
+            failing: _raise,
+        }
+    )
+    monkeypatch.setattr(settle, "settle_stage", settles)
+    first_future = concurrent.futures.Future[types.StageResult]()
+    other_future = concurrent.futures.Future[types.StageResult]()
+    pool = _HelperRunPool(futures={_HELPER_FIRST: first_future, _HELPER_OTHER: other_future})
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+
+    async with Engine(pipeline=pipeline) as engine:
+        events = _HelperEvents(engine)
+
+        async def _step() -> None:
+            try:
+                await events.wait_for(lambda: events.started(_HELPER_FIRST))
+                with anyio.move_on_after(10):
+                    await events.wait_for(
+                        lambda: (failing, StageStatus.FAILED) in events.completed()
+                    )
+            finally:
+                for future in (first_future, other_future):
+                    if not future.done():
+                        future.set_result(_helper_ran())
+
+        results = dict[str, executor_core.ExecutionSummary]()
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                tg.start_soon(_step)
+                results = await _helper_orchestrate(engine, tmp_path, max_workers=2)
+                await events.close()
+
+    reason = decision_inputs.failed_reason(error)
+    assert _helper_lifecycle(events, failing) == [
+        ("stage_state_changed", StageExecutionState.READY, StageExecutionState.PENDING),
+        ("stage_state_changed", StageExecutionState.PREPARING, StageExecutionState.READY),
+        ("stage_state_changed", StageExecutionState.COMPLETED, StageExecutionState.PREPARING),
+        ("stage_completed", StageStatus.FAILED, reason),
+    ]
+    assert _helper_statuses(results) == {
+        **dict.fromkeys(names, (StageStatus.RAN, "worker completed")),
+        failing: (StageStatus.FAILED, reason),
+    }
+    assert results[failing].get("outcome") == "cannot_run", results
+    assert failing not in pool.submitted, pool.submitted
+
+
+@pytest.mark.anyio
+async def test_a_stages_output_summary_is_read_beside_its_completion_once_its_writes_are_applied(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One worker. first runs, and its worker's result files a run-cache row. The read of first's
+    lock for its completion event starts once that row is filed, and is under way before first's
+    COMPLETED state change; the event carries the lock's output hash, after that state change."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
+    _helper_current_lock(tmp_path, pipeline, _HELPER_FIRST)
+    monkeypatch.setattr(
+        settle,
+        "settle_stage",
+        _HelperSettles(
+            {
+                _HELPER_FIRST: functools.partial(_helper_settled_run, _HELPER_FIRST),
+                _HELPER_OTHER: functools.partial(_helper_settled_run, _HELPER_OTHER),
+            }
+        ),
+    )
+    ran = concurrent.futures.Future[types.StageResult]()
+    ran.set_result(_helper_ran_writing(_HELPER_FIRST))
+    pool = _HelperRunPool(futures={_HELPER_FIRST: ran})
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+    written, read_started = threading.Event(), threading.Event()
+    read_after_writes = list[bool]()
+    apply = state_mod.StateDB.apply_deferred_writes
+
+    def _apply(
+        state_db: state_mod.StateDB, stage_name: str, deferred: types.DeferredWrites
+    ) -> None:
+        if stage_name == _HELPER_FIRST:
+            # A read started before these writes would begin while this waits
+            read_started.wait(2)
+        apply(state_db, stage_name, deferred)
+        if stage_name == _HELPER_FIRST:
+            written.set()
+
+    read = lock.StageLock.read
+
+    def _read(stage_lock: lock.StageLock, **kwargs: Any) -> LockData | None:
+        if stage_lock.stage_name == _HELPER_FIRST and _HELPER_FIRST in pool.submitted:
+            read_after_writes.append(written.is_set())
+            read_started.set()
+        return read(stage_lock, **kwargs)
+
+    monkeypatch.setattr(state_mod.StateDB, "apply_deferred_writes", _apply)
+    monkeypatch.setattr(lock.StageLock, "read", _read)
+    in_flight = list[bool]()
+
+    async with Engine(pipeline=pipeline) as engine:
+        set_state = engine._set_stage_state
+
+        async def _set_stage_state(stage_name: str, state: StageExecutionState) -> None:
+            if stage_name == _HELPER_FIRST and state == StageExecutionState.COMPLETED:
+                in_flight.append(await anyio.to_thread.run_sync(read_started.wait, 5))
+            await set_state(stage_name, state)
+
+        monkeypatch.setattr(engine, "_set_stage_state", _set_stage_state)
+        events = _HelperEvents(engine)
+        results = dict[str, executor_core.ExecutionSummary]()
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                results = await _helper_orchestrate(engine, tmp_path, max_workers=1)
+                await events.close()
+
+    (out,) = pipeline.get_stage(_HELPER_FIRST)["outs"]
+    lock_data = read(
+        lock.StageLock(_HELPER_FIRST, lock.get_stages_dir(tmp_path / ".pivot")), foresee=None
+    )
+    assert lock_data is not None
+    assert read_after_writes == [True], "first's lock was read for its event before its writes"
+    assert in_flight == [True], "first's lock was read only after its COMPLETED state change"
+    assert _helper_lifecycle(events, _HELPER_FIRST)[-2:] == [
+        ("stage_state_changed", StageExecutionState.COMPLETED, StageExecutionState.RUNNING),
+        ("stage_completed", StageStatus.RAN, "worker completed"),
+    ]
+    (completed,) = [
+        event
+        for event in events.events
+        if event["type"] == "stage_completed" and event["stage"] == _HELPER_FIRST
+    ]
+    assert completed.get("output_summary") == [
+        {
+            "identity": out.identity,
+            "change_type": None,
+            "output_type": "out",
+            "old_hash": None,
+            "new_hash": lock_data["output_hashes"][out.identity]["hash"],
+        }
+    ], completed
+    assert _helper_statuses(results)[_HELPER_FIRST] == (StageStatus.RAN, "worker completed")
+
+
+@pytest.mark.anyio
+async def test_a_failed_read_of_a_stages_output_summary_leaves_its_event_without_one(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One worker. first runs, and the read of its lock for its completion event fails: first
+    still ends as its worker ran, its event with no output summary, and other runs."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
+    _helper_current_lock(tmp_path, pipeline, _HELPER_FIRST)
+    monkeypatch.setattr(
+        settle,
+        "settle_stage",
+        _HelperSettles(
+            {
+                _HELPER_FIRST: functools.partial(_helper_settled_run, _HELPER_FIRST),
+                _HELPER_OTHER: functools.partial(_helper_settled_run, _HELPER_OTHER),
+            }
+        ),
+    )
+    pool = _HelperRunPool()
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+    read = lock.StageLock.read
+
+    def _read(stage_lock: lock.StageLock, **kwargs: Any) -> LockData | None:
+        if stage_lock.stage_name == _HELPER_FIRST and _HELPER_FIRST in pool.submitted:
+            raise OSError(errno.EIO, "the lock could not be read")
+        return read(stage_lock, **kwargs)
+
+    monkeypatch.setattr(lock.StageLock, "read", _read)
+
+    async with Engine(pipeline=pipeline) as engine:
+        events = _HelperEvents(engine)
+        results = dict[str, executor_core.ExecutionSummary]()
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                results = await _helper_orchestrate(engine, tmp_path, max_workers=1)
+                await events.close()
+
+    (completed,) = [
+        event
+        for event in events.events
+        if event["type"] == "stage_completed" and event["stage"] == _HELPER_FIRST
+    ]
+    assert "output_summary" in completed, completed
+    assert completed["output_summary"] is None, completed
+    assert _helper_statuses(results) == dict.fromkeys(
+        [_HELPER_FIRST, _HELPER_OTHER], (StageStatus.RAN, "worker completed")
+    )
+
+
+@pytest.mark.anyio
+async def test_a_run_ends_only_once_an_output_summary_read_its_completion_left_has_ended(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One worker. first's worker returns and the read of its lock for its completion event
+    starts; the completion then fails before its event. The run does not end while that read is
+    held, and ends once it returns."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
+    _helper_current_lock(tmp_path, pipeline, _HELPER_FIRST)
+    monkeypatch.setattr(
+        settle,
+        "settle_stage",
+        _HelperSettles(
+            {
+                _HELPER_FIRST: functools.partial(_helper_settled_run, _HELPER_FIRST),
+                _HELPER_OTHER: functools.partial(_helper_settled_run, _HELPER_OTHER),
+            }
+        ),
+    )
+    pool = _HelperRunPool()
+    refused = list[str]()
+
+    def _release_consumers(stage_name: str) -> None:
+        if stage_name == _HELPER_FIRST and not refused:
+            refused.append(stage_name)
+            raise RuntimeError("the consumers' workers could not be let go")
+
+    monkeypatch.setattr(pool, "release_consumers", _release_consumers)
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+    read_entered, release_read, read_returned = (
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+    )
+    read = lock.StageLock.read
+
+    def _read(stage_lock: lock.StageLock, **kwargs: Any) -> LockData | None:
+        if stage_lock.stage_name != _HELPER_FIRST or _HELPER_FIRST not in pool.submitted:
+            return read(stage_lock, **kwargs)
+        read_entered.set()
+        assert release_read.wait(10), "the test let the read go on"
+        try:
+            return read(stage_lock, **kwargs)
+        finally:
+            read_returned.set()
+
+    monkeypatch.setattr(lock.StageLock, "read", _read)
+    run_ended = anyio.Event()
+    observed = list[bool]()
+    ended_after_read = False
+
+    async with Engine(pipeline=pipeline) as engine:
+
+        async def _step() -> None:
+            try:
+                assert await anyio.to_thread.run_sync(read_entered.wait, 10), (
+                    "no read of first's lock started for its completion"
+                )
+                await anyio.sleep(0.5)
+                observed.append(run_ended.is_set())
+            finally:
+                release_read.set()
+
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(_step)
+                await _helper_orchestrate(engine, tmp_path, max_workers=1)
+                run_ended.set()
+                ended_after_read = read_returned.is_set()
+
+    assert refused == [_HELPER_FIRST], refused
+    assert observed == [False], "the run ended while the read of first's lock was held"
+    assert ended_after_read, "the run ended before the read of first's lock returned"

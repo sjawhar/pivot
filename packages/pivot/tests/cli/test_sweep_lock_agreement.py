@@ -45,7 +45,8 @@ and with `--explain`, and for the families that read no remote row also `pivot r
 the project made before any of them. `pivot status`, ``pivot.api.stage_decisions`` and the
 RPC are not compared: they take no `--checkout-missing`, which most rows run with.
 
-The fixed cases (``_FIXED``) run in the normal test job: each row with the two predictions of one
+The fixed cases (``_FIXED``) run in the normal test job: each row but those of ``_SEEDED_ONLY``,
+each of whose values of its family's fields the other rows hold, with the two predictions of one
 run command, the commands of its family taken in turn down its regression rows, then its other
 rows; a family with fewer regression rows than run commands gives its regression rows the rest
 in turn, so that some regression row meets each of its predictions. Each case also makes the run
@@ -53,7 +54,7 @@ that restores every missing tracked path, whose form it checks. ``PIVOT_DIFFEREN
 runs, beside the fixed cases, cases 0 to N-1 of the full grid (``_FULL``, each row with each of
 its family's predictions), and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; a range that is
 empty or reaches past the grid fails
-``test_sweep_lock_agreement_fixed_cases_cover_every_row_and_prediction``.
+``test_sweep_lock_agreement_fixed_cases_cover_every_field_value_and_prediction``.
 """
 
 from __future__ import annotations
@@ -72,7 +73,7 @@ import pytest
 import xxhash
 
 from pivot.storage import cache, removal, track
-from tests import helpers
+from tests import buckets, helpers
 from tests.cli import keep_going_agreement
 from tests.cli import test_checkout_missing_predictions as checkout
 from tests.cli import test_shared_run_cache as shared
@@ -628,8 +629,8 @@ _TREE_ROWS = {
     )
 }
 
-# Each family's rows, with the predictions it takes
-_FAMILIES: tuple[tuple[Mapping[str, object], Mapping[str, checkout._Surface]], ...] = (
+# Each family's rows, each the case of its family's fields, with the predictions it takes
+_FAMILIES: tuple[tuple[Mapping[str, tuple[object, ...]], Mapping[str, checkout._Surface]], ...] = (
     (_SWEEP_ROWS, _REMOTE_SURFACES),
     (_INODE_ROWS, _REMOTE_SURFACES),
     (_ARTIFACT_ROWS, _ARTIFACT_SURFACES),
@@ -665,6 +666,24 @@ _REGRESSIONS = frozenset(
         "tree-unmarked-aged-checkout-missing",
     }
 )
+# The rows that run only where the range PIVOT_DIFFERENTIAL_SEEDS names them: the rows of the
+# normal test job hold between them each value each of these takes of its family's fields
+# (``_values``)
+_SEEDED_ONLY = frozenset(
+    {
+        "sweep-copy-restored",
+        "sweep-copy-killed-temporary",
+        "sweep-copy-owner-present-control",
+        "sweep-hardlink-restored",
+        "sweep-hardlink-killed-temporary",
+        "sweep-hardlink-owner-present-control",
+        "sweep-symlink-owner-present-control",
+        "sweep-tree-owner-present-control",
+        "artifact-owner-present-control",
+        "tree-marked-control-checkout-missing",
+        "tree-fresh-control-checkout-missing",
+    }
+)
 # The rows whose form needs a user the filesystem refuses: an unlistable prefix, a read-only
 # lock or tree
 _AS_A_USER = frozenset(
@@ -693,16 +712,21 @@ _FULL = [
 ]
 
 
+def _values(case: tuple[object, ...]) -> set[str]:
+    """Each value ``case``, a row's case, takes of its family's fields, by the field's place."""
+    return {f"{index} {value!r}" for index, value in enumerate(case)}
+
+
 def _fixed() -> list[_Pair]:
-    """Each row with the two predictions of one run command, the commands of its family taken in
-    turn down its regression rows, then down its other rows; where a family has fewer regression
-    rows than run commands, its regression rows take the rest in turn, so some regression row
-    meets each of its predictions."""
+    """Each row but those of ``_SEEDED_ONLY`` with the two predictions of one run command, the
+    commands of its family taken in turn down its regression rows, then down its other rows;
+    where a family has fewer regression rows than run commands, its regression rows take the rest
+    in turn, so some regression row meets each of its predictions."""
     pairs = list[_Pair]()
     for rows, surfaces in _FAMILIES:
         commands = list(dict.fromkeys(surface.run for surface in surfaces.values()))
         regressions = [row for row in rows if row in _REGRESSIONS]
-        others = [row for row in rows if row not in _REGRESSIONS]
+        others = [row for row in rows if row not in _REGRESSIONS | _SEEDED_ONLY]
         taken = [
             (regressions[index % len(regressions)], commands[index % len(commands)])
             for index in range(max(len(regressions), len(commands)))
@@ -751,7 +775,7 @@ class _Pushed(NamedTuple):
 
     template: pathlib.Path
     home: pathlib.Path
-    remote: helpers.Remote
+    remote: buckets.Remote
     keys: dict[str, str]
     outputs: dict[str, str]
     produced: dict[str, bytes]
@@ -779,7 +803,7 @@ def _helper_pushed_seed(base: pathlib.Path, endpoint: str) -> dict[str, Any]:
     commit leaves it. Recorded as clone B's directory and home relative to ``base``, the run keys,
     the outputs, the tracked bytes, data/d's hash and the bucket (``agreement._bucket_record``)."""
     base.mkdir()
-    bucket = helpers.s3_bucket(endpoint)
+    bucket = buckets.s3_bucket(endpoint)
     made = shared._clones(base, bucket.remote)
     keys = shared._run_and_push(made, bucket.remote)
     outputs = {
@@ -1505,11 +1529,13 @@ def test_predictions_agree_where_a_restored_tree_is_marked_in_a_prefix_its_sweep
     assert disagreements == [], "\n\n".join(disagreements)
 
 
-def test_sweep_lock_agreement_fixed_cases_cover_every_row_and_prediction() -> None:
-    """The fixed cases (``_FIXED``) are cases of the full grid and hold between them each row and
-    each prediction of each family, each prediction also in a regression row's case; the cases
-    this run takes (``_params``) hold each fixed case; and a range ``PIVOT_DIFFERENTIAL_SEEDS``
-    names is cases of the full grid, at least one."""
+def test_sweep_lock_agreement_fixed_cases_cover_every_field_value_and_prediction() -> None:
+    """The fixed cases (``_FIXED``) are cases of the full grid and hold between them each row of
+    each family but those of ``_SEEDED_ONLY``, which are no regression rows, each value each row
+    of the family takes of its fields (``_values``), and each prediction of the family, each
+    prediction also in a regression row's case; the cases this run takes (``_params``) hold each
+    fixed case; and a range ``PIVOT_DIFFERENTIAL_SEEDS`` names is cases of the full grid, at least
+    one."""
     taken = {
         (param.values[0], surface)
         for rows, _ in _FAMILIES
@@ -1520,11 +1546,16 @@ def test_sweep_lock_agreement_fixed_cases_cover_every_row_and_prediction() -> No
 
     assert [str(pair) for pair in _FIXED if pair not in _FULL] == []
     for rows, surfaces in _FAMILIES:
+        fixed = {pair.row for pair in _FIXED if pair.row in rows}
+        every = {value for case in rows.values() for value in _values(case)}
         assert {pair.surface for pair in _FIXED if pair.row in rows} == set(surfaces)
         assert {pair.surface for pair in _FIXED if pair.row in _REGRESSIONS & set(rows)} == set(
             surfaces
         )
-        assert {pair.row for pair in _FIXED if pair.row in rows} == set(rows)
+        assert fixed == set(rows) - _SEEDED_ONLY
+        assert sorted(every - {value for row in fixed for value in _values(rows[row])}) == []
     assert sorted(_REGRESSIONS - {row for rows, _ in _FAMILIES for row in rows}) == []
+    assert sorted(_SEEDED_ONLY - {row for rows, _ in _FAMILIES for row in rows}) == []
+    assert _SEEDED_ONLY.isdisjoint(_REGRESSIONS)
     assert [str(pair) for pair in _FIXED if (pair.row, pair.surface) not in taken] == []
     assert outside is None, outside
