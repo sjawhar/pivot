@@ -61,6 +61,10 @@ class Restored(NamedTuple):
     """How the restore checks out each file, by its relpath in the entry (the empty relpath for
     the entry itself, and for a directory linked as the cache's whole tree); a file it names
     nothing for reads as a link to its object would."""
+    unchanged: bool = False
+    """Whether the entry at its path already is its checkout (``cache._already_checked_out``),
+    which the restore leaves as it stands, writing nothing there: a view records no write for it
+    (``workspace.Foreseen.restore``), so reads find the entry that stands."""
 
     def checkout(self, relpath: str) -> Checkout | None:
         """How the restore checks out the entry at ``relpath`` (``checkouts``), or None."""

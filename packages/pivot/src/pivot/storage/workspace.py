@@ -285,7 +285,10 @@ class Foreseen:
         """Record that a restore of the run writes ``entry`` at the absolute path ``path``, in
         place of whatever stood there: a removal or restore of the run there or below it before
         no longer answers for it. Its entry stands where the view resolves its directory, so a
-        read through a link to that directory reaches it (``restored``)."""
+        read through a link to that directory reaches it (``restored``). A restore that leaves
+        the entry as it stands (``Restored.unchanged``) writes, and records, nothing."""
+        if entry.unchanged:
+            return
         at = self.resolve(path.parent) / path.name
         self._write(Write(path, at, entry, at))
 

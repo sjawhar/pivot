@@ -434,7 +434,9 @@ def test_a_refused_committed_listing_gives_way_to_the_listing_an_earlier_row_dow
         shutil.rmtree(root / "data" / "p" / "left")
         shutil.rmtree(root / ".pivot" / "state.lmdb")
         arrange_output(root / "data" / "p" / "right")
-        predicted, ran = walk._helper_every_outcome(runner, root, "--keep-going")
+        predicted, ran = walk._helper_every_outcome(
+            runner, root, "--keep-going", surfaces=walk._PREDICTIONS
+        )
         downloaded = listing_object.exists()
 
     assert downloaded, "the run's read of p/left's row downloads H's listing"
@@ -556,7 +558,7 @@ def test_a_directory_whose_listing_an_earlier_row_downloaded_as_a_file_is_read_a
         walk._helper_config(root, url)
         shown = walk._invoke(runner, "status", "--explain", "--remote-run-cache")
         predicted, ran = walk._helper_every_outcome(
-            runner, root, fields=("outcome", "run_key", "reason")
+            runner, root, surfaces=walk._PREDICTIONS, fields=("outcome", "run_key", "reason")
         )
         left = (root / "data" / "p" / "b").is_dir()
 

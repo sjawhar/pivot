@@ -5,6 +5,7 @@ import fcntl
 import os
 import pathlib
 import shutil
+import stat
 import time
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -955,3 +956,40 @@ def test_a_prefix_directory_a_link_leads_into_a_restored_directory_is_listed_as_
     )
 
     assert predicted == _helper_staged(target) == staged
+
+
+def test_a_tracked_link_an_earlier_restore_resolves_to_its_object_reads_as_the_link_it_is(
+    tmp_path: pathlib.Path,
+) -> None:
+    """data/raw/link.txt is the user's relative link to gone.txt, which is missing; both are
+    tracked with the same bytes and restored with SYMLINK, gone.txt first. Once gone.txt links to
+    the object, link.txt already resolves to it, so the run's restore of link.txt leaves the link
+    as it stands. The prediction reads link.txt as that link (``lstat``: a symlink holding
+    gone.txt) and reaches the object through it (``stat``), as the run's reads do."""
+    cache_dir = tmp_path / ".pivot" / "cache" / "files"
+    record = _helper_stored(tmp_path, cache_dir, "data\n")
+    raw = tmp_path / "data" / "raw"
+    raw.mkdir(parents=True)
+    link = raw / "link.txt"
+    link.symlink_to("gone.txt")
+    modes = [cache.CheckoutMode.SYMLINK]
+    view = workspace.Foreseen.empty()
+    for path in (raw / "gone.txt", link):
+        restored = tracked_restore.foresee_restore(
+            path,
+            record,
+            None,
+            cache_dir,
+            modes,
+            foreseen=cache.ForeseenRestores({}, view, tmp_path / ".pivot"),
+            published=cache.Published(cache_dir),
+            project_root=tmp_path,
+        )
+        assert isinstance(restored, restore_record.Restored), restored
+    predicted = [(stat.S_IFMT(s.st_mode), s.st_size) for s in (view.lstat(link), view.stat(link))]
+
+    for path in (raw / "gone.txt", link):
+        assert cache.restore_from_cache(path, record, cache_dir, checkout_modes=modes)
+    ran = [(stat.S_IFMT(s.st_mode), s.st_size) for s in (os.lstat(link), os.stat(link))]
+
+    assert predicted == ran == [(stat.S_IFLNK, len("gone.txt")), (stat.S_IFREG, len("data\n"))]

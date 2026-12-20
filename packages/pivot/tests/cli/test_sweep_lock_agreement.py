@@ -19,12 +19,15 @@ leave-out form (`--all --keep-going`), each with `--dry-run --json` and with `--
 held to the run it predicts in a copy of the project made before any of them. `pivot status`,
 ``pivot.api.stage_decisions`` and the RPC take no `--checkout-missing`: none predicts these runs.
 
-The fixed cases (``_FIXED``) run in the normal test job: each regression row with every
-prediction its family takes, and each other row with the pair of one run command, the commands
-taken in turn. ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs, beside the fixed cases, cases 0 to N-1 of the
-full grid (``_FULL``, each row with each of its family's predictions), and
-``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; a range that is empty or reaches past the grid
-fails ``test_sweep_lock_agreement_fixed_cases_cover_every_row_and_prediction``.
+The fixed cases (``_FIXED``) run in the normal test job: each row with the two predictions of one
+run command, the commands of its family taken in turn down its regression rows, then its other
+rows; a family with fewer regression rows than run commands gives its regression rows the rest
+in turn, so that some regression row meets each of its predictions. Each case also makes the run
+that restores every missing tracked path, whose form it checks. ``PIVOT_DIFFERENTIAL_SEEDS=N``
+runs, beside the fixed cases, cases 0 to N-1 of the full grid (``_FULL``, each row with each of
+its family's predictions), and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; a range that is
+empty or reaches past the grid fails
+``test_sweep_lock_agreement_fixed_cases_cover_every_row_and_prediction``.
 """
 
 from __future__ import annotations
@@ -123,10 +126,14 @@ def _helper_copies(
     tmp_path: pathlib.Path,
     surfaces: Mapping[str, checkout._Surface],
 ) -> dict[tuple[str, ...], pathlib.Path]:
-    """A copy of the project at ``predicting`` for each run ``surfaces`` predict, by its command:
-    the root of each."""
+    """A copy of the project at ``predicting`` for each run ``surfaces`` predict, by its command,
+    and for `pivot repro` where none of those restores every missing tracked path, so that each
+    case checks the form of a run that does: the root of each."""
+    runs = list(dict.fromkeys(surface.run for surface in surfaces.values()))
+    if not set(runs) & set(_FORMED_RUNS):
+        runs.append(checkout._RESTORING_RUN)
     copies = dict[tuple[str, ...], pathlib.Path]()
-    for index, run in enumerate(dict.fromkeys(surface.run for surface in surfaces.values())):
+    for index, run in enumerate(runs):
         helpers.copy_tree(predicting.parent, tmp_path / f"run-{index}")
         copies[run] = tmp_path / f"run-{index}" / "project"
     return copies
@@ -605,7 +612,7 @@ _FAMILIES: tuple[tuple[Mapping[str, object], Mapping[str, checkout._Surface]], .
     (_OUTPUT_LOCK_ROWS, _REMOTE_SURFACES),
     (_TREE_ROWS, _TREE_SURFACES),
 )
-# The rows a defect was shown on, each on every prediction its family takes
+# The rows a defect was shown on; between them, their fixed cases meet each prediction of a family
 _REGRESSIONS = frozenset(
     {
         "sweep-copy-unreadable-prefix",
@@ -661,19 +668,29 @@ _FULL = [
 
 
 def _fixed() -> list[_Pair]:
-    """Each regression row with every prediction its family takes; each other row with the two
-    predictions of one run that restores every missing tracked path, those runs taken in turn
-    down the rows."""
+    """Each row with the two predictions of one run command, the commands of its family taken in
+    turn down its regression rows, then down its other rows; where a family has fewer regression
+    rows than run commands, its regression rows take the rest in turn, so some regression row
+    meets each of its predictions."""
     pairs = list[_Pair]()
-    others = 0
     for rows, surfaces in _FAMILIES:
-        for row in rows:
-            if row in _REGRESSIONS:
-                pairs += [_Pair(row, surface) for surface in surfaces]
-                continue
-            run = _FORMED_RUNS[others % len(_FORMED_RUNS)]
-            others += 1
-            pairs += [_Pair(row, name) for name, surface in surfaces.items() if surface.run == run]
+        commands = list(dict.fromkeys(surface.run for surface in surfaces.values()))
+        regressions = [row for row in rows if row in _REGRESSIONS]
+        others = [row for row in rows if row not in _REGRESSIONS]
+        taken = [
+            (regressions[index % len(regressions)], commands[index % len(commands)])
+            for index in range(max(len(regressions), len(commands)))
+        ]
+        taken += [
+            (row, commands[(len(taken) + index) % len(commands)])
+            for index, row in enumerate(others)
+        ]
+        pairs += [
+            _Pair(row, name)
+            for row, run in taken
+            for name, surface in surfaces.items()
+            if surface.run == run
+        ]
     return pairs
 
 
@@ -1464,9 +1481,9 @@ def test_predictions_agree_where_a_restored_tree_is_marked_in_a_prefix_its_sweep
 
 def test_sweep_lock_agreement_fixed_cases_cover_every_row_and_prediction() -> None:
     """The fixed cases (``_FIXED``) are cases of the full grid and hold between them each row and
-    each prediction of each family; each regression row holds every prediction of its family;
-    the cases this run takes (``_params``) hold each fixed case; and a range
-    ``PIVOT_DIFFERENTIAL_SEEDS`` names is cases of the full grid, at least one."""
+    each prediction of each family, each prediction also in a regression row's case; the cases
+    this run takes (``_params``) hold each fixed case; and a range ``PIVOT_DIFFERENTIAL_SEEDS``
+    names is cases of the full grid, at least one."""
     taken = {
         (param.values[0], surface)
         for rows, _ in _FAMILIES
@@ -1478,9 +1495,10 @@ def test_sweep_lock_agreement_fixed_cases_cover_every_row_and_prediction() -> No
     assert [str(pair) for pair in _FIXED if pair not in _FULL] == []
     for rows, surfaces in _FAMILIES:
         assert {pair.surface for pair in _FIXED if pair.row in rows} == set(surfaces)
+        assert {pair.surface for pair in _FIXED if pair.row in _REGRESSIONS & set(rows)} == set(
+            surfaces
+        )
         assert {pair.row for pair in _FIXED if pair.row in rows} == set(rows)
-        for row in _REGRESSIONS & set(rows):
-            assert {pair.surface for pair in _FIXED if pair.row == row} == set(surfaces), row
     assert sorted(_REGRESSIONS - {row for rows, _ in _FAMILIES for row in rows}) == []
     assert [str(pair) for pair in _FIXED if (pair.row, pair.surface) not in taken] == []
     assert outside is None, outside

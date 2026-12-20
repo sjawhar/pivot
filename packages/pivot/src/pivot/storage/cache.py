@@ -3467,10 +3467,11 @@ def restore_problem(  # noqa: PLR0913 - the output beside how its restore checks
 ) -> restore_record.Restored | OSError | exceptions.CacheError | Literal[False]:
     """What ``restore_from_cache`` of ``output_hash`` at ``path``, with its lock in
     ``foreseen.state_dir``, meets before it writes, as reads tell, in its order: the error it
-    raises, False where it returns False, or the entry it writes (``restore_record.Restored``, with
-    each symlink its checkout makes and the real path it names): the one predictor of that call,
-    for a stage's restore and a tracked file's alike. A stage's restore makes its own checks
-    before the call (``restore_preflight_problem``).
+    raises, False where it returns False, or the entry it writes (``restore_record.Restored``,
+    with each symlink its checkout makes and the real path it names; ``unchanged`` where a
+    file's entry already is its checkout, which it leaves as it stands): the one predictor of
+    that call, for a stage's restore and a tracked file's alike. A stage's restore makes its own
+    checks before the call (``restore_preflight_problem``).
 
     For a directory, the lookup of the cache's whole tree of it (``restore_tree``, with
     ``foreseen.refused``), an ``OSError`` of which comes first. Then the make of the directory
@@ -3548,6 +3549,9 @@ def restore_problem(  # noqa: PLR0913 - the output beside how its restore checks
     except OSError as error:
         # A read of the whole tree (its lock file, its entries), which the restore raises
         return error
+    if found is None:
+        size = published.file_size(output_hash["hash"])
+        return restore_record.Restored(output_hash, None, size=size, unchanged=True)
     if not isinstance(found, dict):
         return found
     if "nfiles" in output_hash:
@@ -3565,6 +3569,9 @@ class _CheckedOut(NamedTuple):
     mode: CheckoutMode
     held: os.stat_result | None
     """The status of the cache object it checks out, where the cache holds it now."""
+    unchanged: bool = False
+    """Whether the entry already is that checkout, which the restore leaves as it stands
+    (``_already_checked_out``)."""
 
 
 def _cleanup_problem(
@@ -3648,7 +3655,7 @@ def _checkouts_problem(  # noqa: PLR0913 - the output beside how its restore che
     published: Published,
     *,
     held_only: bool,
-) -> dict[str, restore_record.Checkout] | OSError | exceptions.CacheError | Literal[False]:
+) -> dict[str, restore_record.Checkout] | OSError | exceptions.CacheError | Literal[False] | None:
     """The first refusal ``_checkout_with_fallback`` meets checking out each of the restore's
     links and copies, before it writes, as reads tell; see ``restore_problem``. Else how the
     checkout leaves each file (``restore_record.Checkout``), by its relpath in the restored entry
@@ -3667,8 +3674,9 @@ def _checkouts_problem(  # noqa: PLR0913 - the output beside how its restore che
     (``_write_problem``) and renames it over ``path``, except where the entry at ``path`` already
     is that mode's checkout (``_checkout_problem``). Each file is checked out in the restore's
     order (``_file_checkouts``), a SYMLINK checkout naming its object's real path. Where the
-    restore makes hard links, the place they land is read once (``_link_place``). An ``OSError``
-    of a read of the tree is raised."""
+    restore makes hard links, the place they land is read once (``_link_place``). None where a
+    file's entry at ``path`` already is its checkout, which the restore leaves as it stands. An
+    ``OSError`` of a read of the tree is raised."""
     if tree is not None:
         assert members is not None, "a directory is restored from its listing"
         complete = _complete_tree(
@@ -3724,6 +3732,8 @@ def _checkouts_problem(  # noqa: PLR0913 - the output beside how its restore che
         )
         if not isinstance(chosen, _CheckedOut):
             return chosen
+        if chosen.unchanged:
+            return None
         relpath = "" if checkout.link == path else checkout.link.relative_to(path).as_posix()
         if chosen.mode is CheckoutMode.SYMLINK:
             target = pathlib.Path(os.path.realpath(checkout.target))
@@ -3795,7 +3805,7 @@ def _checkout_problem(  # noqa: PLR0913 - the checkout beside where its staged e
             in_place
             and _already_checked_out(checkout.link, checkout.target, mode, workspace) is not None
         ):
-            return _CheckedOut(mode, found)
+            return _CheckedOut(mode, found, unchanged=True)
         problem = (
             _hardlink_problem(checkout, found, place)
             if mode == CheckoutMode.HARDLINK and place is not None

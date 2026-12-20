@@ -172,7 +172,11 @@ entries (`restore_record.Restored`) and the listing rule.
   checks out each file (`restore_record.Checkout`: the mode, the cache object, the time a copy
   keeps). Each symlink its checkout writes is also keyed at its target, so a read through the
   link reaches the restore; where several restores link one cache object, removing one keeps the
-  object keyed to the last one left (`Restores.forget`).
+  object keyed to the last one left (`Restores.forget`). A file restore whose path already is
+  its checkout (`cache._already_checked_out`: a symlink resolving to the object, or the object's
+  own inode) leaves the entry as it stands, and the view records nothing there
+  (`Restored.unchanged`), so a read of the path finds the entry that stands, a link's own text
+  included.
 - A restored entry reads with the status its checkout leaves (`restore_record.Projected.status`):
   a hard link is its object's inode, and the cache object or whole tree a symlink names is the
   cache's own entry, both read on the disk; a copy is its own, writable by its owner (0o644 or

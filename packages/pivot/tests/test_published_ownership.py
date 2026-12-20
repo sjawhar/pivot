@@ -127,7 +127,7 @@ def test_downloaded_ownership_evidence_matches_repro(
         dry_run = walk._invoke(runner, "repro", "--dry-run", "--json", "--remote-run-cache")
         foreseen = json.loads(dry_run.stdout)["stages"]["p/b"]
         assert "value.txt" not in foreseen["reason"], foreseen
-        predicted, ran = walk._helper_every_outcome(runner, root)
+        predicted, ran = walk._helper_every_outcome(runner, root, surfaces=walk._PREDICTIONS)
 
         assert {stage: outcome for stage, (outcome, _) in ran.items()} == {
             "p/a": "run_cache",
@@ -162,7 +162,7 @@ def test_downloaded_ownership_evidence_does_not_claim_an_unlisted_user_sidecar(
         (output / "user.txt.pvt").write_text(user_sidecar)
         dry_run = walk._invoke(runner, "repro", "--dry-run", "--json", "--remote-run-cache")
         foreseen = json.loads(dry_run.stdout)["stages"]["p/b"]
-        predicted, ran = walk._helper_every_outcome(runner, root)
+        predicted, ran = walk._helper_every_outcome(runner, root, surfaces=walk._PREDICTIONS)
 
         assert ran["p/a"][0] == "run_cache"
         assert ran["p/b"][0] == "run_cache"
@@ -248,7 +248,7 @@ def test_a_sidecar_linked_to_an_object_an_earlier_row_downloads_is_read_as_repro
         output = _helper_linked_sidecar(runner, root)
         dry_run = walk._invoke(runner, "repro", "--dry-run", "--json", "--remote-run-cache")
         foreseen = json.loads(dry_run.stdout)["stages"]["p/b"]
-        predicted, ran = walk._helper_every_outcome(runner, root)
+        predicted, ran = walk._helper_every_outcome(runner, root, surfaces=walk._PREDICTIONS)
 
         walk._helper_assert_every_agrees(predicted, ran)
         assert ("data/p/b.pvt" in foreseen["reason"]) is refused, foreseen

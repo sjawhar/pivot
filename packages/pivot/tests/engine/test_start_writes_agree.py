@@ -4,8 +4,9 @@ prediction of the run starts it (``writes=False``), compared fault by fault on o
 Each mode runs on a copy of its own of the same project, so nothing this process keeps by path
 carries from one mode to the other; the register entries the copy's root keys are named alike in
 both (``_helper_entries``). ``_Recorder`` patches the I/O entry points (``os.open``,
-``open``, ``os.stat``, ``os.lstat``, ``os.access``, ``os.statvfs``, ``os.scandir``,
-``os.listdir``, ``lmdb.open`` and each call that writes) and records each path under the copy
+``open``, ``os.stat``, ``os.lstat``, ``os.access``, ``os.statvfs``, ``os.scandir`` with the
+type and status reads of each entry it yields (``_ScannedEntry``), ``os.listdir``,
+``os.readlink``, ``lmdb.open`` and each call that writes) and records each path under the copy
 that either mode touches. On each such path ``_FAULTS`` makes a fault that a read shows, as this
 user can make it on the filesystem itself: a permission error, a directory in place of a file, a
 file in place of a directory, other bytes of the same size, a missing parent below a directory
@@ -34,11 +35,16 @@ the walk memo's root, open and write (``track._memo_root``, ``track._open_memo``
 (``state.save_file_hashes``). Their faults are compared by outcome. A prediction's walk of a
 path through its record of restores is a region too (``workspace.restored_resolution``): it
 decides whether that record is involved, a read of the prediction's model the run never makes.
-An entry the run's restores write or its start removes, and a path that resolves into one through
-a link, is compared by what each read of it returns, a read of the disk or of a view
-(``_Recorder.compared``, ``_helper_answer``), not by the order of the disk reads behind that
-answer: the run reads the entry on the disk its restore changed, while the prediction, which
-makes no restore, answers from its record of it.
+An entry the run's restores write or its start removes, a path that resolves into one through a
+link, and the listing of a directory that holds one, are compared by what each read of them
+returns, a read of the disk or of a view (``_Recorder.compared``, ``_helper_answer``; a
+prediction lists a directory through its view, ``restore_record.listed_names``), not by the order of
+the disk reads behind that answer: the run reads the entry on the disk its restore changed, while
+the prediction, which makes no restore, answers from its record of it. A symlink answers with
+what it holds, relative to the copy's root, so that each copy's link to its own cache reads alike.
+An entry another region makes or deletes (the run's registration in the cache, for one) is the
+run's own: the prediction checks that write and never makes it, so a later read of it is
+compared by neither order nor answer (``_Recorder.owned``).
 
 A fault that only the attempted write tells (``ENOSPC``, ``EIO``, a cache object gone between
 the plan and the restore) is made at the run's write and recorded as the run's own failure; the
@@ -66,12 +72,13 @@ import dataclasses
 import errno
 import functools
 import io
+import operator
 import os
 import pathlib
 import shutil
 import stat
 import time
-from typing import TYPE_CHECKING, Annotated, Any, NamedTuple
+from typing import TYPE_CHECKING, Annotated, Any, NamedTuple, cast
 
 import click.testing
 import lmdb
@@ -81,7 +88,7 @@ from pivot import api, cli, compose, config
 from pivot import state_dir as state_dir_mod
 from pivot.engine import start
 from pivot.executor import tracked_restore
-from pivot.storage import cache, naming, track, workspace
+from pivot.storage import cache, naming, restore_record, track, workspace
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import OnError
@@ -279,7 +286,8 @@ _REGIONS = (
 
 # Each read of a view (``state_dir.View``): the disk reads behind one at an entry the run's
 # restores write or remove leave the order compared, and the answer of each but
-# ``_UNANSWERED``'s is compared in their place (``_Recorder.compared``)
+# ``_UNANSWERED``'s is compared in their place (``_Recorder.compared``). A listing through a view
+# (``restore_record.listed_names``) is one too, the view's ``scandir`` (``_helper_listing``).
 _VIEW_READS = (
     "removed",
     "lexists",
@@ -309,15 +317,28 @@ _WRITES = ("mkdir", "unlink", "remove", "rmdir", "chmod", "utime", "truncate", "
 # The writes that remove the entry they name
 _REMOVALS = frozenset({"unlink", "remove", "rmdir"})
 _MOVES = ("rename", "replace")
-# The only question a check of the start asks of an entry's modification time is whether it is
-# older than this (the sweep of a cache prefix directory, a restore's stale temporaries), and
-# each mode runs on a copy of its own, whose files take the time of the copy (``shutil.copy``):
-# an answer gives that question's answer, not the time
+# An answer gives an entry's modification time only as whether it is older than this. Each mode
+# runs on a copy of its own, whose files take the time of the copy (``shutil.copy``), and the
+# checks of the start that read the time of an entry the run's restores write or its start
+# removes ask only this (the sweep of a cache prefix directory, a restore's stale temporaries).
+# Three checks compare a time more finely, and none reads such an entry here:
+# ``state._match_cached_hash`` (a file's exact time, with its size, device and inode) serves the
+# tracked-file pass (``track.hash_tracked``), which runs before the restore and stats each path
+# first, so the path the restore brings back, missing then, raises before any lookup;
+# ``track._times_trusted`` (a 2-second settle) reads only the directories that the walk for
+# ``.pvt`` files visits (``track._walk``), and that walk, too, runs before the restore, so it
+# never meets the lock directory a restore makes, the one directory a restore here writes;
+# ``naming._listed_caches`` (a 2-second settle) reads only the register's directory below the
+# state directory, inside the registration (``naming.register_use``, ``naming.check_use``:
+# ``_REGIONS``).
 _AGE_DECIDED = cache._CACHE_SWEEP_INTERVAL
 
-# An entry a read names, relative to the copy's root, with where the disk's resolution of it
-# lands then (None outside the root)
-type _Entry = tuple[str, str | None]
+# The entries the disk's resolution of a path looks up, in order, each symlink followed
+# (``_Recorder.walk``), relative to the copy's root
+type _Walk = tuple[str, ...]
+# A view read under way: its read, the entry it reads, relative to the copy's root, and the walk
+# of that entry then
+type _Viewed = tuple[str, str, _Walk]
 _REAL: dict[str, Any] = {
     name: getattr(os, name)
     for name in (
@@ -342,12 +363,14 @@ _REAL_LMDB_OPEN = lmdb.open
 @dataclasses.dataclass
 class _Recorder:
     """What one mode does on its copy at ``root``, each path relative to ``root``: its reads
-    outside ``_REGIONS``, in order (``reads``), each with where the disk's resolution of its path
-    lands (``landings``) and the entry that the outermost view read (``_VIEW_READS``) it serves
-    reads, if any (``contexts``); what each outermost view read and each read outside one
+    outside ``_REGIONS``, in order (``reads``), each with the entries the disk's resolution of its
+    path looks up (``walks``) and the outermost view read (``_VIEW_READS``) it serves, with the
+    entry that reads, if any (``contexts``); what each outermost view read and each read outside one
     returned, in order (``answers``); every path it reads (``read_paths``); its writes, those its
-    restores make (``restored``) and the entries it removes (``removed``); and every path under
-    ``root`` it touches. ``read_only`` holds the directories mounted read-only (simulated),
+    restores make (``restored``), the entries it removes outside a region other than a restore
+    (``removed``), the directory of each of those (``holding``) and the entries a region other
+    than a restore writes or removes (``owned``); and every path under ``root`` it touches.
+    ``read_only`` holds the directories mounted read-only (simulated),
     ``real_ids_refused`` the directories at and below which an access read with the real ids is
     refused (simulated), and ``write_faults`` the error number a write meets at each path, by
     absolute path. Its methods stand in for the I/O entry points (``_recording``)."""
@@ -358,18 +381,25 @@ class _Recorder:
     real_ids_refused: tuple[str, ...] = ()
     write_faults: dict[str, int] = dataclasses.field(default_factory=dict[str, int])
     reads: list[tuple[str, str]] = dataclasses.field(default_factory=list[tuple[str, str]])
-    landings: list[str | None] = dataclasses.field(default_factory=list[str | None])
-    contexts: list[_Entry | None] = dataclasses.field(default_factory=list[_Entry | None])
-    answers: list[tuple[str, str, str | None, object]] = dataclasses.field(
-        default_factory=list[tuple[str, str, str | None, object]]
+    walks: list[_Walk] = dataclasses.field(default_factory=list[_Walk])
+    contexts: list[_Viewed | None] = dataclasses.field(default_factory=list[_Viewed | None])
+    answers: list[tuple[str, str, _Walk, object]] = dataclasses.field(
+        default_factory=list[tuple[str, str, _Walk, object]]
     )
-    viewing: list[_Entry | None] = dataclasses.field(default_factory=list[_Entry | None])
+    viewing: list[_Viewed | None] = dataclasses.field(default_factory=list[_Viewed | None])
     restoring: int = 0
     restored: set[str] = dataclasses.field(default_factory=set[str])
     removed: set[str] = dataclasses.field(default_factory=set[str])
-    # Held while the recorder resolves a path itself (``landing``): its ``os.lstat`` calls go
-    # to the real one, reported nowhere, so no subclass's ``read`` sees them either
+    holding: set[str] = dataclasses.field(default_factory=set[str])
+    # The entries the run's registration in the cache and its other write regions make or delete:
+    # the run's own, which a prediction checks (``_REGIONS``) and never makes or models, so a read
+    # of one after the region is compared by neither order nor answer
+    owned: set[str] = dataclasses.field(default_factory=set[str])
+    # Held while the recorder reads the disk or a view for itself (``walk``, ``held``): its reads
+    # go to the real calls, reported nowhere, so no subclass's ``read`` sees them either
     quiet: int = 0
+    # The paths ``os.lstat`` is given while ``walk`` resolves a path
+    walking: list[str] | None = None
     read_paths: set[str] = dataclasses.field(default_factory=set[str])
     writes: list[tuple[str, str]] = dataclasses.field(default_factory=list[tuple[str, str]])
     touched: set[str] = dataclasses.field(default_factory=set[str])
@@ -409,15 +439,41 @@ class _Recorder:
         copy (``_helper_entries``)."""
         return _helper_unkeyed(os.path.relpath(absolute, self.root), self.entries)
 
-    def landing(self, absolute: str) -> str | None:
-        """Where the disk's resolution of ``absolute`` lands now, each symlink followed, relative
-        to ``root``; None outside it, through the real ``os.lstat`` (``quiet``)."""
+    def walk(self, absolute: str) -> _Walk:
+        """Each entry the disk's resolution of ``absolute`` looks up now, in order, each symlink
+        followed (``os.path.realpath``), relative to ``root``, those outside it left out; through
+        the real ``os.lstat`` (``quiet``), which keeps each path it is given (``walking``)."""
         self.quiet += 1
+        self.walking = []
         try:
-            landed = self.where(os.path.realpath(absolute))
+            os.path.realpath(absolute)
+            looked = self.walking
         finally:
             self.quiet -= 1
-        return None if landed is None else self.relative(landed)
+            self.walking = None
+        inside = (self.where(path) for path in looked)
+        return tuple(self.relative(entry) for entry in inside if entry is not None)
+
+    def named(self, text: str | bytes) -> str:
+        """``text``, what a symlink holds, relative to ``root`` where it is an absolute path at
+        or below it: the link each copy makes to its own entry holds the same relative path."""
+        decoded = os.fsdecode(text)
+        inside = self.where(decoded) if os.path.isabs(decoded) else None
+        return decoded if inside is None else self.relative(inside)
+
+    def held(self, absolute: str, view: state_dir_mod.View | None) -> object:
+        """What the symlink at ``absolute`` holds (``named``): the link a restore that ``view``
+        records writes there (``_helper_restored_link``), else the disk's, or the number of the
+        error its read meets; read through the real calls (``quiet``)."""
+        self.quiet += 1
+        try:
+            target = None if view is None else _helper_restored_link(view, pathlib.Path(absolute))
+            text = os.fspath(target) if target is not None else _REAL["readlink"](absolute)
+        except OSError as error:
+            return ("raised", error.errno)
+        finally:
+            self.quiet -= 1
+        return self.named(text)
 
     def mounted_read_only(self, absolute: str) -> bool:
         return _helper_below(absolute, self.read_only)
@@ -431,17 +487,24 @@ class _Recorder:
         self.read_paths.add(relative)
         if not self.suspended:
             self.reads.append((op, relative))
-            self.landings.append(self.landing(absolute))
+            self.walks.append(self.walk(absolute))
             self.contexts.append(self.viewing[0] if self.viewing else None)
         return absolute
 
-    def answered(self, op: str, absolute: str | None, found: object) -> None:
+    def answered(
+        self, op: str, absolute: str | None, found: object, view: state_dir_mod.View | None = None
+    ) -> None:
         """Keep what a read at ``absolute`` outside every view read and region returned
-        (``_helper_answer``)."""
-        if absolute is None or self.suspended or self.viewing:
+        (``_helper_answer``), through ``view`` where it is a view read."""
+        if absolute is None or self.suspended or self.viewing or self.quiet:
             return
         self.answers.append(
-            (op, self.relative(absolute), self.landing(absolute), _helper_answer(found, self))
+            (
+                op,
+                self.relative(absolute),
+                self.walk(absolute),
+                _helper_answer(found, self, absolute, view),
+            )
         )
 
     def answering(
@@ -482,17 +545,27 @@ class _Recorder:
 
     def wrote(self, op: str, absolute: str | None) -> None:
         """Record a write at ``absolute`` once it is done, among ``restored`` where a restore
-        makes it."""
+        makes it and ``owned`` where another region does."""
         if absolute is not None:
             relative = self.relative(absolute)
             self.writes.append((op, relative))
             if self.restoring:
                 self.restored.add(relative)
+                self.holding.add(self.relative(os.path.dirname(absolute)))
+            elif self.suspended:
+                self.owned.add(relative)
 
     def removed_entry(self, absolute: str | None) -> None:
-        """Record the removal of the entry at ``absolute`` once it is done (``removed``)."""
-        if absolute is not None:
-            self.removed.add(self.relative(absolute))
+        """Record the removal of the entry at ``absolute`` once it is done: in ``owned`` where a
+        region other than a restore makes it, else in ``removed``."""
+        if absolute is None:
+            return
+        relative = self.relative(absolute)
+        if self.suspended and not self.restoring:
+            self.owned.add(relative)
+        else:
+            self.removed.add(relative)
+            self.holding.add(self.relative(os.path.dirname(absolute)))
 
     def blocks(self, absolute: str | None, flags: int) -> None:
         """Raise ``_Blocked`` where opening ``absolute`` with ``flags`` would wait for a writer:
@@ -539,6 +612,8 @@ class _Recorder:
         return opened
 
     def os_stat(self, path: Any, *, dir_fd: int | None = None, follow_symlinks: bool = True) -> Any:
+        if self.quiet:
+            return _REAL["stat"](path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
         op = "stat" if follow_symlinks else "lstat"
         return self.answering(
             op,
@@ -548,6 +623,8 @@ class _Recorder:
 
     def os_lstat(self, path: Any, *, dir_fd: int | None = None) -> Any:
         if self.quiet:
+            if self.walking is not None:
+                self.walking.append(os.fsdecode(path))
             return _REAL["lstat"](path, dir_fd=dir_fd)
         return self.answering(
             "lstat",
@@ -555,7 +632,19 @@ class _Recorder:
             functools.partial(_REAL["lstat"], path, dir_fd=dir_fd),
         )
 
+    def os_readlink(self, path: Any, *, dir_fd: int | None = None) -> Any:
+        if self.quiet:
+            return _REAL["readlink"](path, dir_fd=dir_fd)
+        return self.answering(
+            "readlink",
+            self.read("readlink", path, dir_fd),
+            functools.partial(_REAL["readlink"], path, dir_fd=dir_fd),
+            self.named,
+        )
+
     def os_access(self, path: Any, mode: int, **kwargs: Any) -> bool:
+        if self.quiet:
+            return _REAL["access"](path, mode, **kwargs)
         absolute = self.read("access", path, kwargs.get("dir_fd"))
         if absolute is not None and (
             (mode & os.W_OK and self.mounted_read_only(absolute))
@@ -583,20 +672,30 @@ class _Recorder:
         return found
 
     def os_scandir(self, path: Any = ".") -> Any:
-        return self.answering(
+        absolute = self.read("scandir", path)
+        scan = self.answering(
             "scandir",
-            self.read("scandir", path),
+            absolute,
             functools.partial(_REAL["scandir"], path),
             functools.partial(_helper_listed, path),
         )
+        if absolute is None:
+            return scan
+        with scan:
+            entries: list[os.DirEntry[Any]] = sorted(scan, key=operator.attrgetter("name"))
+        return _Scan(iter(entries), absolute, self)
 
     def os_listdir(self, path: Any = ".") -> list[Any]:
-        return self.answering(
-            "scandir",
-            self.read("scandir", path),
-            functools.partial(_REAL["listdir"], path),
-            sorted,
+        return sorted(
+            self.answering(
+                "scandir", self.read("scandir", path), functools.partial(_REAL["listdir"], path)
+            )
         )
+
+    def entry_read(self, op: str, absolute: str, call: Callable[[], Any]) -> Any:
+        """``call``, the read ``op`` of the entry at ``absolute`` that a scan yielded
+        (``_ScannedEntry``), recorded as each read is (``answering``)."""
+        return self.answering(op, self.read(op, absolute), call)
 
     def os_write(self, name: str, path: Any, *args: Any, **kwargs: Any) -> Any:
         absolute = self.write(name, path, kwargs.get("dir_fd"))
@@ -656,78 +755,211 @@ class _Recorder:
             self.restoring -= 1
 
     def view_read(
-        self, op: str, method: Callable[..., Any], view: object, path: pathlib.Path, *args: Any
+        self,
+        op: str,
+        method: Callable[..., Any],
+        view: state_dir_mod.View,
+        path: pathlib.Path,
+        *args: Any,
     ) -> Any:
         """``method``, the view read ``op`` of ``view`` at ``path``; where no view read is under
         way and no region holds the reads, what it returns or raises joins ``answers``
-        (``_helper_answer``) unless ``op`` is ``_UNANSWERED``."""
+        (``answered``) unless ``op`` is ``_UNANSWERED``."""
         absolute = self.where(path)
-        entry = None if absolute is None else (self.relative(absolute), self.landing(absolute))
-        outermost = entry is not None and not self.viewing and not self.suspended
-        self.viewing.append(entry)
+        viewed = None if absolute is None else (op, self.relative(absolute), self.walk(absolute))
+        answers = not self.viewing and op not in _UNANSWERED
+        self.viewing.append(viewed)
         try:
             found = method(view, path, *args)
         except OSError as error:
-            if outermost and entry is not None and op not in _UNANSWERED:
-                self.answers.append((op, *entry, ("raised", error.errno)))
+            if answers:
+                self.answered(op, absolute, ("raised", error.errno), view)
             raise
         finally:
             self.viewing.pop()
-        if outermost and entry is not None and op not in _UNANSWERED:
-            self.answers.append((op, *entry, _helper_answer(found, self)))
+        if answers:
+            self.answered(op, absolute, found, view)
         return found
 
     def compared(
-        self, touched: frozenset[str]
+        self, touched: frozenset[str], holders: frozenset[str], owned: frozenset[str]
     ) -> tuple[list[tuple[str, str]], dict[str, list[tuple[str, object]]]]:
-        """The reads compared by their order, and, by entry, the answers compared in their
-        place: those of each entry of ``touched`` (one the run's restores write or its start
-        removes), each below one and each whose resolution lands there through a link, in order,
-        whose disk reads (and the disk reads of the view reads that read them) leave the
-        order."""
+        """The reads compared by their order, and, by entry, the answers compared in their place
+        (``_helper_compared``): of each entry of ``touched`` (one the run's restores write or its
+        start removes) and each below one, read directly or through a link on the way, and of each
+        listing of a directory of ``holders``, which holds one, in order. Their disk reads, those of
+        the view reads that give them, and each read of an entry of ``owned``
+        (``_Recorder.owned``) leave the order."""
         order = [
             read
-            for read, landing, context in zip(self.reads, self.landings, self.contexts, strict=True)
-            if not _helper_touches(read[1], touched)
-            and not _helper_touches(landing, touched)
-            and not (
-                context is not None
-                and (_helper_touches(context[0], touched) or _helper_touches(context[1], touched))
-            )
+            for read, walk, context in zip(self.reads, self.walks, self.contexts, strict=True)
+            if not _helper_compared(*read, walk, touched, holders)
+            and not _helper_passes(read[1], walk, owned)
+            and not (context is not None and _helper_compared(*context, touched, holders))
         ]
         answers = dict[str, list[tuple[str, object]]]()
-        for op, relative, landing, answer in self.answers:
-            if _helper_touches(relative, touched) or _helper_touches(landing, touched):
+        for op, relative, walk, answer in self.answers:
+            if _helper_compared(op, relative, walk, touched, holders):
                 answers.setdefault(relative, []).append((op, answer))
         return order, answers
 
 
-def _helper_touches(relative: str | None, touched: frozenset[str]) -> bool:
-    """Whether ``relative`` is an entry of ``touched`` or lies below one."""
-    return relative is not None and any(
-        relative == entry or relative.startswith(entry + os.sep) for entry in touched
+@dataclasses.dataclass(frozen=True, slots=True)
+class _ScannedEntry:
+    """The entry at ``absolute`` that a scan yields (``entry``, an ``os.DirEntry``, whose
+    methods run in C and cannot be patched), its type and status reads reported to ``recorder``
+    (``_Recorder.entry_read``)."""
+
+    entry: os.DirEntry[Any]
+    absolute: str
+    recorder: _Recorder
+
+    @property
+    def name(self) -> Any:
+        return self.entry.name
+
+    @property
+    def path(self) -> Any:
+        return self.entry.path
+
+    def __fspath__(self) -> Any:
+        return self.entry.__fspath__()
+
+    def inode(self) -> int:
+        return self.entry.inode()
+
+    def is_junction(self) -> bool:
+        return self.entry.is_junction()
+
+    def is_symlink(self) -> bool:
+        return self.recorder.entry_read("is_symlink", self.absolute, self.entry.is_symlink)
+
+    def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+        return self.recorder.entry_read(
+            "is_dir" if follow_symlinks else "is_dir nofollow",
+            self.absolute,
+            functools.partial(self.entry.is_dir, follow_symlinks=follow_symlinks),
+        )
+
+    def is_file(self, *, follow_symlinks: bool = True) -> bool:
+        return self.recorder.entry_read(
+            "is_file" if follow_symlinks else "is_file nofollow",
+            self.absolute,
+            functools.partial(self.entry.is_file, follow_symlinks=follow_symlinks),
+        )
+
+    def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+        return self.recorder.entry_read(
+            "stat" if follow_symlinks else "lstat",
+            self.absolute,
+            functools.partial(self.entry.stat, follow_symlinks=follow_symlinks),
+        )
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _Scan:
+    """A scan (``os.scandir``) of the directory at ``absolute``, which read every entry when it
+    opened and yields each by name (``entries``) as a ``_ScannedEntry`` reporting to
+    ``recorder``: a filesystem lists a directory in an order of its own, which the two copies of
+    one need not share."""
+
+    entries: Iterator[os.DirEntry[Any]]
+    absolute: str
+    recorder: _Recorder
+
+    def __iter__(self) -> _Scan:
+        return self
+
+    def __next__(self) -> _ScannedEntry:
+        entry = next(self.entries)
+        absolute = os.path.join(self.absolute, os.fsdecode(entry.name))
+        return _ScannedEntry(entry, absolute, self.recorder)
+
+    def __enter__(self) -> _Scan:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Nothing: the scan closed once it read its entries."""
+
+
+def _helper_compared(
+    op: str, relative: str, walk: _Walk, touched: frozenset[str], holders: frozenset[str]
+) -> bool:
+    """Whether the read ``op`` of ``relative``, whose resolution looks up the entries of
+    ``walk``, is compared by its answer: it reads an entry of ``touched`` (``_helper_passes``),
+    or lists a directory of ``holders``, which holds one, by its name or the one it resolves to
+    (the last of ``walk``)."""
+    landed = walk[-1] if walk else relative
+    return _helper_passes(relative, walk, touched) or (
+        op == "scandir" and (relative in holders or landed in holders)
     )
 
 
-def _helper_answer(found: object, recorder: _Recorder) -> object:
-    """What a read's return ``found`` says: an entry's type, permission bits, size (of a regular
-    file or a symlink) and whether it is older than ``_AGE_DECIDED``; a path, relative to the
-    copy's root where it lies there; an error's number; else the value itself (a bool, a list of
-    names, a summary the read gave, or None)."""
+def _helper_passes(relative: str, walk: _Walk, entries: frozenset[str]) -> bool:
+    """Whether a read of ``relative``, whose resolution looks up the entries of ``walk``, reads an
+    entry of ``entries`` or one below it, by its name or through a symlink on the way."""
+    return any(_helper_touches(entry, entries) for entry in (relative, *walk))
+
+
+def _helper_touches(relative: str, touched: frozenset[str]) -> bool:
+    """Whether ``relative`` is an entry of ``touched`` or lies below one."""
+    return any(relative == entry or relative.startswith(entry + os.sep) for entry in touched)
+
+
+def _helper_answer(
+    found: object, recorder: _Recorder, absolute: str, view: state_dir_mod.View | None
+) -> object:
+    """What the read at ``absolute`` that returned ``found`` says: an entry's type, permission
+    bits, the size of a regular file or what a symlink holds (``_Recorder.held``, through
+    ``view`` for a view read) and whether it is older than ``_AGE_DECIDED``; a path, relative to
+    the copy's root where it lies there; an error's number; a listing's names, sorted; else the
+    value itself (a bool, a summary the read gave, or None)."""
     if isinstance(found, os.stat_result):
-        regular_or_link = stat.S_ISREG(found.st_mode) or stat.S_ISLNK(found.st_mode)
+        if stat.S_ISLNK(found.st_mode):
+            content = recorder.held(absolute, view)
+        else:
+            content = found.st_size if stat.S_ISREG(found.st_mode) else None
         return (
             stat.S_IFMT(found.st_mode),
             stat.S_IMODE(found.st_mode),
-            found.st_size if regular_or_link else None,
+            content,
             time.time() - found.st_mtime >= _AGE_DECIDED,
         )
     if isinstance(found, pathlib.Path):
-        absolute = recorder.where(found)
-        return str(found) if absolute is None else recorder.relative(absolute)
+        inside = recorder.where(found)
+        return str(found) if inside is None else recorder.relative(inside)
     if isinstance(found, OSError):
         return ("problem", found.errno)
+    if isinstance(found, list):
+        names = (os.fsdecode(name) for name in cast("list[str | bytes]", found))
+        return sorted(_helper_unkeyed(name, recorder.entries) for name in names)
     return found
+
+
+def _helper_restored_link(view: state_dir_mod.View, path: pathlib.Path) -> pathlib.Path | None:
+    """The real path that the symlink a restore ``view`` records writes at ``path`` names
+    (``restore_record.Checkout``), or None where it records no symlink there: the checkout of the
+    entry at ``path`` itself, read from the restore of its directory or the restore of ``path``,
+    neither of which resolves ``path``'s own link."""
+    above = view.restored(path.parent)
+    if above is not None:
+        relpath = f"{above.relpath}/{path.name}" if above.relpath else path.name
+        checkout = above.entry.checkout(relpath)
+    else:
+        checkout = next(
+            (
+                entry.checkout("")
+                for relpath, entry in view.restored_in(path.parent)
+                if relpath == path.name
+            ),
+            None,
+        )
+    if checkout is None or checkout.mode is not config.CheckoutMode.SYMLINK:
+        return None
+    return checkout.target
 
 
 def _helper_opened(found: object) -> str:
@@ -737,16 +969,16 @@ def _helper_opened(found: object) -> str:
 
 
 def _helper_listed(path: Any, found: object) -> object:
-    """The names the directory ``path`` holds, sorted, once a scan of it (``found``) opened."""
+    """The names the directory ``path`` holds, once a scan of it (``found``) opened."""
     del found
     try:
-        return sorted(_REAL["listdir"](path))
+        return _REAL["listdir"](path)
     except OSError as error:
         return ("raised", error.errno)
 
 
 def _helper_view_read(
-    view: object,
+    view: state_dir_mod.View,
     recorder: _Recorder,
     op: str,
     method: Callable[..., Any],
@@ -755,6 +987,22 @@ def _helper_view_read(
 ) -> Any:
     """A view read ``op`` of ``view``, reported to ``recorder`` (``_Recorder.view_read``)."""
     return recorder.view_read(op, method, view, path, *args)
+
+
+def _helper_listing(
+    recorder: _Recorder,
+    listed: Callable[[pathlib.Path, state_dir_mod.View], list[str]],
+    directory: pathlib.Path,
+    view: state_dir_mod.View,
+) -> list[str]:
+    """``restore_record.listed_names`` (``listed``) of ``directory`` through ``view``, a view read
+    reported to ``recorder`` as the view's ``scandir`` of it: the names an ``os.scandir`` of it
+    gives once the run's earlier writes ran."""
+
+    def listing(through: state_dir_mod.View, path: pathlib.Path) -> list[str]:
+        return listed(path, through)
+
+    return recorder.view_read("scandir", listing, view, directory)
 
 
 def _helper_below(absolute: str, directories: tuple[str, ...]) -> bool:
@@ -769,13 +1017,15 @@ def _helper_below(absolute: str, directories: tuple[str, ...]) -> bool:
 def _recording(recorder: _Recorder) -> Generator[None]:
     """Patch the I/O entry points, ``_REGIONS``, a prediction's walk through its record of
     restores (``workspace.restored_resolution``), the restore of a tracked path and each view
-    read (``_VIEW_READS``, of the disk and of a prediction's view) to report to ``recorder``."""
+    read (``_VIEW_READS``, of the disk and of a prediction's view, and a listing through a view,
+    ``_helper_listing``) to report to ``recorder``."""
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(os, "open", recorder.os_open)
         patch.setattr(io, "open", recorder.file_open)
         patch.setattr(builtins, "open", recorder.file_open)
         patch.setattr(os, "stat", recorder.os_stat)
         patch.setattr(os, "lstat", recorder.os_lstat)
+        patch.setattr(os, "readlink", recorder.os_readlink)
         patch.setattr(os, "access", recorder.os_access)
         patch.setattr(os, "statvfs", recorder.os_statvfs)
         patch.setattr(os, "scandir", recorder.os_scandir)
@@ -793,6 +1043,11 @@ def _recording(recorder: _Recorder) -> Generator[None]:
             workspace,
             "restored_resolution",
             functools.partial(recorder.region, workspace.restored_resolution),
+        )
+        patch.setattr(
+            restore_record,
+            "listed_names",
+            functools.partial(_helper_listing, recorder, restore_record.listed_names),
         )
         patch.setattr(
             tracked_restore,
@@ -819,17 +1074,23 @@ class _Outcome(NamedTuple):
     detail: tuple[object, ...]
 
 
-def _helper_start(
-    root: pathlib.Path, mode: _Mode, flags: _Flags, recorder: _Recorder, *, writes: bool
+def _helper_start(  # noqa: PLR0913 - the case: copy, mode, flags, recorder, writes, pipeline
+    root: pathlib.Path,
+    mode: _Mode,
+    flags: _Flags,
+    recorder: _Recorder,
+    *,
+    writes: bool,
+    pipeline: Callable[[pathlib.Path], compose.Pipeline] = _helper_pipeline,
 ) -> _Outcome:
-    """``start.plan`` of the project at ``root`` in ``mode`` with ``flags``, the pipeline loaded
+    """``start.plan`` of the project at ``root`` in ``mode`` with ``flags``, ``pipeline`` loaded
     in the same project first, as each command loads it. Where an error that a real write met
     (``_Recorder.attempt``) causes the error it raises, ``recorder.raised_by_write`` is set."""
     text = str(root)
     try:
         with _helper_in(root):
             started = start.plan(
-                _helper_pipeline(root),
+                pipeline(root),
                 mode.stages,
                 single_stage=mode.single_stage,
                 force=flags.force,
@@ -880,21 +1141,22 @@ def _helper_run(  # noqa: PLR0913 - the case: project, copy, mode, flags, writes
     fault: Callable[[pathlib.Path], tuple[str, ...]] | None = None,
     write_faults: dict[str, int] | None = None,
     real_ids_refused: tuple[str, ...] = (),
+    pipeline: Callable[[pathlib.Path], compose.Pipeline] = _helper_pipeline,
 ) -> _Ran:
-    """One mode's start on a fresh copy of ``project`` at ``where``, with ``fault`` made there
-    first (it returns the directories it mounts read-only), ``write_faults`` (by path relative
-    to the root) at its writes, and the access reads with the real ids refused at and below
-    ``real_ids_refused`` (relative to the root). With ``--checkout-missing``, ``_GONE`` is
-    missing, for the restore to bring back."""
+    """One mode's start of ``pipeline`` on a fresh copy of ``project`` at ``where``, with
+    ``fault`` made there first (it returns the directories it mounts read-only), ``write_faults``
+    (by path relative to the root) at its writes, and the access reads with the real ids refused
+    at and below ``real_ids_refused`` (relative to the root). With ``--checkout-missing``,
+    ``_GONE`` is missing, for the restore to bring back."""
     shutil.copytree(project, where, symlinks=True, copy_function=shutil.copy)
     entries = _helper_entries(where)
+    # A restore's lock is named by a hash of the absolute path it restores, so each copy names
+    # the lock of each tracked path differently
+    for tracked in track.discover_pvt_files(where):
+        relative = os.path.relpath(tracked, where)
+        entries[cache._restore_target_token(pathlib.Path(tracked))] = f"<lock of {relative}>"
     if flags.checkout_missing:
         (where / _GONE).unlink()
-        # A restore's lock is named by a hash of the absolute path it restores, so each copy
-        # names the lock of each tracked path differently
-        for tracked in track.discover_pvt_files(where):
-            relative = os.path.relpath(tracked, where)
-            entries[cache._restore_target_token(pathlib.Path(tracked))] = f"<lock of {relative}>"
     read_only = fault(where) if fault is not None else ()
     recorder = _Recorder(
         str(where),
@@ -907,8 +1169,20 @@ def _helper_run(  # noqa: PLR0913 - the case: project, copy, mode, flags, writes
         },
     )
     with _recording(recorder):
-        outcome = _helper_start(where, mode, flags, recorder, writes=writes)
+        outcome = _helper_start(where, mode, flags, recorder, writes=writes, pipeline=pipeline)
     return _Ran(outcome, recorder)
+
+
+def _helper_source(project: pathlib.Path) -> pathlib.Path:
+    """The copy of ``project`` beside it, made the first time it is asked for, that each mode's
+    copy is made from. A run's registration in the cache records its copy's root in each cache
+    the project lists, ``project``'s own among them, which lies outside the copy; a later copy
+    of ``project`` at the run's root would hold that record as its own entry, and the
+    prediction's copy as another's."""
+    source = project.with_name(f"{project.name}-source")
+    if not source.exists():
+        shutil.copytree(project, source, symlinks=True, copy_function=shutil.copy)
+    return source
 
 
 def _helper_entries(root: pathlib.Path) -> dict[str, str]:
@@ -1040,7 +1314,7 @@ def _helper_parting(run: list[tuple[str, str]], predicted: list[tuple[str, str]]
 
 class _Compared(NamedTuple):
     """Each way the prediction departs from the run, with both modes' starts, and the answers of
-    the run's reads of the entries its restores write or remove (``_Recorder.compared``)."""
+    the run's reads compared by their answers (``_Recorder.compared``), by entry."""
 
     departures: list[str]
     run: _Ran
@@ -1056,33 +1330,39 @@ def _helper_compare(  # noqa: PLR0913 - the case: project, copies, mode, flags a
     fault: Callable[[pathlib.Path], tuple[str, ...]] | None = None,
     *,
     real_ids_refused: tuple[str, ...] = (),
+    pipeline: Callable[[pathlib.Path], compose.Pipeline] = _helper_pipeline,
 ) -> _Compared:
-    """The run's start and the prediction's on copies of ``project`` under ``fault`` and
-    ``real_ids_refused`` (``_helper_run``): they must end alike and read alike (the entries the
-    run's restores write or remove by the answer each read gives, ``_Recorder.compared``), and
+    """The run's start and the prediction's of ``pipeline`` on copies of ``project``
+    (``_helper_source``) under ``fault`` and ``real_ids_refused`` (``_helper_run``): they must
+    end alike and read alike (the entries the run's restores write or remove, and the listings of
+    the directories that hold them, by the answer each read gives, ``_Recorder.compared``), and
     the prediction must write nothing."""
+    source = _helper_source(project)
     run = _helper_run(
-        project,
+        source,
         scratch / "run",
         mode,
         flags,
         writes=True,
         fault=fault,
         real_ids_refused=real_ids_refused,
+        pipeline=pipeline,
     )
     predicted = _helper_run(
-        project,
+        source,
         scratch / "predicted",
         mode,
         flags,
         writes=False,
         fault=fault,
         real_ids_refused=real_ids_refused,
+        pipeline=pipeline,
     )
     _helper_discard(scratch / "run", scratch / "predicted")
     touched = frozenset(run.recorder.restored | run.recorder.removed)
-    run_order, run_answers = run.recorder.compared(touched)
-    predicted_order, predicted_answers = predicted.recorder.compared(touched)
+    compared = (touched, frozenset(run.recorder.holding), frozenset(run.recorder.owned))
+    run_order, run_answers = run.recorder.compared(*compared)
+    predicted_order, predicted_answers = predicted.recorder.compared(*compared)
     departures = list[str]()
     if predicted.outcome != run.outcome:
         # A run whose error a real write met that only the attempt tells (a full disk, an I/O
@@ -1092,9 +1372,15 @@ def _helper_compare(  # noqa: PLR0913 - the case: project, copies, mode, flags a
     elif predicted_order != run_order:
         departures.append(_helper_parting(run_order, predicted_order))
     elif predicted_answers != run_answers:
-        departures.append(
-            "the reads of the entries the run's restores write or remove answer: run "
-            + f"{run_answers}, prediction {predicted_answers}"
+        differing = sorted(
+            entry
+            for entry in run_answers.keys() | predicted_answers.keys()
+            if run_answers.get(entry) != predicted_answers.get(entry)
+        )
+        departures.extend(
+            f"the reads of {entry} answer: run {run_answers.get(entry)}, prediction "
+            + f"{predicted_answers.get(entry)}"
+            for entry in differing
         )
     if predicted.recorder.writes:
         departures.append(f"the prediction wrote {predicted.recorder.writes}")
@@ -1466,6 +1752,69 @@ def test_both_starts_read_access_as_the_effective_ids_their_opens_use(
         fault_free.run.outcome,
         fault_free.predicted.outcome,
     )
+
+
+# A symlink to ``_GONE`` by its name, which sorts after it, so ``--checkout-missing`` restores
+# ``_GONE`` first
+_LINK = "data/raw/link.txt"
+
+
+@compose.stage
+def _helper_linked(raw: str) -> str:
+    return raw
+
+
+def _helper_link_pipeline(root: pathlib.Path) -> compose.Pipeline:
+    """A pipeline of one stage, test/_helper_linked, which reads ``_LINK``."""
+    with compose.Pipeline("test", root=root) as pipeline:
+        _helper_linked(pipeline.input(_LINK, path=_LINK, t=str))
+    return pipeline
+
+
+# Each mode of ``_MODES``, the targeted one aimed at test/_helper_linked
+_LINK_MODES = {**_MODES, "targeted": _MODES["targeted"]._replace(stages=["test/_helper_linked"])}
+
+
+def _helper_link_project(built: pathlib.Path, root: pathlib.Path) -> pathlib.Path:
+    """A copy at ``root`` of ``built`` with ``_LINK`` tracked with the real ``pivot track``,
+    SYMLINK the cache's one checkout mode, and ``_helper_link_pipeline``'s stage fingerprinted
+    once, as ``_helper_project`` fingerprints its own."""
+    project = _helper_copy(built, root)
+    (project / _LINK).symlink_to(os.path.basename(_GONE))
+    with _helper_in(project):
+        tracked = click.testing.CliRunner().invoke(cli.cli, ["track", _LINK])
+        assert tracked.exit_code == 0, tracked.output
+        pipeline = _helper_link_pipeline(project)
+        for name in pipeline.list_stages():
+            pipeline.ensure_fingerprint(name)
+    (project / ".pivot" / "config.yaml").write_text("cache:\n  checkout_mode: [symlink]\n")
+    return project
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
+@pytest.mark.parametrize("mode", list(_LINK_MODES.values()), ids=list(_LINK_MODES))
+def test_a_read_through_a_link_into_the_restored_entry_is_compared_by_its_answer(
+    tmp_path: pathlib.Path, built: pathlib.Path, mode: _Mode
+) -> None:
+    """``_LINK``, a tracked symlink to ``_GONE`` that test/_helper_linked reads, with
+    ``--checkout-missing`` and SYMLINK checkouts: the run's restore makes ``_GONE`` a symlink to
+    its copy's cache object, and then finds the link, which resolves to that object, checked out
+    already and leaves it. Both starts end and read alike, and the check of the stage's input,
+    which reads the link once the restore ran, is compared by its answer, a regular file, though
+    no write of the run touches the link: its resolution passes the restored entry."""
+    project = _helper_link_project(built, tmp_path / "project")
+
+    compared = _helper_compare(
+        project, tmp_path, mode, _FLAGS["checkout_missing"], pipeline=_helper_link_pipeline
+    )
+
+    assert compared.departures == [], "\n".join(compared.departures)
+    assert _GONE in compared.run.recorder.restored
+    assert _LINK not in compared.run.recorder.restored | compared.run.recorder.removed
+    stats = [
+        cast("tuple[object, ...]", answer) for op, answer in compared.answers[_LINK] if op == "stat"
+    ]
+    assert any(found[0] == stat.S_IFREG for found in stats), compared.answers[_LINK]
 
 
 # =============================================================================
