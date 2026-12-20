@@ -373,17 +373,18 @@ def _with_old_instances(planning: _Planning) -> Start:
     """The plan ``planning``'s steps made, with the instances its stages keep from when they
     were mapped (``Start.old_instances``): none where a step ended the start, the plan refuses
     or the run removes nothing (``Start.removes``)."""
-    started = planning.planned()
     if planning.ended or planning.refusal is not None or not planning.removes:
-        return started
+        return planning.planned()
+    # Made before the plan's snapshot, so the stores the scan keeps reach the walks through it
+    foresee = planning.foreseen()
     state_dir, cache = planning.located()
-    return started._replace(
+    return planning.planned()._replace(
         old_instances=orphans.old_instances(
             {name: planning.all_stages[name] for name in planning.stage_order},
             {*planning.pipeline.list_stages(), *planning.templates},
             default_state_dir=state_dir,
             cache_dir=cache / "files",
-            foresee=planning.foreseen(),
+            foresee=foresee,
         )
     )
 
