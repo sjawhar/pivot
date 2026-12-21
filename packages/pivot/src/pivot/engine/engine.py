@@ -3719,9 +3719,7 @@ class Engine:
             # The read takes the lock as the writes above leave it: the run's records and the
             # record of the lock this stage wrote order its locks in two state directories
             output_read = _OutputSummaryRead()
-            scope.tasks.start_soon(
-                self._read_output_summary, stage_name, scope.state_dir, output_read
-            )
+            await self._read_output_summary(stage_name, scope.state_dir, output_read)
         scope.durations[stage_name] = await self._handle_stage_completion(
             stage_name, result, start_time, output_read, run_id=scope.run_id
         )
