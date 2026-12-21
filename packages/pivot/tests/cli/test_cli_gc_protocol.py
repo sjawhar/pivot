@@ -1896,7 +1896,7 @@ def test_pivot_gc_keeps_the_members_a_directorys_listing_names(tmp_path: pathlib
     root = _directory_project(tmp_path / "project")
     objects = root / ".pivot" / "cache" / "files"
     record = _directory_record(root)
-    members = listing.read(None, record, objects, view=workspace.DISK)
+    members = listing.read(None, record, objects, view=workspace.DISK, published=None)
     assert len(members["files"]) == 3, members
     member_objects = [cache.get_cache_path(objects, entry["hash"]) for entry in members["files"]]
     assert all(path.exists() for path in member_objects), member_objects
@@ -1919,7 +1919,7 @@ def test_pivot_gc_refuses_a_directory_whose_listing_is_gone(tmp_path: pathlib.Pa
     root = _directory_project(tmp_path / "project")
     objects = root / ".pivot" / "cache" / "files"
     record = _directory_record(root)
-    members = listing.read(None, record, objects, view=workspace.DISK)
+    members = listing.read(None, record, objects, view=workspace.DISK, published=None)
     member_objects = [cache.get_cache_path(objects, entry["hash"]) for entry in members["files"]]
     committed = listing.output_listing_path(
         lock.get_stages_dir(root / ".pivot"), types.ArtifactIdentity("shadow/split", None)
@@ -2017,7 +2017,7 @@ def test_pivot_gc_reads_a_committed_listing_the_cache_no_longer_holds(
     root = _directory_project(tmp_path / "project")
     objects = root / ".pivot" / "cache" / "files"
     record = _directory_record(root)
-    members = listing.read(None, record, objects, view=workspace.DISK)
+    members = listing.read(None, record, objects, view=workspace.DISK, published=None)
     member_objects = [cache.get_cache_path(objects, entry["hash"]) for entry in members["files"]]
     committed = listing.output_listing_path(
         lock.get_stages_dir(root / ".pivot"), types.ArtifactIdentity("shadow/split", None)
@@ -2094,7 +2094,7 @@ def test_pivot_gc_reads_a_stages_own_pvt_member_as_its_data(
     _ok(_run(root, "repro"))
     objects = root / ".pivot" / "cache" / "files"
     record = _directory_record(root)
-    members = listing.read(None, record, objects, view=workspace.DISK)
+    members = listing.read(None, record, objects, view=workspace.DISK, published=None)
     member_objects = [cache.get_cache_path(objects, entry["hash"]) for entry in members["files"]]
     dead = _publish(objects, tmp_path, "named by nothing\n")
 

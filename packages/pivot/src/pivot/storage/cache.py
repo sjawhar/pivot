@@ -215,20 +215,23 @@ def atomic_write_file(
     return written
 
 
-def _hash_contents(path: str | os.PathLike[str], size: int) -> str:
-    """Return the xxhash64 hex digest of the file at ``path``, whose size is ``size``, read
-    through ``regular_file.open_regular_file``."""
-    with open(regular_file.open_regular_file(path), "rb", buffering=0) as f:
+def _hash_contents(path: pathlib.Path, size: int, view: state_dir_mod.View) -> str:
+    """Return the xxhash64 hex digest of the file at ``path``, whose size is ``size``, opened
+    through ``view`` (``View.open_regular``)."""
+    descriptor = view.open_regular(path)
+    try:
         if size >= MMAP_THRESHOLD:
             try:
-                with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                with mmap.mmap(descriptor, 0, access=mmap.ACCESS_READ) as mm:
                     return xxhash.xxh64(mm).hexdigest()
             except (ValueError, OSError):
                 pass  # mmap fails on an empty file or some network filesystems: read instead
         hasher = xxhash.xxh64()
-        while chunk := f.read(CHUNK_SIZE):
+        while chunk := os.read(descriptor, CHUNK_SIZE):
             hasher.update(chunk)
         return hasher.hexdigest()
+    finally:
+        os.close(descriptor)
 
 
 def hash_file(
@@ -237,7 +240,20 @@ def hash_file(
     *,
     pending: list[tuple[pathlib.Path, os.stat_result, str]] | None = None,
 ) -> tuple[str, os.stat_result]:
-    """Compute xxhash64 of file contents, using state cache if available.
+    """``hash_file_through`` of ``path`` on the disk itself (``workspace.DISK``): for a read
+    outside a prediction, the run's own or a cache object's."""
+    return hash_file_through(path, state_db, view=workspace_mod.DISK, pending=pending)
+
+
+def hash_file_through(
+    path: pathlib.Path,
+    state_db: state_mod.StateDB | None = None,
+    *,
+    view: state_dir_mod.View,
+    pending: list[tuple[pathlib.Path, os.stat_result, str]] | None = None,
+) -> tuple[str, os.stat_result]:
+    """Compute xxhash64 of file contents, as reads through ``view`` find the file, using state
+    cache if available.
 
     A hash read from the file is saved to a writable ``state_db`` at once, best-effort (a failed
     write is logged, never raised), unless ``pending`` is given: then ``(path, stat, hash)`` is
@@ -245,17 +261,17 @@ def hash_file(
     read-only, to hand to a process that can write.
 
     Only a regular file is hashed, symlinks followed, by the rule
-    ``regular_file.open_regular_file`` states. The ``stat`` decides before anything else (the
-    state cache included): a directory raises ``IsADirectoryError``, and a FIFO, a socket or a
-    device ``exceptions.NotAFileError`` naming its kind, without opening it; the read, through
-    ``regular_file.open_regular_file``, refuses what was swapped in after the ``stat``. A
+    ``regular_file.open_regular_file`` states. The ``stat`` (``View.stat``) decides before
+    anything else (the state cache included): a directory raises ``IsADirectoryError``, and a
+    FIFO, a socket or a device ``exceptions.NotAFileError`` naming its kind, without opening it;
+    the read, through ``View.open_regular``, refuses what was swapped in after the ``stat``. A
     missing path raises ``FileNotFoundError``.
 
     Returns:
         Tuple of (file_hash, file_stat) where file_hash is the xxhash64 hex digest
         and file_stat is the os.stat_result for the file.
     """
-    file_stat = path.stat()
+    file_stat = view.stat(path)
     regular_file.require_regular_file(path, file_stat.st_mode)
 
     if state_db is not None:
@@ -264,7 +280,7 @@ def hash_file(
             return cached, file_stat
 
     _t = metrics.start()
-    file_hash = _hash_contents(path, file_stat.st_size)
+    file_hash = _hash_contents(path, file_stat.st_size, view)
     metrics.end("cache.hash_file", _t)
 
     if pending is not None:
@@ -281,16 +297,17 @@ def hash_file_record(
     *,
     view: state_dir_mod.View,
     pending: list[tuple[pathlib.Path, os.stat_result, str]] | None = None,
-    published: Published | None = None,
+    published: Published | None,
 ) -> FileHash:
-    """The record of the single file at ``path``: its hash (``hash_file``, with ``state_db`` and
-    ``pending`` as it says) and the owner execute bit (``stat.S_IXUSR``) of the stat that hash
-    came from, which follows symlinks. No group or other bit is read. Read through ``view``: where
-    the run's earlier writes remove what a read of ``path`` reaches (``View.removed``), it is
-    missing, unread. For a prediction, a symlink to an object the cache lacks that the run's
-    downloads publish (``published``, ``Published.link_key``) is that object, which a download
-    publishes read-only. An entry a restore of the run writes there (``View.restored``) gives its
-    record unread; a directory it writes there raises ``IsADirectoryError``, as the open does."""
+    """The record of the single file at ``path``: its hash (``hash_file_through``, with
+    ``state_db`` and ``pending`` as it says) and the owner execute bit (``stat.S_IXUSR``) of the
+    stat that hash came from, which follows symlinks. No group or other bit is read. Read through
+    ``view``: where the run's earlier writes remove what a read of ``path`` reaches
+    (``View.removed``), it is missing, unread. For a prediction, a symlink to an object the cache
+    lacks that the run's downloads publish (``published``, ``Published.link_key``) is that object,
+    which a download publishes read-only; a caller outside a decision passes None. An entry a
+    restore of the run writes there (``View.restored``) gives its record unread; a directory it
+    writes there raises ``IsADirectoryError``, as the open does."""
     restored = view.restored(path)
     if restored is not None:
         record = restored.opened_file(path)
@@ -300,7 +317,7 @@ def hash_file_record(
     try:
         if view.removed(path):
             raise state_dir_mod.os_error(errno.ENOENT, path)
-        file_hash, file_stat = hash_file(path, state_db, pending=pending)
+        file_hash, file_stat = hash_file_through(path, state_db, view=view, pending=pending)
     except FileNotFoundError:
         key = None if published is None else published.link_key(path, view)
         if key is None:
@@ -398,12 +415,20 @@ def resolve_cache_root(cache_dir: pathlib.Path) -> CacheRoot:
     return CacheRoot(os.path.realpath(cache_dir))
 
 
-def _is_real_object_path(object_path: str) -> bool:
-    """Whether ``<cache_root>/XX/NAME`` is its own real path. Every component of ``cache_root``
-    is real, so only ``XX`` or ``NAME`` can redirect it: two lstats replace realpath's walk of
-    every component. Testing the text alone would not do: a link whose text lies in the cache
-    still leaves it when ``XX`` or ``NAME`` is a symlink out of it."""
-    return not os.path.islink(os.path.dirname(object_path)) and not os.path.islink(object_path)
+def _is_real_object_path(object_path: str, view: state_dir_mod.View) -> bool:
+    """Whether ``<cache_root>/XX/NAME`` is its own real path, as ``view`` reads it. Every
+    component of ``cache_root`` is real, so only ``XX`` or ``NAME`` can redirect it: two lstats
+    replace realpath's walk of every component. Testing the text alone would not do: a link whose
+    text lies in the cache still leaves it when ``XX`` or ``NAME`` is a symlink out of it."""
+    return not _is_link(os.path.dirname(object_path), view) and not _is_link(object_path, view)
+
+
+def _is_link(path: str, view: state_dir_mod.View) -> bool:
+    """``os.path.islink`` of ``path`` read through ``view``: False where its lstat fails."""
+    try:
+        return stat.S_ISLNK(view.lstat(path).st_mode)
+    except (OSError, ValueError):
+        return False
 
 
 def _resolve_link(
@@ -420,12 +445,12 @@ def _resolve_link(
     holds ``<cache_root>/XX/NAME``, the object's real path (``_stage_checkout``); for that text
     ``_is_real_object_path`` proves the answer. Any other text (relative, with ``..``, a link to
     another link, a path outside the cache) is resolved in full, so the answer is realpath's for
-    every link. The link is read again on every call.
+    every link. The link is read again on every call (``View.readlink``).
     """
     path = pathlib.Path(link)
     if view.removed(path):
         raise state_dir_mod.os_error(errno.ENOENT, link)
-    target = os.readlink(link)
+    target = view.readlink(path)
     prefix = os.path.join(cache_root, "")
     if target.startswith(prefix):
         prefix_dir, sep, name = target[len(prefix) :].partition("/")
@@ -434,7 +459,7 @@ def _resolve_link(
             and prefix_dir not in ("", ".", "..")
             and name not in ("", ".", "..")
             and "/" not in name
-            and _is_real_object_path(target)
+            and _is_real_object_path(target, view)
         ):
             return target
     return os.fspath(view.resolve(path))
@@ -463,7 +488,7 @@ def _links_to_object(link: pathlib.Path, cache_path: pathlib.Path, cache_root: C
         if (
             _is_configured_cache_object_path(cache_path, cache_root)
             and os.readlink(link) == real
-            and _is_real_object_path(real)
+            and _is_real_object_path(real, workspace_mod.DISK)
         ):
             return True
     except OSError:
@@ -541,23 +566,38 @@ def is_artifact_member_content(
     path: pathlib.Path, file_hash: str, cache_root: CacheRoot | None, view: state_dir_mod.View
 ) -> bool:
     """Whether a candidate member has the content its cache-object symlink names, read through
-    ``view`` (``_cache_object_key``); ``cache_root`` is None for no cache."""
-    return not path.is_symlink() or file_hash == _cache_object_key(path, cache_root, view)
+    ``view`` (``state_dir.is_symlink``, ``_cache_object_key``); ``cache_root`` is None for no
+    cache."""
+    return not state_dir_mod.is_symlink(view, path) or file_hash == _cache_object_key(
+        path, cache_root, view
+    )
+
+
+class Member(NamedTuple):
+    """A file ``walk_artifact_members`` collects."""
+
+    path: str
+    linked: bool
+    """Whether it is a symlink to a cache object, which counts as that object's file."""
+    view: state_dir_mod.View
+    """The view its status and bytes are read through: the walk's own for a link, whose target
+    may lie anywhere; for a file, the one its directory is read within (``View.within``)."""
 
 
 def walk_artifact_members(
     directory: str,
     prefix: str,
     cache_root: CacheRoot | None,
-    files: list[tuple[str, os.DirEntry[str]]],
+    files: list[tuple[str, Member]],
     dirs: list[str],
     left_out: list[pathlib.Path],
     ignored: ignore.MemberFilter | None = None,
     *,
     view: state_dir_mod.View,
-    published: Published | None = None,
+    published: Published | None,
     foreseen: list[tuple[str, str]] | None = None,
     _root: bool = True,
+    _within: state_dir_mod.View | None = None,
 ) -> None:
     """Collect every stored file under ``directory`` with its relpath, ``prefix`` + its name.
 
@@ -565,22 +605,26 @@ def walk_artifact_members(
     or a tracked directory survives cache and restore. ``ignored`` is only for a hash that feeds
     neither: the dependency hash of a directory input (``store.WorkspaceStore.hash_artifact``),
     so a file ``.pivotignore`` names never makes the input's consumers stale, and a decision's
-    check of a directory as the run's earlier removals leave it (``state_dir.View.skipped``,
-    which ``hash_directory`` adds). An entry it names is left out and a directory it names
-    is not entered. Never pass it where the walk feeds the cache or a restore: a file left out
-    there is lost on restore.
+    check of a directory, which leaves out each entry a write of the run lands at
+    (``state_dir.View.writes_inside``, which ``hash_directory`` adds and applies). An entry it
+    names is left out and a directory it names is not entered. Never pass it where the walk
+    feeds the cache or a restore: a file left out there is lost on restore.
     A symlink to an object in the cache (left by a symlink checkout; see ``_cache_object_key``)
     counts as the file it points to; any other symlink, a symlinked directory included, is not
     stored and is appended to ``left_out``, except a link to an object the run's downloads
     publish (``published``, read here alone: ``Published.link_key``), which is that object's file
     once they ran and goes to ``foreseen``, whatever link to it a restore of the run makes, since
-    the disk holds no object to read; a caller outside a decision passes none, which answers
-    as an empty one (the run's) does. Each symlink is classified through ``view``: one whose
-    resolution meets an entry the run's earlier writes remove (``View.removed``) dangles, so it
-    is left out, as the run leaves it out once they ran. The walk never follows a symlink, so
-    every regular file it collects lies inside the directory. An error that leaves an entry
-    unclassified propagates, since a partial hash would be wrong; for a symlink it is
-    ``UnreadableLinkError`` (EIO, EACCES; see ``state_dir.NO_FILE_ERRNO``).
+    the disk holds no object to read; a caller outside a decision passes None, which answers as
+    an empty one (the run's) does. Each directory is listed, and each file in it read, through
+    the view it is read within (``View.within``, asked once of each directory entered: the disk
+    itself below a directory the run's earlier writes neither reach nor write in), and each
+    symlink classified through ``view``: one whose resolution meets an entry those writes remove
+    (``View.removed``) dangles, so it is left out, as the run leaves it out once they ran. The
+    walk never follows a symlink, so every regular file it collects lies
+    inside the directory. An entry the listing gives no type it stores (0: one whose type it
+    cannot read, or a FIFO, a socket or a device) is left out; an error that leaves a symlink
+    unclassified propagates, since a partial hash would be wrong (``UnreadableLinkError``: EIO,
+    EACCES; see ``state_dir.NO_FILE_ERRNO``).
 
     Args:
         directory: Directory to scan
@@ -588,7 +632,7 @@ def walk_artifact_members(
             (empty at the root)
         cache_root: The cache object root whose links count as content, resolved once for the
             whole walk, or None for no cache
-        files: Collects (relpath, entry) for every stored file
+        files: Collects (relpath, member) for every stored file
         dirs: Collects the relpath of every directory under the root
         left_out: Collects the symlinks that are not part of the artifact
         ignored: Names the entries to leave out, by relpath and whether each is a directory (a
@@ -605,43 +649,46 @@ def walk_artifact_members(
     if guard is not None:
         guard.__enter__()
     try:
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                relpath = prefix + entry.name
-                if entry.is_symlink():
-                    if ignored is not None and ignored(relpath, False):
-                        continue
-                    if (
-                        published is not None
-                        and foreseen is not None
-                        and (key := published.link_key(entry.path, view)) is not None
-                    ):
-                        foreseen.append((relpath, key))
-                    elif _cache_object_key(entry.path, cache_root, view) is not None:
-                        files.append((relpath, entry))
-                    else:
-                        left_out.append(pathlib.Path(entry.path))
-                elif entry.is_file():
-                    if ignored is not None and ignored(relpath, False):
-                        continue
-                    files.append((relpath, entry))
-                elif entry.is_dir():
-                    if ignored is not None and ignored(relpath, True):
-                        continue
-                    dirs.append(relpath)
-                    walk_artifact_members(
-                        entry.path,
-                        relpath + "/",
-                        cache_root,
-                        files,
-                        dirs,
-                        left_out,
-                        ignored,
-                        view=view,
-                        published=published,
-                        foreseen=foreseen,
-                        _root=False,
-                    )
+        listed = pathlib.Path(directory)
+        reader = (view if _within is None else _within).within(listed)
+        for name, kind in reader.entries(listed):
+            relpath = prefix + name
+            path = os.path.join(directory, name)
+            if kind == stat.S_IFLNK:
+                if ignored is not None and ignored(relpath, False):
+                    continue
+                if (
+                    published is not None
+                    and foreseen is not None
+                    and (key := published.link_key(path, view)) is not None
+                ):
+                    foreseen.append((relpath, key))
+                elif _cache_object_key(path, cache_root, view) is not None:
+                    files.append((relpath, Member(path, linked=True, view=view)))
+                else:
+                    left_out.append(pathlib.Path(path))
+            elif kind == stat.S_IFREG:
+                if ignored is not None and ignored(relpath, False):
+                    continue
+                files.append((relpath, Member(path, linked=False, view=reader)))
+            elif kind == stat.S_IFDIR:
+                if ignored is not None and ignored(relpath, True):
+                    continue
+                dirs.append(relpath)
+                walk_artifact_members(
+                    path,
+                    relpath + "/",
+                    cache_root,
+                    files,
+                    dirs,
+                    left_out,
+                    ignored,
+                    view=view,
+                    published=published,
+                    foreseen=foreseen,
+                    _root=False,
+                    _within=reader,
+                )
     except RecursionError:
         if not _root:
             raise
@@ -723,7 +770,7 @@ def hash_directory(
     warn_left_out_symlinks: bool = False,
     pending: list[tuple[pathlib.Path, os.stat_result, str]] | None = None,
     ignored: ignore.MemberFilter | None = None,
-    published: Published | None = None,
+    published: Published | None,
     listed: Callable[[], listing.DirListing | None] | None = None,
 ) -> listing.HashedDirectory:
     """Compute a directory's listing and the hash it gives the directory.
@@ -742,8 +789,8 @@ def hash_directory(
       link classification, ``Published.link_key``) is hashed as that object's file once they
       ran: its hash, its size (``Published.sizes_of``: a listing's, the one ``listed`` reads
       among them, else the remote's), and no execute bit, since a download publishes the object
-      read-only; one whose size none gives is left out. A caller outside a decision passes no
-      ``published``, which answers as an empty one (the run's) does
+      read-only; one whose size none gives is left out. A caller outside a decision passes None,
+      which answers as an empty one (the run's) does
 
     With a ``state_db``, every file's cached hash is looked up in one read transaction. The
     hashes read from files are saved to a writable ``state_db`` in one best-effort write
@@ -769,30 +816,29 @@ def hash_directory(
 
     Read through ``view``: one whose resolution the run's earlier writes remove
     (``View.removed``) is missing, unread; a directory a restore of the run writes there
-    (``View.restored``) is its listing, unread; a restore inside it (``View.restored_in``)
-    replaces what stood at its path (``restore_record.restored_listing``), which the walk leaves
-    out unread; an entry a removal deletes there before (``View.skipped``) is left out of the
-    listing or the walk, unread, as is all below it, but for what a later restore inside it writes
-    again. ``ignored`` leaves members out of every part as out of a walk.
+    (``View.restored``) is its listing, unread; else the walk lists the directory through
+    ``view``, leaving out unread each entry a write of the run lands at inside it
+    (``View.writes_inside``), and all below it. The writes inside it then apply to either
+    listing in the run's order (``restore_record.written_listing``): a removal deletes what an
+    earlier restore wrote there, and a restore writes again below an earlier removal.
+    ``ignored`` leaves members out of every part as out of a walk.
     """
     restored = view.restored(path)
-    skipped = view.skipped(path)
-    entries = view.restored_in(path)
+    writes = view.writes_inside(path)
     if restored is not None:
         if not restored.holds():
             raise state_dir_mod.os_error(restored.missing_errno(), path)
         members = restored.directory()
         if members is None:
             raise state_dir_mod.os_error(errno.ENOTDIR, path)
-        if skipped is not None:
-            members = _without_removed(members, skipped)
-        if entries:
-            members = restore_record.restored_listing(members, entries)
-        return filter_listing(members, _keeps_every_member if ignored is None else ignored)
+        return filter_listing(
+            restore_record.written_listing(members, writes),
+            _keeps_every_member if ignored is None else ignored,
+        )
     if view.removed(path):
         raise state_dir_mod.os_error(errno.ENOENT, path)
     _t = metrics.start()
-    files = list[tuple[str, os.DirEntry[str]]]()
+    files = list[tuple[str, Member]]()
     dirs = list[str]()
     left_out = list[pathlib.Path]()
     cache_root = None if cache_dir is None else resolve_cache_root(cache_dir)
@@ -804,8 +850,8 @@ def hash_directory(
         files,
         dirs,
         left_out,
-        functools.partial(_replaced, frozenset(relpath for relpath, _ in entries), skipped, ignored)
-        if entries or skipped is not None
+        functools.partial(_replaced, frozenset(relpath for relpath, _ in writes), ignored)
+        if writes
         else ignored,
         view=view,
         published=published,
@@ -813,18 +859,19 @@ def hash_directory(
     )
     _sort_listing_order(files, operator.itemgetter(0))
 
-    stats = list[tuple[str, os.DirEntry[str], os.stat_result]]()
-    for relpath, entry in files:
+    stats = list[tuple[str, pathlib.Path, Member, os.stat_result]]()
+    for relpath, member in files:
+        member_path = pathlib.Path(member.path)
         try:
-            stats.append((relpath, entry, entry.stat()))
+            stats.append((relpath, member_path, member, member.view.stat(member_path)))
         except FileNotFoundError:
             continue  # File deleted between scan and hash
 
     cached: list[str | None]
     if state_db is not None:
-        lookups = [(pathlib.Path(entry.path), file_stat) for _, entry, file_stat in stats]
+        lookups = [(member_path, file_stat) for _, member_path, _, file_stat in stats]
         found = state_db.get_many(lookups)
-        cached = [found[file_path] for file_path, _ in lookups]
+        cached = [found[member_path] for member_path, _ in lookups]
     else:
         cached = [None] * len(stats)
 
@@ -832,18 +879,16 @@ def hash_directory(
     saving = pending is None and state_db is not None and not state_db.readonly
     read = list[tuple[pathlib.Path, os.stat_result, str]]() if saving else pending
     manifest = list[DirManifestEntry]()
-    for (relpath, entry, file_stat), file_hash in zip(stats, cached, strict=True):
+    for (relpath, member_path, member, file_stat), file_hash in zip(stats, cached, strict=True):
         if file_hash is None:
             try:
-                file_hash = _hash_contents(entry.path, file_stat.st_size)
+                file_hash = _hash_contents(member_path, file_stat.st_size, member.view)
             except FileNotFoundError:
                 continue  # File deleted between scan and hash
             if read is not None:
-                read.append((pathlib.Path(entry.path), file_stat, file_hash))
-        if entry.is_symlink() and not is_artifact_member_content(
-            pathlib.Path(entry.path), file_hash, cache_root, view
-        ):
-            left_out.append(pathlib.Path(entry.path))
+                read.append((member_path, file_stat, file_hash))
+        if member.linked and file_hash != _cache_object_key(member_path, cache_root, view):
+            left_out.append(member_path)
             continue
         manifest.append(
             DirManifestEntry(
@@ -871,9 +916,9 @@ def hash_directory(
         log_left_out_symlinks(path, left_out)
 
     hashed = _hashed_tree(manifest, set(dirs))
-    if entries:
+    if writes:
         hashed = filter_listing(
-            restore_record.restored_listing(hashed["listing"], entries),
+            restore_record.written_listing(hashed["listing"], writes),
             _keeps_every_member if ignored is None else ignored,
         )
     metrics.end("cache.hash_directory", _t)
@@ -912,39 +957,11 @@ def _keeps_every_member(relpath: str, is_dir: bool) -> bool:
 
 
 def _replaced(
-    replaced: frozenset[str],
-    skipped: ignore.MemberFilter | None,
-    ignored: ignore.MemberFilter | None,
-    relpath: str,
-    is_dir: bool,
+    replaced: frozenset[str], ignored: ignore.MemberFilter | None, relpath: str, is_dir: bool
 ) -> bool:
     """The ``ignore.MemberFilter`` that leaves out each entry at a relpath of ``replaced``, which
-    a restore of the run writes over, each a removal of the run deletes (``skipped``) and each
-    ``ignored`` names."""
-    return (
-        relpath in replaced
-        or (skipped is not None and skipped(relpath, is_dir))
-        or (ignored is not None and ignored(relpath, is_dir))
-    )
-
-
-def _without_removed(
-    members: listing.DirListing, skipped: ignore.MemberFilter
-) -> listing.DirListing:
-    """The listing ``members`` gives once the removals ``skipped`` names ran: each file and
-    directory they delete, and all below it, left out; each directory they leave, an empty one
-    included, kept."""
-    files = [
-        entry
-        for entry in members["files"]
-        if not ignore.member_ignored(skipped, entry["relpath"], is_dir=False)
-    ]
-    kept = {
-        directory
-        for directory in _restored_dirs(members)
-        if not ignore.member_ignored(skipped, directory, is_dir=True)
-    }
-    return {"files": files, "empty_dirs": sorted(kept - _parent_dirs(e["relpath"] for e in files))}
+    a write of the run lands at (``View.writes_inside``), and each ``ignored`` names."""
+    return relpath in replaced or (ignored is not None and ignored(relpath, is_dir))
 
 
 def filter_listing(
@@ -1004,7 +1021,7 @@ _ABSENT_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOO
 def _is_cache_object_path(path: pathlib.Path, *, directory: bool = False) -> bool:
     """Whether a resolver may treat a cache file or tree root as present."""
     try:
-        mode = os.lstat(path).st_mode
+        mode = workspace_mod.DISK.lstat(path).st_mode
     except OSError as e:
         if e.errno in _ABSENT_ERRNOS:
             return False
@@ -1064,13 +1081,24 @@ def tree_path(cache_dir: pathlib.Path, directory_hash: str) -> pathlib.Path:
 
 
 def cached_listing(
-    cache_dir: pathlib.Path, record: DirHash, *, recorded_by: str = listing.LOCK_OR_PVT_RECORDS
+    cache_dir: pathlib.Path,
+    record: DirHash,
+    *,
+    published: Published | None,
+    recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
 ) -> listing.DirListing | None:
-    """Return a directory listing from the configured cache or the legacy cache fallback.
-    Hash, count and size refusals name ``recorded_by`` (``listing.read``)."""
+    """Return a directory listing from the configured cache or the legacy cache fallback, as
+    the run's downloads leave the cache (``published``, ``listing.read``: a listing only a
+    download publishes is read from the model; None outside a decision). Hash, count and size
+    refusals name ``recorded_by`` (``listing.read``)."""
     try:
         return listing.read(
-            None, record, cache_dir, view=workspace_mod.DISK, recorded_by=recorded_by
+            None,
+            record,
+            cache_dir,
+            view=workspace_mod.DISK,
+            published=published,
+            recorded_by=recorded_by,
         )
     except exceptions.ListingMissingError:
         other_files_dir = state_dir_mod.other_cache_files_dir_for(cache_dir)
@@ -1078,7 +1106,12 @@ def cached_listing(
             return None
         try:
             members = listing.read(
-                None, record, other_files_dir, view=workspace_mod.DISK, recorded_by=recorded_by
+                None,
+                record,
+                other_files_dir,
+                view=workspace_mod.DISK,
+                published=published,
+                recorded_by=recorded_by,
             )
         except exceptions.ListingMissingError:
             return None
@@ -1154,18 +1187,21 @@ def _stale_cleanup_foreseen(
     return removed
 
 
-def _fresh_restore_orphans(path: pathlib.Path, token: str) -> Iterator[tuple[pathlib.Path, bool]]:
+def _fresh_restore_orphans(
+    path: pathlib.Path, token: str, view: state_dir_mod.View
+) -> Iterator[tuple[pathlib.Path, bool]]:
     """Each temporary a killed restore or stage write of ``path`` (with its restore ``token``)
-    left beside it, in ``os.scandir`` order, with whether it is a backup: the entry such a
-    command renamed aside, which may hold a user file."""
+    left beside it, as ``view`` lists its directory (``View.entries``), in that order, with
+    whether it is a backup: the entry such a command renamed aside, which may hold a user
+    file."""
     restore_prefix = f"{_RESTORE_TEMP_PREFIX}{token}."
     backup_prefix = f"{_BACKUP_TEMP_PREFIX}{token}."
-    with os.scandir(path.parent) as entries:
-        for entry in entries:
-            if entry.name.startswith(backup_prefix):
-                yield pathlib.Path(entry.path), True
-            elif entry.name.startswith(restore_prefix):
-                yield pathlib.Path(entry.path), False
+    directory = path.parent
+    for name, _ in view.entries(directory):
+        if name.startswith(backup_prefix):
+            yield directory / name, True
+        elif name.startswith(restore_prefix):
+            yield directory / name, False
 
 
 def _cleanup_fresh_restore_orphans(
@@ -1179,7 +1215,7 @@ def _cleanup_fresh_restore_orphans(
     checked before it is removed (``_remove_backup_left``). A prediction foresees it
     (``_cleanup_problem``).
     """
-    for orphan, backup in _fresh_restore_orphans(path, token):
+    for orphan, backup in _fresh_restore_orphans(path, token, workspace_mod.DISK):
         if backup:
             _ = _remove_backup_left(orphan, before_swap)
         else:
@@ -1344,13 +1380,11 @@ class Published:
     def copy(self) -> Published:
         """A model of its own that starts from this one, the same remote reads beside it, which
         nothing either one adds later joins (``lock.ForeseenStores.copy``)."""
-        return Published(
-            self.cache_dir,
-            self.read_sizes,
-            self.read_object,
-            set(self.objects),
-            dict(self.listings),
-            {remote: set(hashes) for remote, hashes in self.remote_hashes.items()},
+        return dataclasses.replace(
+            self,
+            objects=set(self.objects),
+            listings=dict(self.listings),
+            remote_hashes={remote: set(hashes) for remote, hashes in self.remote_hashes.items()},
         )
 
     def add_row(
@@ -1396,6 +1430,32 @@ class Published:
             and resolve_cache_object_path(cache_dir, key, notice=False) is None
             and not os.path.lexists(get_cache_path(cache_dir, key))
         )
+
+    def object_stat(self, path: pathlib.Path) -> os.stat_result:
+        """``os.stat`` of the cache object, or the cache directory, at ``path`` as the cache holds
+        it now. An object only a download publishes is not there: its reader models it from
+        ``holds`` (``_Checkout.held``)."""
+        return os.stat(path)
+
+    def open_object(self, path: pathlib.Path) -> int:
+        """A descriptor of the cache object at ``path`` as the cache holds it now, opened as a
+        checkout opens it (``regular_file.open_regular_file``); the caller closes it."""
+        return regular_file.open_regular_file(path)
+
+    def object_access(self, path: pathlib.Path, mode: int) -> bool:
+        """``state_dir.effective_access`` of the cache object at ``path`` as the cache holds it
+        now."""
+        return state_dir_mod.effective_access(path, mode)
+
+    def object_realpath(self, path: pathlib.Path) -> str:
+        """``os.path.realpath`` of the cache object or tree at ``path``, which a download that
+        publishes it leaves where its prefix directory resolves now."""
+        return os.path.realpath(path)
+
+    def object_read(self, path: pathlib.Path) -> bytes:
+        """The bytes of the cache object at ``path`` as the cache holds it now
+        (``Path.read_bytes``); raises its ``OSError`` (``FileNotFoundError`` where none is)."""
+        return path.read_bytes()
 
     def link_key(self, path: str | os.PathLike[str], view: state_dir_mod.View) -> str | None:
         """The object the symlink ``path`` names in the configured cache, read through ``view``
@@ -1779,7 +1839,7 @@ def _cache_lock_found(
         raise state_dir_mod.os_error(errno.EISDIR, lock_path)
     if stat.S_ISSOCK(found.st_mode):
         raise state_dir_mod.os_error(errno.ENXIO, lock_path)
-    if stat.S_ISREG(found.st_mode) and state_dir_mod.on_read_only(view, lock_path):
+    if stat.S_ISREG(found.st_mode) and view.read_only(lock_path):
         raise state_dir_mod.os_error(errno.EROFS, lock_path)
     if not view.access(lock_path, os.R_OK):
         raise state_dir_mod.os_error(errno.EACCES, lock_path)
@@ -1899,7 +1959,7 @@ def links_refused(
     if not refused:
         return False
     real = (
-        os.path.realpath(target)
+        workspace_mod.DISK.realpath(target)
         if cache_root is None
         else _object_realpath(pathlib.Path(target), cache_root)
     )
@@ -1915,7 +1975,7 @@ def link_refusal(
     each prediction of a restore foresees by with the roots its run's registration refuses."""
     if not refused:
         return None
-    cache_root = _refusing_cache(os.path.realpath(target), refused)
+    cache_root = _refusing_cache(workspace_mod.DISK.realpath(target), refused)
     return None if cache_root is None else unregistered_link_error(target, link, cache_root)
 
 
@@ -1991,9 +2051,9 @@ def _object_realpath(cache_path: pathlib.Path, cache_root: CacheRoot | None) -> 
     """
     if cache_root is not None and _is_configured_cache_object_path(cache_path, cache_root):
         real = os.path.join(cache_root, cache_path.parent.name, cache_path.name)
-        if _is_real_object_path(real):
+        if _is_real_object_path(real, workspace_mod.DISK):
             return real
-    return os.path.realpath(cache_path)
+    return workspace_mod.DISK.realpath(cache_path)
 
 
 def _fstat_staged(path: pathlib.Path) -> os.stat_result:
@@ -2054,7 +2114,7 @@ def _already_checked_out(
         if checkout_mode == CheckoutMode.SYMLINK:
             if stat.S_ISLNK(found.st_mode) and view.resolve(path) == view.resolve(cache_path):
                 return view.stat(path)
-        elif not stat.S_ISLNK(found.st_mode) and _is_same_file(found, cache_path):
+        elif not stat.S_ISLNK(found.st_mode) and _is_same_file(found, cache_path, view):
             return found
     return None
 
@@ -2545,7 +2605,7 @@ def _ensure_tree_complete(
                 if not _repair_tree_dir_files(cache_dir_path, members["files"], cache_dir):
                     return False
                 repaired = hash_directory(
-                    cache_dir_path, view=workspace_mod.DISK, cache_dir=cache_dir
+                    cache_dir_path, view=workspace_mod.DISK, cache_dir=cache_dir, published=None
                 )
                 if repaired["data"] != canonical:
                     return False
@@ -3036,7 +3096,9 @@ def _save_directory_to_cache(
     state_dir: pathlib.Path | None,
 ) -> listing.HashedDirectory:
     """Save directory to cache."""
-    hashed = hash_directory(path, state_db, view=workspace_mod.DISK, cache_dir=cache_dir)
+    hashed = hash_directory(
+        path, state_db, view=workspace_mod.DISK, cache_dir=cache_dir, published=None
+    )
     record = hashed["record"]
     tree = tree_path(cache_dir, record["hash"])
     # Idempotency check for SYMLINK mode: already linked to the tree its content hashes to
@@ -3414,6 +3476,7 @@ def restore_preflight_problem(
     cache_dir: pathlib.Path,
     foreseen: ForeseenRestores | None,
     *,
+    published: Published,
     checkout_modes: list[CheckoutMode] | None = None,
     stale_cleanup: workspace_mod.Effects | None = None,
 ) -> OSError | None:
@@ -3447,11 +3510,12 @@ def restore_preflight_problem(
         cache_path = resolve_cache_object_path(cache_dir, output_hash["hash"])
         if (
             cache_path is not None
-            and not state_dir_mod.effective_access(cache_path, os.R_OK)
+            and not published.object_access(cache_path, os.R_OK)
             and _opens_object(
                 cache_path,
                 bool(output_hash["isexec"]),
                 _resolve_checkout_modes(None, checkout_modes),
+                published,
             )
         ):
             return state_dir_mod.os_error(errno.EACCES, cache_path)
@@ -3672,12 +3736,12 @@ def _cleanup_problem(
     """The error the restore of ``output_hash`` at ``path`` meets as it removes, under its lock,
     what a killed restore left beside ``path``, as reads tell (``removal.clear_problem``), or
     None: a file's staging entry (``restore_staging_path``, ``_restore_file_from_cache``); a
-    directory's target-tagged temporaries, in ``os.scandir`` order, keeping each backup
-    ``before_swap`` refuses (``_cleanup_fresh_restore_orphans``, ``_backup_refusal``), where the
-    disk's directory is the one the restore lists (``Foreseen.untouched``): one a restore of the
-    run makes or writes holds none. Each entry a removal deletes, also before it fails, and each
-    chmod of a directory it makes, stay in ``foreseen.workspace``, whatever the restore meets
-    after it."""
+    directory's target-tagged temporaries, as the view lists its directory (``View.entries``),
+    keeping each backup ``before_swap`` refuses (``_cleanup_fresh_restore_orphans``,
+    ``_backup_refusal``), where the disk's directory is the one the restore lists
+    (``Foreseen.untouched``): one a restore of the run makes or writes holds none. Each entry a
+    removal deletes, also before it fails, and each chmod of a directory it makes, stay in
+    ``foreseen.workspace``, whatever the restore meets after it."""
     directory = path.parent
     if not state_dir_mod.is_dir(foreseen.workspace, directory):
         return None
@@ -3685,7 +3749,7 @@ def _cleanup_problem(
     if "nfiles" not in output_hash:
         orphans = iter(((restore_staging_path(path, token), False),))
     elif foreseen.workspace.untouched(directory):
-        orphans = _fresh_restore_orphans(path, token)
+        orphans = _fresh_restore_orphans(path, token, foreseen.workspace)
     else:
         return None
     for orphan, backup in orphans:
@@ -3702,14 +3766,17 @@ def _cleanup_problem(
 
 
 def _opens_object(
-    cache_path: pathlib.Path, executable: bool, checkout_modes: list[CheckoutMode]
+    cache_path: pathlib.Path,
+    executable: bool,
+    checkout_modes: list[CheckoutMode],
+    published: Published,
 ) -> bool:
     """Whether ``_checkout_with_fallback`` with ``checkout_modes`` opens the object at
     ``cache_path`` for a file whose record holds ``executable``: a copy does, and so does a link
     mode where the object's owner execute bit is the record's; where every mode is a link mode
     and the bit differs, it refuses the collision unopened (``_mode_collision_error``)."""
     try:
-        cached_isexec = bool(os.stat(cache_path).st_mode & stat.S_IXUSR)
+        cached_isexec = bool(published.object_stat(cache_path).st_mode & stat.S_IXUSR)
     except OSError:
         return True
     return cached_isexec == executable or any(mode is CheckoutMode.COPY for mode in checkout_modes)
@@ -3786,7 +3853,7 @@ def _checkouts_problem(  # noqa: PLR0913 - the output beside how its restore che
             ):
                 return {
                     "": restore_record.Checkout(
-                        CheckoutMode.SYMLINK, pathlib.Path(os.path.realpath(complete))
+                        CheckoutMode.SYMLINK, pathlib.Path(published.object_realpath(complete))
                     )
                 }
         if held_only and _unpublished(output_hash, members, published):
@@ -3823,6 +3890,7 @@ def _checkouts_problem(  # noqa: PLR0913 - the output beside how its restore che
             staging,
             rescued,
             foreseen.workspace,
+            published,
             in_place="nfiles" not in output_hash,
         )
         if not isinstance(chosen, _CheckedOut):
@@ -3837,7 +3905,7 @@ def _checkouts_problem(  # noqa: PLR0913 - the output beside how its restore che
             )
         relpath = "" if checkout.link == path else checkout.link.relative_to(path).as_posix()
         if chosen.mode is CheckoutMode.SYMLINK:
-            target = pathlib.Path(os.path.realpath(checkout.target))
+            target = pathlib.Path(published.object_realpath(checkout.target))
         else:
             target = checkout.target
         kept = (
@@ -3861,6 +3929,7 @@ def _checkout_problem(  # noqa: PLR0913 - the checkout beside where its staged e
     staging: OSError | None,
     rescued: pathlib.Path | None,
     workspace: workspace_mod.Foreseen,
+    published: Published,
     *,
     in_place: bool,
 ) -> _CheckedOut | OSError | exceptions.CacheError:
@@ -3890,7 +3959,7 @@ def _checkout_problem(  # noqa: PLR0913 - the checkout beside where its staged e
     falls back to the next mode as the run's does. Without it the link names a directory's
     member, which the restore stages in a fresh directory of its own."""
     try:
-        found = os.stat(checkout.target) if checkout.held else None
+        found = published.object_stat(checkout.target) if checkout.held else None
     except OSError as error:
         return error
     cached_isexec = found is not None and bool(found.st_mode & stat.S_IXUSR)
@@ -3913,7 +3982,7 @@ def _checkout_problem(  # noqa: PLR0913 - the checkout beside where its staged e
         ):
             return _CheckedOut(mode, found, unchanged=True)
         problem = (
-            _hardlink_problem(checkout, found, place)
+            _hardlink_problem(checkout, found, place, published)
             if mode == CheckoutMode.HARDLINK and place is not None
             else None
         ) or staging
@@ -3921,7 +3990,7 @@ def _checkout_problem(  # noqa: PLR0913 - the checkout beside where its staged e
             workspace.keep_write_bit(rescued)
         if problem is None and found is not None:
             try:
-                os.close(regular_file.open_regular_file(checkout.target))
+                os.close(published.open_object(checkout.target))
             except OSError as error:
                 problem = error
         if problem is None and in_place:
@@ -3956,7 +4025,7 @@ def _link_place(directory: pathlib.Path, view: state_dir_mod.View) -> _LinkPlace
 
 
 def _hardlink_problem(
-    checkout: _Checkout, found: os.stat_result | None, place: _LinkPlace
+    checkout: _Checkout, found: os.stat_result | None, place: _LinkPlace, published: Published
 ) -> OSError | None:
     """The error ``os.link`` of ``checkout``'s object to ``place`` meets, as reads tell: another
     device, or another mount point, as the kernel refuses a link between two mounts even of one
@@ -3970,7 +4039,9 @@ def _hardlink_problem(
         else _nearest_existing(checkout.target, workspace_mod.DISK)
     )
     try:
-        target_dev: int | None = found.st_dev if found is not None else os.stat(source).st_dev
+        target_dev: int | None = (
+            found.st_dev if found is not None else published.object_stat(source).st_dev
+        )
     except OSError:
         # No read tells the device; the run's own link does
         target_dev = None
@@ -3985,7 +4056,7 @@ def _hardlink_problem(
         and found.st_uid != os.geteuid()
         and os.geteuid() != 0
         and _protected_hardlinks()
-        and not state_dir_mod.effective_access(checkout.target, os.R_OK | os.W_OK)
+        and not published.object_access(checkout.target, os.R_OK | os.W_OK)
     ):
         number = errno.EPERM
     else:
@@ -4059,7 +4130,7 @@ def restore_from_cache(
 
     if "nfiles" in output_hash:
         if members is None:
-            members = cached_listing(cache_dir, output_hash)
+            members = cached_listing(cache_dir, output_hash, published=None)
             if members is None:
                 return False
         return _restore_directory_from_cache(
@@ -4672,11 +4743,14 @@ def _scan_entries(path: pathlib.Path) -> tuple[list[str], list[str]]:
     return files, dirs
 
 
-def _is_same_file(file_stat: os.stat_result, cache_path: pathlib.Path) -> bool:
-    """Whether file_stat is the cache blob itself (a hardlink checkout). Cache blobs are
-    read-only and never rewritten, so sharing the inode proves the content without a read."""
+def _is_same_file(
+    file_stat: os.stat_result, cache_path: pathlib.Path, view: state_dir_mod.View
+) -> bool:
+    """Whether file_stat is the cache blob itself (a hardlink checkout), the blob read through
+    ``view``. Cache blobs are read-only and never rewritten, so sharing the inode proves the
+    content without a read."""
     try:
-        blob_stat = cache_path.stat()
+        blob_stat = view.stat(cache_path)
     except FileNotFoundError:
         return False
     return (file_stat.st_dev, file_stat.st_ino) == (blob_stat.st_dev, blob_stat.st_ino)
@@ -4738,7 +4812,7 @@ def restore_missing_in_directory(
                 changed[relpath] = None
                 continue
             file_stat = file_path.stat()
-            if _is_same_file(file_stat, file_cache_path):
+            if _is_same_file(file_stat, file_cache_path, workspace_mod.DISK):
                 if pending is not None:
                     pending.append((file_path, file_stat, entry["hash"]))
                 continue

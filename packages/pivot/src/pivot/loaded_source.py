@@ -63,9 +63,7 @@ import multiprocessing.process
 import os
 import pathlib
 import re
-import subprocess
 import sys
-import tempfile
 import threading
 import time
 import tokenize
@@ -84,8 +82,6 @@ from pivot import (
     fingerprint,
     gc_guard,
     import_origin,
-    path_walk,
-    restored_archive,
     restored_load,
     restored_records,
     skip,
@@ -100,6 +96,7 @@ from pivot.storage import run_writes
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 
+    from pivot import state_dir as state_dir_mod
     from pivot.storage import lock
 
 
@@ -1060,32 +1057,29 @@ def user_sources() -> dict[str, tuple[str, str]]:
     }
 
 
-def _regular_file_bytes(filename: str) -> bytes:
-    """The bytes of the regular file at ``filename``, opened as ``regular_file.open_regular_file``
-    opens one: never a FIFO, a socket or a device, whose read could wait without end.
+def _regular_file_bytes(filename: str, view: state_dir_mod.View) -> bytes:
+    """The bytes of the regular file at ``filename`` as ``view`` reads the workspace, opened as
+    ``View.open_regular`` opens one: never a FIFO, a socket or a device, whose read could wait
+    without end.
 
     Raises:
         OSError: The file cannot be opened or read, or it is not a regular file.
     """
-    # pivot.storage's package imports its cache, lock, state and track modules, and every
-    # process that fingerprints imports this module, so the open's module is imported only where
-    # a check reads a file, as fingerprint imports pivot.storage.state
-    from pivot.storage import regular_file
-
-    with open(
-        filename, "rb", opener=lambda name, _flags: regular_file.open_regular_file(name)
-    ) as source:
+    with open(view.open_regular(pathlib.Path(filename)), "rb") as source:
         return source.read()
 
 
-def changed_on_disk(files: Iterable[tuple[str, str]]) -> list[str]:
-    """Compare every retained baseline, reading each distinct source file only once."""
+def changed_on_disk(files: Iterable[tuple[str, str]], view: state_dir_mod.View) -> list[str]:
+    """Compare every retained baseline with its file as ``view`` reads it, reading each distinct
+    source file only once."""
     observed = dict[str, str | None]()
     changed = set[str]()
     for filename, baseline in files:
         if filename not in observed:
             try:
-                observed[filename] = source_compilation.digest_of(_regular_file_bytes(filename))
+                observed[filename] = source_compilation.digest_of(
+                    _regular_file_bytes(filename, view)
+                )
             except OSError:
                 observed[filename] = None
         if observed[filename] != baseline:
@@ -1093,16 +1087,19 @@ def changed_on_disk(files: Iterable[tuple[str, str]]) -> list[str]:
     return sorted(changed)
 
 
-def changed_files(snapshot: frozenset[tuple[str, str]]) -> list[str]:
-    """Find files whose current fingerprint source differs from a loaded pipeline's."""
+def changed_files(snapshot: frozenset[tuple[str, str]], view: state_dir_mod.View) -> list[str]:
+    """Find files whose current fingerprint source differs from a loaded pipeline's, a file no
+    record of this process holds read as ``view`` reads it."""
     changed = set[str]()
     for filename, original_digest in snapshot:
         current_digest = digest(filename)
         if current_digest is None:
-            current_digest = digest(os.path.realpath(filename))
+            current_digest = digest(view.realpath(filename))
             if current_digest is None:
                 with contextlib.suppress(OSError):
-                    current_digest = source_compilation.digest_of(_regular_file_bytes(filename))
+                    current_digest = source_compilation.digest_of(
+                        _regular_file_bytes(filename, view)
+                    )
         if current_digest != original_digest:
             changed.add(filename)
     return sorted(changed)
@@ -1455,10 +1452,15 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
     in its package's spec's directories; that interpreter imports the package as a worker does,
     so an `__init__` that extends its `__path__` (`pkgutil.extend_path`) counts there. The first
     confirmation of a session (for one `sys.path` and working directory) also confirms every
-    other held module the prediction places elsewhere (`_held_suspects`), so a prediction starts
-    one interpreter for each distinct set of changes its view gives the stages it checks, and a
+    other held module the check's stores place elsewhere (`_held_suspects`), so a later check
+    through the same changes takes its answers: a prediction starts an interpreter for that first
+    check and for each later one whose suspects no kept confirmation answers (a check through
+    other changes, or one of a module the first check's stores placed where it was held), and a
     run one for each check that follows a write of its own. A module nothing would find, or whose
-    finder raised, is left alone: the worker's import fails loudly. A module the session
+    finder raised, is left alone: the worker's import fails loudly. A module whose confirmation
+    ran a module through a loader whose reads Pivot cannot measure
+    (`restored_load.Overlay.unmodelled`) is placed by the prediction in this process, as where no
+    interpreter confirms, in the run and in every prediction alike. A module the session
     imported itself resolved on the worker's `sys.path`; one replaced in `sys.modules` during the
     session is not the program's any more. The program's `__main__` is never compared: a worker
     gets its functions by value.
@@ -1503,24 +1505,31 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
     session_key = (tuple(sys.path), os.getcwd())
     if session_key not in _confirmed_held:
         _confirmed_held.add(session_key)
-        to_confirm = sorted({*_held_suspects(held_modules, by_value), *to_confirm})
+        to_confirm = sorted({*_held_suspects(held_modules, by_value, foresee), *to_confirm})
     with contextlib.ExitStack() as scratch:
         confirmed, failure = _confirm(
             to_confirm, view_finder.overlay_records(foresee, scratch), foresee
         )
     problems = list[str]()
     for name, held in suspects.items():
+        unconfirmed = ""
         if failure is not None:
             worker = worker_origin(name)
-            if worker is None or worker == held:
-                continue
         else:
             worker, _at_start = confirmed[name]
-            if worker is None or worker[0] == "unknown" or worker == held:
+            if worker is not None and worker[0] == "unmodelled":
+                # That interpreter, the run's as a prediction's, ran a module whose loader reads
+                # what Pivot cannot measure: this process's own lookup places the module, as
+                # where no interpreter confirms.
+                unconfirmed = f" (Pivot could not confirm this: {worker[1]})"
+                worker = worker_origin(name)
+            elif worker is not None and worker[0] == "unknown":
                 continue
+        if worker is None or worker == held:
+            continue
         problems.append(
             f"module '{name}' is {import_origin.describe(held)} in this process, but a worker "
-            + f"would import {import_origin.describe(worker)}"
+            + f"would import {import_origin.describe(worker)}{unconfirmed}"
         )
     if not problems:
         return
@@ -1562,16 +1571,18 @@ def _suspect_origin(
 
 
 def _held_suspects(
-    held_modules: Mapping[str, types.ModuleType], by_value: set[str]
+    held_modules: Mapping[str, types.ModuleType],
+    by_value: set[str],
+    foresee: lock.ForeseenStores | None,
 ) -> dict[str, import_origin.Origin]:
-    """Every held module the prediction on the disk places elsewhere (`_suspect_origin`), by
+    """Every held module the check's stores `foresee` place elsewhere (`_suspect_origin`), by
     name: what one confirmation checks for every stage of a session. A submodule of a top-level
     module the prediction places where it is resolves in the same directories, so only the
     submodules of a suspect top-level module, or of one the program does not hold, are predicted.
-    This only prepares the confirmations the stages' own checks read, so a module whose origin
-    cannot be read is left to them, and so is one the disk places where it was held but a
-    prediction's view does not: the check of a stage covering it finds it elsewhere through its
-    own view and confirms it itself; no answer rests on this scan."""
+    This only prepares the confirmations the stages' own checks read, each kept under the place
+    the check's stores give the module (`_confirm`), so a module whose origin cannot be read is
+    left to them; no answer rests on this scan, and it records no read."""
+    origin_of = functools.partial(_found_origin, foresee)
     by_top = dict[str, list[str]]()
     for name in held_modules:
         by_top.setdefault(name.partition(".")[0], []).append(name)
@@ -1580,12 +1591,12 @@ def _held_suspects(
         try:
             if (
                 top in held_modules
-                and _suspect_origin(top, held_modules, by_value, _disk_origin, None) is None
+                and _suspect_origin(top, held_modules, by_value, origin_of, foresee) is None
             ):
                 continue
             for name in names:
                 if (
-                    held := _suspect_origin(name, held_modules, by_value, _disk_origin, None)
+                    held := _suspect_origin(name, held_modules, by_value, origin_of, foresee)
                 ) is not None:
                     suspects[name] = held
         except Exception as error:  # noqa: BLE001 - a module's own attributes can raise; see above
@@ -1629,9 +1640,10 @@ def worker_spec(name: str) -> WorkerSpec:
     return fingerprint.located(("worker", name))
 
 
-def _disk_origin(name: str) -> import_origin.Origin | None:
-    """Where a worker would import module `name` from on the disk itself (`find_worker_spec`)."""
-    return find_worker_spec(name, None).origin
+def _found_origin(foresee: lock.ForeseenStores | None, name: str) -> import_origin.Origin | None:
+    """Where a worker would import module `name` from, read through `foresee`
+    (`find_worker_spec`) and recorded as no read of a fingerprint."""
+    return find_worker_spec(name, foresee).origin
 
 
 def find_worker_spec(
@@ -1700,7 +1712,6 @@ walk = loaded("_pivot_path_walk", sys.argv[5])
 archive = loaded("_pivot_restored_archive", sys.argv[6])
 origins.report_worker_origins(int(sys.argv[2]), restored, records, walk, archive)
 """
-_CONFIRM_TIMEOUT_S = 120
 
 
 def _confirm(
@@ -1748,36 +1759,14 @@ def _confirm(
             missing.append(name)
     if not missing:
         return reports, None
-    with tempfile.TemporaryFile() as report, view_finder.asked(changes.objects) as ask:
-        fields = restored_records.fields(changes.records, ask)
-        payload = "\0".join([str(len(missing)), *missing, *fields, *path])
-        try:
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    "-c",
-                    _CONFIRM_PROGRAM,
-                    import_origin.__file__,
-                    str(report.fileno()),
-                    restored_load.__file__,
-                    restored_records.__file__,
-                    path_walk.__file__,
-                    restored_archive.__file__,
-                ],
-                input=os.fsencode(payload),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                pass_fds=(report.fileno(), *changes.fds, *(ask or ())),
-                timeout=_CONFIRM_TIMEOUT_S,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            return {}, f"{type(exc).__name__}: {exc}"
-        report.seek(0)
-        text = report.read()
     # A limit the interpreter met is named whether or not it exited cleanly: its per-name
     # handler reports the import the limit failed as an unknown origin.
-    values, failure = child_report(text, proc)
+    values, failure = view_finder.overlay_child(
+        [sys.executable, "-c", _CONFIRM_PROGRAM, import_origin.__file__],
+        changes,
+        [str(len(missing)), *missing],
+        path,
+    )
     if values is None:
         return {}, failure
     try:
@@ -1803,30 +1792,6 @@ def _confirm(
     return reports, None
 
 
-def child_report(
-    text: bytes, proc: subprocess.CompletedProcess[bytes]
-) -> tuple[dict[object, object] | None, str | None]:
-    """The report `text` a child Pivot starts wrote (the interpreter that confirms where a worker
-    imports a module, a probe of the pool's start check), the `repr` of a dict, run as `proc`;
-    else None and why it is none: the platform limit the child met, named whether or not it
-    exited cleanly (the code it runs can catch the import the limit failed), its exit status with
-    the last line of its stderr, or a report that is no dict."""
-    try:
-        parsed = cast("object", ast.literal_eval(text.decode()))
-    except (ValueError, SyntaxError, UnicodeDecodeError) as exc:
-        parsed = exc
-    values = cast("dict[object, object]", parsed) if isinstance(parsed, dict) else None
-    limit = restored_load.named_limit(cast("Mapping[str, object] | None", values), proc.stderr)
-    if limit is not None:
-        return None, limit
-    if proc.returncode != 0:
-        lines = proc.stderr.decode(errors="replace").strip().splitlines()
-        return None, f"exit {proc.returncode}: {lines[-1] if lines else 'no output'}"
-    if values is None:
-        return None, f"unreadable report: {parsed}"
-    return values, None
-
-
 def _disk_bytes(
     observed: tuple[tuple[str, str, object], ...], foresee: lock.ForeseenStores | None
 ) -> tuple[tuple[tuple[str, str, object], ...], tuple[tuple[str, str], ...]]:
@@ -1841,7 +1806,7 @@ def _disk_bytes(
     for op, found, answer in observed:
         value: object = answer
         if (
-            op in ("bytes", "archive-member")
+            op == "bytes"
             and isinstance(answer, tuple)
             and cast("tuple[object, ...]", answer)[:1] == ("read",)
         ):

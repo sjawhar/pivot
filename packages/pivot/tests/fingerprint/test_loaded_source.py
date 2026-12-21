@@ -35,6 +35,7 @@ from tests.fingerprint import source_races
 from pivot import discovery, exceptions, fingerprint, loaded_source, skip
 from pivot.executor import core as executor_core
 from pivot.executor import worker
+from pivot.storage import workspace
 
 pytestmark = pytest.mark.usefixtures("isolated_record")
 
@@ -2181,7 +2182,7 @@ def test_source_ownership_follows_the_loaded_module_object(
         loaded_source.record_unseen_modules()
         assert name not in loaded_source.digests()
     path.write_bytes(source_races.EDITED)
-    assert loaded_source.changed_files(old_snapshot) == [str(path)]
+    assert loaded_source.changed_files(old_snapshot, workspace.DISK) == [str(path)]
     assert loaded_source.check_stage({}, (), {name}, "", None) == ([], [])
     assert loaded_source.token() == loaded_source._token_of(loaded_source.digests())
 
@@ -2197,7 +2198,7 @@ def test_a_snapshot_file_with_no_record_that_became_a_fifo_is_changed_without_wa
     assert loaded_source.digest(str(path)) is None
 
     changed = helpers.call_without_waiting(
-        lambda: loaded_source.changed_files(frozenset({(str(path), "0" * 16)})),
+        lambda: loaded_source.changed_files(frozenset({(str(path), "0" * 16)}), workspace.DISK),
         lambda: helpers.free_fifo(path),
         timeout=10,
     )

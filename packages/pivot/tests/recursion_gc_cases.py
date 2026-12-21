@@ -945,7 +945,9 @@ def _helper_with_safeloader(call: _Call) -> object:
 
 def _helper_run_w17(root: pathlib.Path) -> None:
     with _helper_storage_directory(root, 1200):
-        cache.walk_artifact_members(str(root), "", None, [], [], [], view=workspace.DISK)
+        cache.walk_artifact_members(
+            str(root), "", None, [], [], [], view=workspace.DISK, published=None
+        )
 
 
 def _helper_prepare_w17(path: pathlib.Path) -> _Call:
@@ -960,7 +962,15 @@ def _helper_error_w17(path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
     missing = str(path.with_suffix(".missing"))
     return (
         functools.partial(
-            cache.walk_artifact_members, missing, "", None, [], [], [], view=workspace.DISK
+            cache.walk_artifact_members,
+            missing,
+            "",
+            None,
+            [],
+            [],
+            [],
+            view=workspace.DISK,
+            published=None,
         ),
         _helper_check_file_not_found,
     )
@@ -1100,7 +1110,9 @@ def _helper_prepare_w28a(path: pathlib.Path) -> _Call:
     stage_lock.path.write_text(_helper_storage_yaml(550))
     return functools.partial(
         _helper_with_safeloader,
-        functools.partial(stage_lock._load, warn=True, view=workspace.DISK, published=None),
+        functools.partial(
+            stage_lock._load, warn=True, notices=True, view=workspace.DISK, published=None
+        ),
     )
 
 
@@ -1112,7 +1124,9 @@ def _helper_error_w28a(path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase
     return _helper_error(
         functools.partial(
             _helper_with_safeloader,
-            functools.partial(stage_lock._load, warn=True, view=workspace.DISK, published=None),
+            functools.partial(
+                stage_lock._load, warn=True, notices=True, view=workspace.DISK, published=None
+            ),
         ),
         (None, None, ""),
     )
@@ -1196,14 +1210,20 @@ def _helper_error_w29(path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
 def _helper_prepare_w30a(path: pathlib.Path) -> _Call:
     target = path.with_suffix(".w30a.pvt")
     target.write_text(_helper_storage_yaml(550))
-    return functools.partial(_helper_with_safeloader, functools.partial(track._load_pvt, target))
+    return functools.partial(
+        _helper_with_safeloader,
+        functools.partial(track._load_pvt, target, workspace.DISK, None),
+    )
 
 
 def _helper_error_w30a(path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
     target = path.with_suffix(".w30aerr.pvt")
     target.write_text(": [\n")
     return _helper_error(
-        functools.partial(_helper_with_safeloader, functools.partial(track._load_pvt, target)),
+        functools.partial(
+            _helper_with_safeloader,
+            functools.partial(track._load_pvt, target, workspace.DISK, None),
+        ),
         (None, None, ""),
     )
 
@@ -1218,6 +1238,8 @@ def _helper_prepare_w30b(path: pathlib.Path) -> _Call:
             [(target, "YAML is nested too deep")],
             {},
             path.parent,
+            view=workspace.DISK,
+            published=cache.Published(path.parent),
         ),
     )
 
@@ -1237,6 +1259,8 @@ def _helper_error_w30b(path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase
                 [(target, "invalid or unreadable tracking data")],
                 {},
                 path.parent,
+                view=workspace.DISK,
+                published=cache.Published(path.parent),
             ),
         ),
         _helper_check_validation_error,

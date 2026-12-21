@@ -5,7 +5,9 @@ A leaf: it imports nothing from pivot and only modules a loky worker has loaded 
 worker starts (`report_worker_origins`) without changing what that interpreter's startup left.
 
 An origin is a tuple: `("file", <resolved path>)`, `("namespace", <resolved directories>...)`,
-`("built-in",)`, `("frozen",)`, `("no file",)`, or `("unknown", <why>)` when a finder raised.
+`("built-in",)`, `("frozen",)`, `("no file",)`, `("unknown", <why>)` when a finder raised, or
+`("unmodelled", <why>)` where an interpreter Pivot starts ran a module whose loader reads what
+Pivot cannot measure (`report_worker_origins`).
 """
 
 from __future__ import annotations
@@ -14,12 +16,10 @@ import importlib.machinery
 import os
 import sys
 import types
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
-
-    from _typeshed.importlib import PathEntryFinderProtocol
 
     type PathFinder = Callable[[str, list[str]], importlib.machinery.ModuleSpec | None]
     type MetaFinder = Callable[
@@ -132,34 +132,6 @@ def recomputed(spec: importlib.machinery.ModuleSpec) -> bool:
     parent up in `sys.modules`. Typed as a list, and every other spec holds one (or a tuple, or
     None)."""
     return not isinstance(cast("object", spec.submodule_search_locations), list | tuple | None)
-
-
-def entry_finder(
-    entry: str, asked: Callable[[object], None] | None = None
-) -> PathEntryFinderProtocol | None:
-    """The finder `PathFinder` asks for search path entry `entry` on the disk: for an absolute
-    entry, the finder `sys.path_importer_cache` holds for it (whose own listing follows the
-    disk); else one the path hooks make now from the entry's text, kept nowhere; None where no
-    hook takes the entry. A relative entry's held finder searches the working directory it was
-    made in, and a new worker makes its own in this one; a hook keyed on the entry's exact text
-    (setuptools' editable namespace finder's placeholder) takes it as it stands. `asked` is given
-    each hook before it is called, so a caller that records what its lookup read sees each hook
-    the lookup asked as it is (`view_finder`)."""
-    if not entry:
-        try:
-            entry = os.getcwd()
-        except FileNotFoundError:
-            return None
-    if os.path.isabs(entry) and entry in sys.path_importer_cache:
-        return sys.path_importer_cache[entry]
-    for hook in sys.path_hooks:
-        if asked is not None:
-            asked(hook)
-        try:
-            return hook(entry)
-        except ImportError:
-            continue
-    return None
 
 
 def spec_path(name: str, spec: importlib.machinery.ModuleSpec) -> Sequence[str] | None:
@@ -292,9 +264,14 @@ def report_worker_origins(
     the disk, are read by its imports as those writes leave them (`restored_load.Overlay`,
     through `restored`, over the records of `records`, with the walk of `walk` and the archive
     reader of `archive`, each loaded by its file), every file loader's read of such a path
-    included (`pkgutil.get_data` too). Any other file the code it runs reads itself, outside the
-    import system (an `__init__` that opens a data file), is read as the disk stands before those
-    writes: the accepted file-read case (`docs/concepts/caching.md`). The same overlay serves the
+    included (`pkgutil.get_data` too, and a read of a member of an archive those writes change,
+    `importlib.resources` too, from the archive's bytes they leave). Any other file the code it
+    runs reads itself, outside the import system (an `__init__` that opens a data file), is read
+    as the disk stands before those writes: the accepted file-read case
+    (`docs/concepts/caching.md`). A name whose package's import ran a module through a loader
+    whose reads the overlay cannot serve (`restored_load.Overlay.unmodelled`) has the
+    origin `("unmodelled", <why>)`, whether or not those writes change its file, so the run's
+    interpreter and a prediction's report it alike. The same overlay serves the
     hidden-dependency probe. An error an import raises is reported as a finder's is. The report
     has its own descriptor because startup code may write to stdout.
 
@@ -328,24 +305,26 @@ def report_worker_origins(
     changed = restored.Overlay(changes, walk, archive, observe=observe)
     changed.install(importlib.machinery.PathFinder)
     results = dict[str, tuple[Origin | None, bool]]()
+    # Why a module the overlay noted ran in each top-level package's imports (`_import_noted`).
+    ran = dict[str, str]()
     try:
         for name in names:
             module = started.get(name)
             if isinstance(module, types.ModuleType):
                 results[name] = (of_module(module), True)
                 continue
+            found: Origin | None
             try:
-                _import_package(name)
+                _import_noted(name, changed, ran)
                 spec = find_spec(
                     name, path, path_finder=changed.path_spec, package_path=loaded_path
                 )
             except Exception as exc:  # noqa: BLE001 - a finder's error is reported, not raised
-                results[name] = (("unknown", f"{type(exc).__name__}: {exc}"), False)
+                found = ("unknown", f"{type(exc).__name__}: {exc}")
             else:
-                results[name] = (
-                    None if spec is None else of_spec(spec, realpath=changed.realpath),
-                    False,
-                )
+                found = None if spec is None else of_spec(spec, realpath=changed.realpath)
+            why = ran.get(name.partition(".")[0])
+            results[name] = (found if why is None else ("unmodelled", why), False)
     finally:
         changed.close()
     with os.fdopen(report_fd, "w", encoding="utf-8") as report:
@@ -369,3 +348,16 @@ def _import_package(name: str) -> None:
     package = name.rpartition(".")[0]
     if package:
         importlib.import_module(package)
+
+
+def _import_noted(name: str, changed: Any, ran: dict[str, str]) -> None:
+    """`_import_package(name)`, keeping in `ran` why each module the overlay `changed` noted as
+    it ran (`restored_load.Overlay.unmodelled`), a failed import's included, by the top-level
+    package of `name` and of that module: a later name in either reads what it ran."""
+    start = len(changed.unmodelled)
+    try:
+        _import_package(name)
+    finally:
+        for held, why in changed.unmodelled[start:]:
+            ran.setdefault(name.partition(".")[0], why)
+            ran.setdefault(held.partition(".")[0], why)

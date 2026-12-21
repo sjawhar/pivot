@@ -37,7 +37,8 @@ An expression is a view when it is:
   ``settle.Foresight.workspace``, ``ownership.ForcedRestore["view"]``); the same name on a
   receiver of another class, or of no class the scan can tell, is no view;
 - a ``Foreseen`` made in place (``workspace.Foreseen.empty()``, ``Foreseen.with_bits(bits)``):
-  the view of a walk that removes nothing before the read;
+  the view of a walk that removes nothing before the read (an empty one is also a read of the
+  disk as it stands before the run where it is made, ``decide_path_scan``);
 - ``DISK``, or a ``Disk()`` made, where the scan says the disk is the view.
 
 Both scans walk a module the same way (``walk``): a class's body and each function's in a scope
@@ -83,6 +84,16 @@ CARRIER_TYPES = frozenset({"ForeseenStores", "Foresight"})
 """The foresights their holder reads the workspace through (``lock.view_of``,
 ``settle.StepWrites.view``, ``orphans.RemovalWrites.view``: its view, the disk where it is None),
 which a read given one is given the view by."""
+
+DOWNLOADS_TYPES = frozenset({"Published"})
+"""The type of what the run's downloads publish (``cache.Published``), which a prediction's reads
+of the cache are given beside a foresight: a None given for it, or one made anew, reads the cache
+as it stands before the run."""
+
+STATE_TYPES = FORESIGHT_TYPES | DOWNLOADS_TYPES
+"""The types of a walk's state a prediction's reads are given: each foresight, and what the run's
+downloads publish. None takes a default (``decide_path_scan.foresight_defaults``), so each
+caller gives one, a None among them where it gives it."""
 
 RUN_TYPES = frozenset({"RunWrites"})
 """The type of the run's writes, which a prediction gives as None and never makes."""
@@ -476,21 +487,33 @@ def _inner_qualname(qualname: str, in_function: bool, name: str) -> str:
     return f"{qualname}.{name}"
 
 
-def _bound_switches(function: Function, outer: Mapping[str, bool]) -> dict[str, bool]:
-    """The names bound to a write switch inside ``function``, around which ``outer`` are: each
-    parameter with no default annotated with a foresight (True: the run gives it as None) or with
-    the run's writes (False), and those of ``outer`` it does not take as a parameter. Every
-    caller passes such a parameter itself; one with a default None, or a variable, is None also in
-    a prediction that gives no foresight (``stage_files.restore_outputs_to_hashes`` under
+def _bound_switches(
+    function: Function, outer: Mapping[str, bool], nodes: Sequence[ast.AST]
+) -> dict[str, bool]:
+    """The names bound to a write switch inside ``function``, whose own nodes are ``nodes``,
+    around which ``outer`` are: each parameter with no default annotated with a walk's state
+    (``STATE_TYPES``: a foresight, or what the run's downloads publish; True: the run gives it as
+    None) or with the run's writes (False), and those of ``outer`` it does not take as a
+    parameter, but none the function binds anew (``foresee = stores(file)``), whose None is no
+    longer what a caller gave. Every caller passes such a parameter itself, a None counted where
+    it is given; one with a default None, or a variable, is None also in a prediction that gives
+    no foresight (``stage_files.restore_outputs_to_hashes`` under
     ``decision_inputs.Observer.outputs``)."""
     taken = {parameter.arg for parameter in parameters(function)}
     switches = {name: given for name, given in outer.items() if name not in taken}
     for parameter in required(function):
-        if is_type(parameter.annotation, FORESIGHT_TYPES):
+        if is_type(parameter.annotation, STATE_TYPES):
             switches[parameter.arg] = True
         elif is_type(parameter.annotation, RUN_TYPES):
             switches[parameter.arg] = False
-    return switches
+    rebound = {
+        node.id for node in nodes if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+    } | {
+        node.name
+        for node in nodes
+        if isinstance(node, ast.MatchAs | ast.ExceptHandler) and node.name is not None
+    }
+    return {name: given for name, given in switches.items() if name not in rebound}
 
 
 def _module_path(parts: list[str]) -> str | None:
@@ -1031,25 +1054,61 @@ def _entered_class(func: ast.expr, scope: Scope, resolution: Resolution) -> Key 
     return None
 
 
+_SEQUENCES = frozenset(
+    {"list", "Sequence", "Iterable", "Iterator", "Collection", "set", "frozenset"}
+)
+
+
+def _tuple_parts(
+    bound: str,
+    annotation: ast.expr | None,
+    module: str,
+    imports: Imports,
+    definitions: Mapping[Key, Definition],
+) -> dict[str, Key]:
+    """The class of each part of the tuples a container annotated ``annotation`` holds
+    (``list[tuple[str, cache.Member]]``, made empty as ``list[tuple[str, Member]]()`` too), under
+    ``bound`` and the part's place (``files[1]``), where the scan can tell it."""
+    match annotation:
+        case ast.Constant(value=str(text)):
+            held = ast.parse(text, mode="eval").body
+            return _tuple_parts(bound, held, module, imports, definitions)
+        case ast.Subscript(
+            value=container,
+            slice=ast.Subscript(value=ast.Name(id="tuple"), slice=ast.Tuple(elts=parts)),
+        ) if decorator_name(container) in _SEQUENCES:
+            found = dict[str, Key]()
+            for index, part in enumerate(parts):
+                key = _annotated_class(part, module, imports, definitions)
+                if key is not None:
+                    found[f"{bound}[{index}]"] = key
+            return found
+        case _:
+            return {}
+
+
 def _bound_instances(
     function: Function, scope: Scope, resolution: Resolution, nodes: Sequence[ast.AST]
 ) -> dict[str, Key]:
     """The names bound to an instance of a class inside ``function``, defined in ``scope`` with
     its own imports: each parameter or variable annotated with a class; each variable assigned an
     instance made by a constructor or factory, returned by a method whose annotation names the
-    class (``found = self.resolution(path)``), an attribute or a subscript whose class the scan
-    can tell (``held = self.store``), or a value a mapping's ``get`` gives; each name a ``with``
-    binds to an instance whose ``__enter__`` gives it (``with state.StateDB(...) as db``); for a
-    variable assigned a literal list, tuple, set or dict, or a comprehension, of instances of one
-    class, its elements (under the name and ``[]``, which ``class_of`` reads for a subscript of
-    it); then each target of a loop or a comprehension over elements whose class the scan can
-    tell (``_element_class``); and those around it it does not take as a parameter."""
+    class (``found = self.resolution(path)``), an attribute, a subscript or a name whose class
+    the scan can tell (``held = self.store``, ``overlay = self``), or a value a mapping's ``get``
+    gives; each name a ``with`` binds to an instance whose ``__enter__`` gives it (``with
+    state.StateDB(...) as db``); for a variable assigned a literal list, tuple, set or dict, or a
+    comprehension, of instances of one class, its elements (under the name and ``[]``, which
+    ``class_of`` reads for a subscript of it), and for a parameter or a variable annotated with,
+    or made as, a container of tuples, the class of each part (``_tuple_parts``); then each
+    target of a loop or a comprehension over elements whose class the scan can tell
+    (``_element_class``), each name of a tuple target over such a container of tuples by its
+    part; and those around it it does not take as a parameter."""
     taken = parameters(function)
     given = {parameter.arg for parameter in taken}
     names = {
         name: key
         for name, key in scope.instances.items()
-        if name not in given and name.removesuffix("[]") not in given
+        if name not in given and name.partition("[")[0] not in given
     }
     module, imports, known = resolution.module, scope.imports, resolution.definitions
     for parameter in taken:
@@ -1071,7 +1130,8 @@ def _bound_instances(
                     or _returned_class(func, here, resolution)
                 )
             case ast.Assign(
-                targets=[ast.Name(id=name)], value=ast.Attribute() | ast.Subscript() as value
+                targets=[ast.Name(id=name)],
+                value=ast.Attribute() | ast.Subscript() | ast.Name() as value,
             ):
                 key = class_of(value, scope._replace(instances=names), resolution)
             case ast.Assign(targets=[ast.Name(id=bound)], value=value):
@@ -1093,6 +1153,20 @@ def _bound_instances(
                 continue
         if key is not None:
             names[name] = key
+    for parameter in taken:
+        names.update(_tuple_parts(parameter.arg, parameter.annotation, module, imports, known))
+    for node in nodes:
+        match node:
+            case (
+                ast.AnnAssign(target=ast.Name(id=bound), annotation=held)
+                | ast.Assign(
+                    targets=[ast.Name(id=bound)],
+                    value=ast.Call(func=ast.Subscript() as held, args=[], keywords=[]),
+                )
+            ):
+                names.update(_tuple_parts(bound, held, module, imports, known))
+            case _:
+                pass
     for node in nodes:
         match node:
             case (
@@ -1103,6 +1177,15 @@ def _bound_instances(
                 key = _element_class(iterable, scope._replace(instances=names), resolution)
                 if key is not None:
                     names[name] = key
+            case (
+                ast.For(target=ast.Tuple(elts=targets), iter=ast.Name(id=name))
+                | ast.AsyncFor(target=ast.Tuple(elts=targets), iter=ast.Name(id=name))
+                | ast.comprehension(target=ast.Tuple(elts=targets), iter=ast.Name(id=name))
+            ):
+                for index, target in enumerate(targets):
+                    key = names.get(f"{name}[{index}]")
+                    if isinstance(target, ast.Name) and key is not None:
+                        names[target.id] = key
             case _:
                 pass
     return names
@@ -1124,7 +1207,7 @@ def function_scope(
     inner = scope._replace(
         qualname=qualname,
         in_function=True,
-        switches=_bound_switches(function, scope.switches),
+        switches=_bound_switches(function, scope.switches, nodes),
         run=run,
         imports=scope.imports.extended(_merged(nodes)),
     )

@@ -4236,15 +4236,15 @@ def _pickles_alone(module: _stdlib_types.ModuleType, pickle_trials: PickleTrials
 
 
 def _refuse_control_restores(
-    project_root: pathlib.Path, tracked_files: Mapping[str, track.PvtData]
+    project_root: pathlib.Path, tracked_files: Mapping[str, track.PvtData], view: state_dir_mod.View
 ) -> None:
     """Refuse ``--checkout-missing`` before it restores anything when a tracked path overlaps a
-    Git or Pivot control path (``ownership.control_path_refusal``), read on the disk: the start
-    checks it before the run writes anything."""
+    Git or Pivot control path (``ownership.control_path_refusal``), read through ``view``
+    (``verify_tracked_files``'): the start checks it before the run writes anything."""
     refusal = ownership.control_path_refusal(
         project_root,
         (ownership.tracked_restore(pathlib.Path(path)) for path in tracked_files),
-        workspace.DISK,
+        view,
     )
     if refusal is not None:
         raise refusal
@@ -4262,6 +4262,7 @@ def verify_tracked_files(  # noqa: PLR0913 - the run's options for its pre-fligh
     warn: bool = True,
     links_refused: Mapping[str, str],
     published: cache.Published,
+    view: state_dir_mod.View,
 ) -> MissingTrackedFiles:
     """The pre-flight of the tracked files, which a run (``writes``) and each prediction of it
     make as one pass (``engine.start``, step 4): only its writes depend on ``writes``.
@@ -4312,7 +4313,10 @@ def verify_tracked_files(  # noqa: PLR0913 - the run's options for its pre-fligh
             holds inline that the run's reads of the stages' locks store before this pass; one
             given another cache (a library run's) reads the configured cache as it stands, which
             the run's reads leave alone. The restore's plan reads each missing directory's listing
-            through it.
+            through it, and so do the discovery and the hashes of the tracked paths.
+        view: How the control-path check of the restores and the hashes of every pass read the
+            workspace: the start's view (``lock.view_of`` of its foresight), which holds nothing
+            before this pass; ``workspace.DISK`` in the run.
 
     Returns:
         The tracked files still missing (the absolute normalized paths discovery gives),
@@ -4347,7 +4351,7 @@ def verify_tracked_files(  # noqa: PLR0913 - the run's options for its pre-fligh
     tracked_files = (
         track.discover_pvt_files_and_update_memo(project_root, skip=skip)
         if writes
-        else track.discover_pvt_files(project_root, skip=skip)
+        else track.discover_pvt_files(project_root, skip=skip, view=view, published=published)
     )
     if not tracked_files:
         return MissingTrackedFiles(
@@ -4356,7 +4360,7 @@ def verify_tracked_files(  # noqa: PLR0913 - the run's options for its pre-fligh
             effects=workspace.Effects.none(),
         )
     if checkout_missing:
-        _refuse_control_restores(project_root, tracked_files)
+        _refuse_control_restores(project_root, tracked_files, view)
 
     _t = metrics.start()
     missing = list[str]()
@@ -4369,7 +4373,12 @@ def verify_tracked_files(  # noqa: PLR0913 - the run's options for its pre-fligh
         for data_path, track_data in tracked_files.items():
             try:
                 current = track.hash_tracked(
-                    pathlib.Path(data_path), state_db, cache_dir=cache_dir, pending=pending
+                    pathlib.Path(data_path),
+                    state_db,
+                    cache_dir=cache_dir,
+                    pending=pending,
+                    view=view,
+                    published=published,
                 )
             except FileNotFoundError:
                 missing.append(data_path)
@@ -4412,17 +4421,17 @@ def verify_tracked_files(  # noqa: PLR0913 - the run's options for its pre-fligh
     # The run's check reads the disk once its restores ran; a prediction's, the workspace as the
     # plan's restores and the removals they make leave it
     if writes:
-        view: state_dir_mod.View = workspace.DISK
+        left: state_dir_mod.View = workspace.DISK
     else:
-        view = workspace.Foreseen.empty()
-        view.apply(found.effects)
+        left = workspace.Foreseen.empty()
+        left.apply(found.effects)
     return found._replace(
         missing=_tolerated_missing(
             found.missing,
             project_root,
             tolerate_missing=tolerate_missing,
             outputs=outputs,
-            view=view,
+            view=left,
         )
     )
 

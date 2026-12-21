@@ -106,7 +106,7 @@ def test_a_lock_linked_into_a_restored_tree_reads_as_the_restore_writes_it(
     stores = lock.ForeseenStores(cache.Published(tmp_path / "cache"), view)
 
     foreseen = lock.StageLock("b", stages_dir).read(foresee=stores)
-    through = lock.StageLock("b", stages_dir).read_through(view)
+    through = lock.StageLock("b", stages_dir).read_through(view, published=None)
     _helper_restore_on_disk(data_a, files)
     run = lock.StageLock("b", stages_dir).read(foresee=None)
 

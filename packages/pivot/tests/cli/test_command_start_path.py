@@ -1114,7 +1114,7 @@ def _starts(runner: CliRunner, argv: list[str]) -> list[tuple[str, list[str]]]:
     ("command", "plans"),
     [
         pytest.param(("repro", "--dry-run"), {"plan"}, id="prediction"),
-        pytest.param(("status",), {"decision_plan"}, id="status"),
+        pytest.param(("status",), {"decision_plan", "plan"}, id="status"),
     ],
 )
 def test_the_start_and_the_decision_plan_each_take_every_step_of_the_one_tuple(
@@ -1124,7 +1124,9 @@ def test_the_start_and_the_decision_plan_each_take_every_step_of_the_one_tuple(
     `pivot status` decides with (`start.decision_plan`) each take every step of `start.STEPS`,
     once, in its order, on a chain that passes every check: the steps the guard above reads
     from that tuple (`_start_steps`) are the steps of both, so a step added to the tuple is a
-    step of each."""
+    step of each. `pivot status` also asks the run's start, read-only, whether it refuses before
+    any stage (`start.plan`, from `cli.status._left_by_the_run`), for its orphan and lock-file
+    reports, and that start takes every step too."""
     _register_chain(mock_discovery)
 
     taken = _starts(runner, list(command))

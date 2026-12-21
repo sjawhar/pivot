@@ -89,9 +89,11 @@ def test_an_unreadable_committed_listing_is_named_and_passed_over_for_the_cache_
     committed.chmod(0)
     try:
         with caplog.at_level(logging.WARNING):
-            from_cache = listing.read(committed, record, cache_dir, view=workspace.DISK)
+            from_cache = listing.read(
+                committed, record, cache_dir, view=workspace.DISK, published=None
+            )
         with pytest.raises(exceptions.CorruptListingError, match=r"p=out\.listing: cannot be read"):
-            listing.read(committed, record, None, view=workspace.DISK)
+            listing.read(committed, record, None, view=workspace.DISK, published=None)
     finally:
         committed.chmod(0o644)
 

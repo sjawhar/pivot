@@ -53,6 +53,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, NamedTuple, override
 
 from pivot import read_warnings
+from pivot.storage import workspace
 
 if TYPE_CHECKING:
     from pivot import state_dir
@@ -252,7 +253,7 @@ class IgnoreFilter:
             return False
         if is_dir is None:
             is_dir = self._detect_is_dir(path)
-        return _ignored_at(self._snapshot(), path_str, is_dir) is not None
+        return _ignored_at(self._snapshot(workspace.DISK, None), path_str, is_dir) is not None
 
     def check_ignore(self, path: str | pathlib.Path) -> CheckIgnoreResult:
         """Check if path is ignored and return detailed match info.
@@ -267,7 +268,8 @@ class IgnoreFilter:
         path_str = self._normalize_path(path)
         if self._is_protected(path_str):
             return CheckIgnoreResult(path=path_str, ignored=False, pattern=None, source=None)
-        excluding = _ignored_at(self._snapshot(), path_str, self._detect_is_dir(path))
+        patterns = self._snapshot(workspace.DISK, None)
+        excluding = _ignored_at(patterns, path_str, self._detect_is_dir(path))
         if excluding is None:
             return CheckIgnoreResult(path=path_str, ignored=False, pattern=None, source=None)
         return CheckIgnoreResult(
@@ -288,7 +290,7 @@ class IgnoreFilter:
         ``directory`` itself or a directory above it. Such a directory is hashed whole, with a
         warning, since leaving out every file in it would hide every change to it.
         """
-        return self._member_filter(directory, self._snapshot())
+        return self._member_filter(directory, self._snapshot(workspace.DISK, None))
 
     def member_filter_through(
         self,
@@ -308,7 +310,7 @@ class IgnoreFilter:
     ) -> tuple[_Pattern, ...]:
         """The patterns of ``.pivotignore`` as ``member_filter_through`` reads it."""
         if self._project_root is None:
-            return self._snapshot()
+            return self._snapshot(view, published)
         path = self._project_root / ".pivotignore"
         restored = view.restored(path)
         if restored is not None:
@@ -323,7 +325,7 @@ class IgnoreFilter:
             return _parse(data, ".pivotignore", _unwarned)
         if view.removed(path):
             return ()
-        return self._snapshot()
+        return self._snapshot(view, published)
 
     def _member_filter(
         self, directory: str | pathlib.Path, patterns: tuple[_Pattern, ...]
@@ -400,23 +402,27 @@ class IgnoreFilter:
             logger, self._project_root / directory, -1 if mtime_ns is None else mtime_ns, message
         )
 
-    def _snapshot(self) -> tuple[_Pattern, ...]:
-        """The parsed patterns, reloaded first if stale."""
+    def _snapshot(
+        self, view: state_dir.View, published: cache.Published | None
+    ) -> tuple[_Pattern, ...]:
+        """The parsed patterns, reloaded first if stale, the file read through ``view`` with
+        ``published`` (``_patterns_through`` reads a file a restore of ``view`` writes there
+        itself, so the patterns kept here are the disk's)."""
         with self._lock:
-            if self._is_stale():
-                self._reload()
+            if self._is_stale(view):
+                self._reload(view, published)
             assert self._patterns is not None
             return self._patterns
 
-    def _is_stale(self) -> bool:
-        """Check if cached patterns are outdated."""
+    def _is_stale(self, view: state_dir.View) -> bool:
+        """Check if cached patterns are outdated, by the file's mtime through ``view``."""
         if self._patterns is None:
             return True
 
         if self._project_root is not None:
             project_path = self._project_root / ".pivotignore"
             try:
-                current_mtime_ns = project_path.stat().st_mtime_ns
+                current_mtime_ns = view.stat(project_path).st_mtime_ns
                 if current_mtime_ns != self._project_mtime_ns:
                     return True
             except OSError:
@@ -426,13 +432,14 @@ class IgnoreFilter:
 
         return False
 
-    def _reload(self) -> None:
-        """Reload patterns from the project .pivotignore."""
+    def _reload(self, view: state_dir.View, published: cache.Published | None) -> None:
+        """Reload patterns from the project .pivotignore, read through ``view`` with
+        ``published``."""
         if self._project_root is None:
             self._patterns, self._project_mtime_ns = (), None
             return
         self._patterns, self._project_mtime_ns = _load_ignore_file(
-            self._project_root / ".pivotignore", ".pivotignore"
+            self._project_root / ".pivotignore", ".pivotignore", view, published
         )
 
     def _normalize_path(self, path: str | pathlib.Path) -> str:
@@ -485,21 +492,22 @@ _READ_CHECK = "read"
 
 
 def _load_ignore_file(
-    path: pathlib.Path, source_name: str
+    path: pathlib.Path, source_name: str, view: state_dir.View, published: cache.Published | None
 ) -> tuple[tuple[_Pattern, ...], int | None]:
-    """The patterns of the ignore file at ``path`` and its ``st_mtime_ns`` (from fstat, so the
-    two agree). Each warning about the file is given once per process while it is unchanged on
-    disk (``read_warnings.warn_once``), however many filters read it; a read that finds the file
-    readable, absent, or with no pattern to name, shows the problem named before gone, so it is
-    named again if it comes back.
+    """The patterns of the ignore file at ``path`` and its ``st_mtime_ns``, both read through
+    ``view`` with ``published``: the time first (``View.stat``), then the bytes
+    (``workspace.read_bytes``), so bytes written between the two reads come with an older time,
+    and the next check finds the file changed and reads it again. Each warning about the file
+    is given once per process while it is unchanged on disk (``read_warnings.warn_once``),
+    however many filters read it; a read that finds the file readable, absent, or with no
+    pattern to name, shows the problem named before gone, so it is named again if it comes back.
 
     The file is read as bytes, as git reads it, so no content can make it fail: a byte that is
     not UTF-8 matches the same byte in a name.
     """
     try:
-        with open(path, "rb") as f:
-            data = f.read()
-            mtime_ns = os.fstat(f.fileno()).st_mtime_ns
+        mtime_ns = view.stat(path).st_mtime_ns
+        data = workspace.read_bytes(view, path, published)
     except FileNotFoundError:
         read_warnings.forget(logger, path, _READ_CHECK)
         read_warnings.forget(logger, path)

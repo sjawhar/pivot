@@ -623,7 +623,7 @@ def _objects(entry: run_history.RunCacheEntry, clone: _Clone) -> list[str]:
         named.add(output["hash"])
         record = run_history.entry_to_output_hash(output)
         if record is not None and types.is_dir_hash(record):
-            members = listing.read(None, record, clone.files, view=workspace.DISK)
+            members = listing.read(None, record, clone.files, view=workspace.DISK, published=None)
             named.update(member["hash"] for member in members["files"])
     return sorted(named)
 
@@ -1099,7 +1099,9 @@ def test_a_lookup_without_a_usable_temporary_directory_reads_its_listing_into_me
     assert isinstance(found, run_cache.RowHit), found
     assert found.objects == first.objects
     assert listings == {
-        record["hash"]: listing.read(None, record, clone_a.files, view=workspace.DISK)
+        record["hash"]: listing.read(
+            None, record, clone_a.files, view=workspace.DISK, published=None
+        )
     }
     assert cached_after_lookup == set()
     assert fetched == found

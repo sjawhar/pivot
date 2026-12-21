@@ -946,22 +946,24 @@ in a worker, whatever the run's writes leave on its `sys.path`. A file that code
 itself, outside the import system, it reads from the disk: through a prediction's view, as the
 disk stands before the run (an accepted case of
 [the skip decision](../concepts/caching.md#the-skip-decision)).
-The first such interpreter for one `sys.path`, working directory and set of changes also
-confirms every other held module the prediction places elsewhere (`loaded_source._held_suspects`),
-so a prediction starts one interpreter for each distinct set of changes its view gives the stages
-it checks, a restored file counted by its object's digest, not by where the interpreter reads its
-bytes (`restored_records.confirmation_key`: an extension module's private copy is made again for
-each check), and a run one for each stage check that follows a write of its own.
+The session's first such interpreter, for one `sys.path` and working directory, also confirms
+every other held module the check's stores place elsewhere (`loaded_source._held_suspects`), so
+a later check through the same changes takes its answers: a prediction starts an interpreter for
+that first check and for each later one whose suspects no kept confirmation answers (a check
+through other changes, or one of a module the first check's stores placed where it was held), a
+restored file counted by its object's digest, not by where the interpreter reads its bytes
+(`restored_records.confirmation_key`: an extension module's private copy is made again for each
+check), and a run one for each stage check that follows a write of its own.
 The check refuses the stage only when that interpreter also places the module elsewhere, naming
 both origins, with the stage's other refusals (`fingerprint.refuse`); the remedy is renaming one
 of the modules, or a new process when the program imported its own module of that name. When the
 interpreter cannot run, the prediction decides and the error says so. A prediction is made once
 per fingerprint pass (one `pivot status` walk, one run), and again after a write of the run that
 changes it, and kept with the stage's fingerprint as a workspace read; a confirmation is kept per
-`sys.path`, working directory, the prediction on the disk and the changes a prediction's view
-gives it, and only until the run's next write (`run_writes.disk_writes`): the files that
-interpreter's own code reads at import (an `__init__` that opens a data file) are not recorded,
-and any write of the run can change one. A stage fingerprint whose check took such a
+`sys.path`, working directory, the place the check's stores give the module and the changes a
+prediction's view gives it, and only until the run's next write (`run_writes.disk_writes`): the
+files that interpreter's own code reads at import (an `__init__` that opens a data file) are not
+recorded, and any write of the run can change one. A stage fingerprint whose check took such a
 confirmation is reused only at the write generation it was computed at
 (`RegistryStageInfo.confirmed_at`), so a run that wrote since checks it again, also in a session
 whose snapshot or explain computed it first. A prediction makes no write, so its confirmations
@@ -1047,12 +1049,17 @@ it takes the pass's answers. Inside a pass, a re-check of a memo's reads through
 scope's own view takes the pass's answers too (`SourceEvidence.holds_through`).
 `status.walk_plan` shares one pass across the stages of status, dry-run and explain walks.
 `api.stage_decisions` also decides every stage in one pass, its source check made after it on
-the disk itself. A prediction's module lookups
-leave the import system's caches as they found them: a search path entry where the view touches
-a path the filesystem finder tries for the name (a restore that is, holds, or is reached by a link
-through it, at any depth, or a removal of it) is read through the view alone, and any other by
-the finder `sys.path_importer_cache` holds for the entry, or by one the path hooks make, kept
-nowhere, so no finder that met no directory is kept for a directory only the view holds.
+the disk itself. A prediction's module lookups leave the import system's caches as they found
+them, and call neither zipimport's path hook nor Python's filesystem finder's: a search path
+entry for which `sys.path_importer_cache` holds a finder no path hook would make for it (one
+that loads bytecode alone, a third-party finder) is read by that finder, Python's own
+filesystem finder listing it through the view and zipimport's reading the archive through it;
+any other entry is read through the view alone, as the finder a new worker's path hooks make
+would read it (`view_finder._held_finder`, `restored_load.Overlay._hooked_spec`; a third-party
+hook is asked as it is), whether or not this process holds that finder yet, or dropped it since
+(an import session's end drops the project's). The view keeps an archive's bytes for every
+lookup while it stands as it is, and no finder that met no directory is kept for a directory
+only the view holds.
 A namespace package the program loaded has, through the view, the portions the run computes
 again after its writes (`view_finder.held_origin`). If lookup finds a regular package instead,
 Python keeps the held namespace's stored portions; the prediction reads that stored list
@@ -1079,8 +1086,8 @@ target and file bytes, each restore a prediction's view was asked for, the worke
 the working directory a relative entry is taken against, `sys.meta_path`, `sys.path_hooks`, and
 each entry's finder with its loader table), and its answer holds where each of those facts
 answers as it did (`fingerprint.located_hold`), since it rests on nothing else. A lookup that
-asked or made a finder, path hook or loader Pivot does not model as it is (zipimport's reads of
-an archive's members included), or met an error other than a missing entry, is marked
+asked or made a finder, path hook or loader Pivot does not model as it is, or met an error
+other than a missing entry, is marked
 unmodelled and made again in full. Two fixed-table finders are modelled, each named in its fact
 with its table: `_distutils_hack`'s, which answers None for every name it has no method for, and
 `_virtualenv`'s (the module virtualenv, and uv before 0.13, puts in a virtual environment), which
@@ -1126,25 +1133,38 @@ Limits of the comparison:
   writes leave them. The confirming interpreter's executed-parent result decides; this process's
   spec-list prediction does not replace it. The shared overlay records the actual entries,
   links, directory searches and listings, and bytes that the import consults, after each read
-  (`fingerprint.record_import_answer`). An archive the run's writes do not touch keeps
-  zipimport's own loader; its table and each member's bytes are recorded as zipimport returned
-  them, a member by the table entry zipimport read it through, and replayed through
-  `restored_archive.directory` and `restored_archive.member`. The parent hashes the exact
-  returned bytes, including initializers, bytecode, archive members and `.pkg` files, without
-  adopting them as a loaded-source baseline. Reads under `.pkg`-listed directories and
-  empty-overlay disk imports are included; the interpreter reports the bytes a read of the disk
-  gave by their hash (`restored_load.read_answer`), and the parent takes the bytes it reads there
-  again where they hash alike, and keeps no confirmation where they changed since. Both sides
-  record a restored file's bytes as its object's digest. Each restored file's record names where
-  the interpreter reads its bytes: an extension module's private copy (`e`), the cache's file of
-  its object (`f`), or, where only a download of the run publishes the object or a lock read
-  stores it, the digest alone (`h`), whose bytes the interpreter asks the parent for over a pipe
-  of its own when a read needs them (`view_finder.asked`, `restored_records.serve`); a read the
-  parent does not answer fails. In the interpreter each finder keeps its own spec and loader, and
-  every file loader (`FileLoader.get_data`, `SourceFileLoader.path_stats`,
-  `ExtensionFileLoader.create_module`) reads a file the run's earlier writes change as they
-  leave it, a resource its module reads through `pkgutil.get_data` included, and takes no cached
-  bytecode of it.
+  (`fingerprint.record_import_answer`). An archive on a search path, touched by the run's
+  writes or not, is read whole through the records once, and that read is its one recorded
+  fact (`restored_load.Overlay._archive`). The interpreter hashes the bytes
+  each read of the disk gives it, initializers, bytecode, archive members and `.pkg` files
+  included, and reports the hash, not the bytes (`restored_load.read_answer`); none becomes a
+  loaded-source baseline. Reads under `.pkg`-listed directories and empty-overlay disk imports
+  are included. The parent takes the bytes it reads there again where they hash alike, and
+  keeps no confirmation where they changed since. Both sides record a restored file's bytes as
+  its object's digest, but for the cache's own object a symlink checkout names, where that
+  object stands: the run reads it through the link, and both sides read it on the disk
+  (`restore_record.Restores.mode`, `view_finder.ViewBackend`). Each restored file's record names
+  where the interpreter reads its bytes: an extension module's private copy (`e`), made where
+  any name of a link to the object is an extension module's, unless the object stands where the
+  link leads, as the interpreter then loads it there; the cache's file of its object (`f`); or,
+  where only a download of the run publishes the object or a lock read stores it,
+  the digest alone (`h`), whose bytes the interpreter asks the parent for over a pipe of its own
+  when a read needs them (`view_finder.asked`, `restored_records.serve`). A read the parent does
+  not answer fails, and the parent ends its answers once the interpreter ends, also where a
+  process the interpreter started still holds a copy of the pipe (`restored_records.end`). In
+  the interpreter each finder keeps its own spec and loader, but zipimport's, whose modules
+  load and read their members from the archive's bytes the records give, `pkgutil.get_data`
+  and `importlib.resources` included; and every file loader
+  (`FileLoader.get_data`, `SourceFileLoader.path_stats`, `ExtensionFileLoader.create_module`)
+  reads a file the run's earlier writes change as they leave it, a resource its module reads
+  through `pkgutil.get_data` included, and takes no cached bytecode of it. A module whose loader
+  reads its file elsewhere than through Python's own file loaders (its class's `get_data` or
+  `path_stats`, or a load its own `get_code` makes with no read through theirs) reads the disk
+  as it stands, which the overlay cannot change (`restored_load.Overlay.unmodelled`): a name
+  whose package's import ran one has the origin `("unmodelled", <why>)`, and the check places
+  that module by this process's own lookup, as where no interpreter confirms, in the run and in
+  every prediction alike; the pool check's probe refuses every suspect, naming the module and its
+  loader.
   A conflicting answer invalidates the attempt; a cached fingerprint is checked again when any
   recorded answer changes, and a run confirms again after each of its writes. Files the
   package's own code reads at import other than through its loader (an `__init__` that opens a
@@ -1187,8 +1207,8 @@ Limits of the comparison:
   `find_spec` is Python's `FileFinder.find_spec`, whichever hook made it, reads a directory
   through the view,
   with its own suffixes in its order (the default suffixes read when used, so one a program adds
-  counts); any other (zipimport's of an archive the writes do not touch, a subclass with a
-  `find_spec` of its own, a third-party hook's) is asked as the disk stands.
+  counts); zipimport's reads the archive through the view as above; any other (a subclass with
+  a `find_spec` of its own, a third-party hook's) is asked as the disk stands.
 
 A worker imports some user modules itself, from their files: a stage's module discovery does not
 send by value (outside the root, or under it in a `src` layout), a module outside the root that

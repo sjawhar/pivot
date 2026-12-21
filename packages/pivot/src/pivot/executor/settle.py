@@ -176,7 +176,7 @@ def settle_stage(  # noqa: PLR0913 - the run's shared state each settle reads be
                 force=request.force,
             ),
             writes=StepWrites(
-                RunWrites(
+                run=RunWrites(
                     cache_dir=cache_dir,
                     project_root=request.project_root,
                     project_state_dir=state_dir_mod.locate_state_dir(request.project_root),
@@ -184,8 +184,8 @@ def settle_stage(  # noqa: PLR0913 - the run's shared state each settle reads be
                     stop=stop,
                     on_lock_status=on_lock_status,
                 ),
-                cache.Published(store.cache_dir),
-                None,
+                published=cache.Published(store.cache_dir),
+                foresight=None,
             ),
             prepare=request.prepare,
             no_commit=request.no_commit,

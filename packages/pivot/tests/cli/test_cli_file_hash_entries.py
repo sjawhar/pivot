@@ -23,7 +23,7 @@ import xxhash
 
 from pivot import cli, config, project, types
 from pivot.executor import core as executor_core
-from pivot.storage import cache, listing, state
+from pivot.storage import cache, listing, state, workspace
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -653,6 +653,7 @@ def test_the_tracked_file_check_runs_with_its_state_database_on_a_read_only_file
         writes=True,
         links_refused={},
         published=cache.Published(config.locate_cache_dir() / "files"),
+        view=workspace.DISK,
     )
 
 

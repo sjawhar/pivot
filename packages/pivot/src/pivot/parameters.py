@@ -26,14 +26,12 @@ import yaml
 from pivot import display, exceptions, gc_guard, project, registry, yaml_config
 from pivot import state_dir as state_dir_mod
 from pivot.config import models as config_models
-from pivot.storage import lock
+from pivot.storage import lock, workspace
 
 if TYPE_CHECKING:
     import pathlib
 
     import pydantic_core
-
-    from pivot.storage import restore_record
 
 logger = logging.getLogger(__name__)
 
@@ -105,8 +103,13 @@ def load_params_yaml(
     # Parsed here, not in a helper function: a frame between this function and the walk would
     # lower the deepest YAML the base accepts.
     try:
-        with gc_guard.pause_gc(), _params_file(path, restored, foresee) as f:
-            data: object = yaml.load(f, Loader=yaml_config.Loader)
+        data_bytes = workspace.read_bytes(
+            view, path, None if foresee is None else foresee.published
+        )
+        with gc_guard.pause_gc():
+            data: object = yaml.load(
+                io.TextIOWrapper(_NamedBytes(data_bytes, str(path))), Loader=yaml_config.Loader
+            )
     except RecursionError:
         raise exceptions.ParamsError(f"Failed to parse {path}: YAML is nested too deep") from None
     except yaml.YAMLError as e:
@@ -179,26 +182,14 @@ def load_params_yaml(
     return result
 
 
-def _params_file(
-    path: pathlib.Path,
-    restored: restore_record.RestoredAt | None,
-    foresee: lock.ForeseenStores | None,
-) -> typing.IO[str]:
-    """The params file at ``path``, open for reading as the run's step 11 opens it: the disk's,
-    or, where a restore of the run's start writes it (``restored``), that restore's file, read
-    from the cache as the run's reads leave it (``foresee.published``).
+@typing.final
+class _NamedBytes(io.BytesIO):
+    """Bytes read as the file ``name``: PyYAML's error marks name a stream by its ``name``, so
+    a parse error names the params file whether its bytes came from the disk or a restore."""
 
-    Raises:
-        OSError: The file cannot be opened; ``IsADirectoryError`` where the restore writes a
-            directory there.
-    """
-    if restored is None:
-        return open(path)  # noqa: SIM115 - the caller's ``with`` closes it
-    assert foresee is not None, "only a prediction's view records a restore"
-    record = restored.file()
-    if record is None:
-        raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), os.fspath(path))
-    return io.TextIOWrapper(io.BytesIO(foresee.published.file_bytes(record["hash"])))
+    def __init__(self, data: bytes, name: str) -> None:
+        super().__init__(data)
+        self.name = name
 
 
 def _override_errors(

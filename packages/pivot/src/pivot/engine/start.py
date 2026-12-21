@@ -588,7 +588,10 @@ def _loaded_state(planning: _Planning) -> None:
             raise refusal
         if refusal is not None:
             raise StartInvalid(exceptions.describe_error(refusal)) from refusal
-        discovery.require_current_source_files(pipeline, **remedy)
+        # A prediction's view before its stores exist: making them here would locate the state
+        # directory, a config read the run's step 1 does not make
+        view = workspace.DISK if planning.writes else workspace.Foreseen.empty()
+        discovery.require_current_source_files(pipeline, view, **remedy)
         discovery.refuse_cache_overlaps(pipeline, planning.project_root)
     except exceptions.PipelineConfigError as exc:
         if not planning.watching:
@@ -669,11 +672,17 @@ def _tracked_files(planning: _Planning) -> None:
     if refuses or (reads and planning.refusal is None):
         state_dir, cache_dir = planning.located()
         foresee = planning.foreseen()
+        view = lock.view_of(foresee)
         if planning.allow_missing:
             skip = member_skip.own_member_skip(
                 project_root, planning.all_stages, state_dir, cache_dir / "files", foresee=foresee
             )
-            planning.tracked = track.discover_pvt_files(project_root, skip=skip)
+            planning.tracked = track.discover_pvt_files(
+                project_root,
+                skip=skip,
+                view=view,
+                published=None if foresee is None else foresee.published,
+            )
         else:
             try:
                 planning.found = executor_core.verify_tracked_files(
@@ -697,6 +706,7 @@ def _tracked_files(planning: _Planning) -> None:
                     warn=planning.warn,
                     links_refused=planning.tracked_links_refused(),
                     published=planning.tracked_published(),
+                    view=view,
                 )
             except (exceptions.PivotError, OSError) as refusal:
                 if refuses:
@@ -901,7 +911,11 @@ def _snapshot(planning: _Planning) -> None:
     every one, as the session shows them."""
     if not planning.watching:
         return
-    errors = snapshot_errors(planning.pipeline, planning.fingerprinting)
+    # Before any write the run reads the disk and a prediction an empty foresight of its start's
+    # own cache, which ``plan`` is given: making it costs no config read the run's step 0 skips
+    assert planning.cache_dir is not None, "the one start that watches is given its cache"
+    foresee = None if planning.writes else lock.ForeseenStores.empty(planning.cache_dir / "files")
+    errors = snapshot_errors(planning.pipeline, planning.fingerprinting, foresee=foresee)
     if not errors:
         return
     shown = (
@@ -946,31 +960,39 @@ def snapshot_error(
     return None
 
 
-def params_error(pipeline: PipelineLike) -> exceptions.PivotError | None:
-    """The error ``params.yaml`` refuses with before any stage, or None (``_PARAMS_ERRORS``)."""
+def params_error(
+    pipeline: PipelineLike, *, foresee: lock.ForeseenStores | None
+) -> exceptions.PivotError | None:
+    """The error ``params.yaml`` refuses with before any stage, or None (``_PARAMS_ERRORS``),
+    read through ``foresee`` (``parameters.load_params_yaml``): a prediction's empty foresight
+    at step 0 of ``plan``, or the disk (None) in the run and a session's own snapshot."""
     try:
-        parameters.load_params_yaml(pipeline, validate_values=False, foresee=None)
+        parameters.load_params_yaml(pipeline, validate_values=False, foresee=foresee)
     except _PARAMS_ERRORS as error:
         return error
     return None
 
 
 def snapshot_errors(
-    pipeline: PipelineLike, fingerprinting: threading.Lock | None
+    pipeline: PipelineLike,
+    fingerprinting: threading.Lock | None,
+    *,
+    foresee: lock.ForeseenStores | None,
 ) -> list[exceptions.PivotError]:
     """What a watch or serve session's snapshot of ``pipeline`` finds, which leaves it waiting
     with the pipeline invalid until an edit: the error of each stage whose fingerprint cannot be
-    computed (``snapshot_error``), in the pipeline's order, then ``params.yaml``'s
-    (``params_error``). The session takes it at its start and after each reload, and step 0 of
-    ``plan`` under ``watching``, so a session's prediction refuses with what the session shows.
-    A value one stage's params class rejects is that stage's ``cannot_run``, not an error here."""
+    computed (``snapshot_error``), in the pipeline's order, then ``params.yaml``'s, read through
+    ``foresee`` (``params_error``). The session takes it at its start and after each reload, and
+    step 0 of ``plan`` under ``watching``, so a session's prediction refuses with what the
+    session shows. A value one stage's params class rejects is that stage's ``cannot_run``, not
+    an error here."""
     with fingerprint.fingerprint_pass():
         errors = [
             error
             for name in pipeline.list_stages()
             if (error := snapshot_error(pipeline, name, fingerprinting)) is not None
         ]
-    params = params_error(pipeline)
+    params = params_error(pipeline, foresee=foresee)
     return errors if params is None else [*errors, params]
 
 

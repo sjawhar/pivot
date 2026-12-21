@@ -2,23 +2,28 @@
 writes leave.
 
 Each case is a seed. It draws a scratch project (a user's directories, files, sidecars and
-symlinks, among them links into the outputs and out of them, and a stages directory that is a
-link into an output), cache entries (files, and directories with and without a whole-directory
-tree), and a sequence of steps: restores in each checkout mode and order, a directory restored
-whole or member by member, and removals of files, directories and links, below and above a
-restore. The prediction takes every step first, as a walk does before the run writes anything:
-each restore through ``cache.restore_problem`` and ``workspace.Foreseen.restore``, each removal
-through ``cache.remove_output_problem`` and ``workspace.Foreseen.remove``. It then answers, for
-every path the sequence touched and each directory above it: the view's reads, the removal model
-of a removal there (``removal.clear_problem``), the ownership check of a replacement there
+symlinks, among them links into the outputs and out of them, perhaps one directory or file with
+a mode of its own, and a stages directory that is a link into an output), cache entries (files,
+and directories with and without a whole-directory tree), and a sequence of steps: restores in
+each checkout mode and order, a directory restored whole or member by member, and removals of
+files, directories and links, below and above a restore. The prediction takes every step first,
+as a walk does before the run writes anything: each restore through the checks a stage's restore
+makes before its call (``cache.restore_preflight_problem``), then ``cache.restore_problem`` and
+``workspace.Foreseen.restore``, each removal through ``cache.remove_output_problem`` and
+``workspace.Foreseen.remove``. It then answers, for every path the sequence touched and each
+directory above it: the view's reads (a link's text, ``View.readlink``; this user's access,
+``View.access``; whether this user can write in a directory, ``View.writable``; a directory's
+hash, ``cache.hash_directory``, as a stage's read of it hashes it), the removal model of a
+removal there (``removal.clear_problem``), the ownership check of a replacement there
 (``ownership.find_output_overlaps``), the lock listing of the stages directory
 (``lock.stage_lock_files``, ``lock.instance_files``, ``lock.find_orphaned_locks``) and the reads of
 the parent's and a child's import backends (``view_finder.ViewBackend``, and
 ``restored_records.RecordsBackend`` over ``view_finder.overlay_records``). The run then takes the
-same steps on the disk (``cache.restore_from_cache``, ``cache.remove_output_checked``), and the disk
-answers each read; a removal is made for real on a copy of the project at the same path. Each
-answer of the prediction must equal the disk's. A failing seed is shrunk to a shortest sequence of
-its steps that keeps its first mismatch.
+same steps on the disk (the same checks, then ``cache.restore_from_cache``;
+``cache.remove_output_checked``), and the disk answers each read; a removal is made for real on
+a copy of the project at the same path. Each answer of the prediction must equal the disk's. A
+failing seed is shrunk by one pass over its steps, last first, dropping each step without which
+its first mismatch stays.
 
 ``PIVOT_DIFFERENTIAL_SEEDS=N`` (or ``A:B``) runs seeds 0 to N-1 (A to B-1) of the full grid beside
 the fixed seeds; a range that is empty or reaches past the grid fails
@@ -101,6 +106,8 @@ class _Entry(NamedTuple):
     kind: Literal["dir", "file", "link"]
     data: str = ""
     """A file's text or a symlink's target."""
+    mode: int | None = None
+    """The mode the user gave it, where not the one it is made with."""
 
 
 class _Step(NamedTuple):
@@ -237,12 +244,37 @@ def _helper_steps(
     return tuple(steps)
 
 
+_USER_MODES = (("dir", 0o555), ("file", 0o444), ("file", 0o755))
+"""The modes a user's entry may hold: a directory this user cannot write in, which a removal in
+it makes writable first and a restore into it is refused by; a read-only file; an executable
+one."""
+
+
+def _helper_mode(rng: random.Random, layout: tuple[_Entry, ...]) -> tuple[_Entry, ...]:
+    """``layout`` with, half the time, one of the user's directories or files in ``w`` or
+    ``ext`` given a mode of ``_USER_MODES``."""
+    if rng.random() < 0.5:
+        return layout
+    kind, mode = rng.choice(_USER_MODES)
+    held = [
+        index
+        for index, entry in enumerate(layout)
+        if entry.kind == kind and entry.relpath.startswith(("w/", "ext/"))
+    ]
+    if not held:
+        return layout
+    index = rng.choice(held)
+    return (*layout[:index], layout[index]._replace(mode=mode), *layout[index + 1 :])
+
+
 def _case(seed: int) -> _Case:
-    """The case of ``seed``, drawn the same way each time."""
+    """The case of ``seed``, drawn the same way each time; the user's mode last, so each draw
+    before it stays the one it was without it."""
     rng = random.Random(seed)
     contents = tuple(_helper_content(rng, seed, index) for index in range(rng.randint(2, 4)))
     layout = _helper_layout(rng)
-    return _Case(seed, layout, contents, _helper_steps(rng, contents, layout))
+    steps = _helper_steps(rng, contents, layout)
+    return _Case(seed, _helper_mode(rng, layout), contents, steps)
 
 
 def _features(case: _Case) -> set[str]:
@@ -286,6 +318,7 @@ def _features(case: _Case) -> set[str]:
         for path in restored
     ):
         found.add("stages:inside-a-restore")
+    found.update(f"mode:{entry.kind}" for entry in case.layout if entry.mode is not None)
     return found
 
 
@@ -304,13 +337,15 @@ _FEATURES = frozenset(
         "link:into-an-output",
         "link:out-of-an-output",
         "stages:inside-a-restore",
+        "mode:dir",
+        "mode:file",
     }
 )
 
 _FULL = range(1_000_000)
 """Every seed: the full grid ``PIVOT_DIFFERENTIAL_SEEDS`` takes a range of."""
 
-_FIXED = (1, 2, 3, 4, 5, 9, 11, 12, 18, 34)
+_FIXED = (1, 2, 3, 4, 5, 9, 11, 12, 18, 31, 34)
 """The seeds the normal test job runs, which between them exercise each of ``_FEATURES``."""
 
 
@@ -355,7 +390,9 @@ def _helper_build(base: pathlib.Path, case: _Case) -> _Scratch:
             source, cache_dir, checkout_mode=_SYMLINK if content.tree else _COPY
         )
         records.append(record)
-        members.append(cache.cached_listing(cache_dir, record) if "nfiles" in record else None)
+        members.append(
+            cache.cached_listing(cache_dir, record, published=None) if "nfiles" in record else None
+        )
         removal.clear_path(source)
     for entry in case.layout:
         path = root / entry.relpath
@@ -366,6 +403,9 @@ def _helper_build(base: pathlib.Path, case: _Case) -> _Scratch:
                 path.write_text(entry.data)
             case "link":
                 path.symlink_to(entry.data)
+    for entry in case.layout:
+        if entry.mode is not None:
+            (root / entry.relpath).chmod(entry.mode)
     return _Scratch(base, root, root / ".pivot", cache_dir, tuple(records), tuple(members))
 
 
@@ -477,6 +517,9 @@ class _Reads(Protocol):
     def read_bytes(self, path: pathlib.Path) -> bytes: ...
     def resolve(self, path: pathlib.Path) -> pathlib.Path: ...
     def realpath(self, path: pathlib.Path) -> str: ...
+    def access(self, path: pathlib.Path, mode: int) -> bool: ...
+    def writable(self, path: pathlib.Path) -> bool: ...
+    def hash(self, path: pathlib.Path) -> listing.HashedDirectory: ...
 
 
 class _ViewReads:
@@ -496,8 +539,7 @@ class _ViewReads:
         return self.view.stat(path)
 
     def readlink(self, path: pathlib.Path) -> str:
-        # The view reads a link where its directory resolves, as the realpath walk asks it
-        return self.view.import_link(self.view.resolve(path.parent) / path.name)
+        return self.view.readlink(path)
 
     def is_file(self, path: pathlib.Path) -> bool:
         return state_dir_mod.is_file(self.view, path)
@@ -514,9 +556,23 @@ class _ViewReads:
     def realpath(self, path: pathlib.Path) -> str:
         return self.view.realpath(os.fspath(path))
 
+    def access(self, path: pathlib.Path, mode: int) -> bool:
+        return self.view.access(path, mode)
+
+    def writable(self, path: pathlib.Path) -> bool:
+        return self.view.writable(path)
+
+    def hash(self, path: pathlib.Path) -> listing.HashedDirectory:
+        return cache.hash_directory(
+            path, view=self.view, cache_dir=self.published.cache_dir, published=self.published
+        )
+
 
 class _DiskReads:
-    """The disk's own reads, after the run's writes."""
+    """The disk's own reads, after the run's writes; a directory's hash as the run makes it."""
+
+    def __init__(self, cache_dir: pathlib.Path) -> None:
+        self.cache_dir: pathlib.Path = cache_dir
 
     def lexists(self, path: pathlib.Path) -> bool:
         return os.path.lexists(path)
@@ -545,6 +601,17 @@ class _DiskReads:
     def realpath(self, path: pathlib.Path) -> str:
         return os.path.realpath(path)
 
+    def access(self, path: pathlib.Path, mode: int) -> bool:
+        return state_dir_mod.effective_access(path, mode)
+
+    def writable(self, path: pathlib.Path) -> bool:
+        return state_dir_mod.effective_access(path, os.W_OK | os.X_OK)
+
+    def hash(self, path: pathlib.Path) -> listing.HashedDirectory:
+        return cache.hash_directory(
+            path, view=workspace.DISK, cache_dir=self.cache_dir, published=None
+        )
+
 
 type _Answers = dict[tuple[str, str], object]
 
@@ -560,10 +627,28 @@ def _where(
     return _shown(found, base) if isinstance(found, (str, pathlib.Path)) else found
 
 
+def _hashed(read: Callable[[pathlib.Path], listing.HashedDirectory], path: pathlib.Path) -> object:
+    """A directory hash's answer: its hash, with each file and empty directory its listing
+    holds, or the error it raises."""
+    try:
+        hashed = read(path)
+    except OSError as error:
+        return _failed(error)
+    except exceptions.UnreadableLinkError:
+        return ("unreadable link",)
+    members = hashed["listing"]
+    return (
+        hashed["record"]["hash"],
+        tuple(entry["relpath"] for entry in members["files"]),
+        tuple(members["empty_dirs"]),
+    )
+
+
 def _helper_reads(reads: _Reads, paths: Iterable[pathlib.Path], base: pathlib.Path) -> _Answers:
     """Each read of each path: whether an entry stands, its status and its target's, its
-    target as a symlink, whether it is a file, its names as a directory, a file's bytes, and its
-    resolution."""
+    target as a symlink, whether it is a file, its names as a directory, a file's bytes, its
+    resolution, this user's access to it, and, of a directory, whether this user can write in
+    it and its hash."""
     found: _Answers = {}
     for path in paths:
         shown = _shown(path, base)
@@ -580,6 +665,12 @@ def _helper_reads(reads: _Reads, paths: Iterable[pathlib.Path], base: pathlib.Pa
             found["bytes", shown] = _read(reads.read_bytes, path)
         found["resolve", shown] = _where(reads.resolve, path, base)
         found["realpath", shown] = _where(reads.realpath, path, base)
+        found["access", shown] = tuple(
+            reads.access(path, mode) for mode in (os.R_OK, os.W_OK, os.X_OK)
+        )
+        if isinstance(followed, tuple) and followed[0] == stat.S_IFDIR:
+            found["writable", shown] = reads.writable(path)
+            found["hash", shown] = _hashed(reads.hash, path)
     return found
 
 
@@ -777,7 +868,9 @@ class _Prediction(NamedTuple):
 
 
 def _helper_foresee(case: _Case, scratch: _Scratch) -> _Prediction:
-    """The prediction of the case's steps, made before the run writes anything."""
+    """The prediction of the case's steps, made before the run writes anything: of a restore,
+    the checks a stage's restore makes before its call, then the call (both of
+    ``store.WorkspaceStore.restore_problem``'s predictions)."""
     view = workspace.Foreseen.empty()
     foreseen = cache.ForeseenRestores({}, view, scratch.state_dir)
     published = cache.Published(scratch.cache_dir)
@@ -790,17 +883,30 @@ def _helper_foresee(case: _Case, scratch: _Scratch) -> _Prediction:
             continue
         key = ("step", f"{index} {step.kind} {step.relpath}")
         if step.kind == "restore":
+            record = scratch.records[step.content]
+            stale_cleanup = workspace.Effects.none()
             try:
-                restored = cache.restore_problem(
+                restored = cache.restore_preflight_problem(
                     path,
-                    scratch.records[step.content],
+                    record,
                     scratch.cache_dir,
                     foreseen,
                     published=published,
-                    members=scratch.members[step.content],
                     checkout_modes=list(step.modes),
-                    before_swap=_helper_checks_nothing,
+                    stale_cleanup=stale_cleanup,
                 )
+                if restored is None:
+                    restored = cache.restore_problem(
+                        path,
+                        record,
+                        scratch.cache_dir,
+                        foreseen,
+                        published=published,
+                        members=scratch.members[step.content],
+                        checkout_modes=list(step.modes),
+                        before_swap=_helper_checks_nothing,
+                        stale_cleanup=stale_cleanup,
+                    )
             except OSError as error:
                 found[key] = _raised(error)
                 continue
@@ -825,7 +931,9 @@ def _helper_foresee(case: _Case, scratch: _Scratch) -> _Prediction:
 
 
 def _helper_run(case: _Case, scratch: _Scratch, taken: list[bool]) -> _Answers:
-    """The run's writes of the steps the prediction took, and what it meets at each."""
+    """The run's writes of the steps the prediction took, and what it meets at each: a restore
+    makes its checks on the disk before it writes, as a stage's restore does
+    (``store.WorkspaceStore.restore_from_cache``)."""
     found: _Answers = {}
     for index, step in enumerate(case.steps):
         if not taken[index]:
@@ -837,9 +945,20 @@ def _helper_run(case: _Case, scratch: _Scratch, taken: list[bool]) -> _Answers:
             continue
         try:
             if step.kind == "restore":
+                record = scratch.records[step.content]
+                problem = cache.restore_preflight_problem(
+                    path,
+                    record,
+                    scratch.cache_dir,
+                    None,
+                    published=cache.Published(scratch.cache_dir),
+                    checkout_modes=list(step.modes),
+                )
+                if problem is not None:
+                    raise problem
                 restored = cache.restore_from_cache(
                     path,
-                    scratch.records[step.content],
+                    record,
                     scratch.cache_dir,
                     checkout_modes=list(step.modes),
                     state_dir=scratch.state_dir,
@@ -904,7 +1023,7 @@ def _is_directory(status: object) -> bool:
 def _disk_answers(paths: list[pathlib.Path], scratch: _Scratch) -> _Answers:
     """The disk's answer of each check of ``paths`` after the run's writes."""
     base = scratch.base
-    disk = _helper_reads(_DiskReads(), paths, base)
+    disk = _helper_reads(_DiskReads(scratch.cache_dir), paths, base)
     found: _Answers = {}
     for source in ("view", "parent", "child"):
         found.update(
@@ -938,27 +1057,46 @@ def _removed(path: pathlib.Path, scratch: _Scratch) -> object:
     return _removal_answer(problem, (entry for entry in before if entry not in left), scratch.base)
 
 
-_ONLY_VIEW = frozenset({"lexists", "is_file", "realpath"})
+_ONLY_VIEW = frozenset({"lexists", "is_file", "realpath", "access", "writable", "hash"})
 """The reads only the view answers; each backend answers the rest of a path's reads."""
 
 _PROBES = frozenset({"removal", "ownership"})
 """The checks of a directory, which each side makes where it reads one: a path one side reads
 as no directory differs in its status already."""
 
+_BACKEND_STATUS = frozenset({"lstat", "stat"})
+"""A backend's status reads, which an import lookup makes only for an entry's file type
+(``restored_load.Overlay``), its search permission being a read of its own: a directory's owner
+write bit, which a removal's chmod sets (``removal.make_parent_writable``), is compared through
+the view alone."""
+
+
+def _without_write_bit(status: object) -> object:
+    """A status answer (``_entry``) of a directory without its owner write bit."""
+    match status:
+        case (stat.S_IFDIR, int(bits)):
+            return (stat.S_IFDIR, bits & ~stat.S_IWUSR)
+        case _:
+            return status
+
 
 def _compared(predicted: _Answers, disk: _Answers) -> list[str]:
     """Each answer of the prediction that differs from the disk's, named by its check and path:
-    for the parent's or a child's backend, only the reads it makes; for a probe of a directory,
-    only where both sides make it."""
+    for the parent's or a child's backend, only the reads it makes, a directory's status without
+    the bit no import lookup reads (``_BACKEND_STATUS``); for a probe of a directory, only where
+    both sides make it."""
     mismatches = list[str]()
     for check, shown in dict.fromkeys((*predicted, *disk)):
         source, _, read = check.partition(".")
-        if source in ("parent", "child") and read in _ONLY_VIEW:
+        backend = source in ("parent", "child")
+        if backend and read in _ONLY_VIEW:
             continue
         expected = disk.get((check, shown), _ABSENT)
         got = predicted.get((check, shown), _ABSENT)
         if check in _PROBES and _ABSENT in (expected, got):
             continue
+        if backend and read in _BACKEND_STATUS:
+            expected, got = _without_write_bit(expected), _without_write_bit(got)
         if got != expected:
             mismatches.append(f"{check} {shown}: predicted {got!r}, disk {expected!r}")
     return mismatches
@@ -1007,8 +1145,8 @@ def _helper_shrunk(
 
 
 def _helper_differential(tmp_path: pathlib.Path, seed: int, checks: _Checks) -> None:
-    """Fail with each mismatch of the case of ``seed``, and the shortest sequence of its steps
-    that keeps the first with that sequence's own mismatches."""
+    """Fail with each mismatch of the case of ``seed``, and the case its shrink keeps
+    (``_helper_shrunk``), with that case's own mismatches."""
     case = _case(seed)
     mismatches = _helper_mismatches(tmp_path / "case", case, checks)
     if mismatches:
@@ -1016,7 +1154,7 @@ def _helper_differential(tmp_path: pathlib.Path, seed: int, checks: _Checks) -> 
         pytest.fail(
             f"{len(mismatches)} answers differ from the disk:\n"
             + "\n".join(mismatches[:40])
-            + f"\n\nshortest sequence keeping the first:\n{_described(shrunk)}\n"
+            + f"\n\nshrunk, keeping the first:\n{_described(shrunk)}\n"
             + f"its {len(kept)} answers that differ:\n"
             + "\n".join(kept[:40])
             + f"\n\nwhole case:\n{_described(case)}"
@@ -1140,7 +1278,8 @@ def _disk_listings(
 def _described(case: _Case) -> str:
     lines = [f"seed {case.seed}", "layout:"]
     lines.extend(
-        f"  {entry.relpath} ({entry.kind}{f' -> {entry.data}' if entry.kind == 'link' else ''})"
+        f"  {entry.relpath} ({entry.kind}{f' -> {entry.data}' if entry.kind == 'link' else ''}"
+        + f"{'' if entry.mode is None else f', mode {entry.mode:o}'})"
         for entry in case.layout
     )
     lines.append("contents:")
@@ -1175,9 +1314,9 @@ def test_a_prediction_reads_removes_and_lists_the_workspace_as_the_run_leaves_it
     tmp_path: pathlib.Path, seed: int
 ) -> None:
     """Every answer of a prediction after the case's restores and removals equals the disk's
-    after the run made them: what each step meets, the view's reads, the removal model, the
-    ownership check, the lock listing and both import backends, for every path the case
-    touched."""
+    after the run made them: what each step meets, the view's reads (a directory's hash among
+    them), the removal model, the ownership check, the lock listing and both import backends,
+    for every path the case touched."""
     _helper_differential(tmp_path, seed, _READS)
 
 
@@ -1202,8 +1341,9 @@ def test_a_prediction_lists_walks_and_finds_read_only_mounts_as_the_run_leaves_t
 def test_overlay_differential_fixed_seeds_cover_every_step_kind() -> None:
     """The fixed seeds are seeds of the full grid and exercise, between them, each checkout
     order, each kind of restore, removals and restores below and above each other, a user's
-    links into and out of the outputs and a stages directory inside a restore. A set
-    ``PIVOT_DIFFERENTIAL_SEEDS`` names seeds of the full grid."""
+    links into and out of the outputs, a stages directory inside a restore, and a user's
+    directory and file with a mode of its own. A set ``PIVOT_DIFFERENTIAL_SEEDS`` names seeds of
+    the full grid."""
     outside = helpers.seeded_range_outside(_FULL)
     assert outside is None, outside
     assert all(seed in _FULL for seed in _FIXED)

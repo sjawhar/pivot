@@ -2,7 +2,11 @@
 writes ran (`Overlay`), read through a `Backend`: in the parent, a prediction's view of those
 writes (`view_finder.ViewBackend`); in a child, the records the parent gives it of each path they
 change (`restored_records.RecordsBackend`). In a child each finder keeps its own spec and loader,
-and every file loader reads a file the writes change as they leave it (`Overlay.install`).
+but zipimport's, whose archive the overlay reads through the backend, as for every other read
+of the disk, so its modules load and read their members from those bytes
+(`restored_archive.Loader`); every file loader reads a file the writes change as they leave it
+(`Overlay.install`), and a module whose loader reads its file elsewhere is one the child cannot
+model (`Overlay.unmodelled`).
 Pivot's hidden-dependency probe (`executor.admission`) and the interpreter that confirms a
 worker's imports (`import_origin.report_worker_origins`) both run it.
 
@@ -14,8 +18,7 @@ reader (`restored_archive`), loaded the same way, it is given."""
 import errno
 import sys
 
-# Read as a static condition by the type checkers; at run time this module imports only `errno`
-# and `sys`.
+# Read as a static condition by the type checkers.
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     import importlib.abc
@@ -24,7 +27,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
     from typing import Any, Protocol
 
-    from pivot import path_walk, restored_archive
+    from pivot import path_walk
 
     type Loaders = tuple[tuple[str, Callable[[str, str], importlib.abc.Loader]], ...]
 
@@ -55,8 +58,10 @@ if TYPE_CHECKING:
         """The component facts and bytes the lookup reads: each path's entry as `lstat` gives
         it, with whether it is removed and whether the writes decided it; a symlink's target;
         search permission; a directory's names; the digest of the object a restore leaves at
-        a file (None for a file it leaves to the disk); a file's bytes; and the private copy a
-        restored extension module is created from (None where none is made)."""
+        a file (None for a file it leaves to the disk); a file's bytes; the private copy a
+        restored extension module is created from (None where none is made); and, for a
+        child's loaders, a file's stats a cached bytecode file is checked against and an
+        extension module created from its file."""
 
         def entry(self, path: str) -> tuple[int | None, bool, bool]: ...
         def link(self, path: str) -> str: ...
@@ -65,17 +70,22 @@ if TYPE_CHECKING:
         def digest(self, path: str) -> str | None: ...
         def read_bytes(self, path: str) -> bytes: ...
         def extension(self, path: str) -> str | None: ...
+        def path_stats(self, path: str) -> dict[str, float]: ...
+        def create_dynamic(self, spec: importlib.machinery.ModuleSpec) -> types.ModuleType: ...
 
     class Archives(Protocol):
-        """zipimport's reads of an archive's bytes (`restored_archive`)."""
+        """zipimport's reads of an archive's bytes (`restored_archive`): its directory, and a
+        module's spec from it."""
 
-        def spec(
-            self, data: bytes, archive: str, inside: str, name: str
+        def table(self, data: bytes) -> dict[str, dict[str, int]] | None: ...
+        def spec_from_table(
+            self,
+            data: bytes,
+            members: dict[str, dict[str, int]],
+            archive: str,
+            inside: str,
+            name: str,
         ) -> importlib.machinery.ModuleSpec | None: ...
-        def directory(
-            self, data: bytes, archive: str
-        ) -> tuple[tuple[str, restored_archive.TocEntry], ...]: ...
-        def member(self, data: bytes, toc_entry: restored_archive.TocEntry) -> bytes: ...
 
 
 PLATFORM_LIMIT_PREFIX = "Pivot prediction platform limit:"
@@ -94,6 +104,18 @@ _IMPORT_LOADS = (
     _external.SourceLoader.get_code.__code__,
     _external.SourcelessFileLoader.get_code.__code__,
 )
+# The `get_code` of each of the import system's own file loaders: those of a source or bytecode
+# file read through `get_data`, an extension module's makes none (`create_module` creates it).
+_OWN_GET_CODE: tuple[object, ...] = (
+    _external.SourceLoader.__dict__["get_code"],
+    _external.SourcelessFileLoader.__dict__["get_code"],
+    _external.ExtensionFileLoader.__dict__["get_code"],
+)
+# A class's MRO and namespace read through `type`'s own descriptors, so no metaclass code runs.
+_class_mro = vars(type)["__mro__"].__get__
+_class_namespace = vars(type)["__dict__"].__get__
+_class_qualname = vars(type)["__qualname__"].__get__
+_MISSING = object()
 # The standard library's own pkgutil; a program's module of that name shadows it for the run too.
 _STDLIB: object = vars(sys).get("_stdlib_dir")
 _STDLIB_PKGUTIL = _external._path_join(_STDLIB, "pkgutil.py") if isinstance(_STDLIB, str) else None
@@ -168,12 +190,6 @@ def _error(error: BaseException) -> "tuple[str, str, int | None]":
     return "error", type(error).__name__, getattr(error, "errno", None)
 
 
-def _table(files: "Mapping[str, Sequence[object]]") -> "tuple[tuple[str, tuple[object, ...]], ...]":
-    """zipimport's table of an archive's members, each entry without the path it joins to the
-    archive's name, which only that name decides."""
-    return tuple(sorted((name, tuple(entry)[1:]) for name, entry in files.items()))
-
-
 class _Asked:
     """The answers of the facts of one kind an ask records (`Overlay.fact`)."""
 
@@ -193,7 +209,10 @@ class Overlay:
     receives each fact the lookup reads. `importer` gives the finder of a search path entry; the
     interpreter's own (`PathFinder._path_importer_cache`) where none is given, as a child's
     imports ask it. `asked` is told each finder, path hook and loader the lookup asks or makes
-    as it is, whose reads it does not record (`_as_it_is`)."""
+    as it is, whose reads it does not record (`_as_it_is`). Once installed, `unmodelled` holds
+    each module an import located through a loader that reads its file elsewhere than through
+    Python's own file loaders, with why, in the order noted (`_check_loader`); `noted` is told
+    why as each is noted, before a loader whose class shows it reads anything."""
 
     def __init__(
         self,
@@ -204,6 +223,7 @@ class Overlay:
         observe: "Callable[[str, str, object], None] | None" = None,
         importer: "Callable[[str], Any] | None" = None,
         asked: "Callable[[str, object, str, object], None] | None" = None,
+        noted: "Callable[[str], None] | None" = None,
     ) -> None:
         self.backend: Backend = backend
         self.observe: Callable[[str, str, object], None] | None = observe
@@ -214,11 +234,24 @@ class Overlay:
         )
         self._asked: Callable[[str, object, str, object], None] | None = asked
         self._tool: int | None = None
-        self._owns_tool: bool = False
         self._started: Callable[..., None] | None = None
         self._local: list[tuple[Any, int]] = []
         self._loading: tuple[Callable[..., Any], Callable[..., Any]] | None = None
         self._patches: list[tuple[Any, str, Any]] = []
+        self.unmodelled: list[tuple[str, str]] = []
+        self._noted: Callable[[str], None] | None = noted
+        # The overlay's own `get_data` and `path_stats` while installed, and what each loader
+        # class's reads give, by class (`_class_reads`).
+        self._reads: tuple[object, object] | None = None
+        self._bypassed: dict[type, tuple[str | None, bool]] = {}
+        # Each loader whose loads are watched, by id, with its module and why it is noted where
+        # a load reads no file through Python's own `get_code`; and whether each load running
+        # now did (`_watch`).
+        self._watched: dict[int, tuple[object, str, str]] = {}
+        self._reading: dict[int, list[bool]] = {}
+        # Each archive's bytes and zipimport's directory of them, by path, read once for the
+        # lookups this overlay makes (`_archive`).
+        self._archive_data: dict[str, tuple[bytes, dict[str, dict[str, int]] | None]] = {}
 
     def __bool__(self) -> bool:
         return bool(self.backend) or self.observe is not None
@@ -237,12 +270,6 @@ class Overlay:
         """`path` against the working directory, as an import names a relative search path
         entry."""
         return path if path.startswith("/") else self._walk.join(_external._os.getcwd(), path)
-
-    def _member_key(self, archive: str, toc_entry: "Sequence[object]") -> str:
-        """The key of zipimport's read of a member at table entry `toc_entry` of `archive`: the
-        archive's absolute path, then the entry's numbers, without the path it joins to the
-        archive's name."""
-        return ":".join((self._absolute(str(archive)), *(str(number) for number in toc_entry[1:])))
 
     def _read(self, op: str, path: str, read: "Callable[[str], Any]") -> "Any":
         try:
@@ -301,10 +328,6 @@ class Overlay:
                 self._read("listing", key, self.backend.listdir)
             case "bytes":
                 self.read_bytes(key)
-            case "archive-directory":
-                self._archive_directory(key)
-            case "archive-member":
-                self._archive_member(key)
             case _:
                 raise ValueError("not an import fact: " + op)
 
@@ -377,115 +400,190 @@ class Overlay:
         `loader` of its table (`package`: the directory of the package whose `__init__` it is).
         Where the run's earlier writes restore that file, the restored object's digest is the
         answer of its bytes, which a child's loader reads as those writes leave them
-        (`install`)."""
+        (`install`), where the loader reads through Python's own file loaders
+        (`_check_loader`)."""
         _mode, reached = self._status(file)
         self._digest(reached)
         self._as_it_is("loader", loader, name)
+        made: object = loader(name, file)
+        if self._reads is not None:
+            self._check_loader(name, made)
         return _external.spec_from_file_location(
             name,
             file,
-            loader=loader(name, file),
+            loader=made,
             submodule_search_locations=None if package is None else [package],
         )
 
-    def _archive(self, entry: str, name: str) -> "importlib.machinery.ModuleSpec | None":
+    def _check_loader(self, name: str, made: object) -> None:
+        """Note module `name` as unmodelled where its loader `made` reads its file elsewhere than
+        through Python's own file loaders, whose reads the installed overlay serves: such a read
+        takes the file as the disk stands, whatever the run's earlier writes leave there. A class
+        that takes `get_data` or `path_stats` from elsewhere is noted at once; one whose
+        `get_code` is its own has each load watched (`_watch`). The run's interpreters note the
+        same modules, as neither reads the bytes."""
+        loader = type(made)
+        if loader not in self._bypassed:
+            self._bypassed[loader] = self._class_reads(loader)
+        read, watched = self._bypassed[loader]
+        if read is None and not watched:
+            return
+        qualname = _class_qualname(loader)
+        owner = _class_namespace(loader).get("__module__")
+        named = f"module '{name}' loads through " + (
+            f"{owner}.{qualname}" if isinstance(owner, str) else qualname
+        )
+        if read is not None:
+            self._note(
+                name,
+                f"{named}, whose {read} is not the one of Python's own file loaders, so Pivot "
+                + "cannot measure what this loader reads (Pivot reads get_data and path_stats "
+                + "from the loader's class, not its calls: an override that calls super() counts "
+                + "too)",
+            )
+            return
+        self._watch(
+            made,
+            name,
+            f"{named}, whose get_code did not read the module's file through Python's own file "
+            + "loaders, so Pivot cannot measure what this loader reads",
+        )
+
+    def _note(self, name: str, why: str) -> None:
+        self.unmodelled.append((name, why))
+        self._seen("unmodelled", "loader", True)
+        if self._noted is not None:
+            self._noted(why)
+
+    def _class_reads(self, loader: type) -> "tuple[str | None, bool]":
+        """The first of `get_data` and `path_stats` that the class `loader` resolves to another
+        function than the installed overlay's `get_data` (`FileLoader`'s) or its `path_stats`
+        (`SourceFileLoader`'s) or none, None where it resolves both so; and whether it resolves
+        `get_code` to another than one of Python's own file loaders, whose loads are watched."""
+        assert self._reads is not None
+        read_data, stats = self._reads
+        found = {"get_data": _MISSING, "path_stats": _MISSING, "get_code": _MISSING}
+        for owner in _class_mro(loader):
+            namespace = _class_namespace(owner)
+            for read, value in found.items():
+                if value is _MISSING:
+                    found[read] = namespace.get(read, _MISSING)
+        watched = not any(found["get_code"] is own for own in _OWN_GET_CODE)
+        if found["get_data"] is not read_data:
+            return "get_data", watched
+        if found["path_stats"] is not stats and found["path_stats"] is not _MISSING:
+            return "path_stats", watched
+        return None, watched
+
+    def _watch(self, made: object, name: str, why: str) -> None:
+        """Watch each load of module `name` by its loader `made`: one in which no `get_code` of
+        Python's own file loaders reads a file through the overlay's `get_data` (`_data`) notes
+        the module, with `why`, whatever the load returned or raised, so the run's and a
+        prediction's interpreters note it alike, whatever bytes the disk holds."""
+        if not self._watched:
+            held: Callable[[Any], Any] = vars(_bootstrap)["_load_unlocked"]
+            overlay = self
+
+            def load_unlocked(spec: "Any") -> "Any":
+                watched = overlay._watched.get(id(spec.loader))
+                if watched is None or watched[0] is not spec.loader:
+                    return held(spec)
+                read = overlay._reading[id(spec.loader)] = [False]
+                try:
+                    return held(spec)
+                finally:
+                    overlay._reading.pop(id(spec.loader), None)
+                    if not read[0]:
+                        overlay._note(watched[1], watched[2])
+
+            self._patches.append((_bootstrap, "_load_unlocked", held))
+            vars(_bootstrap)["_load_unlocked"] = load_unlocked
+        self._watched[id(made)] = (made, name, why)
+
+    def _archive(self, entry: str) -> "tuple[str, str, bytes, dict[str, dict[str, int]]] | None":
+        """The archive zipimport's path hook takes for search path entry `entry`, as the run's
+        earlier writes leave it: the first path at or above `entry` that stands, where that is a
+        file whose directory zipimport reads; with the path below it `entry` names, its bytes and
+        its directory, each archive read once for the lookups this overlay makes. None where the
+        hook refuses the entry."""
         candidate = self._absolute(entry)
         inside: list[str] = []
         while True:
-            if self.is_file(candidate):
-                try:
-                    data = self.read_bytes(candidate)
-                except OSError:
+            try:
+                mode = self._status(candidate)[0]
+                break
+            except (OSError, ValueError):
+                parent = self._walk.parent(candidate)
+                if parent == candidate:
                     return None
-                return self._archives.spec(data, candidate, "/".join(reversed(inside)), name)
-            parent = self._walk.parent(candidate)
-            if parent == candidate:
+                inside.append(candidate.rpartition("/")[2])
+                candidate = parent
+        if mode & self._walk.S_IFMT != self._walk.S_IFREG:
+            return None
+        read = self._archive_data.get(candidate)
+        if read is None:
+            try:
+                data = self.read_bytes(candidate)
+            except OSError:
                 return None
-            inside.append(candidate.rpartition("/")[2])
-            candidate = parent
-
-    def _archive_directory(self, archive: str) -> None:
-        """Read the table zipimport lists of the archive at the absolute path `archive`, as it
-        lists none of one it cannot open, recording it."""
-        try:
-            data = self.read_bytes(archive)
-        except OSError:
-            table: object = ()
-        else:
-            table = _table(dict(self._archives.directory(data, archive)))
-        self._seen("archive-directory", archive, table)
-
-    def _archive_member(self, key: str) -> None:
-        """Read the member bytes zipimport reads at `key` (`_member_key`), recording them."""
-        archive, *numbers = key.rsplit(":", 7)
-        compress, data_size, size, offset, time, date, crc = (int(number) for number in numbers)
-        try:
-            answer: object = self._archives.member(
-                self.read_bytes(archive),
-                (archive, compress, data_size, size, offset, time, date, crc),
-            )
-        except Exception as error:  # noqa: BLE001 - zipimport's own failure is the answer
-            answer = _error(error)
-        self._seen("archive-member", key, answer)
+            read = self._archive_data[candidate] = (data, self._archives.table(data))
+        data, members = read
+        if members is None:
+            return None
+        return candidate, "/".join(reversed(inside)), data, members
 
     def entry_spec(
         self, entry: str, name: str, finder: "Any", target: object = None
     ) -> "importlib.machinery.ModuleSpec | None":
         """What the finder `finder` of search path entry `entry` answers for module `name` once
-        the run's earlier writes ran: Python's own filesystem finder and zipimport's read
-        through the backend, every other finder asked as it is; for an entry no hook takes on the
-        disk (`finder` None), the finder the run's new worker makes (`_hooked_spec`)."""
-        if finder is None:
+        the run's earlier writes ran: Python's own filesystem finder of a directory those writes
+        leave reads it through the backend, every other finder but zipimport's is asked as it
+        is; for zipimport's, a filesystem finder of a path that is no directory once they ran,
+        or an entry no hook takes on the disk (`finder` None), the finder the run's new worker
+        makes answers (`_hooked_spec`)."""
+        if finder is None or is_zipimporter(finder):
             return self._hooked_spec(entry, name, target)
-        if is_zipimporter(finder):
-            # Whether the writes touch the archive, and the members `find_spec` reads, are no fact
-            # this lookup records.
-            self._as_it_is("zipimporter", finder, name)
-            archive = self._absolute(finder.archive)
-            found = self.resolution(archive)
-            if not found.reached or found.touched or self.backend.digest(found.path) is not None:
-                return self._hooked_spec(entry, name, target)
-            if self.observe is not None:
-                try:
-                    files = finder._get_files()
-                except Exception as error:
-                    self._seen("archive-directory", archive, _error(error))
-                    raise
-                self._seen("archive-directory", archive, _table(files))
-            return finder.find_spec(name, target)
         loaders = filesystem_loaders(finder)
         if loaders is None:
             self._as_it_is("path entry finder", finder, name)
             return finder.find_spec(name, target)
         if not self.is_dir(finder.path):
-            return self._archive(entry, name)
+            return self._hooked_spec(entry, name, target)
         return self._directory_spec(finder.path, name, loaders)
 
     def _hooked_spec(
         self, entry: str, name: str, target: object
     ) -> "importlib.machinery.ModuleSpec | None":
         """What the finder a new worker's path hooks make for `entry`, as the run's earlier writes
-        leave it, answers: zipimport's for a file at or above it, read through the backend;
-        else the first hook in `sys.path_hooks` that takes it, `FileFinder.path_hook`'s with its
-        own loader table through the backend, any other asked as it is."""
+        leave it, answers: the first hook in `sys.path_hooks` that takes it, as the import system
+        asks them; zipimport's where a file stands at or above it (`_archive`) and
+        `FileFinder.path_hook`'s where it is a directory, each read through the backend, any
+        other asked as it is."""
         directory = self._absolute(entry)
-        if not self.is_dir(directory):
-            return self._archive(entry, name)
         for hook in tuple(sys.path_hooks):
+            if hook is _zipimport.zipimporter:
+                archive = self._archive(entry)
+                if archive is None:
+                    continue
+                path, inside, data, members = archive
+                return self._archives.spec_from_table(data, members, path, inside, name)
             loaders = path_hook_loaders(hook)
             if loaders is not None:
+                if not self.is_dir(directory):
+                    continue
                 return self._directory_spec(directory, name, loaders)
-            if hook is _zipimport.zipimporter:
-                continue
             self._as_it_is("path hook", hook, name)
             try:
                 finder: Any = hook(entry)
             except ImportError:
                 continue
-            if is_zipimporter(finder) or filesystem_loaders(finder) is None:
+            loaders = filesystem_loaders(finder)
+            if is_zipimporter(finder) or loaders is None:
                 self._as_it_is("path entry finder", finder, name)
                 return finder.find_spec(name, target)
-            return self.entry_spec(entry, name, finder, target)
+            # A filesystem finder of a path that is no directory finds nothing, as
+            # `_directory_spec` answers for it.
+            return self._directory_spec(finder.path, name, loaders)
         return None
 
     def _directory_spec(
@@ -648,7 +746,12 @@ class Overlay:
         with its facts recorded; any other as the disk stands, its bytes recorded where an
         import's own load of a module's source or bytecode (`caller`) reads them. A read a
         module's code makes through it (`pkgutil.get_data`) of a file the writes leave alone is
-        that code's, like every other file read of it, and no import fact."""
+        that code's, like every other file read of it, and no import fact. Such a load marks the
+        watched load of `loader` running now as one that read its file through it (`_watch`)."""
+        if self._reading and caller in _IMPORT_LOADS:
+            reading = self._reading.get(id(loader))
+            if reading is not None:
+                reading[0] = True
         if self._changed(path):
             return self.read_bytes(_external._os.fspath(path))
         if self.observe is None or caller not in _IMPORT_LOADS or not isinstance(path, str):
@@ -680,7 +783,7 @@ class Overlay:
                 )
         made = _bootstrap.ModuleSpec(spec.name, spec.loader, origin=location)
         try:
-            module = _imp.create_dynamic(made)
+            module = self.backend.create_dynamic(made)
         except ImportError as error:
             if not private or not _extension_location_error(error):
                 raise
@@ -709,18 +812,16 @@ class Overlay:
         search path entry's finder through it (`entry_spec`), setuptools' editable finders look
         their tables up through it (`editable_spec`), and every file loader reads a file the run's
         earlier writes change as they leave it (`_data`), takes no cached bytecode of it, and
-        creates an extension module there from the object they leave (`_extension`); each finder
-        keeps its own spec and loader. Undone by `close`."""
+        creates an extension module there from the object they leave (`_extension`). Each finder
+        keeps its own spec and loader, but zipimport's, whose archives are read through the
+        backend (`_archive`); a module whose loader reads its file elsewhere is noted
+        (`_check_loader`). Undone by `close`."""
         overlay = self
         importer = self._importer
         file_loader: Any = _external.FileLoader
         source_loader: Any = _external.SourceFileLoader
         extension_loader: Any = _external.ExtensionFileLoader
         get_data: Callable[[object, object], bytes] = file_loader.__dict__["get_data"]
-        path_stats: Callable[[object, object], object] = source_loader.__dict__["path_stats"]
-        create_module: Callable[[object, object], object] = extension_loader.__dict__[
-            "create_module"
-        ]
 
         def entry_finder(entry: str) -> object:
             finder = importer(entry)
@@ -732,16 +833,18 @@ class Overlay:
             return overlay._data(get_data, loader, path, sys._getframe(1).f_code)  # pyright: ignore[reportPrivateUsage] - the caller's code decides what the read is
 
         def stats(loader: object, path: object) -> object:
+            del loader
             if overlay._changed(path):
                 raise OSError(
                     errno.ESTALE, "the run's writes change this file: no bytecode is cached", path
                 )
-            return path_stats(loader, path)
+            return overlay.backend.path_stats(_external._os.fspath(path))
 
         def created(loader: object, spec: "importlib.machinery.ModuleSpec") -> object:
+            del loader
             if overlay._changed(spec.origin):
                 return overlay._extension(spec)
-            return create_module(loader, spec)
+            return overlay.backend.create_dynamic(spec)
 
         try:
             self._patches.append(
@@ -762,6 +865,7 @@ class Overlay:
                 held: object = owner.__dict__[name]
                 self._patches.append((owner, name, held))
                 setattr(owner, name, replacement)
+            self._reads = (read_data, stats)
             self._install_observer(tool, started)
         except BaseException:
             # This module imports only `sys` and `errno` (see its docstring), so no contextlib.
@@ -800,9 +904,10 @@ class Overlay:
 
     def _install_observer(self, tool: int | None, started: "Callable[..., None] | None") -> None:
         self._patch_pkgutil()
-        if self.observe is None and tool is None:
-            # Observing nothing takes no monitoring tool, so a prediction holds no more than its
-            # run; until pkgutil loads, its import alone is wrapped to patch its path extension.
+        if tool is None:
+            # With no monitoring tool given, the overlay takes none, so a prediction holds no
+            # more than its run; until pkgutil loads, its import alone is wrapped to patch its
+            # path extension.
             if "pkgutil" in sys.modules:
                 return
             find_and_load = _bootstrap._find_and_load_unlocked
@@ -817,12 +922,6 @@ class Overlay:
             vars(_bootstrap)["_find_and_load_unlocked"] = loaded
             return
         monitoring = sys.monitoring
-        if tool is None:
-            tool = next((i for i in range(6) if monitoring.get_tool(i) is None), None)
-            if tool is None:
-                raise RuntimeError("every sys.monitoring tool id is in use")
-            monitoring.use_tool_id(tool, "pivot import reads")
-            self._owns_tool = True
         self._tool = tool
         self._started = started
         monitoring.register_callback(tool, monitoring.events.PY_RETURN, self._dispatch)
@@ -832,48 +931,14 @@ class Overlay:
             self._add_local(
                 _bootstrap._find_and_load_unlocked.__code__, monitoring.events.PY_RETURN
             )
-        if self.observe is not None:
-            monitoring.register_callback(tool, monitoring.events.PY_UNWIND, self._unwound)
-            monitoring.set_events(tool, monitoring.get_events(tool) | monitoring.events.PY_UNWIND)
-            for code in (_zipimport.zipimporter._get_files.__code__, _zipimport._get_data.__code__):
-                self._add_local(code, monitoring.events.PY_RETURN)
 
     def _dispatch(self, code: "Any", offset: int, *value: object) -> None:
         frame = sys._getframe(1)  # pyright: ignore[reportPrivateUsage] - monitoring callback's executing frame
         if value:
-            self._returned(code, frame, value[0])
+            if frame.f_locals.get("name") == "pkgutil":
+                self._patch_pkgutil()
         elif self._started is not None:
             self._started(code, offset, frame)
-
-    def _returned(self, code: "Any", frame: "Any", value: object) -> None:
-        if code is _zipimport.zipimporter._get_files.__code__:
-            files: Any = value
-            self._seen(
-                "archive-directory", self._absolute(frame.f_locals["self"].archive), _table(files)
-            )
-        elif code is _zipimport._get_data.__code__:
-            locals_ = frame.f_locals
-            self._seen(
-                "archive-member", self._member_key(locals_["archive"], locals_["toc_entry"]), value
-            )
-        elif frame.f_locals.get("name") == "pkgutil":
-            self._patch_pkgutil()
-
-    def _unwound(self, code: "Any", _offset: int, error: BaseException) -> None:
-        frame = sys._getframe(1)  # pyright: ignore[reportPrivateUsage] - monitoring callback's executing frame
-        if code is _zipimport._get_data.__code__:
-            locals_ = frame.f_locals
-            self._seen(
-                "archive-member",
-                self._member_key(locals_["archive"], locals_["toc_entry"]),
-                _error(error),
-            )
-        elif code is _zipimport.zipimporter._get_files.__code__:
-            self._seen(
-                "archive-directory",
-                self._absolute(frame.f_locals["self"].archive),
-                _error(error),
-            )
 
     def close(self) -> None:
         tool, self._tool = self._tool, None
@@ -887,14 +952,7 @@ class Overlay:
                     monitoring.register_callback(tool, monitoring.events.PY_RETURN, None)
                     if self._started is not None:
                         monitoring.register_callback(tool, monitoring.events.PY_START, None)
-                    if self.observe is not None:
-                        unwinding = monitoring.events.PY_UNWIND
-                        monitoring.set_events(tool, monitoring.get_events(tool) & ~unwinding)
-                        monitoring.register_callback(tool, unwinding, None)
                 finally:
-                    if self._owns_tool:
-                        monitoring.free_tool_id(tool)
-                    self._owns_tool = False
                     self._started = None
                     self._local.clear()
         finally:
@@ -903,6 +961,10 @@ class Overlay:
             for owner, name, previous in reversed(self._patches):
                 setattr(owner, name, previous)
             self._patches.clear()
+            self._reads = None
+            self._bypassed.clear()
+            self._watched.clear()
+            self._reading.clear()
 
 
 class _EntryFinder:

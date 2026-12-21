@@ -414,7 +414,7 @@ def test_archive_lookup_adds_only_the_modules_zipimport_adds(
 
 @pytest.mark.parametrize("compression", [zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED])
 @pytest.mark.parametrize("prefix", [b"", b"executable-prefix\n"])
-def test_native_archive_observation_helpers_match_the_returned_table_and_member_bytes(
+def test_an_archives_table_and_member_reads_are_zipimports(
     tmp_path: pathlib.Path, compression: int, prefix: bytes
 ) -> None:
     data = prefix + _helper_archive(
@@ -423,36 +423,14 @@ def test_native_archive_observation_helpers_match_the_returned_table_and_member_
     archive = tmp_path / "observed.zip"
     archive.write_bytes(data)
     native = zipimport.zipimporter(str(archive))
-    files = cast("dict[str, restored_archive.TocEntry]", vars(type(native))["_get_files"](native))
-    expected = tuple(sorted(files.items()))
+    files = cast("dict[str, tuple[object, ...]]", vars(type(native))["_get_files"](native))
+    members = restored_archive.table(data)
+    found = restored_archive.spec(data, str(archive), "", "observed")
 
-    assert restored_archive.directory(data, str(archive)) == expected
-    for _name, toc in expected:
-        assert restored_archive.member(data, toc) == vars(zipimport)["_get_data"](str(archive), toc)
-
-
-@pytest.mark.parametrize("changed", ["same-offset", "moved-offset", "truncated"])
-def test_member_observation_replays_the_actual_older_table_entry(
-    tmp_path: pathlib.Path, changed: str
-) -> None:
-    archive = tmp_path / "observed.zip"
-    original = _helper_archive({"observed.py": (b"VALUE = 1\n", zipfile.ZIP_STORED)})
-    archive.write_bytes(original)
-    native = zipimport.zipimporter(str(archive))
-    toc = cast("dict[str, restored_archive.TocEntry]", vars(type(native))["_get_files"](native))[
-        "observed.py"
-    ]
-    replacement = _helper_archive({"observed.py": (b"VALUE = 2\n", zipfile.ZIP_STORED)})
-    if changed == "moved-offset":
-        replacement = b"prefix\n" + replacement
-    elif changed == "truncated":
-        replacement = b"short"
-    archive.write_bytes(replacement)
-    try:
-        expected = vars(zipimport)["_get_data"](str(archive), toc)
-    except Exception as error:
-        with pytest.raises(type(error)) as caught:
-            restored_archive.member(replacement, toc)
-        assert getattr(caught.value, "errno", None) == getattr(error, "errno", None)
-    else:
-        assert restored_archive.member(replacement, toc) == expected == b"VALUE = 2\n"
+    assert members is not None
+    assert {name: tuple(member.values()) for name, member in members.items()} == {
+        name: entry[1:] for name, entry in files.items()
+    }
+    assert found is not None and isinstance(found.loader, restored_archive.Loader)
+    for name in files:
+        assert found.loader.get_data(f"{archive}/{name}") == native.get_data(name)

@@ -604,7 +604,7 @@ def test_verify_allow_missing_uses_pvt_hash_for_nested_dep(
     assert run_result.exit_code == 0, f"Run failed: {run_result.output}"
 
     # Track the directory with a compact record and committed member listing.
-    hashed = cache.hash_directory(data_dir, view=workspace.DISK)
+    hashed = cache.hash_directory(data_dir, view=workspace.DISK, published=None)
     record = hashed["record"]
     pvt_path = data_dir.parent / "raw.pvt"
     pvt_data = track.PvtData(

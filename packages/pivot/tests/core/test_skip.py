@@ -1556,7 +1556,7 @@ def test_decide_reads_the_remote_row_only_when_no_local_row_is_filed(
         file_row(
             db,
             run_history.local_run_cache_key(key),
-            workspace.hash_artifact(_OUT_REF, db, view=workspace_mod.DISK),
+            workspace.hash_artifact(_OUT_REF, db, view=workspace_mod.DISK, published=None),
         )
         observer = decision_inputs.Observer(
             workspace,
@@ -1688,7 +1688,7 @@ def test_decide_declines_an_owner_bit_change_of_a_dependency(
     path.write_text("produced")
     path.chmod(0o644)
     with state.StateDB(tmp_path / ".pivot") as db:
-        hashed = workspace.hash_artifact(dep, db, view=workspace_mod.DISK)
+        hashed = workspace.hash_artifact(dep, db, view=workspace_mod.DISK, published=None)
         locked = _helper_last_lock(dep_hashes={dep.identity: hashed})
         locked["output_hashes"] = {}
         path.chmod(mode)

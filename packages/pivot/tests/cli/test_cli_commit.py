@@ -1306,7 +1306,9 @@ def _helper_inputs_key(
     input's name with the hash and executable bit of the bytes on disk there, and its one output,
     under the stage's name, restorable from the run cache unless ``cached`` is false."""
     function = stage.rpartition("/")[2]
-    raw = cache.hash_file_record(root / "data" / "raw" / f"{function}.txt", view=workspace.DISK)
+    raw = cache.hash_file_record(
+        root / "data" / "raw" / f"{function}.txt", view=workspace.DISK, published=None
+    )
     record = {
         "code_manifest": pipeline.ensure_fingerprint(stage),
         "deps": [[f"{function}.txt", None, raw["hash"], raw["isexec"]]],

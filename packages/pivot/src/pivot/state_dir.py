@@ -21,7 +21,7 @@ from pivot import config_files, exceptions, project, read_warnings
 
 if typing.TYPE_CHECKING:
     from pivot.storage.lock import DirectoryRecord
-    from pivot.storage.restore_record import Restored, RestoredAt
+    from pivot.storage.restore_record import RestoredAt, Written
     from pivot.storage.state import StateDB
     from pivot.types import HashAndBit
 
@@ -645,12 +645,6 @@ class View(typing.Protocol):
         """Whether this user can write in and search ``directory`` (``writable``)."""
         ...
 
-    def skipped(self, directory: pathlib.Path) -> Callable[[str, bool], bool] | None:
-        """The member filter (``ignore.MemberFilter``) naming each entry under ``directory`` the
-        writes remove, by relpath, for a hash or a walk of it to leave out before reading it;
-        None where they remove none there."""
-        ...
-
     def resolve(self, path: pathlib.Path) -> pathlib.Path:
         """``os.path.realpath`` of ``path`` once the writes ran: an entry they remove, and all
         below it, is absent, and realpath goes on past it by name, as past any missing
@@ -682,9 +676,13 @@ class View(typing.Protocol):
         restored."""
         ...
 
-    def restored_in(self, directory: pathlib.Path) -> "tuple[tuple[str, Restored], ...]":
-        """Each entry a restore of the run's earlier writes leaves strictly inside ``directory``,
-        as ``(relpath, entry)`` pairs (empty where none); the disk answers empty."""
+    def writes_inside(self, directory: pathlib.Path) -> "Written":
+        """Each of the run's earlier writes that lands strictly inside ``directory``, by its
+        relpath there, in the run's order: the entry a restore writes there, or None where a
+        removal deletes what stands there and all below it, which a later restore below writes
+        again. A listing of the directory before them, a restore's or the disk's, gives what the
+        run then finds there once they apply to it in that order
+        (``storage.restore_record.written_listing``). The disk answers none."""
         ...
 
     def listdir(self, directory: pathlib.Path) -> list[str]:
@@ -696,13 +694,19 @@ class View(typing.Protocol):
         with its file type as ``lstat`` reads it: ``stat.S_IFDIR``, ``stat.S_IFLNK``,
         ``stat.S_IFREG``, or 0 for any other type or one the listing cannot read. Of a directory
         a restore writes, or one holding a path a restore writes: what that restore lists there,
-        then each later restore inside it, less each entry a later removal deletes; of one on
-        the disk, its entries less those the writes remove, then each a restore inside it
-        writes. A removal deletes all below it, and a restore below it comes after it and makes
-        each directory on its way again. The one listing every check takes (the removal model,
-        the ownership walk, the lock listing, a child's records), and the run's removal walk
-        lists in the same order (``storage.workspace.scandir_entries``). Raises the ``OSError``
+        then the writes inside it (``writes_inside``); of one on the disk, its entries, then the
+        writes inside it. The one listing every check takes (the removal model, the ownership
+        walk, the lock listing, a child's records, a directory's hash), and the run's removal walk
+        lists in the same order (``storage.dir_entries.scandir_entries``). Raises the ``OSError``
         the listing meets; the disk answers with one ``os.scandir`` of ``directory``."""
+        ...
+
+    def open_regular(self, path: pathlib.Path) -> int:
+        """A descriptor, open for reading, of the regular file a read of ``path`` reaches once
+        the writes ran (``storage.regular_file.open_regular_file``, each symlink followed): where
+        a restore of the writes leaves a file there (``restored``), of the cache object it checks
+        that file out of, as the cache holds it now; ``FileNotFoundError`` where the writes
+        remove what the read reaches; else the disk's own. The caller closes it."""
         ...
 
     def walk(
@@ -727,6 +731,14 @@ class View(typing.Protocol):
     def standing(self, path: pathlib.Path) -> bool:
         """Whether an entry stands at ``path`` on the disk itself and the writes leave it there:
         neither removed nor in the place of an entry a restore writes, so a read may open it."""
+        ...
+
+    def within(self, directory: pathlib.Path) -> "View":
+        """The view that reads what lies at or below ``directory``, through no symlink below it,
+        as this one does, with no lookup in the writes' record per entry: the disk itself
+        (``storage.workspace.DISK``) where ``directory``, as given and as this view resolves it,
+        meets nothing the writes leave on its way and holds no write at or below it; else this
+        view. A walk asks it once for each directory it enters. The disk answers itself."""
         ...
 
 
@@ -1188,20 +1200,13 @@ def make_state_dir(state_dir: pathlib.Path) -> pathlib.Path:
     return state_dir
 
 
-def on_read_only(view: View, path: pathlib.Path) -> bool:
-    """Whether ``path``, or the nearest directory above it that stands, where a write would make
-    it, lies on a filesystem mounted read-only here, as reads through ``view`` tell
-    (``View.read_only``)."""
-    return view.read_only(path)
-
-
 def entry_on_read_only(view: View, path: pathlib.Path) -> bool:
     """Whether a write that replaces or removes the entry at ``path`` (an unlink, a rename onto
     it, a new entry beside it) lands on a filesystem mounted read-only here, as reads through
     ``view`` tell: for a symlink, the directory that holds the link, never the link's target,
-    since such a write changes the directory alone; for any other entry, ``on_read_only``'s
+    since such a write changes the directory alone; for any other entry, ``View.read_only``'s
     answer."""
-    return on_read_only(view, path.parent if is_symlink(view, path) else path)
+    return view.read_only(path.parent if is_symlink(view, path) else path)
 
 
 def is_symlink(view: View, path: pathlib.Path) -> bool:
@@ -1224,7 +1229,7 @@ def creation_errno(directory: pathlib.Path, view: View) -> int | None:
     a nearest existing entry at or above it that is not a directory this user can write in and
     search (``EACCES``, ``View.writable``), the run's earlier writes counting where ``view`` is a
     prediction's: an entry they remove is not there, and a write bit they set counts."""
-    if on_read_only(view, directory):
+    if view.read_only(directory):
         return errno.EROFS
     for candidate in (directory, *directory.parents):
         if not view.lexists(candidate):

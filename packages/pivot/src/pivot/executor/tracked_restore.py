@@ -135,7 +135,7 @@ def restore_tracked(
     0.10.4. Once the restore wrote, the run's later lookups of modules and memo of disk reads
     read the disk again (``run_writes.noting``).
     """
-    if tolerate_missing and _occupied(path):
+    if tolerate_missing and _occupied(path, workspace.DISK):
         return Outcome.FAILED
     source = _source(
         path,
@@ -217,7 +217,7 @@ def check_tracked(  # noqa: PLR0913 - the path's record beside where and how it 
     Raises:
         CacheError: The refusal the restore raises (``cache.restore_problem``).
     """
-    if tolerate_failed and _occupied(path):
+    if tolerate_failed and _occupied(path, foreseen.workspace):
         return Check(Outcome.FAILED)
     cache_dir = cache_root / "files"
     source = _source(
@@ -320,20 +320,22 @@ def _failed(path: pathlib.Path, error: OSError, *, tolerate_failed: bool) -> Che
     return Check(Outcome.FAILED)
 
 
-def _occupied(path: pathlib.Path) -> bool:
+def _occupied(path: pathlib.Path, view: state_dir_mod.View) -> bool:
     """Whether the restore of missing tracked path ``path`` in leave-out mode fails before it
-    reads the cache, warning that it fails (``_warn_failed``): an entry stands at the path that
-    makes the pre-flight count it missing and that the restore does not replace
-    (``track.occupant``: a socket, a FIFO or a device, or a symlink to one). The restore never
-    replaces such an entry, which another program may be using, and never opens it; the run
-    leaves its readers out. Where nothing is at the path, or a symlink to nothing (a symlink
-    checkout whose cache object is gone leaves one), the restore goes on and replaces it. Where a
-    regular file or a directory landed after the pre-flight found the path missing, it goes on
-    too, and its own check at its swap meets that entry (``ownership.swap_refusal``). One
-    ``stat`` decides, and an ``OSError`` of it other than "no such file" fails the restore too;
-    an ``lstat`` only words the warning ("a symlink to ...")."""
+    reads the cache, warning that it fails (``_warn_failed``): an entry stands at the path, as
+    ``view`` reads it (the disk for the run's restore; for its plan, the workspace as the
+    restores before this one leave it), that makes the pre-flight count it missing and that the
+    restore does not replace (``track.occupant``: a socket, a FIFO or a device, or a symlink to
+    one). The restore never replaces such an entry, which another program may be using, and
+    never opens it; the run leaves its readers out. Where nothing is at the path, or a symlink to
+    nothing (a symlink checkout whose cache object is gone leaves one), the restore goes on and
+    replaces it. Where a regular file or a directory landed after the pre-flight found the path
+    missing, it goes on too, and its own check at its swap meets that entry
+    (``ownership.swap_refusal``). One ``stat`` decides, and an ``OSError`` of it other than "no
+    such file" fails the restore too; an ``lstat`` only words the warning ("a symlink to
+    ...")."""
     try:
-        occupant = track.occupant(path)
+        occupant = track.occupant(path, view=view)
     except OSError as e:
         _warn_failed(path, e)
         return True

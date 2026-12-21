@@ -303,10 +303,10 @@ def handle_pipeline(handle: compose.ArtifactHandle) -> compose.Pipeline:
 def is_user_module(name: str) -> bool:
     """Whether Pivot takes the module ``name`` for user code, whose source it fingerprints,
     rather than library code it records by name; found without importing it or its packages."""
-    return fingerprint._is_user_module_name(name, None)  # pyright: ignore[reportPrivateUsage] - the API is its public reader
+    return fingerprint._is_user_module_name(name, foresee=None)  # pyright: ignore[reportPrivateUsage] - the API is its public reader
 
 
 def find_module_spec(name: str) -> importlib.machinery.ModuleSpec | None:
     """The spec Pivot finds for the module ``name`` when it judges it, found through the import
     finders without running a package's initializer; None when no finder locates it."""
-    return fingerprint._module_spec_without_import(name, None)  # pyright: ignore[reportPrivateUsage] - the API is its public reader
+    return fingerprint._module_spec_without_import(name, foresee=None)  # pyright: ignore[reportPrivateUsage] - the API is its public reader

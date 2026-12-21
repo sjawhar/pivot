@@ -3102,7 +3102,7 @@ def _helper_plan_restore_fails(root: pathlib.Path) -> None:
     assert types.is_dir_hash(record)
     (entry,) = [
         entry
-        for entry in listing.read(None, record, files, view=workspace.DISK)["files"]
+        for entry in listing.read(None, record, files, view=workspace.DISK, published=None)["files"]
         if entry["relpath"] == "x.txt"
     ]
     cache.get_cache_path(files, entry["hash"]).chmod(0)

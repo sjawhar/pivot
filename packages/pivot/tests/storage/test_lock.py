@@ -638,7 +638,7 @@ def test_old_schema_lock_is_read_as_it_is_with_one_warning_naming_it(
         _id("p/stage", "o"): FileHash(hash="fedcba9876543210", isexec=None),
     }
     assert first["dep_hashes"] == {_id("p/a"): FileHash(hash="0123456789abcdef", isexec=None)}
-    assert listing.read(None, record, cache_dir, view=workspace.DISK) == members
+    assert listing.read(None, record, cache_dir, view=workspace.DISK, published=None) == members
     (warning,) = caplog.records
     assert str(stage_lock.path) in warning.getMessage()
     assert "was written by an older pivot; pivot reads it as it is" in warning.getMessage()
@@ -1180,10 +1180,13 @@ def test_lock_roundtrip_dir_record_with_identity_keys(tmp_path: Path) -> None:
     assert loaded is not None
     assert loaded["dep_hashes"][identity] == hashed["record"]
     assert (
-        listing.read(input_listing, hashed["record"], None, view=workspace.DISK)
+        listing.read(input_listing, hashed["record"], None, view=workspace.DISK, published=None)
         == hashed["listing"]
     )
-    assert listing.read(None, hashed["record"], files_dir, view=workspace.DISK) == hashed["listing"]
+    assert (
+        listing.read(None, hashed["record"], files_dir, view=workspace.DISK, published=None)
+        == hashed["listing"]
+    )
 
 
 def test_lock_writes_listings_for_directory_deps_and_outs_before_the_lock(tmp_path: Path) -> None:
@@ -1217,11 +1220,11 @@ def test_lock_writes_listings_for_directory_deps_and_outs_before_the_lock(tmp_pa
     assert loaded["dep_hashes"][dep_identity] == hashed["record"]
     assert loaded["output_hashes"][out_identity] == hashed["record"]
     assert (
-        listing.read(output_listing, hashed["record"], None, view=workspace.DISK)
+        listing.read(output_listing, hashed["record"], None, view=workspace.DISK, published=None)
         == hashed["listing"]
     )
     assert (
-        listing.read(input_listing, hashed["record"], None, view=workspace.DISK)
+        listing.read(input_listing, hashed["record"], None, view=workspace.DISK, published=None)
         == hashed["listing"]
     )
 
@@ -1285,7 +1288,7 @@ def test_written_lock_records_directory_size_file_count_and_listing(tmp_path: Pa
         ],
     }
     assert (
-        listing.read(output_listing, hashed["record"], None, view=workspace.DISK)
+        listing.read(output_listing, hashed["record"], None, view=workspace.DISK, published=None)
         == hashed["listing"]
     )
 
@@ -1352,6 +1355,7 @@ def test_lock_keeps_its_old_listing_when_lock_serialization_fails(
             previous["record"],
             None,
             view=workspace.DISK,
+            published=None,
         )
         == previous["listing"]
     )
@@ -1607,6 +1611,32 @@ def test_a_decision_takes_the_other_lock_where_its_current_lock_links_into_a_rem
     assert ran[2] == root / ".pivot" / "stages" / "p" / "b.lock"
 
 
+@pytest.mark.parametrize(
+    ("warn", "notices"), [pytest.param(True, 1, id="warn"), pytest.param(False, 0, id="quiet")]
+)
+def test_a_lock_read_through_without_a_word_gives_no_legacy_state_directory_notice(
+    moving_state_root: Path, caplog: pytest.LogCaptureFixture, warn: bool, notices: int
+) -> None:
+    """``p/b``'s only lock is in ``.pivot`` while ``core.state_dir`` names ``.state``. A read of
+    it through the view (``read_through``) with ``warn`` names the fall back to ``.pivot`` once
+    (``state_dir.report_legacy_state_dir``); one without, for a stage the command neither runs
+    nor shows, says nothing, and reads the same lock."""
+    root = moving_state_root
+    lock.StageLock("p/b", root / ".pivot" / "stages").write(_helper_lock_without_code("older"))
+    token = state_dir_mod.begin_invocation(report=True)
+    try:
+        with caplog.at_level(logging.WARNING):
+            read = lock.StageLock("p/b", root / ".state" / "stages").read_through(
+                workspace.DISK, published=None, warn=warn
+            )
+    finally:
+        state_dir_mod.end_invocation(token)
+
+    assert read == _helper_lock_without_code("older")
+    legacy = [record for record in caplog.records if "core.state_dir is" in record.getMessage()]
+    assert len(legacy) == notices, caplog.text
+
+
 def test_a_stage_lock_read_through_a_view_reads_a_link_into_a_removed_output_as_absent(
     tmp_path: Path,
 ) -> None:
@@ -1623,7 +1653,7 @@ def test_a_stage_lock_read_through_a_view_reads_a_link_into_a_removed_output_as_
     view.remove([removed])
 
     before = stage_lock.read(foresee=None)
-    foreseen = stage_lock.read_through(view)
+    foreseen = stage_lock.read_through(view, published=None)
     shutil.rmtree(removed)
     after = stage_lock.read(foresee=None)
 
@@ -1659,7 +1689,7 @@ def _helper_read_ending(
     caplog.clear()
     shown = str(stage_lock.path)
     try:
-        ending: object = stage_lock.read_through(view)
+        ending: object = stage_lock.read_through(view, published=None)
     except OSError as error:
         ending = (type(error), error.errno, str(error.filename).replace(shown, "<lock>"))
     return ending, [message.replace(shown, "<lock>") for message in caplog.messages]

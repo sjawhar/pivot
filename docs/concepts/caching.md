@@ -634,13 +634,28 @@ in the child, and removed names are absent. Python's filesystem finder uses
 each search entry's own suffixes, including entries added by a static `.pth`
 file or `PYTHONPATH`, and follows links inside regular packages and namespace
 portions through those changes. Setuptools' recognized editable finder reads
-the same changes. Unchanged files and ZIP archives keep their native loaders;
-restored ZIP archives run the member Python's ZIP importer would select from
-their cached bytes. Custom finders keep the boundary described above, and a file
-that code in the probe interpreters reads itself keeps the boundary described
-below. The overlay in a probe interpreter shares that interpreter's one
-monitoring tool when import attribution needs it, and uses none when it records
-no observations. The prediction refuses
+the same changes. Unchanged files keep their native loaders; a ZIP archive's
+modules, restored or not, run the member Python's ZIP importer would select from
+the archive's bytes read through the view, and read members (`pkgutil.get_data`,
+`importlib.resources`) from those bytes too. A loader that a path hook's table
+gives Python's filesystem finder reads a changed file through the view where it
+reads through Python's own file loaders: Python's source, bytecode and extension
+loaders, a subclass that changes only how the source compiles, as typeguard's
+import hook does, and one whose own `get_code` reads the file through theirs, as
+beartype.claw's does. Pivot reads `get_data` and `path_stats` from the loader's
+class, so an override of either counts even when it calls `super()`; and it
+watches the load of a module whose loader class has a `get_code` of its own,
+which counts where that load read the file through no `get_code` of Python's own
+loaders, whatever the load gave. Such a loader reads the disk as it stands, which
+Pivot cannot measure, so the run's children treat its modules as a prediction's
+do: the probe ends at such a module and the pool refuses every file it suspects,
+naming the module, its loader class and the reason, and the interpreter that
+confirms where a worker imports a module leaves a module whose package such a
+loader ran to the place the check's own lookup gives. Custom finders keep the boundary
+described above, and a file that code in the probe interpreters reads itself
+keeps the boundary described below. The overlay in a probe interpreter shares
+that interpreter's one monitoring tool when import attribution needs it, and
+uses none when it records no observations. The prediction refuses
 with the run's error. A watch
 session's run fails each such stage instead, so its prediction does not refuse.
 A watch session fingerprints every stage before its first run and waits, with

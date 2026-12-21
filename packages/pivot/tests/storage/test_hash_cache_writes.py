@@ -36,7 +36,7 @@ def test_hash_directory_commits_one_write_transaction(tmp_path: pathlib.Path) ->
     before = _helper_committed_write_txns(state_dir)
 
     with state_mod.StateDB(state_dir) as state_db:
-        cache.hash_directory(tree, state_db, view=workspace.DISK)
+        cache.hash_directory(tree, state_db, view=workspace.DISK, published=None)
 
     assert _helper_committed_write_txns(state_dir) - before == 1
     with state_mod.StateDB(state_dir, readonly=True) as state_db:
@@ -125,13 +125,11 @@ def test_a_link_re_pointed_at_another_filesystem_reads_the_new_file(
     link.symlink_to(tmp_path / "a")
     path = link / "f.txt"
     old_stat = (tmp_path / "a" / "f.txt").stat()
-    real_stat = pathlib.Path.stat
+    real_stat = workspace.Disk.stat
 
-    def stat_as_another_mount(
-        self: pathlib.Path, *, follow_symlinks: bool = True
-    ) -> os.stat_result:
-        found = real_stat(self, follow_symlinks=follow_symlinks)
-        if self != path or not link.resolve().samefile(tmp_path / "b"):
+    def stat_as_another_mount(self: workspace.Disk, target: pathlib.Path) -> os.stat_result:
+        found = real_stat(self, target)
+        if target != path or not link.resolve().samefile(tmp_path / "b"):
             return found
         visible = list(old_stat)
         visible[stat_mod.ST_DEV] = old_stat.st_dev + 1
@@ -152,7 +150,7 @@ def test_a_link_re_pointed_at_another_filesystem_reads_the_new_file(
         first_hash, _ = cache.hash_file(path, state_db)
         link.unlink()
         link.symlink_to(tmp_path / "b")
-        monkeypatch.setattr(pathlib.Path, "stat", stat_as_another_mount)
+        monkeypatch.setattr(workspace.Disk, "stat", stat_as_another_mount)
         second_hash, second_stat = cache.hash_file(path, state_db)
 
     assert (second_stat.st_ino, second_stat.st_size, second_stat.st_mtime_ns) == (

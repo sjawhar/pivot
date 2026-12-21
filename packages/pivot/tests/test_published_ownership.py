@@ -438,7 +438,9 @@ def test_committed_ownership_listing_precedes_a_downloaded_snapshot(tmp_path: pa
         None,
         cache_dir=objects,
         listing_readers={
-            output: functools.partial(listing.read, committed, record, objects, view=workspace.DISK)
+            output: functools.partial(
+                listing.read, committed, record, objects, view=workspace.DISK, published=None
+            )
         },
         published=published,
         view=workspace.DISK,

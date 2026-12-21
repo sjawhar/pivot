@@ -4,6 +4,7 @@ import sys
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     import importlib.machinery
+    import importlib.resources.abc
     import types
 
 _bootstrap = sys.modules["_frozen_importlib"]
@@ -14,8 +15,6 @@ _marshal = sys.modules["marshal"]
 _zipimport = sys.modules["zipimport"]
 _CODE_TYPE = type(compile("", "<code type>", "exec"))
 _ArchiveMember = dict[str, int]
-# zipimport's table entry: path, compression, data size, file size, offset, time, date, crc.
-TocEntry = tuple[str, int, int, int, int, int, int, int]
 
 # This order also decides whether a found name is a package, even if a later member supplies code.
 _ARCHIVE_FORMS = (
@@ -34,10 +33,23 @@ def spec(
     data: bytes, archive: str, inside: str, name: str
 ) -> "importlib.machinery.ModuleSpec | None":
     """Find and select zipimport's code in `data`, without executing it or writing an archive."""
+    members = table(data)
+    return None if members is None else spec_from_table(data, members, archive, inside, name)
+
+
+def table(data: bytes) -> "dict[str, _ArchiveMember] | None":
+    """zipimport's directory of an archive holding `data`, by member name; None where zipimport
+    refuses the archive."""
     try:
-        members = _archive_members(data)
+        return _archive_members(data)
     except _zipimport.ZipImportError:
         return None
+
+
+def spec_from_table(
+    data: bytes, members: "dict[str, _ArchiveMember]", archive: str, inside: str, name: str
+) -> "importlib.machinery.ModuleSpec | None":
+    """`spec` of an archive holding `data`, whose directory is `members` (`table`)."""
     tail = name.rpartition(".")[2]
     module = f"{inside}/{tail}" if inside else tail
     package = next(
@@ -58,50 +70,19 @@ def spec(
     return found
 
 
-def directory(data: bytes, archive: str) -> tuple[tuple[str, TocEntry], ...]:
-    """The table `zipimporter._get_files` returns for an archive at `archive` holding `data`,
-    sorted by name; empty where zipimport refuses the archive, as `_get_files` is."""
-    try:
-        members = _archive_members(data)
-    except _zipimport.ZipImportError:
-        return ()
-    return tuple(
-        sorted(
-            (
-                name,
-                (
-                    _external._path_join(archive, name),
-                    member["compress"],
-                    member["data_size"],
-                    member["file_size"],
-                    member["offset"],
-                    member["time"],
-                    member["date"],
-                    member["crc"],
-                ),
-            )
-            for name, member in members.items()
-        )
-    )
-
-
-def member(data: bytes, toc_entry: TocEntry) -> bytes:
-    """The bytes zipimport's `_get_data` reads for `toc_entry` from an archive holding `data`,
-    with its errors; the entry may be one an earlier table held."""
-    _path, compress, data_size, _file_size, offset, _time, _date, _crc = toc_entry
-    return _member_bytes(
-        data, _ArchiveMember(compress=compress, data_size=data_size, offset=offset)
-    )
-
-
 class Loader:
-    """Execute precisely the code selected during lookup; never reopen an archive on disk."""
+    """Execute precisely the code selected during lookup, and read the archive's members, from
+    the archive's bytes it holds; never reopen an archive on disk. `archive` and `prefix` are
+    zipimport's (`zipimporter.archive`, `zipimporter.prefix`)."""
 
     name: str
     origin: str
     package: bool
     code: "types.CodeType | None"
     data: bytes
+    members: dict[str, _ArchiveMember]
+    archive: str
+    prefix: str
     source: _ArchiveMember | None
     error: ImportError | None
 
@@ -117,6 +98,10 @@ class Loader:
         self.name = name
         self.package = package
         self.data = data
+        self.members = members
+        self.archive = archive
+        inside = module.rpartition("/")[0]
+        self.prefix = inside + "/" if inside else ""
         self.source = members.get(module + ("/__init__.py" if package else ".py"))
         self.error = None
         try:
@@ -148,6 +133,34 @@ class Loader:
         """Offer the .py sibling zipimport offers, even when execution selected bytecode."""
         self._check_name(fullname)
         return None if self.source is None else _member_bytes(self.data, self.source).decode()
+
+    def get_data(self, pathname: str) -> bytes:
+        """The bytes zipimport's `get_data` reads for `pathname`, a member's path below the
+        archive's or relative to it, with its error for a member the archive lacks."""
+        key = pathname.removeprefix(self.archive + "/")
+        member = self.members.get(key)
+        if member is None:
+            raise OSError(0, "", key)
+        return _member_bytes(self.data, member)
+
+    def get_resource_reader(self, fullname: str) -> "importlib.resources.abc.TraversableResources":
+        """zipimport's resource reader (`zipimporter.get_resource_reader`), its files read from
+        the archive's bytes this loader holds."""
+        # Imported where zipimport imports its reader, so the child imports what the run imports.
+        import io
+        import zipfile
+        from importlib import readers
+
+        # ZipReader reads only `prefix`, `is_package` and `archive`, which this loader has as
+        # zipimport's has them.
+        reader = readers.ZipReader(self, fullname)  # pyright: ignore[reportArgumentType] - see above
+        held = zipfile.ZipFile(io.BytesIO(self.data))
+        # The name `zipfile.Path` gives the archive's files; a read never reopens it.
+        held.filename = self.archive
+        # `ZipReader.files` makes `zipfile.Path(reader.archive, reader.prefix)`, which takes a
+        # `ZipFile` as it takes a path.
+        reader.archive = held  # pyright: ignore[reportAttributeAccessIssue] - see above
+        return reader
 
     def exec_module(self, module: "types.ModuleType") -> None:
         exec(self.get_code(module.__name__), vars(module))

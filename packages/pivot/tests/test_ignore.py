@@ -6,7 +6,7 @@ import subprocess
 import threading
 import time
 import unicodedata
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -254,15 +254,15 @@ def test_file_read_error_logs_warning(
     pivotignore.write_text("*.log\n")
     _helper_touch(pivotignore, 1)
 
-    # Make file unreadable by mocking open to raise
-    original_open = open
+    # Make file unreadable by failing its byte read
+    original_read_bytes = pathlib.Path.read_bytes
 
-    def mock_open(path: str | pathlib.Path, *args: Any, **kwargs: Any) -> Any:
-        if str(path) == str(pivotignore):
+    def mock_read_bytes(path: pathlib.Path) -> bytes:
+        if path == pivotignore:
             raise PermissionError("Access denied")
-        return original_open(path, *args, **kwargs)
+        return original_read_bytes(path)
 
-    mocker.patch("builtins.open", side_effect=mock_open)
+    mocker.patch.object(pathlib.Path, "read_bytes", autospec=True, side_effect=mock_read_bytes)
 
     with caplog.at_level("WARNING", logger="pivot.ignore"):
         filters = [ignore.IgnoreFilter(project_root=tmp_path) for _ in range(2)]
@@ -286,14 +286,14 @@ def test_a_pivotignore_that_cannot_be_read_again_after_a_clean_read_is_named_aga
     pivotignore.write_text("*.log\n")
     _helper_touch(pivotignore, 1)
     denied = [True]
-    original_open = open
+    original_read_bytes = pathlib.Path.read_bytes
 
-    def mock_open(path: str | pathlib.Path, *args: Any, **kwargs: Any) -> Any:
-        if denied[0] and str(path) == str(pivotignore):
+    def mock_read_bytes(path: pathlib.Path) -> bytes:
+        if denied[0] and path == pivotignore:
             raise PermissionError("Access denied")
-        return original_open(path, *args, **kwargs)
+        return original_read_bytes(path)
 
-    mocker.patch("builtins.open", side_effect=mock_open)
+    mocker.patch.object(pathlib.Path, "read_bytes", autospec=True, side_effect=mock_read_bytes)
 
     with caplog.at_level("WARNING", logger="pivot.ignore"):
         ignored = list[bool]()

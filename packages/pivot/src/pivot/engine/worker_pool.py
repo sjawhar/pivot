@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import functools
 import logging
 import os
 import pathlib
@@ -117,7 +118,9 @@ class WorkerPool:
         """
         if self._in_run:
             return
-        await anyio.to_thread.run_sync(refuse_hidden_dependencies, loader_modules, None)
+        await anyio.to_thread.run_sync(
+            functools.partial(refuse_hidden_dependencies, loader_modules, foresee=None)
+        )
         self._max_workers = max(self._max_workers, max_workers)
         executor = self._executor
         fresh_workers = True
@@ -159,7 +162,7 @@ class WorkerPool:
         one, as on first use. It checks what the workers import first, as ``start()`` does
         (``refuse_hidden_dependencies``).
         """
-        refuse_hidden_dependencies(loader_modules, None)
+        refuse_hidden_dependencies(loader_modules, foresee=None)
         self._max_workers = max(self._max_workers, max_workers)
         self._executor = self._replace_executor(self._idle_timeout_s, warm_workers=max_workers)
         self._sources_token = loaded_source.token()

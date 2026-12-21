@@ -8,7 +8,7 @@ import xxhash
 import yaml
 
 from pivot import exceptions, types
-from pivot.storage import cache, listing, track, workspace
+from pivot.storage import cache, listing, restore_record, track, workspace
 from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support
 
 _A = xxhash.xxh64(b"a").hexdigest()
@@ -373,7 +373,9 @@ def test_present_kind_counts_only_a_regular_file_or_a_directory_as_present(
     helpers.occupy(path, kind)
 
     found = helpers.call_without_waiting(
-        lambda: track.present_kind(path), lambda: helpers.free_fifo(path), timeout=10
+        lambda: track.present_kind(path, view=workspace.DISK),
+        lambda: helpers.free_fifo(path),
+        timeout=10,
     )
 
     assert found == expected
@@ -405,7 +407,9 @@ def test_occupant_names_an_entry_at_a_tracked_path_that_is_neither_file_nor_dire
     helpers.occupy(path, kind)
 
     found = helpers.call_without_waiting(
-        lambda: track.occupant(path), lambda: helpers.free_fifo(path), timeout=10
+        lambda: track.occupant(path, view=workspace.DISK),
+        lambda: helpers.free_fifo(path),
+        timeout=10,
     )
 
     assert found == expected
@@ -427,9 +431,9 @@ def test_present_kind_and_occupant_raise_a_stat_error_other_than_no_such_file(
     locked.chmod(0)
     try:
         with pytest.raises(PermissionError):
-            track.present_kind(locked / "data.csv")
+            track.present_kind(locked / "data.csv", view=workspace.DISK)
         with pytest.raises(PermissionError):
-            track.occupant(locked / "data.csv")
+            track.occupant(locked / "data.csv", view=workspace.DISK)
     finally:
         locked.chmod(0o755)
 
@@ -454,7 +458,7 @@ def test_discover_pvt_files_finds_files(tmp_path: pathlib.Path) -> None:
         {"path": "model.pkl", "hash": "hash2", "size": 200},
     )
 
-    result = track.discover_pvt_files(tmp_path)
+    result = track.discover_pvt_files(tmp_path, view=workspace.DISK, published=None)
 
     assert len(result) == 2
     # Keys should be absolute paths to data files
@@ -468,7 +472,7 @@ def test_discover_pvt_files_finds_files(tmp_path: pathlib.Path) -> None:
 
 def test_discover_pvt_files_empty_directory(tmp_path: pathlib.Path) -> None:
     """Empty directory returns empty dict."""
-    result = track.discover_pvt_files(tmp_path)
+    result = track.discover_pvt_files(tmp_path, view=workspace.DISK, published=None)
 
     assert result == {}
 
@@ -484,11 +488,19 @@ def test_discover_pvt_files_refuses_invalid(tmp_path: pathlib.Path) -> None:
     (tmp_path / "invalid.csv.pvt").write_text("not: valid: yaml: [")
 
     unreadable = list[tuple[pathlib.Path, str]]()
-    tracked = track.discover_pvt_files(tmp_path, unreadable=unreadable)
+    tracked = track.discover_pvt_files(
+        tmp_path, unreadable=unreadable, view=workspace.DISK, published=None
+    )
     assert len(tracked) == 1
     assert str(tmp_path / "valid.csv") in tracked
     with pytest.raises(exceptions.ValidationError, match=r"invalid\.csv\.pvt"):
-        track.refuse_unreadable_pvt_files(unreadable, tracked, tmp_path / "cache")
+        track.refuse_unreadable_pvt_files(
+            unreadable,
+            tracked,
+            tmp_path / "cache",
+            view=workspace.DISK,
+            published=cache.Published(tmp_path / "cache"),
+        )
 
 
 def test_discover_pvt_files_finds_a_directory_by_its_listing_record(
@@ -498,7 +510,7 @@ def test_discover_pvt_files_finds_a_directory_by_its_listing_record(
     track.write_pvt_file(tmp_path / "images.pvt", _RECORD)
     (tmp_path / "images.pvt.listing").write_bytes(_LISTING)
 
-    result = track.discover_pvt_files(tmp_path)
+    result = track.discover_pvt_files(tmp_path, view=workspace.DISK, published=None)
 
     assert result == {str(tmp_path / "images"): _RECORD}
 
@@ -512,7 +524,7 @@ def test_discover_pvt_files_reads_an_old_directory_pvt_with_one_warning_and_keep
     pvt_path.write_text(_OLD_PVT)
 
     with caplog.at_level(logging.WARNING, logger="pivot.storage.track"):
-        result = track.discover_pvt_files(tmp_path)
+        result = track.discover_pvt_files(tmp_path, view=workspace.DISK, published=None)
 
     assert result == {str(tmp_path / "images"): _RECORD}
     warnings = [record.getMessage() for record in caplog.records]
@@ -533,7 +545,7 @@ def test_discover_pvt_files_keeps_a_backslash_in_the_data_path(tmp_path: pathlib
         tmp_path / "a\\b.csv.pvt", track.PvtData(path="a\\b.csv", hash="hash2", size=1)
     )
 
-    result = track.discover_pvt_files(tmp_path)
+    result = track.discover_pvt_files(tmp_path, view=workspace.DISK, published=None)
 
     assert sorted(result) == sorted(
         [str(tmp_path / "dir\\with\\backslash" / "f.csv"), str(tmp_path / "a\\b.csv")]
@@ -550,7 +562,7 @@ def test_discover_pvt_files_never_reads_a_backslash_as_a_step_out_of_the_root(
         track.PvtData(path="..\\..\\escaped.csv", hash="hash1", size=1),
     )
 
-    result = track.discover_pvt_files(tmp_path)
+    result = track.discover_pvt_files(tmp_path, view=workspace.DISK, published=None)
 
     assert list(result) == [str(tmp_path / "sub" / "..\\..\\escaped.csv")]
 
@@ -650,6 +662,99 @@ def test_tracked_members_refuse_a_listing_file_that_does_not_hash_to_the_pvt(
             published=cache.Published(None),
             view=workspace.DISK,
         )
+
+
+def test_tracked_members_read_the_pvt_a_restore_of_the_run_writes(tmp_path: pathlib.Path) -> None:
+    """The run's earlier writes restore ``images.pvt`` as an older pivot's, its files inline, in
+    place of this format's .pvt on disk, which no listing file or cache object backs. The listing
+    is the one the restored .pvt holds, read from its object through the view, as the run reads
+    the file the restore leaves."""
+    track.write_pvt_file(tmp_path / "images.pvt", _RECORD)
+    data = _OLD_PVT.encode()
+    key = xxhash.xxh64(data).hexdigest()
+    cache_dir = tmp_path / "cache"
+    cache_object = cache_dir / key[:2] / key[2:]
+    cache_object.parent.mkdir(parents=True)
+    cache_object.write_bytes(data)
+    view = workspace.Foreseen.empty()
+    view.restore(
+        tmp_path / "images.pvt",
+        restore_record.Restored(types.FileHash(hash=key, isexec=False), None),
+    )
+
+    members = track.tracked_members(
+        tmp_path / "images",
+        _RECORD,
+        cache_dir=None,
+        published=cache.Published(cache_dir),
+        view=view,
+    )
+
+    assert members == _MEMBERS
+
+
+# Discovery through a prediction's view
+
+
+def test_discover_pvt_files_finds_a_pvt_inside_a_directory_the_run_restores(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The run's earlier writes restore ``d``, whose listing holds ``c.csv.pvt``; nothing stands
+    at ``d`` on disk. Discovery through the view lists ``d`` as the writes leave it and reads the
+    sidecar from its object, as the run's discovery once the restore ran finds it."""
+    data = b"path: c.csv\nhash: '0123456789abcdef'\nsize: 1\n"
+    key = xxhash.xxh64(data).hexdigest()
+    cache_dir = tmp_path / "cache"
+    cache_object = cache_dir / key[:2] / key[2:]
+    cache_object.parent.mkdir(parents=True)
+    cache_object.write_bytes(data)
+    root = tmp_path / "project"
+    root.mkdir()
+    members = listing.DirListing(
+        files=[types.DirManifestEntry(relpath="c.csv.pvt", hash=key, size=len(data), isexec=False)],
+        empty_dirs=[],
+    )
+    view = workspace.Foreseen.empty()
+    view.restore(
+        root / "d",
+        restore_record.Restored(types.DirHash(hash="1" * 16, size=len(data), nfiles=1), members),
+    )
+
+    found = track.discover_pvt_files(root, view=view, published=cache.Published(cache_dir))
+
+    assert found == {
+        str(root / "d" / "c.csv"): track.PvtData(path="c.csv", hash="0123456789abcdef", size=1)
+    }
+
+
+def test_data_path_for_reads_the_sidecar_beside_a_pvt_through_the_view(
+    tmp_path: pathlib.Path,
+) -> None:
+    """``x.pvt`` has its own sidecar ``x.pvt.pvt`` on disk, which the run's earlier writes
+    remove: on the disk ``x.pvt`` is data, through the view it is the sidecar of ``x``."""
+    (tmp_path / "x.pvt").write_text("data\n")
+    (tmp_path / "x.pvt.pvt").write_text("path: x.pvt\nhash: '0123456789abcdef'\nsize: 5\n")
+    view = workspace.Foreseen.empty()
+    view.remove([tmp_path / "x.pvt.pvt"])
+
+    on_disk = track.data_path_for(tmp_path / "x.pvt", view=workspace.DISK)
+    through = track.data_path_for(tmp_path / "x.pvt", view=view)
+
+    assert (on_disk, through) == (tmp_path / "x.pvt", tmp_path / "x")
+
+
+def test_an_occupant_the_run_removes_first_is_none_through_the_view(tmp_path: pathlib.Path) -> None:
+    """A FIFO stands at a tracked path: on the disk it is the occupant a restore does not
+    replace; through the view of a removal of it that runs first, nothing occupies the path."""
+    fifo = tmp_path / "data.csv"
+    os.mkfifo(fifo)
+    view = workspace.Foreseen.empty()
+    view.remove([fifo])
+
+    assert (track.occupant(fifo, view=workspace.DISK), track.occupant(fifo, view=view)) == (
+        "a FIFO",
+        None,
+    )
 
 
 # Directory .pvt files an older pivot wrote, with the directory's files inline
@@ -769,11 +874,11 @@ def test_discover_pvt_files_names_a_skipped_pvt_once_until_it_changes_on_disk(
 
     with caplog.at_level(logging.WARNING, logger="pivot.storage.track"):
         for _ in range(2):
-            assert track.discover_pvt_files(tmp_path) == {}
+            assert track.discover_pvt_files(tmp_path, view=workspace.DISK, published=None) == {}
         once = _helper_warnings(caplog)
         _helper_touch(pvt_path, 2)
         for _ in range(2):
-            track.discover_pvt_files(tmp_path)
+            track.discover_pvt_files(tmp_path, view=workspace.DISK, published=None)
 
     assert len(once) == 1, once
     warnings = _helper_warnings(caplog)
@@ -801,7 +906,7 @@ def test_discover_pvt_files_names_a_skip_again_once_a_read_found_it_gone(
         for target in (outside, outside, root / "inside", outside, outside):
             link.unlink(missing_ok=True)
             link.symlink_to(target, target_is_directory=True)
-            assert track.discover_pvt_files(root) == (
+            assert track.discover_pvt_files(root, view=workspace.DISK, published=None) == (
                 {str(link / "x.csv"): track.read_pvt_file(pvt_path)} if target != outside else {}
             )
 
@@ -861,7 +966,9 @@ def test_restore_target_takes_the_name_pivot_track_writes(tmp_path: pathlib.Path
     """The sidecar's own name is the file beside it, with nothing to say about it."""
     (tmp_path / "sub").mkdir()
 
-    target = track.restore_target(tmp_path / "sub" / "data.csv.pvt", "data.csv", tmp_path)
+    target = track.restore_target(
+        tmp_path / "sub" / "data.csv.pvt", "data.csv", tmp_path, view=workspace.DISK
+    )
 
     assert target == track.RestoreTarget(tmp_path / "sub" / "data.csv", None)
 
@@ -873,7 +980,9 @@ def test_restore_target_skips_a_pvt_whose_path_names_no_file(
     """Such a value names the directory holding the .pvt, which a restore would replace."""
     (tmp_path / "sub").mkdir()
 
-    target = track.restore_target(tmp_path / "sub" / "dot.pvt", value, tmp_path)
+    target = track.restore_target(
+        tmp_path / "sub" / "dot.pvt", value, tmp_path, view=workspace.DISK
+    )
 
     assert target.path is None
     assert target.warning == (
@@ -887,7 +996,7 @@ def test_restore_target_skips_a_sidecar_literally_named_pvt(tmp_path: pathlib.Pa
     clause a and the .pvt restores its own directory, which checkout --force then replaces."""
     (tmp_path / "sub").mkdir()
 
-    target = track.restore_target(tmp_path / "sub" / ".pvt", "", tmp_path)
+    target = track.restore_target(tmp_path / "sub" / ".pvt", "", tmp_path, view=workspace.DISK)
 
     assert target.path is None, target
     assert "names no file" in (target.warning or ""), target
@@ -903,7 +1012,7 @@ def test_restore_target_skips_a_pvt_whose_file_lies_outside_the_project(
     outside.mkdir()
     (root / "link").symlink_to(outside, target_is_directory=True)
 
-    target = track.restore_target(root / "x.pvt", "link/x.csv", root)
+    target = track.restore_target(root / "x.pvt", "link/x.csv", root, view=workspace.DISK)
 
     assert target.path is None
     assert target.warning == (
@@ -915,7 +1024,7 @@ def test_restore_target_skips_a_pvt_whose_file_lies_outside_the_project(
 
 def test_restore_target_skips_a_pvt_whose_path_cannot_be_resolved(tmp_path: pathlib.Path) -> None:
     """Where a path leads is unknown when it cannot be resolved, so it is not restored."""
-    target = track.restore_target(tmp_path / "x.pvt", "sub\0/x.csv", tmp_path)
+    target = track.restore_target(tmp_path / "x.pvt", "sub\0/x.csv", tmp_path, view=workspace.DISK)
 
     assert target.path is None
     assert "outside the project root" in (target.warning or "")
@@ -928,7 +1037,7 @@ def test_restore_target_takes_a_file_under_a_symlink_inside_the_project(
     (tmp_path / "data_real").mkdir()
     (tmp_path / "dlink").symlink_to("data_real", target_is_directory=True)
 
-    target = track.restore_target(tmp_path / "y.pvt", "dlink/y.csv", tmp_path)
+    target = track.restore_target(tmp_path / "y.pvt", "dlink/y.csv", tmp_path, view=workspace.DISK)
 
     assert target.path == tmp_path / "dlink" / "y.csv"
     assert target.warning == (
@@ -952,7 +1061,7 @@ def test_discover_pvt_files_leaves_out_a_pvt_that_leads_out_of_the_project(
     (root / "dot.pvt").write_text("path: .\nhash: hash2\nsize: 5\n")
     track.write_pvt_file(root / "kept.csv.pvt", track.PvtData(path="kept.csv", hash="h", size=1))
 
-    result = track.discover_pvt_files(root)
+    result = track.discover_pvt_files(root, view=workspace.DISK, published=None)
 
     assert list(result) == [str(root / "kept.csv")]
 
@@ -966,10 +1075,16 @@ def test_load_pvt_and_refuse_unreadable_deep_yaml_under_safeloader(
     content = recursion_gc_cases._helper_storage_yaml(550).encode()
     path.write_bytes(content)
     if reader == "load":
-        assert track._load_pvt(path) == "YAML is nested too deep"
+        assert track._load_pvt(path, workspace.DISK, None) == "YAML is nested too deep"
     else:
         with pytest.raises(exceptions.ValidationError) as error:
-            track.refuse_unreadable_pvt_files([(path, "YAML is nested too deep")], {}, tmp_path)
+            track.refuse_unreadable_pvt_files(
+                [(path, "YAML is nested too deep")],
+                {},
+                tmp_path,
+                view=workspace.DISK,
+                published=cache.Published(tmp_path),
+            )
         assert str(error.value) == (
             f"Cannot read .pvt file {path}: YAML is nested too deep; restore the sidecar from "
             + f"version control or run `pivot track --force {path.with_suffix('')}` to repair it"
@@ -985,5 +1100,11 @@ def test_load_pvt_stack_allowed_yaml_keeps_foreign_format(
     depth = (sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 40) // 2
     path = tmp_path / "bad.txt.pvt"
     path.write_text(recursion_gc_cases._helper_storage_yaml(depth))
-    assert track._load_pvt(path) is None
-    track.refuse_unreadable_pvt_files([(path, "foreign format")], {}, tmp_path)
+    assert track._load_pvt(path, workspace.DISK, None) is None
+    track.refuse_unreadable_pvt_files(
+        [(path, "foreign format")],
+        {},
+        tmp_path,
+        view=workspace.DISK,
+        published=cache.Published(tmp_path),
+    )

@@ -52,7 +52,11 @@ tracked zip archive the start restores is refused (``ZT1``; ``ZT0``), one in an 
 restore deletes has no finder (``ZD1``; ``ZD0`` lies elsewhere), one in an archive a remote
 run-cache row restores is found in the object read from the remote (``ZR1``; ``ZR0``, restored
 before), and one a filesystem finder takes by its own ``.nbpy`` suffix is refused as the start
-restores it (``NB1``; ``NB0``).
+restores it (``NB1``; ``NB0``). In PI1's and PI0's layouts, where a path hook's table loads the
+package with a loader whose class takes `get_data` from elsewhere than Python's own file loaders
+(even through `super()`), every prediction and the run place ``pp.ns`` by their own lookup and
+refuse p/use, naming the loader (``PL1``); a loader whose `source_to_code` calls `super()`, and
+Python's bytecode and extension loaders, are confirmed as the run confirms them (``PL0``).
 
 A function compiled under the name of a file the start restores is classified from that file's
 presence after the restore, whether it is a default (``SK1R``, ``SK1M``, ``SK0F`` and the
@@ -83,6 +87,7 @@ case's that is no control either.
 from __future__ import annotations
 
 import functools
+import importlib.util
 import json
 import os
 import py_compile
@@ -101,6 +106,7 @@ from pivot import loaded_source
 from pivot.engine import agent_rpc, engine, sinks, sources
 from pivot.storage import state
 from tests import buckets, conftest, editable_finders, helpers
+from tests import test_restored_load as restored_rows
 from tests.cli import test_shared_run_cache as shared
 from tests.cli import test_skip_decision_agreement as agreement
 
@@ -375,8 +381,9 @@ def _helper_command_predictions(
     kinds: tuple[str, ...] = _COMMAND_KINDS,
 ) -> dict[str, _Prediction]:
     """The dry run and the `--explain` of the run ``command``, those ``kinds`` names, made in its
-    order."""
-    assert set(kinds) <= set(_COMMAND_KINDS), kinds
+    order; with ``status``, also `pivot status`, which predicts plain `pivot repro`, in the same
+    environment."""
+    assert set(kinds) <= {*_COMMAND_KINDS, "status"}, kinds
     predictions = dict[str, _Prediction]()
     for step in kinds:
         if step == "dry_run":
@@ -386,6 +393,17 @@ def _helper_command_predictions(
                 {name: agreement._seen(row) for name, row in rows.items()},
                 {name: row["reason"].split("\n", 1)[0] for name, row in rows.items()},
                 dry.stderr,
+            )
+        elif step == "status":
+            proc = _helper_pivot(root, "status", "--json", extra_env=extra_env)
+            helpers.ok(proc)
+            found = [
+                row for row in json.loads(proc.stdout)["stages"] if row["status"] != "orphaned"
+            ]
+            predictions[step] = _Prediction(
+                {row["name"]: agreement._seen(row, row["upstream_stale"]) for row in found},
+                {row["name"]: row["reason"].split("\n", 1)[0] for row in found},
+                proc.stderr,
             )
         else:
             explain = _helper_pivot(root, *command, "--explain", extra_env=extra_env)
@@ -542,6 +560,7 @@ _CF_TEST = "test_a_function_compiled_under_a_file_the_start_restores_is_classifi
 _IC_TEST = "test_an_explain_inside_a_run_leaves_the_import_caches_to_the_run"
 _FL_TEST = "test_an_explain_lends_the_next_step_nothing_of_its_view"
 _CV_TEST = "test_a_function_classified_through_an_explain_reaches_no_run_in_one_process"
+_PL_TEST = "test_a_package_a_loader_of_a_hook_runs_is_placed_by_each_prediction_as_by_the_run"
 
 # The predictions each case of a test that compares several reads in the normal test job
 # (``family:kind``), by the case's node name. An ENS row's part holds, for each run it names,
@@ -603,6 +622,15 @@ _PARTS: dict[str, tuple[str, ...]] = {
     f"{_CF_TEST}[SK0F-both-restored]": ("checkout_leave_out:dry_run",),
     f"{_CF_TEST}[SK1R0-file-present]": ("checkout:explain",),
     f"{_CF_TEST}[CV1-called-function-restored]": ("checkout_keep_going:dry_run",),
+    f"{_PL_TEST}[PL1-a-source-loader-reading-its-file]": ("leave_out:dry_run", "plain:status"),
+    f"{_PL_TEST}[PL1-own-get-data]": ("plain:dry_run",),
+    f"{_PL_TEST}[PL1-get-data-calling-super]": ("keep_going:dry_run", "plain:status"),
+    f"{_PL_TEST}[PL1-source-to-code-calling-super]": ("plain:explain",),
+    f"{_PL_TEST}[PL0-source-to-code-calling-super]": ("keep_going:explain", "plain:status"),
+    f"{_PL_TEST}[PL0-a-bytecode-only-module]": ("leave_out:explain",),
+    f"{_PL_TEST}[PL0-an-extension-module]": ("plain:dry_run", "plain:status"),
+    f"{_PL_TEST}[PL1-own-get-code]": ("keep_going:explain", "plain:status"),
+    f"{_PL_TEST}[PL0-beartype-claws-form]": ("leave_out:dry_run",),
 }
 
 # The regression rows whose defect was first seen on the dry run, the first prediction each
@@ -651,6 +679,10 @@ _REGRESSIONS = frozenset(
         f"{_FL_TEST}[link-in-removed-output-FLC]",
         f"{_CV_TEST}[CV1-restored-order-A-explain-inside-the-run]",
         f"{_CV_TEST}[CV1-restored-order-B]",
+        f"{_PL_TEST}[PL1-a-source-loader-reading-its-file]",
+        f"{_PL_TEST}[PL1-own-get-data]",
+        f"{_PL_TEST}[PL1-get-data-calling-super]",
+        f"{_PL_TEST}[PL1-own-get-code]",
     }
 )
 
@@ -691,6 +723,10 @@ _CONTROLS = frozenset(
         f"{_FL_TEST}[kept-FLC]",
         f"{_CV_TEST}[CV1C-present-order-A-explain-inside-the-run]",
         f"{_CV_TEST}[CV1C-present-order-B]",
+        f"{_PL_TEST}[PL0-source-to-code-calling-super]",
+        f"{_PL_TEST}[PL0-a-bytecode-only-module]",
+        f"{_PL_TEST}[PL0-an-extension-module]",
+        f"{_PL_TEST}[PL0-beartype-claws-form]",
     }
 )
 
@@ -2238,16 +2274,21 @@ _PACKAGE_ROWS = [
 ]
 
 
-def _helper_package_env(package: _Package, directory: pathlib.Path) -> dict[str, str | None]:
-    """The environment of every command over a seed of `_helper_package_seed` in ``directory``:
-    `_helper_hold_env` with `package`'s directories."""
-    places = {
+def _helper_package_places(directory: pathlib.Path) -> dict[str, pathlib.Path]:
+    """The directories a seed of `_helper_package_seed` in ``directory`` holds, by the name its
+    package's entries give them."""
+    return {
         "liba": directory / "liba",
         "libb": directory / "libb",
         "mk": directory / "project" / _OUTPUT_DIR,
     }
-    entries = [places[entry] for entry in package.entries]
-    return _helper_hold_env(directory, entries)
+
+
+def _helper_package_env(package: _Package, directory: pathlib.Path) -> dict[str, str | None]:
+    """The environment of every command over a seed of `_helper_package_seed` in ``directory``:
+    `_helper_hold_env` with `package`'s directories."""
+    places = _helper_package_places(directory)
+    return _helper_hold_env(directory, [places[entry] for entry in package.entries])
 
 
 def _helper_package_seed(package: _Package, directory: pathlib.Path) -> None:
@@ -2313,6 +2354,113 @@ def test_a_package_above_a_held_namespace_package_is_read_as_the_run_leaves_it(
             assert _WORKER_REFUSAL in _helper_reason(ran, _USE), ran.events
         else:
             assert ran[_USE].outcome != "cannot_run", ran.events
+        _helper_assert_predictions(predictions, ran, _USE)
+
+
+_PI1 = cast("_Package", _PACKAGE_ROWS[0].values[0])
+_PI0 = cast("_Package", _PACKAGE_ROWS[1].values[0])
+# What `pp`'s `__init__` imports from libb beside extending its path, by what libb holds
+_LIBB_IMPORTS = {"": "", "bytecode": "import vr_bc\n", "extension": "import _xxhash\n"}
+_LOADER_PACKAGE_ROWS = [
+    pytest.param("Opening", _PI1, "", "get_data", id="PL1-a-source-loader-reading-its-file"),
+    pytest.param("OwnData", _PI1, "", "get_data", id="PL1-own-get-data"),
+    pytest.param("SuperData", _PI1, "", "get_data", id="PL1-get-data-calling-super"),
+    pytest.param("OwnCode", _PI1, "", "get_code", id="PL1-own-get-code"),
+    pytest.param("Beartype", _PI0, "", None, id="PL0-beartype-claws-form"),
+    pytest.param("Transforming", _PI1, "", None, id="PL1-source-to-code-calling-super"),
+    pytest.param("Transforming", _PI0, "", None, id="PL0-source-to-code-calling-super"),
+    pytest.param("SourceFileLoader", _PI0, "bytecode", None, id="PL0-a-bytecode-only-module"),
+    pytest.param("SourceFileLoader", _PI0, "extension", None, id="PL0-an-extension-module"),
+]
+# Each prediction of a loader row's runs: those of a held package's rows, and `pivot status`
+_LOADER_PACKAGE_EVERY = (*_HELD_EVERY, "plain:status")
+
+
+def _helper_loader_package(package: _Package, extra: str) -> _Package:
+    """`package` with `pp`'s `__init__` in p/mk's output importing what libb holds (``extra``)."""
+    output = dict(package.output)
+    edits = dict(package.edits)
+    for held in (output, edits):
+        for relpath, text in held.items():
+            if relpath.endswith("pp/__init__.py") and text is not None:
+                held[relpath] = text + _LIBB_IMPORTS[extra]
+    return package._replace(name=f"{package.name}-{extra or 'plain'}", output=output, edits=edits)
+
+
+def _helper_loader_package_seed(package: _Package, extra: str, directory: pathlib.Path) -> None:
+    """`_helper_package_seed`, libb also holding the bytecode-only module vr_bc (``bytecode``)
+    or a copy of xxhash's extension module `_xxhash` (``extension``)."""
+    libb = directory / "libb"
+    libb.mkdir()
+    if extra == "bytecode":
+        source = directory / "vr_bc.py"
+        source.write_text("VALUE = 1\n")
+        py_compile.compile(str(source), cfile=str(libb / "vr_bc.pyc"), doraise=True)
+        source.unlink()
+    elif extra == "extension":
+        found = importlib.util.find_spec("xxhash._xxhash")
+        assert found is not None and found.origin is not None
+        shutil.copyfile(found.origin, libb / os.path.basename(found.origin))
+    _helper_package_seed(package, directory)
+
+
+@pytest.mark.parametrize(("loader", "layout", "extra", "bypassed"), _LOADER_PACKAGE_ROWS)
+def test_a_package_a_loader_of_a_hook_runs_is_placed_by_each_prediction_as_by_the_run(
+    tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
+    projects: helpers.SharedProjects,
+    loader: str,
+    layout: _Package,
+    extra: str,
+    bypassed: str | None,
+) -> None:
+    """The layouts of PI1 and PI0, where every interpreter but the program that runs Pivot, which
+    held ``pp.ns`` before, loads the `.py` files of p/mk's output and libb with a loader of a
+    path hook's table (`tests.test_restored_load._LOADERS`). Where the loader's class takes
+    `get_data` from elsewhere than Python's own file loaders, even through `super()`, the
+    interpreter that confirms where a worker imports ``pp.ns`` reports ``pp`` unmodelled, the run's
+    as each prediction's, whatever the loader read: each places ``pp.ns`` with its own lookup and
+    refuses p/use, naming the loader. Under a loader whose `source_to_code` calls `super()`, and
+    beside a bytecode-only module or an extension module that Python's own loaders of that table
+    load, each prediction's interpreter runs the `__init__` the restore leaves, as the run's
+    does: PI1's run refuses p/use, PI0's does not."""
+    package = _helper_loader_package(layout, extra)
+    for chosen in _helper_chosen(request, tmp_path, _LOADER_PACKAGE_EVERY):
+        root, _ = projects.git_project(
+            f"loader-package-{package.name}",
+            functools.partial(_helper_loader_package_seed, package, extra),
+            chosen.directory,
+        )
+        hold = chosen.directory / "hold"
+        (hold / "vr_loaders.py").write_text(restored_rows._LOADERS)
+        places = _helper_package_places(chosen.directory)
+        taken = (str(places["mk"]), str(places["libb"]))
+        with (hold / "sitecustomize.py").open("a") as startup:
+            startup.write(restored_rows._LOADER_HOOK.format(taken=taken, loader=loader))
+        env = _helper_package_env(package, chosen.directory)
+        for relpath, text in package.edits.items():
+            assert text is not None
+            (root / relpath).unlink(missing_ok=True)
+            (root / relpath).write_text(text)
+        _helper_compile_libraries(chosen.directory)
+        _helper_past_change_margin()
+        predictions = _helper_predictions(root, chosen, env)
+
+        ran = _helper_run(root, chosen.command, env)
+
+        for relpath, text in package.output.items():
+            assert (root / _OUTPUT_DIR / relpath).read_text() == text
+        if layout.refused:
+            assert ran[_USE].outcome == "cannot_run", ran.events
+            assert _WORKER_REFUSAL in _helper_reason(ran, _USE), ran.events
+        else:
+            assert ran[_USE].outcome != "cannot_run", ran.events
+        reason = _helper_reason(ran, _USE)
+        if bypassed is None:
+            assert "loads through vr_loaders" not in reason, ran.events
+        else:
+            why = restored_rows._helper_unmodelled("pp", loader, bypassed)
+            assert why.removeprefix("module 'pp' ") in reason, ran.events
         _helper_assert_predictions(predictions, ran, _USE)
 
 
@@ -3046,6 +3194,11 @@ def test_body_import_parts_cover_every_prediction() -> None:
             test_a_function_compiled_under_a_file_the_start_restores_is_classified_as_the_run_does,
             _CODE_FILE_ROWS,
             _CHECKOUT_EVERY,
+        ),
+        (
+            test_a_package_a_loader_of_a_hook_runs_is_placed_by_each_prediction_as_by_the_run,
+            _LOADER_PACKAGE_ROWS,
+            _LOADER_PACKAGE_EVERY,
         ),
     )
     every = {

@@ -33,7 +33,7 @@ the walk memo's root, open and write (``track._memo_root``, ``track._open_memo``
 ``track._write_memo``), the restore of each path the plan brings back
 (``tracked_restore.restore_tracked``) and the save of the hashes read
 (``state.save_file_hashes``). Their faults are compared by outcome. A prediction's walk of a
-path through its record of restores is a region too (``workspace.restored_resolution``): it
+path through its record of restores is a region too (``resolution.restored_resolution``): it
 decides whether that record is involved, a read of the prediction's model the run never makes.
 An entry the run's restores write or its start removes, a path that resolves into one through a
 link, and the listing of a directory that holds one, are compared by what each read of them
@@ -88,7 +88,7 @@ from pivot import api, cli, compose, config
 from pivot import state_dir as state_dir_mod
 from pivot.engine import start
 from pivot.executor import tracked_restore
-from pivot.storage import cache, naming, track, workspace
+from pivot.storage import cache, naming, resolution, track, workspace
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import OnError
@@ -295,17 +295,15 @@ _VIEW_READS = (
     "stat",
     "access",
     "writable",
-    "skipped",
     "resolve",
     "resolve_problem",
     "restored",
-    "restored_in",
     "standing",
 )
 # The view reads whose answer differs by design: the run's view records no restore and no
-# removal (``restored``, ``restored_in``, ``removed``, ``skipped``), and an entry a prediction's
-# view projects does not stand on the disk (``standing``)
-_UNANSWERED = frozenset({"removed", "skipped", "restored", "restored_in", "standing"})
+# removal (``restored``, ``removed``), and an entry a prediction's view projects does not stand
+# on the disk (``standing``)
+_UNANSWERED = frozenset({"removed", "restored", "standing"})
 
 # What an I/O entry point takes as its path: a descriptor names no path
 type _PathArgument = str | bytes | os.PathLike[str] | int | None
@@ -952,8 +950,8 @@ def _helper_restored_link(view: state_dir_mod.View, path: pathlib.Path) -> pathl
         checkout = next(
             (
                 entry.checkout("")
-                for relpath, entry in view.restored_in(path.parent)
-                if relpath == path.name
+                for relpath, entry in view.writes_inside(path.parent)
+                if relpath == path.name and entry is not None
             ),
             None,
         )
@@ -1000,7 +998,7 @@ def _helper_below(absolute: str, directories: tuple[str, ...]) -> bool:
 @contextlib.contextmanager
 def _recording(recorder: _Recorder) -> Generator[None]:
     """Patch the I/O entry points, ``_REGIONS``, a prediction's walk through its record of
-    restores (``workspace.restored_resolution``), the restore of a tracked path and each view
+    restores (``resolution.restored_resolution``), the restore of a tracked path and each view
     read (``_VIEW_READS``, of the disk and of a prediction's view, and a listing through a view,
     ``View.listdir``, as the view's ``scandir``) to report to ``recorder``."""
     with pytest.MonkeyPatch.context() as patch:
@@ -1024,9 +1022,9 @@ def _recording(recorder: _Recorder) -> Generator[None]:
         for module, name in _REGIONS:
             patch.setattr(module, name, functools.partial(recorder.region, getattr(module, name)))
         patch.setattr(
-            workspace,
+            resolution,
             "restored_resolution",
-            functools.partial(recorder.region, workspace.restored_resolution),
+            functools.partial(recorder.region, resolution.restored_resolution),
         )
         patch.setattr(
             tracked_restore,
@@ -1136,7 +1134,7 @@ def _helper_run(  # noqa: PLR0913 - the case: project, copy, mode, flags, writes
     entries = _helper_entries(where)
     # A restore's lock is named by a hash of the absolute path it restores, so each copy names
     # the lock of each tracked path differently
-    for tracked in track.discover_pvt_files(where):
+    for tracked in track.discover_pvt_files(where, view=workspace.DISK, published=None):
         relative = os.path.relpath(tracked, where)
         entries[cache._restore_target_token(pathlib.Path(tracked))] = f"<lock of {relative}>"
     if flags.checkout_missing:

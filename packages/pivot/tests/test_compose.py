@@ -2256,7 +2256,11 @@ def test_stage_returning_path_takes_ownership_of_file_and_directory(
     dir_identity, dir_hash = next(iter(dir_lock["output_hashes"].items()))
     assert types.is_dir_hash(dir_hash), "Directory output should be recorded as a listing record"
     members = listing.read(
-        stage_lock.output_listing_path(dir_identity), dir_hash, None, view=workspace.DISK
+        stage_lock.output_listing_path(dir_identity),
+        dir_hash,
+        None,
+        view=workspace.DISK,
+        published=None,
     )
     assert sorted(entry["relpath"] for entry in members["files"]) == ["a.txt", "sub/b.txt"]
 

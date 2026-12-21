@@ -42,6 +42,7 @@ from pivot.storage import (
     lock,
     naming,
     path_forms,
+    resolution,
     state,
     track,
     workspace,
@@ -271,7 +272,8 @@ def _current_hash(
     (``cache.hash_file_record``, which reads a symlink to an object a download publishes as that
     object), or None where no file is there: nothing, a directory, a FIFO, a socket or a device,
     and, read through ``view``, an entry the run's writes before the read remove or a link whose
-    resolution meets one (``View.removed``). A regular file there that cannot be read raises."""
+    resolution meets one (``View.removed``). A regular file there that cannot be read raises, and
+    so does a ``stat`` of it that fails for another reason than no file, as ``Path.is_file``."""
     if (restored := view.restored(path)) is not None:
         record = restored.file()
         return None if record is None else record["hash"]
@@ -280,7 +282,13 @@ def _current_hash(
     try:
         return cache.hash_file_record(path, published=published, view=view)["hash"]
     except OSError:
-        if path.is_file():
+        try:
+            mode = view.stat(path).st_mode
+        except OSError as error:
+            if error.errno not in state_dir_mod.NO_FILE_ERRNO:
+                raise
+            return None
+        if stat.S_ISREG(mode):
             raise
         return None
 
@@ -586,20 +594,7 @@ def _lstat_mode(path: str | pathlib.Path, view: state_dir_mod.View) -> int | Non
         return 0
 
 
-def is_stage_member(
-    pvt_path: pathlib.Path,
-    data: track.PvtData | None,
-    members: StageMembers,
-    located: pathlib.Path,
-    cache_dir: pathlib.Path,
-) -> bool:
-    """Whether the ``*.pvt`` at ``pvt_path``, whose bytes are at ``located``, is a member, read in
-    the cache at ``cache_dir`` (the object root) and on the disk as they stand (``_is_member``):
-    the start's member check, before the run writes anything."""
-    return _is_member(pvt_path, data, members, located, cache.Published(cache_dir), workspace.DISK)
-
-
-def _is_member(  # noqa: PLR0913 - the sidecar beside where its content is read
+def is_stage_member(  # noqa: PLR0913 - the sidecar beside where its content is read
     pvt_path: pathlib.Path,
     data: track.PvtData | None,
     members: StageMembers,
@@ -609,7 +604,8 @@ def _is_member(  # noqa: PLR0913 - the sidecar beside where its content is read
 ) -> bool:
     """Whether the ``*.pvt`` at ``pvt_path``, whose bytes are at ``located`` and parse to
     ``data``, is a member: listed, and either unparsed or holding a recorded content as the
-    run's downloads leave it (``published``) and as read through ``view`` (``_current_hash``)."""
+    run's downloads leave it (``published``) and as read through ``view`` (``_current_hash``).
+    The start's member check (``member_skip.own_member_skip``) passes the start's stores."""
     if pvt_path not in members:
         return False
     return data is None or _current_hash(located, published, view) in members[pvt_path]
@@ -619,11 +615,12 @@ def read_sidecar(
     path: pathlib.Path, published: cache.Published, view: state_dir_mod.View
 ) -> track.PvtData | None:
     """The ``.pvt`` at ``path`` as the run reads it once its downloads and its writes before the
-    read ran (``track.read_pvt_file``): a symlink whose resolution the writes remove reads
-    nothing, as the run's read of a link left dangling (``View.removed``), whatever its target
-    is; a symlink to an object a download publishes, which the cache lacks now, reads that
-    object's bytes (``cache.Published.linked_bytes``, ``track.read_pvt_bytes``); None where
-    those bytes are not read either."""
+    read ran (``track.read_pvt_bytes`` of the bytes ``workspace.read_bytes`` gives through
+    ``view``; none where no file is there or this user cannot read it, as
+    ``track.read_pvt_file``): a symlink whose resolution the writes remove reads nothing, as the
+    run's read of a link left dangling (``View.removed``), whatever its target is; a symlink to an
+    object a download publishes, which the cache lacks now, reads that object's bytes
+    (``cache.Published.linked_bytes``); None where those bytes are not read either."""
     if (restored := view.restored(path)) is not None:
         record = restored.file()
         if record is None:
@@ -634,8 +631,11 @@ def read_sidecar(
             return None
     if view.removed(path):
         return None
-    data = track.read_pvt_file(path)
-    if data is not None or not path.is_symlink():
+    try:
+        data = track.read_pvt_bytes(workspace.read_bytes(view, path, published), path)
+    except (FileNotFoundError, PermissionError):
+        data = None
+    if data is not None or not state_dir_mod.is_symlink(view, path):
         return data
     linked = published.linked_bytes(path, view)
     return None if linked is None else track.read_pvt_bytes(linked, path)
@@ -721,7 +721,7 @@ def _find_in_tree(  # noqa: PLR0913 - the walk's place beside what it reads
         data = read_sidecar(located, published, view)
         if members is None:
             members = members_of(output_path) if members_of is not None else {}
-        if _is_member(pvt_path, data, members, located, published, view):
+        if is_stage_member(pvt_path, data, members, located, published, view):
             continue
         found[pvt_path] = SidecarOverlap(
             tracked_path=None if data is None else pvt_path.parent / data["path"],
@@ -1027,7 +1027,7 @@ def _metadata_controls(
     """Resolve controls once per logical/physical root, readable state directories, cache
     location and store layout: each control path and where it resolves, named by that control
     path, then each other entry its resolution walks through on the disk
-    (``workspace.walked_entries``), named by the first control path whose walk meets it.
+    (``resolution.walked_entries``), named by the first control path whose walk meets it.
     Replacing such an entry, or a directory holding it, cuts the control path off as replacing
     the control path does: a symlink on the way, or a directory the walk leaves again by ``..``.
     The refusal keeps every write of the run from removing one of them, so the disk shows them as
@@ -1063,7 +1063,7 @@ def _metadata_controls(
             located.setdefault(location, control)
     walked = dict[pathlib.Path, pathlib.Path]()
     for control in controls:
-        for entry in workspace.walked_entries(control):
+        for entry in resolution.walked_entries(control):
             walked.setdefault(entry, control)
     return (
         *(

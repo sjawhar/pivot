@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import lmdb
 
+from pivot import state_dir as state_dir_mod
 from pivot import types
 from pivot.storage import cache, lock, ownership, state, track
 from pivot.storage import store as store_mod
@@ -178,13 +179,15 @@ def own_member_skip(
             attribute_listing_errors=attribute_listing_errors,
         )
     )
+    published = cache.Published(cache_dir) if foresee is None else foresee.published
+    view = lock.view_of(foresee)
 
     def skip(pvt_path: pathlib.Path, data: track.PvtData | None) -> bool:
         path = ownership.normalized(pvt_path)
         loaded = [output for output in path.parents if output in outputs]
         if loaded:
             return any(
-                ownership.is_stage_member(path, data, members_of(output), path, cache_dir)
+                ownership.is_stage_member(path, data, members_of(output), path, published, view)
                 for output in loaded
             )
         other = recorded()
@@ -193,12 +196,12 @@ def own_member_skip(
         recorded_hashes = other.no_commit.get(path)
         if (
             recorded_hashes is not None
-            and path.is_file()
-            and cache.hash_file(path)[0] in recorded_hashes
+            and state_dir_mod.is_file(view, path)
+            and cache.hash_file_through(path, view=view)[0] in recorded_hashes
         ):
             return True
         return any(
-            ownership.is_stage_member(path, data, other.members_of(output), path, cache_dir)
+            ownership.is_stage_member(path, data, other.members_of(output), path, published, view)
             for output in path.parents
             if output in other.outputs
         )

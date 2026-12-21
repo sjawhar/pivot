@@ -153,6 +153,7 @@ def test_hash_dependencies_directory_preserves_its_listing(tmp_path: pathlib.Pat
         store.WorkspaceStore(tmp_path, "p", {}),
         hashed_dirs=hashed_dirs,
         view=workspace.DISK,
+        published=None,
     )
 
     assert missing == []

@@ -152,7 +152,7 @@ def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can com
         if walked is None:
             committed = listing.output_listing_path(
                 lock.current_stages_dir(
-                    stages_dirs[directory.producer], directory.producer, view, published
+                    stages_dirs[directory.producer], directory.producer, view, published=published
                 ),
                 directory,
             )
@@ -248,7 +248,7 @@ class TrackedFiles(NamedTuple):
     start finds it once its step 4 ran (``engine.start.Start.foresight``), which no later write
     of the run reaches, through which a tracked directory's listing is read, as the start reads
     it. Every path a restore of the run writes takes its hash from the decision's view, as the
-    shared hashing reads it (``state_dir.View.restored``, ``state_dir.View.restored_in``)."""
+    shared hashing reads it (``state_dir.View.restored``, ``state_dir.View.writes_inside``)."""
 
     allow_missing: bool
     files: Mapping[str, track.PvtData] | None
@@ -375,12 +375,12 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
     dependency it holds; the workspace's for every other, as ``view`` reads it
     (``stage_files.hash_dependencies``, with ``state_db``): an entry a restore of the run's
     earlier writes leaves in place, and a directory holding one, hashed as that restore writes it
-    (``state_dir.View.restored``, ``state_dir.View.restored_in``: a prediction's, as those writes
-    leave it; the run's disk holds what it restored), a dependency whose resolution the earlier
-    writes remove missing (``View.removed``), and a directory hashed leaving out, unread, each
-    entry they remove there (``View.skipped``). For one missing, the ``.pvt`` hash of the tracked
-    file ``tracked`` counts present that tracks it, a tracked directory's listing read as the
-    run's start finds it once its step 4 ran (``find_tracked_hash``), else, with
+    (``state_dir.View.restored``, ``state_dir.View.writes_inside``: a prediction's, as those
+    writes leave it; the run's disk holds what it restored), a dependency whose resolution the
+    earlier writes remove missing (``View.removed``), and a directory hashed leaving out, unread,
+    each entry they remove there (``View.writes_inside``). For one missing, the ``.pvt`` hash of
+    the tracked file ``tracked`` counts present that tracks it, a tracked directory's listing read
+    as the run's start finds it once its step 4 ran (``find_tracked_hash``), else, with
     ``tracked.allow_missing``, the hash ``recorded`` (the stage's lock, None for none) holds. A
     dependency's resolved form, by which it is or lies inside a tracked path, is its resolution
     through ``view`` (``path_forms.forms``), so a symlink those writes remove leads it nowhere.

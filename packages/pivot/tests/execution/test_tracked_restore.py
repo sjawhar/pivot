@@ -65,6 +65,7 @@ def _predicted(
         tolerate_failed_restore=tolerate_failed_restore,
         links_refused=helpers.links_refused(root),
         published=cache.Published(config.locate_cache_dir() / "files"),
+        view=workspace.DISK,
     )
 
 
@@ -81,6 +82,7 @@ def _restored(
         outputs=outputs or {},
         links_refused=helpers.links_refused(root),
         published=cache.Published(config.locate_cache_dir() / "files"),
+        view=workspace.DISK,
     ).missing
 
 
@@ -93,6 +95,7 @@ def _refused(root: pathlib.Path) -> executor_core.MissingTrackedFiles:
         checkout_missing=True,
         links_refused=helpers.links_refused(root),
         published=cache.Published(config.locate_cache_dir() / "files"),
+        view=workspace.DISK,
     )
 
 

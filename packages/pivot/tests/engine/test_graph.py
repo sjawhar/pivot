@@ -555,6 +555,7 @@ def _helper_missing_tracked(root: Path, *paths: str) -> list[str]:
         outputs={},
         links_refused={},
         published=cache.Published(config.locate_cache_dir() / "files"),
+        view=workspace.DISK,
     ).missing.paths
 
 
@@ -940,6 +941,7 @@ def test_get_runnable_stages_reports_a_missing_tracked_file_a_fifo_stands_in_onc
             outputs={},
             links_refused={},
             published=cache.Published(config.locate_cache_dir() / "files"),
+            view=workspace.DISK,
         ).missing.paths,
         lambda: helpers.free_fifo(fifo),
     )

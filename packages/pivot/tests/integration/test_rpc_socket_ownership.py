@@ -2588,7 +2588,7 @@ def _helper_assert_rpc_committed(
 ) -> None:
     output = project_root / "data" / "test" / "record.txt"
     assert output.read_text() == "committed by the real RPC worker\n"
-    materialized = cache.hash_file_record(output, view=workspace.DISK)
+    materialized = cache.hash_file_record(output, view=workspace.DISK, published=None)
     data = lock.StageLock("test/record", lock.get_stages_dir(project_root / ".pivot")).read(
         cache_dir=cache_dir / "files", foresee=None
     )
@@ -2745,7 +2745,7 @@ def test_watch_tui_quit_does_not_wait_for_an_rpc_worker(
                 cache_dir = pathlib.Path((reports / "cache-dir").read_text())
                 output = project_root / "data" / "test" / "record.txt"
                 assert output.read_text() == "committed by the real RPC worker\n"
-                output_hash = cache.hash_file_record(output, view=workspace.DISK)
+                output_hash = cache.hash_file_record(output, view=workspace.DISK, published=None)
                 with state.StateDB(project_root / ".pivot", readonly=True) as db:
                     record = db.get_no_commit_record("test/record")
                 assert record is not None, "the startup run left no no-commit record"

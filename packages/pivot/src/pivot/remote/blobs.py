@@ -109,7 +109,7 @@ def output_blobs(
                 if data is not None:
                     state_dir_mod.report_legacy_state_dir(stage_lock.stages_dir.parent)
                     return listing.parse(data, record, other)
-        return listing.read(committed, record, files_dir, view=workspace.DISK)
+        return listing.read(committed, record, files_dir, view=workspace.DISK, published=None)
 
     return blob_hashes(
         hash_info,

@@ -353,13 +353,15 @@ def workspace_keys(
     *,
     project_root: pathlib.Path,
     cache_dir: pathlib.Path | None,
+    published: cache.Published,
     view: state_dir.View,
 ) -> list[tuple[str, str]]:
     """The (instance key, file key) of each file of a template's source directory as the
-    workspace holds it at ``directory``, read through ``view``, hashed as recording a listing
-    hashes it (``cache.hash_directory``, ``cache_dir`` the object root). A ``--no-commit`` run
-    writes no listing, so once the producer has finished it reads the keys here, holding the READ
-    lock on the directory (``engine``); its dry run reads here, with no lock, the keys of a
+    workspace holds it at ``directory``, read through ``view`` and ``published`` (the run's
+    downloads, which a link to an object they publish is hashed by), hashed as recording a
+    listing hashes it (``cache.hash_directory``, ``cache_dir`` the object root). A ``--no-commit``
+    run writes no listing, so once the producer has finished it reads the keys here, holding the
+    READ lock on the directory (``engine``); its dry run reads here, with no lock, the keys of a
     directory whose listing neither the committed file nor the cache holds in a usable form, of a
     producer the run skips (``source_keys``' ``workspace``).
 
@@ -368,7 +370,9 @@ def workspace_keys(
         PipelineConfigError: A file's key cannot name a stage, or two files share a key.
     """
     try:
-        hashed = cache.hash_directory(directory, view=view, cache_dir=cache_dir)
+        hashed = cache.hash_directory(
+            directory, view=view, cache_dir=cache_dir, published=published
+        )
     except FileNotFoundError:
         shown = project.to_relative_path(directory, project_root)
         raise exceptions.ListingMissingError(f"the directory {shown} is missing") from None
@@ -497,13 +501,14 @@ def read_keys(  # noqa: PLR0913 - the source and its producer beside where its l
     cache_dir: pathlib.Path | None,
     published: cache.Published,
     view: state_dir.View,
+    on_stale: listing.OnStale = listing.OnStale.WARN,
 ) -> list[tuple[str, str]]:
     """The (instance key, file key) of each file of directory output ``source``, by the listing
     ``producer``'s lock (``lock_data``) records for it: the listing committed beside the lock
     that is current (``lock.current_stages_dir``), the choice and the listing both read through
     ``view`` and ``published``, else the cache's copy as the run's downloads leave it, also past
-    a committed listing the read refuses (``listing.read`` with ``published``; the run's is
-    empty).
+    a committed listing the read refuses (``listing.read`` with ``published`` and ``on_stale``;
+    the run's is empty).
 
     Raises:
         ListingMissingError: The lock records no such directory, or neither the committed
@@ -518,9 +523,13 @@ def read_keys(  # noqa: PLR0913 - the source and its producer beside where its l
             + f"'{types.identity_key(source)}'"
         )
     stages_dir = lock.get_stages_dir(registry.get_stage_state_dir(producer, default_state_dir))
-    current = lock.current_stages_dir(stages_dir, producer["name"], view, published)
+    current = lock.current_stages_dir(stages_dir, producer["name"], view, published=published)
     committed = lock.committed_listing(lock_data, listing.output_listing_path(current, source))
-    return keys_of(listing.read(committed, record, cache_dir, view=view, published=published))
+    return keys_of(
+        listing.read(
+            committed, record, cache_dir, view=view, on_stale=on_stale, published=published
+        )
+    )
 
 
 UPSTREAM_NOT_EXPANDED_REASON = "mapped over the instances of '{}', which is not expanded"
@@ -715,6 +724,7 @@ def source_keys(  # noqa: PLR0913 - the source and its producer beside where its
     resolved: ResolvedListingLookup | None,
     workspace: store_mod.WorkspaceStore | None,
     view: state_dir.View,
+    on_stale: listing.OnStale = listing.OnStale.WARN,
 ) -> SourceKeys:
     """The (key, file key) of each file of directory output ``source`` of ``producer``, whose
     lock is ``lock_data``, as ``expand_current`` reads them: for a producer the run-cache walk
@@ -724,11 +734,11 @@ def source_keys(  # noqa: PLR0913 - the source and its producer beside where its
     (``published``, the walk's; the run's is empty), so a listing a row's read downloaded stands
     in for the object the cache lacks, past a committed file that is missing or refused alike.
     Then ``workspace`` (``workspace_keys``). The workspace and the stages directories are read
-    through ``view``. A listing the walk read is checked against the record as the run's read
-    of that cache object checks it (``listing.read_downloaded``). Or why its templates cannot
-    expand, with the record of a listing that none holds, including the words for hash, count
-    and size refusals: a run-cache row's for a producer the walk resolved from a row, its lock's
-    for any other."""
+    through ``view``, each listing read with ``on_stale`` (``listing.read``). A listing the walk
+    read is checked against the record as the run's read of that cache object checks it
+    (``listing.read_downloaded``). Or why its templates cannot expand, with the record of a
+    listing that none holds, including the words for hash, count and size refusals: a run-cache
+    row's for a producer the walk resolved from a row, its lock's for any other."""
     record = recorded_directory(source, lock_data)
     walked = None if record is None or resolved is None else resolved(source, record["hash"])
     recorded_by = listing.LOCK_OR_PVT_RECORDS if walked is None else listing.RUN_CACHE_ROW_RECORDS
@@ -740,6 +750,7 @@ def source_keys(  # noqa: PLR0913 - the source and its producer beside where its
                     record,
                     cache_dir,
                     view=view,
+                    on_stale=on_stale,
                     recorded_by=recorded_by,
                     published=published,
                 )
@@ -758,6 +769,7 @@ def source_keys(  # noqa: PLR0913 - the source and its producer beside where its
                 cache_dir=cache_dir,
                 published=published,
                 view=view,
+                on_stale=on_stale,
             ),
             None,
         )
@@ -769,6 +781,7 @@ def source_keys(  # noqa: PLR0913 - the source and its producer beside where its
                     workspace.resolve_display_path(output),
                     project_root=project.get_project_root(),
                     cache_dir=cache_dir,
+                    published=published,
                     view=view,
                 )
             except (exceptions.ListingMissingError, exceptions.PipelineConfigError) as error:

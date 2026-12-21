@@ -186,7 +186,11 @@ def test_a_v0_11_3_lock_reads_the_same(tmp_path: pathlib.Path) -> None:
     read = {name: lock.StageLock(name, stages_dir).read(foresee=None) for name in _V0_11_3_LOCKS}
     plan_lock = lock.StageLock("fmt/plan", stages_dir)
     members = listing.read(
-        plan_lock.output_listing_path(_PLAN), _PLAN_RECORD, None, view=workspace.DISK
+        plan_lock.output_listing_path(_PLAN),
+        _PLAN_RECORD,
+        None,
+        view=workspace.DISK,
+        published=None,
     )
 
     assert read == _V0_11_3_LOCKS

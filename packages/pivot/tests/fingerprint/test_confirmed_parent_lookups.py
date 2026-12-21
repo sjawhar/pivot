@@ -27,6 +27,7 @@ finder (``CPH0``). A restored extension module and a restored source file (``FX1
 each take one confirming interpreter: its reads and the parent's give one answer."""
 
 import contextlib
+import functools
 import importlib
 import importlib.machinery
 import importlib.util
@@ -44,6 +45,7 @@ import xxhash
 from tests import conftest
 
 from pivot import (
+    config,
     exceptions,
     fingerprint,
     import_origin,
@@ -78,7 +80,7 @@ class _Writes:
         self.root: pathlib.Path = root
         self.view: workspace.Foreseen = workspace.Foreseen.empty()
         self.published: cache.Published = cache.Published(root / "cache")
-        self._made: list[tuple[pathlib.Path, bytes | None]] = []
+        self._made: list[tuple[pathlib.Path, bytes | pathlib.Path | None]] = []
 
     def file(self, relpath: str, text: str) -> None:
         """Restore file ``relpath`` holding ``text``, from a cache object of its bytes."""
@@ -94,6 +96,70 @@ class _Writes:
             ),
         )
         self._made.append((self.root / relpath, data))
+
+    def checked_out(self, relpath: str, data: bytes, mode: config.CheckoutMode) -> None:
+        """Restore file ``relpath`` holding ``data`` from a cache object of its bytes, which the
+        cache holds, checked out as ``mode``: a symlink naming that object, or a copy of it."""
+        digest = xxhash.xxh64(data).hexdigest()
+        target = cache.get_cache_path(self.root / "cache", digest)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        self.view.restore(
+            self.root / relpath,
+            restore_record.Restored(
+                types.FileHash(hash=digest, isexec=False),
+                None,
+                size=len(data),
+                checkouts={"": restore_record.Checkout(mode, target)},
+            ),
+        )
+        linked = mode is config.CheckoutMode.SYMLINK
+        self._made.append((self.root / relpath, target if linked else data))
+
+    def checked_out_tree(
+        self, relpath: str, files: dict[str, bytes], mode: config.CheckoutMode
+    ) -> None:
+        """Restore directory ``relpath`` holding ``files``: as one symlink to the cache's whole
+        tree of it, which stands, or with each file copied from its object, which the cache
+        holds."""
+        tree = self.root / "cache" / "trees" / relpath
+        checkouts = dict[str, restore_record.Checkout]()
+        for name, data in files.items():
+            if mode is config.CheckoutMode.SYMLINK:
+                (tree / name).parent.mkdir(parents=True, exist_ok=True)
+                (tree / name).write_bytes(data)
+                continue
+            target = cache.get_cache_path(self.root / "cache", xxhash.xxh64(data).hexdigest())
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            checkouts[name] = restore_record.Checkout(mode, target)
+            self._made.append((self.root / relpath / name, data))
+        if mode is config.CheckoutMode.SYMLINK:
+            checkouts[""] = restore_record.Checkout(mode, tree)
+            self._made.append((self.root / relpath, tree))
+        self.view.restore(
+            self.root / relpath,
+            restore_record.Restored(
+                types.DirHash(
+                    hash="fedcba9876543210",
+                    size=sum(len(data) for data in files.values()),
+                    nfiles=len(files),
+                ),
+                listing.DirListing(
+                    files=[
+                        types.DirManifestEntry(
+                            relpath=name,
+                            hash=xxhash.xxh64(data).hexdigest(),
+                            size=len(data),
+                            isexec=False,
+                        )
+                        for name, data in sorted(files.items())
+                    ],
+                    empty_dirs=[],
+                ),
+                checkouts=checkouts,
+            ),
+        )
 
     def directory(self, relpath: str, inner: str, text: str) -> None:
         """Restore directory ``relpath`` holding the file ``inner``, as a restore of an output
@@ -131,8 +197,11 @@ class _Writes:
         for path, data in self._made:
             if data is None:
                 path.unlink()
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(data, pathlib.Path):
+                path.symlink_to(data)
             else:
-                path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(data)
         run_writes.disk_written()
 
@@ -237,23 +306,26 @@ def test_a_parent_init_written_between_two_disk_checks_is_confirmed_again(
     assert _three("cpb.ns", writes) == (True, True, True)
 
 
-def test_a_held_module_only_the_view_moves_is_confirmed_by_its_own_stages_check(
-    tmp_path: pathlib.Path, hold: "_Hold"
+def test_a_held_module_only_the_view_moves_is_confirmed_with_the_sessions_first_check(
+    tmp_path: pathlib.Path, hold: "_Hold", mocker: "MockerFixture"
 ) -> None:
     """`vrh_other` and `vrh_moved` are held from ``b``; the run restores both into ``a``, first
     on the path, so a worker imports them from there. The session's first check, of a stage
-    covering `vrh_other`, also scans every held module on the disk, where `vrh_moved` is where
-    it was held, so no confirmation of it is prepared. The check of a stage covering `vrh_moved`
-    finds it elsewhere through its own view and confirms and refuses it itself, as the run's
-    check does once the restore wrote it."""
+    covering `vrh_other`, also scans every held module through its view, where `vrh_moved` is
+    elsewhere too, so its interpreter confirms both; the check of a stage covering `vrh_moved`
+    through the same view takes that confirmation and refuses, starting none, as the run's check
+    does once the restore wrote it."""
     root = tmp_path.resolve()
     _layout(root, {"a/": "", "b/vrh_other.py": _PLAIN, "b/vrh_moved.py": _PLAIN})
     hold([str(root / "a"), str(root / "b")], ["vrh_other", "vrh_moved"])
     writes = _Writes(root)
     writes.file("a/vrh_other.py", _PLAIN)
     writes.file("a/vrh_moved.py", _PLAIN)
+    started = mocker.spy(subprocess, "run")
 
     assert _refused("vrh_other", writes.foresee())
+    assert _refused("vrh_moved", writes.foresee())
+    assert started.call_count == 1
     assert _three("vrh_moved", writes) == (True, True, True)
 
 
@@ -591,26 +663,25 @@ def _helper_zip(archive: pathlib.Path, members: dict[str, str]) -> None:
 
 
 @pytest.mark.parametrize(
-    ("change", "differ"),
+    ("change", "differs"),
     [
-        pytest.param("member", {"archive-directory", "archive-member"}, id="member-bytes"),
-        pytest.param("added", {"archive-directory"}, id="member-added-after"),
-        pytest.param(None, set[str](), id="unchanged-control"),
+        pytest.param("member", True, id="member-bytes"),
+        pytest.param("added", True, id="member-added-after"),
+        pytest.param(None, False, id="unchanged-control"),
     ],
 )
-def test_a_kept_confirmation_replays_the_native_archive_reads_its_child_made(
+def test_a_kept_confirmation_replays_the_archive_read_its_child_made(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     mocker: "MockerFixture",
     change: str | None,
-    differ: set[str],
+    differs: bool,
 ) -> None:
-    """`zpk` is a package in a zip archive the run does not touch, so the confirming child
-    imports it with zipimport's own loader and records the archive's table and the bytes of
-    `zpk/__init__.py` zipimport read through that table's entry. The kept confirmation is
-    reused while both replay to those answers. A member added after the others changes the
-    table alone: the recorded entry still reads the same bytes. New bytes of `__init__.py`
-    change both. Either asks the child again, and it answers the same origin."""
+    """`zpk` is a package in a zip archive the run does not touch. The confirming child reads
+    the archive through its records, as it reads one the run restores, and records that read
+    of the archive's bytes. The kept confirmation is reused while that read replays to the same
+    bytes. New bytes of `__init__.py`, or a member added after the others, change them, and the
+    child is asked again; it answers the same origin."""
     archive = tmp_path.resolve() / "lib.zip"
     members = {"zpk/__init__.py": "VALUE = 1\n", "zpk/mod.py": _PLAIN}
     _helper_zip(archive, members)
@@ -625,22 +696,22 @@ def test_a_kept_confirmation_replays_the_native_archive_reads_its_child_made(
     assert failure is None
     assert first == {"zpk.mod": (("file", str(archive / "zpk" / "mod.py")), False)}
     (kept,) = loaded_source._confirmed.values()
-    assert {"archive-directory", "archive-member"} <= {op for op, _key, _answer in kept.reads}
+    assert ("bytes", str(archive)) in {(op, key) for op, key, _answer in kept.reads}
     if change == "member":
         _helper_zip(archive, {**members, "zpk/__init__.py": "VALUE = 2\n"})
     elif change == "added":
         _helper_zip(archive, {**members, "zpk/extra.py": _PLAIN})
 
-    replayed = {
-        op
+    replayed = any(
+        fingerprint.import_read(op, key) != answer
         for op, key, answer in kept.reads
-        if op.startswith("archive-") and fingerprint.import_read(op, key) != answer
-    }
+        if (op, key) == ("bytes", str(archive))
+    )
     again, failure = loaded_source._confirm(
         ["zpk.mod"], view_finder.OverlayRecords({}, (), None), None
     )
 
-    assert replayed == differ
+    assert replayed is differs
     assert failure is None
     assert again == first
     assert started.call_count == (1 if change is None else 2)
@@ -662,16 +733,16 @@ def _helper_report_here(args: list[str], **_options: object) -> subprocess.Compl
     return subprocess.CompletedProcess(args, 0, b"", b"")
 
 
-def _helper_confirm_fastmod() -> (
-    "tuple[dict[str, tuple[import_origin.Origin | None, bool]], str | None]"
-):
-    """A worker's place of `vr_fastmod`, predicted where the stage reads the workspace, then
+def _helper_confirmed(
+    name: str,
+) -> "tuple[dict[str, tuple[import_origin.Origin | None, bool]], str | None]":
+    """A worker's place of module `name`, predicted where the stage reads the workspace, then
     confirmed by an interpreter given the records of that view."""
     foresee = fingerprint.scope_foresee()
     with contextlib.ExitStack() as scratch:
         records = view_finder.overlay_records(foresee, scratch)
-        loaded_source.worker_origin("vr_fastmod")
-        return loaded_source._confirm(["vr_fastmod"], records, foresee)
+        loaded_source.worker_origin(name)
+        return loaded_source._confirm([name], records, foresee)
 
 
 @pytest.mark.parametrize(
@@ -705,8 +776,111 @@ def test_a_restored_module_file_takes_one_confirming_interpreter(
     started = mocker.patch.object(subprocess, "run", autospec=True, side_effect=_helper_report_here)
 
     with fingerprint.stage_fingerprint_scope("p/s", writes.foresee()):
-        (reported, failure), _evidence = fingerprint.until_current(_helper_confirm_fastmod)
+        (reported, failure), _evidence = fingerprint.until_current(
+            functools.partial(_helper_confirmed, "vr_fastmod")
+        )
 
     assert failure is None
     assert reported == {"vr_fastmod": (("file", str(project / f"vr_fastmod{suffix}")), False)}
     assert started.call_count == 1
+
+
+def _helper_linked_init(
+    root: pathlib.Path, writes: _Writes, mode: config.CheckoutMode
+) -> tuple[str, str]:
+    """`proj/vr_li/__init__.py`, beside `mod.py` on the disk, checked out as ``mode``; the search
+    path entry and the module a worker imports."""
+    _layout(root, {"proj/vr_li/mod.py": _PLAIN})
+    writes.checked_out("proj/vr_li/__init__.py", _PLAIN.encode(), mode)
+    return str(root / "proj"), "vr_li.mod"
+
+
+def _helper_linked_pkg(
+    root: pathlib.Path, writes: _Writes, mode: config.CheckoutMode
+) -> tuple[str, str]:
+    """`proj/vr_lp.pkg`, checked out as ``mode``, naming `extra/vr_lp`, which holds `mod.py`, for
+    package `proj/vr_lp`, whose `__init__` extends its path (`pkgutil.extend_path`)."""
+    _layout(root, {"proj/vr_lp/__init__.py": _EXTENDING, "extra/vr_lp/mod.py": _PLAIN})
+    writes.checked_out("proj/vr_lp.pkg", f"{root / 'extra' / 'vr_lp'}\n".encode(), mode)
+    return str(root / "proj"), "vr_lp.mod"
+
+
+def _helper_linked_archive(
+    root: pathlib.Path, writes: _Writes, mode: config.CheckoutMode
+) -> tuple[str, str]:
+    """`proj/lib.zip`, an entry of the search path holding package `vr_lz`, checked out as
+    ``mode``."""
+    held = io.BytesIO()
+    with zipfile.ZipFile(held, "w") as archive:
+        archive.writestr("vr_lz/__init__.py", _PLAIN)
+        archive.writestr("vr_lz/mod.py", _PLAIN)
+    _layout(root, {"proj/": ""})
+    writes.checked_out("proj/lib.zip", held.getvalue(), mode)
+    return str(root / "proj" / "lib.zip"), "vr_lz.mod"
+
+
+def _helper_linked_tree(
+    root: pathlib.Path, writes: _Writes, mode: config.CheckoutMode
+) -> tuple[str, str]:
+    """Package `proj/vr_lt`, holding `__init__.py` and `mod.py`, checked out as ``mode``: one
+    symlink to the cache's whole tree of it, or each file copied."""
+    _layout(root, {"proj/": ""})
+    writes.checked_out_tree(
+        "proj/vr_lt", {"__init__.py": _PLAIN.encode(), "mod.py": _PLAIN.encode()}, mode
+    )
+    return str(root / "proj"), "vr_lt.mod"
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        pytest.param(config.CheckoutMode.SYMLINK, id="linked-to-a-standing-object"),
+        pytest.param(config.CheckoutMode.COPY, id="copied"),
+    ],
+)
+@pytest.mark.parametrize(
+    "place",
+    [
+        pytest.param(_helper_linked_init, id="LS-package-init"),
+        pytest.param(_helper_linked_pkg, id="LP-pkg-file"),
+        pytest.param(_helper_linked_archive, id="LZ-search-path-archive"),
+        pytest.param(_helper_linked_tree, id="LT-package-directory"),
+    ],
+)
+def test_a_file_a_restore_links_to_a_standing_object_takes_one_confirming_interpreter(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: "MockerFixture",
+    place: "Callable[[pathlib.Path, _Writes, config.CheckoutMode], tuple[str, str]]",
+    mode: config.CheckoutMode,
+) -> None:
+    """A restore leaves a file the confirming interpreter reads to import a package as a symlink
+    to its object, which the cache holds (a cache on another device takes the symlink
+    checkout), or, as the control, as a copy: the package's `__init__`, a `.pkg` file its
+    `pkgutil.extend_path` reads, an archive on the search path, or the package's directory as one
+    link to the cache's whole tree. The interpreter reads a linked file's bytes on the disk, where
+    the object stands, and the parent's read of that fact gives the same bytes, so one
+    interpreter confirms the module, at the place a confirmation on the disk the run leaves
+    gives."""
+    root = tmp_path.resolve()
+    writes = _Writes(root)
+    entry, name = place(root, writes, mode)
+    monkeypatch.setattr(sys, "path", [entry, *sys.path])
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    monkeypatch.setattr(loaded_source, "_confirmed", type(loaded_source._confirmed)())
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    started = mocker.spy(subprocess, "run")
+    confirmed = functools.partial(_helper_confirmed, name)
+
+    with fingerprint.stage_fingerprint_scope("p/s", writes.foresee()):
+        (predicted, failure), _evidence = fingerprint.until_current(confirmed)
+    interpreters = started.call_count
+    writes.run()
+    with fingerprint.stage_fingerprint_scope("p/s", None):
+        (ran, ran_failure), _evidence = fingerprint.until_current(confirmed)
+
+    origin = ran[name][0]
+    assert (failure, ran_failure) == (None, None)
+    assert origin is not None and origin[0] == "file", ran
+    assert predicted == ran
+    assert interpreters == 1

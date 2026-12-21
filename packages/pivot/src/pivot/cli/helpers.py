@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from pivot.expansion import Expansion
     from pivot.registry import PipelineLike, RegistryStageInfo
     from pivot.remote.run_cache import RemoteRef, RowPush
+    from pivot.state_dir import View
     from pivot.status import WalkResult
     from pivot.storage import listing, lock, track
     from pivot.storage.store import WorkspaceStore
@@ -355,7 +356,7 @@ def refuse_as_the_tui_starts(*, tui: bool) -> None:
     from pivot.executor import core as executor_core
 
     admission.refuse_hidden_dependencies(
-        discovery.import_session_root(), (), executor_core.TRACKER_CHILDREN, None
+        discovery.import_session_root(), (), executor_core.TRACKER_CHILDREN, foresee=None
     )
 
 
@@ -449,18 +450,20 @@ def restorable_tracked_files(
     checkout_modes: list[CheckoutMode],
     force: bool = False,
     listing_errors: dict[pathlib.Path, OSError] | None = None,
+    view: View,
 ) -> Effects:
     """What the restores of the paths of ``tracked`` (the checkout's discovered ``.pvt`` files)
     the workspace lacks leave, whose objects the cache at ``cache_dir`` (the cache object root)
     holds: a file's object, or a directory's listing and every file object it names, read on the
-    disk as checkout finds it. A checkout with no targets restores them before any stage reads
-    them, so its expansion of the mapped stages (``expand_mapped_stages``'s ``restorable``)
-    starts from what they leave: each entry they write (``restore_record.Restored``, a symlink with
-    the real path it names included), each entry they delete and each directory they make
-    writable. Checkout starts their restores in the order of ``tracked`` (one task per path,
-    ``_checkout_restore``), so each is foreseen after the ones before it, through one
-    ``cache.ForeseenRestores`` (``executor.tracked_restore.foresee_restore``), as the run's plan
-    foresees its restores in its own order; restores that run at once are foreseen as if each
+    disk through ``view`` as checkout finds it (the start's, before any write). A checkout with
+    no targets restores them before any stage reads them, so its expansion of the mapped stages
+    (``expand_mapped_stages``'s ``restorable``) starts from what they leave: each entry they
+    write (``restore_record.Restored``, a symlink with the real path it names included), each
+    entry they delete and each directory they make writable. Checkout starts their restores in
+    the order of ``tracked`` (one task per path, ``_checkout_restore``), so each is foreseen
+    after the ones before it, through one ``cache.ForeseenRestores``
+    (``executor.tracked_restore.foresee_restore``), as the run's plan foresees its restores in
+    its own order; restores that run at once are foreseen as if each
     ended before the next began. With ``force`` (`pivot checkout --force`), which replaces each
     tracked path the workspace holds too, that replacement is foreseen in its turn, with the
     entry in place, for the bits it sets and what it writes.
@@ -472,6 +475,7 @@ def restorable_tracked_files(
     receives each directory whose listing lookup raised an ``OSError``, left out here too;
     without it that ``OSError`` propagates."""
     from pivot import config, types
+    from pivot import state_dir as state_dir_mod
     from pivot.executor import tracked_restore
     from pivot.storage import cache as cache_mod
     from pivot.storage import naming, workspace
@@ -488,7 +492,7 @@ def restorable_tracked_files(
     foreseen: cache_mod.ForeseenRestores | None = None
     effects = workspace.Effects.none()
     for path, data in tracked.items():
-        present = pathlib.Path(path).exists()
+        present = state_dir_mod.exists(view, pathlib.Path(path))
         if present and not force:
             continue
         record = track_mod.pvt_to_hash_info(data)
@@ -500,7 +504,7 @@ def restorable_tracked_files(
                     data,
                     cache_dir,
                     published=published,
-                    view=workspace.DISK,
+                    view=view,
                 )
             except (exceptions.ListingMissingError, exceptions.CorruptListingError):
                 continue

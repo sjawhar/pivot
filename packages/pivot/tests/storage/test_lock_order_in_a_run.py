@@ -66,7 +66,9 @@ def test_the_lock_a_run_wrote_is_current_for_its_stage(
     try:
         for stage_name, state_dir in written.items():
             lock.record_lock_written(stage_name, upgraded_root / state_dir)
-        resolved = lock.resolve_stage_lock_path(stages_dir, "test/a", workspace.DISK)
+        resolved = lock.resolve_stage_lock_path(
+            stages_dir, "test/a", workspace.DISK, published=None
+        )
     finally:
         state_dir_mod.end_invocation(token)
 
@@ -82,11 +84,11 @@ def test_an_entry_overrides_a_kept_answer_until_the_entries_are_cleared(
 
     token = state_dir_mod.begin_invocation(report=False)
     try:
-        before = lock.resolve_stage_lock_path(stages_dir, "test/a", workspace.DISK)
+        before = lock.resolve_stage_lock_path(stages_dir, "test/a", workspace.DISK, published=None)
         lock.record_lock_written("test/a", upgraded_root / ".pivot")
-        written = lock.resolve_stage_lock_path(stages_dir, "test/a", workspace.DISK)
+        written = lock.resolve_stage_lock_path(stages_dir, "test/a", workspace.DISK, published=None)
         lock.clear_locks_written()
-        cleared = lock.resolve_stage_lock_path(stages_dir, "test/a", workspace.DISK)
+        cleared = lock.resolve_stage_lock_path(stages_dir, "test/a", workspace.DISK, published=None)
     finally:
         state_dir_mod.end_invocation(token)
 
@@ -103,7 +105,7 @@ def test_an_entry_outside_a_record_is_not_kept(upgraded_root: pathlib.Path) -> N
     lock.record_lock_written("test/a", upgraded_root / ".pivot")
 
     assert (
-        lock.resolve_stage_lock_path(stages_dir, "test/a", workspace.DISK)
+        lock.resolve_stage_lock_path(stages_dir, "test/a", workspace.DISK, published=None)
         == stages_dir / "test" / "a.lock"
     )
 
@@ -225,7 +227,7 @@ def test_current_stages_dir_is_the_directory_a_read_of_the_lock_takes_and_says_n
     token = state_dir_mod.begin_invocation(report=True, state_dirs={root: resolution})
     try:
         _record_written(root, written)
-        current = lock.current_stages_dir(stages_dir, stage_name, workspace.DISK)
+        current = lock.current_stages_dir(stages_dir, stage_name, workspace.DISK, published=None)
     finally:
         state_dir_mod.end_invocation(token)
     notices = [
@@ -287,6 +289,8 @@ def test_lock_ordering_tells_apart_outputs_that_differ_only_in_their_bit(
     configured_lock.write_text(yaml.safe_dump({**document, "outs": [{**output, "isexec": True}]}))
 
     with ordering():
-        resolved = lock.resolve_stage_lock_path(root / "s1" / "stages", "test/a", workspace.DISK)
+        resolved = lock.resolve_stage_lock_path(
+            root / "s1" / "stages", "test/a", workspace.DISK, published=None
+        )
 
     assert resolved == pivot_lock

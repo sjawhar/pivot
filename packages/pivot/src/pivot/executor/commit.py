@@ -638,12 +638,19 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
     stage_db = open_db(step.state_dir)
     hashed_dirs = dict[str, listing.HashedDirectory]()
     dep_hashes, missing, unreadable, _ = stage_files.hash_dependencies(
-        stage_info["deps"], step.store, stage_db, hashed_dirs=hashed_dirs, view=workspace.DISK
+        stage_info["deps"],
+        step.store,
+        stage_db,
+        hashed_dirs=hashed_dirs,
+        published=published,
+        view=workspace.DISK,
     )
     run_record = stage_db.get_no_commit_record(step.name)
     if stale_only:
         stage = opened.prepared.stage
-        settle.StepWrites(None, published, None).lock(step, stage, artifact_lock.LockMode.READ)
+        settle.StepWrites(run=None, published=published, foresight=None).lock(
+            step, stage, artifact_lock.LockMode.READ
+        )
         decided = step.decide(
             stage,
             functools.partial(open_db, step.state_dir),

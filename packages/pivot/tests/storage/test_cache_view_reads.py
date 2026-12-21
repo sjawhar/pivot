@@ -146,9 +146,13 @@ def test_a_link_in_a_directory_input_into_an_entry_the_run_removes_is_left_out_o
     )
     old_output.unlink()
     _helper_download(cache_dir, record["hash"])
-    ran = workspace_store.hash_artifact(_helper_input("inputs"), view=workspace.DISK)
+    ran = workspace_store.hash_artifact(
+        _helper_input("inputs"), view=workspace.DISK, published=None
+    )
 
-    clean = workspace_store.hash_artifact(_helper_input("clean"), view=workspace.DISK)
+    clean = workspace_store.hash_artifact(
+        _helper_input("clean"), view=workspace.DISK, published=None
+    )
     assert foreseen == ran == clean
 
 
@@ -363,7 +367,7 @@ def test_a_directory_restores_removal_of_a_stale_temporary_is_in_the_view_a_late
     (source / "a.txt").write_text("a")
     record = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
     assert types.is_dir_hash(record)
-    members = listing.read(None, record, cache_dir, view=workspace.DISK)
+    members = listing.read(None, record, cache_dir, view=workspace.DISK, published=None)
     data = tmp_path / "data"
     _helper_kept(data)
     stale = data / ".pivot_restore_stale.d1"
@@ -384,7 +388,9 @@ def test_a_directory_restores_removal_of_a_stale_temporary_is_in_the_view_a_late
     workspace_store.restore_problem(
         output, record, members=members, foreseen=foreseen, published=cache.Published(cache_dir)
     )
-    predicted = workspace_store.hash_artifact(_helper_input("data"), view=foreseen.workspace)
+    predicted = workspace_store.hash_artifact(
+        _helper_input("data"), view=foreseen.workspace, published=None
+    )
     restored = workspace_store.restore_from_cache(
         output,
         record,
@@ -393,7 +399,7 @@ def test_a_directory_restores_removal_of_a_stale_temporary_is_in_the_view_a_late
         published=cache.Published(cache_dir),
     )
 
-    ran = workspace_store.hash_artifact(_helper_input("data"), view=workspace.DISK)
+    ran = workspace_store.hash_artifact(_helper_input("data"), view=workspace.DISK, published=None)
     assert (restored, predicted) == (True, ran)
     assert sorted(os.listdir(data)) == ["S", "kept.txt"]
 
@@ -414,7 +420,7 @@ def test_a_directory_restore_into_a_parent_an_earlier_restore_makes_finds_no_lef
     (source / "a.txt").write_text("a")
     record = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
     assert types.is_dir_hash(record)
-    members = listing.read(None, record, cache_dir, view=workspace.DISK)
+    members = listing.read(None, record, cache_dir, view=workspace.DISK, published=None)
     other = tmp_path / "data" / "other.txt"
     path = tmp_path / "data" / "out"
     modes = [cache.CheckoutMode.COPY]
@@ -465,7 +471,7 @@ def test_a_directory_restore_into_a_directory_restored_over_a_file_finds_no_left
     path = data / "out"
     modes = [cache.CheckoutMode.COPY]
     members = {
-        name: listing.read(None, record, cache_dir, view=workspace.DISK)
+        name: listing.read(None, record, cache_dir, view=workspace.DISK, published=None)
         for name, record in records.items()
     }
     view = workspace.Foreseen.empty()
@@ -541,7 +547,9 @@ def test_a_link_to_an_object_a_download_publishes_hashes_from_its_listing_past_a
     target.parent.mkdir(parents=True)
     target.write_bytes(b"a\n")
     target.chmod(0o444)
-    ran = cache.hash_directory(tmp_path / "dir", cache_dir=files, view=workspace.DISK)
+    ran = cache.hash_directory(
+        tmp_path / "dir", cache_dir=files, view=workspace.DISK, published=None
+    )
 
     assert predicted["listing"] == ran["listing"] == listed
 
@@ -576,12 +584,16 @@ def test_a_file_restores_clear_of_a_killed_restores_leftover_is_in_the_view_a_la
         checkout_modes=modes,
         held_only=True,
     )
-    predicted = workspace_store.hash_artifact(_helper_input("data"), view=foreseen.workspace)
+    predicted = workspace_store.hash_artifact(
+        _helper_input("data"), view=foreseen.workspace, published=None
+    )
     restored = cache.restore_from_cache(
         path, record, cache_dir, checkout_modes=modes, state_dir=tmp_path / ".pivot"
     )
 
-    clean = workspace_store.hash_artifact(_helper_input("clean"), view=workspace.DISK)
+    clean = workspace_store.hash_artifact(
+        _helper_input("clean"), view=workspace.DISK, published=None
+    )
     assert isinstance(problem, restore_record.Restored), problem
     assert (restored, predicted) == (True, clean)
     assert sorted(os.listdir(data)) == ["kept.txt", "t.csv"]
@@ -663,7 +675,7 @@ def test_a_predictive_sweep_opens_no_lock_through_a_tree_a_restore_links(
     (source / "lock").write_text("lock\n")
     record = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.SYMLINK)
     assert types.is_dir_hash(record)
-    members = listing.read(None, record, cache_dir, view=workspace.DISK)
+    members = listing.read(None, record, cache_dir, view=workspace.DISK, published=None)
     old = time.time() - 2 * 3600
     os.utime(cache.tree_path(cache_dir, record["hash"]) / "lock", (old, old))
     directory = tmp_path / "data" / "d"
@@ -991,7 +1003,7 @@ def test_a_prefix_directory_a_link_leads_into_a_restored_directory_is_listed_as_
     (source / "m.txt").write_text("member\n")
     record = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.SYMLINK)
     assert types.is_dir_hash(record)
-    members = listing.read(None, record, cache_dir, view=workspace.DISK)
+    members = listing.read(None, record, cache_dir, view=workspace.DISK, published=None)
     (tmp_path / "data").mkdir()
     target = cache.get_cache_path(cache_dir, "ab0123456789abcd")
     assert not target.parent.exists()

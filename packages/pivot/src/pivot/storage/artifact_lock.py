@@ -248,7 +248,7 @@ def open_problem(path: pathlib.Path, view: state_dir_mod.View) -> OSError | None
         return state_dir_mod.os_error(errno.ENXIO, path)
     if stat.S_ISREG(mode):
         try:
-            read_only = state_dir_mod.on_read_only(view, path)
+            read_only = view.read_only(path)
         except OSError:
             # A filesystem that gives no statfs: no read tells a read-only mount there
             read_only = False

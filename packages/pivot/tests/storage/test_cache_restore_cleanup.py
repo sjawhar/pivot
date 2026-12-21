@@ -44,7 +44,9 @@ def _helper_cleanup_case(
     cache_dir = root / "cache" / "files"
     record = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
     members = (
-        listing.read(None, record, cache_dir, view=workspace.DISK) if is_dir_hash(record) else None
+        listing.read(None, record, cache_dir, view=workspace.DISK, published=None)
+        if is_dir_hash(record)
+        else None
     )
     path = root / "data" / "out"
     path.parent.mkdir()
@@ -342,7 +344,12 @@ def test_a_cleanup_s_chmod_stays_for_a_later_restore_after_its_own_restore_is_re
     predicted = list[restore_record.Restored | tuple[str, object, object] | bool | None]()
     for path, record in restores:
         preflight = cache.restore_preflight_problem(
-            path, record, cache_dir, foreseen, checkout_modes=modes
+            path,
+            record,
+            cache_dir,
+            foreseen,
+            published=cache.Published(cache_dir),
+            checkout_modes=modes,
         )
         if preflight is not None:
             predicted.append(_helper_said(preflight))
@@ -572,7 +579,12 @@ def test_restore_reads_the_write_permission_the_kernel_grants_not_the_mode_bits(
     with monkeypatch.context() as other_owner:
         helpers.stat_names_another_owner(other_owner, path.parent)
         preflight = cache.restore_preflight_problem(
-            path, record, cache_dir, foreseen, checkout_modes=modes
+            path,
+            record,
+            cache_dir,
+            foreseen,
+            published=cache.Published(cache_dir),
+            checkout_modes=modes,
         )
         problem = cache.restore_problem(
             path,
@@ -649,7 +661,7 @@ def test_restore_foresees_no_chmod_of_a_symlinked_directory_the_removal_never_ma
     cache_dir = tmp_path / "cache" / "files"
     record = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
     assert is_dir_hash(record)
-    members = listing.read(None, record, cache_dir, view=workspace.DISK)
+    members = listing.read(None, record, cache_dir, view=workspace.DISK, published=None)
     real = tmp_path / "real"
     real.mkdir()
     data = tmp_path / "data"
@@ -705,7 +717,9 @@ def _helper_stage_restore(
     ``store.WorkspaceStore.restore_from_cache`` makes it: its checks before the call
     (``cache.restore_preflight_problem``), whose error it raises, then ``cache.restore_from_cache``
     itself."""
-    problem = cache.restore_preflight_problem(path, record, cache_dir, None, checkout_modes=modes)
+    problem = cache.restore_preflight_problem(
+        path, record, cache_dir, None, published=cache.Published(cache_dir), checkout_modes=modes
+    )
     if problem is not None:
         return _helper_said(problem)
     return _helper_ran(
@@ -734,7 +748,13 @@ def _helper_stage_prediction(
     deletions and bits those checks foresaw the removal of stale temporaries making."""
     stale_cleanup = workspace.Effects.none()
     problem = cache.restore_preflight_problem(
-        path, record, cache_dir, foreseen, checkout_modes=modes, stale_cleanup=stale_cleanup
+        path,
+        record,
+        cache_dir,
+        foreseen,
+        published=cache.Published(cache_dir),
+        checkout_modes=modes,
+        stale_cleanup=stale_cleanup,
     )
     if problem is not None:
         return _helper_said(problem)
@@ -771,7 +791,7 @@ def test_a_stage_s_checks_foresee_no_chmod_of_a_symlinked_directory_for_a_stale_
     cache_dir = tmp_path / "cache" / "files"
     record = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
     assert is_dir_hash(record)
-    members = listing.read(None, record, cache_dir, view=workspace.DISK)
+    members = listing.read(None, record, cache_dir, view=workspace.DISK, published=None)
     real = tmp_path / "real"
     real.mkdir()
     data = tmp_path / "data"
@@ -843,7 +863,7 @@ def test_a_write_bit_an_earlier_restore_sets_holds_for_a_later_restore_into_that
         (
             data / "S",
             directory_record,
-            listing.read(None, directory_record, cache_dir, view=workspace.DISK),
+            listing.read(None, directory_record, cache_dir, view=workspace.DISK, published=None),
         ),
         (tmp_path / restored, file_record, None),
     ]

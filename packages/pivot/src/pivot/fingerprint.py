@@ -391,11 +391,9 @@ class _ExpectedDefaults:
 
 
 # An import fact the shared overlay reads (`restored_load.Overlay.fact`): an entry's kind, a
-# link's target, search permission, a directory's names, a file's bytes, and the directories and
-# members native zipimport reads from an archive.
-type _ImportFact = typing.Literal[
-    "entry", "link", "search", "listing", "bytes", "archive-directory", "archive-member"
-]
+# link's target, search permission, a directory's names, and a file's bytes, an archive's on a
+# search path included.
+type _ImportFact = typing.Literal["entry", "link", "search", "listing", "bytes"]
 _IMPORT_FACTS = frozenset(typing.get_args(_ImportFact.__value__))
 # A fact of this process's import system a module lookup reads (`view_finder._LookupFacts`,
 # `loaded_source.find_worker_spec`): the worker's search path, the working directory, the finders
@@ -448,8 +446,9 @@ class SourceEvidence:
     located: dict[_Read, object] = dataclasses.field(default_factory=dict[_Read, object])
     # The workspace reads that got two answers within the attempt, which made it unusable.
     changed: set[_Read] = dataclasses.field(default_factory=set[_Read])
-    # Where the first workspace read was made (`scope_foresee`); None means the disk.
-    read_through: lock.ForeseenStores | None = None
+    # Where the first workspace read was made (`scope_foresee`); None means the disk. Set again at
+    # the first read the attempt records (`_record_read_answers`).
+    read_through: lock.ForeseenStores | None = dataclasses.field(kw_only=True)
 
     def current(self) -> bool:
         # Old subjects can stay alive after their module bindings change on reexecution.
@@ -548,21 +547,31 @@ _pinned_reads: contextvars.ContextVar[Mapping[_Read, object] | None] = contextva
 class _Captured(dict[_Read, object]):
     """The workspace reads one computation made (`_located_captures`), each with the first answer
     it got, and whether one got a second answer (`conflicted`): no memo or cache keeps what such
-    a computation made, as no attempt keeps it either (`_record_located`)."""
+    a computation made, as no attempt keeps it either (`_record_located`). Entered, it is the
+    innermost of `_located_captures` until it is left."""
 
-    __slots__: tuple[str, ...] = ("conflicted",)
+    __slots__: tuple[str, ...] = ("_token", "conflicted")
 
     def __init__(self) -> None:
         super().__init__()
         self.conflicted: bool = False
+        self._token: contextvars.Token[tuple[_Captured, ...]] | None = None
+
+    def __enter__(self) -> typing.Self:
+        self._token = _located_captures.set((*_located_captures.get(), self))
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        assert self._token is not None
+        _located_captures.reset(self._token)
+        # A memo keeps this dict: its token would keep the outer computations' dicts too.
+        self._token = None
 
 
 # The workspace reads each memo entry being computed makes, innermost last, so an attempt that
 # later takes the entry records them as its own (`_record_read_answers`). A computation whose
-# value is kept with its reads adds a dict of its own for its duration, a memo's computation once
-# it has read the generation of the run's writes (`_MemoEntry`). Each sets and resets this
-# variable itself, with no context manager or helper: every workspace read of a stage takes that
-# path, and either's own calls would add to the cost of each.
+# value is kept with its reads enters a `_Captured` of its own for its duration, a memo's
+# computation once it has read the generation of the run's writes (`_MemoEntry`).
 _located_captures: contextvars.ContextVar[tuple[_Captured, ...]] = contextvars.ContextVar(
     "fingerprint_located_captures", default=()
 )
@@ -772,7 +781,9 @@ def _defaults_hold(expectation: _ExpectedDefaults) -> bool:
 
 @contextlib.contextmanager
 def source_evidence(*, merge: bool = True, prefix: str = "") -> Iterator[SourceEvidence]:
-    evidence = SourceEvidence(loaded_source.source_revision(), {}, {}, {}, {}, {})
+    evidence = SourceEvidence(
+        loaded_source.source_revision(), {}, {}, {}, {}, {}, read_through=scope_foresee()
+    )
     evidence_token = _active_evidence.set(evidence)
     sources_token = _active_source_map.set(
         None if _active_source_map.get() is None else evidence.sources
@@ -1210,13 +1221,9 @@ def _memoized[T](
     ):
         return cast("T", cached.entry.value)
     revision = loaded_source.source_revision()
-    reads = _Captured()
     written = run_writes.disk_writes()
-    token = _located_captures.set((*_located_captures.get(), reads))
-    try:
+    with _Captured() as reads:
         value = compute()
-    finally:
-        _located_captures.reset(token)
     if not reads.conflicted and (keep is None or keep(value)):
         entry = loaded_source.cache_entry(obj, value, revision=revision)
         memo[key] = _MemoEntry(obj, entry, reads, written)
@@ -1481,20 +1488,19 @@ def _source_digest(file: str) -> str:
     return found
 
 
-def _view_digest(file: str, view: state_dir_mod.View) -> str | None:
-    """The digest `_source_digest` takes of file `file`'s bytes where `view` reads the
+def _view_digest(file: str, foresee: lock.ForeseenStores | None) -> str | None:
+    """The digest `_source_digest` takes of file `file`'s bytes where `foresee` reads the
     workspace: the record of the file a restore of the run's earlier writes leaves there (its
     hash is this digest of its bytes), else the file on the disk, unless those writes remove it;
     None where no file can be read there."""
+    view = lock.view_of(foresee)
     path = pathlib.Path(file)
     if (restored := view.restored(path)) is not None:
         record = restored.file()
         return None if record is None else record["hash"]
-    if view.removed(path):
-        return None
+    published = None if foresee is None else foresee.published
     try:
-        with open(file, "rb") as source:
-            digest = xxhash.xxh64(source.read()).hexdigest()
+        digest = xxhash.xxh64(workspace.read_bytes(view, path, published)).hexdigest()
     except OSError:
         return None
     linecache.cache.pop(file, None)
@@ -1530,14 +1536,10 @@ def located(read: _Read) -> object:
         and (cached := _memo_hit(memo, key, cached)) is not None
     ):
         return cached.entry
-    reads = _Captured()
     written = run_writes.disk_writes()
-    token = _located_captures.set((*_located_captures.get(), reads))
-    try:
+    with _Captured() as reads:
         answer = _answer(read, scope_foresee(), observe=record_import_answer)
         _record_read_answers({read: answer})
-    finally:
-        _located_captures.reset(token)
     if memo is not None and not reads.conflicted:
         memo[key] = _MemoEntry(None, answer, reads, written)
     return answer
@@ -1554,7 +1556,7 @@ def _import_fact(op: str, path: str) -> _Read:
 def import_answer(op: str, answer: object) -> object:
     """Keep a consulted import fact structurally, bytes read as their digest: the answer a
     restored file's bytes have (`restored_load.Overlay`), its object's digest."""
-    if op in ("bytes", "archive-member") and isinstance(answer, bytes):
+    if op == "bytes" and isinstance(answer, bytes):
         return xxhash.xxh64(answer).hexdigest()
     return answer
 
@@ -1607,8 +1609,7 @@ def _answer(
     view takes it even where those changed meanwhile."""
     if foresee is None or read[0] in _LOOKUP_FACTS:
         return _ask(read, foresee, observe)
-    published = foresee.published
-    kept = foresee.view.answers((run_writes.disk_writes(), published.serial, published.changes))
+    kept = view_finder.kept_answers(foresee)
     held = cast("tuple[object, tuple[tuple[str, str, object], ...]] | None", kept.get(read))
     if held is not None:
         answer, observed = held
@@ -1645,20 +1646,12 @@ def _ask(
         case "worker":
             return loaded_source.find_worker_spec(argument, foresee, observe=observe)
         case "digest":
-            return _view_digest(argument, lock.view_of(foresee))
+            return _view_digest(argument, foresee)
         case "file":
             return state_dir_mod.is_file(lock.view_of(foresee), _path_of(argument))
         case "stands":
             return _stands(argument, lock.view_of(foresee))
-        case (
-            "entry"
-            | "link"
-            | "search"
-            | "listing"
-            | "bytes"
-            | "archive-directory"
-            | "archive-member"
-        ):
+        case "entry" | "link" | "search" | "listing" | "bytes":
             return import_answer(kind, view_finder.overlay(foresee).fact(kind, argument))
         case "worker-path":
             return tuple(loaded_source.worker_path())
@@ -3510,7 +3503,9 @@ def stage_fingerprint_scope(
     """
     scope = StageFingerprintScope(
         unsafe=False,
-        source_evidence=SourceEvidence(loaded_source.source_revision(), {}, {}, {}, {}, {}),
+        source_evidence=SourceEvidence(
+            loaded_source.source_revision(), {}, {}, {}, {}, {}, read_through=foresee
+        ),
         foresee=foresee,
     )
     token = _current_stage_name.set(stage_name)
@@ -9095,10 +9090,8 @@ def _computed_class_identity(cls: type[Any]) -> str:
     active = _identity_active.get()
     depth = len(active)
     token = _enter_identity(cls)
-    reads = _Captured()
     written = run_writes.disk_writes()
-    captured = _located_captures.set((*_located_captures.get(), reads))
-    try:
+    with _Captured() as reads:
         try:
             namespace = _class_namespace(cls)
             pydantic = "__pydantic_fields__" in namespace
@@ -9125,8 +9118,6 @@ def _computed_class_identity(cls: type[Any]) -> str:
             parts = [_definition_ref(cls), hash_function_ast(cls), bases, entries]
         finally:
             low = _leave_identity(token)
-    finally:
-        _located_captures.reset(captured)
     identity = xxhash.xxh64(json.dumps(parts).encode()).hexdigest()
     scope = cast("_IdentityScope", _identity_scope.get())
     scope.contextual[(id(cls), active)] = (cls, identity, low)
@@ -9603,12 +9594,8 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
         # (`_DeepInputRefusal`), which escapes before either cache below stores anything; a class
         # with no source that holds a value no form reads is refused by its node's `ns:` edges
         # (`_process_sourceless_namespace`).
-        reads = _Captured()
-        token = _located_captures.set((*_located_captures.get(), reads))
-        try:
+        with _Captured() as reads:
             result = _compute_function_hash(func)
-        finally:
-            _located_captures.reset(token)
         current = (
             not reads.conflicted
             and not _active_evidence_invalid()
@@ -10448,12 +10435,8 @@ def is_user_code(obj: Any) -> bool:
         except* TypeError:
             pass
 
-        reads = _Captured()
-        token = _located_captures.set((*_located_captures.get(), reads))
-        try:
+        with _Captured() as reads:
             result = _is_user_code_impl(obj)
-        finally:
-            _located_captures.reset(token)
 
         if not reads.conflicted:
             try:  # noqa: SIM105 - as the lookup above, with no context manager's calls

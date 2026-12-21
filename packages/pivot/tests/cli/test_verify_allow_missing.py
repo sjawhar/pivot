@@ -177,7 +177,7 @@ def test_verify_allow_missing_scans_the_project_for_pvt_files_once(
                 params={},
                 dep_hashes={
                     types.ArtifactIdentity(name, None): cache.hash_directory(
-                        root / "data" / "raw" / name, view=workspace.DISK
+                        root / "data" / "raw" / name, view=workspace.DISK, published=None
                     )["record"]
                 },
                 output_hashes={types.ArtifactIdentity(stage_name, None): out_hash},

@@ -2,7 +2,7 @@ import pathlib
 
 import pytest
 
-from pivot.storage import track
+from pivot.storage import track, workspace
 
 
 @pytest.mark.parametrize("local_first", [False, True], ids=["import-first", "local-first"])
@@ -29,6 +29,6 @@ def test_non_import_sidecar_cannot_overwrite_import_discovery(
     for path, data in reversed(records) if local_first else records:
         track.write_pvt_file(path, data)
 
-    discovered = track.discover_import_pvt_files(tmp_path)
+    discovered = track.discover_import_pvt_files(tmp_path, view=workspace.DISK, published=None)
 
     assert discovered == {str(tmp_path / "imported.csv"): imported}

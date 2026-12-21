@@ -339,11 +339,18 @@ def _workspace_members(
         return {}
 
     result = dict[str, tuple[str, pathlib.Path]]()
-    files = list[tuple[str, os.DirEntry[str]]]()
+    files = list[tuple[str, cache.Member]]()
     left_out = list[pathlib.Path]()
     cache_root = cache.resolve_cache_root(cache_dir)
     cache.walk_artifact_members(
-        os.fspath(location), "", cache_root, files, [], left_out, view=workspace.DISK
+        os.fspath(location),
+        "",
+        cache_root,
+        files,
+        [],
+        left_out,
+        view=workspace.DISK,
+        published=None,
     )
     members = list[tuple[str, pathlib.Path, os.stat_result]]()
     for relpath, entry in files:

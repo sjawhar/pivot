@@ -186,7 +186,8 @@ def test_a_record_opens_each_database_once_and_parses_each_lock_once(
     assert all(data is not None for data in first)
     configured = [lock.StageLock(name, stages_dir).path for name in names]
     assert [
-        lock.resolve_stage_lock_path(stages_dir, name, workspace.DISK) for name in names
+        lock.resolve_stage_lock_path(stages_dir, name, workspace.DISK, published=None)
+        for name in names
     ] == configured
 
 
@@ -223,11 +224,11 @@ def test_a_record_sees_a_run_recorded_while_it_is_open(
 
     token = state_dir_mod.begin_invocation(report=False)
     try:
-        before = lock.resolve_stage_lock_path(stages_dir, "test/a", workspace.DISK)
+        before = lock.resolve_stage_lock_path(stages_dir, "test/a", workspace.DISK, published=None)
         (raw / "a.txt").write_text("third a\n")
         third = helpers.run_pivot(root, home, "repro")
         assert third.returncode == 0, third.stdout + third.stderr
-        after = lock.resolve_stage_lock_path(stages_dir, "test/a", workspace.DISK)
+        after = lock.resolve_stage_lock_path(stages_dir, "test/a", workspace.DISK, published=None)
     finally:
         state_dir_mod.end_invocation(token)
 

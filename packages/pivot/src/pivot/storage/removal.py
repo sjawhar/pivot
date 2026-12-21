@@ -24,10 +24,12 @@ import stat
 from typing import TYPE_CHECKING, Literal
 
 from pivot import state_dir as state_dir_mod
-from pivot.storage import run_writes, workspace
+from pivot.storage import dir_entries, run_writes
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from pivot.storage import workspace
 
 
 def is_real_dir(path: pathlib.Path) -> bool:
@@ -134,10 +136,12 @@ type _Pending = tuple[Callable[..., object], int | None, str | pathlib.Path, str
 
 def _rmtree(top: pathlib.Path) -> None:
     """``shutil.rmtree(top, onexc=_make_writable_and_retry)`` as CPython 3.13 walks it by file
-    descriptors (``shutil._rmtree_safe_fd``), step for step, but for one: each directory is
-    listed in sorted name order (``workspace.scandir_entries``), not in the filesystem's, so what
-    a removal that fails partway has deleted (the walk takes the last directory it lists first)
-    turns on names alone, which its model (``_rmtree_problem``) reads as the run does."""
+    descriptors (``shutil._rmtree_safe_fd``), but in three ways. Each directory is listed in
+    sorted name order (``dir_entries.scandir_entries``), not in the filesystem's, so what a removal
+    that fails partway has deleted (the walk takes the last directory it lists first) turns on
+    names alone, which its model (``_rmtree_problem``) reads as the run does. A descriptor still
+    open once the walk ends or fails is closed with its error raised, where CPython hands that
+    error to the handler. No ``shutil.rmtree`` audit event is raised."""
     stack: list[_Pending] = [(os.lstat, None, top, None)]
     try:
         while stack:
@@ -172,7 +176,7 @@ def _rmtree_step(stack: list[_Pending]) -> None:
         finally:
             stack.append((os.close, topfd, path, name))
         func = os.scandir
-        for child, kind in workspace.scandir_entries(topfd):
+        for child, kind in dir_entries.scandir_entries(topfd):
             fullname = os.path.join(path, child)
             if kind == stat.S_IFDIR:
                 stack.append((os.lstat, topfd, fullname, child))

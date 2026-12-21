@@ -58,7 +58,7 @@ def _helper_listed_output(
     ref = helpers.artifact_ref(helpers.WORKER_STAGE, tag=types.ArtifactTag.DIRECTORY)
     directory = store.prepare_output(ref)
     (directory / "a.txt").write_text("a")
-    hashed = cache.hash_directory(directory, view=workspace.DISK)
+    hashed = cache.hash_directory(directory, view=workspace.DISK, published=None)
     record = hashed["record"]
     stage_lock = lock.StageLock(helpers.WORKER_STAGE, root / ".pivot" / "stages")
     stage_lock.write(
@@ -66,7 +66,9 @@ def _helper_listed_output(
         hashed_dirs={record["hash"]: hashed},
     )
     cache.remove_output(directory)
-    assert store.cached_listing(record) is None, "the cache holds no copy of the listing"
+    assert store.cached_listing(record, published=None) is None, (
+        "the cache holds no copy of the listing"
+    )
     return store, ref, record, stage_lock
 
 
@@ -191,7 +193,11 @@ def test_a_foreseen_restore_takes_a_downloaded_listing_and_refuses_unrecorded_em
     check without it finds the listing missing."""
     store, ref, record, stage_lock = _helper_listed_output(tmp_path)
     members = listing.read(
-        stage_lock.output_listing_path(ref.identity), record, None, view=workspace.DISK
+        stage_lock.output_listing_path(ref.identity),
+        record,
+        None,
+        view=workspace.DISK,
+        published=None,
     )
     directory = store.prepare_output(ref)
     (directory / "a.txt").write_text("a")
@@ -235,7 +241,11 @@ def test_a_foreseen_row_restore_checks_a_downloaded_listing_against_the_row_that
     find the output unavailable."""
     store, ref, record, stage_lock = _helper_listed_output(tmp_path)
     members = listing.read(
-        stage_lock.output_listing_path(ref.identity), record, None, view=workspace.DISK
+        stage_lock.output_listing_path(ref.identity),
+        record,
+        None,
+        view=workspace.DISK,
+        published=None,
     )
     row = types.DirHash(hash=record["hash"], size=size, nfiles=nfiles)
 
@@ -381,7 +391,11 @@ def test_a_foreseen_restore_stops_at_the_output_the_restore_stops_at(
     mount would refuse the restore, and keeps no directory F's replace would make writable."""
     store, directory_ref, record, stage_lock = _helper_listed_output(tmp_path)
     members = listing.read(
-        stage_lock.output_listing_path(directory_ref.identity), record, None, view=workspace.DISK
+        stage_lock.output_listing_path(directory_ref.identity),
+        record,
+        None,
+        view=workspace.DISK,
+        published=None,
     )
     directory = store.prepare_output(directory_ref)
     (directory / "a.txt").write_text("a")

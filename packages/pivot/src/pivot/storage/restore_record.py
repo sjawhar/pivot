@@ -1,8 +1,8 @@
 """The record of the entries a prediction's run restores, which its view of the workspace keeps
 (``workspace.Foreseen``): each entry as its restore writes it (``Restored``, with how it checks
-out each file, ``Checkout``), what those restores leave in a directory (``restored_listing``), and
-the record itself (``Restores``), whose lookups at a path (what stands there, where a link of a
-restore leads) the view's resolution of a path takes at each component."""
+out each file, ``Checkout``), what the writes inside a directory leave in its listing
+(``written_listing``), and the record itself (``Restores``), whose lookups at a path (what stands
+there, where a link of a restore leads) the view's resolution of a path takes at each component."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from pivot import state_dir as state_dir_mod
 from pivot.storage import path_forms
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping
+    from collections.abc import Iterator, Mapping
 
     import pygtrie
 
@@ -185,16 +185,24 @@ def sub_listing(members: listing.DirListing, relpath: str) -> listing.DirListing
     return {"files": files, "empty_dirs": empty_dirs}
 
 
-def restored_listing(
-    base: listing.DirListing, entries: Iterable[tuple[str, Restored]]
-) -> listing.DirListing:
-    """The listing ``base`` gives a directory once each restore of ``entries`` (by relpath)
-    writes there, replacing whatever stood at or below its path, a deeper one last: a file at its
-    record and size, a directory's files and empty directories, and nothing for a directory
-    linked as the cache's whole tree, which a directory hash leaves out as a symlink."""
+type Written = tuple[tuple[str, Restored | None], ...]
+"""The writes of the run that land strictly inside a directory (``View.writes_inside``), each by
+its relpath there, in the run's order: the entry a restore writes there, or None where a removal
+deletes what stands there."""
+
+
+def written_listing(base: listing.DirListing, writes: Written) -> listing.DirListing:
+    """The listing ``base`` gives a directory once each of ``writes`` ran, in their order, each
+    replacing whatever stood at or below its path: a removal leaves nothing there, a restored
+    file its record and size, a restored directory its files and empty directories, and a
+    directory linked as the cache's whole tree nothing, which a directory hash leaves out as a
+    symlink. The directory holding a write's path stays where it stood before, and a restore
+    makes it: one the write leaves holding nothing is an empty one."""
     files = {entry["relpath"]: entry for entry in base["files"]}
     empty = set(base["empty_dirs"])
-    for relpath, restored in sorted(entries, key=lambda item: item[0].count("/")):
+    for relpath, restored in writes:
+        parent = relpath.rpartition("/")[0]
+        kept = restored is not None or (parent != "" and _holds(files, empty, parent))
         inside = f"{relpath}/"
         files = {
             name: entry
@@ -202,33 +210,52 @@ def restored_listing(
             if name != relpath and not name.startswith(inside)
         }
         empty = {name for name in empty if name != relpath and not name.startswith(inside)}
-        members = restored.members
-        if members is None:
-            record = restored.record
-            assert record is not None and "nfiles" not in record, "a restored file has its record"
-            files[relpath] = types.DirManifestEntry(
-                relpath=relpath,
-                hash=record["hash"],
-                size=restored.size,
-                # A .pvt without the bit restores the file without it
-                isexec=bool(record["isexec"]),
-            )
-            continue
-        linked = restored.checkout("")
-        if linked is not None and linked.mode is config.CheckoutMode.SYMLINK:
-            continue
-        for member in members["files"]:
-            name = f"{inside}{member['relpath']}"
-            files[name] = types.DirManifestEntry(
-                relpath=name, hash=member["hash"], size=member["size"], isexec=member["isexec"]
-            )
-        empty.update(f"{inside}{name}" for name in members["empty_dirs"])
-        if not members["files"] and not members["empty_dirs"]:
-            empty.add(relpath)
+        if restored is not None:
+            _add_restored(files, empty, relpath, restored)
+        if parent and kept and not _holds(files, empty, parent):
+            empty.add(parent)
     return {
         "files": sorted(files.values(), key=lambda entry: os.fsencode(entry["relpath"])),
         "empty_dirs": sorted(empty, key=os.fsencode),
     }
+
+
+def _holds(files: Mapping[str, object], empty: set[str], directory: str) -> bool:
+    """Whether the listing of ``files`` and ``empty`` directories holds ``directory``."""
+    inside = f"{directory}/"
+    return any(name.startswith(inside) for name in files) or any(
+        name == directory or name.startswith(inside) for name in empty
+    )
+
+
+def _add_restored(
+    files: dict[str, types.DirManifestEntry], empty: set[str], relpath: str, restored: Restored
+) -> None:
+    """Add to ``files`` and ``empty`` what the restore ``restored`` writes at ``relpath``."""
+    members = restored.members
+    if members is None:
+        record = restored.record
+        assert record is not None and "nfiles" not in record, "a restored file has its record"
+        files[relpath] = types.DirManifestEntry(
+            relpath=relpath,
+            hash=record["hash"],
+            size=restored.size,
+            # A .pvt without the bit restores the file without it
+            isexec=bool(record["isexec"]),
+        )
+        return
+    linked = restored.checkout("")
+    if linked is not None and linked.mode is config.CheckoutMode.SYMLINK:
+        return
+    inside = f"{relpath}/"
+    for member in members["files"]:
+        name = f"{inside}{member['relpath']}"
+        files[name] = types.DirManifestEntry(
+            relpath=name, hash=member["hash"], size=member["size"], isexec=member["isexec"]
+        )
+    empty.update(f"{inside}{name}" for name in members["empty_dirs"])
+    if not members["files"] and not members["empty_dirs"]:
+        empty.add(relpath)
 
 
 class _Restore(NamedTuple):
@@ -342,22 +369,29 @@ class Restores:
     both forms of its path (as the restore names it, and where its entry stands), and at the real
     path each of its symlinks names, by the last restore that links there."""
 
-    __slots__ = ("_symlinked", "_trie")
+    __slots__ = ("_disk", "_symlinked", "_trie")
 
     def __init__(
-        self, trie: pygtrie.Trie[_Restore], symlinked: dict[pathlib.Path, list[_Restore]]
+        self,
+        trie: pygtrie.Trie[_Restore],
+        symlinked: dict[pathlib.Path, list[_Restore]],
+        disk: state_dir_mod.View,
     ) -> None:
         self._trie: pygtrie.Trie[_Restore] = trie
         self._symlinked: dict[pathlib.Path, list[_Restore]] = symlinked
         """For each real path a restore's symlink names, the key of each restore that links
         there, in the run's order."""
+        self._disk: state_dir_mod.View = disk
+        """The disk itself (``workspace.DISK``), through which the record reads the cache's own
+        entries its restores' links and hard links name."""
 
     @classmethod
-    def empty(cls) -> Restores:
-        """The record before the run restores anything."""
+    def empty(cls, disk: state_dir_mod.View) -> Restores:
+        """The record before the run restores anything, reading the cache through ``disk``."""
         return cls(
             path_forms.parts_trie(list[tuple[pathlib.Path, _Restore]]()),
             dict[pathlib.Path, list[_Restore]](),
+            disk,
         )
 
     def copy(self) -> Restores:
@@ -365,6 +399,7 @@ class Restores:
         return Restores(
             self._trie.copy(),
             {target: list(aliases) for target, aliases in self._symlinked.items()},
+            self._disk,
         )
 
     def __bool__(self) -> bool:
@@ -464,7 +499,7 @@ class Restores:
                 if self._trie.has_subtrie(path.parts):
                     return Projected(stat.S_IFDIR | 0o755, None)
                 return Projected(0, found)
-            if found.alias and _stands(path):
+            if found.alias and self._stands(path):
                 return None
             at = RestoredAt(found.entry, found.relpath)
             if not at.holds():
@@ -480,7 +515,7 @@ class Restores:
             linked = found.linked()
             if linked is not None:
                 with contextlib.suppress(FileNotFoundError):
-                    held = os.stat(linked)
+                    held = self._disk.stat(linked)
                     return Projected(held.st_mode, found, held)
             copied = checkout is not None and checkout.mode is config.CheckoutMode.COPY
             owner = (0o200 if copied else 0) | (0o555 if record["isexec"] else 0o444)
@@ -506,17 +541,16 @@ class Restores:
             return os.fspath(checkout.target)
         return os.readlink(path)
 
-
-def _stands(path: pathlib.Path) -> bool:
-    """Whether the disk's lookup of ``path`` meets more than a missing entry: what stands there,
-    or an error the disk's own read of it raises then."""
-    try:
-        os.lstat(path)
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    except OSError:
+    def _stands(self, path: pathlib.Path) -> bool:
+        """Whether the disk's lookup of ``path`` meets more than a missing entry: what stands
+        there, or an error the disk's own read of it raises then."""
+        try:
+            self._disk.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError:
+            return True
         return True
-    return True
 
 
 def with_times(

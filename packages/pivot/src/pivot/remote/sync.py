@@ -243,7 +243,7 @@ def _mapped_source_listing(
 def _relative_target(target: str, proj_root: pathlib.Path) -> tuple[str, str]:
     """The data target in its original spelling and relative to ``proj_root``."""
     target_path = project.normalize_path(target, base=proj_root)
-    data_path = track.data_path_for(target_path)
+    data_path = track.data_path_for(target_path, view=workspace.DISK)
     if data_path is not None and data_path != target_path:
         original = pathlib.Path(target)
         target = str(original.with_name(data_path.name))
@@ -1085,7 +1085,7 @@ def _pull_hashes(
     skip = member_skip.own_member_skip(
         proj_root, all_stages or {}, state_dir, files_dir, refuse_unreadable_lock=True, foresee=None
     )
-    tracked = track.discover_pvt_files(proj_root, skip=skip)
+    tracked = track.discover_pvt_files(proj_root, skip=skip, view=workspace.DISK, published=None)
     for data_path, pvt_data in tracked.items():
         hashes |= _tracked_blobs(
             pathlib.Path(data_path), pvt_data, files_dir, unlisted=unlisted, unstored=unstored
@@ -1131,7 +1131,7 @@ def _head_output_blobs(
                 lambda record, inline=inline: (
                     inline
                     if inline is not None
-                    else listing.read(None, record, files_dir, view=workspace.DISK)
+                    else listing.read(None, record, files_dir, view=workspace.DISK, published=None)
                 ),
                 files_dir,
                 unlisted=unlisted,
@@ -1146,7 +1146,7 @@ def _listed_files(unlisted: Mapping[str, types.DirHash], files_dir: pathlib.Path
     files = set[str]()
     for record in unlisted.values():
         try:
-            members = listing.read(None, record, files_dir, view=workspace.DISK)
+            members = listing.read(None, record, files_dir, view=workspace.DISK, published=None)
         except (exceptions.ListingMissingError, exceptions.CorruptListingError):
             continue
         files.update(entry["hash"] for entry in members["files"])

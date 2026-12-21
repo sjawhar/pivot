@@ -15,6 +15,7 @@ import os
 import pathlib
 import pkgutil
 import py_compile
+import shutil
 import subprocess
 import sys
 import types
@@ -27,6 +28,7 @@ import xxhash
 
 from pivot import (
     config,
+    exceptions,
     fingerprint,
     import_origin,
     loaded_source,
@@ -37,6 +39,8 @@ from pivot import (
     view_finder,
 )
 from pivot import types as pivot_types
+from pivot.executor import admission
+from pivot.executor import core as executor_core
 from pivot.storage import cache, listing, lock, restore_record, workspace
 from tests import editable_finders
 
@@ -888,6 +892,488 @@ def test_a_restored_module_runs_under_the_loader_its_finder_makes(
     assert (module.TRANSFORMED, module.VALUE) == (True, "restored")
 
 
+# The loaders a path hook's table names in the rows below, as module `vr_loaders`: one of its own
+# that reads its file with `open`; Python's source loader with a `get_data` of its own (with and
+# without `super()`) or a `path_stats`; one whose `get_code` compiles a file outside Python's
+# install with `open`; beartype.claw's form, whose `get_code` calls `super()` and whose
+# `source_to_code` changes the source; one whose `source_to_code` calls `super()`, as typeguard's
+# import hook does; and Python's own file loaders.
+_LOADERS = """\
+import importlib.abc
+import importlib.machinery
+import os
+import sys
+
+SourceFileLoader = importlib.machinery.SourceFileLoader
+SourcelessFileLoader = importlib.machinery.SourcelessFileLoader
+ExtensionFileLoader = importlib.machinery.ExtensionFileLoader
+
+
+class Opening(importlib.abc.SourceLoader):
+    def __init__(self, fullname, path):
+        self.name = fullname
+        self.path = path
+
+    def get_filename(self, fullname):
+        return self.path
+
+    def get_data(self, path):
+        with open(path, "rb") as opened:
+            return opened.read()
+
+
+class OwnData(SourceFileLoader):
+    def get_data(self, path):
+        with open(path, "rb") as opened:
+            return opened.read()
+
+
+class SuperData(SourceFileLoader):
+    def get_data(self, path):
+        return super().get_data(path)
+
+
+class OwnStats(SourceFileLoader):
+    def path_stats(self, path):
+        status = os.stat(path)
+        return {"mtime": status.st_mtime, "size": status.st_size}
+
+
+class OwnCode(SourceFileLoader):
+    def get_code(self, fullname):
+        if self.path.startswith((sys.prefix, sys.base_prefix)):
+            return super().get_code(fullname)
+        with open(self.path, "rb") as opened:
+            return compile(opened.read(), self.path, "exec")
+
+
+class Beartype(SourceFileLoader):
+    def get_code(self, fullname):
+        return super().get_code(fullname)
+
+    def source_to_code(self, data, path, *, _optimize=-1):
+        return super().source_to_code(data + b"\\nCLAWED = True\\n", path)
+
+
+class Transforming(SourceFileLoader):
+    def source_to_code(self, data, path, *, _optimize=-1):
+        return super().source_to_code(data + b"\\nTRANSFORMED = True\\n", path)
+"""
+
+
+def _helper_loader(name: str) -> type:
+    """The class `name` of `_LOADERS`, loaded as module `vr_loaders`."""
+    namespace: dict[str, object] = {"__name__": "vr_loaders"}
+    exec(compile(_LOADERS, "vr_loaders.py", "exec"), namespace)
+    return cast("type", namespace[name])
+
+
+def _helper_unmodelled(module: str, loader: str, read: str) -> str:
+    """Why a child notes `module`, loaded through `vr_loaders.<loader>`, whose `read` is its own:
+    `get_data` or `path_stats`, read from the class, or `get_code`, read at the load."""
+    if read == "get_code":
+        return (
+            f"module '{module}' loads through vr_loaders.{loader}, whose get_code did not read "
+            + "the module's file through Python's own file loaders, so Pivot cannot measure what "
+            + "this loader reads"
+        )
+    return (
+        f"module '{module}' loads through vr_loaders.{loader}, whose {read} is not the one of "
+        + "Python's own file loaders, so Pivot cannot measure what this loader reads (Pivot "
+        + "reads get_data and path_stats from the loader's class, not its calls: an override "
+        + "that calls super() counts too)"
+    )
+
+
+# The import hook a `sitecustomize` puts first in the rows that start interpreters: a table that
+# loads `.py` files with `vr_loaders.<loader>` beside Python's own extension and bytecode loaders,
+# made by `FileFinder.path_hook` for the directories `taken` names alone (each resolved, a relative
+# one against the working directory the interpreter starts in). Every other path entry, a
+# package's directory and Pivot's own source among them, keeps the finder Python's own hooks
+# make, so only the modules of the taken directories load through the table.
+_LOADER_HOOK = """\
+import importlib.machinery
+import os
+import sys
+
+import vr_loaders
+
+_table = importlib.machinery.FileFinder.path_hook(
+    (importlib.machinery.ExtensionFileLoader, importlib.machinery.EXTENSION_SUFFIXES),
+    (vr_loaders.{loader}, [".py"]),
+    (importlib.machinery.SourcelessFileLoader, importlib.machinery.BYTECODE_SUFFIXES),
+)
+_TAKEN = frozenset(map(os.path.realpath, {taken!r}))
+
+
+def _taken(path):
+    if os.path.realpath(path) not in _TAKEN:
+        raise ImportError("a path entry this hook does not take", path=path)
+    return _table(path)
+
+
+sys.path_hooks.insert(0, _taken)
+# The import of this module may have cached Python's own finder for a taken entry before it.
+for _entry in [*sys.path_importer_cache]:
+    if os.path.realpath(_entry) in _TAKEN:
+        del sys.path_importer_cache[_entry]
+"""
+
+
+def _helper_loader_startup(
+    monkeypatch: pytest.MonkeyPatch, directory: pathlib.Path, loader: str
+) -> None:
+    """A `sitecustomize`, first on the `PYTHONPATH` of every interpreter this test starts, that
+    puts `_LOADER_HOOK` first, taking the directory ``library`` in ``directory``."""
+    startup = directory / "startup"
+    startup.mkdir()
+    (startup / "vr_loaders.py").write_text(_LOADERS)
+    (startup / "sitecustomize.py").write_text(
+        _LOADER_HOOK.format(taken=(str(directory / "library"),), loader=loader)
+    )
+    monkeypatch.setenv("PYTHONPATH", str(startup))
+
+
+def _helper_bytecode(directory: pathlib.Path, source: bytes = _RESTORED) -> bytes:
+    """The bytecode file Python compiles from `source`."""
+    compiled = directory / "compiled_from.py"
+    compiled.write_bytes(source)
+    target = directory / "compiled_from.pyc"
+    py_compile.compile(str(compiled), cfile=str(target), doraise=True)
+    return target.read_bytes()
+
+
+def _helper_extension_bytes(directory: pathlib.Path) -> bytes:
+    """Bytes in an extension module's place, which a lookup does not read."""
+    del directory
+    return b"\x7fELF not loaded by a lookup\n"
+
+
+def _helper_source_bytes(directory: pathlib.Path) -> bytes:
+    del directory
+    return _RESTORED
+
+
+@pytest.mark.parametrize("form", ["restored", "disk"])
+@pytest.mark.parametrize(
+    ("loader", "suffix", "content", "bypassed"),
+    [
+        pytest.param("Opening", ".py", _helper_source_bytes, "get_data", id="a-source-loader"),
+        pytest.param("OwnData", ".py", _helper_source_bytes, "get_data", id="own-get-data"),
+        pytest.param(
+            "SuperData", ".py", _helper_source_bytes, "get_data", id="get-data-calling-super"
+        ),
+        pytest.param("OwnStats", ".py", _helper_source_bytes, "path_stats", id="own-path-stats"),
+        pytest.param(
+            "OwnCode", ".py", _helper_source_bytes, None, id="own-get-code-judged-at-its-load"
+        ),
+        pytest.param("Beartype", ".py", _helper_source_bytes, None, id="beartype-claws-form"),
+        pytest.param(
+            "Transforming", ".py", _helper_source_bytes, None, id="source-to-code-calling-super"
+        ),
+        pytest.param(
+            "SourcelessFileLoader", ".pyc", _helper_bytecode, None, id="pythons-bytecode-loader"
+        ),
+        pytest.param(
+            "ExtensionFileLoader",
+            _EXTENSION,
+            _helper_extension_bytes,
+            None,
+            id="pythons-extension-loader",
+        ),
+    ],
+)
+def test_a_child_notes_a_module_whose_loader_class_takes_its_reads_from_elsewhere(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    loader: str,
+    suffix: str,
+    content: "Callable[[pathlib.Path], bytes]",
+    bypassed: str | None,
+    form: str,
+) -> None:
+    """A path hook of its own, first in `sys.path_hooks`, makes the loader of `vr_lr`, found in
+    its directory. In a child, where the overlay serves the reads of Python's own file loaders,
+    the module is unmodelled, with that fact, where its loader class takes `get_data`,
+    `path_stats` or `get_code` from elsewhere, an override that calls `super()` included; not
+    under Python's own bytecode or extension loader, nor under a subclass whose own
+    `source_to_code` calls `super()`. The check reads only the class, so a restored file and one
+    on the disk, as the run's interpreter finds it, are noted alike; the parent's lookup, which
+    installs nothing and runs no module, notes none."""
+    root = tmp_path.resolve()
+    entry = root / "entry"
+    entry.mkdir()
+    placed = entry / f"vr_lr{suffix}"
+    data = content(root)
+    records = dict[str, str]()
+    if form == "disk":
+        placed.write_bytes(data)
+    else:
+        records[str(placed)] = _helper_file(root / "objects", data)
+    table = _helper_loader(loader)
+    hook = importlib.machinery.FileFinder.path_hook((table, [suffix]))
+    monkeypatch.setattr(sys, "path_hooks", [hook, *sys.path_hooks])
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    facts = _Facts()
+    child = _helper_overlay(records, facts)
+    parent = _helper_overlay(records)
+
+    with _helper_installed(child):
+        found = child.path_spec("vr_lr", [str(entry)])
+    parent.path_spec("vr_lr", [str(entry)])
+
+    assert found is not None and type(found.loader) is table
+    noted = [] if bypassed is None else [("vr_lr", _helper_unmodelled("vr_lr", loader, bypassed))]
+    assert child.unmodelled == noted
+    assert (("unmodelled", "loader") in facts) is (bypassed is not None), facts
+    assert parent.unmodelled == []
+
+
+# A module's text that does not compile, as the disk can hold it before the run's restore
+_BROKEN = b"def broken(:\n"
+
+
+def _helper_load(name: str) -> str:
+    """How importing module `name` ends: `loaded`, or the name of the error it raised."""
+    try:
+        importlib.import_module(name)
+    except Exception as error:  # noqa: BLE001 - the outcome is the error's name
+        return type(error).__name__
+    finally:
+        sys.modules.pop(name, None)
+    return "loaded"
+
+
+@pytest.mark.parametrize(
+    ("loader", "form", "old", "loaded", "noted"),
+    [
+        pytest.param("Beartype", "restored", None, "loaded", False, id="beartype-claws-restored"),
+        pytest.param("Beartype", "disk", None, "loaded", False, id="beartype-claws-disk"),
+        pytest.param(
+            "OwnCode", "restored", None, "FileNotFoundError", True, id="own-get-code-restored"
+        ),
+        pytest.param("OwnCode", "disk", None, "loaded", True, id="own-get-code-disk"),
+        pytest.param(
+            "OwnCode",
+            "restored",
+            _BROKEN,
+            "SyntaxError",
+            True,
+            id="own-get-code-over-old-bytes-that-do-not-compile",
+        ),
+    ],
+)
+def test_a_child_notes_a_module_whose_get_code_reads_its_file_itself_at_its_load(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    loader: str,
+    form: str,
+    old: bytes | None,
+    loaded: str,
+    noted: bool,
+) -> None:
+    """A path hook's table loads `vr_rt` with a loader whose class has a `get_code` of its own:
+    beartype.claw's form, which calls `super()`, or one that compiles the file read with `open`.
+    The child notes the module where its load read the file through no `get_code` of Python's
+    own file loaders, whatever the load gave: the restored module whose file the disk lacks,
+    the module on the disk, and the restored module over old bytes that do not compile alike;
+    beartype.claw's form loads the restored bytes and is not noted."""
+    root = tmp_path.resolve()
+    entry = root / "entry"
+    entry.mkdir()
+    placed = entry / "vr_rt.py"
+    records = dict[str, str]()
+    if form == "disk":
+        placed.write_bytes(_RESTORED)
+    else:
+        records[str(placed)] = _helper_file(root / "objects", _RESTORED)
+        if old is not None:
+            placed.write_bytes(old)
+    hook = importlib.machinery.FileFinder.path_hook((_helper_loader(loader), [".py"]))
+    monkeypatch.setattr(sys, "path_hooks", [hook, *sys.path_hooks])
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    monkeypatch.syspath_prepend(str(entry))
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    facts = _Facts()
+    child = _helper_overlay(records, facts)
+
+    with _helper_installed(child):
+        outcome = _helper_load("vr_rt")
+
+    assert outcome == loaded
+    assert child.unmodelled == (
+        [("vr_rt", _helper_unmodelled("vr_rt", loader, "get_code"))] if noted else []
+    )
+    assert (("unmodelled", "loader") in facts) is noted, facts
+
+
+def _helper_xxhash_extension(directory: pathlib.Path) -> None:
+    """A copy of xxhash's compiled extension module `_xxhash` in `directory`."""
+    found = importlib.util.find_spec("xxhash._xxhash")
+    assert found is not None and found.origin is not None
+    shutil.copyfile(found.origin, directory / pathlib.Path(found.origin).name)
+
+
+def _helper_no_extension(directory: pathlib.Path) -> None:
+    del directory
+
+
+# The rows of the children's agreement tests: the loader of `.py` files, the module a restore
+# leaves, by its file's name below the library directory, how its text is made, what else the
+# library holds on the disk, the read of the loader's own the children note, if any, and the
+# bytes the disk holds at that file before the run, if any
+_AGREEMENT_ROWS = [
+    pytest.param("Opening", ".py", _helper_no_extension, "get_data", None, id="a-source-loader"),
+    pytest.param("OwnData", ".py", _helper_no_extension, "get_data", None, id="own-get-data"),
+    pytest.param(
+        "SuperData", ".py", _helper_no_extension, "get_data", None, id="get-data-calling-super"
+    ),
+    pytest.param("OwnCode", ".py", _helper_no_extension, "get_code", None, id="own-get-code"),
+    pytest.param(
+        "OwnCode",
+        ".py",
+        _helper_no_extension,
+        "get_code",
+        _BROKEN,
+        id="own-get-code-over-old-bytes-that-do-not-compile",
+    ),
+    pytest.param("Beartype", ".py", _helper_no_extension, None, None, id="beartype-claws-form"),
+    pytest.param(
+        "Transforming", ".py", _helper_no_extension, None, None, id="source-to-code-super"
+    ),
+    pytest.param("SourceFileLoader", ".pyc", _helper_no_extension, None, None, id="bytecode-only"),
+    pytest.param(
+        "SourceFileLoader", ".py", _helper_xxhash_extension, None, None, id="an-extension"
+    ),
+]
+
+
+@pytest.mark.parametrize(("loader", "suffix", "extension", "bypassed", "old"), _AGREEMENT_ROWS)
+def test_a_probe_refuses_through_a_loader_that_takes_its_reads_from_elsewhere_as_its_run_does(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: "MockerFixture",
+    loader: str,
+    suffix: str,
+    extension: "Callable[[pathlib.Path], None]",
+    bypassed: str | None,
+    old: bytes | None,
+) -> None:
+    """Every child has a path hook first whose table loads `.py` files with `loader`; the
+    project's copy.py hides `copy`, and a worker imports `vr_user`, a library module the run's
+    earlier writes restore, which imports `copy` (and xxhash's extension module, which the
+    library holds, for the extension row). The pool's check of a prediction refuses as the run's
+    does, once the restore wrote the file: where the loader's class takes `get_data` from
+    elsewhere, even through `super()`, each probe ends at the first module it locates, and where
+    its `get_code` reads the file itself, at the end of that module's load, even where the
+    prediction's old bytes do not compile; either names the module, the loader and why, so every
+    suspect is refused. Under beartype.claw's form, the subclass whose `source_to_code` calls
+    `super()`, or Python's own bytecode or extension loader, the probes run and refuse copy.py
+    alone."""
+    root = tmp_path.resolve() / "project"
+    root.mkdir()
+    (root / "copy.py").write_text("")
+    monkeypatch.chdir(root)
+    monkeypatch.syspath_prepend(str(root))
+    library = tmp_path.resolve() / "library"
+    library.mkdir()
+    extension(library)
+    monkeypatch.syspath_prepend(str(library))
+    _helper_loader_startup(monkeypatch, tmp_path, loader)
+    text = (
+        b"import _xxhash\nimport copy\n"
+        if extension is _helper_xxhash_extension
+        else b"import copy\n"
+    )
+    data = text if suffix == ".py" else _helper_bytecode(tmp_path, text)
+    placed = library / f"vr_user{suffix}"
+    if old is not None:
+        placed.write_bytes(old)
+    key = _helper_object(tmp_path / "cache", data)
+    view = workspace.Foreseen.empty()
+    view.restore(placed, _helper_restored_file(key, len(data)))
+    stores = lock.ForeseenStores(cache.Published(tmp_path / "cache"), view)
+    probed = mocker.spy(admission, "_probe_children")
+
+    with pytest.raises(exceptions.HiddenDependencyError) as predicted:
+        admission.refuse_hidden_dependencies(
+            root, ("vr_user",), executor_core.POOL_CHILDREN, stores
+        )
+    predicted_failure = cast("tuple[object, str | None]", probed.spy_return)[1]
+    placed.write_bytes(data)
+    with pytest.raises(exceptions.HiddenDependencyError) as ran:
+        admission.refuse_hidden_dependencies(root, ("vr_user",), executor_core.POOL_CHILDREN, None)
+    failure = cast("tuple[object, str | None]", probed.spy_return)[1]
+
+    assert str(predicted.value) == str(ran.value)
+    assert predicted_failure == failure
+    assert "copy.py would replace module 'copy'" in str(ran.value), ran.value
+    if bypassed is None:
+        assert failure is None, failure
+    else:
+        assert failure is not None, ran.value
+        why = _helper_unmodelled("vr_user", loader, bypassed).removeprefix("module 'vr_user' ")
+        assert ": exit 1: module '" in failure and failure.endswith(why), failure
+
+
+@pytest.mark.parametrize(("loader", "suffix", "extension", "bypassed", "old"), _AGREEMENT_ROWS)
+def test_a_confirmation_reports_a_package_run_through_such_a_loader_as_its_run_does(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    loader: str,
+    suffix: str,
+    extension: "Callable[[pathlib.Path], None]",
+    bypassed: str | None,
+    old: bytes | None,
+) -> None:
+    """Every interpreter has a path hook first whose table loads `.py` files with `loader`; the
+    interpreter that confirms where a worker imports `vr_cp.sub` imports package `vr_cp`, whose
+    `__init__` the run's earlier writes restore (it imports xxhash's extension module, which the
+    library holds, for the extension row). A prediction's interpreter reports what the run's
+    reports once the restore wrote the file: where the loader's class takes `get_data` from
+    elsewhere, even through `super()`, or its `get_code` reads the file itself, even over old
+    bytes that do not compile, the name is unmodelled, naming the package, the loader and why,
+    whatever the loader read; else the file the worker imports."""
+    library = tmp_path.resolve() / "library"
+    (library / "vr_cp").mkdir(parents=True)
+    (library / "vr_cp" / "sub.py").write_text("")
+    extension(library)
+    _helper_loader_startup(monkeypatch, tmp_path, loader)
+    text = b"import _xxhash\n" if extension is _helper_xxhash_extension else b"VALUE = 1\n"
+    data = text if suffix == ".py" else _helper_bytecode(tmp_path, text)
+    placed = library / "vr_cp" / f"__init__{suffix}"
+    if old is not None:
+        placed.write_bytes(old)
+    key = _helper_object(tmp_path / "cache", data)
+    view = workspace.Foreseen.empty()
+    view.restore(placed, _helper_restored_file(key, len(data)))
+    stores = lock.ForeseenStores(cache.Published(tmp_path / "cache"), view)
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    monkeypatch.setattr(sys, "path", [str(library), *sys.path])
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    monkeypatch.setattr(loaded_source, "_confirmed", type(loaded_source._confirmed)())
+
+    with (
+        contextlib.ExitStack() as scratch,
+        fingerprint.fingerprint_pass(),
+        fingerprint.stage_fingerprint_scope("p/s", stores),
+    ):
+        predicted = loaded_source._confirm(
+            ["vr_cp.sub"], view_finder.overlay_records(stores, scratch), stores
+        )
+    placed.write_bytes(data)
+    ran = loaded_source._confirm(["vr_cp.sub"], view_finder.OverlayRecords({}, (), None), None)
+
+    origin = (
+        ("file", str(library / "vr_cp" / "sub.py"))
+        if bypassed is None
+        else ("unmodelled", _helper_unmodelled("vr_cp", loader, bypassed))
+    )
+    assert ran == ({"vr_cp.sub": (origin, False)}, None)
+    assert predicted == ran
+
+
 @pytest.mark.parametrize("form", ["restored", "disk"])
 def test_a_restored_packages_own_resource_read_reads_the_file_as_the_run_does(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, form: str
@@ -917,6 +1403,78 @@ def test_a_restored_packages_own_resource_read_reads_the_file_as_the_run_does(
             sys.modules.pop("vr_res", None)
 
     assert module.SCHEMA == b'{"columns": 3}\n'
+
+
+_SCHEMA = b'{"columns": 3}\n'
+
+
+def _helper_resource_archive(init: bytes) -> bytes:
+    """An archive holding package `vr_zres`, whose `__init__` is `init`, and its `schema.json`."""
+    held = io.BytesIO()
+    with zipfile.ZipFile(held, "w") as archive:
+        archive.writestr("vr_zres/__init__.py", init)
+        archive.writestr("vr_zres/schema.json", _SCHEMA)
+    return held.getvalue()
+
+
+@pytest.mark.parametrize("form", ["restored", "disk"])
+@pytest.mark.parametrize(
+    ("init", "expected"),
+    [
+        pytest.param(
+            b"import pkgutil\nSCHEMA = pkgutil.get_data(__name__, 'schema.json')\n",
+            _SCHEMA,
+            id="pkgutil-get-data",
+        ),
+        pytest.param(
+            b"import importlib.resources\n"
+            + b"SCHEMA = importlib.resources.files(__name__).joinpath('schema.json').read_bytes()\n",
+            _SCHEMA,
+            id="importlib-resources",
+        ),
+        pytest.param(
+            b"import pkgutil\n"
+            + b"try:\n"
+            + b"    SCHEMA = pkgutil.get_data(__name__, 'absent.json')\n"
+            + b"except OSError as error:\n"
+            + b"    SCHEMA = (type(error).__name__, error.errno, error.filename)\n",
+            ("OSError", 0, "vr_zres/absent.json"),
+            id="pkgutil-get-data-of-an-absent-member",
+        ),
+    ],
+)
+def test_a_package_in_a_restored_archive_reads_its_resources_from_that_archive(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    init: bytes,
+    expected: object,
+    form: str,
+) -> None:
+    """A restore leaves `lib.zip`, an entry of the search path, holding package `vr_zres`, whose
+    `__init__` reads `schema.json` beside it in the archive through its loader:
+    `pkgutil.get_data`, `importlib.resources`, or `pkgutil.get_data` of a member the archive
+    lacks. The package reads the archive the restore leaves as it reads the same archive on the
+    disk (the control), as the run's does once the restore wrote it."""
+    root = tmp_path.resolve()
+    archive = root / "lib.zip"
+    data = _helper_resource_archive(init)
+    records = dict[str, str]()
+    if form == "disk":
+        archive.write_bytes(data)
+    else:
+        records[str(archive)] = _helper_file(root / "objects", data)
+    monkeypatch.syspath_prepend(str(archive))
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    monkeypatch.delitem(sys.modules, "vr_zres", raising=False)
+
+    with _helper_installed(_helper_overlay(records)):
+        try:
+            module = importlib.import_module("vr_zres")
+        finally:
+            sys.modules.pop("vr_zres", None)
+
+    assert expected == module.SCHEMA
+    assert module.__file__ == str(archive / "vr_zres" / "__init__.py")
 
 
 _OBJECT = b"VALUE = 'object'\n" * 64
@@ -1263,6 +1821,57 @@ def test_the_confirming_interpreter_reports_a_disk_read_by_its_hash_the_parent_r
     assert loaded_source._disk_bytes(observed, None)[1] == (("bytes", str(init)),)
 
 
+def test_the_confirming_interpreter_reads_an_archive_once_for_every_module_it_loads_from_it(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """`import_origin.report_worker_origins`, made in this process, imports package `vr_zp` from
+    `lib.zip` on its path and looks up two of its modules. It reads the archive once, through
+    its records, and reports that read as the one fact of the archive's content, which the
+    parent reads again once (`loaded_source._disk_bytes`), not once for each member."""
+    archive = tmp_path / "lib.zip"
+    with zipfile.ZipFile(archive, "w") as opened:
+        for name in ("vr_zp/__init__.py", "vr_zp/one.py", "vr_zp/two.py"):
+            opened.writestr(name, b"VALUE = 1\n")
+    stdin = "\0".join(
+        ["2", "vr_zp.one", "vr_zp.two", *restored_records.fields({}, None), str(archive)]
+    )
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(os.fsencode(stdin))))
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    monkeypatch.setattr(
+        importlib.machinery.PathFinder,
+        "_path_importer_cache",
+        vars(importlib.machinery.PathFinder)["_path_importer_cache"],
+    )
+    monkeypatch.setattr(pkgutil, "extend_path", pkgutil.extend_path)
+    child_reads = mocker.spy(restored_records.RecordsBackend, "read_bytes")
+    read_fd, write_fd = os.pipe()
+    try:
+        import_origin.report_worker_origins(
+            write_fd, restored_load, restored_records, path_walk, restored_archive
+        )
+    finally:
+        sys.modules.pop("vr_zp", None)
+    with os.fdopen(read_fd) as report:
+        envelope = cast("dict[str, object]", ast.literal_eval(report.read()))
+    observed = cast("tuple[tuple[str, str, object], ...]", envelope["observed"])
+    parent_reads = mocker.spy(view_finder.ViewBackend, "read_bytes")
+
+    answers, changed = loaded_source._disk_bytes(observed, None)
+
+    content = {"bytes", "archive-directory", "archive-member"}
+    assert [(op, key) for op, key, _answer in observed if op in content] == [
+        ("bytes", str(archive))
+    ]
+    assert [call.args[1] for call in child_reads.call_args_list] == [str(archive)]
+    assert [answer for answer in answers if answer[0] == "bytes"] == [
+        ("bytes", str(archive), archive.read_bytes())
+    ]
+    assert changed == ()
+    assert [call.args[1] for call in parent_reads.call_args_list] == [str(archive)]
+
+
 def test_a_disk_read_of_a_file_the_runs_writes_change_is_not_vouched_for(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -1523,7 +2132,7 @@ def test_a_packages_own_resource_read_is_no_import_fact(
     [
         pytest.param("source", importlib.machinery.SourceFileLoader, id="source"),
         pytest.param("bytecode", importlib.machinery.SourcelessFileLoader, id="bytecode"),
-        pytest.param("archive", zipimport.zipimporter, id="archive"),
+        pytest.param("archive", restored_archive.Loader, id="archive"),
         pytest.param("restored-archive", restored_archive.Loader, id="restored-archive"),
     ],
 )
@@ -1738,87 +2347,57 @@ def test_a_record_record_did_not_write_is_refused(value: str) -> None:
 # --- Observers and monitoring ---
 
 
-@pytest.mark.parametrize("fail", ["exhausted", "registration"])
 def test_a_failed_observer_install_restores_the_importer_and_preserves_the_error(
-    mocker: "MockerFixture", fail: str
+    mocker: "MockerFixture",
 ) -> None:
     previous = vars(importlib.machinery.PathFinder)["_path_importer_cache"]
     reads = _helper_overlay({}, lambda _op, _path, _answer: None)
     error = RuntimeError("registration refused")
-    if fail == "exhausted":
-        mocker.patch.object(sys.monitoring, "get_tool", return_value="in use")
-    else:
-        mocker.patch.object(sys.monitoring, "register_callback", side_effect=error)
+    mocker.patch.object(sys.monitoring, "register_callback", side_effect=error)
 
     with pytest.raises(RuntimeError) as caught:
-        reads.install(importlib.machinery.PathFinder)
+        reads.install(importlib.machinery.PathFinder, 5)
 
     assert vars(importlib.machinery.PathFinder)["_path_importer_cache"] is previous
     assert reads._tool is None
-    if fail == "registration":
-        assert caught.value is error
-    else:
-        assert "tool id" in str(caught.value), caught.value
+    assert caught.value is error
 
 
 @pytest.mark.parametrize("installed", [False, True], ids=["parent", "child"])
-def test_an_unchanged_archive_keeps_native_lookup_and_observes_its_actual_table_and_bytes(
+def test_an_unchanged_archive_is_read_through_the_backend_as_one_fact(
     tmp_path: pathlib.Path, installed: bool
 ) -> None:
-    """zipimport's own finder of an archive no write changes answers; the overlay records the
-    table it lists, each entry without the path it joins to the archive's name, and, once
-    installed, the member bytes its loader reads, each asked again with the same answer."""
+    """zipimport's own finder of an archive no write changes is not asked: the overlay reads the
+    archive through its backend, records that read, and loads the module and its members from
+    those bytes, as for an archive the writes restore; asked again, the fact gives the same
+    answer."""
     archive = tmp_path / "native.zip"
     source = b"VALUE = 1\n"
     with zipfile.ZipFile(archive, "w") as opened:
         opened.writestr("observed_archive.py", source)
     native = zipimport.zipimporter(str(archive))
-    table = cast("dict[str, restored_archive.TocEntry]", vars(type(native))["_get_files"](native))
     observed = list[tuple[str, str, object]]()
     reads = view_finder.overlay(None, lambda op, path, answer: observed.append((op, path, answer)))
     if installed:
         reads.install(importlib.machinery.PathFinder)
     try:
         found = reads.entry_spec(str(archive), "observed_archive", native)
-        assert found is not None and found.loader is native
-        expected = tuple(sorted((name, entry[1:]) for name, entry in table.items()))
-        assert ("archive-directory", str(archive), expected) in observed
-        if installed:
-            loaded = importlib.util.module_from_spec(found)
-            native.exec_module(loaded)
-            assert loaded.VALUE == 1
-            members = [key for op, key, answer in observed if op == "archive-member"]
-            assert {answer for op, _key, answer in observed if op == "archive-member"} == {source}
-            assert view_finder.overlay(None).fact("archive-member", members[0]) == source
-        assert view_finder.overlay(None).fact("archive-directory", str(archive)) == expected
+        assert found is not None and isinstance(found.loader, restored_archive.Loader)
+        loaded = importlib.util.module_from_spec(found)
+        found.loader.exec_module(loaded)
+        assert loaded.VALUE == 1
+        assert found.loader.get_data(f"{archive}/observed_archive.py") == source
     finally:
         reads.close()
 
-
-def test_a_native_archive_member_failure_keeps_the_consumed_table_entry(
-    tmp_path: pathlib.Path,
-) -> None:
-    """zipimport reads a member through the table entry it holds; the archive's bytes changed
-    since. The overlay records that read's failure, and asking the read again at the same entry
-    fails alike."""
-    archive = tmp_path / "native.zip"
-    with zipfile.ZipFile(archive, "w") as opened:
-        opened.writestr("observed_archive.py", b"VALUE = 1\n")
-    native = zipimport.zipimporter(str(archive))
-    vars(type(native))["_get_files"](native)
-    archive.write_bytes(b"not a local header" + bytes(32))
-    observed = list[tuple[str, str, object]]()
-    reads = view_finder.overlay(None, lambda op, path, answer: observed.append((op, path, answer)))
-    reads.install(importlib.machinery.PathFinder)
-    try:
-        with pytest.raises(zipimport.ZipImportError):
-            native.get_code("observed_archive")
-    finally:
-        reads.close()
-
-    members = [(key, answer) for op, key, answer in observed if op == "archive-member"]
-    assert [answer for _key, answer in members] == [("error", "ZipImportError", None)]
-    assert view_finder.overlay(None).fact("archive-member", members[0][0]) == members[0][1]
+    data = archive.read_bytes()
+    content = [
+        (op, answer)
+        for op, key, answer in observed
+        if key.startswith(str(archive)) and op not in ("entry", "search")
+    ]
+    assert content == [("bytes", data)]
+    assert view_finder.overlay(None).fact("bytes", str(archive)) == data
 
 
 @pytest.mark.parametrize("state", ["restored", "removed"])
@@ -1850,33 +2429,62 @@ def test_a_native_archive_finder_reads_the_view_instead_of_its_older_disk_archiv
         assert loaded.VALUE == "restored"
 
 
-def test_a_native_archive_table_observation_is_frozen_before_the_table_changes(
+class _TextEntryFinder:
+    """A path entry finder of a hook of its own, whose answer comes from no file."""
+
+    def find_spec(self, name: str, target: object = None) -> importlib.machinery.ModuleSpec | None:
+        del target
+        return importlib.util.spec_from_loader(name, None, origin="vr-table")
+
+
+@pytest.mark.parametrize(
+    ("entry", "first", "origin"),
+    [
+        pytest.param("vr-hooked-entry", False, "vr-table", id="a-hook-keyed-on-an-entrys-text"),
+        pytest.param("native.zip", True, "vr-table", id="a-hook-asked-before-zipimport"),
+        pytest.param("native.zip", False, "native.zip/vr_hk.py", id="zipimports-hook-control"),
+    ],
+)
+def test_an_entry_no_held_finder_takes_is_asked_of_each_hook_in_the_import_systems_order(
     tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+    first: bool,
+    origin: str,
 ) -> None:
-    archive = tmp_path / "native.zip"
-    with zipfile.ZipFile(archive, "w") as opened:
-        opened.writestr("observed_archive.py", b"VALUE = 1\n")
-    native = zipimport.zipimporter(str(archive))
-    table = cast("dict[str, restored_archive.TocEntry]", vars(type(native))["_get_files"](native))
-    expected = tuple(sorted((name, entry[1:]) for name, entry in table.items()))
-    observed = list[tuple[str, str, object]]()
-    reads = view_finder.overlay(None, lambda op, path, answer: observed.append((op, path, answer)))
-    reads.install(importlib.machinery.PathFinder)
-    try:
-        vars(type(native))["_get_files"](native)
-        table.clear()
-        vars(type(native))["_get_files"](native)
-        assert ("archive-directory", str(archive), expected) in observed
-        assert ("archive-directory", str(archive), ()) in observed
-    finally:
-        reads.close()
+    """A new worker asks `sys.path_hooks` in order for a search path entry: a hook keyed on an
+    entry's text, which names no directory, takes it after Python's own hooks refuse it, and a
+    hook before zipimport's takes an archive first; else zipimport's takes the archive."""
+    monkeypatch.chdir(tmp_path)
+    with zipfile.ZipFile(tmp_path / "native.zip", "w") as opened:
+        opened.writestr("vr_hk.py", b"VALUE = 1\n")
+    asked = list[tuple[str, object]]()
+
+    def hook(path: str) -> _TextEntryFinder:
+        if path != entry:
+            raise ImportError(path)
+        return _TextEntryFinder()
+
+    hooks = [hook, *sys.path_hooks] if first else [*sys.path_hooks, hook]
+    monkeypatch.setattr(sys, "path_hooks", hooks)
+    reads = restored_load.Overlay(
+        restored_records.RecordsBackend({}, path_walk),
+        path_walk,
+        restored_archive,
+        asked=lambda consult, held, _name, _search: asked.append((consult, held)),
+    )
+
+    found = reads.entry_spec(entry, "vr_hk", None)
+
+    assert found is not None
+    assert found.origin == (origin if origin == "vr-table" else str(tmp_path.resolve() / origin))
+    assert (("path hook", hook) in asked) is (origin == "vr-table")
 
 
-def test_an_overlay_that_observes_nothing_takes_no_monitoring_tool(
-    mocker: "MockerFixture",
-) -> None:
+@pytest.mark.parametrize("observing", [False, True])
+def test_an_overlay_takes_no_monitoring_tool(mocker: "MockerFixture", observing: bool) -> None:
     ids = mocker.spy(sys.monitoring, "use_tool_id")
-    reads = _helper_overlay({})
+    reads = _helper_overlay({}, (lambda _op, _path, _answer: None) if observing else None)
     previous = vars(importlib.machinery.PathFinder)["_path_importer_cache"]
     reads.install(importlib.machinery.PathFinder)
     try:

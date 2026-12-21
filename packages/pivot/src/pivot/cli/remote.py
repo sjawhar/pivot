@@ -14,7 +14,7 @@ from pivot.cli import helpers as cli_helpers
 from pivot.remote import batch, protocol, run_cache
 from pivot.remote import config as remote_config
 from pivot.remote import sync as transfer
-from pivot.storage import state, track
+from pivot.storage import state, track, workspace
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
@@ -523,7 +523,7 @@ def _normalize_cli_targets(
                 continue
 
         target_path = project.normalize_path(target, base=pathlib.Path.cwd())
-        data_path = track.data_path_for(target_path)
+        data_path = track.data_path_for(target_path, view=workspace.DISK)
         relative = project.relative_within(
             data_path if data_path is not None else target_path, project_root
         )

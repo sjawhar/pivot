@@ -1311,7 +1311,11 @@ def _pvt_keys(
         return keys
     try:
         members = listing.read(
-            listing.tracked_listing_path(path), record, object_root, view=workspace.DISK
+            listing.tracked_listing_path(path),
+            record,
+            object_root,
+            view=workspace.DISK,
+            published=None,
         )
     except OSError as e:
         raise _pvt_listing_refusal(path, record["hash"], e) from e
@@ -1784,7 +1788,7 @@ def _link_target(
     listing and each member object that listing names here (``collect_roots``; the tree itself
     is that root's to collect).
     """
-    outside = project.real_location_outside(path, resolved_root)
+    outside = project.real_location_outside(path, resolved_root, view=workspace.DISK)
     real = path.resolve() if outside is None else outside
     if real.is_relative_to(resolved_objects):
         return _LinkTarget("cache", None)
@@ -1895,7 +1899,7 @@ def collect_roots(
                 foresee=None,
             )
             for pvt_path in walked.pvt_paths:
-                if track.data_path_for(pvt_path) == pvt_path:
+                if track.data_path_for(pvt_path, view=workspace.DISK) == pvt_path:
                     continue
                 roots["counts"]["pvt_files"] += 1
                 with _listing_refusal(scope, "pvt"):

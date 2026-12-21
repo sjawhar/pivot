@@ -293,7 +293,7 @@ def test_checkout_tracked_directory_keeps_empty_dirs(
             data_dir, pvt_data, cache_dir, published=cache.Published(cache_dir), view=workspace.DISK
         )
         assert members["empty_dirs"] == ["empty", "raw/unsorted"]
-        assert cache.cached_listing(cache_dir, record) == members
+        assert cache.cached_listing(cache_dir, record, published=None) == members
 
         shutil.rmtree(data_dir)
         result = runner.invoke(cli.cli, ["checkout", "--checkout-mode", mode, "images"])
@@ -301,7 +301,9 @@ def test_checkout_tracked_directory_keeps_empty_dirs(
         assert result.exit_code == 0, f"Checkout failed: {result.output}"
         assert _helper_dir_set(data_dir) == expected_dirs
         assert (
-            cache.hash_directory(data_dir, cache_dir=cache_dir, view=workspace.DISK)["record"]
+            cache.hash_directory(
+                data_dir, cache_dir=cache_dir, view=workspace.DISK, published=None
+            )["record"]
             == record
         )
 
@@ -764,6 +766,7 @@ def test_checkout_foresees_a_tracked_restore_through_the_bit_one_started_before_
                 files,
                 tracked,
                 checkout_modes=[cache.CheckoutMode.SYMLINK, cache.CheckoutMode.COPY],
+                view=workspace.DISK,
             )
         finally:
             folder.chmod(0o755)

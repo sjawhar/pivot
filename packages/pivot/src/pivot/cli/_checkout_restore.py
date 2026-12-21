@@ -123,12 +123,19 @@ def _on_disk_difference(
         if not path.is_dir():
             return _DIFFERENT_CONTENT
         actual = cache.hash_directory(
-            path, state_db, cache_dir=cache_dir, pending=pending, view=workspace.DISK
+            path,
+            state_db,
+            cache_dir=cache_dir,
+            pending=pending,
+            view=workspace.DISK,
+            published=None,
         )
         return None if actual["record"]["hash"] == expected_hash["hash"] else _DIFFERENT_CONTENT
     if not path.is_file():
         return _DIFFERENT_CONTENT
-    actual_file = cache.hash_file_record(path, state_db, pending=pending, view=workspace.DISK)
+    actual_file = cache.hash_file_record(
+        path, state_db, pending=pending, view=workspace.DISK, published=None
+    )
     if actual_file["hash"] != expected_hash["hash"]:
         return _DIFFERENT_CONTENT
     if types.bits_agree(expected_hash["isexec"], actual_file["isexec"]):

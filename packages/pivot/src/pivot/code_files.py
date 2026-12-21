@@ -269,7 +269,7 @@ def _hashed(
         and key in cached.manifest
     ):
         return cached.manifest[key], previous
-    digest, current = cache.hash_file(resolved)
+    digest, current = cache.hash_file_through(resolved, view=view)
     return digest, Hashed(str(resolved), current)
 
 

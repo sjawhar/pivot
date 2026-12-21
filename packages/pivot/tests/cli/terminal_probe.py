@@ -587,7 +587,7 @@ def row11_lock(probe: Probe) -> None:
             "from pivot import types\n"
             "identity = types.ArtifactIdentity('demo/produce', None)\n"
             "assert identity in record['output_hashes'], record\n"
-            "members = listing.read(stage_lock.output_listing_path(identity), record['output_hashes'][identity], pathlib.Path('.pivot/cache/files'), view=workspace.DISK)\n"
+            "members = listing.read(stage_lock.output_listing_path(identity), record['output_hashes'][identity], pathlib.Path('.pivot/cache/files'), view=workspace.DISK, published=None)\n"
             f"assert [member['relpath'] for member in members['files']] == [{cases.HOSTILE_NAME!r}], members\n"
             f"assert pathlib.Path('data/demo/produce', {cases.HOSTILE_NAME!r}).read_bytes() == b'member bytes'\n"
         ),

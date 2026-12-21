@@ -590,7 +590,9 @@ def test_a_row_listing_published_between_cache_lookups_keeps_its_record_words(
     )
 
     with pytest.raises(error_type) as exc_info:
-        cache.cached_listing(files_dir, record, recorded_by=listing.RUN_CACHE_ROW_RECORDS)
+        cache.cached_listing(
+            files_dir, record, published=None, recorded_by=listing.RUN_CACHE_ROW_RECORDS
+        )
 
     assert type(exc_info.value) is error_type
     assert cached.read_bytes() == data

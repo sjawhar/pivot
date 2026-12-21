@@ -1365,7 +1365,13 @@ def _helper_foreseen_restore(
     modes = [cache.CheckoutMode.COPY]
     stale_cleanup = workspace.Effects.none()
     problem = cache.restore_preflight_problem(
-        path, record, cache_dir, foreseen, checkout_modes=modes, stale_cleanup=stale_cleanup
+        path,
+        record,
+        cache_dir,
+        foreseen,
+        published=cache.Published(cache_dir),
+        checkout_modes=modes,
+        stale_cleanup=stale_cleanup,
     )
     if problem is not None:
         raise problem
@@ -1441,11 +1447,13 @@ def test_a_step_makes_a_missing_state_directory_where_an_earlier_restore_set_a_w
     )
     foreseen = cache.ForeseenRestores({}, workspace.Foreseen.empty(), project_state_dir)
     published = cache.Published(cache_dir)
-    foreseeing = settle.StepWrites(None, published, settle.Foresight(published, foreseen))
+    foreseeing = settle.StepWrites(
+        run=None, published=published, foresight=settle.Foresight(published, foreseen)
+    )
     running = settle.StepWrites(
-        settle.RunWrites(cache_dir.parent, tmp_path, project_state_dir, "run", None, None),
-        cache.Published(cache_dir),
-        None,
+        run=settle.RunWrites(cache_dir.parent, tmp_path, project_state_dir, "run", None, None),
+        published=cache.Published(cache_dir),
+        foresight=None,
     )
     restore = functools.partial(
         cache.restore_from_cache,

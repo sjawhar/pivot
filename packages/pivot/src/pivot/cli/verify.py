@@ -38,9 +38,19 @@ def _project_tracked_files(skip: track.PvtSkip | None) -> TrackedFiles:
     def read() -> dict[str, track.PvtData]:
         unreadable = list[tuple[pathlib.Path, str]]()
         tracked = track.discover_pvt_files(
-            project.get_project_root(), skip=skip, unreadable=unreadable
+            project.get_project_root(),
+            skip=skip,
+            unreadable=unreadable,
+            view=workspace.DISK,
+            published=None,
         )
-        track.refuse_unreadable_pvt_files(unreadable, tracked, config.locate_cache_dir() / "files")
+        track.refuse_unreadable_pvt_files(
+            unreadable,
+            tracked,
+            config.locate_cache_dir() / "files",
+            view=workspace.DISK,
+            published=cache.Published(config.locate_cache_dir() / "files"),
+        )
         return tracked
 
     return read

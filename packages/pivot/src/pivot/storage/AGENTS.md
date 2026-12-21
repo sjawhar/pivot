@@ -36,12 +36,13 @@ Test: `uv run pytest packages/pivot/tests/storage -n auto`.
   listings in its walk's model of the cache (`cache.Published`), where its later reads find them.
 - A new lock key that names cache objects joins `lock._LOCK_KEYS` and the roots of
   `lock.recorded_hashes` in the same change: gc refuses a record it cannot fully read.
-- `cache.hash_directory` leaves out members (`ignored`) for two reasons only: a
-  `pipeline.input` directory's `.pivotignore` rule (`WorkspaceStore.hash_artifact`), and, in a
-  prediction, the members the run removes before its read (`state_dir.View.skipped`, passed by
-  `WorkspaceStore.hash_artifact` for every directory dependency and by
-  `stage_files.hash_output`). Outputs, tracked data and restores otherwise hash every file (a
-  file left out is lost on restore); no restore reads an `=inputs` listing.
+- `cache.hash_directory` leaves out members (`ignored`) for one reason only: a `pipeline.input`
+  directory's `.pivotignore` rule (`WorkspaceStore.hash_artifact`). In a prediction it hashes the
+  directory as the run's earlier writes inside it leave it (`state_dir.View.writes_inside`): its walk
+  reads nothing at or below an entry a write lands at, and the writes then apply to the listing
+  in the run's order (`restore_record.written_listing`). Outputs, tracked data and restores
+  otherwise hash every file (a file left out is lost on restore); no restore reads an `=inputs`
+  listing.
 - `ignore.py` is a port of git's matcher; keep it a port (a regex backtracks where `dowild`
   aborts). `packages/pivot/tests/storage/test_input_ignore_matches_git.py` compares it with git.
 - `track.discover_pvt_files` finds every `.pvt` that `os.walk` finds: never prune it by directory

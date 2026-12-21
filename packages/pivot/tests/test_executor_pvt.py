@@ -367,6 +367,7 @@ def test_checkout_missing_keeps_a_tracked_file_that_lands_during_directory_resto
             checkout_missing=True,
             links_refused=helpers.links_refused(pipeline_dir),
             published=cache.Published(config.locate_cache_dir() / "files"),
+            view=workspace.DISK,
         )
 
     assert landed
@@ -443,6 +444,7 @@ def test_tolerate_missing_returns_a_missing_file_that_overlaps_no_output(
         outputs={
             ownership.normalized(pipeline_dir / path): stage for path, stage in outputs.items()
         },
+        view=workspace.DISK,
     ).missing
 
     assert missing == _left_missing(data_file)
@@ -506,6 +508,7 @@ def test_tolerate_missing_raises_for_only_the_missing_file_that_overlaps_an_outp
             published=cache.Published(config.locate_cache_dir() / "files"),
             tolerate_missing=True,
             outputs={ownership.normalized(pipeline_dir / output): stage},
+            view=workspace.DISK,
         )
 
     assert str(exc_info.value) == (
@@ -551,6 +554,7 @@ def test_tolerate_missing_raises_for_a_missing_file_that_reaches_an_output_throu
             published=cache.Published(config.locate_cache_dir() / "files"),
             tolerate_missing=True,
             outputs={ownership.normalized(pipeline_dir / "data" / "b" / "tree"): "b/tree"},
+            view=workspace.DISK,
         )
 
     assert str(exc_info.value) == (
@@ -576,6 +580,7 @@ def test_tolerate_missing_compares_path_parts_not_string_prefixes(
         published=cache.Published(config.locate_cache_dir() / "files"),
         tolerate_missing=True,
         outputs={ownership.normalized(pipeline_dir / "data"): "test/data"},
+        view=workspace.DISK,
     ).missing
 
     assert missing == _left_missing(missing_file)
@@ -604,6 +609,7 @@ def test_tolerate_missing_names_the_first_contained_output_in_sorted_path_order(
                 ownership.normalized(tree / "a-1.csv"): "b/a-1",
                 ownership.normalized(tree / "a" / "out.csv"): "b/a",
             },
+            view=workspace.DISK,
         )
 
     assert str(exc_info.value) == (
@@ -632,6 +638,7 @@ def test_tolerate_missing_restores_a_cached_file_and_returns_the_uncached_one(
         outputs={},
         links_refused=helpers.links_refused(pipeline_dir),
         published=cache.Published(config.locate_cache_dir() / "files"),
+        view=workspace.DISK,
     ).missing
 
     assert missing == _left_missing(uncached, checkout_attempted=True)
@@ -655,6 +662,7 @@ def test_tolerate_missing_without_outputs_is_refused_before_anything_is_read(
             tolerate_missing=True,
             links_refused={},
             published=cache.Published(config.locate_cache_dir() / "files"),
+            view=workspace.DISK,
         )
 
     assert not cached.exists(), "nothing is restored"
@@ -677,6 +685,7 @@ def test_without_tolerate_missing_every_missing_file_raises_with_the_same_text(
             links_refused={},
             published=cache.Published(config.locate_cache_dir() / "files"),
             outputs={ownership.normalized(pipeline_dir / "raw"): "test/raw"},
+            view=workspace.DISK,
         )
 
     assert str(exc_info.value) == (
@@ -792,6 +801,7 @@ def test_the_predicted_pre_flight_says_what_the_cache_restores_and_restores_noth
         outputs={},
         links_refused=helpers.links_refused(pipeline_dir),
         published=cache.Published(cache_dir),
+        view=workspace.DISK,
     )
 
     landed = pathlib.Path(os.path.realpath(pipeline_dir))
@@ -845,6 +855,7 @@ def test_the_predicted_pre_flight_says_what_the_cache_restores_and_restores_noth
         outputs={},
         links_refused={},
         published=cache.Published(cache_dir),
+        view=workspace.DISK,
     ) == (
         executor_core.MissingTrackedFiles(
             missing=ownership.MissingTracked(paths=missing, checkout_attempted=False),
@@ -861,6 +872,7 @@ def test_the_predicted_pre_flight_says_what_the_cache_restores_and_restores_noth
             outputs={},
             links_refused=helpers.links_refused(pipeline_dir),
             published=cache.Published(cache_dir),
+            view=workspace.DISK,
         ).missing
         == found.missing
     ), "the restore leaves the same files out"

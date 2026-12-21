@@ -212,7 +212,9 @@ def _current_stage_lock(
     listings and restart proof are those of that lock."""
     return lock.StageLock(
         stage_name,
-        lock.current_stages_dir(lock.get_stages_dir(state_dir), stage_name, view, published),
+        lock.current_stages_dir(
+            lock.get_stages_dir(state_dir), stage_name, view, published=published
+        ),
     )
 
 
@@ -311,7 +313,12 @@ class Observer:
         self, name: str, outs: Sequence[types.ArtifactRef], lock_data: LockData
     ) -> str | None:
         return lock.current_lock_restart_reason(
-            lock.get_stages_dir(self.state_dir), name, outs, lock_data, self.view, self.published
+            lock.get_stages_dir(self.state_dir),
+            name,
+            outs,
+            lock_data,
+            self.view,
+            published=self.published,
         )
 
     def unavailable_reads(self, lock_data: LockData) -> UnavailableReads | None:

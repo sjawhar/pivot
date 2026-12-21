@@ -20,6 +20,8 @@ from tests import helpers
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
 
+    from pivot.storage import listing
+
 
 def _helper_ref(
     producer: str,
@@ -85,6 +87,51 @@ def test_workspace_store_commit_and_restore(tmp_path: pathlib.Path) -> None:
     )
     assert restored is True
     assert output_path.read_text() == "hello cache"
+
+
+def _helper_row_downloaded(published: cache.Published, hashed: listing.HashedDirectory) -> None:
+    """The run's read of a remote row downloads the directory's listing and its objects."""
+    published.add_row(
+        [entry["hash"] for entry in hashed["listing"]["files"]],
+        {hashed["record"]["hash"]: hashed["listing"]},
+    )
+
+
+def _helper_nothing_downloaded(published: cache.Published, hashed: listing.HashedDirectory) -> None:
+    del published, hashed
+
+
+@pytest.mark.parametrize(
+    ("download", "held"),
+    [
+        pytest.param(_helper_row_downloaded, True, id="a-download-publishes-listing-and-objects"),
+        pytest.param(_helper_nothing_downloaded, False, id="nothing-is-downloaded"),
+    ],
+)
+def test_cache_contains_a_directory_whose_listing_only_a_download_publishes(
+    tmp_path: pathlib.Path,
+    download: Callable[[cache.Published, listing.HashedDirectory], None],
+    held: bool,
+) -> None:
+    """The cache holds neither a directory's listing nor its objects; the run's read of a
+    remote row downloads both before the restore, so a prediction's model of those downloads
+    finds the directory restorable from the cache, as the run's restore finds it. With nothing
+    downloaded, it is not."""
+    source = tmp_path / "source"
+    (source / "sub").mkdir(parents=True)
+    (source / "a.txt").write_text("a")
+    (source / "sub" / "b.txt").write_text("b")
+    hashed = cache.hash_directory(source, view=workspace.DISK, published=None)
+    cache_dir = tmp_path / "cache" / "files"
+    cache_dir.mkdir(parents=True)
+    workspace_store = store.WorkspaceStore(
+        project_root=tmp_path, pipeline_name="pipe", input_bindings={}, cache_dir=cache_dir
+    )
+    published = cache.Published(cache_dir)
+    download(published, hashed)
+    ref = _helper_ref("stage", None, types.ArtifactTag.DATA, loaders.Text())
+
+    assert workspace_store.cache_contains(ref, hashed["record"], None, published) is held
 
 
 def test_workspace_store_keeps_a_tracked_file_that_lands_during_restore_staging(

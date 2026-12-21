@@ -28,6 +28,8 @@ from pivot.types import DirHash, HashInfo, is_dir_hash
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
 
+    from pivot import state_dir
+
     _Maker = Callable[[pathlib.Path, pathlib.Path, pathlib.Path, bytes], None]
     _LoopBack = Callable[[pathlib.Path, pathlib.Path], None]
 
@@ -42,7 +44,7 @@ def _helper_key(content: bytes) -> str:
 def _with_members(cache_dir: pathlib.Path, record: HashInfo) -> tuple[DirHash, listing.DirListing]:
     """Return a record and its cached listing for tests that inspect members."""
     assert is_dir_hash(record)
-    members = cache.cached_listing(cache_dir, record)
+    members = cache.cached_listing(cache_dir, record, published=None)
     assert members is not None
     return record, members
 
@@ -314,15 +316,19 @@ def test_hash_directory_counts_the_links_it_counted_before(
     read = list[str]()
     original_hash_contents = cache._hash_contents
 
-    def recording_hash_contents(path: str | os.PathLike[str], size: int) -> str:
+    def recording_hash_contents(path: pathlib.Path, size: int, view: state_dir.View) -> str:
         read.append(os.path.relpath(path, root))
-        return original_hash_contents(path, size)
+        return original_hash_contents(path, size, view)
 
     monkeypatch.setattr(cache, "_hash_contents", recording_hash_contents)
 
     with caplog.at_level(logging.WARNING):
         result = cache.hash_directory(
-            root, cache_dir=cache_dir, warn_left_out_symlinks=True, view=workspace.DISK
+            root,
+            cache_dir=cache_dir,
+            warn_left_out_symlinks=True,
+            view=workspace.DISK,
+            published=None,
         )
 
     members = {entry["relpath"]: entry["hash"] for entry in result["listing"]["files"]}
@@ -370,7 +376,9 @@ def test_a_link_repointed_at_another_filesystem_stops_counting(
     twin.write_bytes(_CONTENT)
 
     with state.StateDB(tmp_path / "state") as db:
-        before = cache.hash_directory(root, db, cache_dir=cache_dir, view=workspace.DISK)
+        before = cache.hash_directory(
+            root, db, cache_dir=cache_dir, view=workspace.DISK, published=None
+        )
         if repointed == "member-link":
             link.unlink()
             link.symlink_to(twin)
@@ -378,7 +386,9 @@ def test_a_link_repointed_at_another_filesystem_stops_counting(
             prefix = obj.resolve().parent
             prefix.rename(tmp_path / "moved-prefix")
             prefix.symlink_to(twin.parent, target_is_directory=True)
-        after = cache.hash_directory(root, db, cache_dir=cache_dir, view=workspace.DISK)
+        after = cache.hash_directory(
+            root, db, cache_dir=cache_dir, view=workspace.DISK, published=None
+        )
 
     assert [entry["relpath"] for entry in before["listing"]["files"]] == ["member.bin"]
     assert after["listing"]["files"] == [], "the hash through the link before is not reused"
@@ -467,7 +477,9 @@ def test_hash_directory_of_a_symlink_checkout_resolves_only_the_cache_directory(
     assert all(member.is_symlink() for member in restored.iterdir())
     resolved = _helper_recording_realpath(monkeypatch)
 
-    result = cache.hash_directory(restored, cache_dir=cache_dir, view=workspace.DISK)
+    result = cache.hash_directory(
+        restored, cache_dir=cache_dir, view=workspace.DISK, published=None
+    )
 
     assert result["record"]["hash"] == output_hash["hash"]
     assert resolved == [os.fspath(cache_dir)]
@@ -521,11 +533,11 @@ def test_a_cache_directory_repointed_between_commands_is_resolved_again(
     link = root / "member.bin"
     link.symlink_to(obj.resolve())
     _helper_object(other_filesystem / "files", _CONTENT)
-    before = cache.hash_directory(root, cache_dir=cache_dir, view=workspace.DISK)
+    before = cache.hash_directory(root, cache_dir=cache_dir, view=workspace.DISK, published=None)
 
     cache_alias.unlink()
     cache_alias.symlink_to(other_filesystem, target_is_directory=True)
-    after = cache.hash_directory(root, cache_dir=cache_dir, view=workspace.DISK)
+    after = cache.hash_directory(root, cache_dir=cache_dir, view=workspace.DISK, published=None)
     own = cache.get_cache_path(cache_dir, _helper_key(_CONTENT))
 
     assert [entry["relpath"] for entry in before["listing"]["files"]] == ["member.bin"]
@@ -553,7 +565,9 @@ def test_a_member_link_ending_in_a_loop_inside_the_cache_is_left_out(
     other.symlink_to(obj)
 
     assert (
-        cache.hash_directory(root, cache_dir=cache_dir, view=workspace.DISK)["listing"]["files"]
+        cache.hash_directory(root, cache_dir=cache_dir, view=workspace.DISK, published=None)[
+            "listing"
+        ]["files"]
         == []
     )
     assert _helper_resolved_key(root / "member.bin", cache_dir) is None, "resolve() refused it"
@@ -574,7 +588,9 @@ def test_the_cache_root_is_a_path_boundary_not_a_string_prefix(tmp_path: pathlib
     (root / "member.bin").symlink_to(sibling)
 
     assert (
-        cache.hash_directory(root, cache_dir=cache_dir, view=workspace.DISK)["listing"]["files"]
+        cache.hash_directory(root, cache_dir=cache_dir, view=workspace.DISK, published=None)[
+            "listing"
+        ]["files"]
         == []
     )
     assert _helper_resolved_key(root / "member.bin", cache_dir) is None, "resolve() refused it"
@@ -595,7 +611,7 @@ def test_link_text_with_dotdot_under_the_cache_root_is_resolved_in_full(
         f"{os.path.realpath(cache_dir)}/{prefix}/../{prefix}/{obj.name}"
     )
 
-    result = cache.hash_directory(root, cache_dir=cache_dir, view=workspace.DISK)
+    result = cache.hash_directory(root, cache_dir=cache_dir, view=workspace.DISK, published=None)
 
     assert [(e["relpath"], e["hash"]) for e in result["listing"]["files"]] == [
         ("member.bin", _helper_key(_CONTENT))
@@ -796,7 +812,11 @@ def _helper_refusal(call: Callable[[], str]) -> exceptions.UnreadableLinkError:
 
 def _helper_hash(restored: pathlib.Path, cache_dir: pathlib.Path) -> str:
     result = cache.hash_directory(
-        restored, cache_dir=cache_dir, warn_left_out_symlinks=True, view=workspace.DISK
+        restored,
+        cache_dir=cache_dir,
+        warn_left_out_symlinks=True,
+        view=workspace.DISK,
+        published=None,
     )
     return f"recorded {[e['relpath'] for e in result['listing']['files']]}"
 

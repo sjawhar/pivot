@@ -1269,7 +1269,7 @@ def make_dirs(path: str | os.PathLike[str]) -> None:
 def forget_made_dirs() -> None:
     """Forget every directory ``make_dirs`` remembers, and remember from now on in this
     state-directory record (``state_dir.recorded_made_dirs``): at the start of every run, and
-    before and after the removal of each output of an instance no plan holds
+    once the outputs of an instance no plan holds are removed
     (``orphans.RemovalWrites.remove_outputs``), which can take one. Each other removal of the run,
     such as a restore's replacement of an output, can take a remembered directory only behind a
     user's link into the output, and each open, create or listing of the run in such a directory

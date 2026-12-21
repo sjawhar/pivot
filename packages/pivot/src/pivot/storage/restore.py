@@ -498,7 +498,7 @@ def restore_file(
 
     if members is None and output_hash is not None and is_dir_hash(output_hash):
         try:
-            members = cache.cached_listing(cache_dir / "files", output_hash)
+            members = cache.cached_listing(cache_dir / "files", output_hash, published=None)
         except (exceptions.PivotError, OSError) as error:
             # With no usable listing the cache strategy is skipped; the result names the cause
             logger.debug("Cannot read the cached listing for %s: %s", rel_path, error)

@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import pytest
 
-from pivot import exceptions, loaders, types
+from pivot import config, exceptions, loaders, types
 from pivot.storage import restore_record, workspace
 from tests import helpers
 
@@ -754,12 +754,62 @@ def _helper_refusing_files(
     real(fd, operation)
 
 
-def test_a_lock_after_a_removed_checkout_probes_the_filesystem_where_the_run_creates_it(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+def _helper_removed_link_checkout(
+    cached: pathlib.Path, checkout: pathlib.Path, view: workspace.Foreseen
 ) -> None:
-    """A lock links to a checkout the run removes before taking the lock. The cache refuses
-    flock, but the project takes it: the lock's open recreates its target in the project, not
-    at the checkout's old cache object, and the prediction probes that destination."""
+    """The checkout is a symlink to its cache object, which the run removes."""
+    checkout.symlink_to(cached)
+    view.remove([checkout])
+
+
+def _helper_hard_link_checkout_restored_as_a_copy(
+    cached: pathlib.Path, checkout: pathlib.Path, view: workspace.Foreseen
+) -> None:
+    """The checkout is a hard link of its cache object, and the run restores a copy of its own in
+    its place."""
+    os.link(cached, checkout)
+    view.restore(
+        checkout,
+        restore_record.Restored(
+            types.FileHash(hash="0" * 16, isexec=False),
+            None,
+            checkouts={"": restore_record.Checkout(config.CheckoutMode.COPY, cached)},
+        ),
+    )
+
+
+def _helper_run_removes(checkout: pathlib.Path) -> None:
+    checkout.unlink()
+
+
+def _helper_run_copies(checkout: pathlib.Path) -> None:
+    checkout.unlink()
+    checkout.write_text("cached")
+
+
+@pytest.mark.parametrize(
+    ("replaced", "run_writes"),
+    [
+        pytest.param(_helper_removed_link_checkout, _helper_run_removes, id="removed-link"),
+        pytest.param(
+            _helper_hard_link_checkout_restored_as_a_copy,
+            _helper_run_copies,
+            id="hard-link-restored-as-a-copy",
+        ),
+    ],
+)
+def test_a_lock_into_a_checkout_the_run_replaces_probes_the_filesystem_the_run_opens_it_on(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    replaced: Callable[[pathlib.Path, pathlib.Path, workspace.Foreseen], None],
+    run_writes: Callable[[pathlib.Path], None],
+) -> None:
+    """A lock links to a checkout the run replaces before taking the lock: it removes a symlink
+    to the cache object, or restores a copy in place of a hard link of it. The cache refuses
+    flock, but the project takes it: the lock's open reaches a file in the project (made again
+    at the link's target, or the restored copy), not the checkout's old cache object. The
+    prediction resolves the lock through the view (``View.resolve``), opens no entry there the
+    run replaces (``View.standing``), and probes a file of that directory."""
     project = tmp_path / "project"
     project.mkdir()
     representative = project / "config"
@@ -769,12 +819,11 @@ def test_a_lock_after_a_removed_checkout_probes_the_filesystem_where_the_run_cre
     cached = cache_dir / "object"
     cached.write_text("cached")
     checkout = project / "output"
-    checkout.symlink_to(cached)
+    view = workspace.Foreseen.empty()
+    replaced(cached, checkout, view)
     lock_dir = project / "locks"
     lock_dir.mkdir()
     _flock_mod.lock_path(lock_dir, "first").symlink_to(checkout)
-    view = workspace.Foreseen.empty()
-    view.remove([checkout])
     calls = list[tuple[int, int]]()
     monkeypatch.setattr(
         fcntl,
@@ -794,13 +843,56 @@ def test_a_lock_after_a_removed_checkout_probes_the_filesystem_where_the_run_cre
         (representative.stat().st_ino, fcntl.LOCK_SH | fcntl.LOCK_NB),
         (representative.stat().st_ino, fcntl.LOCK_UN),
     ]
-    checkout.unlink()
+    run_writes(checkout)
     with _FlockLockService(lock_dir).acquire_many(requests):
         pass
 
     assert predicted is None
     assert checkout.is_file() and not checkout.is_symlink()
     assert cached.read_text() == "cached"
+
+
+def _helper_refusing_outside(
+    directory: pathlib.Path, real: Callable[[int, int], None], fd: int, operation: int
+) -> None:
+    """``fcntl.flock`` where only ``directory``'s filesystem takes locks: a lock on a file
+    ``directory`` holds is taken, any other is refused (ENOSYS)."""
+    if os.fstat(fd).st_ino not in {entry.inode() for entry in os.scandir(directory)}:
+        raise OSError(errno.ENOSYS, os.strerror(errno.ENOSYS))
+    real(fd, operation)
+
+
+def test_flock_refusal_is_foreseen_where_the_run_makes_a_removed_lock_directory_again(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The lock directory is a symlink to ``elsewhere``, whose filesystem takes locks, which holds
+    another key's lock file; the run removes the link first, and only the state directory's
+    filesystem refuses ``flock()``. The run makes the lock directory again in the state
+    directory and fails at its lock with that refusal. The check its predictions make passes
+    over the removed directory, whose listing still stands on the disk (``View.standing``), and
+    probes a file of the state directory, so it gives the same error."""
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    (state_dir / "config.yaml").write_text("core: {}\n")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / hashlib.sha256(b"other").hexdigest()).touch()
+    lock_dir = state_dir / "locks"
+    lock_dir.symlink_to(elsewhere)
+    view = workspace.Foreseen.empty()
+    view.remove([lock_dir])
+    requests = [_helper_make_request("first", _FlockLockMode.WRITE)]
+    monkeypatch.setattr(
+        fcntl, "flock", functools.partial(_helper_refusing_outside, elsewhere, fcntl.flock)
+    )
+
+    predicted = _flock_mod.acquire_problem(lock_dir, requests, view)
+    lock_dir.unlink()
+    with pytest.raises(OSError) as raised:
+        _FlockLockService(lock_dir).acquire_many(requests)
+
+    refusal = ("OSError", errno.ENOSYS, f"[Errno {errno.ENOSYS}] {os.strerror(errno.ENOSYS)}")
+    assert [_helper_said(predicted), _helper_said(raised.value)] == [refusal] * 2
 
 
 @pytest.mark.parametrize(

@@ -132,18 +132,15 @@ def _warnings_held_back() -> Iterator[None]:
 
 def _left_by_the_run(
     pipeline: PipelineLike, targets: list[str] | None, walked: status_mod.WalkResult
-) -> tuple[dict[str, str], lock.ForeseenStores, status_mod.WalkResult | None]:
-    """The instances no plan holds that a ``pivot repro`` of ``targets`` removes, each with its
-    mapped stage or stage (``status.removed_instances``), the stores its writes leave
-    (``WalkResult.stores``) and the walk that decided its stages, as the command's walk of that
-    run (``walked``) decides them. Where the walk changes the workspace
-    (``WalkResult.changes_workspace``), the run's start is asked too, read-only and walking
+) -> status_mod.WalkResult | None:
+    """What a ``pivot repro`` of ``targets`` leaves, as the command's walk of that run
+    (``walked``) and the run's own checks before and while it starts decide it, each asked
+    read-only, as its dry run asks it, holding back their warnings: the run's start, walking
     nothing (``cli_helpers.predicted_start``, on a copy of the pipeline, as a start resets the
-    expansions the walk registered): where it refuses before any stage, a file it cannot read
-    (``OSError``) among the refusals, the run removes, writes and decides nothing, so none, the
-    stores before any write (``lock.ForeseenStores.empty``) and no walk."""
-    if not walked.changes_workspace:
-        return {}, walked.stores, walked
+    expansions the walk registered), where it refuses before any stage, a file it cannot read
+    (``OSError``) among the refusals, leaves every file as it stands, so None; where the run's
+    pool refuses to start (``cli_helpers.refuse_as_the_pool_start``), the state of the walk at
+    that point (``WalkResult.at_pool_start``); else the walk."""
     try:
         with _warnings_held_back():
             cli_helpers.predicted_start(
@@ -160,8 +157,13 @@ def _left_by_the_run(
                 pipeline=pipeline.expansion_copy(),
             )
     except (exceptions.PivotError, OSError):
-        return {}, lock.ForeseenStores.empty(config.locate_cache_dir() / "files"), None
-    return status_mod.removed_instances(pipeline, walked), walked.stores, walked
+        return None
+    try:
+        with _warnings_held_back():
+            cli_helpers.refuse_as_the_pool_start(pipeline, walked)
+    except (exceptions.PivotError, OSError):
+        return walked.at_pool_start()
+    return walked
 
 
 def _refused_upstream(
@@ -369,12 +371,11 @@ def status(  # noqa: PLR0913 - one value per option
             click.echo(display.terminal_message(warning), err=True)
 
     # A stage's own .pvt member of its output, in any pipeline, is no tracked file or import; the
-    # tracked files are reported as the disk holds them now
+    # tracked files are reported as the disk holds them now, through the start's foresight
+    # before any write
+    started = lock.ForeseenStores.empty(resolved_cache_dir / "files")
     skip = (
-        cli_helpers.own_member_skip(
-            resolved_cache_dir / "files",
-            foresee=lock.ForeseenStores.empty(resolved_cache_dir / "files"),
-        )
+        cli_helpers.own_member_skip(resolved_cache_dir / "files", foresee=started)
         if show_tracked or check_imports
         else None
     )
@@ -392,22 +393,17 @@ def status(  # noqa: PLR0913 - one value per option
     if show_stages and pipeline is not None:
         not_expanded = status_mod.not_expanded_status(expansion_result)
         unexpanded_rows = explain_rows(walked, pipeline)
-        # The orphan rows and the lock-file report read the one walk of the run of the targets:
-        # the instances it removes, the workspace its writes leave and the stages and mapped
-        # stages its expansion registers. A mapped stage that walk does not reach is one the run
-        # does not expand, judged by its producer's lock as that run leaves it
+        # The orphan rows and the lock-file report read what the run of the targets leaves
+        # (``_left_by_the_run``): the instances it removes, the workspace its writes leave and the
+        # stages and mapped stages it expands, none where it refuses before any stage. A mapped
+        # stage that run does not expand is judged by its producer's lock as that run leaves it
         # (``status.find_orphaned_lock_files``); an old instance whose removal the run refuses is
         # counted among the lock files, so neither report hides one.
-        orphans, stores, decided = _left_by_the_run(pipeline, resolved, walked)
-        orphaned = status_mod.orphaned_status(pipeline, orphans)
-        orphaned_locks = status_mod.find_orphaned_lock_files(
-            {name: pipeline.get_stage(name) for name in pipeline.list_stages()},
-            pipeline,
-            orphans,
-            expansion_result,
-            stores,
-            decided,
+        left = _left_by_the_run(pipeline, resolved, walked)
+        orphaned = status_mod.orphaned_status(
+            pipeline, {} if left is None else status_mod.removed_instances(pipeline, left)
         )
+        orphaned_locks = status_mod.find_orphaned_lock_files(pipeline, left)
         explanations = status_mod.explanations_shown(pipeline, walked, resolved, run_cache_remote)
         if explain:
             pipeline_explanations = explanations
@@ -439,6 +435,8 @@ def status(  # noqa: PLR0913 - one value per option
                 on_progress,
                 skip=skip,
                 refuse_unreadable=tracked_only,
+                view=started.view,
+                published=started.published,
             )
         finally:
             if pbar is not None:
@@ -446,7 +444,9 @@ def status(  # noqa: PLR0913 - one value per option
 
     import_statuses = list[ImportStatusInfo]()
     if check_imports:
-        import_statuses = status_mod.get_import_status(project_root, skip=skip)
+        import_statuses = status_mod.get_import_status(
+            project_root, skip=skip, view=started.view, published=started.published
+        )
 
     # Compute counts once for suggestions and output; a stage that will run counts stale, as its
     # status row does

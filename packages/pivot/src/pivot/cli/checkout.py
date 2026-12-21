@@ -68,6 +68,7 @@ def _get_stage_output_info(
                             out_hash,
                             cache_dir,
                             view=workspace.DISK,
+                            published=None,
                         )
                     )
                 result[resolved] = _checkout_restore.Expected(out_hash, read_members)
@@ -126,7 +127,7 @@ def _dedupe_targets(targets: tuple[str, ...], failed: Collection[pathlib.Path] =
             normalized = project.normalize_path(target_path)
             if (
                 normalized not in failed
-                and (data_path := track.data_path_for(normalized)) is not None
+                and (data_path := track.data_path_for(normalized, view=workspace.DISK)) is not None
                 and data_path != normalized
             ):
                 target = str(target_path.with_name(data_path.name))
@@ -324,7 +325,12 @@ async def _checkout_main_async(
         _checkout_restore.refuse(target for group in groups for target in group.targets.values())
     if select_all and unreadable:
         track.refuse_unreadable_pvt_files(
-            unreadable, tracked_files, cache_dir, listing_errors=errors
+            unreadable,
+            tracked_files,
+            cache_dir,
+            listing_errors=errors,
+            view=workspace.DISK,
+            published=cache.Published(cache_dir),
         )
         groups = [_checkout_restore.without_failed(group, errors) for group in groups]
     return await _checkout_restore.restore_groups(
@@ -476,12 +482,14 @@ def checkout(
             listing_errors[path] = error.error
             return True
         if not own and data is not None and "source" in data:
-            target, _ = track.restore_target(path, data["path"], project_root)
+            target, _ = track.restore_target(path, data["path"], project_root, view=workspace.DISK)
             if target is not None:
                 import_sidecars[str(project.normalize_path(target))] = path
         return own
 
-    tracked_files = track.discover_pvt_files(project_root, skip=skip, unreadable=unreadable)
+    tracked_files = track.discover_pvt_files(
+        project_root, skip=skip, unreadable=unreadable, view=workspace.DISK, published=None
+    )
 
     # A checkout with no targets restores the tracked files with the stage outputs, so what those
     # restores bring back and the write bits they set are foreseen for every such checkout of a
@@ -499,6 +507,7 @@ def checkout(
             checkout_modes=checkout_modes,
             force=behavior is _checkout_restore.CheckoutBehavior.FORCE,
             listing_errors=listing_errors,
+            view=workspace.Foreseen.empty(),
         )
         if not targets and pipeline is not None
         else None

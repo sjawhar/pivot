@@ -454,18 +454,15 @@ class RemovalWrites:
     def remove_outputs(self, instance: str, removal: OrphanRemoval) -> None:
         """Remove the outputs of ``instance`` that ``removal`` names, in order
         (``WorkspaceStore.remove_outputs``, which checks each again just before it removes it),
-        forgetting the directories the run remembers (``config.forget_made_dirs``) before each
-        removal and once the last ends or one fails: each can take one, and the next makes the
-        directory of its restore lock through what the run remembers. Foreseen:
-        ``WorkspaceStore.remove_outputs_problem``, raised, each entry it deletes before joining
-        the view as it goes."""
+        then forget the directories the run remembers once the last ends or one fails
+        (``config.forget_made_dirs``): a removal can take one, and a make after the run's
+        removals trusts what it remembers. Foreseen: ``WorkspaceStore.remove_outputs_problem``,
+        raised, each entry it deletes before joining the view as it goes."""
         if self._foreseen is None:
             try:
-                for path in removal.paths:
-                    config.forget_made_dirs()
-                    self._store.remove_outputs(
-                        instance, [path], removal.claims, state_dir=removal.state_dir
-                    )
+                self._store.remove_outputs(
+                    instance, removal.paths, removal.claims, state_dir=removal.state_dir
+                )
             finally:
                 config.forget_made_dirs()
             return

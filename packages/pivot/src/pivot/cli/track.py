@@ -158,7 +158,9 @@ def _track_single_path(
     # it, where no command finds it again: refuse before anything is cached or written.
     warnings = list[str]()
     if project.contains_symlink_in_path(path, project_root):
-        outside = project.real_location_outside(path.parent, project_root.resolve())
+        outside = project.real_location_outside(
+            path.parent, project_root.resolve(), view=workspace.DISK
+        )
         if outside is not None:
             raise click.ClickException(
                 f"Cannot track '{path_str}': its .pvt would be written outside the project, "
@@ -211,6 +213,7 @@ def _track_single_path(
             warn_left_out_symlinks=warn_left_out_symlinks,
             pending=read,
             view=workspace.DISK,
+            published=None,
         )
         objects = [
             (path / entry["relpath"], entry["hash"], entry["isexec"])
@@ -323,6 +326,8 @@ def track(ctx: click.Context, paths: tuple[str, ...], force: bool) -> None:
             refuse_unreadable_lock=True,
             foresee=None,
         ),
+        view=workspace.DISK,
+        published=None,
     )
 
     read = list[tuple[pathlib.Path, os.stat_result, str]]()

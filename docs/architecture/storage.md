@@ -164,8 +164,8 @@ entries (`restore_record.Restored`) and the listing rule.
 
 - A read whose resolution meets nothing the record holds makes the run's own call on the disk
   (`os.stat`, `os.lstat`, `os.access`, `os.path.realpath`) for the path as given. Any other read
-  resolves the path one entry at a time through the record (`workspace._resolution`, through
-  `workspace.restored_resolution` where the record holds restores), which asks the restore
+  resolves the path one entry at a time through the record (`resolution.resolution`, through
+  `resolution.restored_resolution` where the record holds restores), which asks the restore
   record what stands at each component (`Restores.mode`) and where a restore's link leads
   (`Restores.link_target`).
 - A restored entry is keyed where its directory resolves, then its name, with how its restore
@@ -188,9 +188,10 @@ entries (`restore_record.Restored`) and the listing rule.
   those the restores inside it write; a directory a later restore below a removal, or below a
   restore whose listing lacks it, makes again on its way counts. The removal model, the ownership
   walk (`View.walk`), the lock listing and a child's records take their listings from it, and the
-  run's removal walk lists in the same order (`workspace.scandir_entries`).
-  `restore_record.restored_listing` gives what restores leave in a directory for the hash of a
-  directory (`cache.hash_directory`, whose walk reads no entry a restore replaces) and for a
+  run's removal walk lists in the same order (`dir_entries.scandir_entries`).
+  `restore_record.written_listing` applies the writes inside a directory (`View.writes_inside`),
+  in their order, to its listing before them (a restore's or the disk walk's) for the hash of a
+  directory (`cache.hash_directory`, whose walk reads no entry a write replaces) and for a
   directory a restore makes on the way to its entry (`Foreseen.restored`).
 - A time set (`Foreseen.set_times`, `os.utime`) lands on the inode the path resolves to, so it
   holds for each name of that inode, a hard link a later restore makes included, and for a copy

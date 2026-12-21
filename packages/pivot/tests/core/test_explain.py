@@ -967,7 +967,9 @@ def _discover_corpus(root: pathlib.Path) -> _TrackedCorpus:
     """Discover the tracked paths under ``root`` as ``pivot status --allow-missing`` does
     (``engine.start.decision_plan``). These tests register no stage, so no ``*.pvt`` there is a
     stage's own member."""
-    tracked_files = track.discover_pvt_files(project.get_project_root())
+    tracked_files = track.discover_pvt_files(
+        project.get_project_root(), view=workspace_mod.DISK, published=None
+    )
     tracked_trie = status._tracked_trie(tracked_files)
     return _TrackedCorpus(
         tracked_files=tracked_files,

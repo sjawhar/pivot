@@ -1331,6 +1331,7 @@ def _execute_stage(
                             ),
                             hashed_dirs=hashed_dirs,
                             view=workspace.DISK,
+                            published=None,
                         )
                     )
 
@@ -2814,10 +2815,11 @@ def _hash_output_paths(
                 warn_left_out_symlinks=True,
                 pending=pending,
                 view=workspace.DISK,
+                published=None,
             )["record"]
         else:
             output_hashes[types.identity_key(ref.identity)] = cache.hash_file_record(
-                path, state_db, pending=pending, view=workspace.DISK
+                path, state_db, pending=pending, view=workspace.DISK, published=None
             )
     return output_hashes
 

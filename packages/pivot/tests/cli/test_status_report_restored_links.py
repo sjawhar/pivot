@@ -6,19 +6,21 @@ from __future__ import annotations
 
 import json
 import os
+import pathlib
 import shutil
+import tempfile
 from typing import TYPE_CHECKING
 
 import pytest
 
-from conftest import isolated_pivot_dir
 from pivot import cli
 from pivot.storage import lock
 from pivot.types import ArtifactIdentity, FileHash, LockData
+from tests import helpers
 from tests.cli import map_removal_project
+from tests.cli import test_status_lock_report_targets as lock_report_targets
 
 if TYPE_CHECKING:
-    import pathlib
     from collections.abc import Callable
 
     import click.testing
@@ -65,10 +67,10 @@ _REFUSING = _PIPELINE.replace(
 
 def _helper_project(
     runner: click.testing.CliRunner, root: pathlib.Path, member: str, data: bytes
-) -> pathlib.Path:
+) -> None:
     """``_PIPELINE`` with p/a, p/plan and p/t committed (`pivot commit`, which runs nothing), p/a's
-    output holding ``member`` with ``data`` beside what p/a writes, and p/plan's listing y alone.
-    Returns that member's path."""
+    output holding ``member`` with ``data`` beside what p/a writes (``_helper_member``), and
+    p/plan's listing y alone."""
     (root / "pipeline.py").write_text(_PIPELINE)
     raw = root / "data" / "raw" / "text.txt"
     raw.parent.mkdir(parents=True)
@@ -83,7 +85,16 @@ def _helper_project(
     (root / "data" / "p" / "t@y.yaml").write_text("value: 2\n")
     committed = [runner.invoke(cli.cli, ["commit", target]) for target in ("p/a", "p/plan", "p/t")]
     assert [result.exit_code for result in committed] == [0] * 3, [r.output for r in committed]
-    return output / member
+
+
+def _helper_member(root: pathlib.Path, member: str) -> pathlib.Path:
+    """The path of ``member`` in p/a's output (``_helper_project``)."""
+    return root / "data" / "p" / "a" / member
+
+
+@pytest.fixture(scope="module")
+def projects(tmp_path_factory: pytest.TempPathFactory) -> helpers.SharedProjects:
+    return helpers.SharedProjects(tmp_path_factory, "status-report-restored-links-projects")
 
 
 def _helper_linked(entry: pathlib.Path, member: pathlib.Path) -> None:
@@ -112,6 +123,19 @@ def _helper_lock_lines(result: click.testing.Result) -> list[str]:
     return [line for line in json.loads(result.stdout).get("suggestions", []) if "lock" in line]
 
 
+def _helper_old_lock_project(runner: click.testing.CliRunner, root: pathlib.Path) -> None:
+    """``_helper_project`` with p/a's output holding old.lock, a file of no stage."""
+    _helper_project(runner, root, "old.lock", b"lock\n")
+
+
+def _helper_instance_lock_project(runner: click.testing.CliRunner, root: pathlib.Path) -> None:
+    """``_helper_project`` with p/a's output holding t@z.lock, a lock of p/t@z
+    (``_helper_instance_lock``)."""
+    with tempfile.TemporaryDirectory() as scratch:
+        data = _helper_instance_lock(pathlib.Path(scratch))
+    _helper_project(runner, root, "t@z.lock", data)
+
+
 @_PLACES
 @pytest.mark.parametrize(
     ("pipeline", "refused"),
@@ -123,6 +147,7 @@ def _helper_lock_lines(result: click.testing.Result) -> list[str]:
 def test_status_counts_a_lock_file_as_the_run_leaves_it(  # noqa: PLR0913 - the case beside the fixtures
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
     place: Callable[[pathlib.Path, pathlib.Path], None],
     pipeline: str,
     refused: bool,
@@ -133,8 +158,10 @@ def test_status_counts_a_lock_file_as_the_run_leaves_it(  # noqa: PLR0913 - the 
     lock; where it refuses before any stage (p/b reads a file that is missing), it restores
     nothing and the link dangles. `pivot status` counts old's lock exactly where the run leaves
     it."""
-    with isolated_pivot_dir(runner, tmp_path) as root:
-        member = _helper_project(runner, root, "old.lock", b"lock\n")
+    with lock_report_targets._helper_copied(
+        runner, tmp_path, projects, _helper_old_lock_project.__name__, _helper_old_lock_project
+    ) as root:
+        member = _helper_member(root, "old.lock")
         entry = lock.get_stages_dir(root / ".pivot") / "old.lock"
         place(entry, member)
         (root / "pipeline.py").write_text(pipeline)
@@ -172,6 +199,7 @@ def _helper_instance_lock(scratch: pathlib.Path) -> bytes:
 def test_status_names_an_orphan_a_restore_of_the_run_makes_its_scan_find(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
     place: Callable[[pathlib.Path, pathlib.Path], None],
 ) -> None:
     """.pivot/stages/p/t@z.lock is a user's symlink to data/p/a/t@z.lock (a file of its own in
@@ -179,9 +207,14 @@ def test_status_names_an_orphan_a_restore_of_the_run_makes_its_scan_find(
     holds; p/a's output is missing and cached, its tree holding that lock. The run restores p/a's
     output, so the link resolves, then expands p/t over y, finds p/t@z and removes it. `pivot
     status` names p/t@z orphaned, as the run's removal names it."""
-    with isolated_pivot_dir(runner, tmp_path) as root:
-        data = _helper_instance_lock(tmp_path / "scratch")
-        member = _helper_project(runner, root, "t@z.lock", data)
+    with lock_report_targets._helper_copied(
+        runner,
+        tmp_path,
+        projects,
+        _helper_instance_lock_project.__name__,
+        _helper_instance_lock_project,
+    ) as root:
+        member = _helper_member(root, "t@z.lock")
         entry = lock.get_stages_dir(root / ".pivot") / "p" / "t@z.lock"
         place(entry, member)
         shutil.rmtree(member.parent)

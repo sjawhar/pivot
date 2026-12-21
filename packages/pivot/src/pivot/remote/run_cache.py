@@ -958,7 +958,9 @@ def stage_row(
     lock_data = stage_lock.read(cache_dir=cache_dir, foresee=None)
     if lock_data is None:
         why = _unreadable_lock(
-            lock.resolve_stage_lock_path(stage_lock.stages_dir, stage_name, workspace.DISK)
+            lock.resolve_stage_lock_path(
+                stage_lock.stages_dir, stage_name, workspace.DISK, published=None
+            )
         )
         return None if why is None else RowPush("failed", 0, why)
     listings = dict[str, bytes]() if unstored is None else unstored
@@ -985,7 +987,9 @@ def stage_row(
                 outs,
             )
     except RecursionError:
-        lock_path = lock.resolve_stage_lock_path(stage_lock.stages_dir, stage_name, workspace.DISK)
+        lock_path = lock.resolve_stage_lock_path(
+            stage_lock.stages_dir, stage_name, workspace.DISK, published=None
+        )
         return RowPush(
             "failed",
             0,

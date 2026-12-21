@@ -36,7 +36,9 @@ def _helper_expected(output_hash: HashInfo, cache_dir: pathlib.Path) -> _checkou
         return _checkout_restore.Expected(output_hash)
     return _checkout_restore.Expected(
         output_hash,
-        functools.partial(listing.read, None, output_hash, cache_dir, view=workspace.DISK),
+        functools.partial(
+            listing.read, None, output_hash, cache_dir, view=workspace.DISK, published=None
+        ),
     )
 
 

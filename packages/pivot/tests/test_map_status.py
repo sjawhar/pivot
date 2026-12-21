@@ -24,7 +24,7 @@ import pytest
 import xxhash
 
 from conftest import isolated_pivot_dir
-from pivot import api, cli, compose, discovery, expansion, loaders, status
+from pivot import api, cli, compose, discovery, loaders, status
 from pivot.storage import lock
 from pivot.types import ArtifactIdentity, LockData, identity_key
 from tests import helpers
@@ -74,11 +74,7 @@ def test_an_unexpanded_instances_files_are_not_orphans(set_project_root: pathlib
             instance_of="p/_helper_other",
         )
     )
-    all_stages = {name: pipeline.get_stage(name) for name in pipeline.list_stages()}
-
-    orphaned = status.find_orphaned_lock_files(
-        all_stages, pipeline, {}, expansion.empty_expansion(), lock.ForeseenStores.empty(None), None
-    )
+    orphaned = status.find_orphaned_lock_files(pipeline, None)
 
     assert orphaned == ["p/_helper_cut@c", "p/gone"], orphaned
 
@@ -109,17 +105,8 @@ def test_an_unexpanded_instances_unreadable_lock_is_no_orphan(
     stage_lock.path.chmod(0)
     if os.access(stage_lock.path, os.R_OK):
         pytest.skip("this user reads a file whose mode allows no read (root)")
-    all_stages = {name: pipeline.get_stage(name) for name in pipeline.list_stages()}
-
     try:
-        orphaned = status.find_orphaned_lock_files(
-            all_stages,
-            pipeline,
-            {},
-            expansion.empty_expansion(),
-            lock.ForeseenStores.empty(None),
-            None,
-        )
+        orphaned = status.find_orphaned_lock_files(pipeline, None)
     finally:
         stage_lock.path.chmod(0o644)
 

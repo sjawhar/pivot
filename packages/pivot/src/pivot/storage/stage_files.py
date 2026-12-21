@@ -201,8 +201,10 @@ def _checked_hash(  # noqa: PLR0913 - the output beside where its check reads it
     ``published`` and the listing ``listed`` reads), its directory's listing; None for both
     where it cannot be read. Read through ``view``: where a prediction's view records the run's
     removals before it, an output they remove (``View.removed``) is missing, and a directory is
-    hashed leaving out each entry they remove there, unread (``View.skipped``), as the run
-    hashes what they leave. ``file_hash_entries`` receives the entry of each file read."""
+    hashed as the run's earlier writes inside it leave it (``cache.hash_directory`` through
+    ``View.writes_inside``), each entry they remove there unread, as the run hashes what they
+    leave.
+    ``file_hash_entries`` receives the entry of each file read."""
     if view.removed(output_path):
         return None, None
     read = list[tuple[pathlib.Path, os.stat_result, str]]()
@@ -471,9 +473,9 @@ def hash_output(
     ``pending`` receives the file-hash entry of each file read, as ``cache.hash_file`` says.
     The output is hashed as the run's downloads leave it (``published``; the run's is empty), a
     directory with the listing ``listed`` reads for the size of an object a link names
-    (``cache.hash_directory``, ``cache.hash_file_record``), leaving out unread each member the
-    run removes before the check (``cache.hash_directory`` through ``state_dir.View.skipped``, a
-    prediction's), but for what a later restore writes again. Each link is read through ``view``:
+    (``cache.hash_directory``, ``cache.hash_file_record``), as the run's earlier writes inside it
+    leave it, in their order (``cache.hash_directory`` through ``state_dir.View.writes_inside``,
+    a prediction's): each member they remove left out unread. Each link is read through ``view``:
     one whose resolution meets an entry the run removes first dangles, as the run reads it once
     that removal ran, and an entry a restore of the run writes is read as it writes it
     (``View.restored``).
@@ -531,7 +533,7 @@ def hash_dependencies(
     state_db: state.StateDB | None = None,
     *,
     hashed_dirs: dict[str, listing.HashedDirectory] | None = None,
-    published: cache.Published | None = None,
+    published: cache.Published | None,
     view: state_dir_mod.View,
 ) -> tuple[dict[str, HashInfo], list[str], list[str], list[FileHashEntry]]:
     """Hash all dependencies and collect file-hash cache write-backs.
@@ -547,7 +549,7 @@ def hash_dependencies(
     writable ``state_db`` saves them itself. ``hashed_dirs`` receives each directory
     dependency, by hash, so the lock writer has its listing. ``published``, a decision's, hashes
     each dependency as the run's downloads leave it (``store.WorkspaceStore.hash_artifact``); a
-    caller outside a decision passes none, which answers as an empty one (the run's) does. A
+    caller outside a decision passes None, which answers as an empty one (the run's) does. A
     directory dependency is hashed through ``view`` (``store.WorkspaceStore.hash_artifact``).
     """
     _t = metrics.start()

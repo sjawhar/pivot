@@ -173,7 +173,7 @@ def test_a_directory_hash_is_the_hash_of_its_listing(tmp_path: pathlib.Path) -> 
     (root / "bin" / "run.sh").write_bytes(b"#!/bin/sh\n")
     (root / "bin" / "run.sh").chmod(0o755)
 
-    hashed = cache.hash_directory(root, view=workspace.DISK)
+    hashed = cache.hash_directory(root, view=workspace.DISK, published=None)
 
     expected = f"{_A} 1 - a.txt\n{_RUN} 10 x bin/run.sh\n- - - empty/\n".encode()
     assert hashed["data"] == expected
@@ -194,13 +194,13 @@ def test_read_takes_the_committed_file_and_refuses_one_that_does_not_hash_to_the
     committed = tmp_path / "s=k.listing"
     committed.write_bytes(data)
 
-    assert listing.read(committed, record, tmp_path / "cache", view=workspace.DISK) == (
-        listing.decode(data)
-    )
+    assert listing.read(
+        committed, record, tmp_path / "cache", view=workspace.DISK, published=None
+    ) == listing.decode(data)
 
     committed.write_bytes(data.replace(b" 1 - ", b" 2 - "))
     with pytest.raises(exceptions.CorruptListingError, match=r"s=k\.listing") as info:
-        listing.read(committed, record, tmp_path / "cache", view=workspace.DISK)
+        listing.read(committed, record, tmp_path / "cache", view=workspace.DISK, published=None)
     assert record["hash"] in str(info.value)
 
 
@@ -213,8 +213,12 @@ def test_read_falls_back_to_the_cache_object_at_the_directory_hash(
     listing.store_object(cache_dir, record["hash"], data)
 
     absent = tmp_path / "absent.listing"
-    assert listing.read(absent, record, cache_dir, view=workspace.DISK) == listing.decode(data)
-    assert listing.read(None, record, cache_dir, view=workspace.DISK) == listing.decode(data)
+    assert listing.read(
+        absent, record, cache_dir, view=workspace.DISK, published=None
+    ) == listing.decode(data)
+    assert listing.read(
+        None, record, cache_dir, view=workspace.DISK, published=None
+    ) == listing.decode(data)
 
 
 def test_a_listing_that_does_not_match_its_record_falls_back_to_the_cache_object_unless_strict(
@@ -233,18 +237,23 @@ def test_a_listing_that_does_not_match_its_record_falls_back_to_the_cache_object
     os.utime(committed, ns=(1_000_000_000, 1_000_000_000))
 
     with pytest.raises(exceptions.CorruptListingError, match=r"data\.listing"):
-        listing.read(committed, record, cache_dir, view=workspace.DISK)
+        listing.read(committed, record, cache_dir, view=workspace.DISK, published=None)
 
     listing.store_object(cache_dir, record["hash"], old_data)
     with caplog.at_level(logging.WARNING):
-        first = listing.read(committed, record, cache_dir, view=workspace.DISK)
-        second = listing.read(committed, record, cache_dir, view=workspace.DISK)
+        first = listing.read(committed, record, cache_dir, view=workspace.DISK, published=None)
+        second = listing.read(committed, record, cache_dir, view=workspace.DISK, published=None)
         once = [r.getMessage() for r in caplog.records if "data.listing" in r.getMessage()]
         os.utime(committed, ns=(2_000_000_000, 2_000_000_000))
-        listing.read(committed, record, cache_dir, view=workspace.DISK)
+        listing.read(committed, record, cache_dir, view=workspace.DISK, published=None)
     with pytest.raises(exceptions.CorruptListingError, match=r"data\.listing"):
         listing.read(
-            committed, record, cache_dir, view=workspace.DISK, on_stale=listing.OnStale.REFUSE
+            committed,
+            record,
+            cache_dir,
+            view=workspace.DISK,
+            on_stale=listing.OnStale.REFUSE,
+            published=None,
         )
 
     assert first == second == listing.decode(old_data)
@@ -274,7 +283,9 @@ def test_a_committed_listing_that_cannot_be_read_again_after_a_clean_read_is_nam
                 committed.symlink_to(committed.name)
             else:
                 committed.write_bytes(data)
-            read.append(listing.read(committed, record, cache_dir, view=workspace.DISK))
+            read.append(
+                listing.read(committed, record, cache_dir, view=workspace.DISK, published=None)
+            )
 
     assert read == [listing.decode(data)] * 4
     warnings = [r.getMessage() for r in caplog.records if "data.listing" in r.getMessage()]
@@ -317,7 +328,7 @@ def test_read_refuses_forged_listing_bytes_that_collide_with_the_cache(
     monkeypatch.setattr(listing, "digest", forged_digest)
 
     with pytest.raises(exceptions.CorruptListingError, match=r"canonical cache listing"):
-        listing.read(committed, record, cache_dir, view=workspace.DISK)
+        listing.read(committed, record, cache_dir, view=workspace.DISK, published=None)
 
 
 def test_read_names_both_places_when_neither_holds_the_listing(tmp_path: pathlib.Path) -> None:
@@ -327,7 +338,13 @@ def test_read_names_both_places_when_neither_holds_the_listing(tmp_path: pathlib
         exceptions.ListingMissingError,
         match=rf"neither \S*absent\.listing nor the cache object {record['hash']} exists$",
     ):
-        listing.read(tmp_path / "absent.listing", record, tmp_path / "files", view=workspace.DISK)
+        listing.read(
+            tmp_path / "absent.listing",
+            record,
+            tmp_path / "files",
+            view=workspace.DISK,
+            published=None,
+        )
 
 
 def test_read_without_a_cache_says_the_listing_file_does_not_exist(
@@ -336,7 +353,7 @@ def test_read_without_a_cache_says_the_listing_file_does_not_exist(
     record = _helper_record(b"", size=0, nfiles=0)
 
     with pytest.raises(exceptions.ListingMissingError, match=r"absent\.listing does not exist$"):
-        listing.read(tmp_path / "absent.listing", record, None, view=workspace.DISK)
+        listing.read(tmp_path / "absent.listing", record, None, view=workspace.DISK, published=None)
 
 
 def test_a_listing_read_with_no_cache_refuses_bytes_that_do_not_hash_as_they_are(
@@ -1057,7 +1074,12 @@ def _helper_read(
     """What ``listing.read`` gives for ``layout`` under ``on_stale``, read through ``view``."""
     try:
         returned = listing.read(
-            layout.committed, _RECORD, layout.cache_dir, view=view, on_stale=on_stale
+            layout.committed,
+            _RECORD,
+            layout.cache_dir,
+            view=view,
+            on_stale=on_stale,
+            published=None,
         )
     except (exceptions.PivotError, OSError) as e:
         return _Outcome(None, type(e), str(e), type(e.__cause__))

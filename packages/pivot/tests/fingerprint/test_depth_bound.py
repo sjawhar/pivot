@@ -119,7 +119,7 @@ def _arrange_held_suspects(
     monkeypatch.setitem(sys.modules, "bound_held", module)
     monkeypatch.syspath_prepend(str(elsewhere.parent))
     _helper_bound_once(monkeypatch, import_origin, "of_module", calls)
-    return lambda: loaded_source._held_suspects({"bound_held": module}, set()), {
+    return lambda: loaded_source._held_suspects({"bound_held": module}, set(), None), {
         "bound_held": ("file", os.path.realpath(held))
     }
 

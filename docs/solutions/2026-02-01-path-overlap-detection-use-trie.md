@@ -97,6 +97,6 @@ With `--checkout-missing`, the stage walk reads the ordered workspace record
 (`workspace.Foreseen`), which holds each restore's entry. A restored entry is keyed where its
 parent resolves, followed by its name; later removals delete it. `View.restored` answers reads
 of that entry, its members and a directory the restore creates on the way to it, and
-`View.restored_in` supplies the entries inside a directory to hash in place of its disk
-listing. Containment compares path components, not string prefixes, and a directory hash
-follows no symlink below its root.
+`View.writes_inside` gives the writes inside a directory, in their order, which the hash applies
+to that directory's listing in place of its disk listing. Containment compares path components,
+not string prefixes, and a directory hash follows no symlink below its root.

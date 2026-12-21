@@ -575,7 +575,7 @@ Commit current workspace state for stages. Hashes deps and outputs on disk, writ
 pivot commit [STAGES...] [OPTIONS]
 ```
 
-Without arguments, commits each stage whose decision from the workspace as it stands, each stage decided alone, is not skip or restore. With stage names, unconditionally commits those stages. Without arguments, a mapped stage whose producer is current but which cannot expand (its producer's lock or listing cannot be read or looked up) fails with the reason, and the command exits 1. Without arguments, a stage whose artifact locks cannot be taken (its `locks/` directory or a lock file in it cannot be made or opened) fails with that error, as `pivot repro` fails it, and the command exits 1.
+Without arguments, commits each stage whose decision from the workspace as it stands, each stage decided alone, is not skip or restore, and each skipped or restored stage whose outputs a `pivot repro --no-commit` run wrote (its record); a stage that cannot run (`cannot_run`) fails with its reason, and the command exits 1. With stage names, unconditionally commits those stages. Without arguments, a mapped stage whose producer is current but which cannot expand (its producer's lock or listing cannot be read or looked up) fails with the reason, and the command exits 1. Without arguments, a stage whose artifact locks cannot be taken (its `locks/` directory or a lock file in it cannot be made or opened) fails with that error, as `pivot repro` fails it, and the command exits 1.
 
 Before it records any stage, `pivot commit` refuses where `pivot repro` refuses before any stage
 on its state directory, with the same one error line: a state directory or state database that

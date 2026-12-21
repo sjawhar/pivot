@@ -75,7 +75,7 @@ class _StagesDirProofs:
         self, name: str, outs: Sequence[types.ArtifactRef], lock_data: LockData
     ) -> str | None:
         return lock.current_lock_restart_reason(
-            self._stages_dir, name, outs, lock_data, self._view, self._published
+            self._stages_dir, name, outs, lock_data, self._view, published=self._published
         )
 
 

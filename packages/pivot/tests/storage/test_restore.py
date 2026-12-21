@@ -872,9 +872,9 @@ def test_restore_stage_directory_output_from_listing_beside_lock(
     assert messages == [f"Restored: {output_path} (from cache)"]
     assert _tree(output_path) == ["a.txt", "empty", "sub", "sub/b.txt"]
     assert (output_path / "sub" / "b.txt").read_bytes() == b"file 2 content"
-    assert cache.hash_directory(output_path, view=workspace.DISK)["record"] == record, (
-        "The restored directory should hash to the record its lock holds"
-    )
+    assert (
+        cache.hash_directory(output_path, view=workspace.DISK, published=None)["record"] == record
+    ), "The restored directory should hash to the record its lock holds"
 
 
 @pytest.mark.parametrize(
@@ -1347,9 +1347,10 @@ def test_restore_directory_from_committed_listing(
     assert messages == [f"Restored: {output_path} (from cache)"]
     assert _tree(output_path) == ["a.txt", "empty", "sub", "sub/b.txt"]
     assert (output_path / "a.txt").read_bytes() == b"file 1 content"
-    assert cache.hash_directory(output_path, view=workspace.DISK)["record"] == hashed["record"], (
-        "The restored directory should hash to the record its .pvt holds"
-    )
+    assert (
+        cache.hash_directory(output_path, view=workspace.DISK, published=None)["record"]
+        == hashed["record"]
+    ), "The restored directory should hash to the record its .pvt holds"
 
 
 def test_restore_directory_from_cache_listing_object(
@@ -1371,9 +1372,10 @@ def test_restore_directory_from_cache_listing_object(
     assert success, f"Expected success, got messages: {messages}"
     assert messages == [f"Restored: {output_path} (from cache)"]
     assert _tree(output_path) == ["a.txt", "empty", "sub", "sub/b.txt"]
-    assert cache.hash_directory(output_path, view=workspace.DISK)["record"] == hashed["record"], (
-        "The restored directory should hash to the record its .pvt holds"
-    )
+    assert (
+        cache.hash_directory(output_path, view=workspace.DISK, published=None)["record"]
+        == hashed["record"]
+    ), "The restored directory should hash to the record its .pvt holds"
 
 
 def test_restore_directory_from_older_inline_pvt(
@@ -1404,9 +1406,10 @@ def test_restore_directory_from_older_inline_pvt(
 
     assert success, f"Expected success, got messages: {messages}"
     assert messages == [f"Restored: {output_path} (from cache)"]
-    assert cache.hash_directory(output_path, view=workspace.DISK)["record"] == hashed["record"], (
-        "The restored directory should hold exactly what the inline list records"
-    )
+    assert (
+        cache.hash_directory(output_path, view=workspace.DISK, published=None)["record"]
+        == hashed["record"]
+    ), "The restored directory should hold exactly what the inline list records"
     assert pvt_path.read_bytes() == old_bytes, "A restore never rewrites an older .pvt"
     assert not listing.tracked_listing_path(pvt_path).exists(), (
         "A restore never converts an older .pvt to a listing file"
@@ -1601,9 +1604,10 @@ def test_restore_directory_force_replaces_existing_directory_with_listed_members
 
     assert success, f"Expected success, got messages: {messages}"
     assert _tree(output_path) == ["a.txt", "empty", "sub", "sub/b.txt"]
-    assert cache.hash_directory(output_path, view=workspace.DISK)["record"] == hashed["record"], (
-        "The restored directory should hold exactly what its listing records"
-    )
+    assert (
+        cache.hash_directory(output_path, view=workspace.DISK, published=None)["record"]
+        == hashed["record"]
+    ), "The restored directory should hold exactly what its listing records"
     assert sorted(path.name for path in repo_path.iterdir()) == siblings, (
         "No temporary or backup copy should be left beside the directory"
     )

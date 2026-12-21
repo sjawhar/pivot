@@ -5617,7 +5617,7 @@ def test_a_failed_child_probe_refuses_every_suspect(
     ]
     root = _hidden_project(tmp_path, monkeypatch, {"yaml/__init__.py": "", "html/__init__.py": ""})
     monkeypatch.setattr(admission, "_CHILD_PROBE_PROGRAM", program)
-    monkeypatch.setattr(loaded_source, "_CONFIRM_TIMEOUT_S", 1)
+    monkeypatch.setattr(view_finder, "CHILD_TIMEOUT_S", 1)
     spy = mocker.spy(admission, "_probe_children")
     started = time.monotonic()
     for _ in range(2):
@@ -6741,10 +6741,11 @@ def test_the_prediction_uses_no_more_monitoring_tools_than_the_runs_probe(
         assert messages == [None, None]
 
 
-# MON6R: with six ids held the confirmation fails on both sides, and the fallback lookup reads the
-# restored module through the prediction's view; MON6R0 is its control with the file kept on disk.
+# MON6R: with six ids held the confirmation still answers on both sides, since the overlay takes no
+# monitoring tool, and reads the restored module through the prediction's view; MON6R0 is its
+# control with the file kept on disk.
 @pytest.mark.parametrize("written", ["restored", "kept"], ids=["MON6R", "MON6R0"])
-def test_a_confirmation_without_a_free_tool_falls_back_through_the_same_workspace_view(
+def test_a_confirmation_with_every_monitoring_tool_held_reads_the_same_workspace_view(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     mocker: "MockerFixture",
@@ -6790,7 +6791,8 @@ def test_a_confirmation_without_a_free_tool_falls_back_through_the_same_workspac
             loaded_source.check_worker_imports({"byname:monitoring_confirm": ""}, ())
         messages.append(str(caught.value))
         assert confirm.spy_return is not None
-        assert "every sys.monitoring tool id" in confirm.spy_return[1]
+        assert confirm.spy_return[1] is None
+        assert confirm.spy_return[0]["monitoring_confirm"][0] == ("file", str(target.resolve()))
 
     assert confirm.call_count == 2
     assert messages[0] == messages[1]

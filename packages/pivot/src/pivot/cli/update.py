@@ -51,7 +51,7 @@ def update(targets: tuple[str, ...], rev: str | None, dry_run: bool) -> None:
     If no TARGETS specified, updates all imports found in the project.
     """
     from pivot import config, project
-    from pivot.storage import member_skip, track
+    from pivot.storage import member_skip, track, workspace
 
     root = project.get_project_root()
     errors = 0
@@ -62,7 +62,7 @@ def update(targets: tuple[str, ...], rev: str | None, dry_run: bool) -> None:
         for t in targets:
             pvt_path = project.normalize_path(t, base=root)
             try:
-                data_path = track.data_path_for(pvt_path)
+                data_path = track.data_path_for(pvt_path, view=workspace.DISK)
                 if data_path == pvt_path:
                     pvt_path = track.get_pvt_path(pvt_path)
                 # Opening a FIFO would wait for a writer.
@@ -101,12 +101,14 @@ def update(targets: tuple[str, ...], rev: str | None, dry_run: bool) -> None:
         def skip(path: pathlib.Path, data: track.PvtData | None) -> bool:
             if own_member_skip()(path, data):
                 return True
-            if data is not None and track.data_path_for(path) is None:
+            if data is not None and track.data_path_for(path, view=workspace.DISK) is None:
                 unusable_imports.append(path)
                 return True
             return False
 
-        imports = track.discover_import_pvt_files(root, skip=skip)
+        imports = track.discover_import_pvt_files(
+            root, skip=skip, view=workspace.DISK, published=None
+        )
         pairs = list[tuple[pathlib.Path, track.PvtData]]()
         for data_path_str, pvt_data in imports.items():
             pvt_path = track.get_pvt_path(pathlib.Path(data_path_str))

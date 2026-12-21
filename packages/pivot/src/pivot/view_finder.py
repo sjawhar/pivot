@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
+import contextvars
 import errno
 import importlib.machinery
+import logging
 import os
 import pathlib
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -16,7 +20,6 @@ from typing import TYPE_CHECKING, NamedTuple, cast, override
 
 from pivot import (
     config,
-    depth_bound,
     import_origin,
     path_walk,
     restored_archive,
@@ -24,13 +27,15 @@ from pivot import (
     restored_records,
 )
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, lock, restore_record, workspace
+from pivot.storage import cache, lock, resolution, restore_record, run_writes, workspace
 
 if TYPE_CHECKING:
     import types
-    from collections.abc import Callable, Iterable, Iterator, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
     Observer = Callable[[str, str, object], None]
+
+logger = logging.getLogger(__name__)
 
 
 class ViewBackend:
@@ -47,7 +52,7 @@ class ViewBackend:
 
     def entry(self, path: str) -> tuple[int | None, bool, bool]:
         if self.foresee is None:
-            return workspace.disk_entry(path)
+            return resolution.disk_entry(path)
         return self.foresee.view.import_entry(pathlib.Path(path))
 
     def link(self, path: str) -> str:
@@ -67,11 +72,22 @@ class ViewBackend:
             return workspace.DISK.listdir(path)
         return self.view.listdir(pathlib.Path(path))
 
+    def _restored(self, path: str) -> restore_record.RestoredAt | None:
+        """What a restore of a prediction's view leaves at the file `path`; None where it leaves
+        the disk's own entry (`_left_to_disk`): the run reads a standing object through the link
+        that names it, and a child reads it on the disk (`restored_records.RecordsBackend`)."""
+        assert self.foresee is not None
+        at = pathlib.Path(path)
+        restored = self.view.restored(at)
+        if restored is None or _left_to_disk(self.foresee.view, at):
+            return None
+        return restored
+
     def digest(self, path: str) -> str | None:
         # The disk restores nothing (`Disk.restored`): no digest, and no restore to record.
         if self.foresee is None:
             return None
-        restored = self.view.restored(pathlib.Path(path))
+        restored = self._restored(path)
         record = None if restored is None else restored.file()
         digest = None if record is None else record["hash"]
         if self._facts is not None:
@@ -79,34 +95,55 @@ class ViewBackend:
         return digest
 
     def read_bytes(self, path: str) -> bytes:
-        if self.foresee is not None:
-            restored = self.view.restored(pathlib.Path(path))
-            if restored is not None:
-                record = restored.file()
-                if record is None:
-                    raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
-                try:
-                    return self.foresee.published.file_bytes(record["hash"])
-                except OSError:
-                    # The bytes of a recorded digest the cache cannot give: no fact of the lookup.
-                    if self._facts is not None:
-                        self._facts.observe("unmodelled", "restored bytes", True)
-                    raise
-        with open(path, "rb") as file:
-            return file.read()
+        if self.foresee is None:
+            with open(path, "rb") as file:
+                return file.read()
+        restored = self._restored(path)
+        if restored is not None:
+            record = restored.file()
+            if record is None:
+                raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
+            try:
+                return self.foresee.published.file_bytes(record["hash"])
+            except OSError:
+                # The bytes of a recorded digest the cache cannot give: no fact of the lookup.
+                if self._facts is not None:
+                    self._facts.observe("unmodelled", "restored bytes", True)
+                raise
+        # Kept while the view stands as it is: each lookup that walks past a search path archive
+        # no finder of this process holds reads it whole (`restored_load.Overlay._archive`).
+        kept = kept_answers(self.foresee)
+        key = ("disk bytes", path)
+        held = kept.get(key)
+        if not isinstance(held, bytes):
+            with open(path, "rb") as file:
+                held = file.read()
+            kept[key] = held
+        return held
 
     def extension(self, path: str) -> str | None:
         """None: the parent's lookup runs no module it finds, so it makes no copy to run one."""
         del path
+
+    def path_stats(self, path: str) -> dict[str, float]:
+        """The stats `SourceFileLoader.path_stats` gives the file at `path` where the view reads
+        the workspace (`restored_load.Backend`); the parent's lookup loads no module, so it asks
+        none."""
+        status = self.view.stat(pathlib.Path(path))
+        return {"mtime": status.st_mtime, "size": status.st_size}
+
+    def create_dynamic(self, spec: importlib.machinery.ModuleSpec) -> types.ModuleType:
+        """Never asked (`restored_load.Backend`): the parent's lookup runs no module it finds."""
+        raise ImportError("Pivot's lookup in this process creates no module", name=spec.name)
 
 
 def overlay(
     foresee: lock.ForeseenStores | None, observe: Observer | None = None
 ) -> restored_load.Overlay:
     """The same entry lookup used by both children, backed by the parent's view. Each search
-    path entry's finder is the one a new worker would ask (`import_origin.entry_finder`): a
-    relative entry's finder this process holds searches the directory it was made in. With
-    `observe`, it is given each fact the lookup reads (`_LookupFacts`)."""
+    path entry's finder is the one this process holds for it (`_held_finder`), else the one a
+    new worker's path hooks make, read through the view. With `observe`, it is given each fact
+    the lookup reads (`_LookupFacts`)."""
     return _overlay(foresee, None if observe is None else _LookupFacts(observe))
 
 
@@ -118,7 +155,7 @@ def _overlay(
             ViewBackend(foresee),
             path_walk,
             restored_archive,
-            importer=import_origin.entry_finder,
+            importer=_held_finder,
         )
     return restored_load.Overlay(
         ViewBackend(foresee, facts),
@@ -286,8 +323,8 @@ class _LookupFacts:
     `observe` where it is read, so a composite read whose facts all answer as they did is the
     same answer (`fingerprint.located_hold`), each asked again by `lookup_fact`: the working
     directory a relative search path entry is taken against (`cwd`), `sys.meta_path` as a step
-    reads it (`meta-path`), `sys.path_hooks` (`path-hooks`), each entry's finder, held or made by
-    the hooks (`finder`), and each restore a prediction's view is asked for (`restored`). Where
+    reads it (`meta-path`), `sys.path_hooks` (`path-hooks`), each entry's finder this process
+    holds (`finder`), and each restore a prediction's view is asked for (`restored`). Where
     the lookup leaves what Pivot models (a finder, hook or loader asked or made as it is, a read
     that fails other than for a missing entry) it gives `("unmodelled", <what>)`, and such a
     lookup is asked again in full."""
@@ -305,24 +342,13 @@ class _LookupFacts:
         self.observe("meta-path", "", _meta_path_fact(finders))
 
     def entry_finder(self, entry: str) -> object:
-        """The finder of search path entry `entry` (`import_origin.entry_finder`)."""
+        """The finder of search path entry `entry` (`_held_finder`)."""
         if not os.path.isabs(entry):
             self.observe("cwd", "", _cwd())
         self.observe("path-hooks", "", _path_hooks_fact())
-        try:
-            finder = import_origin.entry_finder(entry, self._hook)
-        except Exception as error:
-            self.observe("finder", entry, _error(error))
-            self.observe("unmodelled", "path hook", True)
-            raise
+        finder = _held_finder(entry)
         self.observe("finder", entry, _finder_fact(finder))
         return finder
-
-    def _hook(self, hook: object) -> None:
-        """A hook `import_origin.entry_finder` calls. zipimport's and Python's own filesystem
-        finder's decide by the entry's kind, which the lookup reads through the overlay after."""
-        if hook is not zipimport.zipimporter and restored_load.path_hook_loaders(hook) is None:
-            self.observe("unmodelled", "path hook", True)
 
     def asked(self, consult: str, held: object, name: str, search: object) -> None:
         """A finder, hook or loader the overlay asks or makes as it is
@@ -354,18 +380,57 @@ def lookup_fact(op: str, key: str, foresee: lock.ForeseenStores | None) -> objec
         case "path-hooks":
             return _path_hooks_fact()
         case "finder":
-            with _zip_directories_kept():
-                try:
-                    return _finder_fact(import_origin.entry_finder(key))
-                except Exception as error:  # noqa: BLE001 - the lookup records the error the same
-                    depth_bound.reached_if(error)
-                    return _error(error)
+            return _finder_fact(_held_finder(key))
         case "restored":
             return ViewBackend(foresee).digest(key)
         case "unmodelled":
             return True
         case _:
             raise ValueError("not a lookup fact: " + op)
+
+
+def _held_finder(entry: str) -> object:
+    """The finder `PathFinder` asks for search path entry `entry` that this process holds and a
+    new worker's path hooks would not make: the one `sys.path_importer_cache` holds for an
+    absolute entry, unless the hooks make that same finder (`_hooks_make`). None for any other
+    entry, a relative one included (a new worker makes its own in this working directory): the
+    overlay then makes the finder a new worker's path hooks make, reading the entry through its
+    backend (`restored_load.Overlay._hooked_spec`), so no hook reads the disk past the view, and
+    the answer is the same whether this process has made that finder yet or not, or dropped it
+    since (`importlib.invalidate_caches`, an import session's end)."""
+    if not os.path.isabs(entry):
+        return None
+    held = sys.path_importer_cache.get(entry)
+    if held is None or _hooks_make(held, entry):
+        return None
+    return held
+
+
+def _hooks_make(finder: object, entry: str) -> bool:
+    """Whether `finder`, held for the absolute search path entry `entry`, is the finder a hook of
+    `sys.path_hooks` makes for it: zipimport's of the archive at `entry`, or Python's own
+    filesystem finder of the directory at `entry` with the loader table of a hook
+    `FileFinder.path_hook` made."""
+    if type(finder) is zipimport.zipimporter:
+        return (
+            zipimport.zipimporter in sys.path_hooks
+            and finder.archive == entry
+            and not finder.prefix
+        )
+    loaders = restored_load.filesystem_loaders(finder)
+    if type(finder) is not importlib.machinery.FileFinder or loaders is None:
+        return False
+    if finder.path != entry:
+        return False
+    return any(restored_load.path_hook_loaders(hook) == loaders for hook in tuple(sys.path_hooks))
+
+
+def kept_answers(foresee: lock.ForeseenStores) -> dict[object, object]:
+    """The answers a prediction's view keeps of reads through it (`workspace.Foreseen.answers`)
+    while the run's writes (`run_writes.disk_writes`) and the walk's cache model
+    (`cache.Published.changes`) stay as they were."""
+    published = foresee.published
+    return foresee.view.answers((run_writes.disk_writes(), published.serial, published.changes))
 
 
 def _error(error: BaseException) -> tuple[str, str]:
@@ -512,13 +577,23 @@ class ObjectBytes:
 
     def bytes_of(self, digest: str) -> bytes | None:
         """The bytes of object `digest`, one the records name; None for any other, and where
-        none gives them."""
+        none gives them, a read that raises included, which is named: that ask fails, and the
+        child's later asks are answered."""
         with self._lock:
             if digest not in self._read:
-                self._read[digest] = (
-                    _object_bytes(self._published, digest) if digest in self._digests else None
-                )
+                self._read[digest] = self._read_once(digest) if digest in self._digests else None
             return self._read[digest]
+
+    def _read_once(self, digest: str) -> bytes | None:
+        try:
+            return _object_bytes(self._published, digest)
+        except Exception as error:  # noqa: BLE001 - the thread that answers a child's asks goes on
+            logger.warning(
+                "Pivot could not read object %s, which an interpreter it started asked for: %s",
+                digest,
+                error,
+            )
+            return None
 
 
 class OverlayRecords(NamedTuple):
@@ -535,17 +610,20 @@ class OverlayRecords(NamedTuple):
 @contextlib.contextmanager
 def asked(objects: ObjectBytes | None) -> Iterator[tuple[int, int] | None]:
     """The descriptors one child asks this process for the bytes of an object on and reads the
-    answer from, which a thread of this process gives (`restored_records.serve`) until the
-    child's ends close; None for records that name no object by digest alone. Pass both to the
-    child, and leave this block once it ended."""
+    answer from, which a thread of this process gives (`restored_records.serve`) until the block
+    ends; None for records that name no object by digest alone. Pass both to the child, and leave
+    this block once it ended: the block ends the serve (`restored_records.end`), which a process
+    the child left running with copies of its ends would otherwise keep waiting."""
     if objects is None:
         yield None
         return
     asked_read, asked_write = os.pipe()
     answer_read, answer_write = os.pipe()
+    # In a copy of this context, so a remote read's warning is held back where this context holds
+    # back a stage's warnings (`read_warnings.held_back_in_context`).
     server = threading.Thread(
-        target=restored_records.serve,
-        args=(asked_read, answer_write, objects.bytes_of),
+        target=contextvars.copy_context().run,
+        args=(restored_records.serve, asked_read, answer_write, objects.bytes_of),
         name="pivot-object-bytes",
         daemon=True,
     )
@@ -558,9 +636,79 @@ def asked(objects: ObjectBytes | None) -> Iterator[tuple[int, int] | None]:
     try:
         yield asked_write, answer_read
     finally:
+        restored_records.end(asked_write, answer_read)
         os.close(asked_write)
         os.close(answer_read)
         server.join()
+
+
+# How long a child Pivot starts to import through the run's earlier writes may run.
+CHILD_TIMEOUT_S = 120
+
+
+def overlay_child(
+    command: Sequence[str],
+    changes: OverlayRecords,
+    before: Sequence[str],
+    after: Sequence[str],
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[dict[object, object] | None, str | None]:
+    """The report of a child interpreter that imports through the run's earlier writes as
+    `changes` gives them (the interpreter that confirms where a worker imports a module, a probe
+    of the pool's start check), or why there is none (`child_report`). It runs as `command`, then
+    the descriptor of its report and the files of the shared lookup it loads (`restored_load`,
+    `restored_records`, `path_walk`, `restored_archive`), in `env` (None: this process's); on
+    stdin it is given the NUL-separated fields `before`, the records of `changes` with the
+    descriptors it asks this process for an object's bytes on (`asked`), then `after`."""
+    try:
+        with tempfile.TemporaryFile() as report, asked(changes.objects) as ask:
+            fields = [*before, *restored_records.fields(changes.records, ask), *after]
+            proc = subprocess.run(
+                [
+                    *command,
+                    str(report.fileno()),
+                    restored_load.__file__,
+                    restored_records.__file__,
+                    path_walk.__file__,
+                    restored_archive.__file__,
+                ],
+                input=os.fsencode("\0".join(fields)),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                pass_fds=(report.fileno(), *changes.fds, *(ask or ())),
+                env=env,
+                timeout=CHILD_TIMEOUT_S,
+                check=False,
+            )
+            report.seek(0)
+            text = report.read()
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+    return child_report(text, proc)
+
+
+def child_report(
+    text: bytes, proc: subprocess.CompletedProcess[bytes]
+) -> tuple[dict[object, object] | None, str | None]:
+    """The report `text` a child Pivot starts wrote (`overlay_child`), the `repr` of a dict, run
+    as `proc`; else None and why it is none: the platform limit the child met, named whether or
+    not it exited cleanly (the code it runs can catch the import the limit failed), its exit
+    status with the last line of its stderr, or a report that is no dict."""
+    try:
+        parsed = cast("object", ast.literal_eval(text.decode()))
+    except (ValueError, SyntaxError, UnicodeDecodeError) as exc:
+        parsed = exc
+    values = cast("dict[object, object]", parsed) if isinstance(parsed, dict) else None
+    limit = restored_load.named_limit(cast("Mapping[str, object] | None", values), proc.stderr)
+    if limit is not None:
+        return None, limit
+    if proc.returncode != 0:
+        lines = proc.stderr.decode(errors="replace").strip().splitlines()
+        return None, f"exit {proc.returncode}: {lines[-1] if lines else 'no output'}"
+    if values is None:
+        return None, f"unreadable report: {parsed}"
+    return values, None
 
 
 def overlay_records(
@@ -575,14 +723,13 @@ def overlay_records(
     view = foresee.view
     records = {str(path): restored_records.record(0) for path in view.removed_entries()}
     restores = sorted(view.restore_records(), key=lambda item: len(item[0].parts), reverse=True)
-    # A symlink checkout's object, keyed where it stands in the cache, goes by the name of the
-    # link that leads to it, which says whether an import loads it as an extension module.
-    names = {
-        str(target): (root / relpath).name
-        for root, restored, alias in restores
-        if not alias
-        for relpath, target in restored.entry.links()
-    }
+    # A symlink checkout's object, keyed where it stands in the cache, goes by the names of the
+    # links that lead to it, which say whether an import loads it as an extension module.
+    names = dict[str, list[str]]()
+    for root, restored, alias in restores:
+        if not alias:
+            for relpath, target in restored.entry.links():
+                names.setdefault(str(target), []).append((root / relpath).name)
     extensions = _Extensions(scratch)
     digests = set[str]()
     for root, restored, alias in restores:
@@ -617,7 +764,13 @@ def overlay_records(
                         mode = view.import_entry(path)[0] or mode
                 link = ""
                 payload = _payload(
-                    names.get(key, path.name), file["hash"], foresee.published, extensions, digests
+                    path,
+                    names.get(key, (path.name,)),
+                    file["hash"],
+                    foresee,
+                    extensions,
+                    digests,
+                    alias=alias,
                 )
             records[key] = restored_records.record(mode, payload, link, alias)
     objects = ObjectBytes(foresee.published, frozenset(digests)) if digests else None
@@ -629,25 +782,41 @@ def _symlinked(checkout: restore_record.Checkout | None) -> bool:
 
 
 def _payload(
-    name: str,
+    path: pathlib.Path,
+    names: Sequence[str],
     digest: str,
-    published: cache.Published,
+    foresee: lock.ForeseenStores,
     extensions: _Extensions,
     digests: set[str],
+    *,
+    alias: bool,
 ) -> str:
-    """The payload of a restored file named `name` (for a symlink checkout's object, the link's
-    name), of object `digest`: an extension module's private copy; else the cache's file of the
-    object, which a child reads where a read needs it; else its digest alone, added to `digests`,
-    whose bytes a child asks this process for where a read needs them (`asked`)."""
-    if name.endswith(tuple(importlib.machinery.EXTENSION_SUFFIXES)):
+    """The payload of the restored file at `path`, of object `digest`, named `names` (for a
+    symlink checkout's object, the name of each link that leads to it): where any of them is an
+    extension module's, a private copy of the object, unless `path` is the cache's own object a
+    symlink names (`alias`) and the object stands there, which a child loads in place
+    (`restored_load.Overlay._extension`); else the cache's file of the object, which a child
+    reads where a read needs it; else its digest alone, added to `digests`, whose bytes a child
+    asks this process for where a read needs them (`asked`)."""
+    published = foresee.published
+    suffixes = tuple(importlib.machinery.EXTENSION_SUFFIXES)
+    extension = next((name for name in names if name.endswith(suffixes)), None)
+    if extension is not None and not (alias and _left_to_disk(foresee.view, path)):
         data = _object_bytes(published, digest)
         if data is not None:
-            return restored_records.extension_payload(digest, extensions.place(name, data))
+            return restored_records.extension_payload(digest, extensions.place(extension, data))
     location = _object_file(published, digest)
     if location is not None:
         return restored_records.file_payload(digest, str(location))
     digests.add(digest)
     return restored_records.digest_payload(digest)
+
+
+def _left_to_disk(view: workspace.Foreseen, path: pathlib.Path) -> bool:
+    """Whether the run's earlier writes leave the entry at `path` as the disk holds it, none of
+    theirs deciding it (`workspace.Foreseen.import_entry`): at the cache's own object a symlink
+    checkout names, where that object stands (`restore_record.Restores.mode`)."""
+    return not view.import_entry(path)[2]
 
 
 def _object_file(published: cache.Published, digest: str) -> pathlib.Path | None:

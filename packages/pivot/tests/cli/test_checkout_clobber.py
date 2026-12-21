@@ -269,7 +269,9 @@ def _helper_restore_only_missing(root: pathlib.Path, v2_hash: types.DirHash) -> 
         ext,
         _checkout_restore.Expected(
             v2_hash,
-            functools.partial(listing.read, None, v2_hash, cache_dir, view=workspace.DISK),
+            functools.partial(
+                listing.read, None, v2_hash, cache_dir, view=workspace.DISK, published=None
+            ),
         ),
         cache_dir,
         [cache.CheckoutMode.COPY],
@@ -390,7 +392,7 @@ def test_checkout_only_missing_takes_unchanged_hashes_from_state_db(
     """Copied files whose StateDB entry still matches (as after `pivot status`) are not read."""
     data_dir = _helper_track_directory(project.get_project_root())
     with state.StateDB(config.get_state_dir()) as db:
-        _ = cache.hash_directory(data_dir, db, view=workspace.DISK)
+        _ = cache.hash_directory(data_dir, db, view=workspace.DISK, published=None)
     opened = mocker.patch.object(cache, "open", create=True, side_effect=open)
 
     result = runner.invoke(cli.cli, ["checkout", "--only-missing", "data/ext"])

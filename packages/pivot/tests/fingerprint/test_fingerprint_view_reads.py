@@ -2110,6 +2110,15 @@ def _helper_custom_hook(entry: pathlib.Path, path: str) -> importlib.machinery.F
     return importlib.machinery.FileFinder(path, (importlib.machinery.SourceFileLoader, [".custom"]))
 
 
+def _helper_hooked(hook: "Callable[[str], object]", entry: str) -> object:
+    """The finder `hook` makes for search path entry `entry`, as an interpreter's import system
+    asks each hook in turn; None where it takes no such entry."""
+    try:
+        return hook(entry)
+    except ImportError:
+        return None
+
+
 @pytest.mark.parametrize(
     ("hooked", "origin"),
     [
@@ -2142,7 +2151,9 @@ def test_the_confirming_interpreter_reads_a_directory_with_its_finders_own_suffi
     changed = restored_load.Overlay(
         restored_records.RecordsBackend(records, path_walk), path_walk, restored_archive
     )
-    finder = import_origin.entry_finder(str(entry))
+    finder = next(
+        found for hook in sys.path_hooks if (found := _helper_hooked(hook, str(entry))) is not None
+    )
 
     found = changed.entry_spec(str(entry), "vr_cs", finder)
 

@@ -110,7 +110,9 @@ def test_restore_verifies_directory_output(project: pathlib.Path, state_db: stat
     ref = helpers.artifact_ref(helpers.WORKER_STAGE, tag=types.ArtifactTag.DIRECTORY)
     directory = store.prepare_output(ref)
     (directory / "a.txt").write_text("a")
-    output_hash = cache.hash_directory(directory, None, view=workspace.DISK)["record"]
+    output_hash = cache.hash_directory(directory, None, view=workspace.DISK, published=None)[
+        "record"
+    ]
 
     result = _restore(store, [ref], {ref.identity: output_hash}, state_db)
 
@@ -131,7 +133,7 @@ def test_restore_uses_committed_listing_when_its_cache_object_is_missing(
     directory = store.prepare_output(ref)
     member = directory / "a.txt"
     member.write_text("a")
-    hashed = cache.hash_directory(directory, view=workspace.DISK)
+    hashed = cache.hash_directory(directory, view=workspace.DISK, published=None)
     record = hashed["record"]
     files_dir = project / ".pivot" / "cache" / "files"
     cache.copy_to_cache(
@@ -149,7 +151,7 @@ def test_restore_uses_committed_listing_when_its_cache_object_is_missing(
     )
     cache.remove_output(directory)
 
-    assert store.cached_listing(record) is None
+    assert store.cached_listing(record, published=None) is None
     result = stage_files.restore_outputs_to_hashes(
         store,
         [ref],
@@ -356,7 +358,7 @@ def _old_lock_tree(
     files_only = project / "files-only"
     files_only.mkdir()
     (files_only / "a.txt").write_text("a")
-    hashed = cache.hash_directory(files_only, None, view=workspace.DISK)
+    hashed = cache.hash_directory(files_only, None, view=workspace.DISK, published=None)
     assert hashed["listing"]["empty_dirs"] == []
     listing.store_object(
         project / ".pivot" / "cache" / "files", hashed["record"]["hash"], hashed["data"]
@@ -374,7 +376,7 @@ def test_old_lock_without_empty_dirs_makes_the_stage_run_instead_of_stripping_th
     store = helpers.workspace_store(project, {})
     ref = helpers.artifact_ref(helpers.WORKER_STAGE, tag=types.ArtifactTag.DIRECTORY)
     directory, old_record = _old_lock_tree(project, store, ref)
-    members = store.cached_listing(old_record)
+    members = store.cached_listing(old_record, published=None)
     assert members is not None and store.cache_contains(
         ref, old_record, members, cache.Published(store.cache_dir)
     ), "a restore would be possible"
@@ -457,6 +459,7 @@ def test_hash_dependencies_reports_unreadable_dependency(
             store,
             state_db,
             view=workspace.DISK,
+            published=None,
         )
     finally:
         raw.chmod(0o644)
@@ -484,6 +487,7 @@ def test_hash_dependencies_reports_a_dependency_that_is_not_a_regular_file_by_it
             store,
             state_db,
             view=workspace.DISK,
+            published=None,
         ),
         lambda: helpers.free_fifo(raw),
         timeout=10,
@@ -512,6 +516,7 @@ def test_hash_dependencies_records_stat_write_backs_for_each_file_it_read(
             store,
             readonly_db,
             view=workspace.DISK,
+            published=None,
         )
 
     assert (missing, unreadable) == ([], [])
@@ -589,7 +594,7 @@ def test_a_marked_lock_never_restores_from_the_run_cache(
     output_hash = helpers.commit_output(store, out, path)
     path.unlink()
     (project / "raw.txt").write_text("input")
-    dep_hash = store.hash_artifact(dep, state_db, view=workspace.DISK)
+    dep_hash = store.hash_artifact(dep, state_db, view=workspace.DISK, published=None)
     key = run_history.stage_input_hash(
         dict(helpers.WORKER_FINGERPRINT), {}, [dep], {dep.identity: dep_hash}, [out]
     )

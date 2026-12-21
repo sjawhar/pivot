@@ -12,19 +12,13 @@ import multiprocessing.spawn
 import multiprocessing.util
 import os
 import pathlib
-import subprocess
 import sys
-import tempfile
 from typing import TYPE_CHECKING, NamedTuple, cast
 
 from pivot import (
     exceptions,
     import_origin,
     loaded_source,
-    path_walk,
-    restored_archive,
-    restored_load,
-    restored_records,
     view_finder,
 )
 from pivot import state_dir as state_dir_mod
@@ -120,7 +114,12 @@ def refuse_hidden_dependencies(
     (`view_finder.overlay_records`), as the run's read the disk once those writes ran, except a
     file the code they run reads itself, outside the import system, which they read as the disk
     stands before the run: an accepted exception (`docs/concepts/caching.md`, "The skip
-    decision")."""
+    decision"). A module a probe's import locates through a loader that reads its file elsewhere
+    than through Python's own file loaders (its class's `get_data` or `path_stats`, or a load
+    its own `get_code` makes with no read through theirs) reads the disk as it stands, which no
+    prediction's probe can make read the run's earlier writes: it ends the probe, the run's as
+    a prediction's, and every suspect is refused with the module and its loader named
+    (`restored_load.Overlay.unmodelled`)."""
     view = lock.view_of(foresee)
     if getattr(multiprocessing.process.current_process(), "_inheriting", False):
         raise RuntimeError(
@@ -506,9 +505,20 @@ for _ in range(10):
     candidate_folders,
     candidate_kinds,
 ) = sections
+
+def refuse_unmodelled(why):
+    # A module whose loader reads its file elsewhere than through Python's own file loaders,
+    # which the overlay cannot serve: the parent refuses every suspect with this reason, the last
+    # line of stderr, as for an attribution failure; at once where the loader's class shows it,
+    # else as that module's load ends, whatever it gave.
+    raise SystemExit(why)
+
 # A prediction's records of the run's earlier writes, which this child cannot see on the disk.
 overlay = restored_load.Overlay(
-    restored_records.RecordsBackend.read(fields, path_walk), path_walk, archive=restored_archive
+    restored_records.RecordsBackend.read(fields, path_walk),
+    path_walk,
+    archive=restored_archive,
+    noted=refuse_unmodelled,
 )
 main = dict(zip(fields, fields))
 sys.path[:] = path
@@ -990,16 +1000,15 @@ if "candidate" in candidate_kinds:
     if tool is None:
         raise SystemExit("every sys.monitoring tool id is in use, so no loading entry is observed")
     monitoring.use_tool_id(tool, "pivot admission probe")
-    if not overlay:
-        monitoring.register_callback(tool, monitoring.events.PY_START, entry_started)
     for code in load_starts.values():
         add_local(code)
-if overlay:
-    overlay.install(path_finder, tool, entry_started if tool is not None else None)
+# Installed over no records too, so the run's probe notes each module a prediction's probe notes
+# (`restored_load.Overlay.unmodelled`): the note reads only the loader's class.
+overlay.install(path_finder, tool, entry_started if tool is not None else None)
 
 def entry_lookup(name, entry):
     # The module or regular package `name` that path entry `entry` holds, or None; read through
-    # a prediction's records where the overlay is installed, as every path finder lookup is.
+    # the overlay, over a prediction's records, as every path finder lookup is.
     spec = path_finder.find_spec(name, [entry])
     return None if spec is None or spec.loader is None else spec
 
@@ -1092,10 +1101,7 @@ if tool is not None:
         drop_local(code)
     for known in entry_codes.values():
         drop_local(known["code"])
-    if not overlay:
-        monitoring.register_callback(tool, monitoring.events.PY_START, None)
-if overlay:
-    overlay.close()
+overlay.close()
 if tool is not None:
     monitoring.free_tool_id(tool)
 if attribution_failures:
@@ -1182,40 +1188,16 @@ def _probe_child(
         "-c",
         _CHILD_PROBE_PROGRAM,
     ]
-    changes = context.changes
-    try:
-        with tempfile.TemporaryFile() as report, view_finder.asked(changes.objects) as ask:
-            fields = list[str]()
-            for section in sections:
-                fields.extend((str(len(section)), *section))
-            fields.extend(restored_records.fields(changes.records, ask))
-            if child.runs_main:
-                for key, value in sorted(context.main.items()):
-                    fields.extend((key, value))
-            proc = subprocess.run(
-                [
-                    *command,
-                    str(report.fileno()),
-                    restored_load.__file__,
-                    restored_records.__file__,
-                    path_walk.__file__,
-                    restored_archive.__file__,
-                ],
-                input=os.fsencode("\0".join(fields)),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                pass_fds=(report.fileno(), *changes.fds, *(ask or ())),
-                env=environment,
-                # The deadline `loaded_source._confirm` gives its interpreter, shared so a probe
-                # waits as long.
-                timeout=loaded_source._CONFIRM_TIMEOUT_S,  # pyright: ignore[reportPrivateUsage]
-                check=False,
-            )
-            report.seek(0)
-            text = report.read()
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return None, f"{type(exc).__name__}: {exc}"
-    values, failure = loaded_source.child_report(text, proc)
+    fields = list[str]()
+    for section in sections:
+        fields.extend((str(len(section)), *section))
+    main = list[str]()
+    if child.runs_main:
+        for key, value in sorted(context.main.items()):
+            main.extend((key, value))
+    values, failure = view_finder.overlay_child(
+        command, context.changes, fields, main, env=environment
+    )
     if values is None:
         return None, failure
     if values.keys() != {"start", "other", "platform_limits"}:

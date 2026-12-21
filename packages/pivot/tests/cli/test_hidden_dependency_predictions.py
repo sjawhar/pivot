@@ -34,7 +34,14 @@ root or in the working directory, or in a search path entry that ``PYTHONPATH`` 
 ``.pth`` file adds; each restored, beside a control that keeps it. A failure to prepare the
 private copy of a restored extension module, a copy the run never makes, is raised from the
 prediction's check rather than passing it
-(``test_an_extension_preparation_error_is_not_a_successful_prediction``).
+(``test_an_extension_preparation_error_is_not_a_successful_prediction``). Where a path hook's
+table loads src's `.py` files with a loader whose class takes `get_data` from elsewhere than
+Python's own file loaders (even through `super()`), the run's probe and each prediction's end at
+the module and refuse every suspect, naming it; a loader whose `source_to_code` calls `super()`,
+and Python's bytecode and extension loaders, refuse nothing more
+(``test_each_prediction_refuses_through_a_loader_of_src_as_its_run_does``). A module the
+`editables` finder maps to a restored file that imports a library module the root shadows is
+probed as the run probes it (``test_each_prediction_probes_a_module_editables_maps_as_its_run_does``).
 
 The normal test job runs each case on a part of the predictions (``_PARTS``): between them the
 parts hold each prediction that makes the check. The c-tests rows (``_C_TEST_ROWS``) read each
@@ -48,6 +55,7 @@ from __future__ import annotations
 
 import errno
 import functools
+import importlib.util
 import json
 import os
 import pathlib
@@ -65,6 +73,7 @@ from pivot import types as pivot_types
 from pivot.cli import helpers as cli_helpers
 from pivot.storage import cache, lock, restore_record, workspace
 from tests import buckets, conftest, editable_finders, helpers
+from tests import test_restored_load as restored_rows
 from tests.cli import test_shared_run_cache as shared
 from tests.cli import test_skip_decision_agreement as agreement
 
@@ -310,7 +319,8 @@ class _Case(NamedTuple):
     """A project (``build``, built once under ``key``) with each path of ``gone`` deleted; the
     options of its run, the stage its run forms (`pivot run`) target, the directory each command
     starts in, inside the project, each entry the pool of its run refuses, with the module it
-    hides, sorted, and why that refusal refuses every suspect: the probe's failure, or None."""
+    hides, sorted, and why that refusal refuses every suspect: the probe's failure, or None; or,
+    with ``failure_names``, the words that failure holds."""
 
     key: str
     build: Callable[[pathlib.Path], None]
@@ -320,6 +330,7 @@ class _Case(NamedTuple):
     gone: tuple[str, ...] = ()
     refused: tuple[tuple[str, str], ...] = ()
     failure: str | None = None
+    failure_names: str | None = None
 
 
 _RESTORES = ("--checkout-missing",)
@@ -584,6 +595,8 @@ _FINDER_TEST = "test_each_prediction_answers_a_module_setuptools_maps_as_its_run
 _REMOTE_TEST = "test_each_prediction_reads_a_mapped_module_a_remote_row_restores"
 _PROBE_TEST = "test_each_prediction_probes_what_its_run_probes_beside_a_mapped_module"
 _SEARCH_TEST = "test_each_prediction_probes_generated_modules_on_the_workers_search_path"
+_LOADER_TEST = "test_each_prediction_refuses_through_a_loader_of_src_as_its_run_does"
+_EDITABLES_TEST = "test_each_prediction_probes_a_module_editables_maps_as_its_run_does"
 
 # The rows that read each of ``_LISTED`` in the normal test job, not a part: setuptools' finder
 # rows whose probe the run's writes change, the restore and the removal, each beside its control
@@ -634,6 +647,16 @@ _PARTS: dict[str, tuple[str, ...]] = {
     f"{_SEARCH_TEST}[pythonpath-kept]": ("dry_run",),
     f"{_SEARCH_TEST}[static-pth-restored]": ("leave_out", "run_dry_run"),
     f"{_SEARCH_TEST}[static-pth-kept]": ("dry_run_text",),
+    f"{_LOADER_TEST}[a-source-loader-reading-its-file]": ("dry_run", "run_explain"),
+    f"{_LOADER_TEST}[own-get-data]": ("explain", "leave_out"),
+    f"{_LOADER_TEST}[get-data-calling-super]": ("dry_run_text", "run_dry_run"),
+    f"{_LOADER_TEST}[source-to-code-calling-super]": ("explain",),
+    f"{_LOADER_TEST}[a-bytecode-only-module]": ("dry_run",),
+    f"{_LOADER_TEST}[an-extension-module]": ("leave_out",),
+    f"{_LOADER_TEST}[own-get-code]": ("run_dry_run", "explain"),
+    f"{_LOADER_TEST}[beartype-claws-form]": ("dry_run_text",),
+    f"{_EDITABLES_TEST}[editables-mapped-restored]": ("dry_run", "explain"),
+    f"{_EDITABLES_TEST}[editables-mapped-kept]": ("dry_run_text",),
 }
 
 # The full grid: each case, on every prediction
@@ -745,8 +768,10 @@ def _refused(proc: subprocess.CompletedProcess[str]) -> list[tuple[str, str]]:
 
 def _probe_failure(proc: subprocess.CompletedProcess[str]) -> str | None:
     """Why the error of ``proc`` refuses every suspect, as it names the probe's failure; None
-    where it names none."""
-    named = re.search(r"\(([^()]*)\), so it refuses each one", _error(proc) or "")
+    where it names none. The failure can hold parentheses of its own (a loader's reason does)."""
+    named = re.search(
+        r"a child process (?:imports|inherits) \((.*)\), so it refuses each one", _error(proc) or ""
+    )
     return None if named is None else named[1]
 
 
@@ -814,11 +839,15 @@ def _agreed(roots: dict[str, pathlib.Path], case: _Case, surfaces: tuple[str, ..
 
     ran = {run: _pivot(root, case, *_run_command(case, run)) for run, root in roots.items()}
 
-    assert (ran["repro"].returncode, _refused(ran["repro"]), _probe_failure(ran["repro"])) == (
+    failure = _probe_failure(ran["repro"])
+    assert (ran["repro"].returncode, _refused(ran["repro"])) == (
         int(bool(case.refused)),
         list(case.refused),
-        case.failure,
     ), ran["repro"].stdout + ran["repro"].stderr
+    if case.failure_names is None:
+        assert failure == case.failure, ran["repro"].stderr
+    else:
+        assert failure is not None and case.failure_names in failure, ran["repro"].stderr
     for surface, proc in predicted.items():
         run = _PREDICTS[surface]
         _assert_predicts(surface, proc, ran[run], (roots["repro"], roots[run]))
@@ -1093,6 +1122,159 @@ def test_each_prediction_probes_generated_modules_on_the_workers_search_path(
     _agreed(_copies(projects, case, tmp_path, surfaces), case, surfaces)
 
 
+# The loader rows of the pool's check: the loader of src's `.py` files, what else src holds,
+# which gen_ext imports beside srcmod, and the read of its own each probe names, if any
+_LOADER_CASES: dict[str, tuple[str, str, str | None]] = {
+    "a-source-loader-reading-its-file": ("Opening", "", "get_data"),
+    "own-get-data": ("OwnData", "", "get_data"),
+    "get-data-calling-super": ("SuperData", "", "get_data"),
+    "own-get-code": ("OwnCode", "", "get_code"),
+    "beartype-claws-form": ("Beartype", "", None),
+    "source-to-code-calling-super": ("Transforming", "", None),
+    "a-bytecode-only-module": ("SourceFileLoader", "bytecode", None),
+    "an-extension-module": ("SourceFileLoader", "extension", None),
+}
+
+
+def _loader_project(extra: str, directory: pathlib.Path) -> None:
+    """`_search_project`'s ``pythonpath`` kind, the generated module edited so the run restores
+    it, beside src's bytecode-only module vr_bc (``bytecode``) or a copy of xxhash's extension
+    module `_xxhash` (``extension``)."""
+    _search_project("pythonpath", True, directory)
+    src = directory / "project" / "src"
+    if extra == "bytecode":
+        source = directory / "vr_bc.py"
+        source.write_text("VALUE = 1\n")
+        py_compile.compile(str(source), cfile=str(src / "vr_bc.pyc"), doraise=True)
+        source.unlink()
+    elif extra == "extension":
+        found = importlib.util.find_spec("xxhash._xxhash")
+        assert found is not None and found.origin is not None
+        shutil.copyfile(found.origin, src / pathlib.Path(found.origin).name)
+
+
+def _loader_startup(
+    monkeypatch: pytest.MonkeyPatch, directory: pathlib.Path, loader: str, extra: str
+) -> None:
+    """`_search_startup`'s ``pythonpath`` kind, with gen_ext also importing src's ``extra``
+    module, and `tests.test_restored_load._LOADER_HOOK` taking src: the relative ``PYTHONPATH``
+    entry, resolved as it is against the directory each interpreter starts in, the root of that
+    command's copy of the project, so Pivot's own source is never taken."""
+    importer = (
+        "import srcmod\n"
+        + {
+            "": "",
+            "bytecode": "import vr_bc\n",
+            "extension": "import _xxhash\n",
+        }[extra]
+    )
+    library = directory / "library"
+    library.mkdir()
+    (library / "gen_ext.py").write_text(importer)
+    held = os.environ.get("PYTHONPATH")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([held, "src"]) if held else "src")
+    startup = directory / "startup"
+    startup.mkdir()
+    (startup / "vr_loaders.py").write_text(restored_rows._LOADERS)
+    text = f"import sys\nsys.path.append({str(library)!r})\n"
+    agreement._finder_startup(
+        monkeypatch,
+        directory,
+        text + restored_rows._LOADER_HOOK.format(taken=("src",), loader=loader),
+    )
+
+
+@pytest.mark.parametrize("name", list(_LOADER_CASES))
+def test_each_prediction_refuses_through_a_loader_of_src_as_its_run_does(
+    tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    name: str,
+) -> None:
+    """Every interpreter loads src's `.py` files with a loader of a path hook's table, and a
+    worker imports srcmod there, a link to the generated module, which a cached stage restores
+    with bytes that import colorsys, which the root's colorsys.py hides. Where the loader's class
+    takes `get_data` from elsewhere than Python's own file loaders, even through `super()`, the
+    probe of the run and of each prediction ends at the module, naming it, the loader and why,
+    and the pool refuses colorsys.py with that reason. Under a loader whose `source_to_code`
+    calls `super()`, and beside a bytecode-only module or an extension module that Python's own
+    loaders of that table load, each prediction's probe runs the restored bytes as the run's
+    does, and each run refuses colorsys.py alone."""
+    loader, extra, bypassed = _LOADER_CASES[name]
+    _loader_startup(monkeypatch, tmp_path, loader, extra)
+    case = _Case(
+        f"loader-{extra or 'plain'}",
+        functools.partial(_loader_project, extra),
+        (),
+        "p/use",
+        refused=(("colorsys.py", "colorsys"),),
+        failure_names=None
+        if bypassed is None
+        else restored_rows._helper_unmodelled("srcmod", loader, bypassed).removeprefix(
+            "module 'srcmod' "
+        ),
+    )
+    surfaces = _surfaces(request)
+    _agreed(_copies(projects, case, tmp_path, surfaces), case, surfaces)
+
+
+def _editables_tracked(directory: pathlib.Path) -> None:
+    """`_mapped_tracked`'s project, its tracked src/gen_mod.py importing colorsys, which the
+    root's colorsys.py hides."""
+    root, _ = helpers.git_project(directory)
+    _seed_file(root)
+    (root / "pipeline.py").write_text(agreement._FINDER_WRITER)
+    source = root / "src" / "gen_mod.py"
+    source.parent.mkdir()
+    source.write_text("import colorsys\n" + agreement._FINDER_BODY)
+    helpers.ok(agreement._cli(root, "track", "src/gen_mod.py"))
+    (root / "colorsys.py").write_text("")
+
+
+_EDITABLES_CASES = {
+    "editables-mapped-restored": _Case(
+        "editables-tracked",
+        _editables_tracked,
+        _RESTORES,
+        "p/use",
+        cwd="src",
+        gone=("src/gen_mod.py",),
+        refused=(("colorsys.py", "colorsys"),),
+    ),
+    "editables-mapped-kept": _Case(
+        "editables-tracked",
+        _editables_tracked,
+        _RESTORES,
+        "p/use",
+        cwd="src",
+        refused=(("colorsys.py", "colorsys"),),
+    ),
+}
+
+
+@pytest.mark.parametrize("name", list(_EDITABLES_CASES))
+def test_each_prediction_probes_a_module_editables_maps_as_its_run_does(
+    tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    name: str,
+) -> None:
+    """The `editables` package's finder (a hatchling editable install) maps ``gen_mod`` to
+    src/gen_mod.py where each command starts in src, and a writer's first save imports gen_ext,
+    which reads VALUE from ``gen_mod``, whose file imports colorsys, which the root's colorsys.py
+    hides. Where the start of `pivot repro --checkout-missing` restores src/gen_mod.py, the
+    run's probe runs it and its pool refuses colorsys.py; each prediction's probe runs the
+    restored bytes through the loader that finder makes, asked as it is, and refuses as the run
+    does. The control keeps the file on the disk."""
+    agreement._helper_editables_finder(monkeypatch, tmp_path, _MAPPED_MODULE)
+    (tmp_path / "startup" / "site-packages" / "gen_ext.py").write_text(_MAPPED_IMPORTER)
+    case = _EDITABLES_CASES[name]
+    surfaces = _surfaces(request)
+    _agreed(_copies(projects, case, tmp_path, surfaces), case, surfaces)
+
+
 def test_hidden_dependency_prediction_parts_cover_every_surface() -> None:
     """Each part (``_PARTS``) names a case of a test of this module and is a part of that test's
     predictions, and between them the parts hold each prediction. Each other case is a c-tests
@@ -1114,6 +1296,14 @@ def test_hidden_dependency_prediction_parts_cover_every_surface() -> None:
         ),
         test_each_prediction_probes_generated_modules_on_the_workers_search_path.__name__: (
             _SEARCH_CASES,
+            _SURFACES,
+        ),
+        test_each_prediction_refuses_through_a_loader_of_src_as_its_run_does.__name__: (
+            _LOADER_CASES,
+            _SURFACES,
+        ),
+        test_each_prediction_probes_a_module_editables_maps_as_its_run_does.__name__: (
+            _EDITABLES_CASES,
             _SURFACES,
         ),
     }

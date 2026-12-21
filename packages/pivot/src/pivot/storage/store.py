@@ -285,9 +285,10 @@ class WorkspaceStore:
         instance no plan holds), from the workspace, in order, each checked just before it is
         removed as ``prepare_output`` checks it (each path's own ``*.pvt`` files being
         ``ownership.stage_members`` of ``claims``, read in the cache as ``claims`` reads it),
-        under the path's restore lock in ``state_dir``. Its caller refuses first, before any
-        removal, where one would remove a user's file (``orphans.orphan_removal``). The cache
-        keeps every object."""
+        under the path's restore lock in ``state_dir``, whose open makes the lock directory again
+        where an earlier removal took it (``cache.restore_lock``, ``config.again_in_made_dir``).
+        Its caller refuses first, before any removal, where one would remove a user's file
+        (``orphans.orphan_removal``). The cache keeps every object."""
         for path in paths:
             target = self._output_target(
                 path, stage, claims, None, claims["published"], workspace.DISK
@@ -371,9 +372,10 @@ class WorkspaceStore:
                 cache_dir=self._cache_dir,
                 warn_left_out_symlinks=warn_left_out_symlinks,
                 view=workspace.DISK,
+                published=None,
             )
         else:
-            hashed = cache.hash_file_record(path, None, view=workspace.DISK)
+            hashed = cache.hash_file_record(path, None, view=workspace.DISK, published=None)
         if self._cache_dir is not None and ref.tag is not types.ArtifactTag.METRIC:
             # Linking to the cache replaces each workspace file (symlink mode: the directory)
             self.refuse_output_replacements(
@@ -430,13 +432,20 @@ class WorkspaceStore:
         return hashed["record"] if "listing" in hashed else hashed
 
     def cached_listing(
-        self, output_hash: types.DirHash, *, recorded_by: str = listing.LOCK_OR_PVT_RECORDS
+        self,
+        output_hash: types.DirHash,
+        *,
+        published: cache.Published | None,
+        recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
     ) -> listing.DirListing | None:
-        """The cached directory listing, or None; hash, count and size refusals name
-        ``recorded_by`` (``cache.cached_listing``)."""
+        """The cached directory listing as the run's downloads leave the cache (``published``;
+        None outside a decision), or None; hash, count and size refusals name ``recorded_by``
+        (``cache.cached_listing``)."""
         if self._cache_dir is None:
             return None
-        return cache.cached_listing(self._cache_dir, output_hash, recorded_by=recorded_by)
+        return cache.cached_listing(
+            self._cache_dir, output_hash, published=published, recorded_by=recorded_by
+        )
 
     def restore_from_cache(
         self,
@@ -550,7 +559,7 @@ class WorkspaceStore:
         if ref.tag is types.ArtifactTag.METRIC:
             return None
         if members is None and types.is_dir_hash(output_hash):
-            members = self.cached_listing(output_hash)
+            members = self.cached_listing(output_hash, published=published)
             if members is None:
                 return None
         view = workspace.DISK if foreseen is None else foreseen.workspace
@@ -577,6 +586,7 @@ class WorkspaceStore:
             output_hash,
             self._cache_dir,
             foreseen,
+            published=published,
             checkout_modes=self._checkout_modes,
             stale_cleanup=stale_cleanup,
         )
@@ -591,21 +601,21 @@ class WorkspaceStore:
         *,
         pending: list[tuple[pathlib.Path, os.stat_result, str]] | None = None,
         hashed_dirs: dict[str, listing.HashedDirectory] | None = None,
-        published: cache.Published | None = None,
+        published: cache.Published | None,
         view: state_dir_mod.View,
     ) -> types.HashInfo:
         """Hash dependency ``ref`` as it is in the workspace, as the run's downloads leave it
         (``published``, a decision's, ``cache.hash_directory``); a caller outside a decision (the
-        worker after a run, a commit) passes none, which answers as an empty one (the run's) does.
+        worker after a run, a commit) passes None, which answers as an empty one (the run's) does.
 
         A directory input leaves out the files ``.pivotignore`` names, read through ``view``
-        (``_input_member_filter``), and a directory leaves out unread each entry ``view`` skips
-        (``cache.hash_directory`` through ``state_dir.View.skipped``: a prediction's, the entries
-        the run removes before the decision, but for what a later restore writes again; the disk,
-        ``workspace.DISK``, skips none).
+        (``_input_member_filter``), and a directory is hashed as the run's earlier writes inside
+        it leave it, in their order (``cache.hash_directory`` through
+        ``state_dir.View.writes_inside``: a prediction's; the disk, ``workspace.DISK``, records
+        none), each entry they remove left out unread.
         A file input that is a FIFO, a socket or a device raises ``exceptions.NotAFileError``
-        without being opened (``cache.hash_file``, by the rule ``regular_file.open_regular_file``
-        states), so the dependency is unreadable.
+        without being opened (``cache.hash_file_through``, by the rule
+        ``regular_file.open_regular_file`` states), so the dependency is unreadable.
         """
         path = self._resolve_path(ref)
         if ref.directory is None and (
@@ -670,7 +680,7 @@ class WorkspaceStore:
             return False
         if types.is_dir_hash(output_hash):
             if members is None:
-                members = self.cached_listing(output_hash)
+                members = self.cached_listing(output_hash, published=published)
             return members is not None and all(
                 published.holds(entry["hash"], notice=True) for entry in members["files"]
             )

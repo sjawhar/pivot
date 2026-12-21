@@ -1097,11 +1097,10 @@ def test_walk_after_an_unreachable_producer_reads_the_remote_no_more(
     mocker: MockerFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """C7 with a mapped stage: `pivot status` walks the mapped stage's producer first, to expand
-    it, then every stage from what that walk decided. The producer's row read finds the remote
-    unreachable; one warning names the remote, and the second walk reads no row: p/shout,
-    beside the producer, is stale with its own reason alone, and the key `pivot repro` then
-    reports."""
+    """C7 with a mapped stage: `pivot status` walks the run of every stage once, the mapped
+    stage's producer before p/shout. The producer's row read finds the remote unreachable; one
+    warning names the remote, and the walk reads no other row: p/shout, beside the producer, is
+    stale with its own reason alone, and the key `pivot repro` then reports."""
     url = "s3://unreachable-bucket/cache"
     for name, value in {"AWS_ENDPOINT_URL": restores._REFUSED, **restores._AWS_KEYS}.items():
         monkeypatch.setenv(name, value)
@@ -1278,7 +1277,11 @@ def test_walk_a_file_of_a_remote_directory_gets_its_hash_from_the_remote_listing
     (record,) = shared._lock_data(clone_a.root, "p/plan")["output_hashes"].values()
     assert types.is_dir_hash(record)
     members = listing.read(
-        None, record, clone_a.root / ".pivot" / "cache" / "files", view=workspace.DISK
+        None,
+        record,
+        clone_a.root / ".pivot" / "cache" / "files",
+        view=workspace.DISK,
+        published=None,
     )
     bucket.client.put_object(
         Bucket=bucket.name,
@@ -1556,7 +1559,7 @@ def test_pull_decides_again_a_producer_its_first_walk_left_stale_for_a_missing_l
     (record,) = shared._lock_data(clone_a.root, "p/plan")["output_hashes"].values()
     assert types.is_dir_hash(record)
     files_a = clone_a.root / ".pivot" / "cache" / "files"
-    members = listing.read(None, record, files_a, view=workspace.DISK)
+    members = listing.read(None, record, files_a, view=workspace.DISK, published=None)
     instances = ["p/cut@a", "p/cut@b"]
     with _clone(runner, tmp_path, url, _TREE_PIPELINE, _TREE_FILES) as root:
         _plan_lock_alone(clone_a.root, root)
@@ -1873,7 +1876,9 @@ def test_repro_runs_after_a_remote_row_with_an_inline_directory(
         _invoke(runner, "repro", "--push", "p/plan")
     ((identity, record),) = shared._lock_data(pushed, "p/plan")["output_hashes"].items()
     assert types.is_dir_hash(record)
-    members = listing.read(None, record, pushed / ".pivot" / "cache" / "files", view=workspace.DISK)
+    members = listing.read(
+        None, record, pushed / ".pivot" / "cache" / "files", view=workspace.DISK, published=None
+    )
     path = types.identity_key(identity)
     key = _pushed_keys(bucket)["p/plan"]
     bucket.client.put_object(
@@ -2447,7 +2452,9 @@ def test_a_prediction_hashes_a_directory_output_as_the_run_finds_it_after_its_do
         files = root / ".pivot" / "cache" / "files"
         listing_object = cache.get_cache_path(files, record["hash"])
         listing_bytes = listing_object.read_bytes()
-        _helper_restored_file_by_file(root, listing.read(None, record, files, view=workspace.DISK))
+        _helper_restored_file_by_file(
+            root, listing.read(None, record, files, view=workspace.DISK, published=None)
+        )
         (root / "data" / "p" / "plan" / "added").mkdir()
         shutil.rmtree(files)
         if listing_kept:
@@ -2500,7 +2507,7 @@ def test_a_prediction_sizes_a_published_file_object_from_the_listing_its_check_r
         (record,) = shared._lock_data(root, "p/plan")["output_hashes"].values()
         assert types.is_dir_hash(record)
         files = root / ".pivot" / "cache" / "files"
-        members = listing.read(None, record, files, view=workspace.DISK)
+        members = listing.read(None, record, files, view=workspace.DISK, published=None)
         assert [entry["hash"] for entry in members["files"]] == sorted(
             shared._output_hashes(root, "p/first")
         )
@@ -2729,9 +2736,7 @@ _EVERY: dict[str, tuple[str, ...]] = {
         "status_json",
     ),
     "test_status_of_a_target_reports_the_expansion_a_producers_remote_row_allows": _TARGET_CHECKS,
-    "test_status_of_targets_reports_the_removal_a_rows_own_downloads_allow_its_report_walk": (
-        _TARGET_CHECKS
-    ),
+    "test_status_of_targets_reports_the_removal_a_rows_own_downloads_allow": _TARGET_CHECKS,
     "test_status_of_a_target_decides_it_again_after_an_earlier_unordered_stages_row_download": (
         _TARGET_CHECKS
     ),
@@ -2765,13 +2770,13 @@ _PARTS: dict[str, tuple[str, ...]] = {
         "targeted",
         "run",
     ),
-    "test_status_of_targets_reports_the_removal_a_rows_own_downloads_allow_its_report_walk[reads-the-old-instances-output]": (
+    "test_status_of_targets_reports_the_removal_a_rows_own_downloads_allow[reads-the-old-instances-output]": (
         "run",
     ),
-    "test_status_of_targets_reports_the_removal_a_rows_own_downloads_allow_its_report_walk[matches-its-lock-once-it-is-removed]": (
+    "test_status_of_targets_reports_the_removal_a_rows_own_downloads_allow[matches-its-lock-once-it-is-removed]": (
         "untargeted",
     ),
-    "test_status_of_targets_reports_the_removal_a_rows_own_downloads_allow_its_report_walk[has-no-row-once-it-is-removed]": (
+    "test_status_of_targets_reports_the_removal_a_rows_own_downloads_allow[has-no-row-once-it-is-removed]": (
         "targeted",
     ),
     "test_status_of_a_target_decides_it_again_after_an_earlier_unordered_stages_row_download": (
@@ -3471,7 +3476,7 @@ def test_a_link_to_an_object_the_legacy_cache_holds_is_not_counted_as_downloaded
         (record,) = shared._lock_data(root, "p/plan")["output_hashes"].values()
         assert types.is_dir_hash(record)
         members = listing.read(
-            None, record, root / ".pivot" / "cache" / "files", view=workspace.DISK
+            None, record, root / ".pivot" / "cache" / "files", view=workspace.DISK, published=None
         )
         shared._stage_lock_path(root, "p/first").unlink()
         (root / "data" / "p" / "first.txt").unlink()
@@ -3845,14 +3850,14 @@ def test_status_of_a_target_counts_a_key_its_lock_no_longer_lists_below_it(
     is now a plain stage. p/split reads p/count@a's output alone and writes a directory over y,
     and p/part is mapped over it: p/part@z's key has left it, and its lock and output remain.
     Every lock matches (`pivot commit`, which runs nothing). The run of every stage removes
-    p/count@a before any stage, so p/split cannot run and p/part stays unexpanded: `pivot
-    status` names p/count@a orphaned and reports no lock file, and says so again after a run of
-    p/split, which changes nothing it reads. A run of p/split removes nothing, skips p/split and
-    reaches no p/part, so it leaves p/split's lock listing y alone and p/part@z's lock, which
-    names p/part: `pivot status p/split` counts p/count@a's files and p/part@z's among those of
-    removed stages. The targeted count is judged on the disk the run of p/split leaves, by each
-    producer's lock as that run leaves it; the plain status after it predicts the next run of
-    every stage, a different run, so the two reports differ here."""
+    p/count@a before any stage, so p/split cannot run: the run fails it, leaves its lock listing
+    y alone and never expands p/part, so it keeps p/part@z's lock, which names p/part. `pivot
+    status` names p/count@a orphaned and counts p/part@z's files among those of removed stages,
+    judged by p/split's lock as it stands, and says so again after a run of p/split, which
+    changes nothing it reads; the run of every stage, in a copy, leaves those files. A run of
+    p/split removes nothing, skips p/split and reaches no p/part, so it leaves p/split's lock
+    listing y alone and p/part@z's lock: `pivot status p/split` counts p/count@a's files and
+    p/part@z's among those of removed stages, judged on the disk the run of p/split leaves."""
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
         (root / "pipeline.py").write_text(orphan_removal._COUNTED)
         orphan_removal._plan_files(root, ("a",))
@@ -3875,9 +3880,19 @@ def test_status_of_a_target_counts_a_key_its_lock_no_longer_lists_below_it(
         targeted = _invoke(runner, "status", "p/split", "--json")
         copy = tmp_path / "target-run"
         shutil.copytree(root, copy, symlinks=True)
+        whole = tmp_path / "whole-run"
+        shutil.copytree(root, whole, symlinks=True)
         target_run = _invoked_in(copy, "repro", "p/split", "--jsonl")
+        with _inside(whole):
+            whole_run = click.testing.CliRunner().invoke(cli.cli, ["repro", "--jsonl"])
+        whole_left = {
+            instance: map_removal_project.instance_files(whole, instance)
+            for instance in ("p/count@a", "p/part@z")
+        }
         producer = {
-            name: tuple((base / ".pivot" / "stages" / name).read_bytes() for base in (root, copy))
+            name: tuple(
+                (base / ".pivot" / "stages" / name).read_bytes() for base in (root, copy, whole)
+            )
             for name in map_removal_project.instance_files(root, "p/split")
         }
         listed = sorted(path.stem for path in (copy / "data" / "p" / "split").iterdir())
@@ -3889,16 +3904,25 @@ def test_status_of_a_target_counts_a_key_its_lock_no_longer_lists_below_it(
     completed = helpers.completed_stages(target_run.stdout)
     assert {name: event["outcome"] for name, event in completed.items()} == {"p/split": "skip"}
     assert len(producer) == 2, producer
-    assert all(before == after for before, after in producer.values()), producer
+    assert all(len(set(read)) == 1 for read in producer.values()), producer
     assert (listed, left) == (["y"], dropped), "the run of p/split leaves z out and p/part@z"
+    assert [name for name in helpers.completed_stages(whole_run.stdout) if "@" in name] == [], (
+        whole_run.stdout
+    )
+    assert whole_left == {"p/count@a": [], "p/part@z": dropped}, (
+        "the run of every stage removes p/count@a and keeps p/part@z"
+    )
     assert {
         "targeted": _helper_reports(targeted),
         "untargeted": _helper_reports(untargeted),
         "after the run of p/split": _helper_reports(after_target),
     } == {
         "targeted": ([], [map_removal_project.removed_stage_report(len(old) + len(dropped))]),
-        "untargeted": (["p/count@a"], []),
-        "after the run of p/split": (["p/count@a"], []),
+        "untargeted": (["p/count@a"], [map_removal_project.removed_stage_report(len(dropped))]),
+        "after the run of p/split": (
+            ["p/count@a"],
+            [map_removal_project.removed_stage_report(len(dropped))],
+        ),
     }
     outcomes = {
         surface: {row["name"]: row.get("outcome") for row in json.loads(result.stdout)["stages"]}
@@ -4106,7 +4130,7 @@ _A_FILE = ("dict[str, int]", '{"value": 1}')
         ),
     ],
 )
-def test_status_of_targets_reports_the_removal_a_rows_own_downloads_allow_its_report_walk(  # noqa: PLR0913 - the fixtures beside the case
+def test_status_of_targets_reports_the_removal_a_rows_own_downloads_allow(  # noqa: PLR0913 - the fixtures beside the case
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
     bucket: buckets.S3Bucket,
@@ -4624,11 +4648,12 @@ def test_each_walk_checks_a_row_against_its_own_model_through_the_commands_answe
     expected: list[tuple[str, list[str]]],
 ) -> None:
     """Two walks of one command read p/one's row, which names one object O, through one record
-    of the remote's answers (``status.RemoteReads``), as `pivot status`'s walks do, each with its
-    own model of the cache. Each checks the row against its own model: a walk whose model lacks
-    the O the other's held foresees O's download, and one whose model holds an O the remote lacks
-    finds the row a hit where the other found O missing. The remote is asked for the row once
-    and about O once."""
+    of the remote's answers (``status.RemoteReads``), as `pivot pull` walks again once it fetched
+    the listings its first walk lacked (``WalkResult.settled``), each with its own model of the
+    cache. Each checks the row against its own model: a walk whose model lacks the O the other's
+    held foresees O's download, and one whose model holds an O the remote lacks finds the row a
+    hit where the other found O missing. The remote is asked for the row once and about O
+    once."""
     remote = _helper_one_remote(mocker, remote_holds)
     remote_reads = status.RemoteReads.of(run_cache.RemoteRef("origin", "s3://bucket/cache"), 1)
     cache_dir = tmp_path / "files"

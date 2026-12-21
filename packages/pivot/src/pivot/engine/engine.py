@@ -287,8 +287,9 @@ class _Ahead:
     leader: _Leader = _Leader.RUNNING
     # Set once the stage is started or dropped
     turn: anyio.Event = field(default_factory=anyio.Event)
-    # When the settle began, and how long it took once it returned: the stage's duration counts
-    # its settle and leaves out only the wait between its settle's end and its start
+    # When the settle began, and how long it took once it returned: until a worker takes the
+    # stage, its duration counts its settle and leaves out only the wait between its settle's
+    # end and its start (``Engine._start_ahead_stage``)
     began: float = field(default_factory=time.perf_counter)
     settled_for: float = 0.0
 
@@ -2473,10 +2474,8 @@ class Engine:
         # pipeline's own until a producer is current. The start removes every instance
         # (``start.plan``), so it waits for a thread reading the registry
         await self._wait_for_registry_readers()
-        # Locks an earlier run in this record wrote are ordered by the run records again, and
-        # the directories it made or confirmed are checked again (``config.make_dirs``)
+        # Locks an earlier run in this record wrote are ordered by the run records again
         lock.clear_locks_written()
-        config.forget_made_dirs()
         self._expansion_keys.clear()
         self._expansion_failures.clear()
 
@@ -2649,6 +2648,10 @@ class Engine:
         )
 
         try:
+            # The run remembers the directories it makes from here on (``config.make_dirs``),
+            # none of an earlier run's: inside the try, so that however the run ends, its finally
+            # stops that (``config.stop_remembering_made_dirs``)
+            config.forget_made_dirs()
             # The run's task group holds every settle task, the reads of output summaries and
             # the workers' output drain. The main loop runs while a stage settles, ahead of its
             # start or in its turn, runs, or a start pass is under way: a settle ahead under way
@@ -3214,9 +3217,11 @@ class Engine:
         """Start ``stage_name``, settled ahead, as the start pass starts a ready stage: its
         resources reserved, the stage counted as settling and its start time taken before the
         first await, then announced PREPARING, and WAITING_ON_LOCK where its settle, still under
-        way, found an artifact lock not free (``_AheadState.WAITING_ON_LOCK``). Its duration
-        counts its settle's elapsed time and leaves out only the wait between the settle's end
-        and this start. Its settle task then does what the settle decided.
+        way, found an artifact lock not free (``_AheadState.WAITING_ON_LOCK``). Until a worker
+        takes it, its duration counts its settle's elapsed time and leaves out only the wait
+        between the settle's end and this start; once a worker takes it, it counts from that
+        submission (``_dispatch``), as for a stage settled in its turn. Its settle task then
+        does what the settle decided.
 
         A stage started where its settle returned a cached result while its leader still runs
         holds its resources and a place past the run's capacity until its completion lets them
@@ -3228,7 +3233,6 @@ class Engine:
         ahead.state = _AheadState.STARTED
         self._scheduler.acquire_resources(stage_name)
         self._settling.add(stage_name)
-        # The run's durations count from here (``_handle_stage_completion``)
         scope.start_times[stage_name] = now - settled_for
         await self._set_stage_state(stage_name, StageExecutionState.PREPARING)
         if waiting:
@@ -4429,7 +4433,7 @@ class Engine:
                 )
                 if error is not None:
                     errors.append(display.text_of(error))
-        params = start_mod.params_error(pipeline)
+        params = start_mod.params_error(pipeline, foresee=None)
         if params is not None:
             errors.append(display.text_of(params))
         if errors:
@@ -4951,7 +4955,8 @@ class Engine:
             errors.append(display.text_of(exc))
         # The new pipeline is no other thread's yet, so no lock is held around its fingerprints
         errors.extend(
-            display.text_of(error) for error in start_mod.snapshot_errors(new_pipeline, None)
+            display.text_of(error)
+            for error in start_mod.snapshot_errors(new_pipeline, None, foresee=None)
         )
         return new_pipeline, errors, file_stages
 

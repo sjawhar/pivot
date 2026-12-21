@@ -2522,17 +2522,117 @@ def test_a_long_lived_caller_is_told_of_a_lock_or_listing_again_once_it_changes(
     assert (first, unchanged, changed) == ((1, 1), (0, 0), (1, 1))
 
 
+# ``_WARNED_PIPELINE`` with p/alone writing a directory, over which p/each is mapped
+_WARNED_MAPPED_PIPELINE = (
+    _WARNED_PIPELINE.replace(
+        "from pivot import Pipeline, directory, stage",
+        "from pivot import Pipeline, directory, loaders, stage",
+    )
+    .replace(
+        "def alone(text: str) -> str:\n    return text\n",
+        "def alone(\n    text: str,\n"
+        + ") -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:\n"
+        + '    return {"y.yaml": {"value": len(text)}}\n\n\n'
+        + "@stage\ndef each(entry: dict[str, int]) -> dict[str, int]:\n    return entry\n",
+    )
+    .replace(
+        '    alone(pipeline.input("alone.txt"))\n',
+        '    each(pipeline.map(alone(pipeline.input("alone.txt"))))\n',
+    )
+)
+
+
+def _helper_alone_maps(runner: click.testing.CliRunner, root: pathlib.Path) -> lock.StageLock:
+    """p/alone of ``_helper_warned_project``'s project made the producer of mapped stage p/each
+    (``_WARNED_MAPPED_PIPELINE``), p/alone committed over a directory holding y alone and p/each
+    over it; then p/each@z holds a copy of p/each@y's lock, an instance whose key z p/alone's
+    listing lacks. Returns p/alone's lock."""
+    (root / "pipeline.py").write_text(_WARNED_MAPPED_PIPELINE)
+    output = root / "data" / "p" / "alone"
+    output.mkdir(parents=True)
+    (output / "y.yaml").write_text("value: 6\n")
+    (root / "data" / "p" / "each@y.yaml").write_text("value: 6\n")
+    committed = [runner.invoke(cli.cli, ["commit", stage]) for stage in ("p/alone", "p/each")]
+    assert [result.exit_code for result in committed] == [0, 0], [r.output for r in committed]
+    stages_dir = lock.get_stages_dir(root / ".pivot")
+    shutil.copyfile(
+        lock.StageLock("p/each@y", stages_dir).path, lock.StageLock("p/each@z", stages_dir).path
+    )
+    return lock.StageLock("p/alone", stages_dir)
+
+
+def _helper_alone_of_its_own(
+    runner: click.testing.CliRunner, root: pathlib.Path, warned: _Warned
+) -> pathlib.Path:
+    """p/alone as ``_helper_warned_project`` leaves it, a stage of its own whose lock does not
+    parse: that lock."""
+    del runner, root
+    return warned.alone
+
+
+def _helper_producer_lock_unparsed(
+    runner: click.testing.CliRunner, root: pathlib.Path, warned: _Warned
+) -> pathlib.Path:
+    """``_helper_alone_maps``, then p/alone's lock holds YAML that does not parse: that lock."""
+    del warned
+    alone = _helper_alone_maps(runner, root)
+    alone.path.write_text("deps: {unclosed\n")
+    return alone.path
+
+
+def _helper_producer_listing_stale(
+    runner: click.testing.CliRunner, root: pathlib.Path, warned: _Warned
+) -> pathlib.Path:
+    """``_helper_alone_maps``, then p/alone's committed listing does not hash to its record, while
+    the cache holds the listing: that committed listing."""
+    del warned
+    alone = _helper_alone_maps(runner, root)
+    lock_data = alone.read(cache_dir=root / ".pivot" / "cache" / "files", foresee=None)
+    assert lock_data is not None, "p/alone is committed"
+    ((identity, _),) = lock_data["output_hashes"].items()
+    listed = alone.output_listing_path(identity)
+    listed.unlink()
+    listed.write_bytes(b"not a listing\n")
+    return listed
+
+
+def _helper_instance_lock_unparsed(
+    runner: click.testing.CliRunner, root: pathlib.Path, warned: _Warned
+) -> pathlib.Path:
+    """``_helper_alone_maps``, then p/each@z's lock holds YAML that does not parse: that lock."""
+    del warned
+    _helper_alone_maps(runner, root)
+    instance = lock.StageLock("p/each@z", lock.get_stages_dir(root / ".pivot")).path
+    instance.write_text("deps: {unclosed\n")
+    return instance
+
+
+@pytest.mark.parametrize(
+    "unshown",
+    [
+        pytest.param(_helper_alone_of_its_own, id="a-stage-of-its-own"),
+        pytest.param(_helper_producer_lock_unparsed, id="a-mapped-stages-producer-lock"),
+        pytest.param(_helper_producer_listing_stale, id="a-mapped-stages-producer-listing"),
+        pytest.param(_helper_instance_lock_unparsed, id="a-mapped-stages-instance-lock"),
+    ],
+)
 def test_status_of_a_target_names_no_warning_its_report_walk_finds(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    unshown: Callable[[click.testing.CliRunner, pathlib.Path, _Warned], pathlib.Path],
 ) -> None:
-    """`pivot status p/broken p/tree` walks the targets, then the whole pipeline for its orphan
-    and lock-file reports. p/broken's lock does not parse, p/tree's listing does not hash to its
-    record, and no run-cache row is at either stage's key, so both walks decide them and read
-    that lock and that listing; p/alone's lock, outside the targets, only the second walk reads.
-    The command names p/broken's lock and p/tree's listing once each, and not p/alone's lock, of
-    a stage it does not show."""
+    """`pivot status p/broken p/tree` walks the run of the targets, from which its rows and its
+    orphan and lock-file reports come. p/broken's lock does not parse, p/tree's listing does not
+    hash to its record, and no run-cache row is at either stage's key, so the walk decides them
+    and reads that lock and that listing. p/alone, outside the targets, is a stage of its own, or
+    the producer of mapped stage p/each, which the run does not expand: the lock-file report
+    judges p/each's instances by p/alone's lock, which does not parse, or by its listing, which
+    does not hash to its record, and reads each instance's lock, p/each@z's of which does not
+    parse. `pivot repro p/broken p/tree` reads none of them. The command names p/broken's lock
+    and p/tree's listing once each, and none of those files, of stages it does not show."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         warned = _helper_warned_project(runner, root)
+        damaged = unshown(runner, root, warned)
 
         result = runner.invoke(cli.cli, ["status", "--json", "p/broken", "p/tree"])
 
@@ -2545,7 +2645,7 @@ def test_status_of_a_target_names_no_warning_its_report_walk_finds(
     lines = result.stderr.splitlines()
     assert _helper_naming(lines, warned.broken) == 1, result.stderr
     assert _helper_naming(lines, warned.listing) == 1, result.stderr
-    assert _helper_naming(lines, warned.alone) == 0, result.stderr
+    assert _helper_naming(lines, damaged) == 0, result.stderr
 
 
 def _helper_status_colour(text: str) -> str:
@@ -2848,13 +2948,15 @@ def test_status_of_a_mapped_stage_the_whole_plan_leaves_unexpanded_shows_the_tar
     before any stage: p/split, which reads its output, cannot run, and p/part stays unexpanded.
     A run of p/part removes no instance of p/count, skips p/split, expands p/part over y and
     removes p/part@z. Both forms of `pivot status p/part` show p/split and p/part@y with the dry
-    run's outcomes, from the expansion of the targets' walk, which the walk of every stage for
-    the orphan and lock-file reports (``cli.status``), on a copy of the pipeline, leaves
-    registered. They name p/part@z orphaned, as the dry run's removals do, and count p/count@a's
-    files among those of removed stages, which `pivot status` names orphaned instead."""
+    run's outcomes, from the expansion of the targets' walk. They name p/part@z orphaned, as the
+    dry run's removals do, and count p/count@a's files among those of removed stages, which
+    plain `pivot status` names orphaned instead. Plain `pivot status` counts p/part@z's files
+    among those of removed stages: the run of every stage fails p/split, so it leaves p/split's
+    lock listing y alone and never expands p/part."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         _helper_split_over_an_old_instance(runner, root)
         old = map_removal_project.instance_files(root, "p/count@a")
+        dropped = map_removal_project.instance_files(root, "p/part@z")
         shown = runner.invoke(cli.cli, ["status", "p/part", "--json"])
         text = runner.invoke(cli.cli, ["status", "p/part"])
         predicted = runner.invoke(cli.cli, ["repro", "p/part", "--dry-run", "--json"])
@@ -2864,6 +2966,7 @@ def test_status_of_a_mapped_stage_the_whole_plan_leaves_unexpanded_shows_the_tar
     exits = [(result.exit_code, repr(result.exception)) for result in results]
     assert exits == [(0, "None")] * 4, [r.output for r in results]
     assert old != []
+    assert dropped != []
     document = json.loads(shown.stdout)
     dry_run = json.loads(predicted.stdout)
     outcomes = {row["name"]: row["outcome"] for row in document["stages"] if "outcome" in row}
@@ -2875,7 +2978,7 @@ def test_status_of_a_mapped_stage_the_whole_plan_leaves_unexpanded_shows_the_tar
         "untargeted": _helper_reports(untargeted.stdout),
     } == {
         "targeted": (["p/part@z"], [map_removal_project.removed_stage_report(len(old))]),
-        "untargeted": (["p/count@a"], []),
+        "untargeted": (["p/count@a"], [map_removal_project.removed_stage_report(len(dropped))]),
     }
     assert text.stdout.splitlines()[:3] == [
         "Pipeline Status",
@@ -3165,7 +3268,7 @@ def test_status_foresees_a_refused_cache_copied_file_by_file_with_symlink_first(
         assert "nfiles" in record
         files = root / ".pivot" / "cache" / "files"
         assert cache.tree_path(files, record["hash"]).is_dir(), "the cache holds the whole tree"
-        members = cache.cached_listing(files, record)
+        members = cache.cached_listing(files, record, published=None)
         assert members is not None
         unreadable = cache.get_cache_path(files, members["files"][0]["hash"])
         if output.is_symlink():

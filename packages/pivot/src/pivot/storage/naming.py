@@ -1417,7 +1417,7 @@ def _opened_problem(path: pathlib.Path, *, follow: bool, needs: int) -> OSError 
         return state_dir_mod.os_error(errno.EISDIR, path)
     if stat.S_ISSOCK(mode):
         return state_dir_mod.os_error(errno.ENXIO, path)
-    if stat.S_ISREG(mode) and state_dir_mod.on_read_only(workspace.DISK, path):
+    if stat.S_ISREG(mode) and workspace.DISK.read_only(path):
         return state_dir_mod.os_error(errno.EROFS, path)
     if state_dir_mod.effective_access(path, needs):
         return None
@@ -1490,7 +1490,7 @@ class _RegistrationWrites:
             self._locks[path] = config.again_in_made_dir(
                 made_in, functools.partial(cache.open_cache_lock, path)
             )
-        elif state_dir_mod.on_read_only(workspace.DISK, path.parent):
+        elif workspace.DISK.read_only(path.parent):
             raise state_dir_mod.os_error(errno.EROFS, path)
         elif (error := _opened_problem(path, follow=True, needs=os.R_OK)) is not None:
             raise error

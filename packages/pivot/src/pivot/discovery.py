@@ -36,7 +36,7 @@ from pivot import (
 )
 from pivot import state_dir as state_dir_mod
 from pivot.registry import PipelineLike, RegistryStageInfo
-from pivot.storage import ownership
+from pivot.storage import ownership, workspace
 from pivot.storage import store as store_mod
 
 if TYPE_CHECKING:
@@ -814,13 +814,15 @@ def require_current_state_dirs(pipeline: PipelineLike, remedy: str = _RELOAD_THE
 
 
 def require_current_source_files(
-    pipeline: PipelineLike, remedy: str = _RELOAD_THE_PIPELINE
+    pipeline: PipelineLike, view: state_dir_mod.View, remedy: str = _RELOAD_THE_PIPELINE
 ) -> None:
-    """Do not certify old loaded code with source records from a later import session."""
+    """Do not certify old loaded code with source records from a later import session. A file no
+    record of this process holds is read as ``view`` reads the workspace: the start's, before
+    any write of the run."""
     from pivot.compose import Pipeline
 
     if isinstance(pipeline, Pipeline) and (
-        changed := loaded_source.changed_files(pipeline.source_files)
+        changed := loaded_source.changed_files(pipeline.source_files, view)
     ):
         raise exceptions.PipelineConfigError(
             f"Pipeline '{pipeline.name}' holds code from an older load of {', '.join(changed)}. "
@@ -904,7 +906,9 @@ def require_decided_sources_on_disk(
             # names by no module (`self:<name>`). Two baselines for one file both stay: the disk
             # can match at most one of them.
             files.update(evidence.read_files())
-    if changed := loaded_source.changed_on_disk(files):
+    # The files as they stand before the run, as the run's start reads them before any write
+    # of its own (`require_current_source_files`)
+    if changed := loaded_source.changed_on_disk(files, workspace.DISK):
         raise exceptions.PipelineConfigError(
             f"Pipeline '{pipeline.name}' holds code from an older load of {', '.join(changed)}. "
             + "Deciding its stages would use a fingerprint of different code. "

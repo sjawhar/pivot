@@ -142,20 +142,27 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   affect the worker check and its confirming interpreter: the interpreter runs the supplied
   restored initializer bytes, skips a removed initializer, and reports unreadable bytes as an
   unknown origin. Those parent-initializer reads also invalidate fingerprint reuse when they
-  change. A submodule uses a held parent's `__path__` only when the lookup finds that parent's
-  own file. Held-namespace lookups leave zipimport's directory cache unchanged. An archive a
-  download publishes, including one inside a restored directory, is read in memory from the
-  downloaded bytes with zipimport's member and bytecode precedence; missing downloads, failed
-  reads and invalid archives find no module and write no cache object.
+  change. A worker's startup path hook that makes an entry's finder load only `.custom` files
+  leaves a restored `__init__.py` there untried, so the confirming interpreter, which looks the
+  package up with that finder's own suffixes, refuses the stage; with the default finder it runs
+  the restored `__init__.py` and refuses nothing. A submodule uses a held parent's `__path__` only
+  when the lookup finds that parent's own file. Held-namespace lookups leave zipimport's directory
+  cache unchanged. An archive a download publishes, including one inside a restored directory, is
+  read in memory from the downloaded bytes with zipimport's member and bytecode precedence;
+  missing downloads, failed reads and invalid archives find no module and write no cache object.
   A worker's module lookup a memo keeps holds after a note of the run's writes by the facts its
   lookup read: a write between two stages that changes its answer (a file that shadows a module,
-  a file added to a listed directory, a file removed, a namespace portion added, a search path
-  link retargeted, an archive rewritten with other members or turned into a directory) or an
-  import system change (a search path entry, a `sys.meta_path` finder, an entry's held finder)
-  gives the later stage the answer a lookup made anew gives; a lookup that asked a finder or
-  hook as it is (one first on `sys.meta_path`, one asked where Python's own finds nothing, as
-  six's is, a third-party path hook, zipimport reading an archive's members) is made again in
-  full; after a note that changed nothing a project like the benchmark's, with
+  a file added to a listed directory, a file removed, a file replaced by a directory, a namespace
+  portion added, a search path link retargeted, an archive rewritten with other members or turned
+  into a directory) or an import system change (a search path entry, a `sys.meta_path` finder, an
+  entry's held finder) gives the later stage the answer a lookup made anew gives; a lookup that
+  asked a finder or hook as it is (one first on `sys.meta_path`, one asked where Python's own
+  finds nothing, as six's is, a third-party path hook, zipimport reading an archive's members) is
+  made again in full, and so is one through setuptools' editable table naming a path relative to
+  the working directory, which no fact names (the path as setuptools writes it, the control,
+  holds by its facts); a deep copy of a lookup's facts, as a copied registry makes, keeps the
+  finders they name by identity, so it answers as those facts read again do; after a note that
+  changed nothing a project like the benchmark's, with
   `_distutils_hack`'s or `_virtualenv`'s finder first on `sys.meta_path`, makes no worker lookup
   again (check mode off: `fact_check.on = False`); a name added to `_virtualenv`'s table between
   two settles makes its lookup again; and a subclass of `_virtualenv`'s finder, an instance with
@@ -185,7 +192,33 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   child imported from an untouched zip archive is reused only while the archive's table and the
   member bytes read through the recorded table entry replay the same; an added member changes
   the table alone. A restored extension module and a restored source file (`FX1`, `FX0`) each
-  take one confirming interpreter, its reads and the parent's giving one answer.
+  take one confirming interpreter, its reads and the parent's giving one answer. So does a file
+  the interpreter reads to import a package, checked out as a symlink to its object, which the
+  cache holds, each with a copy checkout as its control, compared with a confirmation on the
+  disk the run leaves: the package's `__init__` (`LS`), a `.pkg` file (`LP`), an archive on the
+  search path (`LZ`), and the package's directory as one link to the cache's whole tree (`LT`).
+  The session's first check scans every held module through its own view, so the check of a
+  stage covering a module only that view moves takes the first check's confirmation, starting
+  no interpreter of its own.
+- **`../test_view_finder.py`** - The parent's side of a child that imports through the run's
+  earlier writes: an object only a download publishes, linked under an extension module's name
+  and under another name from a shallower restore, is an extension under either (one-name
+  control); an extension linked to an object that stands gets no private copy; a child's ask
+  whose remote read raises fails, the error named, and the next ask is served; an ask's remote
+  read warns in the context that made the child, held back where it holds warnings back; a copy
+  of the child's ask end left open does not hold the parent's block once the child ended; a
+  search path archive no finder of the process holds is read through the view, once for every
+  lookup through one prediction's view, with no path hook asked; and the fact of an entry's
+  finder answers alike before and after the process holds the finder its path hooks make (a
+  held finder no hook makes, loading bytecode alone, is the control).
+- **`../test_view_finder_left_process.py`** - A child whose report comes back once it ended,
+  while a process it started with every descriptor it holds runs on with copies of its ends of
+  the ask pipes. That process runs for six seconds after the test's child ends, so the file runs
+  on its own, beside no other work.
+- **`../test_restored_records.py`** - The pipes a child asks the parent for an object's bytes on:
+  an ask that is no text is answered as failed and the next ask served; a reader takes what the
+  pipe holds in one read and keeps the rest for its next read; a pipe that ends mid-answer
+  fails the read, and a line cut short is no line.
 - **`test_memory_zip_lookup.py`** - A zip archive only a download of the run publishes is looked
   up in memory and answers as CPython's `zipimport` answers for the same bytes in a file: stored,
   deflated and bytecode controls; a member whose CRC is wrong (found); a bzip2 or lzma member,

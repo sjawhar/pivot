@@ -6,18 +6,23 @@ import sys
 # what the child measures. Read as a static condition by the type checkers.
 TYPE_CHECKING = False
 if TYPE_CHECKING:
+    import importlib.machinery
+    import types
     from _thread import LockType
     from collections.abc import Callable, Iterator, Mapping
 
     from pivot import restored_load
 
 _os = sys.modules["_frozen_importlib_external"]._os
+_imp = sys.modules["_imp"]
 # Every interpreter holds `_thread` from its start: the import system's bootstrap loads it.
 _thread = sys.modules["_thread"]
 _FILE = "f"
 _EXTENSION = "e"
 _DIGEST = "h"
 _PAYLOADS = (_FILE, _EXTENSION, _DIGEST)
+# The most a read of a pipe takes at once: what a pipe holds by default.
+_CHUNK = 65536
 
 
 def record(mode: int, payload: str = "", link: str = "", alias: bool = False) -> str:
@@ -69,11 +74,13 @@ def fields(records: "Mapping[str, str]", ask: "tuple[int, int] | None") -> list[
 def serve(asked: int, answer: int, bytes_of: "Callable[[str], bytes | None]") -> None:
     """Answer each ask a child makes on the descriptor `asked` for the bytes of an object its
     records name by digest alone (`RecordsBackend.read_bytes`) on `answer`, with the bytes
-    `bytes_of` gives that object, until the child's end of either pipe closes; then close both,
-    so an ask still waiting fails."""
+    `bytes_of` gives that object (an ask that names none, a line that is no text included, as
+    failed), until the parent's end line (`end`) or the end of either pipe; then close both, so an
+    ask still waiting fails."""
+    asks = _Reader(asked)
     try:
-        while (digest := _line(asked)) is not None:
-            data = bytes_of(digest)
+        while line := asks.line():
+            data = bytes_of(line.decode(errors="replace"))
             _write(answer, b"-\n" if data is None else b"%d\n" % len(data) + data)
     except OSError:
         # The child ended while it was answered.
@@ -83,30 +90,60 @@ def serve(asked: int, answer: int, bytes_of: "Callable[[str], bytes | None]") ->
         _os.close(answer)
 
 
+def end(asked: int, answer: int) -> None:
+    """End the serve (`serve`) of a child that ended, from the parent's own ends of its pipes:
+    `asked`, the write end of the asks, and `answer`, the read end of the answers. A process the
+    child started and left running can hold a copy of the child's ends, so the asks never end by
+    themselves. The end line follows a newline that ends an ask the child left unfinished, and
+    each answer is read off `answer` and dropped, so no write of one waits on a full pipe, until
+    the serve closes its end."""
+    # A child loads this module, which imports only `errno` and `sys`: no contextlib.
+    try:  # noqa: SIM105
+        _write(asked, b"\n\n")
+    except OSError:
+        # The serve already ended, its end closed.
+        pass
+    while _os.read(answer, _CHUNK):
+        pass
+
+
 def _write(fd: int, data: bytes) -> None:
     view = memoryview(data)
     while view:
         view = view[_os.write(fd, view) :]
 
 
-def _line(fd: int) -> str | None:
-    """The next line read from `fd`, without its newline; None at its end."""
-    held = bytearray()
-    while (byte := _os.read(fd, 1)) != b"\n":
-        if not byte:
-            return None
-        held += byte
-    return held.decode()
+class _Reader:
+    """The reads of the read end `fd` of a pipe, a line or a count of bytes at a time, each read
+    taking what the pipe holds, what it took past that kept for the next."""
 
+    def __init__(self, fd: int) -> None:
+        self.fd: int = fd
+        self._held: bytearray = bytearray()
 
-def _exactly(fd: int, size: int) -> bytes:
-    held = bytearray()
-    while len(held) < size:
-        chunk = _os.read(fd, size - len(held))
-        if not chunk:
-            raise OSError(errno.EIO, "the parent's answer ended early")
-        held += chunk
-    return bytes(held)
+    def line(self) -> bytes | None:
+        """The next line, without its newline; None where the pipe ends first."""
+        start = 0
+        while (stop := self._held.find(b"\n", start)) < 0:
+            start = len(self._held)
+            chunk = _os.read(self.fd, _CHUNK)
+            if not chunk:
+                return None
+            self._held += chunk
+        line = bytes(self._held[:stop])
+        del self._held[: stop + 1]
+        return line
+
+    def exactly(self, size: int) -> bytes:
+        """The next `size` bytes; an `OSError` where the pipe ends first."""
+        while len(self._held) < size:
+            chunk = _os.read(self.fd, size - len(self._held))
+            if not chunk:
+                raise OSError(errno.EIO, "the parent's answer ended early")
+            self._held += chunk
+        data = bytes(self._held[:size])
+        del self._held[:size]
+        return data
 
 
 def _parse(value: str, walk: "restored_load.Walk") -> "tuple[int, str, str, bool]":
@@ -133,7 +170,8 @@ class RecordsBackend:
         ask: "tuple[int, int] | None" = None,
     ) -> None:
         self.walk: restored_load.Walk = walk
-        self.ask: tuple[int, int] | None = ask
+        self._asks: int | None = None if ask is None else ask[0]
+        self._answers: _Reader | None = None if ask is None else _Reader(ask[1])
         self._asking: LockType = _thread.allocate_lock()
         self.records: dict[str, tuple[int, str, str, bool]] = {
             path: _parse(value, walk) for path, value in records.items()
@@ -262,15 +300,14 @@ class RecordsBackend:
         child's ask with (`serve`). Where it gives none (it has no bytes of the object, its answer
         ends early, or it is gone), or there is no parent to ask, the read fails."""
         failed = OSError(errno.EIO, "Pivot could not read the restored file", path)
-        if self.ask is None:
+        if self._asks is None or self._answers is None:
             raise failed
-        asked, answer = self.ask
         try:
             with self._asking:
-                _write(asked, (digest + "\n").encode())
-                size = _line(answer)
-                if size is not None and size != "-":
-                    return _exactly(answer, int(size))
+                _write(self._asks, (digest + "\n").encode())
+                size = self._answers.line()
+                if size is not None and size != b"-":
+                    return self._answers.exactly(int(size))
         except OSError as error:
             raise failed from error
         raise failed
@@ -280,3 +317,17 @@ class RecordsBackend:
         if payload is None or not payload.startswith(_EXTENSION):
             return None
         return payload[1:].partition(":")[2]
+
+    def path_stats(self, path: str) -> dict[str, float]:
+        """`SourceFileLoader.path_stats` of a file the records leave to the disk, which the disk
+        answers; a file they decide has no stats to give a cached bytecode file."""
+        if self._projection(path) is not None:
+            raise OSError(errno.ESTALE, "the run's writes change this file: no bytecode", path)
+        status = _os.stat(path)
+        return {"mtime": status.st_mtime, "size": status.st_size}
+
+    def create_dynamic(self, spec: "importlib.machinery.ModuleSpec") -> "types.ModuleType":
+        """The extension module `spec` names, created from the file at its origin: one the
+        records leave to the disk, or the private copy of the object they name there
+        (`extension`)."""
+        return _imp.create_dynamic(spec)

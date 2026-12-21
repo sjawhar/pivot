@@ -2,7 +2,11 @@ import contextlib
 import logging
 import os
 import pathlib
+import typing
 from collections.abc import Iterator
+
+if typing.TYPE_CHECKING:
+    from pivot import state_dir
 
 logger = logging.getLogger(__name__)
 
@@ -108,8 +112,11 @@ def contains_symlink_in_path(path: pathlib.Path, base: pathlib.Path) -> bool:
     return False
 
 
-def real_location_outside(path: pathlib.Path, resolved_root: pathlib.Path) -> pathlib.Path | None:
-    """Where ``path`` really is, when that place lies outside ``resolved_root``, else None.
+def real_location_outside(
+    path: pathlib.Path, resolved_root: pathlib.Path, *, view: "state_dir.View"
+) -> pathlib.Path | None:
+    """Where ``path`` really is, read through ``view`` (``View.resolve``), when that place lies
+    outside ``resolved_root``, else None.
 
     ``path`` is resolved, so a symlink anywhere on the way counts: this answers where a write
     through ``path`` lands, which ``normalize_path`` and ``relative_within`` do not (both place a
@@ -118,7 +125,7 @@ def real_location_outside(path: pathlib.Path, resolved_root: pathlib.Path) -> pa
     as outside and comes back as it was given, because where it leads is unknown.
     """
     try:
-        real = path.resolve()
+        real = view.resolve(path)
     except (OSError, ValueError):
         return path
     return None if real.is_relative_to(resolved_root) else real

@@ -230,7 +230,7 @@ def test_a_pvt_restored_again_below_a_removal_inside_a_restored_output_is_refuse
     cache_dir = tmp_path / ".pivot" / "cache" / "files"
     record = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
     assert is_dir_hash(record)
-    members = listing.read(None, record, cache_dir, view=workspace.DISK)
+    members = listing.read(None, record, cache_dir, view=workspace.DISK, published=None)
     (y,) = (entry for entry in members["files"] if entry["relpath"] == "x/y.pvt")
     out = tmp_path / "out"
     view = workspace.Foreseen.empty()
@@ -345,7 +345,9 @@ def _helper_tracked_restore_check(
             ownership.ForcedRestore(
                 replacement=ownership.tracked_restore(root / "data" / "T"),
                 restored=restored,
-                restored_members=listing.read(None, restored, cache_dir, view=workspace.DISK),
+                restored_members=listing.read(
+                    None, restored, cache_dir, view=workspace.DISK, published=None
+                ),
                 claims=None,
                 published=cache.Published(cache_dir),
                 view=view,
