@@ -3624,8 +3624,7 @@ class Engine:
             # Workers write in another process, including partial outputs on failure; their
             # notes cannot invalidate this coordinator's fingerprint memo before dependents
             # settle.
-            with run_writes.noting():
-                result = future.result()
+            result = future.result()
         except Exception as e:
             # A service manager can SIGTERM the worker cgroup at the same time it stops pivot.
             # Let cancellation win over a late TerminatedWorkerError so a deliberate stop is not
