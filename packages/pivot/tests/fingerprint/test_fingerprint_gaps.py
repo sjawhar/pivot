@@ -8,13 +8,19 @@ import py_compile
 import shutil
 import subprocess
 import sys
+from typing import TYPE_CHECKING
 
 import pytest
 import yaml
 from tests import helpers
 
-from pivot import run_history
+from pivot import fingerprint, run_history
 from pivot.storage import state
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+pytestmark = pytest.mark.usefixtures("fact_check")
 
 _LINES = "Local Set Default Proof Using\nSet Default Proof Using\nLemma a\n"
 _HEADER = """\
@@ -5415,3 +5421,22 @@ def test_a_partialmethod_keeps_its_receiver_class_attribute_reads(tmp_path: path
     reset = helpers.run_pivot(project, home, "fingerprint", "reset")
     assert reset.returncode == 0, reset.stdout + reset.stderr
     assert _repro_statuses(project, home, "1") == {"t/use": "cached"}
+
+
+_BODY_IMPORT_SETTLED = (
+    "from pivot import Pipeline, stage\n\n\n"
+    + "@stage\ndef use() -> str:\n    import json\n\n    return json.dumps(1)\n\n\n"
+    + 'with Pipeline("p") as pipeline:\n    use()\n'
+)
+
+
+def test_a_settle_after_a_note_that_changed_nothing_takes_a_body_imports_lookup_by_its_facts(
+    settled_around_a_note: "Callable[[str], None]", fact_check: fingerprint.FactCheck
+) -> None:
+    """A stage imports a library module in its body, read by name, so its check asks where a
+    worker imports it. A run's settle after a note that changed nothing takes that lookup by its
+    facts, which this file's check mode compares with the lookup made in full: the file's other
+    tests run Pivot in a process of its own, where check mode is off."""
+    settled_around_a_note(_BODY_IMPORT_SETTLED)
+
+    assert fact_check.compared >= 1, "check mode compared no lookup taken by its facts"

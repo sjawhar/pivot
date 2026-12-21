@@ -1068,8 +1068,25 @@ not yet dropped. Each such site notes its writes whatever they raise (`run_write
 keeps the write's own error, a refused note raised only after a write that succeeded. An entry of
 its pass memo made before the write (a path's resolution, a worker's lookup, a source file's
 digest, a memoized value with the reads its computation made) is taken only where each of those
-reads answers as it did (`fingerprint._memo_hit`), and is made again otherwise. An output
-checkout's removal note
+reads answers as it did (`fingerprint._memo_hit`), and is made again otherwise. A worker's
+lookup (`loaded_source.find_worker_spec`) is not made again to ask that: its entry keeps each
+fact the lookup read, recorded where it read it (each search path entry's kind, listing, link
+target and file bytes, each restore a prediction's view was asked for, the worker's `sys.path`,
+the working directory a relative entry is taken against, `sys.meta_path`, `sys.path_hooks`, and
+each entry's finder with its loader table), and its answer holds where each of those facts
+answers as it did (`fingerprint.located_hold`), since it rests on nothing else. A lookup that
+asked or made a finder, path hook or loader Pivot does not model as it is (zipimport's reads of
+an archive's members included), or met an error other than a missing entry, is marked
+unmodelled and made again in full. Two fixed-table finders are modelled, each named in its fact
+with its table: `_distutils_hack`'s, which answers None for every name it has no method for, and
+`_virtualenv`'s (the module virtualenv, and uv before 0.13, puts in a virtual environment), which
+answers None for every name off its `_DISTUTILS_PATCH`, each only as its module ships it (no
+subclass, no `find_spec` of an instance's own, for `_virtualenv` a tuple of names); a name in its
+table is asked as it is. A user-module lookup is always made again: whether the module
+it finds is a library's reads the disk past its facts. No memo keeps a computation one of whose
+reads got two answers. The import tests run in check mode (`fingerprint.FactCheck`), which
+makes each lookup a memo takes by its facts in full as well and fails where its answer or its
+facts differ. An output checkout's removal note
 precedes its new links, so the checkout notes again once those links stand. A worker can leave
 partial outputs even when it fails, so every worker completion starts a generation before
 dependents are released.

@@ -49,6 +49,7 @@ from pivot import (
     restored_archive,
     restored_load,
     restored_records,
+    stage_code,
     types,
     view_finder,
 )
@@ -70,7 +71,11 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from types import ModuleType
 
+    from pytest_mock import MockerFixture
+
     from pivot import compose, state_dir
+
+pytestmark = pytest.mark.usefixtures("fact_check")
 
 _MODULE = "view_read_mod"
 _FILE = restore_record.Restored(
@@ -2401,3 +2406,620 @@ def test_an_archive_in_a_restored_directory_is_read_from_the_download_that_publi
         assert spec is None, spec
     assert asked == ([] if form == "not-downloaded" else [_ZIP_HASH])
     assert not target.exists()
+
+
+# A worker's module lookup a memo keeps (`("worker", name)`) holds by the facts its lookup read
+# (`fingerprint.located_hold`): a write between two stages that changes the lookup's answer
+# changes one of those facts, and a lookup that asked a finder as it is is made again in full.
+
+
+def _helper_two_stages(
+    name: str, between: "Callable[[], object]"
+) -> tuple[loaded_source.WorkerSpec, loaded_source.WorkerSpec, loaded_source.WorkerSpec]:
+    """Inside one fingerprint pass: the worker lookup of `name` an earlier stage's memo keeps;
+    `between`, a worker's write no output of it declares, inside the run's note of the writes
+    it declares (`run_writes.noting`); the same memo as a later stage takes it; and, outside the
+    pass, the lookup made anew on the disk."""
+
+    def lookup() -> loaded_source.WorkerSpec:
+        return loaded_source.worker_spec(name)
+
+    with fingerprint.fingerprint_pass():
+        with fingerprint.stage_fingerprint_scope("p/first"):
+            before = fingerprint._memoized("view-read-test", _helper_stage, lookup)
+        with run_writes.noting():
+            between()
+        with fingerprint.stage_fingerprint_scope("p/second"):
+            after = fingerprint._memoized("view-read-test", _helper_stage, lookup)
+    return before, after, loaded_source.find_worker_spec(name, None)
+
+
+def _helper_added(path: pathlib.Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("VALUE = 1\n")
+
+
+@pytest.fixture
+def entries(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib.Path:
+    """The resolved `tmp_path`, whose directories `first` and `second` are first on `sys.path`,
+    in that order."""
+    root = tmp_path.resolve()
+    for entry in ("second", "first"):
+        (root / entry).mkdir()
+        monkeypatch.syspath_prepend(str(root / entry))
+    return root
+
+
+@pytest.mark.parametrize(
+    ("name", "before", "change", "changed"),
+    [
+        pytest.param(
+            "vr_shadow",
+            ["second/vr_shadow.py"],
+            _helper_added,
+            "first/vr_shadow.py",
+            id="a-file-that-shadows-a-module",
+        ),
+        pytest.param(
+            "vr_listed.sub",
+            ["second/vr_listed/__init__.py", "second/vr_listed/sub/other.py"],
+            _helper_added,
+            "second/vr_listed/sub.py",
+            id="a-file-added-to-a-listed-directory",
+        ),
+        pytest.param(
+            "vr_gone",
+            ["second/vr_gone.py"],
+            pathlib.Path.unlink,
+            "second/vr_gone.py",
+            id="a-file-removed",
+        ),
+        pytest.param(
+            "vr_portion.mod",
+            ["second/vr_portion/mod.py"],
+            _helper_added,
+            "first/vr_portion/mod.py",
+            id="a-namespace-portion-added",
+        ),
+    ],
+)
+def test_a_write_between_two_stages_changes_the_later_stages_worker_lookup(
+    entries: pathlib.Path,
+    name: str,
+    before: list[str],
+    change: "Callable[[pathlib.Path], object]",
+    changed: str,
+) -> None:
+    """A stage writes a file no output of it declares, and the run notes the writes it declares.
+    The later stage's memo of where a worker imports a module the write moves gives the new
+    answer, as a lookup made anew does: the facts the memo's lookup read (the search path
+    entries' listings and kinds) no longer answer as they did. The earlier lookup finds the
+    module, so it asks no finder after Python's own (six's importer, which this process holds,
+    would make it a lookup asked again in full)."""
+    for path in before:
+        _helper_added(entries / path)
+
+    found, after, fresh = _helper_two_stages(name, functools.partial(change, entries / changed))
+
+    assert found.origin is not None, found
+    assert found != fresh, "the write must move the module a worker imports"
+    assert after == fresh, after
+
+
+def test_a_search_path_link_retargeted_between_two_stages_changes_the_later_stages_lookup(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A search path entry is a link to a directory; a stage's write points it at another
+    directory holding a module of the same name. The later stage's memo resolves the module to
+    the new target, as a lookup made anew does: the link's target is a fact its lookup read."""
+    root = tmp_path.resolve()
+    for target in ("a", "b"):
+        _helper_added(root / "targets" / target / "vr_linked.py")
+    entry = root / "linked"
+    entry.symlink_to(root / "targets" / "a")
+    monkeypatch.syspath_prepend(str(entry))
+
+    def retarget() -> None:
+        entry.unlink()
+        entry.symlink_to(root / "targets" / "b")
+
+    found, after, fresh = _helper_two_stages("vr_linked", retarget)
+
+    assert found.origin == ("file", str(root / "targets" / "a" / "vr_linked.py")), found
+    moved = loaded_source.WorkerSpec(
+        ("file", str(root / "targets" / "b" / "vr_linked.py")), str(entry / "vr_linked.py")
+    )
+    assert after == fresh == moved, after
+
+
+def _helper_other_members(entry: pathlib.Path) -> None:
+    entry.write_bytes(_helper_zip_bytes({"vr_held_other.py": _ZIP_SOURCE}))
+
+
+def _helper_made_a_package_directory(entry: pathlib.Path) -> None:
+    entry.unlink()
+    _helper_added(entry / "vr_held_arc" / "__init__.py")
+
+
+@pytest.mark.parametrize(
+    ("change", "origin"),
+    [
+        pytest.param(_helper_other_members, None, id="an-archive-rewritten-with-other-members"),
+        pytest.param(
+            _helper_made_a_package_directory,
+            "vr_held_arc/__init__.py",
+            id="an-archive-turned-into-a-directory",
+        ),
+    ],
+)
+def test_an_archive_written_between_two_stages_changes_the_later_stages_lookup(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: "Callable[[pathlib.Path], object]",
+    origin: str | None,
+) -> None:
+    """A search path entry the import system holds a directory's finder for (a module imported
+    from it before) is now an archive holding `vr_held_arc`, which the lookup reads as zipimport
+    would. A stage's write rewrites the archive with other members, or makes the entry a
+    directory: the later stage's memo gives what a lookup made anew gives, since the archive's
+    bytes and the entry's kind are facts its lookup read."""
+    entry = tmp_path.resolve() / "held"
+    entry.mkdir()
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    assert importlib.machinery.PathFinder.find_spec("vr_held_arc", [str(entry)]) is None
+    entry.rmdir()
+    entry.write_bytes(_helper_zip_bytes({"vr_held_arc.py": _ZIP_SOURCE}))
+    monkeypatch.syspath_prepend(str(entry))
+
+    found, after, fresh = _helper_two_stages("vr_held_arc", functools.partial(change, entry))
+
+    assert found.origin == ("file", str(entry / "vr_held_arc.py")), found
+    assert fresh.origin == (None if origin is None else ("file", str(entry / origin))), fresh
+    assert after == fresh, after
+
+
+def test_an_archive_zipimport_answers_as_it_is_is_looked_up_again_in_full(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """zipimport finds a module in an archive on the search path by reading the member's bytes,
+    which the archive's member list does not pin (zipimport checks no checksum). A stage
+    rewrites the member in place behind an unchanged list, so a worker's import now fails: the
+    later stage's memo says so too, since a lookup zipimport answered as it is is made again in
+    full."""
+    archive = tmp_path.resolve() / "vr.zip"
+    archive.write_bytes(_helper_zip_bytes({"vr_member.py": b"VALUE = 1\n"}))
+    monkeypatch.syspath_prepend(str(archive))
+
+    def rewrite() -> None:
+        archive.write_bytes(archive.read_bytes().replace(b"VALUE = 1\n", b"VALUE = (\n"))
+
+    found, after, fresh = _helper_two_stages("vr_member", rewrite)
+
+    assert found.origin == ("file", str(archive / "vr_member.py")), found
+    assert fresh.origin is not None and fresh.origin[0] == "unknown", fresh
+    assert after == fresh, after
+
+
+class _TableFinder(importlib.abc.MetaPathFinder):
+    """A third-party finder of `sys.meta_path` that answers from a table of its own, which no
+    fact of a lookup records."""
+
+    def __init__(self, table: dict[str, str]) -> None:
+        self.table: dict[str, str] = table
+
+    @override
+    def find_spec(
+        self,
+        fullname: str,
+        path: "Sequence[str] | None" = None,
+        target: "ModuleType | None" = None,
+    ) -> importlib.machinery.ModuleSpec | None:
+        file = self.table.get(fullname)
+        return None if file is None else importlib.util.spec_from_file_location(fullname, file)
+
+
+class _TablePathFinder:
+    """A third-party finder of a search path entry, answering from a table of its own."""
+
+    def __init__(self, table: dict[str, str]) -> None:
+        self.table: dict[str, str] = table
+
+    def find_spec(
+        self, fullname: str, target: "ModuleType | None" = None
+    ) -> importlib.machinery.ModuleSpec | None:
+        file = self.table.get(fullname)
+        return None if file is None else importlib.util.spec_from_file_location(fullname, file)
+
+
+def _helper_finder_first(finders: "Sequence[object]", finder: object) -> list[object]:
+    return [finder, *finders]
+
+
+def _helper_finder_last(finders: "Sequence[object]", finder: object) -> list[object]:
+    return [*finders, finder]
+
+
+@pytest.mark.parametrize(
+    "place",
+    [
+        pytest.param(_helper_finder_first, id="asked-before-pythons-own"),
+        pytest.param(_helper_finder_last, id="asked-where-pythons-own-finds-nothing"),
+    ],
+)
+def test_a_lookup_that_asked_a_finder_as_it_is_is_made_again_in_full(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    place: "Callable[[Sequence[object], object], list[object]]",
+) -> None:
+    """A finder of `sys.meta_path` Pivot does not model answers from a table of its own: one
+    asked first, or one asked only where Python's own finder finds nothing (as six's importer
+    is). Its table changes between two stages with no write to the disk, and the later stage's
+    memo gives the new answer: a lookup that asked it as it is records no fact of its answer, so
+    it is made again in full."""
+    root = tmp_path.resolve()
+    for target in ("a", "b"):
+        _helper_added(root / target / "vr_table.py")
+    finder = _TableFinder({"vr_table": str(root / "a" / "vr_table.py")})
+    monkeypatch.setattr(sys, "meta_path", place(sys.meta_path, finder))
+
+    found, after, fresh = _helper_two_stages(
+        "vr_table",
+        functools.partial(finder.table.__setitem__, "vr_table", str(root / "b" / "vr_table.py")),
+    )
+
+    assert found.origin == ("file", str(root / "a" / "vr_table.py")), found
+    moved = str(root / "b" / "vr_table.py")
+    assert after == fresh == loaded_source.WorkerSpec(("file", moved), moved), after
+
+
+def test_a_lookup_whose_entry_a_hook_takes_as_it_is_is_made_again_in_full(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A path hook Pivot does not model takes a search path entry, whose finder answers from a
+    table of its own. The table changes between two stages with no write to the disk, and the
+    later stage's memo gives the new answer: a lookup that asked the hook as it is is made
+    again in full."""
+    root = tmp_path.resolve()
+    for target in ("a", "b"):
+        _helper_added(root / target / "vr_hooked.py")
+    table = {"vr_hooked": str(root / "a" / "vr_hooked.py")}
+    entry = str(root / "hooked")
+
+    def hook(path: str) -> _TablePathFinder:
+        if path != entry:
+            raise ImportError(path)
+        return _TablePathFinder(table)
+
+    monkeypatch.setattr(sys, "path_hooks", [hook, *sys.path_hooks])
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    monkeypatch.syspath_prepend(entry)
+
+    found, after, fresh = _helper_two_stages(
+        "vr_hooked",
+        functools.partial(table.__setitem__, "vr_hooked", str(root / "b" / "vr_hooked.py")),
+    )
+
+    assert found.origin == ("file", str(root / "a" / "vr_hooked.py")), found
+    assert after == fresh, after
+    assert fresh.origin == ("file", str(root / "b" / "vr_hooked.py")), fresh
+
+
+def _helper_search_path_entry(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _helper_added(root / "third" / "vr_system.py")
+    monkeypatch.syspath_prepend(str(root / "third"))
+
+
+def _helper_meta_path_finder(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _helper_added(root / "third" / "vr_system.py")
+    finder = _TableFinder({"vr_system": str(root / "third" / "vr_system.py")})
+    monkeypatch.setattr(sys, "meta_path", [finder, *sys.meta_path])
+
+
+def _helper_sourceless_finder(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    held = importlib.machinery.FileFinder(
+        str(root / "second"),
+        (importlib.machinery.SourcelessFileLoader, importlib.machinery.BYTECODE_SUFFIXES),
+    )
+    monkeypatch.setitem(sys.path_importer_cache, str(root / "second"), held)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param(_helper_search_path_entry, id="a-search-path-entry-added"),
+        pytest.param(_helper_meta_path_finder, id="a-meta-path-finder-added"),
+        pytest.param(_helper_sourceless_finder, id="an-entrys-held-finder-replaced"),
+    ],
+)
+def test_an_import_system_change_between_two_stages_changes_the_later_stages_lookup(
+    entries: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: "Callable[[pathlib.Path, pytest.MonkeyPatch], None]",
+) -> None:
+    """Between two stages this process's import system changes with no write to the disk: a
+    search path entry, a finder of `sys.meta_path`, or the finder held for an entry (one that
+    loads bytecode alone). The later stage's memo gives what a lookup made anew gives: each is
+    a fact the memo's lookup read."""
+    _helper_added(entries / "second" / "vr_system.py")
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+
+    found, after, fresh = _helper_two_stages(
+        "vr_system", functools.partial(change, entries, monkeypatch)
+    )
+
+    assert found.origin == ("file", str(entries / "second" / "vr_system.py")), found
+    assert found != fresh, "the change must move the module a worker imports"
+    assert after == fresh, after
+
+
+def test_a_worker_lookup_a_note_leaves_as_it_was_holds_by_its_facts(
+    entries: pathlib.Path, fact_check: fingerprint.FactCheck
+) -> None:
+    """A note of the run's writes that changed nothing the lookup read: the later stage's memo
+    takes the worker lookup by its facts, which check mode compares with the lookup made in
+    full."""
+    _helper_added(entries / "second" / "vr_kept.py")
+
+    found, after, fresh = _helper_two_stages("vr_kept", lambda: None)
+
+    assert found == after == fresh, (found, after, fresh)
+    assert fact_check.compared >= 1, "check mode compared no lookup taken by its facts"
+
+
+# A project as the benchmark's: its stages in a module under the project root, which read a
+# built-in module and a module of the standard library by name.
+_COUNTED_STAGES = "import json\nimport zlib\n\nfrom pivot import stage\n\n\n" + "".join(
+    f"@stage\ndef s{index}() -> dict:\n"
+    + f'    return {{"h": zlib.crc32(json.dumps({index}).encode())}}\n\n\n'
+    for index in range(4)
+)
+_COUNTED_PIPELINE = (
+    "from pivot import Pipeline\n\nfrom vr_counted import s0, s1, s2, s3\n\n"
+    + 'with Pipeline("bench") as pipeline:\n'
+    + "".join(f"    s{index}()\n" for index in range(4))
+)
+
+
+# The module virtualenv, and uv before 0.13, writes into a virtual environment's site-packages as
+# `_virtualenv.py`, which its `_virtualenv.pth` imports at startup: its finder goes first on
+# `sys.meta_path`.
+_VIRTUALENV = '''\
+"""Patches that are applied at runtime to the virtual environment."""
+
+import os
+import sys
+
+VIRTUALENV_PATCH_FILE = os.path.join(__file__)
+
+
+def patch_dist(dist):
+    """
+    Distutils allows user to configure some arguments via a configuration file:
+    https://docs.python.org/3.11/install/index.html#distutils-configuration-files.
+
+    Some of this arguments though don't make sense in context of the virtual environment files, let's fix them up.
+    """  # noqa: D205
+    # we cannot allow some install config as that would get packages installed outside of the virtual environment
+    old_parse_config_files = dist.Distribution.parse_config_files
+
+    def parse_config_files(self, *args, **kwargs):
+        result = old_parse_config_files(self, *args, **kwargs)
+        install = self.get_option_dict("install")
+
+        if "prefix" in install:  # the prefix governs where to install the libraries
+            install["prefix"] = VIRTUALENV_PATCH_FILE, os.path.abspath(sys.prefix)
+        for base in ("purelib", "platlib", "headers", "scripts", "data"):
+            key = f"install_{base}"
+            if key in install:  # do not allow global configs to hijack venv paths
+                install.pop(key, None)
+        return result
+
+    dist.Distribution.parse_config_files = parse_config_files
+
+
+# Import hook that patches some modules to ignore configuration values that break package installation in case
+# of virtual environments.
+_DISTUTILS_PATCH = "distutils.dist", "setuptools.dist"
+# https://docs.python.org/3/library/importlib.html#setting-up-an-importer
+
+
+class _Finder:
+    """A meta path finder that allows patching the imported distutils modules."""
+
+    fullname = None
+
+    # lock[0] is threading.Lock(), but initialized lazily to avoid importing threading very early at startup,
+    # because there are gevent-based applications that need to be first to import threading by themselves.
+    # See https://github.com/pypa/virtualenv/issues/1895 for details.
+    lock = []  # noqa: RUF012
+
+    def find_spec(self, fullname, path, target=None):  # noqa: ARG002
+        if fullname in _DISTUTILS_PATCH and self.fullname is None:
+            # initialize lock[0] lazily
+            if len(self.lock) == 0:
+                import threading
+
+                lock = threading.Lock()
+                # there is possibility that two threads T1 and T2 are simultaneously running into find_spec,
+                # observing .lock as empty, and further going into hereby initialization. However due to the GIL,
+                # list.append() operation is atomic and this way only one of the threads will "win" to put the lock
+                # - that every thread will use - into .lock[0].
+                # https://docs.python.org/3/faq/library.html#what-kinds-of-global-value-mutation-are-thread-safe
+                self.lock.append(lock)
+
+            from functools import partial
+            from importlib.util import find_spec
+
+            with self.lock[0]:
+                self.fullname = fullname
+                try:
+                    spec = find_spec(fullname, path)
+                    if spec is not None:
+                        # https://www.python.org/dev/peps/pep-0451/#how-loading-will-work
+                        is_new_api = hasattr(spec.loader, "exec_module")
+                        func_name = "exec_module" if is_new_api else "load_module"
+                        old = getattr(spec.loader, func_name)
+                        func = self.exec_module if is_new_api else self.load_module
+                        if old is not func:
+                            try:  # noqa: SIM105
+                                setattr(spec.loader, func_name, partial(func, old))
+                            except AttributeError:
+                                pass  # C-Extension loaders are r/o such as zipimporter with <3.7
+                        return spec
+                finally:
+                    self.fullname = None
+        return None
+
+    @staticmethod
+    def exec_module(old, module):
+        old(module)
+        if module.__name__ in _DISTUTILS_PATCH:
+            patch_dist(module)
+
+    @staticmethod
+    def load_module(old, name):
+        module = old(name)
+        if module.__name__ in _DISTUTILS_PATCH:
+            patch_dist(module)
+        return module
+
+
+sys.meta_path.insert(0, _Finder())
+'''
+
+
+def _helper_virtualenv(monkeypatch: pytest.MonkeyPatch) -> "ModuleType":
+    """`_virtualenv` (`_VIRTUALENV`), run as its `.pth` line runs it at startup: held in
+    `sys.modules`, its finder first on `sys.meta_path`, both as they stood before the test once
+    it ends."""
+    monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
+    module = importlib.util.module_from_spec(importlib.machinery.ModuleSpec("_virtualenv", None))
+    module.__file__ = "_virtualenv.py"
+    monkeypatch.setitem(sys.modules, "_virtualenv", module)
+    exec(compile(_VIRTUALENV, module.__file__, "exec"), vars(module))
+    return module
+
+
+def _helper_as_startup_left_it(monkeypatch: pytest.MonkeyPatch) -> object:
+    """`sys.meta_path` as this virtualenv's startup left it, `_distutils_hack`'s finder first."""
+    del monkeypatch
+    return None
+
+
+@pytest.mark.parametrize(
+    "place",
+    [
+        pytest.param(_helper_as_startup_left_it, id="distutils-hacks-finder-first"),
+        pytest.param(_helper_virtualenv, id="virtualenvs-finder-first"),
+    ],
+)
+def test_a_note_that_changed_nothing_makes_no_worker_lookup_again(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: "MockerFixture",
+    place: "Callable[[pytest.MonkeyPatch], object]",
+) -> None:
+    """A run's stages, settled one at a time inside its fingerprint pass, each after a note of
+    the run's writes that changed nothing a lookup reads, as each completed worker's batch
+    notes them: none looks up again where a worker would import the modules it reads by name,
+    since each lookup's facts answer as they did. Check mode is off, as in a run. The finder
+    first on `sys.meta_path` is `_distutils_hack`'s, as in a virtualenv with setuptools, or
+    `_virtualenv`'s, as in one virtualenv or uv before 0.13 made; the file's check mode took
+    pytest's assertion rewriter off it."""
+    monkeypatch.setattr(fingerprint, "fact_check", None)
+    assert any(type(finder).__module__ == "_distutils_hack" for finder in sys.meta_path)
+    place(monkeypatch)
+    pipeline = helpers.discover_project(
+        tmp_path, monkeypatch, {"vr_counted.py": _COUNTED_STAGES}, _COUNTED_PIPELINE
+    )
+    root = tmp_path / "project"
+    names = [f"bench/s{index}" for index in range(4)]
+    lookups = mocker.spy(loaded_source, "find_worker_spec")
+
+    with fingerprint.fingerprint_pass():
+        for name in names:
+            stage_code.stage_code(pipeline, pipeline.get_stage(name), root, foresee=None)
+        first = lookups.call_count
+        for name in names:
+            run_writes.disk_written()
+            stage_code.stage_code(pipeline, pipeline.get_stage(name), root, foresee=None)
+
+    assert first > 0, "the stages must read a module a worker imports by name"
+    assert lookups.call_count == first, [call.args[0] for call in lookups.call_args_list[first:]]
+
+
+def test_a_name_added_to_virtualenvs_table_between_two_settles_asks_the_lookup_again(
+    entries: pathlib.Path, monkeypatch: pytest.MonkeyPatch, fact_check: fingerprint.FactCheck
+) -> None:
+    """`_virtualenv`'s finder answers None for a name its table (`_DISTUTILS_PATCH`) does not
+    hold, so a lookup that asked it is taken by its facts after a note that changed nothing.
+    Once the table holds the name, the finder's fact answers otherwise and the lookup is made
+    again: for that name the finder asks the import system itself."""
+    module = _helper_virtualenv(monkeypatch)
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    _helper_added(entries / "second" / "vr_patched.py")
+
+    def lookup() -> loaded_source.WorkerSpec:
+        return loaded_source.worker_spec("vr_patched")
+
+    with fingerprint.fingerprint_pass(), fingerprint.stage_fingerprint_scope("p/s"):
+        found = fingerprint._memoized("view-read-test", _helper_stage, lookup)
+        run_writes.disk_written()
+        kept = fingerprint._memoized("view-read-test", _helper_stage, lookup)
+        held = fact_check.compared
+        monkeypatch.setattr(module, "_DISTUTILS_PATCH", (*module._DISTUTILS_PATCH, "vr_patched"))
+        run_writes.disk_written()
+        after = fingerprint._memoized("view-read-test", _helper_stage, lookup)
+
+    assert held == 1, "a lookup that asked the finder for a name off its table holds by its facts"
+    assert fact_check.compared == 1, "a name added to the table must change the finder's fact"
+    assert found == kept == after == loaded_source.find_worker_spec("vr_patched", None)
+    assert found.origin == ("file", str(entries / "second" / "vr_patched.py")), found
+
+
+def _helper_as_virtualenv_ships_it(module: "ModuleType") -> None:
+    del module
+
+
+def _helper_subclassed(module: "ModuleType") -> None:
+    sys.meta_path[0] = type("_Sub", (module._Finder,), {})()
+
+
+def _helper_own_find_spec(module: "ModuleType") -> None:
+    del module
+    finder = sys.meta_path[0]
+    vars(finder)["find_spec"] = finder.find_spec
+
+
+def _helper_list_table(module: "ModuleType") -> None:
+    vars(module)["_DISTUTILS_PATCH"] = list(vars(module)["_DISTUTILS_PATCH"])
+
+
+@pytest.mark.parametrize(
+    ("shape", "compared"),
+    [
+        pytest.param(_helper_as_virtualenv_ships_it, 1, id="as-virtualenv-ships-it"),
+        pytest.param(_helper_subclassed, 0, id="a-subclass"),
+        pytest.param(_helper_own_find_spec, 0, id="an-instance-with-its-own-find-spec"),
+        pytest.param(_helper_list_table, 0, id="a-table-that-is-no-tuple"),
+    ],
+)
+def test_virtualenvs_finder_is_modelled_only_as_virtualenv_ships_it(
+    entries: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fact_check: fingerprint.FactCheck,
+    shape: "Callable[[ModuleType], None]",
+    compared: int,
+) -> None:
+    """A lookup that asked `_virtualenv`'s finder holds by its facts after a note that changed
+    nothing only where the finder is the one its module ships with its table: a subclass, an
+    instance with a `find_spec` of its own, or a table that is not a tuple of names may answer
+    otherwise, so the lookup is made again in full."""
+    shape(_helper_virtualenv(monkeypatch))
+    _helper_added(entries / "second" / "vr_venv.py")
+
+    found, after, fresh = _helper_two_stages("vr_venv", lambda: None)
+
+    assert found == after == fresh, (found, after, fresh)
+    assert found.origin == ("file", str(entries / "second" / "vr_venv.py")), found
+    assert fact_check.compared == compared

@@ -61,7 +61,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import pytest
 
-from pivot import compose, status
+from pivot import compose, fingerprint, status
 from pivot import types as pivot_types
 from pivot.cli import helpers as cli_helpers
 from pivot.storage import cache, lock, restore_record, workspace
@@ -74,6 +74,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
     from pytest_mock import MockerFixture
+
+pytestmark = pytest.mark.usefixtures("fact_check")
 
 # p/use reads data/raw/seed.txt
 _USE = """\
@@ -1247,3 +1249,22 @@ def test_an_extension_preparation_error_is_not_a_successful_prediction(
         cli_helpers.refuse_as_the_pool_start(compose.Pipeline("p"), walked)
 
     assert caught.value is error
+
+
+_SETTLED = (
+    "import json\n\nfrom pivot import Pipeline, stage\n\n\n"
+    + "@stage\ndef use() -> str:\n    return json.dumps(1)\n\n\n"
+    + 'with Pipeline("p") as pipeline:\n    use()\n'
+)
+
+
+def test_a_settle_after_a_note_that_changed_nothing_takes_worker_lookups_by_their_facts(
+    settled_around_a_note: Callable[[str], None], fact_check: fingerprint.FactCheck
+) -> None:
+    """A stage reads a library module by name, which a hidden dependency would replace, so its
+    check asks where a worker imports it. A run's settle after a note that changed nothing takes
+    that lookup by its facts, which this file's check mode compares with the lookup made in
+    full: the hidden-dependency check itself takes no lookup so."""
+    settled_around_a_note(_SETTLED)
+
+    assert fact_check.compared >= 1, "check mode compared no lookup taken by its facts"

@@ -1640,20 +1640,37 @@ def find_worker_spec(
     """What a worker would import for module `name` and from which file, predicted in this
     process without importing it (`import_origin.find_spec` on `worker_path()`), every finder
     reading through `foresee`, including restored archives and origin-path resolution through
-    the shared overlay. Each package is searched in its spec's directories."""
+    the shared overlay. Each package is searched in its spec's directories.
+
+    `observe` is given each fact the lookup reads where it reads it: the worker path, each
+    import fact of the overlay and each of this process's import system
+    (`view_finder._LookupFacts`), and `sys.meta_path` and `sys.path_hooks` again as it ends; and
+    `("unmodelled", ...)` where it asks or makes a finder, hook or loader as it is or meets an
+    error, so its answer is the same wherever those facts answer as they did, unless it is
+    unmodelled. The pool's `sys.path` at its spawn, `.pth` files and editable finders' modules
+    are what a worker's own startup reads: this lookup reads none of them, so none is its fact."""
     path = worker_path()
+    if observe is not None:
+        observe("worker-path", "", tuple(path))
     try:
         spec = view_finder.find_spec(name, path, foresee, observe=observe)
     except Exception as exc:  # noqa: BLE001 - a finder's error leaves the origin unknown
         depth_bound.reached_if(exc)
-        return WorkerSpec(("unknown", f"{type(exc).__name__}: {exc}"), None)
-    if spec is None:
-        return WorkerSpec(None, None)
-    resolver = view_finder.overlay(foresee, observe=observe)
-    return WorkerSpec(
-        import_origin.of_spec(spec, realpath=resolver.realpath),
-        import_origin.file_of_spec(spec),
-    )
+        found = WorkerSpec(("unknown", f"{type(exc).__name__}: {exc}"), None)
+        if observe is not None:
+            observe("unmodelled", "error", True)
+    else:
+        if spec is None:
+            found = WorkerSpec(None, None)
+        else:
+            resolver = view_finder.overlay(foresee, observe=observe)
+            found = WorkerSpec(
+                import_origin.of_spec(spec, realpath=resolver.realpath),
+                import_origin.file_of_spec(spec),
+            )
+    if observe is not None:
+        view_finder.observe_tables(observe)
+    return found
 
 
 # A new interpreter started as a loky worker starts (`python -m loky.backend.popen_loky_posix`,

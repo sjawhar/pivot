@@ -50,15 +50,19 @@ isolate_home = sys.modules[_SHELL_ISOLATION].isolate_home
 
 from pivot import (  # noqa: E402
     discovery,
+    fingerprint,
     installed_distributions,
     loaded_source,
     project,
     read_warnings,
+    stage_code,
 )
 from pivot.compose import Pipeline  # noqa: E402
 from pivot.config import io as config_io  # noqa: E402
 from pivot.executor import core as executor_core  # noqa: E402
 from pivot.registry import PipelineLike, StageRegistry  # noqa: E402
+from pivot.storage import run_writes  # noqa: E402
+from tests import helpers  # noqa: E402
 
 _tests_dir = pathlib.Path(__file__).parent
 if str(_tests_dir) not in sys.path:
@@ -390,6 +394,51 @@ def restore_import_machinery(restore_stage_pool_picklers: None) -> Generator[Non
     """
     with restored_import_machinery():
         yield
+
+
+@pytest.fixture
+def fact_check(monkeypatch: pytest.MonkeyPatch) -> Generator[fingerprint.FactCheck]:
+    """Check mode for a test file that makes module lookups (``fingerprint.FactCheck``): each
+    lookup a memo takes by its facts is also made in full, and the test fails where its answer
+    or the facts it reads differ from the held ones. pytest's assertion rewriter, a finder of
+    ``sys.meta_path`` Pivot does not model and a run of Pivot does not have, is taken off it for
+    the test, so a lookup reaches the facts check instead of being asked again in full."""
+    check = fingerprint.FactCheck()
+    monkeypatch.setattr(fingerprint, "fact_check", check)
+    monkeypatch.setattr(
+        sys,
+        "meta_path",
+        [
+            finder
+            for finder in sys.meta_path
+            if not isinstance(finder, pytest_rewrite.AssertionRewritingHook)
+        ],
+    )
+    yield check
+    assert not check.differences, check.differences
+
+
+@pytest.fixture
+def settled_around_a_note(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> Callable[[str], None]:
+    """Settle each stage of the project whose `pipeline.py` is the text given
+    (`helpers.discover_project`) inside one fingerprint pass, as a run settles stages between
+    worker results (`stage_code.stage_code`), then, after a note of the run's writes that changed
+    nothing, settle each again: each worker lookup the first settles made is then taken by its
+    facts, which check mode (`fact_check`) compares with the lookup made in full."""
+
+    def settle(pipeline_text: str) -> None:
+        pipeline = helpers.discover_project(tmp_path, monkeypatch, {}, pipeline_text)
+        root = tmp_path / "project"
+        names = sorted(pipeline.list_stages())
+        with fingerprint.fingerprint_pass():
+            for _ in range(2):
+                for name in names:
+                    stage_code.stage_code(pipeline, pipeline.get_stage(name), root, foresee=None)
+                run_writes.disk_written()
+
+    return settle
 
 
 @pytest.fixture

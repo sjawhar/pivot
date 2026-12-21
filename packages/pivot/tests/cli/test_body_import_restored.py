@@ -96,7 +96,7 @@ import anyio
 import pytest
 import yaml
 
-from pivot import loaded_source
+from pivot import fingerprint, loaded_source
 from pivot.engine import agent_rpc, engine, sinks, sources
 from pivot.storage import state
 from tests import buckets, editable_finders, helpers
@@ -112,6 +112,8 @@ if TYPE_CHECKING:
 
     from pivot import api
     from pivot.engine.types import StageCompleted
+
+pytestmark = pytest.mark.usefixtures("fact_check")
 
 _USE = "p/use"
 _MODULE = "gen_mod"
@@ -3038,3 +3040,23 @@ def test_body_import_parts_cover_every_prediction() -> None:
     for case in _DRY_RUN_SEEN:
         assert any(surface.endswith(":dry_run") for surface in _PARTS[case]), case
     assert outside is None, outside
+
+
+_BODY_IMPORT_SETTLED = (
+    "from pivot import Pipeline, stage\n\n\n"
+    + "@stage\ndef use() -> str:\n    import json\n\n    return json.dumps(1)\n\n\n"
+    + 'with Pipeline("p") as pipeline:\n    use()\n'
+)
+
+
+def test_a_settle_after_a_note_that_changed_nothing_takes_a_body_imports_lookup_by_its_facts(
+    settled_around_a_note: Callable[[str], None], fact_check: fingerprint.FactCheck
+) -> None:
+    """A stage imports a library module in its body, read by name, so its check asks where a
+    worker imports it. A run's settle on the disk after a note that changed nothing takes that
+    lookup by its facts, which this file's check mode compares with the lookup made in full: a
+    prediction's own pass memo starts empty in each stage scope, so none of its lookups is taken
+    so."""
+    settled_around_a_note(_BODY_IMPORT_SETTLED)
+
+    assert fact_check.compared >= 1, "check mode compared no lookup taken by its facts"

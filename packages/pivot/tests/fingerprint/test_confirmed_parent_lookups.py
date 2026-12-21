@@ -63,6 +63,8 @@ if TYPE_CHECKING:
 
     type _Hold = Callable[[list[str], list[str]], None]
 
+pytestmark = pytest.mark.usefixtures("fact_check")
+
 _EXTENDING = "import pkgutil\n\n__path__ = pkgutil.extend_path(__path__, __name__)\n"
 _EXTENDING_OTHER = _EXTENDING + "VALUE = 2\n"
 _PLAIN = "VALUE = 1\n"
@@ -232,6 +234,26 @@ def test_a_parent_init_written_between_two_disk_checks_is_confirmed_again(
     writes.file("a/cpb/__init__.py", _PLAIN)
 
     assert _three("cpb.ns", writes) == (True, True, True)
+
+
+def test_a_check_after_a_note_that_changed_nothing_takes_the_workers_lookup_by_its_facts(
+    tmp_path: pathlib.Path, hold: "_Hold", fact_check: fingerprint.FactCheck
+) -> None:
+    """As CPI, with no write: inside one fingerprint pass, the check made again after a note of
+    the run's writes that changed nothing takes the worker's lookup of the held module by the
+    facts it read, which check mode compares with the lookup made in full; both checks confirm
+    both portions and allow the stage."""
+    root = tmp_path.resolve()
+    _layout(root, {"a/cpq/__init__.py": _EXTENDING, "a/cpq/ns/": "", "b/cpq/ns/": ""})
+    hold([str(root / "a"), str(root / "b")], ["cpq", "cpq.ns"])
+
+    with fingerprint.fingerprint_pass():
+        first = _refused("cpq.ns", None)
+        run_writes.disk_written()
+        second = _refused("cpq.ns", None)
+
+    assert (first, second) == (False, False)
+    assert fact_check.compared >= 1, "check mode compared no lookup taken by its facts"
 
 
 @pytest.mark.parametrize(

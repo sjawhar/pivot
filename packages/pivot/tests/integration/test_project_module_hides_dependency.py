@@ -20,6 +20,10 @@ from tests.integration import test_state_dir_exit_flush as watch_helpers
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
+    from pivot import fingerprint
+
+pytestmark = pytest.mark.usefixtures("fact_check")
+
 _STAGE = "test/use"
 _EXTENSION = f"copy{importlib.machinery.EXTENSION_SUFFIXES[0]}"
 
@@ -1371,3 +1375,22 @@ os.environ["PYTHONPATH"] = os.pathsep.join(
         )
         assert "Traceback (most recent call last)" not in proc.stdout, proc.stdout
         _assert_process_refused(root, proc, items, extension="yaml")
+
+
+_SETTLED = (
+    "import json\n\nfrom pivot import Pipeline, stage\n\n\n"
+    + "@stage\ndef use() -> str:\n    return json.dumps(1)\n\n\n"
+    + 'with Pipeline("p") as pipeline:\n    use()\n'
+)
+
+
+def test_a_settle_after_a_note_that_changed_nothing_takes_worker_lookups_by_their_facts(
+    settled_around_a_note: Callable[[str], None], fact_check: fingerprint.FactCheck
+) -> None:
+    """A stage reads a library module by name, which a project module could hide, so its check
+    asks where a worker imports it. A run's settle after a note that changed nothing takes that
+    lookup by its facts, which this file's check mode compares with the lookup made in full:
+    the file's other tests run Pivot in a process of its own, where check mode is off."""
+    settled_around_a_note(_SETTLED)
+
+    assert fact_check.compared >= 1, "check mode compared no lookup taken by its facts"

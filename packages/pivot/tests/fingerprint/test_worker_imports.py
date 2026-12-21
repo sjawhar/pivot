@@ -64,6 +64,8 @@ if TYPE_CHECKING:
 
     from pivot.registry import PipelineLike
 
+pytestmark = pytest.mark.usefixtures("fact_check")
+
 _PLAIN = "def plain() -> str:\n    return __file__\n"
 _ANOTHER_FILE = "in this process, but a worker would import"
 
@@ -2324,3 +2326,21 @@ def test_a_lock_records_no_byname_entry_of_a_user_loader_that_reads_a_library(
         "out:p/use:plain:loader:pipeline.Writes:save",
     } <= recorded, recorded
     assert [key for key in recorded if "byname" in key] == [], recorded
+
+
+_SETTLED = (
+    "import json\n\nfrom pivot import Pipeline, stage\n\n\n"
+    + "@stage\ndef use() -> str:\n    return json.dumps(1)\n\n\n"
+    + 'with Pipeline("p") as pipeline:\n    use()\n'
+)
+
+
+def test_a_settle_after_a_note_that_changed_nothing_takes_worker_lookups_by_their_facts(
+    settled_around_a_note: Callable[[str], None], fact_check: fingerprint.FactCheck
+) -> None:
+    """A stage reads a library module by name, so its check asks where a worker imports it. A
+    run's settle after a note that changed nothing takes that lookup by its facts, which this
+    file's check mode compares with the lookup made in full."""
+    settled_around_a_note(_SETTLED)
+
+    assert fact_check.compared >= 1, "check mode compared no lookup taken by its facts"

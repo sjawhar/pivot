@@ -147,6 +147,29 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   download publishes, including one inside a restored directory, is read in memory from the
   downloaded bytes with zipimport's member and bytecode precedence; missing downloads, failed
   reads and invalid archives find no module and write no cache object.
+  A worker's module lookup a memo keeps holds after a note of the run's writes by the facts its
+  lookup read: a write between two stages that changes its answer (a file that shadows a module,
+  a file added to a listed directory, a file removed, a namespace portion added, a search path
+  link retargeted, an archive rewritten with other members or turned into a directory) or an
+  import system change (a search path entry, a `sys.meta_path` finder, an entry's held finder)
+  gives the later stage the answer a lookup made anew gives; a lookup that asked a finder or
+  hook as it is (one first on `sys.meta_path`, one asked where Python's own finds nothing, as
+  six's is, a third-party path hook, zipimport reading an archive's members) is made again in
+  full; after a note that changed nothing a project like the benchmark's, with
+  `_distutils_hack`'s or `_virtualenv`'s finder first on `sys.meta_path`, makes no worker lookup
+  again (check mode off); a name added to `_virtualenv`'s table between two settles makes its
+  lookup again; and a subclass of `_virtualenv`'s finder, an instance with a `find_spec` of its
+  own or a table that is no tuple is asked as it is, with the finder as it ships as the control.
+  The file runs in check mode (the `fact_check` fixture), as the other import test files do
+  (`test_worker_imports.py`, `test_fingerprint_gaps.py`, `test_confirmed_parent_lookups.py`,
+  `../cli/test_body_import_restored.py`, `../cli/test_hidden_dependency_predictions.py`,
+  `../integration/test_project_module_hides_dependency.py`, `../execution/test_admission.py`):
+  each lookup a memo takes by its facts is also made in full and compared. Each file has a test
+  that asserts at least one such comparison: a settle made again after a note that changed
+  nothing (the `settled_around_a_note` fixture; in this file, a worker lookup made again so, and
+  in `test_confirmed_parent_lookups.py`, a held module's check made again so), since most of
+  their tests run Pivot in a process of their own, where check mode is off, or take no lookup by
+  its facts.
 - **`test_confirmed_parent_lookups.py`** - Real confirming interpreters and the real confirmation
   cache compare a prediction with the disk after the run's writes and with a fresh disk check:
   a restored namespace portion, a parent initializer edited at the same path, simultaneous

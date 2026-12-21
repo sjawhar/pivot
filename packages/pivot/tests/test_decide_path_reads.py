@@ -1312,7 +1312,7 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         "ViewBackend.read_bytes": {"pathlib.Path(path).read_bytes()": PAST_VIEW},
         "_Extensions.place": {"open(fd, 'wb', closefd=False)": MEMORY_FILE},
         "find_spec": {
-            "import_origin.find_spec(name, path, path_finder=reads.path_spec, ask=reads.finder_spec, package_path=package_path)": VIEW_CALLABLE
+            "import_origin.find_spec(name, path, path_finder=reads.path_spec, ask=reads.finder_spec, package_path=package_path, seen=None if facts is None else facts.meta_path)": VIEW_CALLABLE
         },
         "held_origin": {
             "import_origin.of_module(module, realpath=reads.realpath)": VIEW_CALLABLE,
@@ -4856,7 +4856,7 @@ def test_a_fingerprint_read_taken_back_to_the_disk_fails_the_guard(
                     + "    published = foresee.published\n",
                 )
             ],
-            ["unlisted: _ask(read, foresee, seen)"],
+            ["unlisted: _ask(read, foresee, observe), _ask(read, foresee, seen)"],
             id="H9b-a-foresight-parameter-rebound-to-none",
         ),
         pytest.param(
