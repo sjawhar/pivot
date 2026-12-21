@@ -134,13 +134,17 @@ def recomputed(spec: importlib.machinery.ModuleSpec) -> bool:
     return not isinstance(cast("object", spec.submodule_search_locations), list | tuple | None)
 
 
-def entry_finder(entry: str) -> PathEntryFinderProtocol | None:
+def entry_finder(
+    entry: str, asked: Callable[[object], None] | None = None
+) -> PathEntryFinderProtocol | None:
     """The finder `PathFinder` asks for search path entry `entry` on the disk: for an absolute
     entry, the finder `sys.path_importer_cache` holds for it (whose own listing follows the
     disk); else one the path hooks make now from the entry's text, kept nowhere; None where no
     hook takes the entry. A relative entry's held finder searches the working directory it was
     made in, and a new worker makes its own in this one; a hook keyed on the entry's exact text
-    (setuptools' editable namespace finder's placeholder) takes it as it stands."""
+    (setuptools' editable namespace finder's placeholder) takes it as it stands. `asked` is given
+    each hook before it is called, so a caller that records what its lookup read sees each hook
+    the lookup asked as it is (`view_finder`)."""
     if not entry:
         try:
             entry = os.getcwd()
@@ -149,6 +153,8 @@ def entry_finder(entry: str) -> PathEntryFinderProtocol | None:
     if os.path.isabs(entry) and entry in sys.path_importer_cache:
         return sys.path_importer_cache[entry]
     for hook in sys.path_hooks:
+        if asked is not None:
+            asked(hook)
         try:
             return hook(entry)
         except ImportError:
@@ -196,6 +202,7 @@ def find_spec(
     path_finder: PathFinder,
     ask: MetaFinder = ask_finder,
     package_path: PackagePath = spec_path,
+    seen: Callable[[tuple[object, ...]], None] | None = None,
 ) -> importlib.machinery.ModuleSpec | None:
     """The spec an import of `name` finds, with `path` as `sys.path`, without importing it:
     built-in and frozen modules first (no file shadows them), then each finder of
@@ -204,13 +211,14 @@ def find_spec(
     (`ask_finder`, or one that reads the workspace where a caller does). A submodule is searched
     in its package's `__path__` as `package_path` gives it: the spec's directories
     (`spec_path`), where nothing imported the package as a worker does, else the path that
-    import left (`loaded_path`)."""
+    import left (`loaded_path`). `seen` is given `sys.meta_path` each time a step reads it
+    (`find_one`)."""
     search: Sequence[str] | None = None
     spec: importlib.machinery.ModuleSpec | None = None
     parts = name.split(".")
     for index in range(len(parts)):
         package = ".".join(parts[: index + 1])
-        spec = find_one(package, search, path, path_finder, ask)
+        spec = find_one(package, search, path, path_finder, ask, seen=seen)
         if spec is None:
             return None
         search = package_path(package, spec)
@@ -225,18 +233,23 @@ def find_one(
     path: Sequence[str],
     path_finder: PathFinder,
     ask: MetaFinder,
+    *,
+    seen: Callable[[tuple[object, ...]], None] | None = None,
 ) -> importlib.machinery.ModuleSpec | None:
     """The spec of `fullname` one step of `find_spec` finds, searching `search` (a package's
     directories) or, for a top-level name, `path`: a built-in or frozen module first, then each
     finder of `sys.meta_path` in order, the filesystem finder asked as `path_finder`, each other
-    as `ask`."""
+    as `ask`. `seen` is given the finders as the step reads them."""
     if search is None:
         if fullname in sys.builtin_module_names:
             return importlib.machinery.BuiltinImporter.find_spec(fullname)
         frozen = importlib.machinery.FrozenImporter.find_spec(fullname)
         if frozen is not None:
             return frozen
-    for finder in tuple(sys.meta_path):
+    finders = tuple(sys.meta_path)
+    if seen is not None:
+        seen(finders)
+    for finder in finders:
         if isinstance(finder, type) and issubclass(
             finder, (importlib.machinery.BuiltinImporter, importlib.machinery.FrozenImporter)
         ):
