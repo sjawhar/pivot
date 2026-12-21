@@ -1480,21 +1480,86 @@ model), the start's (``START``, read through the start's own view), the view's o
 ``VIEW_HELPER``, which only a view's own code gives), and one that answers for a
 call of a reader, a use of the disk or a None, never a raw call."""
 
-VIEW_RECORD = frozenset(
-    {
-        ("storage/restore_record.py", "Projected.status"),
-        ("storage/restore_record.py", "Restores.link_target"),
-        ("storage/restore_record.py", "Restores.mode"),
-        ("state_dir.py", "writable"),
+
+def _helper_view_record() -> frozenset[tuple[str, str]]:
+    """``VIEW_RECORD``, read from the view's module (``storage/workspace.py``): each method of the
+    record a view there holds (an attribute it sets, annotated with a class of another module of
+    pivot: ``Foreseen._restores``, ``restore_record.Restores``) and of each class of that record's
+    module its methods return (``Restores.mode``'s ``Projected``), and each function of another
+    module that every view there calls from its method of the same name (``state_dir.writable``,
+    which ``Disk.writable`` and ``Foreseen.writable`` call), by module and qualified name."""
+    module = decide_path_resolution.VIEW_MODULE
+    tree = decide_path_resolution.parse(module)
+    imports = decide_path_resolution.imported(tree)
+    definitions = decide_path_resolution.definitions(decide_path_resolution.sources({module: tree}))
+    known = decide_path_resolution.view_classes(definitions)
+    views = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and (module, node.name) in known
+    ]
+    held = {
+        key
+        for view in views
+        for node in ast.walk(view)
+        if isinstance(node, ast.AnnAssign)
+        and ast.unparse(node.target).startswith("self.")
+        and (key := decide_path_resolution.named(node.annotation, module, imports)) is not None
+        and key[0] != module
+        and isinstance(definitions.get(key), ast.ClassDef)
     }
-)
+    found = set[tuple[str, str]]()
+    for record_module, record in held:
+        classes = {
+            name: node
+            for (place, name), node in definitions.items()
+            if place == record_module and isinstance(node, ast.ClassDef)
+        }
+        returned = {
+            name.id
+            for method in classes[record].body
+            if isinstance(method, ast.FunctionDef) and method.returns is not None
+            for name in ast.walk(method.returns)
+            if isinstance(name, ast.Name) and name.id in classes
+        }
+        found.update(
+            (record_module, f"{owner}.{method.name}")
+            for owner in {record, *returned}
+            for method in classes[owner].body
+            if isinstance(method, ast.FunctionDef)
+        )
+    methods = [
+        {
+            method.name: method
+            for method in view.body
+            if isinstance(method, ast.FunctionDef | ast.AsyncFunctionDef)
+        }
+        for view in views
+    ]
+    for name in set[str].intersection(*(set(each) for each in methods)):
+        called = [
+            {
+                key
+                for node in ast.walk(each[name])
+                if isinstance(node, ast.Call)
+                and (key := decide_path_resolution.named(node.func, module, imports)) is not None
+                and key[0] != module
+                and key[1] == name
+            }
+            for each in methods
+        ]
+        found.update(set[tuple[str, str]].intersection(*called))
+    return frozenset(found)
+
+
+VIEW_RECORD = _helper_view_record()
 """The functions of a view's own code outside the view's module and its classes' methods: the
 record of the run's restores ``workspace.Foreseen`` answers from (``restore_record.Restores``,
 which it holds as ``_restores``, and the ``Projected`` entry ``Restores.mode`` gives it), and the
 one write-bit rule both views share (``state_dir.writable``, beside the ``View`` protocol, which
-only ``Disk.writable`` and ``Foreseen.writable`` call). A list, not a rule the scan derives: no
-mark in the code tells a view's record from another class a view holds, so each entry is read as
-the view's own when it is added."""
+only ``Disk.writable`` and ``Foreseen.writable`` call). Read from the view's module, not listed
+(``_helper_view_record``), so a record a view comes to hold, or a rule both views come to share,
+is the view's own as the code says it."""
 
 VIEW_MODULES = frozenset(
     {decide_path_resolution.VIEW_MODULE, "storage/dir_entries.py", "storage/resolution.py"}
@@ -1503,7 +1568,7 @@ VIEW_MODULES = frozenset(
 the disk through, a directory's listing (``storage/dir_entries.py``) and a path's resolution one
 entry at a time (``storage/resolution.py``)."""
 
-CACHE_MODEL = ("storage/cache.py", "Published")
+CACHE_MODEL = decide_path_scan.DOWNLOADS
 """The walk's model of the cache (``cache.Published``): what the run's downloads publish beside
 the objects the cache holds, whose own methods read a cache object on the disk where no download
 publishes it, as a view's disk branch reads the workspace: code that makes the raw call for its
@@ -2684,6 +2749,34 @@ def test_each_exception_lets_its_case_read_on_the_disk(
         f"{module}: {function}: {key} is a raw call outside a view's own code that the exception "
         + "lets stand and a reason resting on the view would not"
     )
+
+
+def test_the_views_record_and_the_answers_are_read_from_pivots_source() -> None:
+    """``VIEW_RECORD`` and ``decide_path_scan.ANSWERS``, each read from pivot's source by the role
+    it describes, hold what the review read in them: the record of the run's restores a view
+    answers from (``Restores.link_target``, ``Restores.mode``, ``Projected.status``) and the
+    write-bit rule both views share (``state_dir.writable``), in those two modules alone; the
+    walk's model of the cache and a path's resolution through the view. A source that drops one
+    of them from its role (a view that no longer holds the record, a rule one view stops
+    calling) fails here."""
+    reviewed = {
+        ("storage/restore_record.py", "Projected.status"),
+        ("storage/restore_record.py", "Restores.link_target"),
+        ("storage/restore_record.py", "Restores.mode"),
+        ("state_dir.py", "writable"),
+    }
+
+    assert (
+        sorted(reviewed - VIEW_RECORD),
+        sorted({module for module, _ in VIEW_RECORD}),
+        [function for module, function in VIEW_RECORD if module == "state_dir.py"],
+        sorted(decide_path_scan.ANSWERS),
+    ) == (
+        [],
+        ["state_dir.py", "storage/restore_record.py"],
+        ["writable"],
+        [("path_walk.py", "PathResolution"), ("storage/cache.py", "Published")],
+    ), "the view's record and the answers are what their roles in pivot's source name"
 
 
 def test_the_model_of_no_cache_names_none() -> None:
@@ -4642,8 +4735,7 @@ def test_a_restored_content_read_replaced_with_the_disk_is_rejected(
 ) -> None:
     """Replacing a real restored read's receiver with the disk creates a raw disk finding."""
     tree = decide_path_resolution.parse(module)
-    before = decide_path_scan.module_reads(read_contexts[module], tree)
-    definition = before.functions[function]
+    definition = _helper_function(tree, function)
     call = next(
         node
         for node in ast.walk(definition)

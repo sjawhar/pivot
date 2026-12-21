@@ -235,16 +235,59 @@ functions that read files under a name the guard's ``NAMES`` cannot hold on any 
 (``inspect.getsource``, where ``loaded_source.getsource`` reads a record); None for every
 function (``subprocess``, whose process reads the disk itself)."""
 
-ANSWERS: frozenset[Key] = frozenset(
-    {("storage/cache.py", "Published"), ("path_walk.py", "PathResolution")}
-)
+
+def _defined(module: str, name: str) -> ast.ClassDef | ast.FunctionDef:
+    """The class or function ``module`` defines at its top under ``name``, parsed from pivot's
+    source."""
+    return next(
+        node
+        for node in decide_path_resolution.parse(module).body
+        if isinstance(node, ast.ClassDef | ast.FunctionDef) and node.name == name
+    )
+
+
+def _downloads_class() -> Key:
+    """The class of what the run's downloads publish, as the walk's state names it: the field of
+    ``settle.Foresight`` annotated with one of ``decide_path_resolution.DOWNLOADS_TYPES``."""
+    module = "executor/settle.py"
+    imports = decide_path_resolution.imported(decide_path_resolution.parse(module))
+    found = [
+        decide_path_resolution.named(statement.annotation, module, imports)
+        for statement in _defined(module, "Foresight").body
+        if isinstance(statement, ast.AnnAssign)
+        and decide_path_resolution.is_type(
+            statement.annotation, decide_path_resolution.DOWNLOADS_TYPES
+        )
+    ]
+    assert len(found) == 1 and found[0] is not None, "the walk's state names one downloads class"
+    return found[0]
+
+
+def _resolution_class() -> Key:
+    """The class of a path's resolution through the view: what the shared realpath walk returns
+    (``path_walk.resolve_path``)."""
+    module = "path_walk.py"
+    walk = _defined(module, "resolve_path")
+    assert isinstance(walk, ast.FunctionDef) and walk.returns is not None
+    found = decide_path_resolution.named(
+        walk.returns, module, decide_path_resolution.imported(decide_path_resolution.parse(module))
+    )
+    assert found is not None, "the realpath walk returns a class of its module"
+    return found
+
+
+DOWNLOADS: Key = _downloads_class()
+"""The walk's model of the cache (``cache.Published``), read from pivot's source
+(``_downloads_class``)."""
+ANSWERS: frozenset[Key] = frozenset({DOWNLOADS, _resolution_class()})
 """What a reason for a read outside the view relies on beside the view's own calls: what the
-run's downloads publish (``cache.Published``), and a path's resolution through the view
+run's downloads publish (``DOWNLOADS``), and a path's resolution through the view
 (``path_walk.PathResolution``: where it lands, whether it reached it, whether the run's earlier
-writes touch its way there), each attribute of which a function uses is a check of it. A list,
-not a rule the scan derives: these are the two answers besides a view's own whose attributes a
-reason names; another class a view gives or a foresight holds (``cache.ForeseenRestores``) holds
-a view, whose own calls are the checks."""
+writes touch its way there), each attribute of which a function uses is a check of it. Each is
+read from pivot's source by the role it has, not listed: the class the walk's state names for the
+run's downloads (``_downloads_class``), and the class the realpath walk returns
+(``_resolution_class``). Another class a view gives or a foresight holds
+(``cache.ForeseenRestores``) holds a view, whose own calls are the checks."""
 
 
 class Reads(NamedTuple):
