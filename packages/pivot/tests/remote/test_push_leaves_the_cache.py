@@ -122,6 +122,9 @@ def _settle_after_push(
     @functools.wraps(settle_stage)
     def settle_after_push(stage_name: str, *args: Any, **kwargs: Any) -> settle.Settled:  # noqa: ANN401 - forwards settle_stage's own arguments
         if stage_name == held_stage:
+            if kwargs.get("inline", False):
+                # The push runs on the event loop's thread, which this settle must not hold
+                raise settle.MustWait(f"{held_stage} waits for the push of {pushed_stage}")
             assert ended.wait(_PUSH_SECONDS), f"the push of {pushed_stage} did not end"
         return settle_stage(stage_name, *args, **kwargs)
 

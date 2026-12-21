@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import io
 import os
 import re
@@ -266,7 +267,13 @@ async def atomic_download(
     with contextlib.ExitStack() as stack:
         if overwrite:
             config.make_dirs(local_path.parent)
-            fd, name = tempfile.mkstemp(dir=local_path.parent, prefix=".pivot_download_")
+            # A directory another process removed after this run made it is made again
+            fd, name = config.again_in_made_dir(
+                local_path.parent,
+                functools.partial(
+                    tempfile.mkstemp, dir=local_path.parent, prefix=".pivot_download_"
+                ),
+            )
             os.close(fd)
             tmp_path = local_path.with_name(os.path.basename(name))
             stack.callback(tmp_path.unlink, missing_ok=True)

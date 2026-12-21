@@ -1,5 +1,6 @@
 import collections.abc
 import contextlib
+import errno
 import fcntl
 import io
 import logging
@@ -7,7 +8,7 @@ import os
 import pathlib
 import secrets
 import stat
-from collections.abc import Generator, Iterable
+from collections.abc import Callable, Generator, Iterable
 from typing import TYPE_CHECKING, Any, NamedTuple, cast, get_origin, override
 
 import pydantic
@@ -1238,8 +1239,15 @@ def make_dirs(path: str | os.PathLike[str]) -> None:
     answer however it is spelled: a ``..`` segment, a relative path from a subdirectory of the
     project, or a path through a symbolic link to the project. Outside a project this only
     creates ``path``; a directory that exists skips every lookup.
+
+    A run remembers each directory this makes or finds, by ``os.fspath(path)``, and makes it no
+    more (``forget_made_dirs``): each open, create or listing of the run's in one makes it again
+    where it finds it missing (``again_in_made_dir``), so it ends as a make here would leave it.
     """
     name = os.fspath(path)
+    made = state_dir_mod.recorded_made_dirs()
+    if made is not None and name in made:
+        return
     if not _is_dir(name):
         try:
             root = project.get_project_root()
@@ -1254,6 +1262,59 @@ def make_dirs(path: str | os.PathLike[str]) -> None:
             if cache_dir is not None:
                 _create_cache_root(root, state_dir, cache_dir)
     _mkdir(name)
+    if made is not None:
+        made.add(name)
+
+
+def forget_made_dirs() -> None:
+    """Forget every directory ``make_dirs`` remembers, and remember from now on in this
+    state-directory record (``state_dir.recorded_made_dirs``): at the start and end of every
+    run, and after each removal the run makes, which can remove one. A record that never calls
+    this remembers nothing (a worker's stage, a command that runs no stage); outside a record
+    this does nothing."""
+    state_dir_mod.remember_made_dirs()
+
+
+def make_dirs_again(path: str | os.PathLike[str]) -> None:
+    """Forget ``path`` and each remembered directory under it, then make it as ``make_dirs``
+    does: for an open, create or listing in ``path`` that found it missing, which another
+    process removed after this one made or found it."""
+    name = os.fspath(path)
+    made = state_dir_mod.recorded_made_dirs()
+    if made is not None:
+        below = os.path.join(name, "")
+        made.difference_update(
+            [
+                directory
+                for directory in tuple(made)
+                if directory == name or directory.startswith(below)
+            ]
+        )
+    make_dirs(name)
+
+
+# How an open, create or listing in a directory that is gone fails: nothing there, a file in its
+# place, or a symlink loop in its place, for which make_dirs raises FileExistsError
+_GONE_DIRECTORY_ERRNO = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP})
+
+
+def again_in_made_dir[T](directory: str | os.PathLike[str], operation: Callable[[], T]) -> T:
+    """``operation()``, an open, create or listing in ``directory``, which the caller made with
+    ``make_dirs`` (or calls it first, as ``operation`` does). Where the run remembers
+    ``directory`` (so ``make_dirs`` made nothing) and ``operation`` finds it gone (``ENOENT``,
+    ``ENOTDIR``, ``ELOOP``), it is made again (``make_dirs_again``) and ``operation()`` runs once
+    more: the outcome is the one a ``make_dirs`` before the first attempt would give, its error
+    included, when another process removed the directory."""
+    made = state_dir_mod.recorded_made_dirs()
+    if made is None or os.fspath(directory) not in made:
+        return operation()
+    try:
+        return operation()
+    except OSError as error:
+        if error.errno not in _GONE_DIRECTORY_ERRNO:
+            raise
+    make_dirs_again(directory)
+    return operation()
 
 
 def _is_dir(name: str) -> bool:

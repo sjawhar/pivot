@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, NamedTuple, final
 
 import lmdb
 
-from pivot import exceptions, expansion, path_policy, read_warnings, registry, types
+from pivot import config, exceptions, expansion, path_policy, read_warnings, registry, types
 from pivot import state_dir as state_dir_mod
 from pivot.storage import artifact_lock, cache, lock, ownership, path_forms, workspace
 from pivot.storage import removal as removal_mod
@@ -453,13 +453,18 @@ class RemovalWrites:
 
     def remove_outputs(self, instance: str, removal: OrphanRemoval) -> None:
         """Remove the outputs of ``instance`` that ``removal`` names, in order
-        (``WorkspaceStore.remove_outputs``, which checks each again just before it removes it).
-        Foreseen: ``WorkspaceStore.remove_outputs_problem``, raised, each entry it deletes before
-        joining the view as it goes."""
+        (``WorkspaceStore.remove_outputs``, which checks each again just before it removes it),
+        then forget the directories the run remembers (``config.forget_made_dirs``), as the
+        removal may have taken one, whether it ended or failed part way. Foreseen:
+        ``WorkspaceStore.remove_outputs_problem``, raised, each entry it deletes before joining
+        the view as it goes."""
         if self._foreseen is None:
-            self._store.remove_outputs(
-                instance, removal.paths, removal.claims, state_dir=removal.state_dir
-            )
+            try:
+                self._store.remove_outputs(
+                    instance, removal.paths, removal.claims, state_dir=removal.state_dir
+                )
+            finally:
+                config.forget_made_dirs()
             return
         problem = self._store.remove_outputs_problem(
             instance,

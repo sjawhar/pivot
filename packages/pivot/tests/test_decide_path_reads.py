@@ -779,7 +779,7 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         },
         "_ordering_databases": {"(state_dir / 'state.lmdb').is_dir()": CONTROL_PATHS},
         "_read_text": {
-            "open(path, 'rb')": VIEW,
+            "inline_settle.read_bytes(path)": VIEW,
             "workspace.DISK in view is workspace.DISK": DISK_IDENTITY,
         },
         "find_orphaned_locks": {
@@ -825,7 +825,7 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
             "stage_files.restore_outputs_to_hashes(store, outs, output_hashes, state_db, listing_lock=listing_lock, restore=False, claims=claims, published=self.published, through=self.foresight.restores)": FORESIGHT_GIVEN
         },
         "settle_stage": {
-            "explain.UNTRACKED in _Settle(step=decision_inputs.Step(stage_name, store=store, state_dir=request.state_dir, project_root=request.project_root, force=request.force), writes=StepWrites(RunWrites(cache_dir=cache_dir, project_root=request.project_root, project_state_dir=state_dir_mod.locate_state_dir(request.project_root), run_id=request.run_id, stop=stop, on_lock_status=on_lock_status), cache.Published(store.cache_dir)), prepare=request.prepare, no_commit=request.no_commit, store=store, producers=producers, state_dbs=dbs, tracked=explain.UNTRACKED, rows=None if remote is None or store.cache_dir is None else _RemoteRows(remote, remote_unreachable, store.cache_dir, stop))": NOT_PREDICTED
+            "explain.UNTRACKED in _Settle(step=decision_inputs.Step(stage_name, store=store, state_dir=request.state_dir, project_root=request.project_root, force=request.force), writes=StepWrites(RunWrites(cache_dir=cache_dir, project_root=request.project_root, project_state_dir=state_dir_mod.locate_state_dir(request.project_root), run_id=request.run_id, stop=stop, on_lock_status=on_lock_status), cache.Published(store.cache_dir)), prepare=request.prepare, no_commit=request.no_commit, store=store, producers=producers, state_dbs=dbs, tracked=explain.UNTRACKED, rows=None if remote is None or store.cache_dir is None else _RemoteRows(remote, remote_unreachable, store.cache_dir, stop), inline=on_loop)": NOT_PREDICTED
         },
     },
     "expansion.py": {
@@ -1036,8 +1036,12 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         },
         "Foreseen._recorded_lstat": {"os.lstat(at)": VIEW},
         "_reached": {"os.path.realpath(directory)": VIEW},
+        "_resolution.<locals>.entry": {"os.lstat(candidate)": VIEW},
         "_resolution.<locals>.link": {"os.readlink(at)": VIEW},
-        "read_bytes": {"held.read_bytes()": CACHE_OBJECTS, "path.read_bytes()": PAST_VIEW},
+        "read_bytes": {
+            "held.read_bytes()": CACHE_OBJECTS,
+            "inline_settle.read_bytes(path)": PAST_VIEW,
+        },
         "resolution_entry": {"os.lstat(path)": VIEW},
         "resolution_searchable": {"state_dir_mod.effective_access(path, os.X_OK)": VIEW},
     },

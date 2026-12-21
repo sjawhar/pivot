@@ -892,17 +892,32 @@ quit does) stops its workers first, so no worker writes after its locks go.
 ### Concurrent settle tasks
 
 `Engine._start_ready_stages` reserves resources and starts one settle task per
-ready stage in the run's task group. Each task calls the synchronous settle on
-a coordinator thread, so one stage waiting for an artifact lock or a remote
-download does not block an independent stage. Stages settling in their turn
-plus running futures stay within the configured worker count.
+ready stage in the run's task group. Each task first settles its stage on the
+event loop's thread (`settle.settle_stage` with `inline`). At the first step that
+would wait or do work that grows with a file's size (an artifact lock not free,
+a remote read, a hash missing from the hash cache, a restore that copies or links
+files), that settle lets its locks go, having written no record, and raises
+`settle.MustWait`; the task then settles again from the start on a coordinator
+thread, so one stage waiting for an artifact lock or a remote download does not
+block an independent stage. The settle on the loop's thread is given no lock
+status callback, since that callback reaches the loop from a worker thread. A
+cancel requested meanwhile is taken once the loop runs again, before the stage
+can go to a worker. Two kinds of waiting are not detected there. User code a
+params model runs (pydantic validators, serializers, reads of secret keys) runs
+on the loop's thread and does not send the settle to a thread: a validator that
+blocks delays the loop, which changes no outcome. A stalled network or file
+system is not detected either: a stall stalls the run either way, workers
+included, and on the loop's thread it also delays the handling of results and
+cancels until the call returns. Stages settling in their turn plus running
+futures stay within the configured worker count.
 
 While every worker is busy, a pass also settles ready stages ahead of their
 start (`Engine._settle_ahead`): at most one for each running stage, whose
 resources must hold the waiting stage's own, so at most the worker count. Until
 it starts, a stage settled ahead is a ready stage to the scheduler, to its
 events and to the run's records: it holds no resource, shows no state change,
-and keeps none of the file hashes its settle read. A cached or failed result
+keeps none of the file hashes its settle read, and its start time, which its
+duration counts from, is taken when it starts. A cached or failed result
 needs no worker, so its stage starts and completes at once. A stage settled to
 run waits, holding its artifact locks, until the result of the running stage it
 follows has taken its path; it then takes that stage's worker and resources
@@ -945,7 +960,10 @@ on a task of its own, once its StateDB writes and the record of the lock it
 wrote are in place, since those order a stage's locks in two state
 directories. The read runs from the completion's first await, the emit of its
 state change, and the completion event waits for it where it is emitted, so the
-events and their order are unchanged.
+events and their order are unchanged. A failed read leaves the event without a
+summary; an error the read does not catch is raised where the completion awaits
+it, so the run ends with that error, as when the read ran on the completion's
+own path.
 
 The settle tells the engine each decision as soon as it makes it, and the run
 keeps the stage's latest decision until the stage completes. A stage that

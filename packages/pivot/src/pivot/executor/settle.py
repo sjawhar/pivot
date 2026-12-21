@@ -12,6 +12,7 @@ from pivot import (
     decision_inputs,
     exceptions,
     explain,
+    inline_settle,
     reads,
     run_history,
     skip,
@@ -21,6 +22,10 @@ from pivot import (
 )
 from pivot import state_dir as state_dir_mod
 from pivot.executor import worker
+
+# The engine's name for an inline settle's restart (``settle_stage``); the steps below the
+# settle raise it from the module they all import
+from pivot.inline_settle import MustWait as MustWait
 from pivot.remote import protocol, run_cache
 from pivot.storage import artifact_lock, cache, listing, lock, naming, ownership, stage_files, state
 from pivot.storage import store as store_mod
@@ -112,6 +117,7 @@ def settle_stage(  # noqa: PLR0913 - the run's shared state each settle reads be
     on_lock_status: artifact_lock.StatusCallback | None = None,
     read_dbs: decision_inputs.StateDBs | None = None,
     stop: threading.Event | None = None,
+    inline: bool = False,
 ) -> Settled:
     """Decide ``stage_name`` and do what the decision says, in the coordinator's process: no
     worker decides. Its sequence (``_Settle.settle``) is the one each prediction of the run takes
@@ -159,9 +165,26 @@ def settle_stage(  # noqa: PLR0913 - the run's shared state each settle reads be
     without it, the settle opens its own for its decisions. Once ``stop`` is set, a wait for an
     artifact lock, the naming lock or an output's restore lock, and a read of the remote's row,
     end with ``exceptions.RunStopped``.
+
+    With ``inline``, the settle runs on the event loop's thread, where nothing may wait. At the
+    first step that would wait or do work that grows with a file's size it lets every artifact
+    lock it holds go and raises ``MustWait``, naming that step, for the caller to settle the stage
+    again from the start on a worker thread, which decides as a settle there always decides: an
+    artifact lock or the fingerprinting lock that is not free on a first try, a recompute of the
+    fingerprint, a hash of bytes the file-hash cache lacks, a read of a lock or a listing that is
+    not a regular file, an ordering of a stage's locks in two state directories, a read of the
+    remote's row, a restore of outputs or of a row (which copies or links files and waits for
+    the naming and restore locks), a membership record that writes a state database, and any
+    error, whose failure the settle there meets and reports, its file hashes saved there
+    (``failed``). It writes no record before the last of these: what it may write first repeats
+    safely (the state directory, empty artifact lock files, an older lock's listings put in the
+    cache), and the one record it writes, a skip's membership in its lock, is replaced whole
+    (``cache.atomic_write_file``). It never calls ``on_lock_status``.
     """
     own_dbs = read_dbs is None
     dbs = decision_inputs.StateDBs() if read_dbs is None else read_dbs
+    on_loop = inline_settle.Inline() if inline else None
+    entered = None if on_loop is None else inline_settle.enter(on_loop)
     try:
         store = store_mod.store_from_spec(request.store_spec)
         one = _Settle(
@@ -192,6 +215,7 @@ def settle_stage(  # noqa: PLR0913 - the run's shared state each settle reads be
             rows=None
             if remote is None or store.cache_dir is None
             else _RemoteRows(remote, remote_unreachable, store.cache_dir, stop),
+            inline=on_loop,
         )
         try:
             return one.step.run(one.settle, one.failed)
@@ -199,6 +223,8 @@ def settle_stage(  # noqa: PLR0913 - the run's shared state each settle reads be
             one.save_read_hashes()
             raise
     finally:
+        if entered is not None:
+            inline_settle.leave(entered)
         if own_dbs:
             dbs.close()
         # An exception that leaves pivot's own I/O here, as a failed write of the lock, is kept in
@@ -578,6 +604,31 @@ def record_membership(
     state.record_instance_of(state_dir, stage_lock.stage_name, instance_of, reader=reader)
 
 
+def _membership_writes_database(
+    state_dir: pathlib.Path,
+    stage_name: str,
+    instance_of: str | None,
+    *,
+    reader: state.StateDB | None,
+) -> bool:
+    """Whether ``record_membership`` of ``instance_of`` writes a state database: a `nocommit:`
+    record of the stage in ``state_dir`` (read through ``reader``) or the project's other state
+    directory names another mapped stage, which ``state.record_instance_of`` rewrites under the
+    database's write lock."""
+    for directory in state_dir_mod.readable_state_dirs(state_dir):
+        if reader is not None and directory == state_dir:
+            record = reader.get_no_commit_record(stage_name)
+        else:
+            with state.open_readonly(directory, create=False) as state_db:
+                record = None if state_db is None else state_db.get_no_commit_record(stage_name)
+        if (
+            record is not None
+            and (record["instance_of"] if "instance_of" in record else None) != instance_of
+        ):
+            return True
+    return False
+
+
 class Opened(NamedTuple):
     """A stage's step once it is open (``open_step``)."""
 
@@ -729,6 +780,7 @@ class _RemoteRows(RowReads):
     def _fetch(
         self, stage: skip.DecisionStage, run_key: str
     ) -> tuple[run_cache.RowHit | run_cache.RowMiss, list[str]]:
+        inline_settle.refuse_wait("a read of the stage's run-cache row on {}", self._remote.url)
         storage = protocol.open_remote(self._remote.url)
         found, fetched = reads.run_async(
             lambda: run_cache.fetch_row(
@@ -775,6 +827,8 @@ class _Settle:
     selected: Collection[str] | None = None
     resolved: explain.ResolvedListingLookup | None = None
     rows: RowReads | None = None  # where the decision under WRITE reads the remote's rows
+    # The run's settle on the event loop's thread (``settle_stage`` with ``inline``), else None
+    inline: inline_settle.Inline | None = None
     opened: Opened | None = None
     decided: decision_inputs.Decided | None = None
     """The last decision and what it read."""
@@ -856,7 +910,17 @@ class _Settle:
     def failed(self, decision: skip.Decision, error: Exception) -> Settled:
         """The settle of a stage its step's error rule fails: the file hashes every decision read
         saved, as no result carries them (``save_read_hashes``), and its failure reported
-        (``report_failure``)."""
+        (``report_failure``). On the event loop's thread (``inline``), before the settle's first
+        record, the error (a refusal itself, or any other) ends the settle (``MustWait``)
+        instead: the settle that starts again on a worker thread meets it and fails the stage
+        there, where the save of the file hashes may wait for the database's write lock."""
+        if self.inline is not None and not self.inline.writing:
+            if isinstance(error, MustWait):
+                raise error
+            raise MustWait(
+                "an error, which the settle on a worker thread meets and reports: "
+                + decision.reason
+            ) from error
         self.save_read_hashes()
         report_failure(self.step.name, decision, error)
         return self._settled(decision, decision_inputs.failed_result(decision))
@@ -924,8 +988,15 @@ class _Settle:
                     DeferredWrites(file_hash_entries=decided.file_hash_entries),
                 )
             case "restore":
+                inline_settle.refuse_wait(
+                    "a restore of the stage's outputs from the cache, which copies or links files"
+                )
                 return self._restore(decided, state_db)
             case "run_cache":
+                inline_settle.refuse_wait(
+                    "a restore of the outputs of the stage's run-cache row, which copies or links "
+                    + "files"
+                )
                 return self._restore_row(decided, state_db)
             case "run" | "waits":
                 raise AssertionError(f"a {decision.outcome} decision has nothing to apply")
@@ -1050,16 +1121,29 @@ class _Settle:
         self, decided: decision_inputs.Decided, state_db: state.StateDB | None
     ) -> None:
         """Record the membership the pipeline gives the stage in its lock and records
-        (``StepWrites.record_membership``), unless the run commits nothing."""
+        (``StepWrites.record_membership``), unless the run commits nothing. On the event loop's
+        thread (``inline``) this is the settle's one record, so every refusal comes first: one a
+        step's caller caught (``inline_settle.Inline.check``), and a rewrite of a `nocommit:`
+        record, which waits for its database's write lock (``_membership_writes_database``),
+        before the lock is written."""
         assert decided.lock_data is not None, "a skip or a restore has a lock"
-        if not self.no_commit:
-            self.writes.record_membership(
-                decided.stage_lock,
-                decided.lock_data,
-                self.state_dir,
-                self.stage.instance_of,
-                reader=state_db,
-            )
+        if self.no_commit:
+            return
+        stage_name = decided.stage_lock.stage_name
+        if self.inline is not None and "@" in stage_name:
+            self.inline.check()
+            if _membership_writes_database(
+                self.state_dir, stage_name, self.stage.instance_of, reader=state_db
+            ):
+                self.inline.refuse(f"a record of the membership of {stage_name} in a database")
+            self.inline.writing = True
+        self.writes.record_membership(
+            decided.stage_lock,
+            decided.lock_data,
+            self.state_dir,
+            self.stage.instance_of,
+            reader=state_db,
+        )
 
     def _result(
         self,
@@ -1095,7 +1179,10 @@ class _Settle:
         decided: decision_inputs.Decided | None = None,
     ) -> Settled:
         """What the settle did; ``decided``, the decision a cached ``result`` applied, gives the
-        stage's decided result to the stages that read its outputs."""
+        stage's decided result to the stages that read its outputs. On the event loop's thread, a
+        refusal a step's caller caught refuses again here (``inline_settle.Inline.check``)."""
+        if self.inline is not None:
+            self.inline.check()
         rows = self.rows
         return Settled(
             decision=decision,

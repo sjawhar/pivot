@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, NewType, TypedDict, overl
 import lmdb
 import xxhash
 
-from pivot import config, exceptions, gc_guard, ignore, metrics, read_warnings
+from pivot import config, exceptions, gc_guard, ignore, inline_settle, metrics, read_warnings
 from pivot import state_dir as state_dir_mod
 from pivot.config import CheckoutMode as CheckoutMode
 from pivot.storage import artifact_lock, listing, mounts, regular_file, removal, restore_record
@@ -115,13 +115,18 @@ def restore_lock(
 
     No lock is taken when state_dir is None. The lock file is never deleted. Unlinking it
     would let a new restorer lock a fresh file while a waiter still holds the old one. Once
-    ``stop`` is set, a wait for the lock ends with ``exceptions.RunStopped``.
+    ``stop`` is set, a wait for the lock ends with ``exceptions.RunStopped``. An open that finds
+    the lock directory gone, which another process removed after this run made it, makes it again
+    and opens once more (``config.again_in_made_dir``).
     """
     if state_dir is None:
         yield None
         return
     token = _restore_target_token(path)
-    lock_fd = os.open(_get_lock_path(path, state_dir, token=token), os.O_CREAT | os.O_RDWR, 0o644)
+    lock_path = _get_lock_path(path, state_dir, token=token)
+    lock_fd = config.again_in_made_dir(
+        lock_path.parent, functools.partial(os.open, lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+    )
     try:
         take_flock(lock_fd, fcntl.LOCK_EX, stop, f"the restore lock of {path}")
         yield token
@@ -159,6 +164,10 @@ def atomic_write_file(
     A caller holding a restore lock can supply its target-tagged staging path so a
     later restore of the same target cleans up a process killed before replacement.
 
+    A create of the temporary file that finds ``dest``'s directory gone, which another process
+    removed after this run made it, makes the directory again and creates the file once more
+    (``config.again_in_made_dir``); a removal after the create fails the write.
+
     Args:
         dest: Target file path.
         write_fn: Function that receives the file descriptor and writes content.
@@ -172,14 +181,20 @@ def atomic_write_file(
         The written file's stat, taken before it replaced ``dest`` (the same inode), so a
         write after the replacement does not match it.
     """
-    config.make_dirs(dest.parent)
+    directory = dest.parent
+    config.make_dirs(directory)
     if staging_path is None:
-        fd, tmp_path = tempfile.mkstemp(dir=dest.parent, suffix=".tmp")
+        fd, tmp_path = config.again_in_made_dir(
+            directory, functools.partial(tempfile.mkstemp, dir=directory, suffix=".tmp")
+        )
         tmp = pathlib.Path(tmp_path)
     else:
         tmp = staging_path
         removal.clear_path(tmp)
-        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        fd = config.again_in_made_dir(
+            directory,
+            functools.partial(os.open, tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600),
+        )
     fd_closed = False
     try:
         write_fn(fd)
@@ -202,7 +217,10 @@ def atomic_write_file(
 
 def _hash_contents(path: str | os.PathLike[str], size: int) -> str:
     """Return the xxhash64 hex digest of the file at ``path``, whose size is ``size``, read
-    through ``regular_file.open_regular_file``."""
+    through ``regular_file.open_regular_file``: the bytes of a file the file-hash cache lacks,
+    which a settle on the event loop's thread reads on a worker thread instead
+    (``inline_settle.refuse_wait``)."""
+    inline_settle.refuse_wait("a hash of {}, which the file-hash cache lacks", path)
     with open(regular_file.open_regular_file(path), "rb", buffering=0) as f:
         if size >= MMAP_THRESHOLD:
             try:
@@ -1544,10 +1562,12 @@ def _sweep_lock_free(lock_path: pathlib.Path) -> bool:
 
 
 @contextlib.contextmanager
-def _staging_in(prefix_dir: pathlib.Path) -> Generator[None]:
+def _staging_in(prefix_dir: pathlib.Path, *, made: bool = False) -> Generator[None]:
     """Hold prefix_dir's lock shared, so this process's temporary entries there survive the
     sweep, after sweeping when no other process holds the lock and the last sweep is older than
-    ``_CACHE_SWEEP_INTERVAL``.
+    ``_CACHE_SWEEP_INTERVAL``. With ``made``, the caller made ``prefix_dir`` (``config.make_dirs``)
+    just before: an open of the lock that finds it gone, which another process removed after this
+    run made it, makes it again and opens once more (``config.again_in_made_dir``).
 
     The exclusive lock is only tried, never waited for; a lock the filesystem refuses (NFS on a
     read-only file, or a filesystem that refuses flock() outright) only skips the sweep. Where
@@ -1557,7 +1577,12 @@ def _staging_in(prefix_dir: pathlib.Path) -> Generator[None]:
     The kernel drops a killed process's lock with its file descriptors. Converting the exclusive
     lock to shared may release it first; this process has made no temporary entry yet.
     """
-    fd = _open_cache_lock(prefix_dir / _PREFIX_LOCK)
+    lock_path = prefix_dir / _PREFIX_LOCK
+    fd = (
+        config.again_in_made_dir(prefix_dir, functools.partial(_open_cache_lock, lock_path))
+        if made
+        else _open_cache_lock(lock_path)
+    )
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1582,9 +1607,11 @@ def _staging_in(prefix_dir: pathlib.Path) -> Generator[None]:
 def staged_cache_file(cache_path: pathlib.Path) -> Generator[pathlib.Path]:
     """An empty temporary file beside cache object ``cache_path`` to publish it from
     (``publish_cache_object``), removed on exit. A killed process's is swept (``_staging_in``).
+    Its prefix directory is made first, and made again where another process removed it after
+    this run made it (``_staging_in``'s ``made``).
     """
     config.make_dirs(cache_path.parent)
-    with _staging_in(cache_path.parent):
+    with _staging_in(cache_path.parent, made=True):
         fd, name = tempfile.mkstemp(prefix=_CACHE_TEMP_PREFIX, dir=cache_path.parent)
         os.close(fd)
         staged = pathlib.Path(name)
@@ -3039,7 +3066,8 @@ def _publish_tree(
     directory that holds anything, so a tree another writer published first is kept and this
     build dropped; an empty output's tree, which holds nothing, can replace another writer's,
     which is the same empty tree. A later publish into the same prefix directory removes the
-    build a killed publisher left (``_staging_in``).
+    build a killed publisher left (``_staging_in``), which makes that directory again where
+    another process removed it after this run made it.
 
     The tree is marked only once it is checked to hold what ``members`` records: a sweep on
     another host whose flock is not coherent with this host's can remove files from the build
@@ -3048,7 +3076,7 @@ def _publish_tree(
     """
     _refuse_unstored_special_files(path)
     config.make_dirs(cache_dir_path.parent)
-    with _staging_in(cache_dir_path.parent):
+    with _staging_in(cache_dir_path.parent, made=True):
         staged = pathlib.Path(
             tempfile.mkdtemp(prefix=_CACHE_TEMP_PREFIX, dir=cache_dir_path.parent)
         )

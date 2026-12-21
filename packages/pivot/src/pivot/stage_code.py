@@ -10,7 +10,16 @@ import inspect
 import pathlib
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from pivot import code_files, exceptions, fingerprint, loaded_source, registry, skip, types
+from pivot import (
+    code_files,
+    exceptions,
+    fingerprint,
+    inline_settle,
+    loaded_source,
+    registry,
+    skip,
+    types,
+)
 from pivot import state_dir as state_dir_mod
 from pivot.storage import lock
 
@@ -292,7 +301,9 @@ def prepare_held(  # noqa: PLR0913 - the lock and the stop flag beside the stage
     through its view and its model of the cache its downloads leave, the others' through the
     disk (``foresee`` is None). With ``stop``, the run's, a wait for the lock ends with
     ``exceptions.RunStopped`` once it is set, as a settle's waits for an artifact lock and the
-    naming lock end; a free lock is taken while it is set."""
+    naming lock end; a free lock is taken while it is set. A settle on the event loop's thread
+    takes only a free lock, and starts again on a worker thread where another holds it
+    (``inline_settle.refuse_wait``)."""
     held = functools.partial(
         prepare,
         pipeline,
@@ -303,14 +314,18 @@ def prepare_held(  # noqa: PLR0913 - the lock and the stop flag beside the stage
     )
     if fingerprinting is None:
         return held()
-    if stop is None:
-        fingerprinting.acquire()
-    else:
-        while not fingerprinting.acquire(timeout=_FINGERPRINTING_POLL_SECONDS):
-            if stop.is_set():
-                raise exceptions.RunStopped(
-                    f"stopped while waiting to fingerprint stage {info['name']}"
-                )
+    if not fingerprinting.acquire(blocking=False):
+        inline_settle.refuse_wait(
+            f"the fingerprinting lock, which another stage holds, to fingerprint {info['name']}"
+        )
+        if stop is None:
+            fingerprinting.acquire()
+        else:
+            while not fingerprinting.acquire(timeout=_FINGERPRINTING_POLL_SECONDS):
+                if stop.is_set():
+                    raise exceptions.RunStopped(
+                        f"stopped while waiting to fingerprint stage {info['name']}"
+                    )
     try:
         return held()
     finally:

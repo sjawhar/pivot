@@ -147,6 +147,11 @@ class StateDirInvocation(typing.TypedDict):
     # Per project root, the refusal of a run before any stage on its state directory, or None
     # (``start_refusal``), decided once per record and forgotten with the resolutions.
     refusals: dict[pathlib.Path, exceptions.StateDirTargetError | OSError | None]
+    # The directories ``config.make_dirs`` made or found during this record's run, by
+    # ``os.fspath``, which it makes no more; None until a run starts here
+    # (``config.forget_made_dirs``), so a worker's stage and a command that runs no stage remember
+    # none.
+    made_dirs: set[str] | None
 
 
 # Set by the CLI callback for one CLI invocation, by a worker for one stage, and by a library
@@ -170,6 +175,21 @@ def recorded_cache_roots() -> dict[pathlib.Path, tuple[pathlib.Path | None, bool
     """This record's cache roots, kept by ``config.make_dirs``, or None outside a record."""
     invocation = _invocation.get()
     return None if invocation is None else invocation["cache_roots"]
+
+
+def recorded_made_dirs() -> set[str] | None:
+    """This record's remembered directories (``config.make_dirs``), or None where none are
+    remembered: outside a record, or in one where no run started."""
+    invocation = _invocation.get()
+    return None if invocation is None else invocation["made_dirs"]
+
+
+def remember_made_dirs() -> None:
+    """Remember directories in this record afresh, none yet (``config.forget_made_dirs``);
+    outside a record, nothing."""
+    invocation = _invocation.get()
+    if invocation is not None:
+        invocation["made_dirs"] = set[str]()
 
 
 def first_unreachable_cache_report(cache_id: str) -> bool:
@@ -938,6 +958,7 @@ def begin_invocation(
             unreachable_caches=set[str](),
             cache_roots=dict[pathlib.Path, tuple[pathlib.Path | None, bool]](),
             refusals=dict[pathlib.Path, exceptions.StateDirTargetError | OSError | None](),
+            made_dirs=None,
         )
     )
 

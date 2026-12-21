@@ -277,6 +277,8 @@ class _OutputSummaryRead:
 
     done: anyio.Event = field(default_factory=anyio.Event)
     summary: list[OutputChangeSummary] | None = None
+    # What the read raised and does not catch, which the completion raises
+    error: BaseException | None = None
 
 
 @dataclass(slots=True)
@@ -2433,8 +2435,10 @@ class Engine:
         # pipeline's own until a producer is current. The start removes every instance
         # (``start.plan``), so it waits for a thread reading the registry
         await self._wait_for_registry_readers()
-        # Locks an earlier run in this record wrote are ordered by the run records again
+        # Locks an earlier run in this record wrote are ordered by the run records again, and
+        # the directories it made or confirmed are checked again (``config.make_dirs``)
         lock.clear_locks_written()
+        config.forget_made_dirs()
         self._expansion_keys.clear()
         self._expansion_failures.clear()
 
@@ -2758,6 +2762,7 @@ class Engine:
                     await run_push.finished.wait()
             finally:
                 lock.clear_locks_written()
+                config.forget_made_dirs()
 
         # A one-shot command reports a refused start of the pool once, as its Error, with no
         # stage line, once every settle has ended (``_meet_pool_refusal``).
@@ -3031,7 +3036,7 @@ class Engine:
             self._pool_refusal is not None and self._exit_on_completion
         ):
             return 0
-        started = await self._start_followers()
+        started = await self._start_followers(scope)
         pipeline = self._require_pipeline()
         for stage_name in self._scheduler.ready_in_order():
             if self._cancel_event.is_set() or self._scheduler.stop_starting_new:
@@ -3157,10 +3162,9 @@ class Engine:
         request = self._settle_request(stage_name, pipeline, scope)
         ahead = _Ahead(after=leader)
         self._ahead[stage_name] = ahead
-        scope.start_times[stage_name] = time.perf_counter()
         scope.tasks.start_soon(self._settle_and_dispatch, stage_name, request, scope, ahead)
 
-    async def _start_followers(self) -> int:
+    async def _start_followers(self, scope: _RunScope) -> int:
         """Start each stage settled ahead whose leader's result has taken its path, in the order
         those settles started, unless the run starts no more stages; returns how many."""
         started = 0
@@ -3169,19 +3173,21 @@ class Engine:
                 continue
             if self._cancel_event.is_set() or self._scheduler.stop_starting_new:
                 break
-            await self._start_ahead_stage(stage_name, ahead)
+            await self._start_ahead_stage(stage_name, ahead, scope)
             started += 1
         return started
 
-    async def _start_ahead_stage(self, stage_name: str, ahead: _Ahead) -> None:
+    async def _start_ahead_stage(self, stage_name: str, ahead: _Ahead, scope: _RunScope) -> None:
         """Start ``stage_name``, settled ahead, as the start pass starts a ready stage: its
-        resources reserved and the stage counted as settling before the first await, then
-        announced PREPARING, and WAITING_ON_LOCK where its settle still waits for an artifact
-        lock. Its settle task then does what the settle decided."""
+        resources reserved, the stage counted as settling and its start time taken before the
+        first await, so its duration leaves out the wait for a worker, then announced PREPARING,
+        and WAITING_ON_LOCK where its settle still waits for an artifact lock. Its settle task
+        then does what the settle decided."""
         ahead.started = True
         ahead.after = None
         self._scheduler.acquire_resources(stage_name)
         self._settling.add(stage_name)
+        scope.start_times[stage_name] = time.perf_counter()
         await self._set_stage_state(stage_name, StageExecutionState.PREPARING)
         if ahead.waited and not ahead.returned:
             await self._set_stage_state(stage_name, StageExecutionState.WAITING_ON_LOCK)
@@ -3200,7 +3206,7 @@ class Engine:
         ahead.returned = True
         if not ahead.started and not ahead.dropped:
             if settled is None or settled.result is not None:
-                await self._start_ahead_stage(stage_name, ahead)
+                await self._start_ahead_stage(stage_name, ahead, scope)
             elif self._cancel_event.is_set() or self._scheduler.stop_starting_new:
                 ahead.dropped = True
                 if scope.on_error == OnError.FAIL:
@@ -3257,6 +3263,30 @@ class Engine:
             return
         await self._set_stage_state(stage_name, StageExecutionState.WAITING_ON_LOCK)
 
+    def _settle_inline(
+        self, stage_name: str, request: settle.SettleRequest, scope: _RunScope
+    ) -> settle.Settled | None:
+        """``stage_name``'s settle on the event loop's thread (``settle.settle_stage`` with
+        ``inline``), or None where a step of it would wait or do work that grows with a file's
+        size (``settle.MustWait``): it then let its artifact locks go having written no record,
+        and the caller settles again from the start on a worker thread. It is given no status
+        callback: the lock waiter calls back into the loop from a worker thread
+        (``_lock_waiter``), which fails on the loop's own thread."""
+        try:
+            return settle.settle_stage(
+                stage_name,
+                request,
+                scope.cache_dir,
+                remote=self._run_remote_run_cache,
+                remote_unreachable=self._remote_unreachable,
+                producers=scope.decided_results(),
+                read_dbs=scope.state_dbs,
+                stop=self._settle_stop,
+                inline=True,
+            )
+        except settle.MustWait:
+            return None
+
     async def _settle_and_dispatch(
         self,
         stage_name: str,
@@ -3264,10 +3294,12 @@ class Engine:
         scope: _RunScope,
         ahead: _Ahead | None = None,
     ) -> None:
-        """Settle one ready stage in the coordinator (``settle.settle_stage``, on a worker
-        thread) and do what it settled: a cached or failed result takes the path a worker's
-        result takes (``_complete_stage``), and a stage that must run goes to a worker with its
-        artifact locks held (``_dispatch``). A stage that finished meanwhile keeps its result.
+        """Settle one ready stage in the coordinator, on the event loop's thread where it waits
+        for nothing (``_settle_inline``), else from the start on a worker thread
+        (``settle.settle_stage``), and do what it settled: a cached or failed result takes the
+        path a worker's result takes (``_complete_stage``), and a stage that must run goes to a
+        worker with its artifact locks held (``_dispatch``). A stage that finished meanwhile
+        keeps its result.
 
         An error of this task before a worker took the stage fails its stage alone, with the
         error's text as its reason, and no sibling is cancelled. Once a worker took it (the run's
@@ -3277,10 +3309,10 @@ class Engine:
         (``exceptions.RunStopped``) is no error: its stage ends cancelled, with no decision.
         Whatever happens, a handle no worker took is let go, the stage stops counting as
         settling, and the main loop's wait is woken (``_notify_progress``); unless the task ends
-        the run, the next ready stages are started. The settle runs on one of the run's own
-        threads (``_RunScope.settle_limiter``). A stage the settle caches records its decided
-        result for the stages that read its outputs (``_RunScope.decided_results``), which each
-        settle takes its dependency hashes from.
+        the run, the next ready stages are started. A settle on a worker thread runs on one of the
+        run's own threads (``_RunScope.settle_limiter``). A stage the settle caches records its
+        decided result for the stages that read its outputs (``_RunScope.decided_results``), which
+        each settle takes its dependency hashes from.
 
         With ``ahead``, the stage settles ahead of its start (``_settle_ahead``): what its settle
         decided waits for that start (``_take_turn``). A stage the run drops before it starts ends
@@ -3290,21 +3322,23 @@ class Engine:
         settled: settle.Settled | None = None
         try:
             try:
-                settled = await anyio.to_thread.run_sync(
-                    functools.partial(
-                        settle.settle_stage,
-                        stage_name,
-                        request,
-                        scope.cache_dir,
-                        remote=self._run_remote_run_cache,
-                        remote_unreachable=self._remote_unreachable,
-                        producers=scope.decided_results(),
-                        on_lock_status=self._lock_waiter(stage_name, ahead),
-                        read_dbs=scope.state_dbs,
-                        stop=self._settle_stop,
-                    ),
-                    limiter=scope.settle_limiter,
-                )
+                settled = self._settle_inline(stage_name, request, scope)
+                if settled is None:
+                    settled = await anyio.to_thread.run_sync(
+                        functools.partial(
+                            settle.settle_stage,
+                            stage_name,
+                            request,
+                            scope.cache_dir,
+                            remote=self._run_remote_run_cache,
+                            remote_unreachable=self._remote_unreachable,
+                            producers=scope.decided_results(),
+                            on_lock_status=self._lock_waiter(stage_name, ahead),
+                            read_dbs=scope.state_dbs,
+                            stop=self._settle_stop,
+                        ),
+                        limiter=scope.settle_limiter,
+                    )
                 # Its settle's read of the remote happened, and a remote found unreachable is not
                 # read again in this run, whether or not a stage settled ahead starts
                 self._report_remote_read(settled)
@@ -4017,9 +4051,14 @@ class Engine:
         self, stage_name: str, state_dir: pathlib.Path, read: _OutputSummaryRead
     ) -> None:
         """Read ``stage_name``'s output summary into ``read`` (``_compute_output_summary``), and
-        set ``read.done`` however the read ends."""
+        set ``read.done`` however the read ends. An error the read does not catch is kept for
+        the completion to raise where it awaits the summary, as when the read ran on its path."""
         try:
             read.summary = await self._compute_output_summary(stage_name, state_dir)
+        except anyio.get_cancelled_exc_class():
+            raise
+        except BaseException as error:  # noqa: BLE001 - the completion raises it (_handle_stage_completion)
+            read.error = error
         finally:
             read.done.set()
 
@@ -4051,6 +4090,8 @@ class Engine:
         output_summary: list[OutputChangeSummary] | None = None
         if output_read is not None:
             await output_read.done.wait()
+            if output_read.error is not None:
+                raise output_read.error
             output_summary = output_read.summary
 
         # Emit StageCompleted event

@@ -13,7 +13,7 @@ import stat
 import time
 from typing import TYPE_CHECKING, ClassVar, NamedTuple, final
 
-from pivot import config, path_walk
+from pivot import config, inline_settle, path_walk
 from pivot import state_dir as state_dir_mod
 from pivot.storage import path_forms, restore_record
 
@@ -775,12 +775,13 @@ def read_bytes(
     ``cache.Published.file_bytes``; None reads the cache's own object it checks out,
     ``RestoredAt.cache_object``); none where those writes remove what the read reaches; else the
     disk's own. Raises the ``OSError`` the read meets: ``IsADirectoryError`` where a restore
-    leaves a directory, ``FileNotFoundError`` where nothing stands."""
+    leaves a directory, ``FileNotFoundError`` where nothing stands. A settle on the event loop's
+    thread refuses a disk read of what is not a regular file (``inline_settle.read_bytes``)."""
     restored = view.restored(path)
     if restored is None:
         if view.removed(path):
             raise state_dir_mod.os_error(errno.ENOENT, path)
-        return path.read_bytes()
+        return inline_settle.read_bytes(path)
     record = restored.opened_file(path)
     if record is not None and published is not None:
         return published.file_bytes(record["hash"])
@@ -885,6 +886,14 @@ def _resolution(
     """The shared realpath walk, with the view's component and permission projections."""
 
     def entry(candidate: str) -> tuple[int | None, bool, bool]:
+        if entries is None and restores is None:
+            # The disk, as `resolution_entry` reads it: each component the walk gives is an
+            # absolute path with no empty, `.` or `..` part and no trailing slash, so it names
+            # the entry a path object made of it names, and needs none
+            try:
+                return os.lstat(candidate).st_mode, False, False
+            except FileNotFoundError:
+                return None, False, False
         return resolution_entry(pathlib.Path(candidate), entries, restores)
 
     def link(candidate: str) -> str:

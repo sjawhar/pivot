@@ -22,6 +22,7 @@ _BELOW = frozenset(
         "pivot.gc_guard",
         "pivot.git",
         "pivot.ignore",
+        "pivot.inline_settle",
         "pivot.loaders",
         "pivot.metrics",
         "pivot.path_policy",

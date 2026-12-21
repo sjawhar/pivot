@@ -15,6 +15,7 @@ import datetime
 import enum
 import errno
 import fcntl
+import functools
 import hashlib
 import json
 import logging
@@ -1281,9 +1282,9 @@ def _enter_unit(
     opening = ts_path
     try:
         writes.make_cache_dir(cache_dir)
-        writes.open_lock(ts_path)
+        writes.open_lock(ts_path, made_in=cache_dir)
         opening = nm_path
-        writes.open_lock(nm_path)
+        writes.open_lock(nm_path, made_in=cache_dir)
     except OSError as e:
         writes.release()
         if e.errno != errno.EROFS:
@@ -1481,10 +1482,14 @@ class _RegistrationWrites:
         elif (error := state_dir_mod.made_dirs_problem(cache_dir, workspace.DISK)) is not None:
             raise error
 
-    def open_lock(self, path: pathlib.Path) -> None:
-        """Open a naming lock file (``cache.open_cache_lock``)."""
+    def open_lock(self, path: pathlib.Path, *, made_in: pathlib.Path) -> None:
+        """Open a naming lock file (``cache.open_cache_lock``). An open that finds the cache
+        directory ``made_in`` (``make_cache_dir``) gone, which another process removed after this
+        run made it, makes it again and opens once more (``config.again_in_made_dir``)."""
         if self.made:
-            self._locks[path] = cache.open_cache_lock(path)
+            self._locks[path] = config.again_in_made_dir(
+                made_in, functools.partial(cache.open_cache_lock, path)
+            )
         elif state_dir_mod.on_read_only(workspace.DISK, path.parent):
             raise state_dir_mod.os_error(errno.EROFS, path)
         elif (error := _opened_problem(path, follow=True, needs=os.R_OK)) is not None:

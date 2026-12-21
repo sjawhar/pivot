@@ -13,7 +13,8 @@ from typing import TYPE_CHECKING
 import pytest
 
 from conftest import isolated_pivot_dir
-from pivot import cli, discovery, exceptions, orphans, status, types
+from pivot import cli, config, discovery, exceptions, orphans, status, types
+from pivot import state_dir as state_dir_mod
 from pivot.executor import settle
 from pivot.storage import artifact_lock, cache, lock, ownership, state, workspace
 from pivot.storage import store as store_mod
@@ -263,6 +264,32 @@ def test_an_orphan_goes_with_its_outputs_and_files(
         assert _warnings(caplog) == []
         assert (output / "entry.yaml").is_file()
         assert map_removal_project.instance_files(root, "p/pack@x") != []
+
+
+def test_a_directory_the_run_made_in_an_orphan_it_removes_is_made_again_for_a_write(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """The run made a directory inside p/pack@x's output (``config.make_dirs``), which it then
+    makes no more; its removal of p/pack@x takes that directory, so it forgets what it made
+    (``config.forget_made_dirs``), and a write there afterwards finds the directory made again,
+    as before the run remembered any."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        pipeline = _committed(runner, root)
+        inside = root / "data" / "p" / "pack@x" / "sub"
+        token = state_dir_mod.begin_invocation(report=False)
+        try:
+            config.forget_made_dirs()
+            config.make_dirs(inside)
+            removal = _removal(root, pipeline, _made(pipeline))
+            removed = not inside.parent.exists()
+            config.make_dirs(inside)
+            (inside / "written.yaml").write_text("value: 2\n")
+        finally:
+            state_dir_mod.end_invocation(token)
+
+        assert removal is not None, "the run removes p/pack@x"
+        assert removed, "the removal takes the output that held the directory"
+        assert (inside / "written.yaml").read_text() == "value: 2\n"
 
 
 def test_a_key_the_producers_listing_holds_now_is_kept(
