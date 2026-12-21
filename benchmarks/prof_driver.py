@@ -103,6 +103,37 @@ def main():
             return real_hold(memo, read, answer, reads, foresee)
 
         fp._facts_hold = diag
+    dups = {"calls": 0, "repeat": 0, "wall_all": 0.0, "wall_repeat": 0.0, "cpu_all": 0.0, "cpu_repeat": 0.0, "by_kind": {}}
+    real_ask = getattr(fp, "_ask", None)
+    if real_ask is not None and run_writes is not None:
+        seen = set()
+        guard = threading.Lock()
+
+        def ask(read, foresee, observe=None):
+            if read[0] in ("worker", "user"):
+                return real_ask(read, foresee, observe)
+            key = (run_writes.disk_writes(), read, id(foresee))
+            wall, cpu = time.perf_counter(), time.thread_time()
+            try:
+                return real_ask(read, foresee, observe)
+            finally:
+                dw, dc = time.perf_counter() - wall, time.thread_time() - cpu
+                with guard:
+                    dups["calls"] += 1
+                    dups["wall_all"] += dw
+                    dups["cpu_all"] += dc
+                    kind = dups["by_kind"].setdefault(read[0], [0, 0, 0.0])
+                    kind[0] += 1
+                    if key in seen:
+                        dups["repeat"] += 1
+                        dups["wall_repeat"] += dw
+                        dups["cpu_repeat"] += dc
+                        kind[1] += 1
+                        kind[2] += dc
+                    else:
+                        seen.add(key)
+
+        fp._ask = ask
     from pivot import cli
 
     profile = cProfile.Profile()
@@ -131,6 +162,7 @@ def main():
                     "threads": threads,
                     "note": note,
                     "facts_hold": reasons,
+                    "ask_dups": dups,
                 },
                 f,
             )
