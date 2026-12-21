@@ -16,7 +16,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, TypedDict, final
 
 import pivot.types as types
-from pivot import config, exceptions, inline_settle
+from pivot import config, exceptions
 from pivot import state_dir as state_dir_mod
 from pivot.storage import workspace
 
@@ -324,17 +324,15 @@ class LocalFlockLockService:
         is taken, so a lock file that cannot be opened ends the acquisition before it waits for
         another key's lock; an open that finds the directory gone, which another process removed
         after this run made it, makes it again and opens once more (``config.again_in_made_dir``).
-        Any exception there closes what was opened; an ``OSError`` is raised as ``_opens_problem``
-        names it, the error the run's predictions foresee (``acquire_problem``), else as it is; the
-        lock directory and the lock files opened before it stay, empty, for later runs. Requests
-        are normalized to the strongest mode per key (WRITE > READ) and acquired in sorted key
-        order to avoid deadlocks. A lock the filesystem refuses raises ``flock()``'s own error
-        once every lock taken before it is let go; the predictions foresee it for each lock, in
-        the same order (``flock_refused``). A wait for a lock that is not free ends with
-        ``exceptions.RunStopped`` once ``stop`` is set, every lock taken let go. A settle on the
-        event loop's thread waits for none: a lock that is not free on its first try lets every
-        lock taken go and ends that settle (``inline_settle.refuse_wait``), before ``on_status``
-        hears of it.
+        Any exception there closes what was opened; an ``OSError`` is raised
+        as ``_opens_problem`` names it, the error the run's predictions foresee
+        (``acquire_problem``), else as it is; the lock directory and the lock files opened before
+        it stay, empty, for later runs. Requests are normalized to the strongest mode per key
+        (WRITE > READ) and acquired in sorted key order to avoid deadlocks. A lock the filesystem
+        refuses raises ``flock()``'s own error once every lock taken before it is let go; the
+        predictions foresee it for each lock, in the same order (``flock_refused``). A wait for a
+        lock that is not free ends with ``exceptions.RunStopped`` once ``stop`` is set, every lock
+        taken let go.
         """
         key_to_mode = dict[str, LockMode]()
         for req in requests:
@@ -398,7 +396,6 @@ class LocalFlockLockService:
                 fcntl.flock(fd, op | fcntl.LOCK_NB)
                 return
             except BlockingIOError:
-                inline_settle.refuse_wait(f"the artifact lock of {key}, which another holder keeps")
                 elapsed = time.monotonic() - start
                 if on_status is not None:
                     on_status(key, mode, elapsed)

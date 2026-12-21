@@ -30,7 +30,6 @@ from pivot import (
     exceptions,
     fingerprint,
     gc_guard,
-    inline_settle,
     loaded_source,
     project,
     stage_def,
@@ -707,9 +706,6 @@ def refresh_fingerprint(
     ``StageRegistry.ensure_fingerprint`` and for the run's own disk view once a code file moved
     or changed since the session cached it (``stage_code._fingerprint``). Never called for a
     prediction's view."""
-    # The walk, a distributions scan, a thread for a deep walk and a confirming interpreter: before
-    # any of them changes a memo, so the settle a worker thread starts again finds none changed
-    inline_settle.refuse_wait(f"a recompute of the fingerprint of stage {info['name']}")
     # Read before: a write made while the check's interpreter runs ends the fingerprint's reuse.
     writes = run_writes.disk_writes()
     with loaded_source.confirmations() as confirmed:

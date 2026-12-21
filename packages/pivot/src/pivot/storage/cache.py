@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, NewType, TypedDict, overl
 import lmdb
 import xxhash
 
-from pivot import config, exceptions, gc_guard, ignore, inline_settle, metrics, read_warnings
+from pivot import config, exceptions, gc_guard, ignore, metrics, read_warnings
 from pivot import state_dir as state_dir_mod
 from pivot.config import CheckoutMode as CheckoutMode
 from pivot.storage import artifact_lock, listing, mounts, regular_file, removal, restore_record
@@ -217,10 +217,7 @@ def atomic_write_file(
 
 def _hash_contents(path: str | os.PathLike[str], size: int) -> str:
     """Return the xxhash64 hex digest of the file at ``path``, whose size is ``size``, read
-    through ``regular_file.open_regular_file``: the bytes of a file the file-hash cache lacks,
-    which a settle on the event loop's thread reads on a worker thread instead
-    (``inline_settle.refuse_wait``)."""
-    inline_settle.refuse_wait("a hash of {}, which the file-hash cache lacks", path)
+    through ``regular_file.open_regular_file``."""
     with open(regular_file.open_regular_file(path), "rb", buffering=0) as f:
         if size >= MMAP_THRESHOLD:
             try:
