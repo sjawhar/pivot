@@ -11,10 +11,11 @@ import stat
 import sys
 import tempfile
 import zipimport
-from typing import TYPE_CHECKING, NamedTuple, cast
+from typing import TYPE_CHECKING, NamedTuple, cast, override
 
 from pivot import (
     config,
+    depth_bound,
     import_origin,
     path_walk,
     restored_archive,
@@ -33,11 +34,15 @@ if TYPE_CHECKING:
 
 class ViewBackend:
     """Component facts and bytes from the parent's view, for the shared Overlay algorithm
-    (`restored_load.Backend`)."""
+    (`restored_load.Backend`). With `facts`, each restore it consults through a prediction's view
+    is recorded, its digest or None (`restored`)."""
 
-    def __init__(self, foresee: lock.ForeseenStores | None) -> None:
+    def __init__(
+        self, foresee: lock.ForeseenStores | None, facts: _LookupFacts | None = None
+    ) -> None:
         self.foresee: lock.ForeseenStores | None = foresee
         self.view: state_dir_mod.View = lock.view_of(foresee)
+        self._facts: _LookupFacts | None = facts
 
     def entry(self, path: str) -> tuple[int | None, bool, bool]:
         candidate = pathlib.Path(path)
@@ -65,7 +70,11 @@ class ViewBackend:
     def digest(self, path: str) -> str | None:
         restored = self.view.restored(pathlib.Path(path))
         record = None if restored is None else restored.file()
-        return None if record is None else record["hash"]
+        digest = None if record is None else record["hash"]
+        # The disk restores nothing, so only a prediction's view has a restore to record.
+        if self._facts is not None and self.foresee is not None:
+            self._facts.observe("restored", path, digest)
+        return digest
 
     def read_bytes(self, path: str) -> bytes:
         if self.foresee is not None:
@@ -74,7 +83,13 @@ class ViewBackend:
                 record = restored.file()
                 if record is None:
                     raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
-                return self.foresee.published.file_bytes(record["hash"])
+                try:
+                    return self.foresee.published.file_bytes(record["hash"])
+                except OSError:
+                    # The bytes of a recorded digest the cache cannot give: no fact of the lookup.
+                    if self._facts is not None:
+                        self._facts.observe("unmodelled", "restored bytes", True)
+                    raise
         return pathlib.Path(path).read_bytes()
 
     def extension(self, path: str) -> str | None:
@@ -87,13 +102,28 @@ def overlay(
 ) -> restored_load.Overlay:
     """The same entry lookup used by both children, backed by the parent's view. Each search
     path entry's finder is the one a new worker would ask (`import_origin.entry_finder`): a
-    relative entry's finder this process holds searches the directory it was made in."""
+    relative entry's finder this process holds searches the directory it was made in. With
+    `observe`, it is given each fact the lookup reads (`_LookupFacts`)."""
+    return _overlay(foresee, None if observe is None else _LookupFacts(observe))
+
+
+def _overlay(
+    foresee: lock.ForeseenStores | None, facts: _LookupFacts | None
+) -> restored_load.Overlay:
+    if facts is None:
+        return restored_load.Overlay(
+            ViewBackend(foresee),
+            path_walk.resolve_path,
+            restored_archive,
+            importer=import_origin.entry_finder,
+        )
     return restored_load.Overlay(
-        ViewBackend(foresee),
+        ViewBackend(foresee, facts),
         path_walk.resolve_path,
         restored_archive,
-        observe=observe,
-        importer=import_origin.entry_finder,
+        observe=facts.seen,
+        importer=facts.entry_finder,
+        asked=facts.asked,
     )
 
 
@@ -105,7 +135,8 @@ def find_spec(
     package_path: import_origin.PackagePath = import_origin.spec_path,
     observe: Observer | None = None,
 ) -> importlib.machinery.ModuleSpec | None:
-    reads = overlay(foresee, observe)
+    facts = None if observe is None else _LookupFacts(observe)
+    reads = _overlay(foresee, facts)
     with _zip_directories_kept():
         return import_origin.find_spec(
             name,
@@ -113,6 +144,7 @@ def find_spec(
             path_finder=reads.path_spec,
             ask=reads.finder_spec,
             package_path=package_path,
+            seen=None if facts is None else facts.meta_path,
         )
 
 
@@ -133,8 +165,14 @@ def meta_path_spec(
     *,
     observe: Observer | None = None,
 ) -> importlib.machinery.ModuleSpec | None:
+    facts = None if observe is None else _LookupFacts(observe)
     return import_origin.find_one(
-        name, None, (), _finds_nothing, overlay(foresee, observe).finder_spec
+        name,
+        None,
+        (),
+        _finds_nothing,
+        _overlay(foresee, facts).finder_spec,
+        seen=None if facts is None else facts.meta_path,
     )
 
 
@@ -206,6 +244,221 @@ def _zip_directories_kept() -> Iterator[None]:
     finally:
         for archive in held.keys() - found:
             held.pop(archive, None)
+
+
+# An error a read meets that says no entry is there: an absence, which the lookup models.
+_ABSENT = frozenset((errno.ENOENT, errno.ENOTDIR))
+_FileLoader = cast("type", vars(sys.modules["_frozen_importlib_external"])["FileLoader"])
+# A loader class built with one of these, and `object.__new__`, only keeps its name and path.
+_PLAIN_INITS = (_FileLoader.__init__, importlib.machinery.ExtensionFileLoader.__init__)
+
+
+class _Held:
+    """An object a lookup fact names by identity, compared without running its own `__eq__`."""
+
+    __slots__: tuple[str, ...] = ("held",)
+
+    def __init__(self, held: object) -> None:
+        self.held: object = held
+
+    @override
+    def __eq__(self, other: object) -> bool:
+        return type(other) is _Held and other.held is self.held
+
+    @override
+    def __hash__(self) -> int:
+        return id(self.held)
+
+
+class _LookupFacts:
+    """Each fact a module lookup in this process reads beside the overlay's own, given to
+    `observe` where it is read, so a composite read whose facts all answer as they did is the
+    same answer (`fingerprint.located_hold`), each asked again by `lookup_fact`: the working
+    directory a relative search path entry is taken against (`cwd`), `sys.meta_path` as a step
+    reads it (`meta-path`), `sys.path_hooks` (`path-hooks`), each entry's finder, held or made by
+    the hooks (`finder`), and each restore a prediction's view is asked for (`restored`). Where
+    the lookup leaves what Pivot models (a finder, hook or loader asked or made as it is, a read
+    that fails other than for a missing entry) it gives `("unmodelled", <what>)`, and such a
+    lookup is asked again in full."""
+
+    def __init__(self, observe: Observer) -> None:
+        self.observe: Observer = observe
+
+    def seen(self, op: str, path: str, answer: object) -> None:
+        """An import fact of the overlay (`restored_load.Overlay.observe`)."""
+        self.observe(op, path, answer)
+        if _failed(answer):
+            self.observe("unmodelled", "error", True)
+
+    def meta_path(self, finders: tuple[object, ...]) -> None:
+        self.observe("meta-path", "", _meta_path_fact(finders))
+
+    def entry_finder(self, entry: str) -> object:
+        """The finder of search path entry `entry` (`import_origin.entry_finder`)."""
+        if not os.path.isabs(entry):
+            self.observe("cwd", "", _cwd())
+        self.observe("path-hooks", "", _path_hooks_fact())
+        try:
+            finder = import_origin.entry_finder(entry, self._hook)
+        except Exception as error:
+            self.observe("finder", entry, _error(error))
+            self.observe("unmodelled", "path hook", True)
+            raise
+        self.observe("finder", entry, _finder_fact(finder))
+        return finder
+
+    def _hook(self, hook: object) -> None:
+        """A hook `import_origin.entry_finder` calls. zipimport's and Python's own filesystem
+        finder's decide by the entry's kind, which the lookup reads through the overlay after."""
+        if hook is not zipimport.zipimporter and restored_load.path_hook_loaders(hook) is None:
+            self.observe("unmodelled", "path hook", True)
+
+    def asked(self, consult: str, held: object, name: str, search: object) -> None:
+        """A finder, hook or loader the overlay asks or makes as it is
+        (`restored_load.Overlay._as_it_is`), unless Pivot models what it does: a loader class
+        that only keeps its name and path, and `_distutils_hack`'s finder for a name it has no
+        answer for."""
+        if consult == "loader" and _plain_loader(held):
+            return
+        if consult == "meta-path finder" and _answers_none(held, name, search):
+            return
+        self.observe("unmodelled", consult, True)
+
+
+def observe_tables(observe: Observer) -> None:
+    """Give `observe` `sys.meta_path` and `sys.path_hooks` again as a lookup ends: one changed
+    while the lookup ran (a watch reload's discovery on another thread) gives its fact a second
+    answer, so nothing keeps the lookup's facts."""
+    observe("meta-path", "", _meta_path_fact(tuple(sys.meta_path)))
+    observe("path-hooks", "", _path_hooks_fact())
+
+
+def lookup_fact(op: str, key: str, foresee: lock.ForeseenStores | None) -> object:
+    """What the lookup fact `op` of `key` (`_LookupFacts`) answers now, through `foresee`."""
+    match op:
+        case "cwd":
+            return _cwd()
+        case "meta-path":
+            return _meta_path_fact(tuple(sys.meta_path))
+        case "path-hooks":
+            return _path_hooks_fact()
+        case "finder":
+            with _zip_directories_kept():
+                try:
+                    return _finder_fact(import_origin.entry_finder(key))
+                except Exception as error:  # noqa: BLE001 - the lookup records the error the same
+                    depth_bound.reached_if(error)
+                    return _error(error)
+        case "restored":
+            return ViewBackend(foresee).digest(key)
+        case "unmodelled":
+            return True
+        case _:
+            raise ValueError("not a lookup fact: " + op)
+
+
+def _error(error: BaseException) -> tuple[str, str]:
+    return "error", type(error).__name__
+
+
+def _failed(answer: object) -> bool:
+    """Whether `answer`, an import fact's (`restored_load._error`), is a read's error other than
+    a missing entry's."""
+    if type(answer) is not tuple or len(answer) != 3:  # pyright: ignore[reportUnknownArgumentType] - any fact's answer
+        return False
+    kind, name, number = cast("tuple[object, object, object]", answer)
+    return (
+        kind == "error"
+        and type(name) is str
+        and (number is None or type(number) is int)
+        and number not in _ABSENT
+    )
+
+
+def _cwd() -> object:
+    try:
+        return os.getcwd()
+    except OSError as error:
+        return _error(error)
+
+
+def _plain_loader(loader: object) -> bool:
+    return (
+        type(loader) is type
+        and getattr(loader, "__new__", None) is object.__new__
+        and getattr(loader, "__init__", None) in _PLAIN_INITS
+    )
+
+
+def _loaders_fact(loaders: restored_load.Loaders) -> tuple[tuple[str, _Held], ...]:
+    return tuple((suffix, _Held(loader)) for suffix, loader in loaders)
+
+
+def _finder_fact(finder: object) -> object:
+    """A search path entry's finder as its lookup asks it (`restored_load.Overlay.entry_spec`):
+    none; zipimport's, with its archive; Python's filesystem finder, with its directory and its
+    loader table; else any other, by its class."""
+    if finder is None:
+        return None
+    if getattr(type(finder), "find_spec", None) is zipimport.zipimporter.find_spec:
+        held = cast("zipimport.zipimporter", finder)
+        return ("zip", held.archive, held.prefix)
+    loaders = restored_load.filesystem_loaders(finder)
+    if loaders is not None:
+        return ("file", cast("importlib.machinery.FileFinder", finder).path, _loaders_fact(loaders))
+    return ("other", _Held(type(finder)))
+
+
+def _path_hooks_fact() -> tuple[object, ...]:
+    """`sys.path_hooks`, Python's filesystem finder's hooks by their loader tables."""
+    hooks = list[object]()
+    for hook in tuple(sys.path_hooks):
+        loaders = restored_load.path_hook_loaders(hook)
+        hooks.append(_Held(hook) if loaders is None else ("file", _loaders_fact(loaders)))
+    return tuple(hooks)
+
+
+def _meta_path_fact(finders: tuple[object, ...]) -> tuple[object, ...]:
+    """The finders of `sys.meta_path`: setuptools' editable finder with its table and the suffixes
+    it tries (`restored_load.Overlay.editable_spec`), `_distutils_hack`'s with the names it answers,
+    any other by identity."""
+    facts = list[object]()
+    for finder in finders:
+        mapping = restored_load.editable_mapping(finder)
+        table = _distutils_table(finder)
+        if mapping is not None:
+            suffixes = (
+                tuple(importlib.machinery.SOURCE_SUFFIXES),
+                tuple(importlib.machinery.BYTECODE_SUFFIXES),
+                tuple(importlib.machinery.EXTENSION_SUFFIXES),
+            )
+            facts.append(("editable", _Held(finder), tuple(sorted(mapping.items())), suffixes))
+        elif table is not None:
+            facts.append(("distutils", _Held(finder), table))
+        else:
+            facts.append(_Held(finder))
+    return tuple(facts)
+
+
+def _distutils_table(finder: object) -> frozenset[str] | None:
+    """The names setuptools' `_distutils_hack` finder has an answer for, a `spec_for_<name>`
+    method each: for any other name its `find_spec` answers None and reads nothing. None for any
+    other finder, a subclass or one whose `find_spec` its instance replaces included."""
+    module = sys.modules.get("_distutils_hack")
+    held = None if module is None else vars(module).get("DistutilsMetaFinder")
+    if held is None or type(finder) is not held or "find_spec" in vars(finder):
+        return None
+    prefix = "spec_for_"
+    return frozenset(name.removeprefix(prefix) for name in dir(finder) if name.startswith(prefix))
+
+
+def _answers_none(finder: object, name: str, search: object) -> bool:
+    """Whether `_distutils_hack`'s finder answers None for `name`, searched in `search`, as its
+    `find_spec` does: for a submodule outside `test`, and for a name it has no method for."""
+    table = _distutils_table(finder)
+    return table is not None and (
+        (search is not None and not name.startswith("test.")) or name not in table
+    )
 
 
 class OverlayRecords(NamedTuple):

@@ -203,7 +203,8 @@ class Overlay:
     does (`path_walk.resolve_path`), `archive` reads zip archives as zipimport does
     (`restored_archive`); `observe` receives each fact the lookup reads. `importer` gives the
     finder of a search path entry; the interpreter's own (`PathFinder._path_importer_cache`)
-    where none is given, as a child's imports ask it."""
+    where none is given, as a child's imports ask it. `asked` is told each finder, path hook and
+    loader the lookup asks or makes as it is, whose reads it does not record (`_as_it_is`)."""
 
     def __init__(
         self,
@@ -213,6 +214,7 @@ class Overlay:
         *,
         observe: "Callable[[str, str, object], None] | None" = None,
         importer: "Callable[[str], Any] | None" = None,
+        asked: "Callable[[str, object, str, object], None] | None" = None,
     ) -> None:
         self.backend: Backend = backend
         self.observe: Callable[[str, str, object], None] | None = observe
@@ -221,6 +223,7 @@ class Overlay:
         self._importer: Callable[[str], Any] = (
             _external.PathFinder._path_importer_cache if importer is None else importer
         )
+        self._asked: Callable[[str, object, str, object], None] | None = asked
         self._tool: int | None = None
         self._owns_tool: bool = False
         self._started: Callable[..., None] | None = None
@@ -234,6 +237,12 @@ class Overlay:
     def _seen(self, op: str, path: str, answer: object) -> None:
         if self.observe is not None:
             self.observe(op, path, answer)
+
+    def _as_it_is(self, consult: str, held: object, name: str, search: object = None) -> None:
+        """Tell `asked` that the lookup of `name` asks or makes `held` (`consult`: a finder, a
+        hook or a loader) as it is, searching `search`, outside the facts it records."""
+        if self._asked is not None:
+            self._asked(consult, held, name, search)
 
     def _read(self, op: str, path: str, read: "Callable[[str], Any]") -> "Any":
         try:
@@ -366,6 +375,7 @@ class Overlay:
     ) -> "importlib.machinery.ModuleSpec | None":
         _mode, reached = self._status(file)
         if self._digest(reached) is None:
+            self._as_it_is("loader", loader, name)
             found = _external.spec_from_file_location(
                 name,
                 file,
@@ -428,6 +438,9 @@ class Overlay:
         if finder is None:
             return self._hooked_spec(entry, name, target)
         if _is_zipimporter(finder):
+            # Whether the writes touch the archive, and the members `find_spec` reads, are no fact
+            # this lookup records.
+            self._as_it_is("zipimporter", finder, name)
             archive = _absolute(finder.archive)
             found = self.resolution(archive)
             if not found.reached or found.touched or self.backend.digest(found.path) is not None:
@@ -442,6 +455,7 @@ class Overlay:
             return finder.find_spec(name, target)
         loaders = filesystem_loaders(finder)
         if loaders is None:
+            self._as_it_is("path entry finder", finder, name)
             return finder.find_spec(name, target)
         if not self.is_dir(finder.path):
             return self._archive(entry, name)
@@ -463,11 +477,13 @@ class Overlay:
                 return self._directory_spec(directory, name, loaders)
             if hook is _zipimport.zipimporter:
                 continue
+            self._as_it_is("path hook", hook, name)
             try:
                 finder: Any = hook(entry)
             except ImportError:
                 continue
             if _is_zipimporter(finder) or filesystem_loaders(finder) is None:
+                self._as_it_is("path entry finder", finder, name)
                 return finder.find_spec(name, target)
             return self.entry_spec(entry, name, finder, target)
         return None
@@ -552,6 +568,7 @@ class Overlay:
         mapping = editable_mapping(finder)
         if mapping is not None:
             return self.editable_spec(mapping, name)
+        self._as_it_is("meta-path finder", finder, name, search)
         return finder.find_spec(name, search)
 
     def extend_path(self, path: object, name: str) -> object:
