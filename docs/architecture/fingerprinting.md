@@ -972,8 +972,9 @@ search path for it, which looks the parent up in `sys.modules`, where an unimpor
 not. Pivot changes nothing in the program's `sys.modules`.
 
 Cost: every by-name module of every stage is predicted once per fingerprint pass (memoized by
-name in the pass's memo, and asked again after a write of the run). On a 1,000-stage project with
-three by-name modules per
+name in the pass's memo; after a write of the run, asked again unless each fact its lookup read
+answers as it did and none marks it unmodelled, as below). On a 1,000-stage project with three
+by-name modules per
 stage, `pivot status` took 3.0% longer (95% interval 2.5% to 3.6%) and an all-cached `pivot repro`
 1.7% longer than on main; on `fan-1000` (1,000 stages, each reading one library module, `zlib`),
 `pivot status` took 2.3% longer (95% interval 1.6% to 2.7%; 10 paired runs against main
