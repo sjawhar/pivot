@@ -1,24 +1,21 @@
 name: Benchmark
-# Scratch-branch measurement, not a gate: cold CPU split between the pivot command's own process
-# (the coordinator, RUSAGE_SELF) and the processes it reaped (workers and probes,
-# RUSAGE_CHILDREN), for three builds interleaved on the benchmark's runner class.
-run-name: ${{ format('split · {0}', inputs.request_id || github.run_id) }}
+# Scratch-branch measurement, not a gate: profile cold `pivot repro` runs of two builds,
+# interleaved, on the benchmark's runner class (benchmarks/prof_driver.py).
+run-name: ${{ format('profile · {0}', inputs.request_id || github.run_id) }}
 
 on:
   workflow_dispatch:
     inputs:
       projects:
-        description: Projects to measure, as a JSON list
-        default: '["chain-100","diamond-100"]'
+        description: Projects to profile, as a JSON list
+        default: '["chain-100"]'
       reps:
-        description: Reps per scenario
-        default: "20"
-      main:
-        default: d185a97570b583ab9323f8e57c34612cb45a4adf
-      d1d:
-        default: d1d937d09f562088a84c613cfc5eb46e959d3c13
-      noahead:
-        default: cc41b6549a2d46981db4f98adff7e46d45d3f618
+        description: Cold runs per build
+        default: "6"
+      a:
+        default: 1b9d6dfb06129f78c51e61d599463dd561c87dc3
+      b:
+        default: f6eb415ae511d84b9c0918ca85e36618b2734c0e
       request_id:
         type: string
         required: false
@@ -31,10 +28,10 @@ permissions:
   contents: read
 
 jobs:
-  split:
+  profile:
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
-    name: split (${{ matrix.project }})
+    timeout-minutes: 120
+    name: profile (${{ matrix.project }})
     strategy:
       fail-fast: false
       matrix:
@@ -47,25 +44,18 @@ jobs:
           path: harness
           persist-credentials: false
 
-      - name: Check out main
+      - name: Check out A
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          ref: ${{ inputs.main }}
-          path: main
+          ref: ${{ inputs.a }}
+          path: a
           persist-credentials: false
 
-      - name: Check out d1d937d0
+      - name: Check out B
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          ref: ${{ inputs.d1d }}
-          path: d1d
-          persist-credentials: false
-
-      - name: Check out the head with settling ahead off
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          ref: ${{ inputs.noahead }}
-          path: noahead
+          ref: ${{ inputs.b }}
+          path: b
           persist-credentials: false
 
       - name: Install uv
@@ -80,103 +70,28 @@ jobs:
         with:
           python-version-file: harness/pyproject.toml
 
-      - name: Build the three venvs
+      - name: Build the two venvs
         run: |-
-          for v in main d1d noahead; do
+          for v in a b; do
             (cd "$v" && uv sync --locked --no-dev --package pivot --compile-bytecode)
           done
 
-      # Each shim runs the variant's own console entry point in its own interpreter, as the
-      # `pivot` script does, behind a main guard, since a worker's spawn imports the main module;
-      # it appends the process's RUSAGE_SELF and RUSAGE_CHILDREN when the command returns (the
-      # engine has shut its pool down and reaped its workers by then).
-      - name: Write the shims
-        run: |-
-          mkdir -p shims results
-          for v in main d1d noahead; do
-            {
-              echo "#!$GITHUB_WORKSPACE/$v/.venv/bin/python"
-              echo "import json, resource, sys"
-              echo "def main():"
-              echo "    from pivot import cli"
-              echo "    code = 0"
-              echo "    try:"
-              echo "        cli._console_main()"
-              echo "    except SystemExit as exc:"
-              echo "        code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)"
-              echo "    finally:"
-              echo "        s = resource.getrusage(resource.RUSAGE_SELF)"
-              echo "        c = resource.getrusage(resource.RUSAGE_CHILDREN)"
-              echo "        with open('$GITHUB_WORKSPACE/results/split-$v.jsonl', 'a') as f:"
-              echo "            f.write(json.dumps({'argv': sys.argv[1:], 'exit': code, 'self_s': s.ru_utime + s.ru_stime, 'children_s': c.ru_utime + c.ru_stime}) + '\\n')"
-              echo "    return code"
-              echo "if __name__ == '__main__':"
-              echo "    sys.exit(main())"
-            } > "shims/$v"
-            chmod +x "shims/$v"
-          done
-
-      - name: Count the mount points
-        run: wc -l < /proc/self/mountinfo
-
-      - name: Run the three builds interleaved
+      - name: Profile cold runs, interleaved
         env:
           REPS: ${{ inputs.reps }}
         run: >-
-          python harness/benchmarks/run.py --project ${{ matrix.project }}
-          --variant "main=$GITHUB_WORKSPACE/shims/main"
-          --variant "d1d=$GITHUB_WORKSPACE/shims/d1d"
-          --variant "noahead=$GITHUB_WORKSPACE/shims/noahead"
-          --reps "$REPS" --work "$RUNNER_TEMP/bench" --out-dir results
+          python harness/benchmarks/prof_driver.py --project ${{ matrix.project }}
+          --variant "a=$GITHUB_WORKSPACE/a/.venv/bin/python"
+          --variant "b=$GITHUB_WORKSPACE/b/.venv/bin/python"
+          --reps "$REPS" --work "$RUNNER_TEMP/prof" --out "$GITHUB_WORKSPACE/prof-out"
 
-      - name: Split cold CPU by process
-        run: |-
-          python - <<'EOF'
-          import json, pathlib, statistics
-          out = pathlib.Path("results")
-          rows = {}
-          for v in ("main", "d1d", "noahead"):
-              harness = [json.loads(l) for l in (out / f"{v}.jsonl").read_text().splitlines()]
-              split = [json.loads(l) for l in (out / f"split-{v}.jsonl").read_text().splitlines()]
-              assert len(harness) == len(split), (v, len(harness), len(split))
-              cold = {}
-              for h, s in zip(harness, split):
-                  if h["scenario"].endswith("/cold") and h["exit_code"] == 0 and s["exit"] == 0:
-                      cold[h["rep"]] = {
-                          "total": h["cpu_s"],
-                          "coord": s["self_s"],
-                          "children": s["children_s"],
-                          "wall": h["wall_s"],
-                      }
-              rows[v] = cold
-          print("median seconds over cold reps, and median per-rep ratio against main")
-          for key in ("coord", "children", "total", "wall"):
-              line = f"{key:9}"
-              for v in ("main", "d1d", "noahead"):
-                  med = statistics.median(r[key] for r in rows[v].values())
-                  line += f" | {v} {med:.3f}"
-                  if v != "main":
-                      reps = sorted(set(rows[v]) & set(rows["main"]))
-                      ratio = statistics.median(rows[v][r][key] / rows["main"][r][key] for r in reps)
-                      line += f" ({100 * (ratio - 1):+.1f}%, n={len(reps)})"
-              print(line)
-          print("unaccounted (harness total - coord - children), median:")
-          for v in ("main", "d1d", "noahead"):
-              print(f"  {v} {statistics.median(r['total'] - r['coord'] - r['children'] for r in rows[v].values()):+.3f} s")
-          EOF
-
-      - name: compare.py, thresholds unchanged (fewer reps than its comparison mode asks)
+      - name: Compare A with B
         if: always()
-        run: |-
-          for v in d1d noahead; do
-            echo "== main -> $v"
-            python harness/benchmarks/compare.py results/main.jsonl "results/$v.jsonl" \
-              --threshold-file harness/benchmarks/threshold.json || true
-          done
+        run: python harness/benchmarks/prof_compare.py prof-out a b 30
 
-      - name: Upload the result files
+      - name: Upload the profiles
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: split-${{ matrix.project }}
-          path: results/
+          name: profile-${{ matrix.project }}
+          path: prof-out/
