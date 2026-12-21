@@ -3120,7 +3120,9 @@ class Engine:
         """The running stages, in the order they went to workers, that no stage settled ahead
         follows. None with one worker: there each stage settles in its turn, after the one before
         it ended, as each prediction of the run takes them (``settle.StepWrites``)."""
-        if self._effective_max_workers <= 1:
+        if self._effective_max_workers <= 1 or any(
+            not ahead.started and not ahead.dropped for ahead in self._ahead.values()
+        ):
             return []
         followed = {ahead.after for ahead in self._ahead.values()}
         return [
