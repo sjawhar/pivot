@@ -221,37 +221,11 @@ def restored_listing(
 
 def listed_names(directory: pathlib.Path, view: state_dir_mod.View) -> list[str]:
     """The names ``os.scandir(directory)`` lists once the run's earlier writes ran, as reads
-    through ``view`` tell: of a directory a restore of the run writes, its listing's (with the
-    restores inside it, ``restored_listing``); of one on the disk, its entries but those the
-    writes remove (``View.skipped``), in the disk's order, then the names the restores inside it
-    add. Raises the ``OSError`` the listing meets."""
-    restored = view.restored(directory)
-    if restored is not None:
-        if not restored.holds():
-            raise state_dir_mod.os_error(errno.ENOENT, directory)
-        members = restored.directory()
-        if members is None:
-            raise state_dir_mod.os_error(errno.ENOTDIR, directory)
-        listed = restored_listing(members, view.restored_in(directory))
-        relpaths = (*(entry["relpath"] for entry in listed["files"]), *listed["empty_dirs"])
-        return list(dict.fromkeys(relpath.split("/", 1)[0] for relpath in relpaths))
-    if view.removed(directory):
-        raise state_dir_mod.os_error(errno.ENOENT, directory)
-    skipped = view.skipped(directory)
-    with os.scandir(view.resolve(directory)) as entries:
-        names = [
-            entry.name
-            for entry in entries
-            if skipped is None or not skipped(entry.name, entry.is_dir(follow_symlinks=False))
-        ]
-    names.extend(
-        name
-        for name in dict.fromkeys(
-            relpath.split("/", 1)[0] for relpath, _ in view.restored_in(directory)
-        )
-        if name not in names
-    )
-    return names
+    through ``view`` tell (``View.listdir``): of a directory a restore of the run writes, its
+    listing's (with the restores inside it, ``restored_listing``); of one on the disk, its entries
+    but those the writes remove (``View.skipped``), in the disk's order, then the names the
+    restores inside it add. Raises the ``OSError`` the listing meets."""
+    return view.listdir(directory)
 
 
 class _Restore(NamedTuple):

@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import functools
 import inspect
-import pathlib
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from pivot import code_files, exceptions, fingerprint, loaded_source, registry, skip, types
@@ -15,6 +14,7 @@ from pivot import state_dir as state_dir_mod
 from pivot.storage import lock
 
 if TYPE_CHECKING:
+    import pathlib
     import threading
     from collections.abc import Callable, Mapping
 
@@ -177,7 +177,7 @@ def used_modules(
     """The entries of ``manifest`` a source check reads, and the user modules the stage's code
     is: a ``@no_fingerprint`` stage's declared files (its loaders' entries kept, the files that
     no run read marked unreadable), else the module that defines ``func`` when pivot holds a
-    record of it or its file, resolved through ``view`` (``View.resolve``: a prediction's, as
+    record of it or its file, resolved through ``view`` (``View.realpath``: a prediction's, as
     the run's writes before the stage leave the workspace; the disk for the run), lies in
     ``project_root``."""
     if no_fingerprint:
@@ -202,10 +202,7 @@ def used_modules(
     stage_file = inspect.getsourcefile(stage_func)
     if (
         isinstance(stage_file, str)
-        and fingerprint.relative_text(
-            str(view.resolve(pathlib.Path(stage_file))), str(project_root)
-        )
-        is not None
+        and fingerprint.relative_text(view.realpath(stage_file), str(project_root)) is not None
     ):
         used.add(stage_func.__module__)
     return manifest, used

@@ -1455,11 +1455,11 @@ def _portable_path(filename: str, root: pathlib.Path | None) -> str:
 
 
 def _resolved_text(filename: str, view: state_dir_mod.View) -> str | None:
-    """`os.path.realpath` of `filename` where `view` reads the workspace (`View.resolve`): past
+    """`os.path.realpath` of `filename` where `view` reads the workspace (`View.realpath`): past
     each link the run's earlier writes remove, and into each one they restore; None where it
     cannot be resolved."""
     try:
-        return str(view.resolve(pathlib.Path(filename)))
+        return view.realpath(filename)
     except OSError:
         return None
 
