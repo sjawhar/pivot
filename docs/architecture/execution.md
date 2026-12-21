@@ -863,13 +863,22 @@ deep refuse there, and params that do not validate fail the stage, so neither
 makes a lock file. The settle then holds the locks while reading the lock file,
 hashing inputs, deciding and applying a cached result.
 
-1. Take READ artifact locks on dependencies and outputs, then read the stage's
-   lock and decide from the effective fingerprint, params and workspace inputs.
+1. Except for a stage with no lock file (step 3), take READ artifact locks on
+   dependencies and outputs, then read the stage's lock and decide from the
+   effective fingerprint, params and workspace inputs.
 2. Apply `skip` or `cannot_run` in the coordinator. A skip records membership
    unless `--no-commit`; a refusal fails the stage and starts no worker.
 3. For `restore`, `run_cache` or `run`, release READ, take READ on dependencies
    and WRITE on outputs, read the lock again and decide again. Another process
-   may have changed the stage while the locks were released.
+   may have changed the stage while the locks were released. A stage with no
+   lock file where its decision reads one (its state directory, and the
+   project's other one during a `core.state_dir` move, looked up through the
+   decision's own view: the disk in the run, the walk's view in a prediction)
+   starts here and decides once. With no lock it cannot skip, and the
+   `cannot_run` that step 2 could apply is the decision under WRITE's too, on
+   the same inputs; a lock another process writes before the WRITE locks are
+   held is read under them. Such a stage that cannot run waits for WRITE on its
+   outputs, where another process holds a lock on them, before its refusal.
 4. Restore lock outputs or a run-cache row in the coordinator. A row restore
    rechecks the local row and restores inside a naming unit, writing its lock
    there when committing. Hashing and downloads happen before the naming unit;
@@ -892,24 +901,10 @@ quit does) stops its workers first, so no worker writes after its locks go.
 ### Concurrent settle tasks
 
 `Engine._start_ready_stages` reserves resources and starts one settle task per
-ready stage in the run's task group. Each task first settles its stage on the
-event loop's thread (`settle.settle_stage` with `inline`). At the first step that
-would wait or do work that grows with a file's size (an artifact lock not free,
-a remote read, a hash missing from the hash cache, a restore that copies or links
-files), that settle lets its locks go, having written no record, and raises
-`settle.MustWait`; the task then settles again from the start on a coordinator
-thread, so one stage waiting for an artifact lock or a remote download does not
-block an independent stage. The settle on the loop's thread is given no lock
-status callback, since that callback reaches the loop from a worker thread. A
-cancel requested meanwhile is taken once the loop runs again, before the stage
-can go to a worker. Two kinds of waiting are not detected there. User code a
-params model runs (pydantic validators, serializers, reads of secret keys) runs
-on the loop's thread and does not send the settle to a thread: a validator that
-blocks delays the loop, which changes no outcome. A stalled network or file
-system is not detected either: a stall stalls the run either way, workers
-included, and on the loop's thread it also delays the handling of results and
-cancels until the call returns. Stages settling in their turn plus running
-futures stay within the configured worker count.
+ready stage in the run's task group. Each task calls the synchronous settle on
+a coordinator thread, so one stage waiting for an artifact lock or a remote
+download does not block an independent stage. Stages settling in their turn
+plus running futures stay within the configured worker count.
 
 While every worker is busy, a pass also settles ready stages ahead of their
 start (`Engine._settle_ahead`): at most one for each running stage, whose
@@ -1095,12 +1090,12 @@ Each artifact has a lock file under the stage state directory's `locks/`, taken 
 | Who | Deps | Outs | Held |
 |-----|------|------|------|
 | Coordinator settling a stage that will run | READ | WRITE | retained through worker completion and its lock write |
-| Coordinator checking a possible skip | READ | READ | for the decision |
+| Coordinator checking a possible skip (a stage with a lock file) | READ | READ | for the decision |
 | Coordinator restoring lock outputs or a row | READ | WRITE | for the recheck and restore |
 
 A stage lock is read only after its artifact locks are held, so a waiting process evaluates the state committed by the writer ahead of it.
 
-A possible skip takes READ on its outputs, so it does not wait for the runs reading them as deps: a widely read output is held READ by every running consumer, and WRITE would wait until none is running. When the first decision is `restore`, `run_cache` or `run`, the settle releases its locks, takes WRITE on the outputs, and decides again from the start, since another process may have restored or rebuilt them in between. Locks are never upgraded in place: two processes each holding READ and waiting for WRITE would wait on each other.
+A possible skip takes READ on its outputs, so it does not wait for the runs reading them as deps: a widely read output is held READ by every running consumer, and WRITE would wait until none is running. When the first decision is `restore`, `run_cache` or `run`, the settle releases its locks, takes WRITE on the outputs, and decides again from the start, since another process may have restored or rebuilt them in between. A stage with no lock file cannot skip, so it takes WRITE on its outputs at once and decides once, under it. Locks are never upgraded in place: two processes each holding READ and waiting for WRITE would wait on each other.
 
 ## Multi-Process Safety
 

@@ -1261,10 +1261,7 @@ async def test_engine_cancel_during_coordinator_settle_releases_resources_withou
             on_lock_status: artifact_lock.StatusCallback | None = None,
             read_dbs: decision_inputs.StateDBs | None = None,
             stop: threading.Event | None = None,
-            inline: bool = False,
         ) -> settle.Settled:
-            if inline:
-                raise settle.MustWait("the cancel is called from a worker thread")
             anyio.from_thread.run(engine._handle_cancel_requested)
             return _helper_settled_run(stage_name)
 
@@ -3042,8 +3039,7 @@ def _helper_held_until(
 @final
 class _HelperSettles:
     """Stands for ``settle.settle_stage``: each stage's settle is the function the test gives
-    for it, run on a worker thread (the settle on the event loop's thread is sent there,
-    ``settle.MustWait``), and each call there is recorded."""
+    for it, run on the settle's thread, and each call is recorded."""
 
     def __init__(self, settles: dict[str, Callable[[], settle.Settled]]) -> None:
         self.settles = settles
@@ -3062,10 +3058,7 @@ class _HelperSettles:
         on_lock_status: artifact_lock.StatusCallback | None = None,
         read_dbs: decision_inputs.StateDBs | None = None,
         stop: threading.Event | None = None,
-        inline: bool = False,
     ) -> settle.Settled:
-        if inline:
-            raise settle.MustWait(f"{stage_name} settles on a worker thread")
         with self._lock:
             self.calls.append(stage_name)
         settled = self.settles[stage_name]()
@@ -3090,8 +3083,7 @@ class _HelperReturnedSettles:
 @final
 class _HelperHeldSettle:
     """Stands for ``settle.settle_stage``: ``held``'s settle sets ``entered`` and waits for
-    ``release``, its settle on the event loop's thread sent to a worker thread
-    (``settle.MustWait``); then every stage settles as ``real`` settles it."""
+    ``release``; then every stage settles as ``real`` settles it."""
 
     def __init__(
         self,
@@ -3117,11 +3109,8 @@ class _HelperHeldSettle:
         on_lock_status: artifact_lock.StatusCallback | None = None,
         read_dbs: decision_inputs.StateDBs | None = None,
         stop: threading.Event | None = None,
-        inline: bool = False,
     ) -> settle.Settled:
         if stage_name == self.held:
-            if inline:
-                raise settle.MustWait(f"{stage_name} is held on a worker thread")
             self.entered.set()
             assert self.release.wait(10), "the test let the settle go on"
         return self.real(
@@ -3134,7 +3123,6 @@ class _HelperHeldSettle:
             on_lock_status=on_lock_status,
             read_dbs=read_dbs,
             stop=stop,
-            inline=inline,
         )
 
 
@@ -3441,9 +3429,7 @@ async def test_a_cached_chain_settles_every_stage_without_a_worker(
 
     assert _helper_statuses(results) == dict.fromkeys(names, (StageStatus.CACHED, "unchanged"))
     assert sorted(events.completed()) == sorted((name, StageStatus.CACHED) for name in names)
-    assert sorted(
-        settled.decision.explanation["stage_name"] for settled in settles.spy_return_list
-    ) == sorted(names)
+    assert sorted(call.args[0] for call in settles.call_args_list) == sorted(names)
     assert pool is None, "a cached chain made a worker pool"
 
 
@@ -4112,7 +4098,7 @@ class _HelperLockTakenAfterDecision:
     def __call__(self, stage: skip.DecisionStage, *args: object, **kwargs: object) -> skip.Decision:
         decision = self.real(stage, *args, **kwargs)
         if stage.name == self.stage_name and not self.lock_path.is_dir():
-            self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+            self.lock_path.unlink(missing_ok=True)
             self.lock_path.mkdir()
         return decision
 
@@ -4121,15 +4107,19 @@ class _HelperLockTakenAfterDecision:
 async def test_a_lock_taken_between_a_settles_decisions_fails_its_stage_as_stage_decisions_names_it(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """first has no lock, so its settle's decision under READ sends it to run. Before the
-    decision under WRITE, a directory takes the lock's place, and that decision's read of the
-    lock fails. The run fails first with the outcome, run key and reason ``stage_decisions``
-    gives it on that lock, cannot_run with no run key, not with those of the decision the settle
-    made before the lock was taken."""
+    """first's lock is one an earlier version of first left, whose code differs, so its settle's
+    decision under READ sends it to run. Before the decision under WRITE, a directory takes the
+    lock's place, and that decision's read of the lock fails. The run fails first with the
+    outcome, run key and reason ``stage_decisions`` gives it on that lock, cannot_run with no run
+    key, not with those of the decision the settle made before the lock was taken."""
     pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
     pool = _HelperRunPool()
     monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
-    lock_path = lock.StageLock(_HELPER_FIRST, lock.get_stages_dir(tmp_path / ".pivot")).path
+    stages_dir = lock.get_stages_dir(tmp_path / ".pivot")
+    stages_dir.mkdir(parents=True, exist_ok=True)
+    earlier = lock.StageLock(_HELPER_FIRST, stages_dir)
+    earlier.write(LockData(code_manifest={}, params={}, dep_hashes={}, output_hashes={}))
+    lock_path = earlier.path
     monkeypatch.setattr(
         skip, "decide", _HelperLockTakenAfterDecision(skip.decide, _HELPER_FIRST, lock_path)
     )
@@ -6712,10 +6702,9 @@ async def _helper_called(settles: _HelperSettles, count: int) -> None:
 @final
 class _HelperAheadSettles:
     """Stands for ``settle.settle_stage``: each stage ``settles`` names settles as its function
-    there says, on a worker thread (its settle on the event loop's thread is sent there,
-    ``settle.MustWait``); every other settles as ``real`` settles it, telling ``waiting`` each
-    time an artifact lock is not free before the engine's own status callback, and the outcome
-    of its latest decision, or the name of the error it raised, is recorded."""
+    there says; every other settles as ``real`` settles it, telling ``waiting`` each time an
+    artifact lock is not free before the engine's own status callback, and the outcome of its
+    decision, or the name of the error it raised, is recorded."""
 
     def __init__(
         self, real: Callable[..., settle.Settled], settles: dict[str, Callable[[], settle.Settled]]
@@ -6738,11 +6727,8 @@ class _HelperAheadSettles:
         on_lock_status: artifact_lock.StatusCallback | None = None,
         read_dbs: decision_inputs.StateDBs | None = None,
         stop: threading.Event | None = None,
-        inline: bool = False,
     ) -> settle.Settled:
         if stage_name in self.settles:
-            if inline:
-                raise settle.MustWait(f"{stage_name} settles on a worker thread")
             return self.settles[stage_name]()
 
         def _status(key: str, mode: artifact_lock.LockMode, elapsed: float) -> None:
@@ -6758,10 +6744,9 @@ class _HelperAheadSettles:
                 remote=remote,
                 remote_unreachable=remote_unreachable,
                 producers=producers,
-                on_lock_status=None if inline else _status,
+                on_lock_status=_status,
                 read_dbs=read_dbs,
                 stop=stop,
-                inline=inline,
             )
         except BaseException as error:
             with self._lock:
@@ -7793,9 +7778,9 @@ async def test_an_uncaught_error_of_a_stages_output_summary_read_ends_the_run_fr
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """One worker. first runs, and the read of its lock for its completion event raises an error
-    no read catches, which ``Engine._compute_output_summary`` raises when awaited, as the
-    completion awaited it inline. The run ends with that error raised from first's completion
-    path, alone, and no event ends first."""
+    no read catches, which ``Engine._compute_output_summary`` raises when awaited, as when the
+    completion awaited it on its own path. The run ends with that error raised from first's
+    completion path, alone, and no event ends first."""
     pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
     _helper_current_lock(tmp_path, pipeline, _HELPER_FIRST)
     monkeypatch.setattr(
@@ -7975,205 +7960,6 @@ async def test_a_stage_settled_ahead_takes_its_start_time_when_it_starts(
         if event["type"] == "stage_completed" and event["stage"] == _HELPER_LATE
     ]
     assert duration < 500, f"late's duration {duration} ms counts the second its settle was held"
-
-
-@final
-class _HelperInlineSettles:
-    """Stands for ``settle.settle_stage``: on the event loop's thread (``inline``) each stage of
-    ``inline`` settles as its function there says, once ``during`` ran with the status callback
-    the call was given, and every other stage's settle raises ``settle.MustWait``; on a worker
-    thread each stage settles as ``settles`` says. Each call is recorded with where it ran."""
-
-    def __init__(
-        self,
-        inline: dict[str, Callable[[], settle.Settled]],
-        settles: dict[str, Callable[[], settle.Settled]],
-        during: Callable[[artifact_lock.StatusCallback | None], None] | None = None,
-    ) -> None:
-        self.inline = inline
-        self.settles = settles
-        self.during = during
-        self.calls = list[tuple[str, str]]()
-        self._lock = threading.Lock()
-
-    def __call__(
-        self,
-        stage_name: str,
-        request: settle.SettleRequest,
-        cache_dir: pathlib.Path,
-        *,
-        remote: run_cache.RemoteRef | None,
-        remote_unreachable: threading.Event,
-        producers: decision_inputs.Producers | None = None,
-        on_lock_status: artifact_lock.StatusCallback | None = None,
-        read_dbs: decision_inputs.StateDBs | None = None,
-        stop: threading.Event | None = None,
-        inline: bool = False,
-    ) -> settle.Settled:
-        with self._lock:
-            self.calls.append(("inline" if inline else "thread", stage_name))
-        if not inline:
-            return self.settles[stage_name]()
-        if stage_name not in self.inline:
-            raise settle.MustWait(f"{stage_name} settles on a worker thread")
-        if self.during is not None:
-            self.during(on_lock_status)
-        return self.inline[stage_name]()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("inline", "calls"),
-    [
-        pytest.param(
-            {_HELPER_FIRST: functools.partial(_helper_settled_run, _HELPER_FIRST)},
-            [("inline", _HELPER_FIRST)],
-            id="inline",
-        ),
-        pytest.param({}, [("inline", _HELPER_FIRST), ("thread", _HELPER_FIRST)], id="must-wait"),
-    ],
-)
-async def test_a_settle_runs_on_the_loop_unless_it_must_wait_then_again_on_a_thread(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    inline: dict[str, Callable[[], settle.Settled]],
-    calls: list[tuple[str, str]],
-) -> None:
-    """One worker. first settles on the event loop's thread first: where that settle ends, its
-    decision is the one the run takes and no settle of first runs on a thread; where a step of it
-    would wait (``settle.MustWait``), first settles again from the start on a worker thread.
-    first runs either way."""
-    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
-    settles = _HelperInlineSettles(
-        inline,
-        {
-            _HELPER_FIRST: functools.partial(_helper_settled_run, _HELPER_FIRST),
-            _HELPER_OTHER: functools.partial(_helper_settled_run, _HELPER_OTHER),
-        },
-    )
-    monkeypatch.setattr(settle, "settle_stage", settles)
-    pool = _HelperRunPool()
-    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
-
-    async with Engine(pipeline=pipeline) as engine:
-        with anyio.fail_after(30):
-            results = await _helper_orchestrate(engine, tmp_path, max_workers=1)
-
-    assert [call for call in settles.calls if call[1] == _HELPER_FIRST] == calls, settles.calls
-    assert _helper_statuses(results) == dict.fromkeys(
-        [_HELPER_FIRST, _HELPER_OTHER], (StageStatus.RAN, "worker completed")
-    )
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("late", "max_workers", "inline_stage"),
-    [
-        pytest.param(False, 1, _HELPER_FIRST, id="in-its-turn"),
-        pytest.param(True, 2, _HELPER_LATE, id="settled-ahead"),
-    ],
-)
-async def test_a_cancel_during_a_settle_on_the_loop_sends_its_stage_to_no_worker(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    late: bool,
-    max_workers: int,
-    inline_stage: str,
-) -> None:
-    """A cancel is requested while ``inline_stage``'s settle runs on the event loop's thread, and
-    that settle sends the stage to run: first in its turn with one worker, or late settled ahead
-    while first and other run. The cancel is taken as soon as the loop runs again, and the stage
-    goes to no worker and ends cancelled."""
-    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, late=late)
-    engines = list[Engine]()
-
-    def _cancel(_status: artifact_lock.StatusCallback | None) -> None:
-        scope = engines[0]._run_scope
-        assert scope is not None, "the run shares its scope while it runs"
-        scope.tasks.start_soon(engines[0]._handle_cancel_requested)
-
-    settles = _HelperInlineSettles(
-        {inline_stage: functools.partial(_helper_settled_run, inline_stage)},
-        {
-            name: functools.partial(_helper_settled_run, name)
-            for name in (_HELPER_FIRST, _HELPER_OTHER, _HELPER_LATE)
-        },
-        during=_cancel,
-    )
-    monkeypatch.setattr(settle, "settle_stage", settles)
-    first_future = concurrent.futures.Future[types.StageResult]()
-    other_future = concurrent.futures.Future[types.StageResult]()
-    pool = _HelperRunPool(futures={_HELPER_FIRST: first_future, _HELPER_OTHER: other_future})
-    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
-
-    async with Engine(pipeline=pipeline) as engine:
-        engines.append(engine)
-        engine._run_state = engine_mod._RunState.RUNNING
-        events = _HelperEvents(engine)
-
-        async def _step() -> None:
-            try:
-                with anyio.fail_after(10):
-                    while ("inline", inline_stage) not in settles.calls:
-                        await anyio.sleep(0.01)
-                await anyio.sleep(0.3)
-            finally:
-                for future in (first_future, other_future):
-                    if not future.done():
-                        future.set_result(_helper_ran())
-
-        results = dict[str, executor_core.ExecutionSummary]()
-        with anyio.fail_after(30):
-            async with anyio.create_task_group() as tg:
-                tg.start_soon(events.capture)
-                tg.start_soon(_step)
-                results = await _helper_orchestrate(engine, tmp_path, max_workers=max_workers)
-                await events.close()
-
-    assert inline_stage not in pool.submitted, pool.submitted
-    assert _helper_statuses(results)[inline_stage] == (StageStatus.CANCELLED, "cancelled")
-    assert _helper_lifecycle(events, inline_stage)[-1] == (
-        "stage_completed",
-        StageStatus.CANCELLED,
-        "cancelled",
-    )
-
-
-@pytest.mark.anyio
-async def test_a_settle_on_the_loop_is_given_no_lock_waiter_so_it_never_calls_back_into_the_loop(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """One worker. first's settle on the event loop's thread tells the status callback it was
-    given, if any, of a lock it found taken, then sends first to run. The engine gives it none:
-    the lock waiter calls back into the loop from a worker thread (``anyio.from_thread``), which
-    fails on the loop's own thread. first runs and never shows WAITING_ON_LOCK."""
-    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
-
-    def _report(status: artifact_lock.StatusCallback | None) -> None:
-        if status is not None:
-            status("taken", artifact_lock.LockMode.WRITE, 0.0)
-
-    settles = _HelperInlineSettles(
-        {_HELPER_FIRST: functools.partial(_helper_settled_run, _HELPER_FIRST)},
-        {_HELPER_OTHER: functools.partial(_helper_settled_run, _HELPER_OTHER)},
-        during=_report,
-    )
-    monkeypatch.setattr(settle, "settle_stage", settles)
-    pool = _HelperRunPool()
-    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
-
-    async with Engine(pipeline=pipeline) as engine:
-        events = _HelperEvents(engine)
-        results = dict[str, executor_core.ExecutionSummary]()
-        with anyio.fail_after(30):
-            async with anyio.create_task_group() as tg:
-                tg.start_soon(events.capture)
-                results = await _helper_orchestrate(engine, tmp_path, max_workers=1)
-                await events.close()
-
-    assert _helper_statuses(results)[_HELPER_FIRST] == (StageStatus.RAN, "worker completed")
-    assert StageExecutionState.WAITING_ON_LOCK not in _helper_states(events, _HELPER_FIRST)
 
 
 def _helper_making(

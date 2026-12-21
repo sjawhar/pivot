@@ -289,9 +289,11 @@ class _Confirmation(NamedTuple):
     writes: int
 
 
-# The worker path, changed entries and disk lookup choose a report. Its interpreter's observed
-# reads must still answer as they did, and no write of the run may have come since, before that
-# report can be reused (`_confirm`).
+# The worker path, changed entries and disk lookup choose a report; a changed entry is keyed
+# without the bytes its record carries, which the object's digest beside them fixes
+# (`restored_records.confirmation_key`). Its interpreter's observed reads must still answer as
+# they did, and no write of the run may have come since, before that report can be reused
+# (`_confirm`).
 _confirmed = dict[
     tuple[
         str,
@@ -1698,7 +1700,9 @@ def _confirm(
     # Read before the interpreter starts: a write made while it runs ends the report's reuse.
     writes = run_writes.disk_writes()
     reports = dict[str, tuple[import_origin.Origin | None, bool]]()
-    given = tuple(sorted(changed.items()))
+    given = tuple(
+        sorted((path, restored_records.confirmation_key(value)) for path, value in changed.items())
+    )
     keys = {name: (name, tuple(path), cwd, _disk_origin(name), given) for name in names}
     missing = list[str]()
     for name in names:

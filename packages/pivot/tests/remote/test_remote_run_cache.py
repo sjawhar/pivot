@@ -2423,28 +2423,16 @@ class _Submitted(NamedTuple):
 
 
 def _submitted(submit: MockType) -> dict[str, _Submitted]:
-    """Each stage's settle that returned, paired with the remote it was asked to read. A settle
-    on the event loop's thread that hands its stage to a worker thread (``settle.MustWait``)
-    returns nothing, and the stage is settled again there, asked to read the same remote. Settles
-    run at once and return in the order they end, so each returned settle is joined to its
-    stage's calls by its stage."""
-    remotes = dict[str, set[run_cache.RemoteRef | None]]()
-    threads = dict[str, list[bool]]()
-    for call in submit.call_args_list:
-        remotes.setdefault(call.args[0], set()).add(call.kwargs["remote"])
-        threads.setdefault(call.args[0], []).append(call.kwargs.get("inline", False))
+    """Each stage's settle, paired with the remote it was asked to read. Settles run at once and
+    return in the order they end, so each returned settle is joined to its call by its stage."""
+    remotes = {call.args[0]: call.kwargs["remote"] for call in submit.call_args_list}
     settled = {
         result.decision.explanation["stage_name"]: result for result in submit.spy_return_list
     }
-    assert all(len(set(inline)) == len(inline) for inline in threads.values()), (
-        f"a stage was settled twice on one thread: {threads}"
-    )
-    assert all(len(asked) == 1 for asked in remotes.values()), (
-        f"a stage's settles were asked to read different remotes: {remotes}"
-    )
+    assert len(remotes) == len(submit.call_args_list), "a stage was settled twice"
     assert remotes.keys() == settled.keys(), "a settle returned nothing for its stage"
     assert len(settled) == len(submit.spy_return_list), "a stage's settle returned twice"
-    return {name: _Submitted(asked.pop(), settled[name]) for name, asked in remotes.items()}
+    return {name: _Submitted(remote, settled[name]) for name, remote in remotes.items()}
 
 
 def _chain_project(

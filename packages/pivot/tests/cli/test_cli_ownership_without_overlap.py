@@ -562,9 +562,6 @@ def test_coordinator_skip_replaces_a_pvt_member_only_the_record_lists(
     def recording_settle(stage_name: str, *args: Any, **kwargs: Any) -> settle.Settled:
         try:
             settled = settle_stage(stage_name, *args, **kwargs)
-        except settle.MustWait:
-            # A restore settled on the event loop's thread is settled again on a worker thread
-            raise
         except Exception as exc:
             outcomes.append(type(exc).__name__)
             raise

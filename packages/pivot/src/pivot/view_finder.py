@@ -269,6 +269,11 @@ def overlay_records(
                 mode = stat.S_IFREG | (0o555 if file["isexec"] else 0o444)
                 if checkout is not None and checkout.mode is config.CheckoutMode.COPY:
                     mode |= 0o200
+                elif checkout is not None and checkout.mode is config.CheckoutMode.HARDLINK:
+                    # The file is its object's own inode, whose mode, whatever set it, is the
+                    # one the parent reads (`ViewBackend.entry`).
+                    with contextlib.suppress(OSError):
+                        mode = view.import_entry(path)[0] or mode
                 link = ""
                 payload = _payload(path, file["hash"], foresee.published, extensions, readable)
             records[key] = restored_records.record(mode, payload, link, alias)

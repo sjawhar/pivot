@@ -13,7 +13,7 @@ import stat
 import time
 from typing import TYPE_CHECKING, ClassVar, NamedTuple, final
 
-from pivot import config, inline_settle, path_walk
+from pivot import config, path_walk
 from pivot import state_dir as state_dir_mod
 from pivot.storage import path_forms, restore_record
 
@@ -775,13 +775,12 @@ def read_bytes(
     ``cache.Published.file_bytes``; None reads the cache's own object it checks out,
     ``RestoredAt.cache_object``); none where those writes remove what the read reaches; else the
     disk's own. Raises the ``OSError`` the read meets: ``IsADirectoryError`` where a restore
-    leaves a directory, ``FileNotFoundError`` where nothing stands. A settle on the event loop's
-    thread refuses a disk read of what is not a regular file (``inline_settle.read_bytes``)."""
+    leaves a directory, ``FileNotFoundError`` where nothing stands."""
     restored = view.restored(path)
     if restored is None:
         if view.removed(path):
             raise state_dir_mod.os_error(errno.ENOENT, path)
-        return inline_settle.read_bytes(path)
+        return path.read_bytes()
     record = restored.opened_file(path)
     if record is not None and published is not None:
         return published.file_bytes(record["hash"])

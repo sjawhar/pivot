@@ -115,6 +115,37 @@ def test_a_lock_linked_into_a_restored_tree_reads_as_the_restore_writes_it(
 
 
 @_PLACES
+def test_a_lock_the_ordering_reads_through_a_link_into_a_restored_tree_decodes_as_restored(
+    tmp_path: pathlib.Path, place: Callable[[pathlib.Path, pathlib.Path, dict[str, bytes]], None]
+) -> None:
+    """.pivot/stages/b.lock is a user's symlink to data/a/b.lock (a file of its own in the
+    control); the run restores data/a, whose listing holds b.lock. Ordering a stage's two locks
+    reads each without a word (``lock._LockFile.committed``): through the prediction's view it
+    decodes the restored lock, as the run's read decodes the file once the restore ran."""
+    scratch = lock.StageLock("b", tmp_path / "scratch")
+    _ = scratch.write(_helper_lock_data())
+    files = {"b.lock": scratch.path.read_bytes()}
+    data_a = tmp_path / "data" / "a"
+    path = tmp_path / ".pivot" / "stages" / "b.lock"
+    place(path, data_a / "b.lock", {"": files["b.lock"]})
+    view = workspace.Foreseen.empty()
+    view.restore(data_a, _helper_restored(tmp_path / "cache", files))
+    foreseen_identity = lock._lock_identity(path, view)
+    assert foreseen_identity is not None
+
+    foreseen = lock._LockFile(
+        path, foreseen_identity, view, cache.Published(tmp_path / "cache")
+    ).committed()
+    _helper_restore_on_disk(data_a, files)
+    run_identity = lock._lock_identity(path, workspace.DISK)
+    assert run_identity is not None
+    run = lock._LockFile(path, run_identity, workspace.DISK, None).committed()
+
+    assert run is not None
+    assert foreseen == run
+
+
+@_PLACES
 def test_an_instance_directory_linked_into_a_restored_tree_lists_its_restored_locks(
     tmp_path: pathlib.Path, place: Callable[[pathlib.Path, pathlib.Path, dict[str, bytes]], None]
 ) -> None:

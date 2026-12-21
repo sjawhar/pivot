@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, final, override
 import pytest
 
 from pivot import config, decision_inputs, exceptions, explain, loaders, run_history, skip
+from pivot import state_dir as state_dir_mod
 from pivot.executor import settle, worker
 from pivot.remote import run_cache
 from pivot.storage import (
@@ -35,12 +36,14 @@ from pivot.types import (
     ArtifactIdentity,
     ArtifactRef,
     ArtifactTag,
+    DeferredWrites,
     HashInfo,
     OutputMessage,
     StageResult,
     StageStatus,
 )
 from tests import helpers
+from tests.remote import test_remote_run_cache as restores
 
 if TYPE_CHECKING:
     import multiprocessing as mp
@@ -170,6 +173,103 @@ def _helper_output_free(root: pathlib.Path) -> bool:
     taken = threading.Event()
     threading.Thread(target=functools.partial(_helper_take_write, root, taken), daemon=True).start()
     return taken.wait(timeout=10)
+
+
+def _helper_lock(
+    before: Callable[[artifact_lock.LockMode], None],
+    real: Callable[..., artifact_lock.LockHandle],
+    writes: settle.StepWrites,
+    step: decision_inputs.Step,
+    stage: skip.DecisionStage,
+    outs_mode: artifact_lock.LockMode,
+) -> artifact_lock.LockHandle:
+    """``settle.StepWrites.lock`` (``real``), with ``before`` run on the mode first."""
+    before(outs_mode)
+    return real(writes, step, stage, outs_mode)
+
+
+def _helper_take_nothing(mode: artifact_lock.LockMode) -> None:
+    del mode
+
+
+@final
+class _HelperSteps:
+    """Each mode a step takes its artifact locks on its stage's outputs in
+    (``settle.StepWrites.lock``; a prediction's foreseen locks too), with ``before`` run on the
+    mode first, and the outcome of each decision it makes (``skip.decide``), in order."""
+
+    def __init__(
+        self,
+        mocker: MockerFixture,
+        before: Callable[[artifact_lock.LockMode], None] = _helper_take_nothing,
+    ) -> None:
+        self._locks: Any = mocker.patch.object(
+            settle.StepWrites,
+            "lock",
+            autospec=True,
+            side_effect=functools.partial(_helper_lock, before, settle.StepWrites.lock),
+        )
+        self._decided: list[skip.Decision] = _helper_decisions(mocker)
+
+    def taken(self) -> tuple[list[artifact_lock.LockMode], list[str]]:
+        """The lock modes and decision outcomes since the last call."""
+        modes = [call.args[3] for call in self._locks.call_args_list]
+        outcomes = [decision.outcome for decision in self._decided]
+        self._locks.reset_mock()
+        self._decided.clear()
+        return modes, outcomes
+
+
+def _helper_never_ran(
+    project: pathlib.Path, worker_env: pathlib.Path, output_queue: mp.Queue[OutputMessage]
+) -> None:
+    """Nothing: the stage has never run, so it has no lock file."""
+    del project, worker_env, output_queue
+
+
+def _helper_ran_once(
+    project: pathlib.Path, worker_env: pathlib.Path, output_queue: mp.Queue[OutputMessage]
+) -> None:
+    """The stage ran over raw.txt: its lock file and output match."""
+    _helper_ran(_helper_info(project, worker_env), worker_env, output_queue)
+
+
+def _helper_changed_since_its_run(
+    project: pathlib.Path, worker_env: pathlib.Path, output_queue: mp.Queue[OutputMessage]
+) -> None:
+    """The stage ran over raw.txt, which changed since: its lock file records other bytes, and
+    no row matches."""
+    _helper_ran_once(project, worker_env, output_queue)
+    (project / "raw.txt").write_text("changed")
+
+
+def _helper_release(settled: settle.Settled) -> None:
+    """Let go of the artifact locks a settle holds for a stage it sends to run."""
+    if settled.held is not None:
+        settled.held.release()
+
+
+def _helper_applied(settled: settle.Settled) -> tuple[object, ...]:
+    """What a settle that applied its decision hands the run: the decision's outcome, reason and
+    run key, what it holds and names, and its result, whose deferred writes carry the file hashes
+    the settle read (``settle.with_file_hashes``) as the coordinator saves them, the later of two
+    for one path winning, by path and hash: a restore that runs again writes new files."""
+    assert settled.result is not None, settled
+    result = settle.with_file_hashes(settled.result, settled.file_hash_entries)
+    deferred = result["deferred_writes"] if "deferred_writes" in result else DeferredWrites()
+    entries = deferred["file_hash_entries"] if "file_hash_entries" in deferred else []
+    return (
+        settled.decision.outcome,
+        settled.decision.reason,
+        settled.decision.run_key,
+        settled.held,
+        settled.remote_miss,
+        settled.remote_unreachable,
+        settled.produced,
+        {key: value for key, value in result.items() if key != "deferred_writes"},
+        {key: value for key, value in deferred.items() if key != "file_hash_entries"},
+        {entry[0]: entry[5] for entry in entries},
+    )
 
 
 def test_settle_skips_without_a_worker_and_hands_back_the_file_hashes_it_read(
@@ -348,6 +448,104 @@ def test_settle_restores_a_local_row_inside_the_naming_unit(
     assert _helper_output_free(project), "the settle left an artifact lock held"
 
 
+def _helper_local_row(
+    project: pathlib.Path,
+    worker_env: pathlib.Path,
+    output_queue: mp.Queue[OutputMessage],
+    request: pytest.FixtureRequest,
+) -> run_cache.RemoteRef | None:
+    """The stage ran over raw.txt, and its lock file and output are gone since, as a checkout of
+    a commit without them leaves them: its local row restores it. No remote."""
+    del request
+    _helper_ran_once(project, worker_env, output_queue)
+    restores._lose_lock_and_outputs(restores._Clone(project, worker_env))
+    return None
+
+
+def _helper_remote_row(
+    project: pathlib.Path,
+    worker_env: pathlib.Path,
+    output_queue: mp.Queue[OutputMessage],
+    request: pytest.FixtureRequest,
+) -> run_cache.RemoteRef | None:
+    """The stage ran over raw.txt and its run was pushed to an S3 remote; its lock file, output,
+    local row and cache objects are gone since, so the remote's row restores it, downloading
+    those objects."""
+    info = _helper_info(project, worker_env)
+    clone = restores._Clone(project, worker_env)
+    remote = restores.open_test_remote(request, "s3")
+    pushed = restores._push(
+        remote, clone, info, helpers.run_and_apply(info, worker_env, output_queue)
+    )
+    with state.StateDB(info["state_dir"]) as db:
+        pruned = db.prune_run_cache(frozenset[str]())
+    assert pruned == 1, "the prune dropped the run's row"
+    restores._lose_lock_and_outputs(clone)
+    restores._lose_objects(clone, pushed.objects)
+    return restores._ref(remote)
+
+
+def _helper_undo_restore(
+    project: pathlib.Path, worker_env: pathlib.Path, settled: settle.Settled
+) -> None:
+    """Remove what ``settled``'s run-cache restore wrote: the lock file, the output, and each
+    object it downloaded."""
+    assert settled.result is not None, settled
+    assert "deferred_writes" in settled.result, settled.result
+    deferred = settled.result["deferred_writes"]
+    clone = restores._Clone(project, worker_env)
+    restores._lose_lock_and_outputs(clone)
+    downloads = deferred["remote_hashes"] if "remote_hashes" in deferred else []
+    restores._lose_objects(clone, [hashed for each in downloads for hashed in each["hashes"]])
+
+
+@pytest.mark.parametrize(
+    ("prepare", "under_read"),
+    [
+        pytest.param(_helper_local_row, "run_cache", id="local"),
+        pytest.param(_helper_remote_row, "run", id="remote"),
+    ],
+)
+def test_a_stage_with_no_lock_file_restores_its_row_as_the_two_phase_settle_does(  # noqa: PLR0913 - the project, its queue and the case
+    project: pathlib.Path,
+    worker_env: pathlib.Path,
+    output_queue: mp.Queue[OutputMessage],
+    mocker: MockerFixture,
+    request: pytest.FixtureRequest,
+    prepare: Callable[..., run_cache.RemoteRef | None],
+    under_read: str,
+) -> None:
+    """The stage's run-cache row restores it, from the local run cache or from the remote. With
+    no lock file, its settle takes WRITE and decides once. Then, with the workspace put back as
+    it was and an empty lock file in place, which reads as no lock, the settle takes READ and
+    decides (no remote row is read there), then WRITE and decides again, as for every stage whose
+    lock file stands. Both restore the row with no worker, with the same outcome, reason, run
+    key, result, records, lock file and output."""
+    remote = prepare(project, worker_env, output_queue, request)
+    info = _helper_info(project, worker_env)
+    lock_path = lock.StageLock(helpers.WORKER_STAGE, lock.get_stages_dir(info["state_dir"])).path
+    output = helpers.worker_output_path(project)
+    steps = _HelperSteps(mocker)
+    executions = mocker.spy(worker, "execute_stage")
+
+    settled = _helper_settle(info, worker_env, remote=remote)
+    once = (_helper_applied(settled), lock_path.read_text(), output.read_text())
+    taken = steps.taken()
+    _helper_undo_restore(project, worker_env, settled)
+    lock_path.write_text("")
+    two_phase = _helper_settle(info, worker_env, remote=remote)
+
+    assert once == (_helper_applied(two_phase), lock_path.read_text(), output.read_text())
+    assert (settled.decision.outcome, once[2]) == ("run_cache", "HELLO")
+    write, read = artifact_lock.LockMode.WRITE, artifact_lock.LockMode.READ
+    assert (taken, steps.taken()) == (
+        ([write], ["run_cache"]),
+        ([read, write], [under_read, "run_cache"]),
+    )
+    executions.assert_not_called()
+    assert _helper_output_free(project), "the settle left an artifact lock held"
+
+
 @contextlib.contextmanager
 def _helper_pruning_unit(
     pruned: list[int],
@@ -494,15 +692,168 @@ def test_settle_holds_the_artifact_locks_of_a_stage_it_sends_to_run(
     assert set(waits) == {(helpers.WORKER_STAGE, artifact_lock.LockMode.WRITE)}
 
 
+@pytest.mark.parametrize(
+    ("prepare", "steps"),
+    [
+        pytest.param(
+            _helper_never_ran, ([artifact_lock.LockMode.WRITE], ["run"]), id="no-lock-file"
+        ),
+        pytest.param(
+            _helper_changed_since_its_run,
+            ([artifact_lock.LockMode.READ, artifact_lock.LockMode.WRITE], ["run", "run"]),
+            id="lock-file",
+        ),
+    ],
+)
+def test_a_stage_with_no_lock_file_takes_one_lock_set_and_decides_once(  # noqa: PLR0913 - the project, its queue and the case
+    project: pathlib.Path,
+    worker_env: pathlib.Path,
+    output_queue: mp.Queue[OutputMessage],
+    mocker: MockerFixture,
+    prepare: Callable[[pathlib.Path, pathlib.Path, mp.Queue[OutputMessage]], None],
+    steps: tuple[list[artifact_lock.LockMode], list[str]],
+) -> None:
+    """A stage with no lock file cannot skip, so its settle takes WRITE on its output at once and
+    decides once, under it; a stage whose lock file stands takes READ and decides, then WRITE and
+    decides again. A prediction of the run foresees the same locks, makes the same decisions and
+    decides the stage as the run does."""
+    prepare(project, worker_env, output_queue)
+    info = _helper_info(project, worker_env)
+    taken = _HelperSteps(mocker)
+
+    predicted = _helper_foreseen(info)
+    foreseen = taken.taken()
+    settled = _helper_settle(info, worker_env)
+    _helper_release(settled)
+
+    assert (taken.taken(), foreseen) == (steps, steps)
+    assert settled.result is None, settled
+    assert (predicted.outcome, predicted.reason, predicted.run_key) == (
+        settled.decision.outcome,
+        settled.decision.reason,
+        settled.decision.run_key,
+    )
+
+
+def _helper_put_back(
+    saved: pathlib.Path, lock_path: pathlib.Path, mode: artifact_lock.LockMode
+) -> None:
+    """Move the stage's lock file back from ``saved`` to ``lock_path`` as the settle takes WRITE,
+    as another process's run of the stage that ends just then writes it."""
+    if mode is artifact_lock.LockMode.WRITE:
+        os.replace(saved, lock_path)
+
+
+def _helper_memberships(records: Any) -> list[tuple[object, ...]]:
+    """The lock, the lock data, the state directory and the mapped stage of each membership
+    ``records`` (a spy of ``settle.record_membership``) was asked to record since the last call."""
+    calls = [(call.args[0].path, *call.args[1:]) for call in records.call_args_list]
+    records.reset_mock()
+    return calls
+
+
+def test_a_lock_file_written_after_the_settle_looked_is_read_under_write(
+    project: pathlib.Path,
+    worker_env: pathlib.Path,
+    output_queue: mp.Queue[OutputMessage],
+    mocker: MockerFixture,
+) -> None:
+    """The stage ran and its lock file matches, so its settle skips it under READ. Then the lock
+    file is moved away: the next settle finds none and takes WRITE, and as it does, another
+    process's run of the stage writes that lock file back. The decision under WRITE reads it and
+    skips the stage as the settle under READ did: the same outcome, reason, run key, result and
+    membership record, with no worker and no artifact lock held."""
+    info = _helper_info(project, worker_env)
+    _helper_ran(info, worker_env, output_queue)
+    lock_path = lock.StageLock(helpers.WORKER_STAGE, lock.get_stages_dir(info["state_dir"])).path
+    saved = project / "saved.lock"
+    memberships = mocker.spy(settle, "record_membership")
+    steps = _HelperSteps(mocker, functools.partial(_helper_put_back, saved, lock_path))
+    executions = mocker.spy(worker, "execute_stage")
+
+    under_read = _helper_settle(info, worker_env)
+    read_steps, read_memberships = steps.taken(), _helper_memberships(memberships)
+    os.replace(lock_path, saved)
+    settled = _helper_settle(info, worker_env)
+
+    assert _helper_applied(settled) == _helper_applied(under_read)
+    assert _helper_memberships(memberships) == read_memberships
+    assert (settled.decision.outcome, len(read_memberships)) == ("skip", 1)
+    assert (read_steps, steps.taken()) == (
+        ([artifact_lock.LockMode.READ], ["skip"]),
+        ([artifact_lock.LockMode.WRITE], ["skip"]),
+    )
+    executions.assert_not_called()
+    assert _helper_output_free(project), "the settle left an artifact lock held"
+
+
+@pytest.mark.usefixtures("set_project_root")
+@pytest.mark.parametrize(
+    ("prepare", "steps", "reason"),
+    [
+        pytest.param(
+            _helper_ran_once,
+            ([artifact_lock.LockMode.READ], ["skip"]),
+            "unchanged",
+            id="lock-file-in-the-other-state-dir",
+        ),
+        pytest.param(
+            _helper_never_ran,
+            ([artifact_lock.LockMode.WRITE], ["run"]),
+            "No previous run",
+            id="no-lock-file",
+        ),
+    ],
+)
+def test_a_stage_whose_lock_file_is_in_the_other_state_dir_takes_both_phases(  # noqa: PLR0913 - the project, its queue and the case
+    project: pathlib.Path,
+    worker_env: pathlib.Path,
+    output_queue: mp.Queue[OutputMessage],
+    mocker: MockerFixture,
+    prepare: Callable[[pathlib.Path, pathlib.Path, mp.Queue[OutputMessage]], None],
+    steps: tuple[list[artifact_lock.LockMode], list[str]],
+    reason: str,
+) -> None:
+    """The project's ``core.state_dir`` moved from .pivot to state/, where the stage keeps its
+    state now. A stage whose lock file is in .pivot, the project's other state directory, which
+    its decision reads it from, takes READ and skips there, as before the move. A stage with a
+    lock file in neither takes WRITE at once and decides once. A prediction of the run takes the
+    same steps and decides as the run does."""
+    prepare(project, worker_env, output_queue)
+    (project / ".pivot" / "config.yaml").write_text("core:\n  state_dir: state\n")
+    info = _helper_info(project, worker_env)
+    info["state_dir"] = state_dir_mod.resolve_state_dir_value(project, "state")
+    taken = _HelperSteps(mocker)
+
+    predicted = _helper_foreseen(info)
+    foreseen = taken.taken()
+    settled = _helper_settle(info, worker_env)
+    _helper_release(settled)
+
+    assert (taken.taken(), foreseen) == (steps, steps)
+    assert (settled.decision.reason, predicted.reason) == (reason, reason)
+
+
 def test_settle_fails_cannot_run_without_a_worker(
     project: pathlib.Path, worker_env: pathlib.Path, mocker: MockerFixture
 ) -> None:
     """A stage whose dependency is missing fails in the settle, with the decision's reason and
-    no run key: no worker runs it, and no artifact lock stays held."""
+    no run key: no worker runs it, and no artifact lock stays held. With an empty lock file,
+    which reads as no lock, the settle refuses it under READ, as for every stage whose lock file
+    stands; with no lock file it takes WRITE and refuses it there, with the same outcome, reason,
+    run key, result and records."""
     (project / "raw.txt").unlink()
+    info = _helper_info(project, worker_env)
+    lock_path = lock.StageLock(helpers.WORKER_STAGE, lock.get_stages_dir(info["state_dir"])).path
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.write_text("")
+    steps = _HelperSteps(mocker)
     executions = mocker.spy(worker, "execute_stage")
 
-    settled = _helper_settle(_helper_info(project, worker_env), worker_env)
+    under_read = _helper_settle(info, worker_env)
+    read_steps = steps.taken()
+    lock_path.unlink()
+    settled = _helper_settle(info, worker_env)
 
     assert settled.result is not None, settled
     assert (
@@ -512,6 +863,11 @@ def test_settle_fails_cannot_run_without_a_worker(
         settled.held,
     ) == ("cannot_run", StageStatus.FAILED, "Missing deps: raw", None)
     assert _helper_decided(settled.result) == ("cannot_run", None)
+    assert _helper_applied(settled) == _helper_applied(under_read)
+    assert (read_steps, steps.taken()) == (
+        ([artifact_lock.LockMode.READ], ["cannot_run"]),
+        ([artifact_lock.LockMode.WRITE], ["cannot_run"]),
+    )
     executions.assert_not_called()
     assert _helper_output_free(project), "the settle left an artifact lock held"
 
@@ -577,9 +933,9 @@ def test_settle_fails_a_stage_whose_locks_the_filesystem_refuses_as_its_predicti
     mocker: MockerFixture,
 ) -> None:
     """The state directory's filesystem refuses ``flock()`` (ENOSYS), so the run's settle cannot
-    take the stage's READ locks: it fails the stage there, before any decision, cannot_run with
-    that refusal as its reason and no run key, with no worker and no lock held. A prediction of
-    the run, which takes no lock, reads the same refusal (``artifact_lock.flock_refused``) and
+    take the stage's artifact locks: it fails the stage there, before any decision, cannot_run
+    with that refusal as its reason and no run key, with no worker and no lock held. A prediction
+    of the run, which takes no lock, reads the same refusal (``artifact_lock.flock_refused``) and
     fails the stage the same."""
     info = _helper_info(project, worker_env)
     lock_dir = info["state_dir"] / "locks"
@@ -674,22 +1030,27 @@ def test_a_stages_later_lock_refusal_fails_its_prediction_as_the_run(
 
 
 def _helper_lock_unreadable(lock_path: pathlib.Path, decision: skip.Decision) -> None:
-    """Put a directory in place of the stage's lock once a decision returns, as another process
-    can between the settle's decisions: each later read of the lock fails."""
+    """Put a directory in place of the stage's lock file once a decision returns, as another
+    process can between the settle's decisions: each later read of the lock fails."""
     del decision
     if not lock_path.is_dir():
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path.unlink()
         lock_path.mkdir()
 
 
 def test_settle_forgets_its_decision_before_it_decides_again(
-    project: pathlib.Path, worker_env: pathlib.Path, mocker: MockerFixture
+    project: pathlib.Path,
+    worker_env: pathlib.Path,
+    output_queue: mp.Queue[OutputMessage],
+    mocker: MockerFixture,
 ) -> None:
-    """No previous run: the decision under READ sends the stage to run. Before the decision
-    under WRITE, a directory takes the lock's place, and that decision's read of the lock fails.
-    The settle's step forgets its decision before each decision, so the error comes after no
-    decision: the settle fails the stage cannot_run with no run key and the error naming the
-    lock, as each prediction of the same lock does. No artifact lock stays held."""
+    """The stage ran over raw.txt, which changed since: the decision under READ sends it to run.
+    Before the decision under WRITE, a directory takes the lock file's place, and that decision's
+    read of the lock fails. The settle's step forgets its decision before each decision, so the
+    error comes after no decision: the settle fails the stage cannot_run with no run key and the
+    error naming the lock, as each prediction of the same lock does. No artifact lock stays
+    held."""
+    _helper_changed_since_its_run(project, worker_env, output_queue)
     info = _helper_info(project, worker_env)
     lock_path = lock.StageLock(helpers.WORKER_STAGE, lock.get_stages_dir(info["state_dir"])).path
     decided = _helper_decisions(mocker, functools.partial(_helper_lock_unreadable, lock_path))
@@ -700,7 +1061,9 @@ def test_settle_forgets_its_decision_before_it_decides_again(
     assert (settled.result["status"], settled.held) == (StageStatus.FAILED, None), settled
     assert _helper_decided(settled.result) == ("cannot_run", None)
     assert str(lock_path) in settled.result["reason"], settled.result
-    assert [(told.outcome, told.reason) for told in decided] == [("run", "No previous run")]
+    assert [(told.outcome, told.reason) for told in decided] == [
+        ("run", "Input dependencies changed")
+    ]
     assert _helper_output_free(project), "the settle left an artifact lock held"
 
 
@@ -754,12 +1117,25 @@ def _helper_wait_into(
         raised.append(exc)
 
 
+@pytest.mark.parametrize(
+    ("prepare", "mode"),
+    [
+        pytest.param(_helper_never_ran, artifact_lock.LockMode.WRITE, id="no-lock-file"),
+        pytest.param(_helper_ran_once, artifact_lock.LockMode.READ, id="lock-file"),
+    ],
+)
 def test_a_stopped_run_ends_its_settles_wait_for_an_artifact_lock(
-    project: pathlib.Path, worker_env: pathlib.Path
+    project: pathlib.Path,
+    worker_env: pathlib.Path,
+    output_queue: mp.Queue[OutputMessage],
+    prepare: Callable[[pathlib.Path, pathlib.Path, mp.Queue[OutputMessage]], None],
+    mode: artifact_lock.LockMode,
 ) -> None:
-    """Another process holds WRITE on the stage's output, so the settle waits for READ on it.
-    Once the run's stop flag is set, the settle raises ``RunStopped`` while that process still
-    holds the lock, and holds no artifact lock."""
+    """Another process holds WRITE on the stage's output, so the settle waits for its first lock
+    on it: WRITE for a stage with no lock file, READ for one whose lock file stands. Once the
+    run's stop flag is set, the settle raises ``RunStopped`` while that process still holds the
+    lock, and holds no artifact lock."""
+    prepare(project, worker_env, output_queue)
     info = _helper_info(project, worker_env)
     holder = artifact_lock.LocalFlockLockService(project / ".pivot" / "locks").acquire_many(
         [artifact_lock.LockRequest(key=helpers.WORKER_STAGE, mode=artifact_lock.LockMode.WRITE)]
@@ -789,7 +1165,7 @@ def test_a_stopped_run_ends_its_settles_wait_for_an_artifact_lock(
 
     assert ended_while_held, "the settle went on waiting after its run stopped"
     assert [type(exc) for exc in raised] == [exceptions.RunStopped], raised
-    assert set(waits) == {(helpers.WORKER_STAGE, artifact_lock.LockMode.READ)}
+    assert set(waits) == {(helpers.WORKER_STAGE, mode)}
     assert _helper_output_free(project), "the settle left an artifact lock held"
 
 

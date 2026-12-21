@@ -15,7 +15,9 @@ import os
 import pathlib
 import pkgutil
 import py_compile
+import subprocess
 import sys
+import types
 import zipfile
 import zipimport
 from typing import TYPE_CHECKING, cast, final, override
@@ -26,6 +28,7 @@ import xxhash
 from pivot import (
     config,
     import_origin,
+    loaded_source,
     path_walk,
     restored_archive,
     restored_load,
@@ -36,7 +39,6 @@ from pivot import types as pivot_types
 from pivot.storage import cache, listing, lock, restore_record, workspace
 
 if TYPE_CHECKING:
-    import types
     from collections.abc import Callable, Mapping
 
     from pytest_mock import MockerFixture
@@ -298,6 +300,67 @@ def test_a_directory_the_writes_make_is_searched_as_the_hook_a_new_worker_asks_t
     assert origins == [str(entry / name) for name in found for _side in specs], specs
 
 
+@pytest.mark.parametrize(
+    ("hooks", "found"),
+    [
+        pytest.param((_CUSTOM_HOOK,), ("genpkg",), id="a-hook-of-its-own-suffixes-first"),
+        pytest.param((), (), id="the-default-hooks"),
+    ],
+)
+def test_a_directory_the_writes_make_extends_a_package_path_as_the_hook_a_new_worker_asks_takes_it(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hooks: "tuple[Callable[[str], object], ...]",
+    found: tuple[str, ...],
+) -> None:
+    """A restore makes `gen`, the search path of package `vr_ns`, which no hook takes on the
+    disk, holding the module `genpkg.py` beside the directory `genpkg`. A new worker's
+    `pkgutil.extend_path` of `vr_ns.genpkg` asks the first path hook that takes `gen`: one
+    `FileFinder.path_hook` made to load only `.custom` files finds the directory, a namespace
+    portion, and adds it; the default ones find the module and add nothing. The parent and the
+    child each extend the path as the worker's `pkgutil` does once the restore ran."""
+    entry = tmp_path.resolve() / "gen"
+    data = b"VALUE = 1\n"
+    key = _helper_object(tmp_path / "cache", data)
+    members = ("genpkg.py", "genpkg/inner.py")
+    view = workspace.Foreseen.empty()
+    view.restore(
+        entry,
+        restore_record.Restored(
+            pivot_types.DirHash(hash="f" * 16, size=len(members) * len(data), nfiles=len(members)),
+            listing.DirListing(
+                files=[
+                    pivot_types.DirManifestEntry(
+                        relpath=relpath, hash=key, size=len(data), isexec=False
+                    )
+                    for relpath in members
+                ],
+                empty_dirs=[],
+            ),
+        ),
+    )
+    stores = lock.ForeseenStores.apart(tmp_path / "cache", view=view)
+    package = types.ModuleType("vr_ns")
+    package.__path__ = [str(entry)]
+    monkeypatch.setitem(sys.modules, "vr_ns", package)
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    monkeypatch.setattr(sys, "path_hooks", [*hooks, *sys.path_hooks])
+    with contextlib.ExitStack() as scratch:
+        child = _helper_overlay(view_finder.overlay_records(stores, scratch).records)
+        extended = [
+            view_finder.overlay(stores).extend_path([], "vr_ns.genpkg"),
+            child.extend_path([], "vr_ns.genpkg"),
+        ]
+    for relpath in members:
+        (entry / relpath).parent.mkdir(parents=True, exist_ok=True)
+        (entry / relpath).write_bytes(data)
+    monkeypatch.setattr(sys, "path_importer_cache", {})
+    run = pkgutil.extend_path([], "vr_ns.genpkg")
+
+    assert run == [str(entry / name) for name in found], run
+    assert extended == [run, run], extended
+
+
 # --- What a record carries of a restored file's bytes ---
 
 
@@ -383,6 +446,66 @@ def test_a_data_file_only_a_download_publishes_sends_its_digest_alone(
             child.read_bytes(str(placed))
 
 
+_CARRIED = b"VALUE = 'carried'\n" * 64
+_CARRIED_DIGEST = xxhash.xxh64(_CARRIED).hexdigest()
+_OTHER = b"VALUE = 'other'\n" * 64
+
+
+@pytest.mark.parametrize(
+    ("again", "started"),
+    [
+        pytest.param(
+            restored_records.bytes_payload(_CARRIED_DIGEST, _CARRIED), 1, id="the-same-records"
+        ),
+        pytest.param(
+            restored_records.bytes_payload(xxhash.xxh64(_OTHER).hexdigest(), _OTHER),
+            2,
+            id="another-object",
+        ),
+        pytest.param(
+            restored_records.digest_payload(_CARRIED_DIGEST), 2, id="the-same-object-not-carried"
+        ),
+    ],
+)
+def test_a_kept_confirmation_is_keyed_by_a_carried_files_digest_not_its_bytes(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: "MockerFixture",
+    again: str,
+    started: int,
+) -> None:
+    """The records given an interpreter that confirms `vr_kept` carry the bytes of `gen_mod.py`,
+    a module only a download of the run publishes. The kept confirmation's key names that
+    object by its digest, without its bytes; the same records reuse it, and a record of another
+    object, or of the same one without its bytes, starts an interpreter again."""
+    root = tmp_path.resolve()
+    (root / "disk").mkdir()
+    (root / "disk" / "vr_kept.py").write_text("VALUE = 1\n")
+    placed = str(root / "proj" / "gen_mod.py")
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    monkeypatch.setattr(sys, "path", [str(root / "disk"), *sys.path])
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    monkeypatch.setattr(loaded_source, "_confirmed", type(loaded_source._confirmed)())
+    spawned = mocker.spy(subprocess, "run")
+    carried = restored_records.bytes_payload(_CARRIED_DIGEST, _CARRIED)
+
+    first, failure = loaded_source._confirm(
+        ["vr_kept"], {placed: restored_records.record(0o100444, carried)}, ()
+    )
+    assert failure is None
+    keys = repr(list(loaded_source._confirmed))
+    second, failure = loaded_source._confirm(
+        ["vr_kept"], {placed: restored_records.record(0o100444, again)}, ()
+    )
+
+    assert failure is None
+    assert first == second == {"vr_kept": (("file", str(root / "disk" / "vr_kept.py")), False)}
+    assert _CARRIED_DIGEST in keys and _CARRIED.hex() not in keys, (
+        "the key names the carried file by its digest, without its bytes"
+    )
+    assert spawned.call_count == started
+
+
 @pytest.mark.parametrize(
     "suffix",
     [pytest.param(_EXTENSION, id="an-extension-module"), pytest.param(".py", id="a-source-file")],
@@ -408,6 +531,36 @@ def test_a_restored_module_file_is_recorded_alike_by_the_parent_and_the_child(
         found = _helper_overlay(records, child).path_spec("fastmod", [str(project)])
 
     assert found is not None and found.origin == str(placed), found
+    assert parent["bytes", str(placed)] == child["bytes", str(placed)] == key, (parent, child)
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [pytest.param(_EXTENSION, id="an-extension-module"), pytest.param(".py", id="a-source-file")],
+)
+def test_a_restored_module_file_an_editable_install_maps_is_recorded_alike_by_parent_and_child(
+    tmp_path: pathlib.Path, suffix: str
+) -> None:
+    """setuptools' editable finder maps `fastmod` to `proj/fastmod`, where a restore leaves a
+    module file, an extension module (which the child creates from its private copy) as a
+    source file: through the editable lookup (`Overlay.editable_spec`), the parent and the
+    child record its bytes as one answer, its object's digest."""
+    data = b"\x7fELF not a real extension, never loaded by a lookup\n"
+    key = _helper_object(tmp_path / "cache", data)
+    project = tmp_path / "proj"
+    placed = project / f"fastmod{suffix}"
+    view = workspace.Foreseen.empty()
+    view.restore(placed, _helper_restored_file(key, len(data)))
+    stores = lock.ForeseenStores.apart(tmp_path / "cache", view=view)
+    mapping = {"fastmod": str(project / "fastmod")}
+    parent, child = _Facts(), _Facts()
+
+    found = [view_finder.overlay(stores, parent).editable_spec(mapping, "fastmod")]
+    with contextlib.ExitStack() as scratch:
+        records = view_finder.overlay_records(stores, scratch).records
+        found.append(_helper_overlay(records, child).editable_spec(mapping, "fastmod"))
+
+    assert [spec.origin for spec in found if spec is not None] == [str(placed)] * 2, found
     assert parent["bytes", str(placed)] == child["bytes", str(placed)] == key, (parent, child)
 
 
@@ -919,6 +1072,52 @@ def test_parent_and_child_follow_a_whole_directory_checkout_to_its_tree(
             for path in (root / "values.py", target / "values.py"):
                 assert reads.realpath(str(path)) == str(target / "values.py")
                 assert reads.read_bytes(str(path)) == b"VALUE = 1\n"
+
+
+@pytest.mark.parametrize(
+    "object_mode",
+    [
+        pytest.param(0o444, id="the-mode-pivot-publishes"),
+        pytest.param(0o644, id="a-mode-set-outside-pivot"),
+    ],
+)
+def test_a_hard_linked_restore_is_recorded_with_its_objects_own_mode(
+    tmp_path: pathlib.Path, object_mode: int
+) -> None:
+    """A restore hard-links `values.py` to its cache object: the restored file is that object's
+    own inode, so the parent and the child each record its entry with the object's mode, the
+    one Pivot publishes it with or one something outside Pivot gave it, as the run's worker
+    reads it once the restore ran."""
+    cache_root = tmp_path / "cache"
+    key = "1234567890abcdef"
+    object_file = cache_root / key[:2] / key[2:]
+    object_file.parent.mkdir(parents=True)
+    object_file.write_bytes(b"VALUE = 1\n")
+    object_file.chmod(object_mode)
+    placed = tmp_path / "package" / "values.py"
+    view = workspace.Foreseen.empty()
+    view.restore(
+        placed,
+        restore_record.Restored(
+            pivot_types.FileHash(hash=key, isexec=False),
+            None,
+            size=10,
+            checkouts={"": restore_record.Checkout(config.CheckoutMode.HARDLINK, object_file)},
+        ),
+    )
+    stores = lock.ForeseenStores.apart(cache_root, view=view)
+    parent, child = _Facts(), _Facts()
+    with contextlib.ExitStack() as scratch:
+        records = view_finder.overlay_records(stores, scratch).records
+        for reads in (view_finder.overlay(stores, parent), _helper_overlay(records, child)):
+            assert reads.is_file(str(placed))
+    placed.parent.mkdir()
+    os.link(object_file, placed)
+
+    assert parent["entry", str(placed)] == child["entry", str(placed)] == placed.lstat().st_mode, (
+        parent["entry", str(placed)],
+        child["entry", str(placed)],
+    )
 
 
 # --- The record codec ---

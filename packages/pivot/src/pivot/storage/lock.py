@@ -34,15 +34,7 @@ from typing import TYPE_CHECKING, NamedTuple, cast, final, override
 
 import yaml
 
-from pivot import (
-    display,
-    exceptions,
-    gc_guard,
-    inline_settle,
-    path_policy,
-    read_warnings,
-    yaml_config,
-)
+from pivot import display, exceptions, gc_guard, path_policy, read_warnings, yaml_config
 from pivot import state_dir as state_dir_mod
 from pivot.storage import cache, listing, restore_record, workspace
 from pivot.types import (
@@ -249,10 +241,10 @@ def _read_text(
     """The text of the file ``path`` once the run's earlier writes ran, as reads through ``view``
     with ``published`` give its bytes (``workspace.read_bytes``), decoded as a text-mode ``open``
     decodes them. The disk (``workspace.DISK``, the run's view) restores and removes nothing, so
-    there the bytes are the file's own, read with one open (``inline_settle.read_bytes``, which
-    in a settle on the event loop's thread refuses an entry that is not a regular file)."""
+    there the bytes are the file's own, read with one open."""
     if view is workspace.DISK:
-        data = inline_settle.read_bytes(path)
+        with open(path, "rb") as file:
+            data = file.read()
     else:
         data = workspace.read_bytes(view, path, published)
     # Not a text-mode open of the file: YAML's error marks would name the file in place of
@@ -523,9 +515,6 @@ def _ordering_view(
             first_outputs=None,
         )
     else:
-        inline_settle.refuse_wait(
-            "a listing of every run in two state directories, to order a stage's two locks"
-        )
         view = _list_runs(databases, dirs, newest, markers, prefetch=ordering is not None)
     if ordering is not None:
         ordering["views"][dirs] = view

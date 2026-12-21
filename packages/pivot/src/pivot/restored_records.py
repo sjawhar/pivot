@@ -52,6 +52,15 @@ def digest_payload(digest: str) -> str:
     return f"{_DIGEST}{digest}:"
 
 
+def confirmation_key(value: str) -> str:
+    """`record`'s `value` as a kept confirmation is keyed by it: a carried file's bytes
+    (`bytes_payload`) left out, since its object's digest fixes them; every other field kept."""
+    fields = value.split(":", 4)
+    if len(fields) == 5 and fields[3].startswith(_BYTES):
+        return ":".join(fields[:4])
+    return value
+
+
 def fields(records: "Mapping[str, str]") -> list[str]:
     """The stdin section of `records`, by path: their count, then each path and its record, in
     sorted path order."""

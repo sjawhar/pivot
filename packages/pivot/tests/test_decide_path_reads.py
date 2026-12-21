@@ -779,7 +779,7 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         },
         "_ordering_databases": {"(state_dir / 'state.lmdb').is_dir()": CONTROL_PATHS},
         "_read_text": {
-            "inline_settle.read_bytes(path)": VIEW,
+            "open(path, 'rb')": VIEW,
             "workspace.DISK in view is workspace.DISK": DISK_IDENTITY,
         },
         "find_orphaned_locks": {
@@ -825,7 +825,7 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
             "stage_files.restore_outputs_to_hashes(store, outs, output_hashes, state_db, listing_lock=listing_lock, restore=False, claims=claims, published=self.published, through=self.foresight.restores)": FORESIGHT_GIVEN
         },
         "settle_stage": {
-            "explain.UNTRACKED in _Settle(step=decision_inputs.Step(stage_name, store=store, state_dir=request.state_dir, project_root=request.project_root, force=request.force), writes=StepWrites(RunWrites(cache_dir=cache_dir, project_root=request.project_root, project_state_dir=state_dir_mod.locate_state_dir(request.project_root), run_id=request.run_id, stop=stop, on_lock_status=on_lock_status), cache.Published(store.cache_dir)), prepare=request.prepare, no_commit=request.no_commit, store=store, producers=producers, state_dbs=dbs, tracked=explain.UNTRACKED, rows=None if remote is None or store.cache_dir is None else _RemoteRows(remote, remote_unreachable, store.cache_dir, stop), inline=on_loop)": NOT_PREDICTED
+            "explain.UNTRACKED in _Settle(step=decision_inputs.Step(stage_name, store=store, state_dir=request.state_dir, project_root=request.project_root, force=request.force), writes=StepWrites(RunWrites(cache_dir=cache_dir, project_root=request.project_root, project_state_dir=state_dir_mod.locate_state_dir(request.project_root), run_id=request.run_id, stop=stop, on_lock_status=on_lock_status), cache.Published(store.cache_dir)), prepare=request.prepare, no_commit=request.no_commit, store=store, producers=producers, state_dbs=dbs, tracked=explain.UNTRACKED, rows=None if remote is None or store.cache_dir is None else _RemoteRows(remote, remote_unreachable, store.cache_dir, stop))": NOT_PREDICTED
         },
     },
     "expansion.py": {
@@ -1038,10 +1038,7 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         "_reached": {"os.path.realpath(directory)": VIEW},
         "_resolution.<locals>.entry": {"os.lstat(candidate)": VIEW},
         "_resolution.<locals>.link": {"os.readlink(at)": VIEW},
-        "read_bytes": {
-            "held.read_bytes()": CACHE_OBJECTS,
-            "inline_settle.read_bytes(path)": PAST_VIEW,
-        },
+        "read_bytes": {"held.read_bytes()": CACHE_OBJECTS, "path.read_bytes()": PAST_VIEW},
         "resolution_entry": {"os.lstat(path)": VIEW},
         "resolution_searchable": {"state_dir_mod.effective_access(path, os.X_OK)": VIEW},
     },
@@ -4380,6 +4377,20 @@ def test_a_module_constant_holding_the_disk_fails_the_read_guard_where_it_is_use
             id="H6b-a-run-only-method-of-a-loop-target",
         ),
         pytest.param(
+            "storage/store.py",
+            "WorkspaceStore.hash_artifact",
+            "savers = {n: loaders.Text() for n in names}\nsavers[0].save(x, p)",
+            ["savers[0].save"],
+            id="H6c-a-write-helper-no-entry-lists-of-a-comprehension-element",
+        ),
+        pytest.param(
+            "storage/store.py",
+            "WorkspaceStore.hash_artifact",
+            "for held in [loaders.Text()]:\n    held.save(x, p)",
+            ["held.save"],
+            id="H6d-a-write-helper-no-entry-lists-of-a-loop-target",
+        ),
+        pytest.param(
             "explain.py",
             "dependency_hashes",
             "held = locks_of(d)\nheld.write(x)",
@@ -4400,7 +4411,10 @@ def test_a_run_only_method_called_through_an_instance_fails_the_write_guard(
     the scan can tell (a parameter, an instance made, an attribute of ``self``, an element of a
     literal container or a comprehension, the target of a loop over one), on a receiver of no
     class it can tell by the method's name (``write``), or a write called through a name
-    ``getattr`` binds: the write guard names the function with that call."""
+    ``getattr`` binds: the write guard names the function with that call. ``write`` is found
+    by its name too, so a write helper no entry lists (``loaders.Text.save``), whose name no
+    fallback holds, is the case that only the class of an element of a comprehension or of a
+    loop's target finds."""
     found = decide_path_scan.module_writes(
         write_contexts[module], _helper_with_call(module, function, write)
     )
