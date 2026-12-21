@@ -16,13 +16,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
 
 
-def _either(
-    first: ignore.MemberFilter, second: ignore.MemberFilter, relpath: str, is_dir: bool
-) -> bool:
-    """The member filter naming each member ``first`` or ``second`` names."""
-    return first(relpath, is_dir) or second(relpath, is_dir)
-
-
 def _record(
     hashed: listing.HashedDirectory, hashed_dirs: dict[str, listing.HashedDirectory] | None
 ) -> types.DirHash:
@@ -607,8 +600,9 @@ class WorkspaceStore:
 
         A directory input leaves out the files ``.pivotignore`` names, read through ``view``
         (``_input_member_filter``), and a directory leaves out unread each entry ``view`` skips
-        (``state_dir.View.skipped``: a prediction's, the entries the run removes before the
-        decision; the disk, ``workspace.DISK``, skips none).
+        (``cache.hash_directory`` through ``state_dir.View.skipped``: a prediction's, the entries
+        the run removes before the decision, but for what a later restore writes again; the disk,
+        ``workspace.DISK``, skips none).
         A file input that is a FIFO, a socket or a device raises ``exceptions.NotAFileError``
         without being opened (``cache.hash_file``, by the rule ``regular_file.open_regular_file``
         states), so the dependency is unreadable.
@@ -618,11 +612,6 @@ class WorkspaceStore:
             ref.tag == types.ArtifactTag.DIRECTORY or state_dir_mod.is_dir(view, path)
         ):
             ignored = self._input_member_filter(ref, view, published)
-            skipped = view.skipped(path)
-            if skipped is not None:
-                ignored = (
-                    skipped if ignored is None else functools.partial(_either, ignored, skipped)
-                )
             hashed = cache.hash_directory(
                 path,
                 state_db,

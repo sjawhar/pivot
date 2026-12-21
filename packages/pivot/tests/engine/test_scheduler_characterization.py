@@ -560,6 +560,22 @@ def test_apply_fail_fast_blocks_ready_and_pending() -> None:
     )
 
 
+def test_apply_fail_fast_leaves_each_stage_it_keeps_as_it_is() -> None:
+    """Fail-fast blocks a ready stage it does not keep, and leaves the one it keeps ready and
+    out of what it returns."""
+    scheduler = _helper_init_scheduler(execution_order=["ready", "kept"])
+
+    blocked = scheduler.apply_fail_fast(keep={"kept"})
+
+    assert (scheduler.get_state("ready"), scheduler.get_state("kept")) == (
+        StageExecutionState.BLOCKED,
+        StageExecutionState.READY,
+    )
+    assert blocked == [("ready", StageExecutionState.READY)]
+    assert list(scheduler.ready_in_order()) == ["kept"]
+    assert scheduler.stop_starting_new is True, "fail-fast did not stop new starts"
+
+
 def test_apply_cancel_marks_ready_and_pending_completed() -> None:
     scheduler = _helper_init_scheduler(
         execution_order=["pending_dep", "ready", "pending", "running"],

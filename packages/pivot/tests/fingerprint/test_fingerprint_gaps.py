@@ -12,9 +12,9 @@ from typing import TYPE_CHECKING
 
 import pytest
 import yaml
-from tests import helpers
+from tests import conftest, helpers
 
-from pivot import fingerprint, run_history
+from pivot import run_history
 from pivot.storage import state
 
 if TYPE_CHECKING:
@@ -5431,7 +5431,7 @@ _BODY_IMPORT_SETTLED = (
 
 
 def test_a_settle_after_a_note_that_changed_nothing_takes_a_body_imports_lookup_by_its_facts(
-    settled_around_a_note: "Callable[[str], None]", fact_check: fingerprint.FactCheck
+    settled_around_a_note: "Callable[[str], None]", fact_check: conftest.FactCheck
 ) -> None:
     """A stage imports a library module in its body, read by name, so its check asks where a
     worker imports it. A run's settle after a note that changed nothing takes that lookup by its

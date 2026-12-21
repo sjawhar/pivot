@@ -705,7 +705,7 @@ def _helper_stage_restore(
     ``store.WorkspaceStore.restore_from_cache`` makes it: its checks before the call
     (``cache.restore_preflight_problem``), whose error it raises, then ``cache.restore_from_cache``
     itself."""
-    problem = cache.restore_preflight_problem(path, record, cache_dir, checkout_modes=modes)
+    problem = cache.restore_preflight_problem(path, record, cache_dir, None, checkout_modes=modes)
     if problem is not None:
         return _helper_said(problem)
     return _helper_ran(

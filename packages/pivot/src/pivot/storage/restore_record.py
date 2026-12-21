@@ -147,6 +147,18 @@ class RestoredAt(NamedTuple):
         listed = (*(member["relpath"] for member in members["files"]), *members["empty_dirs"])
         return any(path == self.relpath or path.startswith(inside) for path in listed)
 
+    def missing_errno(self) -> int:
+        """The error a lookup of the path meets where the restore leaves nothing there
+        (``holds`` False): ``ENOTDIR`` where a file it leaves lies on the way, as the kernel's
+        lookup meets that file first; else ``ENOENT``."""
+        members = self.entry.members
+        if members is None:
+            return errno.ENOTDIR
+        files = {member["relpath"] for member in members["files"]}
+        parts = self.relpath.split("/")
+        on_the_way = ("/".join(parts[:end]) for end in range(1, len(parts)))
+        return errno.ENOTDIR if any(prefix in files for prefix in on_the_way) else errno.ENOENT
+
     def directory(self) -> listing.DirListing | None:
         """The listing of the directory the restore leaves at the path; None for a file."""
         members = self.entry.members
@@ -268,13 +280,15 @@ class Projected(NamedTuple):
 
     mode: int
     """Its type and owner mode; zero for a member a restored directory does not hold, or one
-    below a later removal."""
+    below a later removal that no restore after that removal makes again."""
     found: Found | None
     """The restore keyed at the path or nearest above it; None for a directory a restore makes
     on the way to its entry."""
     held: os.stat_result | None = None
     """For a hard link of an object the cache holds, that object's status, which is the
     entry's."""
+    missing: int = errno.ENOENT
+    """For a zero ``mode``, the error a lookup of the path meets (``RestoredAt.missing_errno``)."""
 
     def linked(self) -> pathlib.Path | None:
         """The cache object a hard link the restore leaves at the path is (``Found.linked``)."""
@@ -292,7 +306,7 @@ class Projected(NamedTuple):
         inode of the pre-restore entry can identify as an existing checkout (``at``, or the
         object path a hard link of an object a download publishes goes by)."""
         if self.mode == 0:
-            raise state_dir_mod.os_error(errno.ENOENT, path)
+            raise state_dir_mod.os_error(self.missing, path)
         if self.held is not None:
             return self.held, None
         found = self.found
@@ -313,7 +327,7 @@ class Projected(NamedTuple):
             try:
                 device = os.stat(parent).st_dev
                 break
-            except FileNotFoundError:
+            except (FileNotFoundError, NotADirectoryError):
                 parent = parent.parent
         found_stat = os.stat_result(
             (self.mode, 0, device, 1, os.geteuid(), os.getegid(), size, 0, 0, 0)
@@ -435,20 +449,28 @@ class Restores:
         the disk entry; ``removed`` keys the paths the run removes. A directory restored as a
         symlink to the cache's whole tree reads as a symlink without ``follow`` (``lstat``) and
         as a directory with ``follow`` (``stat``). Directories on the way to a restored entry are
-        made by that restore, even below a removed directory. What a restore's symlink names in
-        the cache is the cache's own entry where it stands (None); a hard link is its object's
-        inode, with its mode; a copy is its own, writable by its owner."""
+        made by that restore, even below a removed directory, also where that removal lies below
+        another restore, and where the listing of a restore above lacks them: a restore below a
+        removed path came after the removal, which would have deleted it otherwise, and one below
+        another restore's path after that restore, which would have replaced it otherwise. What a
+        restore's symlink names in the cache is the cache's own entry where it stands (None); a
+        hard link is its object's inode, with its mode; a copy is its own, writable by its
+        owner."""
         found = self.at(path)
         if found is not None:
             if removed is not None and any(
                 path.parts[:end] in removed for end in range(found.depth + 1, len(path.parts) + 1)
             ):
+                if self._trie.has_subtrie(path.parts):
+                    return Projected(stat.S_IFDIR | 0o755, None)
                 return Projected(0, found)
             if found.alias and _stands(path):
                 return None
             at = RestoredAt(found.entry, found.relpath)
             if not at.holds():
-                return Projected(0, found)
+                if self._trie.has_subtrie(path.parts):
+                    return Projected(stat.S_IFDIR | 0o755, None)
+                return Projected(0, found, missing=at.missing_errno())
             checkout = found.checkout()
             if not follow and checkout is not None and checkout.mode is config.CheckoutMode.SYMLINK:
                 return Projected(stat.S_IFLNK | 0o777, found)
@@ -469,6 +491,11 @@ class Restores:
         ):
             return Projected(stat.S_IFDIR | 0o755, None)
         return None
+
+    def below(self, path: pathlib.Path) -> bool:
+        """Whether the record keys a restore, or where a symlink of one leads, strictly below
+        ``path``."""
+        return self._trie.has_subtrie(path.parts)
 
     def link_target(self, path: pathlib.Path) -> str:
         """What the symlink ``path`` names: a restore's link where a restore writes it there

@@ -1169,7 +1169,7 @@ def _helper_cold_and_cached_refusals(func: Callable[..., Any]) -> list[str]:
     for _ in range(2):
         with (
             pytest.raises(exceptions.StageDefinitionError) as caught,
-            fingerprint.stage_fingerprint_scope("measure/target"),
+            fingerprint.stage_fingerprint_scope("measure/target", None),
         ):
             fingerprint.get_stage_fingerprint_cached("measure/target", func)
             queued = [
@@ -2014,7 +2014,7 @@ def test_class_source_too_deep_to_parse_after_its_hash_is_refused_beside_other_r
         else:
             with (
                 pytest.raises(exceptions.StageDefinitionError) as caught,
-                fingerprint.stage_fingerprint_scope("measure/target"),
+                fingerprint.stage_fingerprint_scope("measure/target", None),
             ):
                 fingerprint.get_stage_fingerprint_cached("measure/target", func)
             message = str(caught.value)

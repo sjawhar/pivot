@@ -66,8 +66,8 @@ def test_each_editable_finder_keeps_its_own_answer_in_meta_path_order(
             lock.ForeseenStores(cache.Published(files), view), scratch
         )
         overlay = restored_load.Overlay(
-            restored_records.RecordsBackend(changes.records),
-            path_walk.resolve_path,
+            restored_records.RecordsBackend(changes.records, path_walk),
+            path_walk,
             restored_archive,
         )
         try:

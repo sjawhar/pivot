@@ -204,6 +204,21 @@ class _LockChoice(NamedTuple):
     """The other directory holds a lock that is not the current one (the stale notice)."""
 
 
+def stage_lock_paths(stages_dir: pathlib.Path, stage_name: str) -> list[pathlib.Path]:
+    """Each file a read of ``stage_name``'s lock chooses from (``_choose_stage_lock``): its lock
+    in ``stages_dir``, then in the project's other stages directory
+    (``state_dir.other_stages_dir_for``) where the project has one."""
+    other_stages_dir = state_dir_mod.other_stages_dir_for(stages_dir)
+    primary = _lock_path(stages_dir, stage_name)
+    if other_stages_dir is None:
+        return [primary]
+    return [primary, _lock_path(other_stages_dir, stage_name)]
+
+
+def _lock_path(stages_dir: pathlib.Path, stage_name: str) -> pathlib.Path:
+    return stages_dir / f"{stage_name}{_LOCK_SUFFIX}"
+
+
 def _choose_stage_lock(
     stages_dir: pathlib.Path,
     stage_name: str,
@@ -216,10 +231,10 @@ def _choose_stage_lock(
     lock is read through ``view`` (``_lock_identity``): one the run's writes before the read
     leave dangling is none; and its bytes, where ordering reads them, as
     ``workspace.read_bytes`` reads them with ``published``."""
-    primary_path = stages_dir / f"{stage_name}{_LOCK_SUFFIX}"
+    primary_path = _lock_path(stages_dir, stage_name)
     if other_stages_dir is None:
         return _LockChoice(primary_path, stages_dir, None, legacy=False, stale=False)
-    other_path = other_stages_dir / f"{stage_name}{_LOCK_SUFFIX}"
+    other_path = _lock_path(other_stages_dir, stage_name)
     other_identity = _lock_identity(other_path, view)
     if other_identity is None:
         return _LockChoice(primary_path, stages_dir, None, legacy=False, stale=False)
@@ -1374,17 +1389,21 @@ class ForeseenStores(NamedTuple):
     every read given these stores reads the workspace through it too (``view_of``)."""
 
     @classmethod
-    def apart(
-        cls, cache_dir: pathlib.Path | None, *, view: workspace.Foreseen | None = None
-    ) -> ForeseenStores:
-        """For a prediction's read of locks outside its walk (the start's checks, orphan scans,
-        ``pivot status``'s report of orphans and a waiting mapped stage's existing instances): a
-        model of the cache at ``cache_dir`` and a view of its own (``view``, or an empty one as
-        before the run writes anything), so nothing it stores or sweeps joins the walk's model or
-        view. The walk reads each such lock again before any read of those listings it foresees
-        (``decision_inputs.Step.read_lock``, ``orphans.orphan_removal``), and keeps them in its
-        own model. Also the stores of a walk that decided nothing (``status.no_walk``)."""
-        return cls(cache.Published(cache_dir), workspace.Foreseen.empty() if view is None else view)
+    def empty(cls, cache_dir: pathlib.Path | None) -> ForeseenStores:
+        """The stores before the run downloads, stores or writes anything: the cache at
+        ``cache_dir`` as it stands and the view of the disk as it stands
+        (``workspace.Foreseen.empty``). For a prediction's read of what the run reads before any
+        write (the start's steps, ``pivot status``'s warnings and tracked files), and the stores
+        of a walk that decided nothing (``status.no_walk``) or of a run that refuses before any
+        stage."""
+        return cls(cache.Published(cache_dir), workspace.Foreseen.empty())
+
+    def copy(self) -> ForeseenStores:
+        """Stores of their own that start from these, as the walk's model of the cache and view
+        hold the run's downloads and writes so far, so a read the run makes only later stores
+        and sweeps nothing into the walk's (a waiting mapped stage's existing instances,
+        ``status._Walk.expand``)."""
+        return ForeseenStores(self.published.copy(), self.view.copy())
 
 
 def view_of(foresee: ForeseenStores | None) -> state_dir_mod.View:
@@ -1991,56 +2010,13 @@ def may_hold_restart_proofs(lock_data: LockData | None, outs: Iterable[ArtifactR
 def _listed(
     directory: pathlib.Path, view: state_dir_mod.View
 ) -> list[tuple[pathlib.Path, int]] | None:
-    """Each entry ``os.scandir(directory)`` lists once the run's earlier writes ran, as reads
-    through ``view`` tell, with its file type as ``lstat`` reads it (``stat.S_IFMT``; 0 for one
-    that is no directory, symlink or regular file): an entry on the disk typed as the listing
-    gives it, so only a symlink costs a ``stat`` later; and, typed by ``View.lstat``
-    (``_typed``), each entry a restore of those writes leaves there in place of the disk's, and
-    each entry of a directory a restore leaves (``View.listdir``). An entry whose type cannot be
-    read is left out. None where the directory cannot be listed (on the disk:
-    absent, unreadable, a path holding a NUL byte)."""
-    if view.restored(directory) is not None:
-        try:
-            return _typed(view, directory, view.listdir(directory))
-        except OSError:
-            return None
+    """Each entry ``os.scandir(directory)`` lists once the run's earlier writes ran, with its file
+    type (``View.entries``); None where the directory cannot be listed (absent, unreadable, a
+    path holding a NUL byte)."""
     try:
-        with os.scandir(directory) as listed:
-            entries = list(listed)
+        return [(directory / name, kind) for name, kind in view.entries(directory)]
     except (OSError, ValueError):  # ValueError: a path holding a NUL byte
         return None
-    restored = dict.fromkeys(relpath.split("/", 1)[0] for relpath, _ in view.restored_in(directory))
-    found = list[tuple[pathlib.Path, int]]()
-    for entry in entries:
-        if entry.name in restored:
-            continue
-        try:
-            if entry.is_dir(follow_symlinks=False):
-                kind = stat.S_IFDIR
-            elif entry.is_symlink():
-                kind = stat.S_IFLNK
-            else:
-                kind = stat.S_IFREG if entry.is_file(follow_symlinks=False) else 0
-        except OSError:
-            continue
-        found.append((pathlib.Path(entry.path), kind))
-    found.extend(_typed(view, directory, restored))
-    return found
-
-
-def _typed(
-    view: state_dir_mod.View, directory: pathlib.Path, names: Iterable[str]
-) -> list[tuple[pathlib.Path, int]]:
-    """Each entry of ``names`` in ``directory`` with its file type as ``View.lstat`` reads it,
-    but one whose ``lstat`` fails."""
-    found = list[tuple[pathlib.Path, int]]()
-    for name in names:
-        path = directory / name
-        try:
-            found.append((path, stat.S_IFMT(view.lstat(path).st_mode)))
-        except OSError:
-            continue
-    return found
 
 
 def _listed_file(view: state_dir_mod.View, path: pathlib.Path, kind: int) -> bool:
@@ -2116,31 +2092,34 @@ def current_lock_restart_reason(
     return restarted_reason(stage_lock, proofs) if proofs else None
 
 
+def _stage_files(
+    stages_dir: pathlib.Path, view: state_dir_mod.View
+) -> Iterator[tuple[pathlib.Path, int, str]]:
+    """Each entry under ``stages_dir`` that is no directory, as the run lists it once its earlier
+    writes ran (``View.walk``: a symlinked directory is not entered, and one that cannot be
+    listed, a path holding a NUL byte among them, is passed over), with its file type and the
+    relative path of the directory holding it (``""``, else ending in ``/``)."""
+    for relpath, kind in view.walk(stages_dir):
+        if kind != stat.S_IFDIR:
+            parent = relpath.rpartition("/")[0]
+            yield stages_dir / relpath, kind, f"{parent}/" if parent else ""
+
+
 def stage_lock_files(stages_dir: pathlib.Path, view: state_dir_mod.View) -> dict[str, pathlib.Path]:
     """Each lock file under ``stages_dir`` (``<stage name>.lock`, a regular file or a symlink
-    to one, as ``view`` reads it) whose name can name a stage, by its stage name; none in a
-    directory that cannot be listed (absent, unreadable, a configured path no directory can
-    have, or one the run's writes before the read remove). Each directory is listed as the run
-    lists it once those writes ran (``_listed``: a restore's entries included). Symlinked
-    directories are not entered, and an entry whose type cannot be read (a symlink that loops or
+    to one, as ``view`` reads it) whose name can name a stage, by its stage name, listed as
+    ``_stage_files`` lists them. An entry whose type cannot be read (a symlink that loops or
     dangles, also into an entry the run's writes before the read remove, or into a directory it
     cannot search) or whose name is invalid is no lock, as ``Path.is_file`` and the stage-name
-    rule read it. Each disk entry's type comes from the directory listing (``_listed_file``), so
-    only a symlink costs a ``stat``.
+    rule read it. Each entry's type comes from the listing (``_listed_file``), so only a symlink
+    costs a ``stat``.
     """
     found = dict[str, pathlib.Path]()
-    pending = [(stages_dir, "")]
-    while pending:
-        directory, prefix = pending.pop()
-        if not state_dir_mod.is_dir(view, directory):
-            continue
-        for path, kind in _listed(directory, view) or ():
-            if kind == stat.S_IFDIR:
-                pending.append((path, f"{prefix}{path.name}/"))
-            elif path.name.endswith(_LOCK_SUFFIX) and _listed_file(view, path, kind):
-                name = f"{prefix}{path.name[: -len(_LOCK_SUFFIX)]}"
-                if stage_name_error(name) is None:
-                    found[name] = path
+    for path, kind, prefix in _stage_files(stages_dir, view):
+        if path.name.endswith(_LOCK_SUFFIX) and _listed_file(view, path, kind):
+            name = f"{prefix}{path.name[: -len(_LOCK_SUFFIX)]}"
+            if stage_name_error(name) is None:
+                found[name] = path
     return found
 
 
@@ -2343,10 +2322,11 @@ def find_orphaned_locks(
     registered_listings: Iterable[pathlib.Path] = (),
 ) -> list[str]:
     """Find lock, listing and restart-proof files in stages_dir that belong to no registered
-    stage or input, each a regular file as ``view`` reads it (a prediction's: none the run's
-    writes before the report delete, such as a removal's unlinks before one that failed, and
-    none whose resolution meets an entry they delete, such as a link into an output a removal
-    deletes; the run's is the disk).
+    stage or input, each a regular file as ``view`` reads it, listed as ``_stage_files`` lists
+    them (a prediction's: none the run's writes before the report delete,
+    such as a removal's unlinks before one that failed, and none whose resolution meets an entry
+    they delete, such as a link into an output a removal deletes, and each a restore writes; the
+    run's is the disk).
 
     When a pipeline is restructured (stages renamed/removed), old lock files
     persist and old output files remain on disk. Detecting orphaned locks helps
@@ -2359,24 +2339,25 @@ def find_orphaned_locks(
         Sorted list of the stage names that have lock files but aren't registered, and of the
         paths, relative to stages_dir, of the orphaned listing and restart-proof files.
     """
-    if not state_dir_mod.is_dir(view, stages_dir):
-        return []
-
-    orphaned = [
-        name for name in stage_lock_files(stages_dir, view) if name not in registered_stages
-    ]
-
-    for proof_file in stages_dir.rglob(f"*{_RESTART_PROOF_SUFFIX}"):
-        rel = str(proof_file.relative_to(stages_dir))
-        if rel[: -len(_RESTART_PROOF_SUFFIX)] not in registered_stages and state_dir_mod.is_file(
-            view, proof_file
-        ):
-            orphaned.append(rel)
-
     known = set(registered_listings)
-    for listing_file in stages_dir.rglob(f"*{listing.SUFFIX}"):
-        if listing_file not in known and state_dir_mod.is_file(view, listing_file):
-            orphaned.append(str(listing_file.relative_to(stages_dir)))
-
+    orphaned = list[str]()
+    for path, kind, prefix in _stage_files(stages_dir, view):
+        name = path.name
+        if name.endswith(_LOCK_SUFFIX):
+            stage = f"{prefix}{name[: -len(_LOCK_SUFFIX)]}"
+            if (
+                stage not in registered_stages
+                and stage_name_error(stage) is None
+                and _listed_file(view, path, kind)
+            ):
+                orphaned.append(stage)
+        elif name.endswith(_RESTART_PROOF_SUFFIX):
+            if (
+                f"{prefix}{name[: -len(_RESTART_PROOF_SUFFIX)]}" not in registered_stages
+                and _listed_file(view, path, kind)
+            ):
+                orphaned.append(f"{prefix}{name}")
+        elif name.endswith(listing.SUFFIX) and path not in known and _listed_file(view, path, kind):
+            orphaned.append(f"{prefix}{name}")
     orphaned.sort()
     return orphaned

@@ -442,6 +442,66 @@ def test_a_directory_restore_into_a_parent_an_earlier_restore_makes_finds_no_lef
     assert sorted(os.listdir(path.parent)) == ["other.txt", "out"]
 
 
+def test_a_directory_restore_into_a_directory_restored_over_a_file_finds_no_leftover(
+    tmp_path: pathlib.Path,
+) -> None:
+    """data is a user's file; the run first restores the directory data, holding other.txt, in
+    its place, then the directory data/out into it. The restored data holds no killed restore's
+    temporary, so the second restore clears nothing and restores. The prediction, whose view
+    records the first restore, lists data through the view, not the file on the disk, and
+    foresees the second restore's entry, as the run writes it."""
+    cache_dir = tmp_path / ".pivot" / "cache" / "files"
+    state_dir = tmp_path / ".pivot"
+    records = dict[str, types.DirHash]()
+    for name, relpath in (("first", "other.txt"), ("second", "a.txt")):
+        source = tmp_path / name
+        source.mkdir()
+        (source / relpath).write_text(relpath)
+        record = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
+        assert types.is_dir_hash(record)
+        records[name] = record
+    data = tmp_path / "data"
+    data.write_text("the user's")
+    path = data / "out"
+    modes = [cache.CheckoutMode.COPY]
+    members = {
+        name: listing.read(None, record, cache_dir, view=workspace.DISK)
+        for name, record in records.items()
+    }
+    view = workspace.Foreseen.empty()
+    view.restore(data, restore_record.Restored(records["first"], members["first"]))
+
+    predicted = cache.restore_problem(
+        path,
+        records["second"],
+        cache_dir,
+        cache.ForeseenRestores({}, view, state_dir),
+        published=cache.Published(cache_dir),
+        members=members["second"],
+        checkout_modes=modes,
+    )
+    first = cache.restore_from_cache(
+        data,
+        records["first"],
+        cache_dir,
+        checkout_modes=modes,
+        state_dir=state_dir,
+        members=members["first"],
+    )
+    second = cache.restore_from_cache(
+        path,
+        records["second"],
+        cache_dir,
+        checkout_modes=modes,
+        state_dir=state_dir,
+        members=members["second"],
+    )
+
+    assert isinstance(predicted, restore_record.Restored), predicted
+    assert (first, second) == (True, True)
+    assert sorted(os.listdir(data)) == ["other.txt", "out"]
+
+
 def test_a_link_to_an_object_a_download_publishes_hashes_from_its_listing_past_a_restores_link(
     tmp_path: pathlib.Path,
 ) -> None:

@@ -70,6 +70,20 @@ def _helper_kept(lock_file: pathlib.Path, copy: pathlib.Path) -> None:
     del lock_file, copy
 
 
+def _helper_lock_in_tree_seed(directory: pathlib.Path) -> None:
+    """A project in ``directory``, laid out as ``helpers.git_project`` lays it out, of
+    ``_LOCK_IN_TREE``: run whole with data/raw/lock.txt holding ``first``, then r/a run again
+    with it holding r/b's lock, so r/a's tree holds a copy of that lock."""
+    root, _ = helpers.git_project(directory)
+    raw = root / "data" / "raw" / "lock.txt"
+    raw.parent.mkdir(parents=True)
+    raw.write_text("first\n")
+    (root / "pipeline.py").write_text(_LOCK_IN_TREE)
+    agreement._seed(root)
+    raw.write_bytes((root / ".pivot" / "stages" / "r" / "b.lock").read_bytes())
+    agreement._seed(root, "r/a")
+
+
 @pytest.mark.parametrize(
     "place",
     [
@@ -78,22 +92,18 @@ def _helper_kept(lock_file: pathlib.Path, copy: pathlib.Path) -> None:
     ],
 )
 def test_a_lock_linked_into_a_tree_the_run_restores_is_read_as_restored(
-    tmp_path: pathlib.Path, place: Callable[[pathlib.Path, pathlib.Path], None]
+    tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
+    place: Callable[[pathlib.Path, pathlib.Path], None],
 ) -> None:
     """r/b's lock, .pivot/stages/r/b.lock, is a user's symlink to data/r/a/tree/b.lock, a copy
     of it in r/a's directory output (a file of its own in the control). That output is missing
     and cached, so the run restores it before r/b's lock is read, and r/b skips: each prediction
     reads the lock through the restore (``View.restored``) and skips r/b too, where a read of
     the disk before the run finds the link dangling and no lock."""
-    root, _ = helpers.git_project(tmp_path)
+    root, _ = projects.git_project("lock-in-restored-tree", _helper_lock_in_tree_seed, tmp_path)
     raw = root / "data" / "raw" / "lock.txt"
-    raw.parent.mkdir(parents=True)
-    raw.write_text("first\n")
-    (root / "pipeline.py").write_text(_LOCK_IN_TREE)
-    agreement._seed(root)
     lock_file = root / ".pivot" / "stages" / "r" / "b.lock"
-    raw.write_bytes(lock_file.read_bytes())
-    agreement._seed(root, "r/a")
     copy = root / "data" / "r" / "a" / "tree" / "b.lock"
     assert copy.read_bytes() == lock_file.read_bytes()
     place(lock_file, copy)

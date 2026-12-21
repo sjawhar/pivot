@@ -63,11 +63,13 @@ def commit_stages(
     Args:
         pipeline: The pipeline whose stages are committed.
         stage_names: Specific stages to commit. None means each stage whose decision from the
-            workspace as it stands, each stage decided alone, is not skip or restore.
+            workspace as it stands, each stage decided alone, is not skip or restore, and each
+            skipped or restored stage whose outputs a ``--no-commit`` run wrote (its
+            ``nocommit:`` record); a stage whose decision is cannot_run fails, with its reason.
         force: If True, commit even if lock file is unchanged.
-        stale_only: Commit only those of ``stage_names`` whose decision is not skip or restore,
-            as None does for every stage: ``pivot commit`` commits the instances of mapped
-            stages (``Pipeline.map``) this way once their producers are committed.
+        stale_only: Commit only those of ``stage_names`` that None would commit: ``pivot
+            commit`` commits the instances of mapped stages (``Pipeline.map``) this way once
+            their producers are committed.
         warn_left_out_symlinks: Log the warning naming symlinks a directory output leaves
             out. A quiet command turns it off.
         fingerprinting: Held around each stage's fingerprint alone, where given
@@ -641,7 +643,7 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
     run_record = stage_db.get_no_commit_record(step.name)
     if stale_only:
         stage = opened.prepared.stage
-        settle.StepWrites(None, published).lock(step, stage, artifact_lock.LockMode.READ)
+        settle.StepWrites(None, published, None).lock(step, stage, artifact_lock.LockMode.READ)
         decided = step.decide(
             stage,
             functools.partial(open_db, step.state_dir),

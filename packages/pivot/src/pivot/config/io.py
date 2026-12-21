@@ -1268,14 +1268,26 @@ def make_dirs(path: str | os.PathLike[str]) -> None:
 
 def forget_made_dirs() -> None:
     """Forget every directory ``make_dirs`` remembers, and remember from now on in this
-    state-directory record (``state_dir.recorded_made_dirs``): at the start and end of every
-    run, and after each removal the run makes, which can remove one. A record that never calls
-    this remembers nothing (a worker's stage, a command that runs no stage); outside a record
-    this does nothing."""
+    state-directory record (``state_dir.recorded_made_dirs``): at the start of every run, and
+    before and after the removal of each output of an instance no plan holds
+    (``orphans.RemovalWrites.remove_outputs``), which can take one. Each other removal of the run,
+    such as a restore's replacement of an output, can take a remembered directory only behind a
+    user's link into the output, and each open, create or listing of the run in such a directory
+    makes it again where it finds it gone (``again_in_made_dir``). A record that never calls this
+    remembers nothing (a worker's stage, a command that runs no stage); outside a record this
+    does nothing."""
     state_dir_mod.remember_made_dirs()
 
 
-def make_dirs_again(path: str | os.PathLike[str]) -> None:
+def stop_remembering_made_dirs() -> None:
+    """Forget every directory ``make_dirs`` remembers, and remember none from now on in this
+    state-directory record (``state_dir.stop_remembering_made_dirs``): at the end of every run,
+    since only the run forgets what a removal may take (``forget_made_dirs``), so a make after it
+    checks the disk. Outside a record this does nothing."""
+    state_dir_mod.stop_remembering_made_dirs()
+
+
+def _make_dirs_again(path: str | os.PathLike[str]) -> None:
     """Forget ``path`` and each remembered directory under it, then make it as ``make_dirs``
     does: for an open, create or listing in ``path`` that found it missing, which another
     process removed after this one made or found it."""
@@ -1302,7 +1314,7 @@ def again_in_made_dir[T](directory: str | os.PathLike[str], operation: Callable[
     """``operation()``, an open, create or listing in ``directory``, which the caller made with
     ``make_dirs`` (or calls it first, as ``operation`` does). Where the run remembers
     ``directory`` (so ``make_dirs`` made nothing) and ``operation`` finds it gone (``ENOENT``,
-    ``ENOTDIR``, ``ELOOP``), it is made again (``make_dirs_again``) and ``operation()`` runs once
+    ``ENOTDIR``, ``ELOOP``), it is made again (``_make_dirs_again``) and ``operation()`` runs once
     more: the outcome is the one a ``make_dirs`` before the first attempt would give, its error
     included, when another process removed the directory."""
     made = state_dir_mod.recorded_made_dirs()
@@ -1313,7 +1325,7 @@ def again_in_made_dir[T](directory: str | os.PathLike[str], operation: Callable[
     except OSError as error:
         if error.errno not in _GONE_DIRECTORY_ERRNO:
             raise
-    make_dirs_again(directory)
+    _make_dirs_again(directory)
     return operation()
 
 

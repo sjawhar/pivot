@@ -131,7 +131,7 @@ def _arrange_module_spec(
     path = _helper_finder(tmp_path, monkeypatch, calls, "bound_module_spec")
 
     def origin() -> object:
-        spec = fingerprint._module_spec_without_import("bound_module_spec")
+        spec = fingerprint._module_spec_without_import("bound_module_spec", None)
         return None if spec is None else spec.origin
 
     return origin, str(path)

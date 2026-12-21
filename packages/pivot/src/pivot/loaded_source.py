@@ -289,11 +289,10 @@ class _Confirmation(NamedTuple):
     writes: int
 
 
-# The worker path, changed entries and disk lookup choose a report; a changed entry is keyed
-# without the bytes its record carries, which the object's digest beside them fixes
-# (`restored_records.confirmation_key`). Its interpreter's observed reads must still answer as
-# they did, and no write of the run may have come since, before that report can be reused
-# (`_confirm`).
+# The worker path, changed entries and disk lookup choose a report; a changed file is keyed by
+# its object's digest, not by where its interpreter reads the bytes (`restored_records
+# .confirmation_key`). Its interpreter's observed reads must still answer as they did, and no
+# write of the run may have come since, before that report can be reused (`_confirm`).
 _confirmed = dict[
     tuple[
         str,
@@ -1456,21 +1455,22 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
     in its package's spec's directories; that interpreter imports the package as a worker does,
     so an `__init__` that extends its `__path__` (`pkgutil.extend_path`) counts there. The first
     confirmation of a session (for one `sys.path` and working directory) also confirms every
-    other held module the prediction places elsewhere (`_held_suspects`), so the stages of a
-    session start one interpreter, not one each. A module nothing would find, or whose finder
-    raised, is left alone: the worker's import fails loudly. A module the session imported
-    itself resolved on the worker's `sys.path`; one replaced in `sys.modules` during the session
-    is not the program's any more. The program's `__main__` is never compared: a worker gets its
-    functions by value.
+    other held module the prediction places elsewhere (`_held_suspects`), so a prediction starts
+    one interpreter for each distinct set of changes its view gives the stages it checks, and a
+    run one for each check that follows a write of its own. A module nothing would find, or whose
+    finder raised, is left alone: the worker's import fails loudly. A module the session
+    imported itself resolved on the worker's `sys.path`; one replaced in `sys.modules` during the
+    session is not the program's any more. The program's `__main__` is never compared: a worker
+    gets its functions by value.
 
     The prediction reads the stage's stores (`fingerprint.scope_foresee`). The confirming
     interpreter is given every change the run's earlier writes make, as they leave each path
     (`view_finder.overlay_records`, run by `restored_load`): it imports each package as a worker
-    does after those writes, its `__init__` run from the restored bytes where they change it, and
-    `pkgutil.extend_path` reading the directories and `.pkg` files as they leave them. A file
-    that code reads itself, outside the import system (an `__init__` that opens a data file), a
-    prediction's interpreter reads as the disk stands before the run: an accepted exception
-    (`docs/concepts/caching.md`, "The skip decision"). The confirming interpreter's
+    does after those writes, every file loader reading a file they change as they leave it, and
+    `pkgutil.extend_path` reading the directories and `.pkg` files as they leave them. Any other
+    file that code reads itself, outside the import system (an `__init__` that opens a data
+    file), a prediction's interpreter reads as the disk stands before the run: an accepted
+    exception (`docs/concepts/caching.md`, "The skip decision"). The confirming interpreter's
     executed-parent answer decides; a spec-list lookup in this process cannot override it. A
     worker's startup imports still win over every later path lookup. The filesystem facts the
     shared overlay actually consults during parent lookups and the confirming imports are
@@ -1505,8 +1505,9 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
         _confirmed_held.add(session_key)
         to_confirm = sorted({*_held_suspects(held_modules, by_value), *to_confirm})
     with contextlib.ExitStack() as scratch:
-        changed = view_finder.overlay_records(foresee, scratch)
-        confirmed, failure = _confirm(to_confirm, changed.records, changed.fds)
+        confirmed, failure = _confirm(
+            to_confirm, view_finder.overlay_records(foresee, scratch), foresee
+        )
     problems = list[str]()
     for name, held in suspects.items():
         if failure is not None:
@@ -1568,7 +1569,9 @@ def _held_suspects(
     module the prediction places where it is resolves in the same directories, so only the
     submodules of a suspect top-level module, or of one the program does not hold, are predicted.
     This only prepares the confirmations the stages' own checks read, so a module whose origin
-    cannot be read is left to them."""
+    cannot be read is left to them, and so is one the disk places where it was held but a
+    prediction's view does not: the check of a stage covering it finds it elsewhere through its
+    own view and confirms it itself; no answer rests on this scan."""
     by_top = dict[str, list[str]]()
     for name in held_modules:
         by_top.setdefault(name.partition(".")[0], []).append(name)
@@ -1701,15 +1704,18 @@ _CONFIRM_TIMEOUT_S = 120
 
 
 def _confirm(
-    names: list[str], changed: Mapping[str, str], fds: tuple[int, ...]
+    names: list[str], changes: view_finder.OverlayRecords, foresee: lock.ForeseenStores | None
 ) -> tuple[dict[str, tuple[import_origin.Origin | None, bool]], str | None]:
-    """Confirm `names` in a worker-started interpreter reading `changed` through the shared
-    overlay. A kept report is reusable only while every entry and byte read that interpreter
-    actually made still answers as it did, and only at the generation of the run's writes it was
-    made at: a write can change a file the interpreter's own code read, which nothing records.
-    A prediction makes no write; the changes its view gives the interpreter (`changed`) choose
-    its report. Those answers also become fingerprint evidence, on a cache hit and miss alike,
-    including when `changed` is empty. The enclosing `confirmations` notes the call."""
+    """Confirm `names` in a worker-started interpreter reading the run's earlier writes as
+    `changes` gives them (those of `foresee`, the stores the check reads: a prediction's view, or
+    None, the disk, for the run), through the shared overlay. A kept report is reusable only
+    while the place this process finds each module through `foresee` is the same, and every
+    entry and byte read that interpreter actually made still answers as it did, and only at the
+    generation of the run's writes it was made at: a write can change a file the interpreter's
+    own code read, which nothing records. A prediction makes no write; the changes its view gives
+    the interpreter choose its report. Those answers also become fingerprint evidence, on a cache
+    hit and miss alike, including when `changes` holds none. The enclosing `confirmations` notes
+    the call."""
     if (noted := _confirmations.get()) is not None:
         noted.reached = True
     path = worker_path()
@@ -1718,9 +1724,15 @@ def _confirm(
     writes = run_writes.disk_writes()
     reports = dict[str, tuple[import_origin.Origin | None, bool]]()
     given = tuple(
-        sorted((path, restored_records.confirmation_key(value)) for path, value in changed.items())
+        sorted(
+            (path, restored_records.confirmation_key(value))
+            for path, value in changes.records.items()
+        )
     )
-    keys = {name: (name, tuple(path), cwd, _disk_origin(name), given) for name in names}
+    keys = {
+        name: (name, tuple(path), cwd, find_worker_spec(name, foresee).origin, given)
+        for name in names
+    }
     missing = list[str]()
     for name in names:
         cached = _confirmed.get(keys[name])
@@ -1736,8 +1748,9 @@ def _confirm(
             missing.append(name)
     if not missing:
         return reports, None
-    payload = "\0".join([str(len(missing)), *missing, *restored_records.fields(changed), *path])
-    with tempfile.TemporaryFile() as report:
+    with tempfile.TemporaryFile() as report, view_finder.asked(changes.objects) as ask:
+        fields = restored_records.fields(changes.records, ask)
+        payload = "\0".join([str(len(missing)), *missing, *fields, *path])
         try:
             proc = subprocess.run(
                 [
@@ -1754,7 +1767,7 @@ def _confirm(
                 input=os.fsencode(payload),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
-                pass_fds=(report.fileno(), *fds),
+                pass_fds=(report.fileno(), *changes.fds, *(ask or ())),
                 timeout=_CONFIRM_TIMEOUT_S,
                 check=False,
             )
@@ -1762,27 +1775,19 @@ def _confirm(
             return {}, f"{type(exc).__name__}: {exc}"
         report.seek(0)
         text = report.read()
-    try:
-        parsed = cast("object", ast.literal_eval(text.decode()))
-    except (ValueError, SyntaxError, UnicodeDecodeError) as exc:
-        parsed = exc
-    envelope = cast("dict[str, Any]", parsed) if isinstance(parsed, dict) else None
     # A limit the interpreter met is named whether or not it exited cleanly: its per-name
     # handler reports the import the limit failed as an unknown origin.
-    limit = restored_load.named_limit(envelope, proc.stderr)
-    if limit is not None:
-        return {}, limit
-    if proc.returncode != 0:
-        lines = proc.stderr.decode(errors="replace").strip().splitlines()
-        return {}, f"exit {proc.returncode}: {lines[-1] if lines else 'no output'}"
-    if envelope is None:
-        return {}, f"unreadable report: {parsed}"
+    values, failure = child_report(text, proc)
+    if values is None:
+        return {}, failure
     try:
-        reported = cast("dict[str, tuple[import_origin.Origin | None, bool]]", envelope["origins"])
-        observed = cast("tuple[tuple[str, str, object], ...]", envelope["observed"])
-        conflicts = cast("tuple[tuple[str, str], ...]", envelope["conflicts"])
+        reported = cast("dict[str, tuple[import_origin.Origin | None, bool]]", values["origins"])
+        observed = cast("tuple[tuple[str, str, object], ...]", values["observed"])
+        conflicts = cast("tuple[tuple[str, str], ...]", values["conflicts"])
     except KeyError as exc:
         return {}, f"unreadable report: {exc}"
+    observed, changed = _disk_bytes(observed, foresee)
+    conflicts = (*conflicts, *changed)
     for op, found, answer in observed:
         fingerprint.record_import_answer(op, found, answer)
     if conflicts:
@@ -1796,6 +1801,56 @@ def _confirm(
             _confirmed[keys[name]] = _Confirmation(origin, reads, writes)
         reports[name] = origin
     return reports, None
+
+
+def child_report(
+    text: bytes, proc: subprocess.CompletedProcess[bytes]
+) -> tuple[dict[object, object] | None, str | None]:
+    """The report `text` a child Pivot starts wrote (the interpreter that confirms where a worker
+    imports a module, a probe of the pool's start check), the `repr` of a dict, run as `proc`;
+    else None and why it is none: the platform limit the child met, named whether or not it
+    exited cleanly (the code it runs can catch the import the limit failed), its exit status with
+    the last line of its stderr, or a report that is no dict."""
+    try:
+        parsed = cast("object", ast.literal_eval(text.decode()))
+    except (ValueError, SyntaxError, UnicodeDecodeError) as exc:
+        parsed = exc
+    values = cast("dict[object, object]", parsed) if isinstance(parsed, dict) else None
+    limit = restored_load.named_limit(cast("Mapping[str, object] | None", values), proc.stderr)
+    if limit is not None:
+        return None, limit
+    if proc.returncode != 0:
+        lines = proc.stderr.decode(errors="replace").strip().splitlines()
+        return None, f"exit {proc.returncode}: {lines[-1] if lines else 'no output'}"
+    if values is None:
+        return None, f"unreadable report: {parsed}"
+    return values, None
+
+
+def _disk_bytes(
+    observed: tuple[tuple[str, str, object], ...], foresee: lock.ForeseenStores | None
+) -> tuple[tuple[tuple[str, str, object], ...], tuple[tuple[str, str], ...]]:
+    """The confirming interpreter's facts `observed`, each read of the disk's bytes it reports by
+    their hash (`restored_load.read_answer`) given the bytes this process reads there again
+    through `foresee`, where they hash alike; and each read whose bytes differ now, or that the
+    run's writes change (the view answers its restored object, not bytes), which those facts
+    cannot vouch for."""
+    reads = view_finder.overlay(foresee)
+    answers = list[tuple[str, str, object]]()
+    changed = list[tuple[str, str]]()
+    for op, found, answer in observed:
+        value: object = answer
+        if (
+            op in ("bytes", "archive-member")
+            and isinstance(answer, tuple)
+            and cast("tuple[object, ...]", answer)[:1] == ("read",)
+        ):
+            value = reads.fact(op, found)
+            if not isinstance(value, bytes) or restored_load.read_answer(value) != answer:
+                changed.append((op, found))
+                continue
+        answers.append((op, found, value))
+    return tuple(answers), tuple(changed)
 
 
 def _warn_unreadable(name: str, reason: str | None) -> None:

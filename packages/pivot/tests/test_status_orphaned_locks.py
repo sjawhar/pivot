@@ -16,7 +16,6 @@ if TYPE_CHECKING:
 
     import pytest
 
-    from pivot import state_dir as state_dir_mod
     from pivot.registry import PipelineLike as Pipeline
     from pivot.storage.listing import HashedDirectory
 
@@ -130,7 +129,12 @@ def test_find_orphaned_lock_files_scans_each_stage_state_dir(
     )
 
     assert status.find_orphaned_lock_files(
-        all_stages, test_pipeline, {}, expansion.empty_expansion(), workspace.DISK
+        all_stages,
+        test_pipeline,
+        {},
+        expansion.empty_expansion(),
+        lock.ForeseenStores.empty(None),
+        None,
     ) == [
         "=inputs/data%2Fraw%2Fold_corpus.listing",
         "sub/renamed_away",
@@ -157,7 +161,12 @@ def test_find_orphaned_lock_files_includes_default_dir_with_only_custom_stages(
     _write_lock(default_state_dir, "deleted/train", hashed, output_keys=("images",))
 
     assert status.find_orphaned_lock_files(
-        all_stages, test_pipeline, {}, expansion.empty_expansion(), workspace.DISK
+        all_stages,
+        test_pipeline,
+        {},
+        expansion.empty_expansion(),
+        lock.ForeseenStores.empty(None),
+        None,
     ) == [
         "deleted/train",
         "deleted/train=images.listing",
@@ -181,7 +190,12 @@ def test_find_orphaned_lock_files_detects_a_stage_moved_to_another_state_dir(
     _write_lock(default_state_dir, "train", hashed, output_keys=("images",))
 
     assert status.find_orphaned_lock_files(
-        all_stages, test_pipeline, {}, expansion.empty_expansion(), workspace.DISK
+        all_stages,
+        test_pipeline,
+        {},
+        expansion.empty_expansion(),
+        lock.ForeseenStores.empty(None),
+        None,
     ) == [
         "train",
         "train=images.listing",
@@ -206,7 +220,7 @@ def test_find_orphaned_lock_files_scans_default_dir_without_stages(
     )
 
     assert status.find_orphaned_lock_files(
-        {}, test_pipeline, {}, expansion.empty_expansion(), workspace.DISK
+        {}, test_pipeline, {}, expansion.empty_expansion(), lock.ForeseenStores.empty(None), None
     ) == [
         "=inputs/data%2Fraw%2Fcorpus.listing",
         "deleted/train",
@@ -214,10 +228,17 @@ def test_find_orphaned_lock_files_scans_default_dir_without_stages(
     ]
 
 
-def _helper_reported(pipeline: Pipeline, view: state_dir_mod.View) -> list[str]:
+def _helper_reported(pipeline: Pipeline, view: workspace.Foreseen) -> list[str]:
     """The lock files ``pivot status`` reports for a project with no stage, read through
     ``view``."""
-    return status.find_orphaned_lock_files({}, pipeline, {}, expansion.empty_expansion(), view)
+    return status.find_orphaned_lock_files(
+        {},
+        pipeline,
+        {},
+        expansion.empty_expansion(),
+        lock.ForeseenStores(cache.Published(None), view),
+        None,
+    )
 
 
 def test_find_orphaned_lock_files_reads_a_lock_link_into_a_removed_output_as_absent(
@@ -240,10 +261,10 @@ def test_find_orphaned_lock_files_reads_a_lock_link_into_a_removed_output_as_abs
     view = workspace.Foreseen.empty()
     view.remove([removed])
 
-    before = _helper_reported(test_pipeline, workspace.DISK)
+    before = _helper_reported(test_pipeline, workspace.Foreseen.empty())
     foreseen = _helper_reported(test_pipeline, view)
     shutil.rmtree(removed)
-    after = _helper_reported(test_pipeline, workspace.DISK)
+    after = _helper_reported(test_pipeline, workspace.Foreseen.empty())
 
     assert before == ["old"]
     assert foreseen == after == []

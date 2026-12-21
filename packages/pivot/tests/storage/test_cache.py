@@ -5586,7 +5586,7 @@ def test_restore_problem_foresees_a_symlink_to_nothing_on_the_way_as_the_restore
     link.parent.mkdir(parents=True, exist_ok=True)
     link.symlink_to(tmp_path / "nowhere")
 
-    foreseen = cache.restore_preflight_problem(path, stored, cache_dir)
+    foreseen = cache.restore_preflight_problem(path, stored, cache_dir, None)
     met = _helper_met(lambda: cache.restore_from_cache(path, stored, cache_dir))
 
     assert (

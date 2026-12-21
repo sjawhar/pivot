@@ -1172,9 +1172,9 @@ def test_a_consumer_of_a_failed_producer_names_no_change_of_the_input_it_waits_f
 def test_status_of_a_target_names_a_failed_step_once(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
-    """`pivot status p/use` walks the target's stages, then the whole pipeline for its orphan
-    reports. p/make's lock is a directory, so its step fails, and the warning that names that
-    lock appears once: the second walk warns about nothing."""
+    """`pivot status p/use` walks the run of the target, from which its rows and its orphan and
+    lock-file reports all come. p/make's lock is a directory, so its step fails, and the warning
+    that names that lock appears once."""
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
         helpers.edited_producer(runner, root)
         lock_path = lock.StageLock("p/make", lock.get_stages_dir(root / ".pivot")).path

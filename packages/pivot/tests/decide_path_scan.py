@@ -9,6 +9,11 @@ module, or the builtin ``open`` (``os.path.realpath(path)``, ``path.is_fifo()``,
 (``path_forms.forms``). A plain name that the function around it, or a function around that
 one, takes as a parameter is the callable passed there, not a read (``resolved`` in
 ``expansion.source_keys``), and so is a function of ``ast`` (``ast.walk`` walks a syntax tree).
+So the scan sees no read where a loader's own read is passed in as a callable and called there:
+``restored_load.Overlay._data``'s ``held(loader, path)``, ``FileLoader.get_data`` of a file the
+run's earlier writes leave alone, which ``tests/test_restored_load.py`` holds instead
+(``test_a_restored_module_runs_under_the_loader_its_finder_makes``,
+``test_a_restored_packages_own_resource_read_reads_the_file_as_the_run_does``).
 ``group`` and ``owner``, which pathlib takes no positional argument for, are no read where given
 one, or called on a regex match: a name annotated ``re.Match``, or bound to a ``match``,
 ``fullmatch`` or ``search`` result, to the result of a function of pivot that returns a match,
@@ -24,15 +29,20 @@ weak reference ``fingerprint._ExpectedDefaults`` holds). A read is also:
   stands: the call that takes it (``workspace.DISK in listing.read(path, view=workspace.DISK)``),
   else its statement, or the expression of a compound one (``workspace.DISK in view is
   workspace.DISK``), or a default with its parameter (``view=workspace.DISK``);
-- a call that gives None, or a name each binding of which can be None, for a required foresight
-  parameter (below) of the function it calls, which then takes the run's branch and reads the
-  disk (``lock.StageLock(name, stages_dir).read(foresee=None)``); where the scan cannot tell the
-  receiver's class, a method call that gives None by keyword for a parameter that a method of
-  pivot by that name takes as a required foresight (``locks[name].read(foresee=None)``). A value
-  can be None where it is the constant, a conditional either branch of which can be, an ``and``
-  any of whose values can be, or an ``or`` whose last value can be; a binding can be, where it
-  assigns such a value, or is the target of a loop or a comprehension over a literal tuple, list
-  or set an element of which can be (``for stores in (foresee, None)``);
+- a call that gives None, or a name each binding of which can be None, for a foresight parameter
+  (below) of the function it calls, with a default or without, which then takes the run's branch
+  and reads the disk (``lock.StageLock(name, stages_dir).read(foresee=None)``,
+  ``settle.StepWrites(None, published, None)``); where the scan cannot tell the receiver's class,
+  a method call that gives None by keyword for a parameter that a method of pivot by that name
+  takes as a foresight (``locks[name].read(foresee=None)``). A value can be None where it is the
+  constant, a conditional either branch of which can be, an ``and`` any of whose values can be,
+  or an ``or`` whose last value can be; a binding can be, where it assigns such a value, or is
+  the target of a loop or a comprehension over a literal tuple, list or set an element of which
+  can be (``for stores in (foresee, None)``). A foresight parameter passes on only what its
+  callers give it, each None counted where it is given, so the scan follows a None through
+  parameters; and a foresight field of a record with no ``__init__`` of its own (a
+  ``NamedTuple``, a dataclass, a ``TypedDict``) is a parameter of its making, so a None the record
+  holds is counted where it is made (``status._WalkInputs(..., foresight=None)``);
 - a call of a function of the standard library that reads files by a name the guard's ``NAMES``
   cannot hold on any receiver (``MODULE_READS``: ``inspect.getsourcefile``,
   ``importlib.metadata.distribution``), and any call of ``subprocess``, whose process reads the
@@ -43,9 +53,12 @@ weak reference ``fingerprint._ExpectedDefaults`` holds). A read is also:
   stands;
 - a parameter's default that names a read (``realpath=os.path.realpath``,
   ``path_finder=PathFinder.find_spec``), at the default, in the function that takes it: a call
-  that leaves the parameter out reads by it; and the None default of a foresight its holder reads
-  the workspace through (``CARRIER_TYPES``: ``foresee: ForeseenStores | None = None``), keyed
-  ``foresee=None``: a call that leaves it out reads the disk (``lock.view_of(None)``);
+  that leaves the parameter out reads by it; and the None default of a foresight
+  (``FORESIGHT_TYPES``: ``foresee: ForeseenStores | None = None``, ``foresight: Foresight | None
+  = None``), keyed ``foresee=None``: a call that leaves it out gives its holder no foresight, and
+  the holder takes the run's branch, the disk (``lock.view_of(None)``, ``StepWrites.view``), or
+  an empty view, the disk as it stands before the run; the guard holds that no foresight
+  parameter has a default (``foresight_defaults``), so each caller gives the foresight itself;
 - a None that a function whose return annotation is a foresight returns outside the run's branch
   (the constant, a bare ``return``, a name each binding of which can be None, either branch of a
   conditional, an ``and``'s values, an ``or``'s last), keyed by the ``return`` as written: a
@@ -59,9 +72,11 @@ gives the view as any argument (``state_dir.is_dir(view, path)``,
 ``listing.read_bytes(path, record, cache_dir, view=view)``), a callable made around it among
 them (``functools.partial(path_spec, view=view)``, ``lambda path: view.resolve(path)``), a
 parameter that holds a foresight its holder reads through (``CARRIER_TYPES``), but one its
-function binds anew, or such a foresight made in place (``lock.ForeseenStores(published,
-view)``), and gives no None for a required foresight parameter. ``DISK``, or a ``Disk()`` made,
-is the view only in the view's own module (``storage/workspace.py``).
+function, or a function in it by ``nonlocal``, binds anew, an attribute its receiver's class
+declares with such a foresight alone (``self.foresight`` of ``status._Walk``), or such a
+foresight made in place (``lock.ForeseenStores(published, view)``), and gives no None for a
+required foresight parameter. ``DISK``, or a ``Disk()`` made, is the view only in the view's own
+module (``storage/workspace.py``).
 
 A read in the run's branch of a write switch (below), or in a function no prediction calls
 (``ReadContext.run_alone``), is the run's, which reads the disk itself: the scan holds none
@@ -87,7 +102,9 @@ A write is a call that changes a path or takes a lock on one, or drops the impor
   outside a foreseen write point (``cache.atomic_write_file``, ``removal.clear_path``, and each
   function that calls one of them there), called as ``WRITE_SCAN`` says, or a name its module
   binds to such a function; so a write moved into a function of its own still counts where that
-  function is called.
+  function is called;
+- a call that makes the run's writes (``RUN_TYPES``: ``settle.RunWrites(...)``), whose holder
+  makes each write in a run's branch (``settle.StepWrites``).
 
 A write through a file or a descriptor already open (``write`` on a file the function opens, a
 standard stream or a descriptor, ``os.write``; ``os.fdopen``) is the open's. A call on a view,
@@ -96,15 +113,18 @@ or with a view as its first argument, is the view's (``view.remove(paths)``).
 A write is a foreseen write point where it is in the run's branch of a write switch in its own
 function. A write switch is an ``if``, or a conditional expression, that tests whether a
 prediction's foresight or the run's writes is None: a parameter with no default, or an attribute
-its receiver's class, or a base of it, in a guarded module sets itself (a ``self`` attribute
-annotated in a method, a property; ``decide_path_resolution.switch_attributes``), annotated
-``Foreseen``, ``ForeseenRestores`` or ``ForeseenStores`` (a foresight) or ``RunWrites`` (the
+its receiver's class, or a base of it, in a guarded module sets itself and never to None (a
+``self`` attribute annotated in a method, a property; ``decide_path_resolution
+.switch_attributes``), annotated with a foresight (``FORESIGHT_TYPES``) or ``RunWrites`` (the
 run's writes). Its run's branch is the one taken where the foresight is None
 (``if foresee is None:``) or the run's writes are given (``if self.run is not None:``), and,
 where the other branch ends in ``return`` or ``raise``, the rest of the block after the ``if``.
 A caller that gives a foresight foresees the writes and makes none (a prediction, or a plan made
-before the run writes), and a prediction gives one; it gives no ``RunWrites``
-(``settle.StepWrites``, ``orphans.RemovalWrites``, ``cache._ensure_tree_complete``)."""
+before the run writes). That a prediction gives one and no ``RunWrites`` the scans find where
+each is made (``settle.StepWrites``, ``orphans.RemovalWrites``, ``cache._ensure_tree_complete``):
+a None given for a required foresight, or left to a foresight's None default, is a read outside
+the view in the function that makes the holder, and a ``RunWrites`` made is a write, which the
+guard holds to the functions no prediction calls."""
 
 from __future__ import annotations
 
@@ -140,18 +160,20 @@ WRITE_SCAN = (
     "The write scan finds a call of a write helper as the read scan finds a call of a reader: by "
     + "the function's name in its own module, by an imported module or name (imported at the "
     + "module's top or in the function), through `self` or `cls`, and as a method of an instance "
-    + "whose class it can tell (made in place, returned by a function annotated with the class, "
-    + "bound to a name annotated with it, an element of a literal container or a comprehension "
-    + "of instances of the class, or the target of a loop over one), a class's `__init__` "
-    + "included; a method call on a receiver of no class it can tell is a write where a method "
-    + "listed `RUN_ONLY`, `TURNED_OFF` or `DATABASE_WRITE` has its name (`write` included), but "
-    + "on a file already open. A function listed with a write reason that holds wherever it is "
-    + "called (`FLOCK_PROBE`, `CONTROL_WRITES`, `TEMPORARY_FILES`, `CHILD_CACHES`, "
-    + "`HANDLE_RELEASE`) makes its callers no write helpers; one listed `RUN_ONLY`, `TURNED_OFF` "
-    + "or `DATABASE_WRITE` does, so each caller answers for it."
+    + "whose class it can tell (made in place, returned by a function or a method annotated with "
+    + "the class, bound to a name annotated with it, an element of a literal container or a "
+    + "comprehension of instances of the class, or the target of a loop over one), a class's "
+    + "`__init__` included; a method call on a receiver of no class it can tell is a write where "
+    + "a method listed `RUN_ONLY`, `TURNED_OFF` or `DATABASE_WRITE` has its name (`write` "
+    + "included), but on a file already open. A function listed with a write reason that holds "
+    + "wherever it is called (`FLOCK_PROBE`, `CONTROL_WRITES`, `TEMPORARY_FILES`, "
+    + "`CHILD_CACHES`, `HANDLE_RELEASE`) makes its callers no write helpers; one listed "
+    + "`RUN_ONLY`, `TURNED_OFF` or `DATABASE_WRITE` does, so each caller answers for it. A call "
+    + "that makes the run's writes (`settle.RunWrites(...)`) is a write, which only a function "
+    + "listed `RUN_ONLY` makes."
 )
-"""What the write scan follows a call of a write helper through, as the pull request body says
-it."""
+"""What the write scan follows a call of a write helper through, as the guard comment on the
+pull request says it."""
 
 _KEYWORD_ONLY_READS = frozenset({"group", "owner"})
 """The reads pathlib takes no positional argument for, whose names other types' methods share
@@ -188,9 +210,13 @@ functions that read files under a name the guard's ``NAMES`` cannot hold on any 
 (``inspect.getsource``, where ``loaded_source.getsource`` reads a record); None for every
 function (``subprocess``, whose process reads the disk itself)."""
 
-PUBLISHED: Key = ("storage/cache.py", "Published")
-"""What the run's downloads publish (``cache.Published``), the one thing beside the view that a
-reason for a read outside the view relies on."""
+ANSWERS: frozenset[Key] = frozenset(
+    {("storage/cache.py", "Published"), ("path_walk.py", "PathResolution")}
+)
+"""What a reason for a read outside the view relies on beside the view's own calls: what the
+run's downloads publish (``cache.Published``), and a path's resolution through the view
+(``path_walk.PathResolution``: where it lands, whether it reached it, whether the run's earlier
+writes touch its way there), each attribute of which a function uses is a check of it."""
 
 
 class Reads(NamedTuple):
@@ -203,9 +229,9 @@ class Reads(NamedTuple):
     functions: dict[str, Function]
     """Each function the module defines."""
     checks: dict[str, list[Call]]
-    """Each call of a method of a view (``view.removed(path)``), and each attribute of a
-    ``cache.Published`` (``published.holds``, ``self.listings``), outside the run's branch: what
-    the function asks the view and the run's downloads."""
+    """Each call of a method of a view (``view.removed(path)``), and each attribute of one of
+    ``ANSWERS`` (``published.holds``, ``self.listings``, ``found.touched``), outside the run's
+    branch: what the function asks the view and the run's downloads."""
 
 
 class ReadContext(NamedTuple):
@@ -428,24 +454,26 @@ def _default_pairs(arguments: ast.arguments) -> list[tuple[ast.arg, ast.expr]]:
     ]
 
 
-def _carrier_defaults(function: Function) -> list[tuple[str, ast.expr]]:
-    """Each parameter of ``function`` that holds a foresight its holder reads the workspace
-    through (``CARRIER_TYPES``) with a None default, with that default: a call that leaves it
-    out reads the disk (``lock.view_of(None)``), as one that leaves out a ``view=DISK`` does."""
+def foresight_defaults(function: Function) -> list[tuple[str, ast.expr]]:
+    """Each parameter of ``function`` that holds a foresight (``FORESIGHT_TYPES``) with a None
+    default, with that default: a call that leaves it out gives the holder no foresight, which
+    then takes the run's branch, the disk (``lock.view_of(None)``, ``settle.StepWrites.view``) or
+    an empty view, as one that leaves out a ``view=DISK`` reads the disk."""
     return [
         (parameter.arg, default)
         for parameter, default in _default_pairs(function.args)
         if decide_path_resolution.is_none(default)
         and decide_path_resolution.is_type(
-            parameter.annotation, decide_path_resolution.CARRIER_TYPES
+            parameter.annotation, decide_path_resolution.FORESIGHT_TYPES
         )
     ]
 
 
 def _makes_carrier(node: ast.expr) -> bool:
     """Whether ``node`` makes in place a foresight its holder reads through (``CARRIER_TYPES``:
-    ``lock.ForeseenStores(published, view)``, ``lock.ForeseenStores.apart(cache_dir)``), whose
-    view is the one it is made with, or an empty one: never None."""
+    ``lock.ForeseenStores(published, view)``, ``lock.ForeseenStores.empty(cache_dir)``,
+    ``settle.Foresight(published, restores)``), whose view is the one it is made with, or an empty
+    one: never None."""
     match node:
         case ast.Call(func=ast.Name(id=name) | ast.Attribute(attr=name)) if (
             name in decide_path_resolution.CARRIER_TYPES
@@ -553,67 +581,80 @@ def _path_hooks(nodes: Sequence[ast.AST]) -> frozenset[str]:
     return frozenset(found)
 
 
-def _is_given_none(value: ast.expr | None, nones: frozenset[str]) -> bool:
-    """Whether ``value`` can be None: the constant, a name each binding of which can be
-    (``_bound_nones``), a conditional either branch of which can be (``None if d else d``), an
-    ``and`` any of whose values can be, or an ``or`` whose last value can be."""
-    match value:
-        case ast.IfExp(body=body, orelse=orelse):
-            return _is_given_none(body, nones) or _is_given_none(orelse, nones)
-        case ast.BoolOp(op=ast.And(), values=values):
-            return any(_is_given_none(part, nones) for part in values)
-        case ast.BoolOp(op=ast.Or(), values=[*_, last]):
-            return _is_given_none(last, nones)
-        case ast.Name(id=name):
-            return name in nones
-        case _:
-            return decide_path_resolution.is_none(value)
-
-
 def _foresight_parameters(function: Function) -> frozenset[str]:
-    """The required parameters of ``function`` annotated with a foresight."""
+    """The parameters of ``function`` annotated with a foresight, with a default or without."""
+    arguments = function.args
     return frozenset(
         parameter.arg
-        for parameter in decide_path_resolution.required(function)
+        for parameter in (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs)
         if decide_path_resolution.is_type(
             parameter.annotation, decide_path_resolution.FORESIGHT_TYPES
         )
     )
 
 
+def _field_parameters(record: ast.ClassDef) -> tuple[list[str], frozenset[str]]:
+    """The fields of ``record``, a class with no ``__init__`` of its own (a ``NamedTuple``, a
+    dataclass, a ``TypedDict``), as the parameters of its constructor: each field the class's
+    body annotates, in order, but a ``ClassVar``; and those annotated with a foresight."""
+    fields = [
+        statement
+        for statement in record.body
+        if isinstance(statement, ast.AnnAssign)
+        and isinstance(statement.target, ast.Name)
+        and not decide_path_resolution.is_type(statement.annotation, frozenset({"ClassVar"}))
+    ]
+    return [field.target.id for field in fields if isinstance(field.target, ast.Name)], frozenset(
+        field.target.id
+        for field in fields
+        if isinstance(field.target, ast.Name)
+        and decide_path_resolution.is_type(field.annotation, decide_path_resolution.FORESIGHT_TYPES)
+    )
+
+
 def _gives_no_foresight(
     call: ast.Call, callee: Callee, definitions: Mapping[Key, Definition], nones: frozenset[str]
 ) -> bool:
-    """Whether ``call``, of ``callee``, gives None for a required foresight parameter of it."""
+    """Whether ``call``, of ``callee``, gives None for a foresight parameter of it, which the
+    callee then reads as the run's: the constant, or a name that holds it
+    (``decide_path_resolution.can_be_none``). A record's field (``_field_parameters``) is a
+    parameter of its making (``status._WalkInputs(..., foresight=None)``), so a None its field
+    holds is counted where the record is made."""
+    module, qualname = callee.key
     function = definitions.get(callee.key)
-    if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
+    record = definitions.get((module, qualname.removesuffix(".__init__")))
+    if isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
+        foresights = _foresight_parameters(function)
+        arguments = [*function.args.posonlyargs, *function.args.args][1 if callee.bound else 0 :]
+        positional = [parameter.arg for parameter in arguments]
+    elif qualname.endswith(".__init__") and isinstance(record, ast.ClassDef):
+        positional, foresights = _field_parameters(record)
+    else:
         return False
-    foresights = _foresight_parameters(function)
     if not foresights:
         return False
     given = {keyword.arg: keyword.value for keyword in call.keywords if keyword.arg is not None}
-    positional = [*function.args.posonlyargs, *function.args.args][1 if callee.bound else 0 :]
     for parameter, value in zip(positional, call.args, strict=False):
         if isinstance(value, ast.Starred):
             break
-        given.setdefault(parameter.arg, value)
-    return any(_is_given_none(given.get(name), nones) for name in foresights)
+        given.setdefault(parameter, value)
+    return any(decide_path_resolution.can_be_none(given.get(name), nones) for name in foresights)
 
 
 def _gives_no_foresight_by_name(
     call: ast.Call, foresights: frozenset[str], nones: frozenset[str]
 ) -> bool:
     """Whether ``call``, a method call on a receiver whose class the scan cannot tell, gives None
-    by keyword for a parameter that is a required foresight of a pivot method of its name."""
+    by keyword for a parameter that is a foresight of a pivot method of its name."""
     return any(
-        keyword.arg in foresights and _is_given_none(keyword.value, nones)
+        keyword.arg in foresights and decide_path_resolution.can_be_none(keyword.value, nones)
         for keyword in call.keywords
     )
 
 
 def foresight_methods(known: Mapping[Key, Definition]) -> dict[str, frozenset[str]]:
-    """Each method name among ``known``, with the required foresight parameters of the methods
-    of that name."""
+    """Each method name among ``known``, with the foresight parameters of the methods of that
+    name."""
     found = dict[str, frozenset[str]]()
     for (_, qualname), function in known.items():
         if "." not in qualname or not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
@@ -627,8 +668,9 @@ def foresight_methods(known: Mapping[Key, Definition]) -> dict[str, frozenset[st
 
 def _none_bindings(nodes: Sequence[ast.AST], nones: frozenset[str]) -> dict[str, int]:
     """How often a function whose own nodes are ``nodes`` binds each name to a value that can be
-    None (``_is_given_none`` with ``nones``): an assignment of one, or the target of a loop or a
-    comprehension over a literal tuple, list or set an element of which can be."""
+    None (``decide_path_resolution.can_be_none`` with ``nones``): an assignment of one, or the
+    target of a loop or a comprehension over a literal tuple, list or set an element of which can
+    be."""
     found = dict[str, int]()
     for node in nodes:
         match node:
@@ -636,7 +678,7 @@ def _none_bindings(nodes: Sequence[ast.AST], nones: frozenset[str]) -> dict[str,
                 ast.Assign(targets=[ast.Name(id=name)], value=value)
                 | ast.AnnAssign(target=ast.Name(id=name), value=value)
                 | ast.NamedExpr(target=ast.Name(id=name), value=value)
-            ) if _is_given_none(value, nones):
+            ) if decide_path_resolution.can_be_none(value, nones):
                 found[name] = found.get(name, 0) + 1
             case (
                 ast.For(
@@ -657,7 +699,7 @@ def _none_bindings(nodes: Sequence[ast.AST], nones: frozenset[str]) -> dict[str,
                     | ast.Tuple(elts=elements)
                     | ast.Set(elts=elements),
                 )
-            ) if any(_is_given_none(element, nones) for element in elements):
+            ) if any(decide_path_resolution.can_be_none(element, nones) for element in elements):
                 found[name] = found.get(name, 0) + 1
             case _:
                 pass
@@ -728,9 +770,10 @@ class _ReadScan:
     def enter(self, function: Function, qualname: str, scope: Scope) -> Scope:
         """The scope of ``function``'s body: the run's where the scope around is, or where no
         prediction calls it (``ReadContext.run_alone``); each default of a parameter that names
-        a read, and each None default of a foresight its holder reads through, which is the disk
-        (``_carrier_defaults``), is a read of the function outside the run's; and a parameter that
-        holds such a foresight gives the view only where the function binds it nowhere anew."""
+        a read, and each None default of a foresight, which gives its holder none
+        (``foresight_defaults``), is a read of the function outside the run's; and a parameter
+        that holds a foresight its holder reads through gives the view only where neither the
+        function nor a function in it (by ``nonlocal``) binds it anew."""
         self.reads.functions[qualname] = function
         nodes = tuple(decide_path_resolution.own_nodes(function))
         inner = decide_path_resolution.function_scope(
@@ -753,7 +796,7 @@ class _ReadScan:
             if _names_a_read(default, self.context.names)
         ] + [
             decide_path_resolution.Call(default.lineno, f"{name}=None", disk=True)
-            for name, default in _carrier_defaults(function)
+            for name, default in foresight_defaults(function)
         ]
         if named and not inner.run:
             self.reads.raw.setdefault(qualname, []).extend(named)
@@ -776,6 +819,12 @@ class _ReadScan:
                 node.id
                 for node in nodes
                 if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+            }
+            - {
+                name
+                for node in ast.walk(function)
+                if isinstance(node, ast.Nonlocal)
+                for name in node.names
             },
         )
 
@@ -894,7 +943,8 @@ class _ReadScan:
     def _gives_view(self, value: ast.expr, scope: Scope) -> bool:
         """Whether ``value``, given to a read, gives it the view: a view, a foresight its holder
         reads through (``Scope.carriers``; a None in it comes from a caller's None or a None
-        default, each a read of the disk where it is given), one made in place
+        default, each a read of the disk where it is given), an attribute a class declares with
+        one alone (``decide_path_resolution.holds_carrier``), one made in place
         (``_makes_carrier``), or a callable made around one (``functools.partial`` given it, a
         ``lambda`` whose body uses it)."""
         match value:
@@ -909,14 +959,15 @@ class _ReadScan:
         return any(
             (isinstance(node, ast.Name) and node.id in scope.carriers)
             or _makes_carrier(node)
+            or decide_path_resolution.holds_carrier(node, scope, self.resolution)
             or decide_path_resolution.is_view(node, scope, self.resolution, disk=self.context.disk)
             for node in given
         )
 
     def _check(self, node: ast.AST, scope: Scope) -> None:
         """Note ``node`` where it asks the view (a call of a method of a view, or one that gives
-        the view to a function of pivot that asks it itself, ``ReadContext.checkers``) or the
-        run's downloads (an attribute of a ``cache.Published``)."""
+        the view to a function of pivot that asks it itself, ``ReadContext.checkers``) or what a
+        read outside it relies on (an attribute of one of ``ANSWERS``)."""
         match node:
             case ast.Call(func=ast.Attribute(value=receiver) as func) if (
                 decide_path_resolution.is_view(
@@ -929,7 +980,7 @@ class _ReadScan:
             ):
                 found = decide_path_resolution.Call(node.lineno, ast.unparse(func))
             case ast.Attribute(value=receiver, ctx=ast.Load()) if (
-                decide_path_resolution.class_of(receiver, scope, self.resolution) == PUBLISHED
+                decide_path_resolution.class_of(receiver, scope, self.resolution) in ANSWERS
             ):
                 found = decide_path_resolution.Call(node.lineno, ast.unparse(node))
             case _:
@@ -1204,10 +1255,12 @@ def _opened_files(nodes: Sequence[ast.AST]) -> frozenset[str]:
 def _is_file(receiver: ast.expr, files: frozenset[str]) -> bool:
     """Whether ``receiver`` is a file or a descriptor already open, a write to which is the
     open's: a name its function binds to a file it opens (``files``), a standard stream
-    (``sys.stderr``), or ``os``, whose ``write`` takes a descriptor."""
+    (``sys.stderr``), or ``os``, whose ``write`` takes a descriptor, under its name or as
+    ``_os``, the import system's own ``os`` that a module a child loads first binds
+    (``restored_records._write``)."""
     match receiver:
         case ast.Name(id=name):
-            return name in files or name == "os"
+            return name in files or name in {"os", "_os"}
         case ast.Attribute(value=ast.Name(id="sys"), attr="stdout" | "stderr"):
             return True
         case _:
@@ -1222,11 +1275,12 @@ def _write(
     files: frozenset[str],
 ) -> Call | None:
     """``call``, where it is a write, else None: one of a name the function binds to a write by
-    ``getattr`` (``aliases``) included; where ``context`` gives no write helpers, a call of each
-    function the scan can tell (``decide_path_resolution.callee``) counts as one of a write
-    helper; where it gives them, a method call on a receiver whose class the scan cannot tell,
-    of a name ``WriteContext.fallback`` holds, is a write, but on a file already open (``files``
-    the function opens, ``_is_file``)."""
+    ``getattr`` (``aliases``) included, and a call that makes the run's writes (``RUN_TYPES``),
+    held with ``Call.disk``; where ``context`` gives no write helpers, a call of each function the
+    scan can tell (``decide_path_resolution.callee``) counts as one of a write helper; where it
+    gives them, a method call on a receiver whose class the scan cannot tell, of a name
+    ``WriteContext.fallback`` holds, is a write, but on a file already open (``files`` the
+    function opens, ``_is_file``)."""
     match call.func:
         case ast.Name(id=name):
             receiver = None
@@ -1248,6 +1302,9 @@ def _write(
         call, name, receiver, context.constants, context.names
     ):
         return decide_path_resolution.Call(call.lineno, written)
+    made = decide_path_resolution.class_of(call, scope, resolution)
+    if made is not None and made[1] in decide_path_resolution.RUN_TYPES:
+        return decide_path_resolution.Call(call.lineno, written, disk=True)
     found = decide_path_resolution.callee(receiver, name, scope, resolution)
     if found is not None and (context.helpers is None or found.key in context.helpers):
         return decide_path_resolution.Call(call.lineno, written, found.key)

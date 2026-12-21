@@ -58,7 +58,7 @@ if typing.TYPE_CHECKING:
 
 
 def refuse_hidden_dependencies(
-    loader_modules: Collection[str], foresee: ForeseenStores | None = None
+    loader_modules: Collection[str], foresee: ForeseenStores | None
 ) -> None:
     """Refuse to start workers that would import a project file in place of a module it hides
     (``admission.refuse_hidden_dependencies``): the check a pool makes before it starts
@@ -117,7 +117,7 @@ class WorkerPool:
         """
         if self._in_run:
             return
-        await anyio.to_thread.run_sync(refuse_hidden_dependencies, loader_modules)
+        await anyio.to_thread.run_sync(refuse_hidden_dependencies, loader_modules, None)
         self._max_workers = max(self._max_workers, max_workers)
         executor = self._executor
         fresh_workers = True
@@ -159,7 +159,7 @@ class WorkerPool:
         one, as on first use. It checks what the workers import first, as ``start()`` does
         (``refuse_hidden_dependencies``).
         """
-        refuse_hidden_dependencies(loader_modules)
+        refuse_hidden_dependencies(loader_modules, None)
         self._max_workers = max(self._max_workers, max_workers)
         self._executor = self._replace_executor(self._idle_timeout_s, warm_workers=max_workers)
         self._sources_token = loaded_source.token()

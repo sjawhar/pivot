@@ -11,9 +11,12 @@ if TYPE_CHECKING:
 _os = sys.modules["_frozen_importlib_external"]._os
 # Linux's MAXSYMLINKS, the number of links one lookup follows before it fails with ELOOP.
 _MAX_LINKS = 40
-_S_IFMT = 0o170000
-_S_IFDIR = 0o040000
-_S_IFLNK = 0o120000
+# The file type bits of `st_mode` (`stat.S_IFMT` and its types), here because a child cannot import
+# `stat`; the import overlay and a child's records take them, `parent` and `join` from this module.
+S_IFMT = 0o170000
+S_IFDIR = 0o040000
+S_IFREG = 0o100000
+S_IFLNK = 0o120000
 
 
 class PathResolution:
@@ -58,12 +61,12 @@ class _PathLink:
         self.links = links
 
 
-def _parent(path: str) -> str:
+def parent(path: str) -> str:
     """The directory of the absolute path `path`; `/` for `/` itself."""
     return path[: path.rfind("/")] or "/"
 
 
-def _join(directory: str, name: str) -> str:
+def join(directory: str, name: str) -> str:
     return directory + name if directory.endswith("/") else directory + "/" + name
 
 
@@ -106,9 +109,9 @@ def resolve_path(
             elif last:
                 made = made or errno.EISDIR
             if part == "..":
-                current = _parent(current)
+                current = parent(current)
             continue
-        candidate = _join(current, part)
+        candidate = join(current, part)
         gone = False
         try:
             mode, gone, projected = entry(candidate)
@@ -131,8 +134,8 @@ def resolve_path(
             if not last:
                 made = made or errno.ENOENT
             current = candidate
-        elif mode & _S_IFMT != _S_IFLNK:
-            if mode & _S_IFMT != _S_IFDIR:
+        elif mode & S_IFMT != S_IFLNK:
+            if mode & S_IFMT != S_IFDIR:
                 if not last or as_dir:
                     looked = looked or errno.ENOTDIR
                 if not last:

@@ -1888,7 +1888,7 @@ def test_a_loader_held_many_times_is_walked_once_in_a_stage(monkeypatch: pytest.
     """Fifty equal `_HeldReader()` in one config, and the same one in a second loader of the
     stage: each loader class is expanded once in the stage (`stage_fingerprint_scope`)."""
     walked = _counting_expansions(monkeypatch, "_expand_loader_class")
-    with fingerprint.stage_fingerprint_scope("t/use"):
+    with fingerprint.stage_fingerprint_scope("t/use", None):
         fingerprint.merge_loader_fingerprint(
             {}, "dep:a:", _HoldingReader(tuple(_HeldReader() for _ in range(50)))
         )
@@ -1994,7 +1994,7 @@ def test_many_loaders_of_one_class_walk_the_class_once_in_a_stage(
     still gets them."""
     walked = _counting_expansions(monkeypatch, "_expand_loader_class")
     readers = tuple(_HeldReader(str(index)) for index in range(50))
-    with fingerprint.stage_fingerprint_scope("t/use"):
+    with fingerprint.stage_fingerprint_scope("t/use", None):
         many = fingerprint.get_loader_fingerprint(_HoldingReader(readers))
         fingerprint.get_loader_fingerprint(_HoldingReader(_HeldReader("other")))
 
@@ -2269,7 +2269,7 @@ def test_many_instances_of_one_class_walk_the_class_once_in_a_stage(
     in the stage, and its entry is in the manifest once, under its own key, not once per
     instance or per partial."""
     walked = _counting_expansions(monkeypatch, "_process_user_methods")
-    with fingerprint.stage_fingerprint_scope("t/use"):
+    with fingerprint.stage_fingerprint_scope("t/use", None):
         manifest = fingerprint.get_stage_fingerprint(_takes_many_captured)
 
     assert walked.count(_Captured) == 1, walked
@@ -2518,9 +2518,9 @@ def test_two_classes_one_factory_made_in_a_cycle_give_one_manifest_in_either_ord
     _bind_partner(first_class, second)
     _bind_partner(second_class, first)
 
-    with fingerprint.stage_fingerprint_scope("t/use"):
+    with fingerprint.stage_fingerprint_scope("t/use", None):
         forward = fingerprint.get_loader_fingerprint(_HoldingReader(_ordered(first, second)))
-    with fingerprint.stage_fingerprint_scope("t/use"):
+    with fingerprint.stage_fingerprint_scope("t/use", None):
         backward = fingerprint.get_loader_fingerprint(_HoldingReader(_ordered(second, first)))
 
     assert forward == backward
@@ -2987,7 +2987,7 @@ def test_a_cache_hit_check_keeps_nothing_and_the_stage_walk_refuses(
     and refuses the stage."""
     with (
         pytest.raises(exceptions.StageDefinitionError, match=f"non-scalar variable '{name}'"),
-        fingerprint.stage_fingerprint_scope("t/use"),
+        fingerprint.stage_fingerprint_scope("t/use", None),
     ):
         assert fingerprint._read_token(stage, step).startswith("partial:")
         fingerprint.get_stage_fingerprint(stage)
@@ -3260,7 +3260,7 @@ def test_a_wrapped_chain_that_loops_is_refused(loader: object, name: str):
     try:
         with (
             pytest.raises(exceptions.StageDefinitionError) as raised,
-            fingerprint.stage_fingerprint_scope("t/use"),
+            fingerprint.stage_fingerprint_scope("t/use", None),
         ):
             fingerprint.get_loader_fingerprint(loader)  # pyright: ignore[reportArgumentType]
     finally:
@@ -3278,7 +3278,7 @@ def test_each_stage_of_a_pass_whose_loader_reaches_a_looped_helper_is_refused():
         for stage_name in ("t/first", "t/second"):
             with (
                 pytest.raises(exceptions.StageDefinitionError, match="_LoopWrappedHelper.helper"),
-                fingerprint.stage_fingerprint_scope(stage_name),
+                fingerprint.stage_fingerprint_scope(stage_name, None),
             ):
                 fingerprint.get_loader_fingerprint(_LoopWrappedHelper())
 
@@ -3433,9 +3433,9 @@ def test_a_set_of_loaders_in_a_cycle_gives_one_manifest_in_either_order():
     object.__setattr__(a, "other", b)
     object.__setattr__(b, "other", a)
 
-    with fingerprint.stage_fingerprint_scope("t/use"):
+    with fingerprint.stage_fingerprint_scope("t/use", None):
         forward = fingerprint.get_loader_fingerprint(_HoldingReader(_ordered(a, b)))
-    with fingerprint.stage_fingerprint_scope("t/use"):
+    with fingerprint.stage_fingerprint_scope("t/use", None):
         backward = fingerprint.get_loader_fingerprint(_HoldingReader(_ordered(b, a)))
 
     assert forward == backward
@@ -3461,9 +3461,9 @@ def test_two_loaders_alike_in_a_cycle_give_one_manifest_in_either_order():
     object.__setattr__(x, "other", y)
     object.__setattr__(y, "other", x)
 
-    with fingerprint.stage_fingerprint_scope("t/use"):
+    with fingerprint.stage_fingerprint_scope("t/use", None):
         forward = fingerprint.get_loader_fingerprint(_HoldingReader(_ordered(x, y)))
-    with fingerprint.stage_fingerprint_scope("t/use"):
+    with fingerprint.stage_fingerprint_scope("t/use", None):
         backward = fingerprint.get_loader_fingerprint(_HoldingReader(_ordered(y, x)))
 
     assert forward == backward
@@ -3668,7 +3668,7 @@ def test_a_callback_that_reads_the_class_holding_it_is_a_back_reference():
     """A callback in `_CycleBox`'s default reads `_CycleBox.marker`: the enclosing class is
     already in the held callable's dependency set, so the callback stops at the back-reference
     instead of recursing, and the stage has a stable manifest."""
-    with fingerprint.stage_fingerprint_scope("t/use"):
+    with fingerprint.stage_fingerprint_scope("t/use", None):
         first = fingerprint.get_stage_fingerprint(_reads_a_callback_cycle)
         second = fingerprint.get_stage_fingerprint(_reads_a_callback_cycle)
 
@@ -3776,7 +3776,7 @@ def test_a_loader_in_a_default_whose_config_holds_unreadable_state_is_refused(re
     token, which keeps the loader's form, and the kept form still reports its state."""
     with (
         pytest.raises(exceptions.StageDefinitionError, match="_WithRandomReaderDefault.reader"),
-        fingerprint.stage_fingerprint_scope("t/use"),
+        fingerprint.stage_fingerprint_scope("t/use", None),
     ):
         if recording:
             _recording(_reads_a_random_reader_default)
@@ -3927,7 +3927,7 @@ def test_a_class_with_no_source_holding_a_value_no_form_reads_is_refused_in_ever
     for stage in ("t/first", "t/second", "t/first"):
         with (
             pytest.raises(exceptions.StageDefinitionError, match="no source of its own") as raised,
-            fingerprint.stage_fingerprint_scope(stage),
+            fingerprint.stage_fingerprint_scope(stage, None),
         ):
             fingerprint.get_stage_fingerprint(names)
         assert "'__dataclass_fields__'" in str(raised.value), raised.value

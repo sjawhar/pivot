@@ -25,7 +25,7 @@ import xxhash
 
 from conftest import isolated_pivot_dir
 from pivot import api, cli, compose, discovery, expansion, loaders, status
-from pivot.storage import lock, workspace
+from pivot.storage import lock
 from pivot.types import ArtifactIdentity, LockData, identity_key
 from tests import helpers
 from tests.cli import map_removal_project
@@ -77,7 +77,7 @@ def test_an_unexpanded_instances_files_are_not_orphans(set_project_root: pathlib
     all_stages = {name: pipeline.get_stage(name) for name in pipeline.list_stages()}
 
     orphaned = status.find_orphaned_lock_files(
-        all_stages, pipeline, {}, expansion.empty_expansion(), workspace.DISK
+        all_stages, pipeline, {}, expansion.empty_expansion(), lock.ForeseenStores.empty(None), None
     )
 
     assert orphaned == ["p/_helper_cut@c", "p/gone"], orphaned
@@ -113,7 +113,12 @@ def test_an_unexpanded_instances_unreadable_lock_is_no_orphan(
 
     try:
         orphaned = status.find_orphaned_lock_files(
-            all_stages, pipeline, {}, expansion.empty_expansion(), workspace.DISK
+            all_stages,
+            pipeline,
+            {},
+            expansion.empty_expansion(),
+            lock.ForeseenStores.empty(None),
+            None,
         )
     finally:
         stage_lock.path.chmod(0o644)

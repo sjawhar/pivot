@@ -231,7 +231,7 @@ def test_the_remote_existence_check_keeps_the_text_of_its_cause(
             tmp_path,
             True,
             verify_mod._project_tracked_files(None),
-            lock_mod.ForeseenStores.apart(None),
+            lock_mod.ForeseenStores.empty(None),
             workspace.Foreseen.empty(),
         )
 

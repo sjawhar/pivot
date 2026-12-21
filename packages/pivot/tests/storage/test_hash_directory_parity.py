@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import collections
 import contextlib
 import os
 import pathlib
@@ -10,7 +11,7 @@ from typing import TYPE_CHECKING
 import pytest
 import xxhash
 
-from pivot.storage import cache, state, workspace
+from pivot.storage import cache, regular_file, state, workspace
 from pivot.types import DirHash
 
 # The listing bytes and their xxh64 values for `_helper_write_parity_tree`. A directory's
@@ -256,53 +257,60 @@ def _helper_cpu_tick_ns() -> int:
     return now - start
 
 
-def test_hash_directory_costs_little_more_than_reading_its_files(tmp_path: pathlib.Path) -> None:
+def test_hash_directory_costs_little_more_than_reading_its_files(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Warm, a directory of 2,000 small files hashes within 4 times the CPU cost of reading and
-    hashing each file, and reads the bytes of each file once.
+    hashing each file, and opens and hashes the bytes of each file once.
 
     The direct loop does no walk, stat or canonical listing. How much more hash_directory costs
-    varies with the CPU and with coverage tracing (1.3 to 2.8 times), so reading every file twice
-    (2.2 to 3.8 times) needs its own check: two trees with the same names, of 1 KiB and 64 KiB
-    files, cancel the per-file work. 63 KiB more in each file costs hash_directory 0.9 to 1.2
-    times what it costs the loop, and 1.6 to 2.2 times when it reads every file twice.
+    varies with the CPU and with coverage tracing (1.3 to 2.8 times). Work per byte is counted
+    rather than timed: on a shared runner the CPU a round takes varies from round to round by
+    more than a second read of every file adds, so each file's opens and hashes are counted.
 
     The test counts this process's CPU time, so time that other processes take from it on a busy
-    runner is left out. It runs 10 interleaved rounds of the four measurements and takes the
-    median of the 10 per-round ratios and of the 10 per-round slopes: in CPU time a round runs up
-    to 1.8 times faster while the other hyperthread of its core is idle, and the minimum of each
-    measurement would mix fast and slow rounds. Where the CPU clock steps by more than 1 ms, a
-    floor can read 0 or the same for both trees, so the test does not run there."""
+    runner is left out. It runs 10 interleaved rounds of the two measurements and takes the
+    median of the 10 per-round ratios: in CPU time a round runs up to 1.8 times faster while the
+    other hyperthread of its core is idle, and the minimum of each measurement would mix fast and
+    slow rounds. Where the CPU clock steps by more than 1 ms, a floor can read 0, so the timing
+    does not run there."""
+    root = tmp_path / "files"
+    files = _helper_write_files(root, 64 * 1024)
+    opened = collections.Counter[str]()
+    hashed = collections.Counter[str]()
+    real_open, real_hash = regular_file.open_regular_file, cache._hash_contents
+
+    def counted_open(path: str | os.PathLike[str]) -> int:
+        opened[os.fspath(path)] += 1
+        return real_open(path)
+
+    def counted_hash(path: str | os.PathLike[str], size: int) -> str:
+        hashed[os.fspath(path)] += 1
+        return real_hash(path, size)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(regular_file, "open_regular_file", counted_open)
+        patch.setattr(cache, "_hash_contents", counted_hash)
+        cache.hash_directory(root, view=workspace.DISK)
+    each_once = {os.fspath(path): 1 for path in files}
+    assert (opened, hashed) == (each_once, each_once)
+
     tick = _helper_cpu_tick_ns()
     if tick > 1_000_000:
         pytest.skip(f"process CPU time steps by {tick / 1e6:.0f} ms here")
     small_root = tmp_path / "small"
-    large_root = tmp_path / "large"
     small = _helper_write_files(small_root, 1024)
-    large = _helper_write_files(large_root, 64 * 1024)
-    for root, files in ((small_root, small), (large_root, large)):
-        cache.hash_directory(root, view=workspace.DISK)
-        _helper_floor_cpu_ns(files)
-
+    cache.hash_directory(small_root, view=workspace.DISK)
+    _helper_floor_cpu_ns(small)
     ratios = list[float]()
-    slopes = list[float]()
     for _ in range(10):
-        floor_small = _helper_floor_cpu_ns(small)
-        cost_small = _helper_hash_directory_cpu_ns(small_root)
-        floor_large = _helper_floor_cpu_ns(large)
-        cost_large = _helper_hash_directory_cpu_ns(large_root)
-        ratios.append(cost_small / floor_small)
-        slopes.append((cost_large - cost_small) / (floor_large - floor_small))
+        floor = _helper_floor_cpu_ns(small)
+        ratios.append(_helper_hash_directory_cpu_ns(small_root) / floor)
 
-    ratio, slope = statistics.median(ratios), statistics.median(slopes)
+    ratio = statistics.median(ratios)
     assert ratio < 4, (
         f"hash_directory of 2,000 files took {ratio:.2f} times the CPU of reading and hashing "
         + f"them (median; by round: {', '.join(f'{value:.2f}' for value in ratios)})"
-    )
-    assert slope < 1.4, (
-        f"63 KiB more in each of 2,000 files took hash_directory {slope:.2f} times the extra CPU "
-        + "of reading and hashing them (median; by round: "
-        + f"{', '.join(f'{value:.2f}' for value in slopes)}): it does more work per byte than one "
-        + "read and hash (reading every file twice gives 1.6 to 2.2 times)"
     )
 
 

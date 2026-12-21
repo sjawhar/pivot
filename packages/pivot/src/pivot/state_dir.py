@@ -148,9 +148,12 @@ class StateDirInvocation(typing.TypedDict):
     # (``start_refusal``), decided once per record and forgotten with the resolutions.
     refusals: dict[pathlib.Path, exceptions.StateDirTargetError | OSError | None]
     # The directories ``config.make_dirs`` made or found during this record's run, by
-    # ``os.fspath``, which it makes no more; None until a run starts here
-    # (``config.forget_made_dirs``), so a worker's stage and a command that runs no stage remember
-    # none.
+    # ``os.fspath``, which it then makes no more: an open, create or listing in one that finds it
+    # gone, another process having removed it, makes it again (``config.again_in_made_dir``). The
+    # run forgets them at its start and around each removal of an instance's output
+    # (``config.forget_made_dirs``). None outside a run, before one starts here and once it ends
+    # (``config.stop_remembering_made_dirs``), so a worker's stage, a command that runs no stage
+    # and a make after the run each read the disk.
     made_dirs: set[str] | None
 
 
@@ -179,7 +182,7 @@ def recorded_cache_roots() -> dict[pathlib.Path, tuple[pathlib.Path | None, bool
 
 def recorded_made_dirs() -> set[str] | None:
     """This record's remembered directories (``config.make_dirs``), or None where none are
-    remembered: outside a record, or in one where no run started."""
+    remembered: outside a record, and outside a run in one."""
     invocation = _invocation.get()
     return None if invocation is None else invocation["made_dirs"]
 
@@ -190,6 +193,14 @@ def remember_made_dirs() -> None:
     invocation = _invocation.get()
     if invocation is not None:
         invocation["made_dirs"] = set[str]()
+
+
+def stop_remembering_made_dirs() -> None:
+    """Remember no directory in this record (``config.stop_remembering_made_dirs``); outside a
+    record, nothing."""
+    invocation = _invocation.get()
+    if invocation is not None:
+        invocation["made_dirs"] = None
 
 
 def first_unreachable_cache_report(cache_id: str) -> bool:
@@ -611,8 +622,14 @@ class View(typing.Protocol):
         """Whether an entry stands at ``path`` (``os.path.lexists``)."""
         ...
 
-    def lstat(self, path: pathlib.Path) -> os.stat_result:
+    def lstat(self, path: str | os.PathLike[str]) -> os.stat_result:
         """``os.lstat`` of ``path``; ``FileNotFoundError`` for an entry the writes remove."""
+        ...
+
+    def readlink(self, path: pathlib.Path) -> str:
+        """``os.readlink`` of ``path``: what the symlink there names, a restore's link where one
+        writes it; the error the lookup meets (``FileNotFoundError`` for an entry the writes
+        remove), ``EINVAL`` for an entry that is no symlink."""
         ...
 
     def stat(self, path: pathlib.Path) -> os.stat_result:
@@ -671,12 +688,40 @@ class View(typing.Protocol):
         ...
 
     def listdir(self, directory: pathlib.Path) -> list[str]:
-        """The names ``os.scandir(directory)`` lists once the writes ran: of a directory a
-        restore writes, its listing's, with the restores inside it
-        (``storage.restore_record.restored_listing``); of one on the disk, its entries but those
-        the writes remove (``skipped``), in the disk's order, then the names the restores inside
-        it add (``restored_in``). Raises the ``OSError`` the listing meets. The disk answers with
-        one ``os.scandir`` of ``directory`` as given."""
+        """The names ``entries`` gives, in its order."""
+        ...
+
+    def entries(self, directory: pathlib.Path) -> list[tuple[str, int]]:
+        """Each entry ``os.scandir(directory)`` lists once the writes ran, in sorted name order,
+        with its file type as ``lstat`` reads it: ``stat.S_IFDIR``, ``stat.S_IFLNK``,
+        ``stat.S_IFREG``, or 0 for any other type or one the listing cannot read. Of a directory
+        a restore writes, or one holding a path a restore writes: what that restore lists there,
+        then each later restore inside it, less each entry a later removal deletes; of one on
+        the disk, its entries less those the writes remove, then each a restore inside it
+        writes. A removal deletes all below it, and a restore below it comes after it and makes
+        each directory on its way again. The one listing every check takes (the removal model,
+        the ownership walk, the lock listing, a child's records), and the run's removal walk
+        lists in the same order (``storage.workspace.scandir_entries``). Raises the ``OSError``
+        the listing meets; the disk answers with one ``os.scandir`` of ``directory``."""
+        ...
+
+    def walk(
+        self, directory: pathlib.Path, on_error: Callable[[OSError], None] | None = None
+    ) -> Iterator[tuple[str, int]]:
+        """Each entry under ``directory`` as the writes leave it, top down: its ``/``-joined
+        relpath and its type (``entries``), each directory's entries in their order, then each of
+        them of type ``stat.S_IFDIR`` entered in that order; a symlink is never entered. A
+        directory whose listing fails, one whose path holds a NUL byte among them, is not entered,
+        and its ``OSError`` (``EINVAL`` for that path) goes to ``on_error`` where one is given."""
+        ...
+
+    def read_only(self, path: pathlib.Path) -> bool:
+        """Whether ``path``, or the nearest directory above it that stands once the writes ran,
+        where a write would make it, lies on a filesystem mounted read-only here
+        (``os.statvfs``'s ``ST_RDONLY``): an entry the writes remove, or one only a restore of
+        them writes (a copy, a directory), which its restore stages beside it, stands no more
+        on its own, so the walk goes on above it. Raises the ``OSError`` of ``statvfs`` but "no
+        such file"."""
         ...
 
     def standing(self, path: pathlib.Path) -> bool:
@@ -1144,20 +1189,10 @@ def make_state_dir(state_dir: pathlib.Path) -> pathlib.Path:
 
 
 def on_read_only(view: View, path: pathlib.Path) -> bool:
-    """Whether ``path``, or the nearest directory above it that exists, where a write would
-    make it, lies on a filesystem mounted read-only here (``os.statvfs``'s ``ST_RDONLY``), as
-    reads through ``view`` tell: a path whose resolution meets an entry the run's earlier writes
-    remove (``View.removed``) exists no more, so the walk goes on above it, as it does above a
-    dangling one. Raises the ``OSError`` of ``statvfs`` but "no such file"."""
-    while True:
-        try:
-            if view.removed(path):
-                raise os_error(errno.ENOENT, path)
-            return bool(os.statvfs(path).f_flag & os.ST_RDONLY)
-        except FileNotFoundError:
-            if path.parent == path:
-                raise
-            path = path.parent
+    """Whether ``path``, or the nearest directory above it that stands, where a write would make
+    it, lies on a filesystem mounted read-only here, as reads through ``view`` tell
+    (``View.read_only``)."""
+    return view.read_only(path)
 
 
 def entry_on_read_only(view: View, path: pathlib.Path) -> bool:

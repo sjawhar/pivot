@@ -13,6 +13,7 @@ write (`run_writes.disk_written`)."""
 
 import ast
 import contextlib
+import copy
 import functools
 import importlib
 import importlib.abc
@@ -34,7 +35,7 @@ from typing import TYPE_CHECKING, Literal, cast, override
 import click.testing
 import pytest
 import xxhash
-from tests import editable_finders, helpers
+from tests import conftest, editable_finders, helpers
 from tests.fingerprint import source_races
 
 from pivot import (
@@ -127,7 +128,7 @@ def _helper_removed(path: pathlib.Path) -> workspace.Foreseen:
 
 
 def _helper_foresee(view: workspace.Foreseen) -> lock.ForeseenStores:
-    return lock.ForeseenStores.apart(None, view=view)
+    return lock.ForeseenStores(cache.Published(None), view)
 
 
 @pytest.mark.parametrize(
@@ -150,7 +151,7 @@ def test_a_module_a_restore_leaves_is_located_through_the_view(
 
     assert spec is not None and spec.origin == str(search / origin), spec
     assert fingerprint._is_user_module_name(_MODULE, _helper_foresee(view))
-    assert not fingerprint._is_user_module_name(_MODULE)
+    assert not fingerprint._is_user_module_name(_MODULE, None)
     assert loaded_source.find_worker_spec(
         _MODULE, _helper_foresee(view)
     ) == loaded_source.WorkerSpec(("file", str(search / origin)), str(search / origin))
@@ -170,7 +171,7 @@ def test_a_module_the_run_removes_is_not_located_through_the_view(
     gone = search / f"{_MODULE}.py" if removed == "." else search
     view = _helper_removed(gone)
 
-    assert fingerprint._is_user_module_name(_MODULE)
+    assert fingerprint._is_user_module_name(_MODULE, None)
     assert not fingerprint._is_user_module_name(_MODULE, _helper_foresee(view))
     assert loaded_source.find_worker_spec(
         _MODULE, _helper_foresee(view)
@@ -193,7 +194,7 @@ def test_a_dangling_link_a_restore_makes_whole_is_located_through_the_view(
 
     assert spec is not None and spec.origin == str(search / f"{_MODULE}.py"), spec
     assert fingerprint._is_user_module_name(_MODULE, _helper_foresee(view))
-    assert not fingerprint._is_user_module_name(_MODULE)
+    assert not fingerprint._is_user_module_name(_MODULE, None)
     assert loaded_source.find_worker_spec(
         _MODULE, _helper_foresee(view)
     ) == loaded_source.WorkerSpec(("file", str(target)), str(search / f"{_MODULE}.py"))
@@ -231,7 +232,7 @@ def test_a_function_file_reached_through_a_removed_link_is_named_by_the_link(
     root = link.parents[2]
     view = _helper_removed(link.parent)
 
-    with fingerprint.stage_fingerprint_scope("p/s"):
+    with fingerprint.stage_fingerprint_scope("p/s", None):
         on_disk = fingerprint._portable_path(str(link), root)
     with fingerprint.stage_fingerprint_scope("p/s", _helper_foresee(view)):
         foreseen = fingerprint._portable_path(str(link), root)
@@ -248,11 +249,11 @@ def test_an_answer_read_through_a_view_stays_in_its_stage_computation(
     view = _helper_removed(link.parent)
 
     with fingerprint.fingerprint_pass():
-        with fingerprint.stage_fingerprint_scope("p/a"):
+        with fingerprint.stage_fingerprint_scope("p/a", None):
             first = fingerprint._portable_path(str(link), root)
         with fingerprint.stage_fingerprint_scope("p/b", _helper_foresee(view)):
             foreseen = fingerprint._portable_path(str(link), root)
-        with fingerprint.stage_fingerprint_scope("p/c"):
+        with fingerprint.stage_fingerprint_scope("p/c", None):
             again = fingerprint._portable_path(str(link), root)
 
     assert (first, foreseen, again) == ("lib/helpers.py", "data/x/helpers.py", "lib/helpers.py")
@@ -396,11 +397,12 @@ def test_a_run_write_or_a_change_of_the_cache_model_makes_a_view_read_ask_again(
 
 @pytest.mark.parametrize("mutator", sorted(_VIEW_MUTATORS))
 def test_a_view_answers_as_a_read_made_now_after_each_change_of_a_trial_of_it(
-    tmp_path: pathlib.Path, mutator: str
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mutator: str
 ) -> None:
-    """A trial of a view shares its record of writes (`Foreseen.trial`): whatever a mutator applied
-    to the trial changes, the view's kept answers give way to it, and the view answers as a read
-    made now does."""
+    """A trial of a view shares its record of writes and its count of changes (`Foreseen.trial`):
+    whatever a mutator applied to the trial changes, the view's kept answers give way to it, so
+    its next read is asked again, also where the change leaves that read's answer as it was, and
+    the view answers as a read made now does."""
     file, directory = _helper_view_paths(tmp_path)
     view = workspace.Foreseen.empty()
     foresee = _helper_foresee(view)
@@ -411,12 +413,14 @@ def test_a_view_answers_as_a_read_made_now_after_each_change_of_a_trial_of_it(
     ]
     for read in reads:
         fingerprint._answer(read, foresee)
+    asked = _helper_counted_stands(monkeypatch)
 
     _VIEW_MUTATORS[mutator](view.trial(), file, directory)
+    answers = [fingerprint._answer(read, foresee) for read in reads]
+    asked_again = list(asked)
 
-    assert [fingerprint._answer(read, foresee) for read in reads] == [
-        fingerprint._ask(read, foresee, None) for read in reads
-    ]
+    assert asked_again == [str(file), str(directory / "restored.py")]
+    assert answers == [fingerprint._ask(read, foresee, None) for read in reads]
 
 
 def test_a_module_lookup_a_view_keeps_gives_its_import_facts_again(search: pathlib.Path) -> None:
@@ -449,7 +453,7 @@ def test_a_fingerprint_memo_asks_its_workspace_reads_again(link: pathlib.Path) -
     disk as it was and fails through a view that removes the link; once the link is gone from
     the disk, the memo is no longer reusable."""
     root = link.parents[2]
-    with fingerprint.stage_fingerprint_scope("p/s") as scope:
+    with fingerprint.stage_fingerprint_scope("p/s", None) as scope:
         fingerprint._portable_path(str(link), root)
     evidence = scope["source_evidence"]
 
@@ -488,11 +492,11 @@ def test_a_manifest_read_through_a_view_queues_no_cache_row() -> None:
     """A stage's manifest computed through a prediction's view is kept out of the manifest
     cache, which the run and every other computation read; the same computation on the disk
     queues its row."""
-    with fingerprint.stage_fingerprint_scope("t/s", lock.ForeseenStores.apart(None)):
+    with fingerprint.stage_fingerprint_scope("t/s", lock.ForeseenStores.empty(None)):
         fingerprint.get_stage_fingerprint_cached("t/s", _helper_stage)
     assert not any(fingerprint._pending_manifest_writes.values())
 
-    with fingerprint.stage_fingerprint_scope("t/s"):
+    with fingerprint.stage_fingerprint_scope("t/s", None):
         fingerprint.get_stage_fingerprint_cached("t/s", _helper_stage)
     assert any(fingerprint._pending_manifest_writes.values())
 
@@ -514,12 +518,12 @@ def test_a_function_hashed_through_a_view_queues_no_ast_row(
     monkeypatch.setitem(sys.modules, "vr_ast_stage", module)
     spec.loader.exec_module(module)
 
-    with fingerprint.stage_fingerprint_scope("t/s", lock.ForeseenStores.apart(None)):
+    with fingerprint.stage_fingerprint_scope("t/s", lock.ForeseenStores.empty(None)):
         fingerprint.hash_function_ast(module.vr_ast_stage)
     assert not any(fingerprint._pending_ast_writes.values())
 
     fingerprint._hash_function_ast_cache.clear()
-    with fingerprint.stage_fingerprint_scope("t/s"):
+    with fingerprint.stage_fingerprint_scope("t/s", None):
         fingerprint.hash_function_ast(module.vr_ast_stage)
     assert any(fingerprint._pending_ast_writes.values())
 
@@ -551,13 +555,13 @@ def test_a_function_hashed_through_a_view_reads_no_ast_row(
 
     monkeypatch.setattr(fingerprint, "_get_state_db", _Rows)
 
-    with fingerprint.stage_fingerprint_scope("t/s", lock.ForeseenStores.apart(None)):
+    with fingerprint.stage_fingerprint_scope("t/s", lock.ForeseenStores.empty(None)):
         through_view = fingerprint.hash_function_ast(module.vr_ast_read)
     assert asked == []
     assert through_view != "row-hash"
 
     fingerprint._hash_function_ast_cache.clear()
-    with fingerprint.stage_fingerprint_scope("t/s"):
+    with fingerprint.stage_fingerprint_scope("t/s", None):
         on_disk = fingerprint.hash_function_ast(module.vr_ast_read)
     assert asked == ["vr_ast_read.py"]
     assert on_disk == "row-hash"
@@ -629,7 +633,7 @@ def test_an_attempt_after_a_run_removal_takes_no_memo_of_the_removed_module(
         assert len(attempts) <= 3, "until_current retried without end"
         return fingerprint._memoized("view-read-test", _helper_stage, locate), locate()
 
-    with fingerprint.fingerprint_pass(), fingerprint.stage_fingerprint_scope("p/s"):
+    with fingerprint.fingerprint_pass(), fingerprint.stage_fingerprint_scope("p/s", None):
         assert fingerprint._memoized("view-read-test", _helper_stage, locate)
         removal.unlink(module)
         result, _evidence = fingerprint.until_current(compute)
@@ -659,7 +663,7 @@ def test_a_fingerprint_whose_read_keeps_changing_gives_up_naming_the_read(
         return first, fingerprint._locates_user_module(_MODULE)
 
     with (
-        fingerprint.stage_fingerprint_scope("p/s"),
+        fingerprint.stage_fingerprint_scope("p/s", None),
         pytest.raises(exceptions.PivotError, match=f"user {_MODULE}"),
     ):
         fingerprint.until_current(compute)
@@ -677,14 +681,14 @@ def test_a_cached_verdict_whose_file_a_user_removed_is_made_again(tmp_path: path
     namespace: dict[str, object] = {"__name__": "vr_gen_src"}
     exec(compile(source.read_text(), str(source), "exec"), namespace)
     op = namespace["op"]
-    with fingerprint.fingerprint_pass(), fingerprint.stage_fingerprint_scope("p/s"):
+    with fingerprint.fingerprint_pass(), fingerprint.stage_fingerprint_scope("p/s", None):
         assert fingerprint.is_user_code(op)
     source.unlink()
 
     def compute() -> tuple[bool, bool]:
         return fingerprint.is_user_code(op), fingerprint._is_user_source_file(str(source))
 
-    with fingerprint.fingerprint_pass(), fingerprint.stage_fingerprint_scope("p/s"):
+    with fingerprint.fingerprint_pass(), fingerprint.stage_fingerprint_scope("p/s", None):
         assert fingerprint.until_current(compute)[0] == (False, False)
 
 
@@ -700,7 +704,7 @@ def test_a_run_write_drops_what_its_lookups_kept_of_a_missing_directory(
     monkeypatch.syspath_prepend(str(entry))
     assert importlib.machinery.PathFinder.find_spec(_MODULE, [str(entry)]) is None
     assert sys.path_importer_cache[str(entry)] is None
-    with fingerprint.fingerprint_pass(), fingerprint.stage_fingerprint_scope("p/s"):
+    with fingerprint.fingerprint_pass(), fingerprint.stage_fingerprint_scope("p/s", None):
         assert loaded_source.worker_spec(_MODULE).origin is None
         entry.mkdir()
         (entry / f"{_MODULE}.py").write_text("VALUE = 1\n")
@@ -729,11 +733,11 @@ def test_a_loaded_namespace_package_has_the_portions_the_run_computes_after_its_
     view.restore(second / "vr_ns", _helper_package("b.py"))
 
     assert fingerprint._is_user_module_name("vr_ns.b", _helper_foresee(view))
-    assert not fingerprint._is_user_module_name("vr_ns.b")
+    assert not fingerprint._is_user_module_name("vr_ns.b", None)
     (second / "vr_ns").mkdir()
     (second / "vr_ns" / "b.py").write_text("VALUE = 2\n")
     run_writes.disk_written()
-    assert fingerprint._is_user_module_name("vr_ns.b")
+    assert fingerprint._is_user_module_name("vr_ns.b", None)
 
 
 def test_a_module_under_an_unimported_namespace_package_is_found_in_its_portions(
@@ -981,7 +985,7 @@ def test_a_zip_archive_a_restore_leaves_is_read_from_its_object_through_the_view
     held = dict(vars(zipimport)["_zip_directory_cache"])
     lookup = functools.partial(
         view_finder.path_spec,
-        foresee=lock.ForeseenStores.apart(cache_root, view=view) if through_view else None,
+        foresee=lock.ForeseenStores(cache.Published(cache_root), view) if through_view else None,
     )
 
     module = import_origin.find_spec("vr_zmod", [str(entry)], path_finder=lookup)
@@ -1012,7 +1016,7 @@ def _helper_turned_entry(
     module.parent.mkdir(parents=True, exist_ok=True)
     module.write_text("VALUE = 3\n")
     view = workspace.Foreseen.empty()
-    stores = lock.ForeseenStores.apart(cache_root, view=view)
+    stores = lock.ForeseenStores(cache.Published(cache_root), view)
     if on_disk == "zip":
         shutil.copyfile(archive, entry)
         view.restore(
@@ -1095,8 +1099,10 @@ def test_a_child_reads_a_search_path_entry_a_restore_turns_into_the_other_kind_a
     monkeypatch.setattr(pkgutil, "extend_path", pkgutil.extend_path)
     with contextlib.ExitStack() as scratch:
         child = restored_load.Overlay(
-            restored_records.RecordsBackend(view_finder.overlay_records(stores, scratch).records),
-            path_walk.resolve_path,
+            restored_records.RecordsBackend(
+                view_finder.overlay_records(stores, scratch).records, path_walk
+            ),
+            path_walk,
             restored_archive,
         )
         child.install(path_finder)
@@ -1168,7 +1174,7 @@ def test_a_held_namespace_package_has_the_portions_the_run_computes_after_its_wr
         assert loaded_source.worker_origin("vr_held_ns") == worker
         loaded_source.check_worker_imports(manifest, ())
     removal.clear_path(root / removed)
-    with fingerprint.stage_fingerprint_scope("p/s"):
+    with fingerprint.stage_fingerprint_scope("p/s", None):
         assert loaded_source.worker_origin("vr_held_ns") == worker
         loaded_source.check_worker_imports(manifest, ())
 
@@ -1271,7 +1277,7 @@ def test_a_module_setuptools_editable_finder_maps_is_located_through_the_view(
         view = _helper_removed(mapped.with_suffix(".py"))
         origin = mapped.with_suffix(".py")
 
-    assert fingerprint._is_user_module_name(lookup) == on_disk
+    assert fingerprint._is_user_module_name(lookup, None) == on_disk
     assert fingerprint._is_user_module_name(lookup, _helper_foresee(view)) == through_view
     worker = loaded_source.find_worker_spec(lookup, _helper_foresee(view)).origin
     assert worker == (("file", str(origin)) if through_view else None), worker
@@ -1311,23 +1317,43 @@ def _helper_second_restored(
     view.restore(second, _FILE)
 
 
+def _helper_both_standing(
+    view: workspace.Foreseen, first: pathlib.Path, second: pathlib.Path
+) -> None:
+    """Both stand; the run writes neither."""
+    del view, first, second
+
+
+def _helper_first_restored(
+    view: workspace.Foreseen, first: pathlib.Path, second: pathlib.Path
+) -> None:
+    """`first` is absent on the disk and the run restores it; `second` stands."""
+    del second
+    first.unlink()
+    view.restore(first, _FILE)
+
+
 @pytest.mark.parametrize(
-    "write",
+    ("write", "found"),
     [
-        pytest.param(_helper_first_removed, id="first-removed-second-present"),
-        pytest.param(_helper_second_restored, id="first-absent-second-restored"),
+        pytest.param(_helper_first_removed, "second", id="first-removed-second-present"),
+        pytest.param(_helper_second_restored, "second", id="first-absent-second-restored"),
+        pytest.param(_helper_both_standing, "first", id="both-present-first-found"),
+        pytest.param(_helper_first_restored, "first", id="first-restored-second-present"),
     ],
 )
 def test_the_parent_asks_two_editable_finders_in_order_each_none_falling_through(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     write: "Callable[[workspace.Foreseen, pathlib.Path, pathlib.Path], None]",
+    found: str,
 ) -> None:
     """Two recognised setuptools editable finders map `vr_two_mod`, the first to `first`, the
-    second to `second`. The run's writes remove the first one's file, or the first is absent
-    and a restore leaves the second's: the parent's lookup through the view
-    (`view_finder.find_spec`) asks the finders in `sys.meta_path` order, takes the first one's
-    None as no answer and finds the second one's file, as the run's import does."""
+    second to `second`. Where the first one's file stands as the run's writes leave it (both
+    stand, or a restore leaves the first's), the parent's lookup through the view
+    (`view_finder.find_spec`) finds it, asking the finders in `sys.meta_path` order; where the
+    writes remove it, or it is absent and a restore leaves the second's, it takes the first
+    one's None as no answer and finds the second one's file, as the run's import does."""
     first_file = tmp_path / "first" / "vr_two_mod.py"
     second_file = tmp_path / "second" / "vr_two_mod.py"
     for file in (first_file, second_file):
@@ -1350,7 +1376,7 @@ def test_the_parent_asks_two_editable_finders_in_order_each_none_falling_through
 
     spec = view_finder.find_spec("vr_two_mod", [], _helper_foresee(view))
 
-    assert spec is not None and spec.origin == str(second_file), spec
+    assert spec is not None and spec.origin == str(tmp_path / found / "vr_two_mod.py"), spec
 
 
 def test_a_module_setuptools_namespace_finder_reaches_is_found_by_the_worker_lookup(
@@ -1371,7 +1397,7 @@ def test_a_module_setuptools_namespace_finder_reaches_is_found_by_the_worker_loo
         monkeypatch.delitem(sys.modules, name, raising=False)
 
     assert module.PATH_PLACEHOLDER in loaded_source.worker_path()
-    assert fingerprint._is_user_module_name("vr_ens.sub.mod")
+    assert fingerprint._is_user_module_name("vr_ens.sub.mod", None)
     worker = loaded_source.find_worker_spec("vr_ens.sub.mod", None)
     assert worker.origin == ("file", str(impl / "sub" / "mod.py"))
 
@@ -1407,7 +1433,7 @@ def test_a_cached_manifest_whose_recorded_lookup_now_answers_otherwise_misses(
     monkeypatch.setitem(sys.modules, "vr_reuse_stage", module)
     spec.loader.exec_module(module)
 
-    with fingerprint.stage_fingerprint_scope("t/s"):
+    with fingerprint.stage_fingerprint_scope("t/s", None):
         manifest = fingerprint.get_stage_fingerprint_cached("t/s", module.vr_reuse_stage)
     assert "byname:vr_lp.extra_mod" in manifest
     fingerprint.flush_manifest_cache()
@@ -1417,7 +1443,7 @@ def test_a_cached_manifest_whose_recorded_lookup_now_answers_otherwise_misses(
     assert loaded_source.find_worker_spec("vr_lp.extra_mod", None).origin is None
     with (
         pytest.raises(exceptions.StageDefinitionError, match="vr_lp.extra_mod"),
-        fingerprint.stage_fingerprint_scope("t/s"),
+        fingerprint.stage_fingerprint_scope("t/s", None),
     ):
         fingerprint.get_stage_fingerprint_cached("t/s", module.vr_reuse_stage)
 
@@ -1438,7 +1464,7 @@ def test_a_tracked_restore_lets_the_runs_next_lookup_find_the_module(
     monkeypatch.delitem(sys.modules, package.name, raising=False)
     state_dir = pipeline_dir / ".pivot"
 
-    with fingerprint.fingerprint_pass(), fingerprint.stage_fingerprint_scope("p/s"):
+    with fingerprint.fingerprint_pass(), fingerprint.stage_fingerprint_scope("p/s", None):
         assert loaded_source.worker_spec(package.name).origin is None
         outcome = tracked_restore.restore_tracked(
             package,
@@ -1474,7 +1500,7 @@ def test_a_stage_output_restore_lets_the_runs_next_lookup_find_the_module(
     with (
         state.StateDB(tmp_path / ".pivot") as state_db,
         fingerprint.fingerprint_pass(),
-        fingerprint.stage_fingerprint_scope("p/s"),
+        fingerprint.stage_fingerprint_scope("p/s", None),
     ):
         assert loaded_source.worker_spec(package.name).origin is None
         restored = stage_files.restore_outputs_to_hashes(
@@ -1515,7 +1541,7 @@ def test_a_single_file_restore_lets_the_runs_next_lookup_find_what_it_made(
     with (
         state.StateDB(tmp_path / ".pivot") as state_db,
         fingerprint.fingerprint_pass(),
-        fingerprint.stage_fingerprint_scope("p/s"),
+        fingerprint.stage_fingerprint_scope("p/s", None),
     ):
         assert loaded_source.worker_spec(package.name).origin is None
         restored = stage_files.restore_outputs_to_hashes(
@@ -1702,7 +1728,7 @@ def test_a_user_lookup_is_asked_once_per_pass_until_the_run_writes(
     monkeypatch.setattr(fingerprint, "_is_user_module_name", counting)
     del search
 
-    with fingerprint.fingerprint_pass(), fingerprint.stage_fingerprint_scope("p/s"):
+    with fingerprint.fingerprint_pass(), fingerprint.stage_fingerprint_scope("p/s", None):
         assert fingerprint._user_reads_hold([[_MODULE, False]])
         assert fingerprint._user_reads_hold([[_MODULE, False]])
         assert asked == [_MODULE]
@@ -1780,7 +1806,7 @@ def test_a_reuse_check_inside_a_pass_takes_the_pass_answer_until_the_run_writes(
     asks again and fails."""
     source = tmp_path.resolve() / "gen_src.py"
     source.write_text("VALUE = 1\n")
-    with fingerprint.stage_fingerprint_scope("p/s") as scope:
+    with fingerprint.stage_fingerprint_scope("p/s", None) as scope:
         assert fingerprint._is_user_source_file(str(source))
     evidence = scope["source_evidence"]
 
@@ -1788,7 +1814,7 @@ def test_a_reuse_check_inside_a_pass_takes_the_pass_answer_until_the_run_writes(
         assert evidence.holds_through(None)
         source.unlink()
         assert evidence.holds_through(None)
-        assert not evidence.holds_through(lock.ForeseenStores.apart(None))
+        assert not evidence.holds_through(lock.ForeseenStores.empty(None))
         run_writes.disk_written()
         assert not evidence.holds_through(None)
     assert not evidence.holds_through(None)
@@ -1813,9 +1839,10 @@ def _helper_held_namespace(
     return module
 
 
-def _helper_unconfirmed(names: list[str]) -> object:
+def _helper_unconfirmed(names: list[str], changes: object, foresee: object) -> object:
     """`loaded_source._confirm`, which no case here reaches: a suspect would start an
     interpreter to confirm it."""
+    del changes, foresee
     raise AssertionError(f"a confirming interpreter was started for {names}")
 
 
@@ -1860,7 +1887,7 @@ def test_a_nested_held_namespace_package_is_compared_by_the_portions_the_run_com
         assert loaded_source.worker_origin("vr_nest.sub") == worker
         loaded_source.check_worker_imports(manifest, ())
     removal.clear_path(root / ("other" if write == "elsewhere" else "mk/vr_nest"))
-    with fingerprint.stage_fingerprint_scope("p/s"):
+    with fingerprint.stage_fingerprint_scope("p/s", None):
         assert loaded_source.worker_origin("vr_nest.sub") == worker
         loaded_source.check_worker_imports(manifest, ())
 
@@ -1904,9 +1931,9 @@ def _helper_confirming(
     asked = list[list[str]]()
 
     def confirm(
-        names: list[str], changed: dict[str, str], fds: tuple[int, ...]
+        names: list[str], changes: view_finder.OverlayRecords, foresee: object
     ) -> tuple[dict[str, tuple[tuple[str, ...] | None, bool]], None]:
-        del changed, fds
+        del changes, foresee
         asked.append(list(names))
         return {name: (fresh.get(name), False) for name in names}, None
 
@@ -1965,25 +1992,43 @@ def test_a_held_namespace_package_in_an_extended_package_path_is_compared_by_tha
         loaded_source.check_worker_imports(manifest, ())
     assert asked == ([["vr_pp.ns"]] if confirmed else [])
     removal.clear_path(root / removed)
-    with fingerprint.stage_fingerprint_scope("p/s"):
+    with fingerprint.stage_fingerprint_scope("p/s", None):
         assert loaded_source.worker_origin("vr_pp.ns") == _helper_ns(root, "a")
         loaded_source.check_worker_imports(manifest, ())
     assert len(asked) == 2 * int(confirmed)
 
 
-def _helper_restored_record(data: bytes) -> str:
-    """The record a child is given of a read-only file a restore leaves holding `data`."""
+def _helper_restored_record(objects: pathlib.Path, data: bytes) -> str:
+    """The record a child is given of a read-only file a restore leaves holding `data`, read
+    from its object's file in the directory `objects`."""
+    digest = xxhash.xxh64(data).hexdigest()
+    objects.mkdir(parents=True, exist_ok=True)
+    (objects / digest).write_bytes(data)
     return restored_records.record(
-        0o100444, restored_records.bytes_payload(xxhash.xxh64(data).hexdigest(), data)
+        0o100444, restored_records.file_payload(digest, str(objects / digest))
     )
 
 
+def _helper_extending_init(objects: pathlib.Path) -> str:
+    return _helper_restored_record(objects, _PKGUTIL_INIT.encode())
+
+
+def _helper_unreadable_init(objects: pathlib.Path) -> str:
+    del objects
+    return restored_records.record(0o100444, restored_records.digest_payload("0" * 16))
+
+
+def _helper_removed_init(objects: pathlib.Path) -> str:
+    del objects
+    return restored_records.record(0)
+
+
 # The records of a parent `__init__` a restore leaves extending its `__path__`, one whose bytes
-# the parent could not read, and one a removal deletes.
+# no one gives the child, and one a removal deletes, each made in a directory of objects.
 _CHANGED_INIT = {
-    "extend": _helper_restored_record(_PKGUTIL_INIT.encode()),
-    "unreadable": restored_records.record(0o100444, restored_records.digest_payload("0" * 16)),
-    "removed": restored_records.record(0),
+    "extend": _helper_extending_init,
+    "unreadable": _helper_unreadable_init,
+    "removed": _helper_removed_init,
 }
 
 
@@ -2019,9 +2064,12 @@ def test_the_confirming_interpreter_imports_the_package_as_a_worker_does(
     for portion in ("a", "b"):
         (root / portion / "vr_pp" / "ns").mkdir(parents=True)
     (root / "a" / "vr_pp" / "__init__.py").write_text(init)
-    records = {str(root / file): _CHANGED_INIT[change] for file, change in changed.items()}
+    records = {
+        str(root / file): _CHANGED_INIT[change](root / "objects")
+        for file, change in changed.items()
+    }
     path = [str(root / "a"), str(root / "b")]
-    stdin = "\0".join(["2", "vr_pp.ns", "os", *restored_records.fields(records), *path])
+    stdin = "\0".join(["2", "vr_pp.ns", "os", *restored_records.fields(records, None), *path])
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(os.fsencode(stdin))))
     monkeypatch.setattr(sys, "path", list(sys.path))
     monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
@@ -2086,15 +2134,114 @@ def test_the_confirming_interpreter_reads_a_directory_with_its_finders_own_suffi
         monkeypatch.setattr(
             sys, "path_hooks", [functools.partial(_helper_custom_hook, entry), *sys.path_hooks]
         )
-    records = {str(entry / "vr_cs" / "__init__.py"): _helper_restored_record(b"VALUE = 2\n")}
+    records = {
+        str(entry / "vr_cs" / "__init__.py"): _helper_restored_record(
+            tmp_path / "objects", b"VALUE = 2\n"
+        )
+    }
     changed = restored_load.Overlay(
-        restored_records.RecordsBackend(records), path_walk.resolve_path, restored_archive
+        restored_records.RecordsBackend(records, path_walk), path_walk, restored_archive
     )
     finder = import_origin.entry_finder(str(entry))
 
     found = changed.entry_spec(str(entry), "vr_cs", finder)
 
     assert found is not None and found.origin == str(entry / "vr_cs" / origin), found
+
+
+# The `sitecustomize` of each interpreter a test's process starts: a path hook first in
+# `sys.path_hooks` that makes Python's own `FileFinder` for the entry `VR_CUSTOM_ENTRY` names,
+# loading only `.custom` source files, as a `.pth` or `sitecustomize` installs one at a worker's
+# start
+_CUSTOM_SITE = """\
+import importlib.machinery
+import os
+import sys
+
+_ENTRY = os.environ["VR_CUSTOM_ENTRY"]
+
+
+def _custom_only(path):
+    if path != _ENTRY:
+        raise ImportError(path)
+    return importlib.machinery.FileFinder(path, (importlib.machinery.SourceFileLoader, [".custom"]))
+
+
+sys.path_hooks.insert(0, _custom_only)
+"""
+
+
+@pytest.mark.parametrize(
+    ("hooked", "expected"),
+    [
+        pytest.param(
+            "a",
+            functools.partial(pytest.raises, exceptions.PivotError, match="a worker would import"),
+            id="the-workers-hook-reads-only-custom-files",
+        ),
+        pytest.param("elsewhere", contextlib.nullcontext, id="the-default-finder"),
+    ],
+)
+def test_a_stage_is_refused_where_a_workers_startup_hook_leaves_a_restored_init_untried(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hooked: str,
+    expected: "Callable[[], contextlib.AbstractContextManager[object]]",
+) -> None:
+    """A program held regular package `vr_cx`, its `__path__` extended to `a/vr_cx` and
+    `b/vr_cx`, and namespace package `vr_cx.ns` with a portion in each, before it ran Pivot; a
+    stage covers `vr_cx.ns`. `a/vr_cx/__init__.custom` stands and does not extend; the run
+    restores an extending `a/vr_cx/__init__.py`. Each interpreter starts with a path hook
+    (`_CUSTOM_SITE`) that makes the finder of entry `a` (of no entry, in the control) Python's own
+    `FileFinder` loading only `.custom` files. A worker then never tries the restored
+    `__init__.py`: it imports `vr_cx.ns` from `a` alone while the program holds both portions,
+    and the confirming interpreter, which looks the package up with that finder's own suffixes,
+    refuses the stage. With the default finder it runs the restored `__init__.py`, finds both
+    portions, and refuses nothing."""
+    root = tmp_path.resolve()
+    for portion in ("a", "b"):
+        (root / portion / "vr_cx" / "ns").mkdir(parents=True)
+    (root / "a" / "vr_cx" / "__init__.custom").write_text("VALUE = 1\n")
+    (root / "held" / "vr_cx").mkdir(parents=True)
+    (root / "held" / "vr_cx" / "__init__.py").write_text(_PKGUTIL_INIT)
+    (root / "site").mkdir()
+    (root / "site" / "sitecustomize.py").write_text(_CUSTOM_SITE)
+    monkeypatch.setenv("PYTHONPATH", str(root / "site"))
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    monkeypatch.setenv("VR_CUSTOM_ENTRY", str(root / hooked))
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    monkeypatch.syspath_prepend(str(root / "b"))
+    monkeypatch.syspath_prepend(str(root / "a"))
+    spec = importlib.util.spec_from_file_location(
+        "vr_cx", root / "held" / "vr_cx" / "__init__.py", submodule_search_locations=[]
+    )
+    assert spec is not None and spec.loader is not None
+    package = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "vr_cx", package)
+    spec.loader.exec_module(package)
+    held = _helper_held_namespace(monkeypatch, "vr_cx.ns", package.__path__)
+    assert list(held.__path__) == [str(root / portion / "vr_cx" / "ns") for portion in "ab"]
+    monkeypatch.setattr(loaded_source, "_held", {"vr_cx": package, "vr_cx.ns": held})
+    monkeypatch.setattr(loaded_source, "_confirmed", type(loaded_source._confirmed)())
+    monkeypatch.setattr(loaded_source, "_confirmed_held", type(loaded_source._confirmed_held)())
+    data = _PKGUTIL_INIT.encode()
+    key = xxhash.xxh64(data).hexdigest()
+    stored = cache.get_cache_path(root / "cache", key)
+    stored.parent.mkdir(parents=True)
+    stored.write_bytes(data)
+    view = workspace.Foreseen.empty()
+    view.restore(
+        root / "a" / "vr_cx" / "__init__.py",
+        restore_record.Restored(types.FileHash(hash=key, isexec=False), None, size=len(data)),
+    )
+
+    with (
+        expected(),
+        fingerprint.stage_fingerprint_scope(
+            "p/s", lock.ForeseenStores(cache.Published(root / "cache"), view)
+        ),
+    ):
+        loaded_source.check_worker_imports({"module:vr_cx.ns": ""}, ())
 
 
 @pytest.mark.parametrize(
@@ -2425,11 +2572,11 @@ def _helper_two_stages(
         return loaded_source.worker_spec(name)
 
     with fingerprint.fingerprint_pass():
-        with fingerprint.stage_fingerprint_scope("p/first"):
+        with fingerprint.stage_fingerprint_scope("p/first", None):
             before = fingerprint._memoized("view-read-test", _helper_stage, lookup)
         with run_writes.noting():
             between()
-        with fingerprint.stage_fingerprint_scope("p/second"):
+        with fingerprint.stage_fingerprint_scope("p/second", None):
             after = fingerprint._memoized("view-read-test", _helper_stage, lookup)
     return before, after, loaded_source.find_worker_spec(name, None)
 
@@ -2437,6 +2584,13 @@ def _helper_two_stages(
 def _helper_added(path: pathlib.Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("VALUE = 1\n")
+
+
+def _helper_made_a_directory(path: pathlib.Path) -> None:
+    """`path`, a file, replaced by a directory of the same name: its directory lists the same
+    names, and only the entry's kind changes."""
+    path.unlink()
+    path.mkdir()
 
 
 @pytest.fixture
@@ -2480,6 +2634,13 @@ def entries(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib.
             _helper_added,
             "first/vr_portion/mod.py",
             id="a-namespace-portion-added",
+        ),
+        pytest.param(
+            "vr_kind",
+            ["first/vr_kind.py", "second/vr_kind.py"],
+            _helper_made_a_directory,
+            "first/vr_kind.py",
+            id="a-file-replaced-by-a-directory",
         ),
     ],
 )
@@ -2753,7 +2914,7 @@ def test_an_import_system_change_between_two_stages_changes_the_later_stages_loo
 
 
 def test_a_worker_lookup_a_note_leaves_as_it_was_holds_by_its_facts(
-    entries: pathlib.Path, fact_check: fingerprint.FactCheck
+    entries: pathlib.Path, fact_check: conftest.FactCheck
 ) -> None:
     """A note of the run's writes that changed nothing the lookup read: the later stage's memo
     takes the worker lookup by its facts, which check mode compares with the lookup made in
@@ -2780,119 +2941,44 @@ _COUNTED_PIPELINE = (
 )
 
 
-# The module virtualenv, and uv before 0.13, writes into a virtual environment's site-packages as
-# `_virtualenv.py`, which its `_virtualenv.pth` imports at startup: its finder goes first on
-# `sys.meta_path`.
-_VIRTUALENV = '''\
-"""Patches that are applied at runtime to the virtual environment."""
-
-import os
+# The shape of the module virtualenv, and uv before 0.13, writes into a virtual environment's
+# site-packages as `_virtualenv.py`, which its `_virtualenv.pth` imports at startup: its finder goes
+# first on `sys.meta_path`, answers None for a name off `_DISTUTILS_PATCH`, and for a name on it
+# asks the import system itself, once.
+_VIRTUALENV = """\
 import sys
 
-VIRTUALENV_PATCH_FILE = os.path.join(__file__)
-
-
-def patch_dist(dist):
-    """
-    Distutils allows user to configure some arguments via a configuration file:
-    https://docs.python.org/3.11/install/index.html#distutils-configuration-files.
-
-    Some of this arguments though don't make sense in context of the virtual environment files, let's fix them up.
-    """  # noqa: D205
-    # we cannot allow some install config as that would get packages installed outside of the virtual environment
-    old_parse_config_files = dist.Distribution.parse_config_files
-
-    def parse_config_files(self, *args, **kwargs):
-        result = old_parse_config_files(self, *args, **kwargs)
-        install = self.get_option_dict("install")
-
-        if "prefix" in install:  # the prefix governs where to install the libraries
-            install["prefix"] = VIRTUALENV_PATCH_FILE, os.path.abspath(sys.prefix)
-        for base in ("purelib", "platlib", "headers", "scripts", "data"):
-            key = f"install_{base}"
-            if key in install:  # do not allow global configs to hijack venv paths
-                install.pop(key, None)
-        return result
-
-    dist.Distribution.parse_config_files = parse_config_files
-
-
-# Import hook that patches some modules to ignore configuration values that break package installation in case
-# of virtual environments.
 _DISTUTILS_PATCH = "distutils.dist", "setuptools.dist"
-# https://docs.python.org/3/library/importlib.html#setting-up-an-importer
 
 
 class _Finder:
-    """A meta path finder that allows patching the imported distutils modules."""
-
     fullname = None
 
-    # lock[0] is threading.Lock(), but initialized lazily to avoid importing threading very early at startup,
-    # because there are gevent-based applications that need to be first to import threading by themselves.
-    # See https://github.com/pypa/virtualenv/issues/1895 for details.
-    lock = []  # noqa: RUF012
+    def find_spec(self, fullname, path, target=None):
+        if fullname not in _DISTUTILS_PATCH or self.fullname is not None:
+            return None
+        import importlib.util
 
-    def find_spec(self, fullname, path, target=None):  # noqa: ARG002
-        if fullname in _DISTUTILS_PATCH and self.fullname is None:
-            # initialize lock[0] lazily
-            if len(self.lock) == 0:
-                import threading
-
-                lock = threading.Lock()
-                # there is possibility that two threads T1 and T2 are simultaneously running into find_spec,
-                # observing .lock as empty, and further going into hereby initialization. However due to the GIL,
-                # list.append() operation is atomic and this way only one of the threads will "win" to put the lock
-                # - that every thread will use - into .lock[0].
-                # https://docs.python.org/3/faq/library.html#what-kinds-of-global-value-mutation-are-thread-safe
-                self.lock.append(lock)
-
-            from functools import partial
-            from importlib.util import find_spec
-
-            with self.lock[0]:
-                self.fullname = fullname
-                try:
-                    spec = find_spec(fullname, path)
-                    if spec is not None:
-                        # https://www.python.org/dev/peps/pep-0451/#how-loading-will-work
-                        is_new_api = hasattr(spec.loader, "exec_module")
-                        func_name = "exec_module" if is_new_api else "load_module"
-                        old = getattr(spec.loader, func_name)
-                        func = self.exec_module if is_new_api else self.load_module
-                        if old is not func:
-                            try:  # noqa: SIM105
-                                setattr(spec.loader, func_name, partial(func, old))
-                            except AttributeError:
-                                pass  # C-Extension loaders are r/o such as zipimporter with <3.7
-                        return spec
-                finally:
-                    self.fullname = None
-        return None
-
-    @staticmethod
-    def exec_module(old, module):
-        old(module)
-        if module.__name__ in _DISTUTILS_PATCH:
-            patch_dist(module)
-
-    @staticmethod
-    def load_module(old, name):
-        module = old(name)
-        if module.__name__ in _DISTUTILS_PATCH:
-            patch_dist(module)
-        return module
+        self.fullname = fullname
+        try:
+            return importlib.util.find_spec(fullname)
+        finally:
+            self.fullname = None
 
 
 sys.meta_path.insert(0, _Finder())
-'''
+"""
 
 
 def _helper_virtualenv(monkeypatch: pytest.MonkeyPatch) -> "ModuleType":
     """`_virtualenv` (`_VIRTUALENV`), run as its `.pth` line runs it at startup: held in
     `sys.modules`, its finder first on `sys.meta_path`, both as they stood before the test once
-    it ends."""
-    monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
+    it ends. A virtualenv this test runs in may hold the real one (uv before 0.13 writes it):
+    its finder leaves `sys.meta_path` first, since it is not of the class the module now held
+    in `sys.modules` defines, and a startup runs one `_virtualenv` alone."""
+    monkeypatch.setattr(
+        sys, "meta_path", [f for f in sys.meta_path if type(f).__module__ != "_virtualenv"]
+    )
     module = importlib.util.module_from_spec(importlib.machinery.ModuleSpec("_virtualenv", None))
     module.__file__ = "_virtualenv.py"
     monkeypatch.setitem(sys.modules, "_virtualenv", module)
@@ -2906,11 +2992,21 @@ def _helper_as_startup_left_it(monkeypatch: pytest.MonkeyPatch) -> object:
     return None
 
 
+def _helper_real_virtualenv(monkeypatch: pytest.MonkeyPatch) -> object:
+    """`sys.meta_path` as the startup of a virtualenv uv before 0.13 made left it: the real
+    `_virtualenv`'s finder on it, nothing replaced. Only such a virtualenv (CI's) runs it."""
+    del monkeypatch
+    if not any(type(finder).__module__ == "_virtualenv" for finder in sys.meta_path):
+        pytest.skip("this virtualenv's startup ran no _virtualenv (uv 0.13 and later write none)")
+    return None
+
+
 @pytest.mark.parametrize(
     "place",
     [
         pytest.param(_helper_as_startup_left_it, id="distutils-hacks-finder-first"),
         pytest.param(_helper_virtualenv, id="virtualenvs-finder-first"),
+        pytest.param(_helper_real_virtualenv, id="the-real-virtualenv-finder"),
     ],
 )
 def test_a_note_that_changed_nothing_makes_no_worker_lookup_again(
@@ -2918,6 +3014,7 @@ def test_a_note_that_changed_nothing_makes_no_worker_lookup_again(
     monkeypatch: pytest.MonkeyPatch,
     mocker: "MockerFixture",
     place: "Callable[[pytest.MonkeyPatch], object]",
+    fact_check: conftest.FactCheck,
 ) -> None:
     """A run's stages, settled one at a time inside its fingerprint pass, each after a note of
     the run's writes that changed nothing a lookup reads, as each completed worker's batch
@@ -2926,7 +3023,7 @@ def test_a_note_that_changed_nothing_makes_no_worker_lookup_again(
     first on `sys.meta_path` is `_distutils_hack`'s, as in a virtualenv with setuptools, or
     `_virtualenv`'s, as in one virtualenv or uv before 0.13 made; the file's check mode took
     pytest's assertion rewriter off it."""
-    monkeypatch.setattr(fingerprint, "fact_check", None)
+    fact_check.on = False
     assert any(type(finder).__module__ == "_distutils_hack" for finder in sys.meta_path)
     place(monkeypatch)
     pipeline = helpers.discover_project(
@@ -2949,7 +3046,7 @@ def test_a_note_that_changed_nothing_makes_no_worker_lookup_again(
 
 
 def test_a_name_added_to_virtualenvs_table_between_two_settles_asks_the_lookup_again(
-    entries: pathlib.Path, monkeypatch: pytest.MonkeyPatch, fact_check: fingerprint.FactCheck
+    entries: pathlib.Path, monkeypatch: pytest.MonkeyPatch, fact_check: conftest.FactCheck
 ) -> None:
     """`_virtualenv`'s finder answers None for a name its table (`_DISTUTILS_PATCH`) does not
     hold, so a lookup that asked it is taken by its facts after a note that changed nothing.
@@ -2962,7 +3059,7 @@ def test_a_name_added_to_virtualenvs_table_between_two_settles_asks_the_lookup_a
     def lookup() -> loaded_source.WorkerSpec:
         return loaded_source.worker_spec("vr_patched")
 
-    with fingerprint.fingerprint_pass(), fingerprint.stage_fingerprint_scope("p/s"):
+    with fingerprint.fingerprint_pass(), fingerprint.stage_fingerprint_scope("p/s", None):
         found = fingerprint._memoized("view-read-test", _helper_stage, lookup)
         run_writes.disk_written()
         kept = fingerprint._memoized("view-read-test", _helper_stage, lookup)
@@ -3007,7 +3104,7 @@ def _helper_list_table(module: "ModuleType") -> None:
 def test_virtualenvs_finder_is_modelled_only_as_virtualenv_ships_it(
     entries: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
-    fact_check: fingerprint.FactCheck,
+    fact_check: conftest.FactCheck,
     shape: "Callable[[ModuleType], None]",
     compared: int,
 ) -> None:
@@ -3023,3 +3120,58 @@ def test_virtualenvs_finder_is_modelled_only_as_virtualenv_ships_it(
     assert found == after == fresh, (found, after, fresh)
     assert found.origin == ("file", str(entries / "second" / "vr_venv.py")), found
     assert fact_check.compared == compared
+
+
+def _helper_resolved_target(root: pathlib.Path) -> str:
+    return str(root / "mapped" / "vr_rel")
+
+
+def _helper_relative_target(root: pathlib.Path) -> str:
+    del root
+    return "mapped/vr_rel"
+
+
+@pytest.mark.parametrize(
+    ("target", "compared"),
+    [
+        pytest.param(_helper_resolved_target, 1, id="a-resolved-path-as-setuptools-writes-it"),
+        pytest.param(_helper_relative_target, 0, id="a-path-relative-to-the-working-directory"),
+    ],
+)
+def test_an_editable_table_naming_a_relative_path_is_looked_up_again_in_full(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fact_check: conftest.FactCheck,
+    target: "Callable[[pathlib.Path], str]",
+    compared: int,
+) -> None:
+    """setuptools' editable finder maps `vr_rel` to `mapped/vr_rel`, resolved as setuptools
+    writes it, or relative to the working directory, which no fact of the lookup names. After a
+    note that changed nothing, a lookup through the resolved path holds by its facts; one
+    through the relative path is made again in full."""
+    root = tmp_path.resolve()
+    _helper_added(root / "mapped" / "vr_rel.py")
+    monkeypatch.chdir(root)
+    editable_finders.install_setuptools(monkeypatch, "rel", {"vr_rel": target(root)})
+    # Asked first, so the lookup asks no finder after it.
+    sys.meta_path.insert(0, sys.meta_path.pop())
+
+    found, after, fresh = _helper_two_stages("vr_rel", lambda: None)
+
+    assert found == after == fresh, (found, after, fresh)
+    assert found.origin == ("file", str(root / "mapped" / "vr_rel.py")), found
+    assert fact_check.compared == compared
+
+
+class _InstanceFinder(importlib.abc.MetaPathFinder):
+    """A finder of `sys.meta_path` held as an instance, which answers for no name."""
+
+
+def test_a_copied_lookup_fact_keeps_the_objects_it_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A lookup's facts name the finders and hooks it asked by identity, `sys.meta_path`'s here,
+    an instance among them. A deep copy of a memo that keeps them, as a copied registry makes,
+    keeps those same objects, so the copied facts answer as the lookup's facts read again do."""
+    monkeypatch.setattr(sys, "meta_path", [_InstanceFinder(), *sys.meta_path])
+    fact = view_finder.lookup_fact("meta-path", "", None)
+
+    assert copy.deepcopy(fact) == view_finder.lookup_fact("meta-path", "", None)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
 import importlib
 import importlib.util
@@ -79,6 +80,8 @@ else:
 
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from pytest_mock import MockerFixture
     from types_aiobotocore_s3 import S3Client
 
@@ -396,15 +399,72 @@ def restore_import_machinery(restore_stage_pool_picklers: None) -> Generator[Non
         yield
 
 
+@dataclasses.dataclass(slots=True)
+class FactCheck:
+    """Check mode (``fact_check``): while ``on``, each composite read
+    ``fingerprint.located_hold`` takes by its facts (``fingerprint._facts_hold``) is also asked
+    in full and counted (``compared``), and each whose answer differs, or whose lookup now reads
+    other facts than the ones held, is described in ``differences``. A difference names an input
+    of the lookup it does not record, even where the answer happens to match. A test in a module
+    whose ``pytestmark`` turns check mode on, and that counts the lookups Pivot makes itself,
+    requests ``fact_check`` and sets ``on`` to False."""
+
+    compared: int = 0
+    differences: list[str] = dataclasses.field(default_factory=list[str])
+    on: bool = True
+
+    def compare(
+        self, read: fingerprint._Read, answer: object, facts: Mapping[fingerprint._Read, object]
+    ) -> None:
+        """Make the lookup of ``read`` in full where the active stage scope reads the workspace
+        (``fingerprint.scope_foresee``), as each lookup taken by its facts reads it
+        (``fingerprint._same_scope``), and add how its answer and the facts it reads differ from
+        ``answer`` and the held ``facts``."""
+        observed = dict[fingerprint._Read, object]()
+
+        def seen(op: str, path: str, found: object) -> None:
+            observed.setdefault(
+                fingerprint._import_fact(op, path), fingerprint.import_answer(op, found)
+            )
+
+        now = fingerprint._ask(read, fingerprint.scope_foresee(), seen)
+        held = {fact: found for fact, found in facts.items() if fact != read}
+        self.compared += 1
+        missing = object()
+        differing = sorted(
+            (str(fact), held.get(fact, missing), observed.get(fact, missing))
+            for fact in held.keys() | observed.keys()
+            if held.get(fact, missing) != observed.get(fact, missing)
+        )
+        if now != answer or differing:
+            self.differences.append(f"{read}: held {answer!r}, now {now!r}; facts {differing!r}")
+
+
 @pytest.fixture
-def fact_check(monkeypatch: pytest.MonkeyPatch) -> Generator[fingerprint.FactCheck]:
-    """Check mode for a test file that makes module lookups (``fingerprint.FactCheck``): each
-    lookup a memo takes by its facts is also made in full, and the test fails where its answer
-    or the facts it reads differ from the held ones. pytest's assertion rewriter, a finder of
-    ``sys.meta_path`` Pivot does not model and a run of Pivot does not have, is taken off it for
-    the test, so a lookup reaches the facts check instead of being asked again in full."""
-    check = fingerprint.FactCheck()
-    monkeypatch.setattr(fingerprint, "fact_check", check)
+def fact_check(monkeypatch: pytest.MonkeyPatch) -> Generator[FactCheck]:
+    """Check mode for a test file that makes module lookups (``FactCheck``): each lookup a memo
+    takes by its facts (``fingerprint._facts_hold``, wrapped for the test) is also made in full,
+    and the test fails where its answer or the facts it reads differ from the held ones. pytest's
+    assertion rewriter, a finder of ``sys.meta_path`` Pivot does not model and a run of Pivot
+    does not have, is taken off it for the test, so a lookup reaches the facts check instead of
+    being asked again in full."""
+    check = FactCheck()
+    facts_hold = fingerprint._facts_hold
+
+    def checked(
+        memo: dict[tuple[str, int | str], fingerprint._MemoEntry] | None,
+        read: fingerprint._Read,
+        answer: object,
+        reads: Mapping[fingerprint._Read, object],
+    ) -> bool:
+        if not facts_hold(memo, read, answer, reads):
+            return False
+        if check.on:
+            assert memo is not None
+            check.compare(read, answer, memo[(f"located:{read[0]}", read[1])].reads)
+        return True
+
+    monkeypatch.setattr(fingerprint, "_facts_hold", checked)
     monkeypatch.setattr(
         sys,
         "meta_path",

@@ -7,7 +7,7 @@ import pytest
 
 from pivot import compose, exceptions
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, listing, lock, ownership, restore_record, workspace
+from pivot.storage import cache, listing, lock, ownership, removal, restore_record, workspace
 from pivot.storage import store as store_mod
 from pivot.types import DirHash, DirManifestEntry, FileHash, is_dir_hash
 
@@ -181,6 +181,73 @@ def test_a_pvt_link_to_a_removed_directory_is_a_sidecar_the_replacement_counts(
 
     assert before == []
     assert foreseen == ran == [ownership.normalized(output) / "x.pvt"]
+
+
+def _helper_restore_y_again(view: workspace.Foreseen, out: pathlib.Path, y: FileHash) -> None:
+    """A later restore of the run writes out/x/y.pvt again, below the removal of out/x."""
+    view.restore(out / "x" / "y.pvt", restore_record.Restored(y, None, size=len("value: 1\n")))
+
+
+def _helper_no_restore_again(view: workspace.Foreseen, out: pathlib.Path, y: FileHash) -> None:
+    """No later restore writes below the removal of out/x."""
+    del view, out, y
+
+
+def _helper_write_y_again(out: pathlib.Path) -> None:
+    """What the run's later restore of out/x/y.pvt leaves on the disk."""
+    (out / "x").mkdir()
+    (out / "x" / "y.pvt").write_text("value: 1\n")
+
+
+def _helper_write_nothing_again(out: pathlib.Path) -> None:
+    """The run writes nothing more below out/x."""
+    del out
+
+
+@pytest.mark.parametrize(
+    ("again", "written", "refused"),
+    [
+        pytest.param(_helper_restore_y_again, _helper_write_y_again, True, id="restored-again"),
+        pytest.param(_helper_no_restore_again, _helper_write_nothing_again, False, id="removed"),
+    ],
+)
+@pytest.mark.usefixtures("set_project_root")
+def test_a_pvt_restored_again_below_a_removal_inside_a_restored_output_is_refused(
+    tmp_path: pathlib.Path,
+    again: Callable[[workspace.Foreseen, pathlib.Path, FileHash], None],
+    written: Callable[[pathlib.Path], None],
+    refused: bool,
+) -> None:
+    """A restore of the run writes output out, holding x/y.pvt and z.txt; a removal deletes out/x;
+    a later restore writes out/x/y.pvt again (``again``). A replacement of out then finds that
+    ``.pvt``, no member of out, and refuses (``OutputOwnershipError``): the run's check of the disk
+    and the prediction's, through a view that records those writes, refuse alike. Where nothing
+    is restored again (the control) both pass."""
+    source = tmp_path / "source"
+    (source / "x").mkdir(parents=True)
+    (source / "x" / "y.pvt").write_text("value: 1\n")
+    (source / "z.txt").write_text("z\n")
+    cache_dir = tmp_path / ".pivot" / "cache" / "files"
+    record = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
+    assert is_dir_hash(record)
+    members = listing.read(None, record, cache_dir, view=workspace.DISK)
+    (y,) = (entry for entry in members["files"] if entry["relpath"] == "x/y.pvt")
+    out = tmp_path / "out"
+    view = workspace.Foreseen.empty()
+    view.restore(out, restore_record.Restored(record, members))
+    view.remove([out / "x"])
+    again(view, out, FileHash(hash=y["hash"], isexec=False))
+
+    foreseen = _helper_replacement_check(tmp_path, out, view)
+    (out / "x").mkdir(parents=True)
+    (out / "x" / "y.pvt").write_text("value: 1\n")
+    (out / "z.txt").write_text("z\n")
+    removal.clear_path(out / "x")
+    written(out)
+    ran = _helper_replacement_check(tmp_path, out, workspace.DISK)
+
+    assert str(foreseen) == str(ran)
+    assert (ran is not None) is refused
 
 
 def _helper_overlap_paths(
@@ -367,7 +434,7 @@ def test_a_start_warns_of_members_as_the_restores_before_it_leave_them(
     view.remove([leftover])
 
     before = ownership.saved_input_warnings(
-        tmp_path, stages, store, state_dir, cache_dir, lock.ForeseenStores.apart(cache_dir)
+        tmp_path, stages, store, state_dir, cache_dir, lock.ForeseenStores.empty(cache_dir)
     )
     foreseen = ownership.saved_input_warnings(
         tmp_path,

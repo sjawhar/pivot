@@ -6,18 +6,18 @@ import sys
 # what the child measures. Read as a static condition by the type checkers.
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from _thread import LockType
+    from collections.abc import Callable, Iterator, Mapping
+
+    from pivot import restored_load
 
 _os = sys.modules["_frozen_importlib_external"]._os
-_S_IFMT = 0o170000
-_S_IFDIR = 0o040000
-_S_IFREG = 0o100000
-_S_IFLNK = 0o120000
-_BYTES = "b"
+# Every interpreter holds `_thread` from its start: the import system's bootstrap loads it.
+_thread = sys.modules["_thread"]
 _FILE = "f"
 _EXTENSION = "e"
 _DIGEST = "h"
-_PAYLOADS = (_BYTES, _FILE, _EXTENSION, _DIGEST)
+_PAYLOADS = (_FILE, _EXTENSION, _DIGEST)
 
 
 def record(mode: int, payload: str = "", link: str = "", alias: bool = False) -> str:
@@ -26,11 +26,6 @@ def record(mode: int, payload: str = "", link: str = "", alias: bool = False) ->
     for a symlink its target, and whether it is a projection of a symlink's target in the cache,
     which the disk's own entry there replaces."""
     return f"m{mode:x}:{int(alias)}:{link.encode('utf-8', 'surrogateescape').hex()}:{payload}"
-
-
-def bytes_payload(digest: str, data: bytes) -> str:
-    """The payload of a restored file of object `digest`, carrying its bytes `data`."""
-    return f"{_BYTES}{digest}:{data.hex()}"
 
 
 def file_payload(digest: str, location: str) -> str:
@@ -46,75 +41,130 @@ def extension_payload(digest: str, copy: str) -> str:
 
 
 def digest_payload(digest: str) -> str:
-    """The payload of a restored file of object `digest` whose bytes no child can read: those the
-    import system never reads, of an object only a download publishes, or of one the parent could
-    not read, whose load fails."""
+    """The payload of a restored file of object `digest` that the cache lacks now: its bytes,
+    which a download of the run publishes or a lock read stores, a child asks the parent for
+    where a read of it needs them (`serve`), and fails to read where the parent has none."""
     return f"{_DIGEST}{digest}:"
 
 
 def confirmation_key(value: str) -> str:
-    """`record`'s `value` as a kept confirmation is keyed by it: a carried file's bytes
-    (`bytes_payload`) left out, since its object's digest fixes them; every other field kept."""
+    """`record`'s `value` as a kept confirmation is keyed by it: a file's payload by its kind and
+    its object's digest, which fixes the bytes a child reads, without where it reads them (the
+    cache's file, or a private copy made for each check); every other field kept."""
     fields = value.split(":", 4)
-    if len(fields) == 5 and fields[3].startswith(_BYTES):
-        return ":".join(fields[:4])
-    return value
+    return ":".join(fields[:4]) if len(fields) == 5 else value
 
 
-def fields(records: "Mapping[str, str]") -> list[str]:
+def fields(records: "Mapping[str, str]", ask: "tuple[int, int] | None") -> list[str]:
     """The stdin section of `records`, by path: their count, then each path and its record, in
-    sorted path order."""
+    sorted path order; then the descriptors a child asks the parent for an object's bytes on and
+    reads its answer from (`serve`), empty where it has none."""
     section = [str(len(records))]
     for path in sorted(records):
         section.extend((path, records[path]))
+    section.append("" if ask is None else f"{ask[0]},{ask[1]}")
     return section
 
 
-def read_fields(section: "Iterator[str]") -> dict[str, str]:
-    """The records, by path, of the section of `fields` that `section` yields next, each of its
-    fields consumed."""
-    return {next(section): next(section) for _ in range(int(next(section)))}
+def serve(asked: int, answer: int, bytes_of: "Callable[[str], bytes | None]") -> None:
+    """Answer each ask a child makes on the descriptor `asked` for the bytes of an object its
+    records name by digest alone (`RecordsBackend.read_bytes`) on `answer`, with the bytes
+    `bytes_of` gives that object, until the child's end of either pipe closes; then close both,
+    so an ask still waiting fails."""
+    try:
+        while (digest := _line(asked)) is not None:
+            data = bytes_of(digest)
+            _write(answer, b"-\n" if data is None else b"%d\n" % len(data) + data)
+    except OSError:
+        # The child ended while it was answered.
+        return
+    finally:
+        _os.close(asked)
+        _os.close(answer)
 
 
-def _parse(value: str) -> "tuple[int, str, str, bool]":
+def _write(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        view = view[_os.write(fd, view) :]
+
+
+def _line(fd: int) -> str | None:
+    """The next line read from `fd`, without its newline; None at its end."""
+    held = bytearray()
+    while (byte := _os.read(fd, 1)) != b"\n":
+        if not byte:
+            return None
+        held += byte
+    return held.decode()
+
+
+def _exactly(fd: int, size: int) -> bytes:
+    held = bytearray()
+    while len(held) < size:
+        chunk = _os.read(fd, size - len(held))
+        if not chunk:
+            raise OSError(errno.EIO, "the parent's answer ended early")
+        held += chunk
+    return bytes(held)
+
+
+def _parse(value: str, walk: "restored_load.Walk") -> "tuple[int, str, str, bool]":
     """The mode, payload, symlink target and projection mark of `record`'s `value`."""
     if not value.startswith("m"):
         raise ValueError("not an entry record: " + value[:40])
     mode_text, alias, link, payload = value[1:].split(":", 3)
     mode = int(mode_text, 16)
-    if mode & _S_IFMT == _S_IFREG and payload[:1] not in _PAYLOADS:
+    if mode & walk.S_IFMT == walk.S_IFREG and payload[:1] not in _PAYLOADS:
         raise ValueError("a file's record holds no payload: " + value[:40])
     return mode, payload, bytes.fromhex(link).decode("utf-8", "surrogateescape"), alias == "1"
 
 
-def _parent(path: str) -> str:
-    """The directory of the absolute path `path`; `/` for `/` itself."""
-    return path[: path.rfind("/")] or "/"
-
-
 class RecordsBackend:
     """A child's records of the entries the run's earlier writes leave, over the disk, with no
-    cached path resolutions: `restored_load.Backend` in a child."""
+    cached path resolutions: `restored_load.Backend` in a child. `walk` is the realpath walk's
+    module (`path_walk`); `ask` the descriptors the child asks the parent for an object's bytes
+    on and reads its answer from (`serve`), None where it has none."""
 
-    def __init__(self, records: "Mapping[str, str]") -> None:
+    def __init__(
+        self,
+        records: "Mapping[str, str]",
+        walk: "restored_load.Walk",
+        ask: "tuple[int, int] | None" = None,
+    ) -> None:
+        self.walk: restored_load.Walk = walk
+        self.ask: tuple[int, int] | None = ask
+        self._asking: LockType = _thread.allocate_lock()
         self.records: dict[str, tuple[int, str, str, bool]] = {
-            path: _parse(value) for path, value in records.items()
+            path: _parse(value, walk) for path, value in records.items()
         }
         self.below: set[str] = set()
         for path, (mode, _payload, _link, _alias) in self.records.items():
             if not mode:
                 continue
             while path != "/":
-                path = _parent(path)
+                path = walk.parent(path)
                 self.below.add(path)
+
+    @classmethod
+    def read(cls, section: "Iterator[str]", walk: "restored_load.Walk") -> "RecordsBackend":
+        """The records, by path, and the descriptors of the section of `fields` that `section`
+        yields next, each of its fields consumed."""
+        records = {next(section): next(section) for _ in range(int(next(section)))}
+        ask = next(section)
+        if not ask:
+            return cls(records, walk)
+        asked, answer = ask.split(",")
+        return cls(records, walk, (int(asked), int(answer)))
 
     def __bool__(self) -> bool:
         return bool(self.records)
 
     def _projection(self, path: str) -> "tuple[int, str, str] | None":
+        walk = self.walk
         at = path
         while at not in self.records and at != "/":
-            at = _parent(at)
+            at = walk.parent(at)
         found = self.records.get(at)
         if found is not None:
             mode, payload, link, alias = found
@@ -129,23 +179,23 @@ class RecordsBackend:
                     return None
             if at == path:
                 if not mode and path in self.below:
-                    return _S_IFDIR | 0o755, "", ""
+                    return walk.S_IFDIR | 0o755, "", ""
                 return mode, payload, link
-            return (_S_IFDIR | 0o755, "", "") if path in self.below else (0, "", "")
+            return (walk.S_IFDIR | 0o755, "", "") if path in self.below else (0, "", "")
         if path in self.below:
             # A restore makes the directories on its way where the disk's lookup meets nothing,
             # an error included, as the parent's view reads them (`os.path.lexists`).
             try:
                 _os.lstat(path)
             except OSError:
-                return _S_IFDIR | 0o755, "", ""
+                return walk.S_IFDIR | 0o755, "", ""
         return None
 
     def _payload(self, path: str) -> str | None:
         """The payload of the file the records leave at `path`; None for any other entry, and
         for a path they leave to the disk."""
         projected = self._projection(path)
-        if projected is None or projected[0] & _S_IFMT != _S_IFREG:
+        if projected is None or projected[0] & self.walk.S_IFMT != self.walk.S_IFREG:
             return None
         return projected[1]
 
@@ -160,7 +210,7 @@ class RecordsBackend:
 
     def link(self, path: str) -> str:
         projected = self._projection(path)
-        if projected is not None and projected[0] & _S_IFMT == _S_IFLNK:
+        if projected is not None and projected[0] & self.walk.S_IFMT == self.walk.S_IFLNK:
             return projected[2]
         return _os.readlink(path)
 
@@ -173,7 +223,7 @@ class RecordsBackend:
     def listdir(self, path: str) -> list[str]:
         projected = self._projection(path)
         if projected is not None:
-            if projected[0] & _S_IFMT != _S_IFDIR:
+            if projected[0] & self.walk.S_IFMT != self.walk.S_IFDIR:
                 raise NotADirectoryError(errno.ENOTDIR, "Not a directory", path)
             names: list[str] = []
         else:
@@ -199,15 +249,31 @@ class RecordsBackend:
             with open(path, "rb") as opened:
                 return opened.read()
         mode, payload, _link = projected
-        if mode & _S_IFMT == _S_IFDIR:
+        if mode & self.walk.S_IFMT == self.walk.S_IFDIR:
             raise IsADirectoryError(errno.EISDIR, "Is a directory", path)
-        kind, held = payload[:1], payload[1:].partition(":")[2]
-        if kind == _BYTES:
-            return bytes.fromhex(held)
+        kind, (digest, _colon, held) = payload[:1], payload[1:].partition(":")
         if kind in (_FILE, _EXTENSION):
             with open(held, "rb") as opened:
                 return opened.read()
-        raise OSError(errno.EIO, "Pivot could not read the restored file", path)
+        return self._asked(digest, path)
+
+    def _asked(self, digest: str, path: str) -> bytes:
+        """The bytes of object `digest`, of the restored file at `path`, the parent answers this
+        child's ask with (`serve`). Where it gives none (it has no bytes of the object, its answer
+        ends early, or it is gone), or there is no parent to ask, the read fails."""
+        failed = OSError(errno.EIO, "Pivot could not read the restored file", path)
+        if self.ask is None:
+            raise failed
+        asked, answer = self.ask
+        try:
+            with self._asking:
+                _write(asked, (digest + "\n").encode())
+                size = _line(answer)
+                if size is not None and size != "-":
+                    return _exactly(answer, int(size))
+        except OSError as error:
+            raise failed from error
+        raise failed
 
     def extension(self, path: str) -> str | None:
         payload = self._payload(path)

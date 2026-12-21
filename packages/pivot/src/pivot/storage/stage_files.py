@@ -14,7 +14,6 @@ if TYPE_CHECKING:
     import threading
     from collections.abc import Callable, Mapping
 
-    from pivot import ignore
     from pivot.storage import lock, state
     from pivot.storage import store as store_mod
 
@@ -215,7 +214,6 @@ def _checked_hash(  # noqa: PLR0913 - the output beside where its check reads it
             pending=None if file_hash_entries is None else read,
             published=published,
             listed=listed,
-            skipped=view.skipped(output_path),
             view=view,
         )
     except OSError:
@@ -464,7 +462,6 @@ def hash_output(
     pending: list[tuple[pathlib.Path, os.stat_result, str]] | None = None,
     published: cache.Published,
     listed: Callable[[], listing.DirListing | None] | None = None,
-    skipped: ignore.MemberFilter | None = None,
     view: state_dir_mod.View,
 ) -> tuple[HashInfo, listing.DirListing | None]:
     """Compute output hash without saving to cache, with a directory's listing (None for a
@@ -474,11 +471,12 @@ def hash_output(
     ``pending`` receives the file-hash entry of each file read, as ``cache.hash_file`` says.
     The output is hashed as the run's downloads leave it (``published``; the run's is empty), a
     directory with the listing ``listed`` reads for the size of an object a link names
-    (``cache.hash_directory``, ``cache.hash_file_record``), leaving out unread each member
-    ``skipped`` names, a prediction's, the members the run removes before the check
-    (``state_dir.View.skipped``). Each link is read through ``view``: one whose resolution meets
-    an entry the run removes first dangles, as the run reads it once that removal ran, and an
-    entry a restore of the run writes is read as it writes it (``View.restored``).
+    (``cache.hash_directory``, ``cache.hash_file_record``), leaving out unread each member the
+    run removes before the check (``cache.hash_directory`` through ``state_dir.View.skipped``, a
+    prediction's), but for what a later restore writes again. Each link is read through ``view``:
+    one whose resolution meets an entry the run removes first dangles, as the run reads it once
+    that removal ran, and an entry a restore of the run writes is read as it writes it
+    (``View.restored``).
     """
     if state_dir_mod.is_dir(view, path):
         hashed = cache.hash_directory(
@@ -488,7 +486,6 @@ def hash_output(
             pending=pending,
             published=published,
             listed=listed,
-            ignored=skipped,
             view=view,
         )
         return hashed["record"], hashed["listing"]

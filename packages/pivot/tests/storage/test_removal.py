@@ -238,14 +238,14 @@ def test_a_removal_that_fails_keeps_its_error_and_starts_a_write_generation(
 # =============================================================================
 
 
-def _helper_q_restored() -> restore_record.Restored:
-    """The restore of a directory listing T@x/f and keys/y."""
+def _helper_listed(*relpaths: str) -> restore_record.Restored:
+    """The restore of a directory listing the files ``relpaths``."""
     files = [
         types.DirManifestEntry(relpath=relpath, hash="aaaaaaaaaaaaaaaa", size=1, isexec=False)
-        for relpath in ("T@x/f", "keys/y")
+        for relpath in relpaths
     ]
     return restore_record.Restored(
-        types.DirHash(hash="0011223344556677", size=2, nfiles=2),
+        types.DirHash(hash="0011223344556677", size=len(files), nfiles=len(files)),
         listing.DirListing(files=files, empty_dirs=[]),
     )
 
@@ -254,11 +254,17 @@ _Q_FILES = ("T@x/f", "keys/y")
 
 
 def _helper_restore_q(q: pathlib.Path) -> None:
-    """What the run's restore of q leaves (``_helper_q_restored``): q's listing alone."""
+    """What the run's restore of q leaves (``_Q_FILES``): q's listing alone."""
     removal.clear_path(q)
     for relpath in _Q_FILES:
         (q / relpath).parent.mkdir(parents=True, exist_ok=True)
         (q / relpath).write_text("restored")
+
+
+def _helper_restore_q_less_f(q: pathlib.Path) -> None:
+    """What the run's restore of q, then its removal of q/T@x/f, leave."""
+    _helper_restore_q(q)
+    (q / "T@x" / "f").unlink()
 
 
 def _helper_stale_q(q: pathlib.Path) -> None:
@@ -274,7 +280,13 @@ def _helper_no_q(q: pathlib.Path) -> None:
 
 def _helper_record_restore(view: workspace.Foreseen, q: pathlib.Path) -> None:
     """The view records the run's restore of q."""
-    view.restore(q, _helper_q_restored())
+    view.restore(q, _helper_listed(*_Q_FILES))
+
+
+def _helper_record_restore_less_f(view: workspace.Foreseen, q: pathlib.Path) -> None:
+    """The view records the run's restore of q, then its removal of q/T@x/f."""
+    _helper_record_restore(view, q)
+    view.remove([q / "T@x" / "f"])
 
 
 def _helper_record_nothing(view: workspace.Foreseen, q: pathlib.Path) -> None:
@@ -283,23 +295,59 @@ def _helper_record_nothing(view: workspace.Foreseen, q: pathlib.Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("before", "record"),
+    ("before", "record", "writes", "gone"),
     [
-        pytest.param(_helper_stale_q, _helper_record_restore, id="over-a-stale-directory"),
-        pytest.param(_helper_no_q, _helper_record_restore, id="where-nothing-stood"),
-        pytest.param(_helper_restore_q, _helper_record_nothing, id="on-the-disk-control"),
+        pytest.param(
+            _helper_stale_q,
+            _helper_record_restore,
+            _helper_restore_q,
+            ["T@x/f", "T@x"],
+            id="over-a-stale-directory",
+        ),
+        pytest.param(
+            _helper_no_q,
+            _helper_record_restore,
+            _helper_restore_q,
+            ["T@x/f", "T@x"],
+            id="where-nothing-stood",
+        ),
+        pytest.param(
+            _helper_restore_q,
+            _helper_record_nothing,
+            _helper_restore_q,
+            ["T@x/f", "T@x"],
+            id="on-the-disk-control",
+        ),
+        pytest.param(
+            _helper_no_q,
+            _helper_record_restore_less_f,
+            _helper_restore_q_less_f,
+            ["T@x"],
+            id="a-member-removed-before",
+        ),
+        pytest.param(
+            _helper_restore_q_less_f,
+            _helper_record_nothing,
+            _helper_restore_q_less_f,
+            ["T@x"],
+            id="a-member-removed-before-on-the-disk-control",
+        ),
     ],
 )
 def test_a_removal_below_a_restored_directory_walks_what_the_restore_wrote(
     tmp_path: pathlib.Path,
     before: Callable[[pathlib.Path], None],
     record: Callable[[workspace.Foreseen, pathlib.Path], None],
+    writes: Callable[[pathlib.Path], None],
+    gone: list[str],
 ) -> None:
-    """The run restores data/q, then removes data/q/T@x: its rmtree walks the restored T@x,
-    whatever stood at data/q before. The model (``removal.clear_problem``) reads the entry and
-    lists the directories it walks through the view, the restored entries included, so it
-    names the same outcome and the same entries gone; the stale entries, which the restore
-    replaced, are never read. In the control the restored tree stands on the disk already."""
+    """The run restores data/q (``writes``), then removes data/q/T@x: its rmtree walks the
+    restored T@x, whatever stood at data/q before. The model (``removal.clear_problem``) reads
+    the entry and lists the directories it walks through the view, the restored entries
+    included, so it names the same outcome and the same entries gone; the stale entries, which
+    the restore replaced, are never read. Where the run removed T@x/f between the restore and
+    the rmtree, the listing of the restored T@x leaves f out, and only T@x goes. In each control
+    the restored tree stands on the disk already."""
     q = tmp_path / "data" / "q"
     q.parent.mkdir()
     before(q)
@@ -308,12 +356,76 @@ def test_a_removal_below_a_restored_directory_walks_what_the_restore_wrote(
     removed = list[pathlib.Path]()
 
     problem = removal.clear_problem(q / "T@x", view, removed)
-    _helper_restore_q(q)
+    writes(q)
     met = _helper_cleared(q / "T@x")
 
     assert (problem, met) == (None, None)
-    assert removed == [q / "T@x" / "f", q / "T@x"]
+    assert removed == [q / relpath for relpath in gone]
     assert sorted(os.listdir(q)) == ["keys"]
+
+
+@_ROOT_SEARCHES
+@pytest.mark.parametrize(
+    ("restored", "user", "mode", "said", "kept"),
+    [
+        pytest.param(
+            "a_res",
+            "z_user",
+            0o600,
+            ("OSError", errno.ENOTEMPTY, "z_user"),
+            True,
+            id="restored-name-sorts-first",
+        ),
+        pytest.param(
+            "zz_res",
+            "a_user",
+            0o600,
+            ("OSError", errno.ENOTEMPTY, "a_user"),
+            False,
+            id="restored-name-sorts-last",
+        ),
+        pytest.param("a_res", "z_user", 0o700, None, False, id="whole-removal-control"),
+    ],
+)
+def test_a_partial_removal_walks_each_directory_in_sorted_name_order(  # noqa: PLR0913 - the layout beside its outcome
+    tmp_path: pathlib.Path,
+    restored: str,
+    user: str,
+    mode: int,
+    said: tuple[str, int, str] | None,
+    kept: bool,
+) -> None:
+    """data/T@x, an old instance's output, holds the file old and the directory ``user`` (this
+    user's, holding a file); a restore of the run writes data/T@x/``restored``, holding f, then
+    the run removes data/T@x. Where ``user`` lacks its search bit (0o600) its file cannot be
+    unlinked and the removal fails there (ENOTEMPTY), which ends the walk. The walk lists each
+    directory in sorted name order and walks the last directory it lists first, so whether a
+    later read of ``restored``/f finds it turns on the names alone, not on the order the
+    filesystem lists them in, which no read before the run sees: f stays where ``restored``
+    sorts before ``user``, and goes where it sorts after. The model lists each directory in the
+    same order, so it foresees the same error and the same f. In the control ``user`` is
+    searchable, the removal passes and nothing stays."""
+    top = tmp_path / "data" / "T@x"
+    (top / user).mkdir(parents=True)
+    (top / "old").write_text("old")
+    (top / user / "f").write_text("the user's")
+    (top / user).chmod(mode)
+    view = workspace.Foreseen.empty()
+    view.restore(top / restored, _helper_listed("f"))
+    removed = list[pathlib.Path]()
+
+    problem = removal.clear_problem(top, view, removed)
+    view.remove(removed)
+    (top / restored).mkdir()
+    (top / restored / "f").write_text("restored")
+    met = _helper_cleared(top)
+
+    assert _helper_said(problem, top) == _helper_said(met, top) == said
+    assert str(problem) == str(met)
+    assert (view.lexists(top / restored / "f"), os.path.lexists(top / restored / "f")) == (
+        kept,
+        kept,
+    )
 
 
 def _helper_clear_path_problem(path: pathlib.Path, view: workspace.Foreseen) -> OSError | None:
@@ -430,3 +542,55 @@ def test_a_removal_on_a_read_only_mount_fails_at_the_directory_whose_chmod_fails
     assert view.bit_kept(top / "d") is kept
     left = top / "d"
     assert (stat.S_IMODE(left.lstat().st_mode) if left.exists() else None) == mode
+
+
+def _helper_q_linked_into_the_mount(root: pathlib.Path) -> pathlib.Path:
+    """data/q, a user's symlink to ro/ext, which holds T@x/f. Returns root/data/q."""
+    q = root / "data" / "q"
+    q.parent.mkdir()
+    q.symlink_to("../ro/ext", target_is_directory=True)
+    return q
+
+
+def _helper_q_beside_the_mount(root: pathlib.Path) -> pathlib.Path:
+    """data/q, a directory holding a T@x/f of its own. Returns root/data/q."""
+    q = root / "data" / "q"
+    (q / "T@x").mkdir(parents=True)
+    (q / "T@x" / "f").write_text("q")
+    return q
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        pytest.param(_helper_q_linked_into_the_mount, id="over-a-link-into-the-mount"),
+        pytest.param(_helper_q_beside_the_mount, id="directory-control"),
+    ],
+)
+def test_a_removal_below_a_directory_restored_over_a_link_reads_the_mount_the_restore_leaves(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    layout: Callable[[pathlib.Path], pathlib.Path],
+) -> None:
+    """ro, which holds ext/T@x/f, is a filesystem mounted read-only (``helpers.mount_read_only``),
+    and data/q is a user's symlink to ro/ext (``layout``; a directory of its own in the control).
+    The run restores data/q as a directory holding T@x/f and keys/y, which replaces the link with
+    a directory staged beside it, on data's writable filesystem, then removes data/q/T@x, which
+    passes. The model reads the mount's read-only flag where the view resolves data/q/T@x once
+    the restore ran, not where the link the restore replaced led, so it foresees no error either,
+    and the same entries gone; ro is never written."""
+    (tmp_path / "ro" / "ext" / "T@x").mkdir(parents=True)
+    (tmp_path / "ro" / "ext" / "T@x" / "f").write_text("ext")
+    q = layout(tmp_path)
+    helpers.mount_read_only(monkeypatch, tmp_path / "ro")
+    view = workspace.Foreseen.empty()
+    _helper_record_restore(view, q)
+    removed = list[pathlib.Path]()
+
+    problem = removal.clear_problem(q / "T@x", view, removed)
+    _helper_restore_q(q)
+    met = _helper_cleared(q / "T@x")
+
+    assert (problem, met) == (None, None)
+    assert removed == [q / "T@x" / "f", q / "T@x"]
+    assert (tmp_path / "ro" / "ext" / "T@x" / "f").read_text() == "ext"

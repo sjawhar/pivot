@@ -161,7 +161,7 @@ def _foreseen(root: pathlib.Path, pipeline: registry.PipelineLike) -> orphans.Re
 
 def _made(pipeline: registry.PipelineLike) -> orphans.RemovalWrites:
     """The run's writes of a removal: each made."""
-    return orphans.RemovalWrites(status._make_workspace_store(pipeline))
+    return orphans.RemovalWrites(status._make_workspace_store(pipeline), foresight=None)
 
 
 def _to_remove(
@@ -586,15 +586,24 @@ def test_an_orphans_later_artifact_lock_refusal_keeps_it_in_the_run_and_predicti
     refused_index: int,
 ) -> None:
     """p/pair@b has two outputs, only one's artifact lock on a filesystem refusing flock
-    (ENOLCK). The run and its prediction keep the whole instance with the same warning, whether
-    that lock is first or second in key order; the full prediction's walk keeps it too."""
+    (ENOLCK), reached by a symlink into a directory of its own so that no other lock file shares
+    that filesystem: the prediction probes a lock file no stage has made yet, such as p/plan's,
+    through the first regular file its directory lists (``artifact_lock.flock_refused``), which
+    in the lock directory itself could be the refused one in any order. The run and its
+    prediction keep the whole instance with the same warning, whether that lock is first or
+    second in key order; the full prediction's walk keeps it too."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         pipeline = _paired_committed(runner, root)
         lock_dir = root / ".pivot" / "locks"
         requests = [f"p/pair@b:{field}" for field in ("left", "right")]
         for key in requests:
             artifact_lock.lock_path(lock_dir, key).touch()
-        refused = artifact_lock.lock_path(lock_dir, requests[refused_index])
+        refused = tmp_path / "refusing-filesystem" / "lock"
+        refused.parent.mkdir()
+        refused.touch()
+        link = artifact_lock.lock_path(lock_dir, requests[refused_index])
+        link.unlink()
+        link.symlink_to(refused)
         monkeypatch.setattr(
             fcntl, "flock", functools.partial(_refuse_one_lock, refused, fcntl.flock)
         )
@@ -778,7 +787,7 @@ def test_unlinks_before_a_refused_one_leave_the_lock_file_report_as_the_run_leav
     reported = lock.find_orphaned_locks(stages, set[str](), restores.workspace)
     seen = [restores.workspace.lexists(path) for path in files]
     with pytest.raises(PermissionError) as ran:
-        orphans.RemovalWrites(store).remove_files(files)
+        orphans.RemovalWrites(store, foresight=None).remove_files(files)
     after = lock.find_orphaned_locks(stages, set[str](), workspace.DISK)
 
     assert before == ["p/cut@x", "p/cut@x.incremental", "p/cut@x=.listing"]
@@ -827,7 +836,7 @@ def test_a_refused_output_removal_leaves_the_backup_it_removed_first_gone_in_the
         ).remove_outputs("p/pack@x", removal)
     seen = (restores.workspace.lexists(backup), restores.workspace.lexists(output))
     with pytest.raises(exceptions.OutputOwnershipError) as ran:
-        orphans.RemovalWrites(store).remove_outputs("p/pack@x", removal)
+        orphans.RemovalWrites(store, foresight=None).remove_outputs("p/pack@x", removal)
 
     assert str(foreseen.value) == str(ran.value)
     assert seen == (os.path.lexists(backup), os.path.lexists(output)) == (False, True)
@@ -987,14 +996,13 @@ def _outcome(walked: status.WalkResult, stage: str) -> str:
     return explanation["outcome"]
 
 
-def test_a_later_walk_of_the_command_decides_the_removal_again(
+def test_each_walk_decides_the_removal_where_it_expands_the_mapped_stage(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
-    """`pivot status p/pack p/look@a` walks its targets, then every stage again under the whole
-    plan, taking only the first walk's reads of the remote (``cli.status``). The first walk finds
-    that p/pack's expansion removes p/pack@x, so p/look@a finds the file it reads missing; the
-    second decides that removal again where it expands p/pack, so p/look@b, which it alone
-    decides, finds the file missing too. Neither walk removes it."""
+    """`pivot status p/pack p/look@a` and `pivot status` each walk the run of their targets. Each
+    finds that p/pack's expansion removes p/pack@x, so p/look@a, and in the walk of every stage
+    p/look@b, which the targets' walk does not reach, finds the file it reads missing. Neither
+    walk removes it."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         pipeline = _committed(runner, root)
         targets = ["p/pack", "p/look@a"]
@@ -1004,13 +1012,7 @@ def test_a_later_walk_of_the_command_decides_the_removal_again(
             pipeline, targets, resolved, None, single_stage=False, force=False
         )
         _, everything = status.walk_decisions(
-            pipeline,
-            None,
-            None,
-            None,
-            single_stage=False,
-            force=False,
-            remote_reads=walked.remote_reads,
+            pipeline, None, None, None, single_stage=False, force=False
         )
 
         assert "p/look@b" not in walked.explanations

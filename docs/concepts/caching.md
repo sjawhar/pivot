@@ -769,9 +769,10 @@ Each of its walks still checks each row it reads against the cache as that walk'
 own run leaves it. A failed size or byte request is
 named once and keeps every row hit already found. One that finds the remote
 unreachable ends the command's reads of that remote, as an unreachable row read
-does; any other failure is that object's alone. `pivot status` names each failed
-remote read once, whichever of its walks meets it, and none of its later walks reads
-a remote that an earlier one found unreachable.
+does; any other failure is that object's alone. `pivot pull`, which walks its stages
+again once it fetched the listings it lacked, takes the earlier walk's reads on in
+that later walk: it sends no request twice, and reads no row of a remote the earlier
+walk found unreachable.
 
 Every run prunes history to `core.run_history_retention` runs (100 by default),
 dropping rows older than the oldest retained run. A `pivot commit` row has a new

@@ -157,12 +157,14 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   six's is, a third-party path hook, zipimport reading an archive's members) is made again in
   full; after a note that changed nothing a project like the benchmark's, with
   `_distutils_hack`'s or `_virtualenv`'s finder first on `sys.meta_path`, makes no worker lookup
-  again (check mode off); a name added to `_virtualenv`'s table between two settles makes its
-  lookup again; and a subclass of `_virtualenv`'s finder, an instance with a `find_spec` of its
-  own or a table that is no tuple is asked as it is, with the finder as it ships as the control.
-  The file runs in check mode (the `fact_check` fixture), as the other import test files do
-  (`test_worker_imports.py`, `test_fingerprint_gaps.py`, `test_confirmed_parent_lookups.py`,
-  `../cli/test_body_import_restored.py`, `../cli/test_hidden_dependency_predictions.py`,
+  again (check mode off: `fact_check.on = False`); a name added to `_virtualenv`'s table between
+  two settles makes its lookup again; and a subclass of `_virtualenv`'s finder, an instance with
+  a `find_spec` of its own or a table that is no tuple is asked as it is, with the finder as it
+  ships as the control. The file runs in check mode (the `fact_check` fixture of
+  `../conftest.py`, which wraps `fingerprint._facts_hold` for each test that requests it), as the
+  other import test files do (`test_worker_imports.py`, `test_fingerprint_gaps.py`,
+  `test_confirmed_parent_lookups.py`, `../cli/test_body_import_restored.py`,
+  `../cli/test_hidden_dependency_predictions.py`,
   `../integration/test_project_module_hides_dependency.py`, `../execution/test_admission.py`):
   each lookup a memo takes by its facts is also made in full and compared. Each file has a test
   that asserts at least one such comparison: a settle made again after a note that changed

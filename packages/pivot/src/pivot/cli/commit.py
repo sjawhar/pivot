@@ -62,9 +62,11 @@ def commit_command(ctx: click.Context, stages: tuple[str, ...]) -> None:
 
     Hashes current deps and outputs, writes lock files and cache.
     Without arguments, commits each stage whose decision from the workspace as it stands, each
-    stage decided alone, is not skip or restore. A stage mapped over a directory output
-    (`pipeline.map`) is committed as its instances once its producer is current, so its
-    producer is committed first; a target may name the mapped stage or one of its instances.
+    stage decided alone, is not skip or restore, and each skipped or restored stage whose
+    outputs a `--no-commit` run wrote (its `nocommit:` record); a stage that cannot run fails,
+    with its reason. A stage mapped over a directory output (`pipeline.map`) is committed as
+    its instances once its producer is current, so its producer is committed first; a target
+    may name the mapped stage or one of its instances.
     Without arguments, a mapped stage whose producer is current but which cannot expand (its
     listing cannot be read or looked up, or another refusal) fails, with the reason.
     """

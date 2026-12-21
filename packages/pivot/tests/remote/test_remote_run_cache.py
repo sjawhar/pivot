@@ -1035,6 +1035,7 @@ def test_a_lookup_reads_a_directory_listing_the_cache_holds_from_the_cache(
             clone_a.files,
             published=cache.Published(clone_a.files),
             listings=listings,
+            prediction=None,
         )
     )
 
@@ -1628,7 +1629,13 @@ def test_a_foreseen_lookup_ends_as_the_fetch_under_each_cache_fault(
 
     looked_up = asyncio.run(
         run_cache.lookup_row(
-            remote, _STAGE, ran.key, outs, clone_b.files, published=cache.Published(clone_b.files)
+            remote,
+            _STAGE,
+            ran.key,
+            outs,
+            clone_b.files,
+            published=cache.Published(clone_b.files),
+            prediction=None,
         )
     )
     foreseen = asyncio.run(
@@ -1689,7 +1696,13 @@ def test_a_row_whose_object_is_archived_misses_alike_in_a_prediction_and_the_run
 
     looked_up = asyncio.run(
         run_cache.lookup_row(
-            remote, _STAGE, ran.key, outs, clone_b.files, published=cache.Published(clone_b.files)
+            remote,
+            _STAGE,
+            ran.key,
+            outs,
+            clone_b.files,
+            published=cache.Published(clone_b.files),
+            prediction=None,
         )
     )
     foreseen = asyncio.run(
@@ -1922,6 +1935,7 @@ def test_a_remote_row_with_an_inline_directory_is_a_named_unreadable_miss(
             info["outs"],
             clone_b.files,
             published=cache.Published(clone_b.files),
+            prediction=None,
         )
     )
     assert looked_up == miss
@@ -2402,6 +2416,7 @@ def test_a_row_over_the_size_limit_is_unreadable(
             info["outs"],
             clone_b.files,
             published=cache.Published(clone_b.files),
+            prediction=None,
         )
     )
     result, settled = _execute(clone_b, info, output_queue, remote=_ref(remote))
@@ -2999,7 +3014,13 @@ def test_a_remote_that_never_answers_a_row_read_is_unreachable(
         )
         looked_up = asyncio.run(
             run_cache.lookup_row(
-                remote, _STAGE, "0" * 64, outs, clone.files, published=cache.Published(clone.files)
+                remote,
+                _STAGE,
+                "0" * 64,
+                outs,
+                clone.files,
+                published=cache.Published(clone.files),
+                prediction=None,
             )
         )
 
@@ -3889,6 +3910,7 @@ def test_a_push_leaves_a_row_for_other_outputs_and_names_it(
             info["outs"],
             clone_a.files,
             published=cache.Published(clone_a.files),
+            prediction=None,
         )
     )
     assert isinstance(restore, run_cache.RowMiss)

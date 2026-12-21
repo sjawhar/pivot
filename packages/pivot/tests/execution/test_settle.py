@@ -1445,6 +1445,7 @@ def test_a_step_makes_a_missing_state_directory_where_an_earlier_restore_set_a_w
     running = settle.StepWrites(
         settle.RunWrites(cache_dir.parent, tmp_path, project_state_dir, "run", None, None),
         cache.Published(cache_dir),
+        None,
     )
     restore = functools.partial(
         cache.restore_from_cache,

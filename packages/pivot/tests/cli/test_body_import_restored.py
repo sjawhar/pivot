@@ -74,9 +74,10 @@ The families of runs the other rows predict (``_COMMANDS``): `pivot repro` plain
 job (``_PARTS``): the predictions, as ``family:kind``, of the runs that part names, each run
 predicted and made in a project of its own. Between them the cases read every prediction of
 every family, and each case of the range ``PIVOT_DIFFERENTIAL_SEEDS`` names reads every
-prediction of its test's runs. The controls and the pairs of ``_SEEDED_ONLY``, no regression
-row, run only in that range: each value each takes of its test's parameters is another case's of
-the normal test job.
+prediction of its test's runs. The cases of ``_SEEDED_ONLY`` run only in that range. None of
+them is a regression row (``_REGRESSIONS``), and each value each takes of its test's parameters
+is another case's of the normal test job; for a case that is no control (``_CONTROLS``), another
+case's that is no control either.
 """
 
 from __future__ import annotations
@@ -96,10 +97,10 @@ import anyio
 import pytest
 import yaml
 
-from pivot import fingerprint, loaded_source
+from pivot import loaded_source
 from pivot.engine import agent_rpc, engine, sinks, sources
 from pivot.storage import state
-from tests import buckets, editable_finders, helpers
+from tests import buckets, conftest, editable_finders, helpers
 from tests.cli import test_shared_run_cache as shared
 from tests.cli import test_skip_decision_agreement as agreement
 
@@ -553,9 +554,12 @@ _PARTS: dict[str, tuple[str, ...]] = {
     f"{_GM_TEST}[GD1-dangling-link-restored]": ("checkout:dry_run",),
     f"{_FI_TEST}[FI1-link-in-removed-output]": ("plain:dry_run",),
     f"{_FI_TEST}[FI0-link-kept]": ("plain:status_explain",),
-    f"{_MW_TEST}[MW1-named-before-the-restore]": ("plain:api", "plain:status"),
+    f"{_MW_TEST}[MW1-named-before-the-restore]": ("plain:api",),
+    f"{_MW_TEST}[MW0T-restored-behind-a-root-link]": ("plain:status",),
     f"{_MW_TEST}[MW0T0-present]": ("checkout:dry_run",),
     f"{_MD_TEST}[MW1D-named-before-the-restore]": ("plain:rpc",),
+    f"{_MD_TEST}[MW0TD-restored-alone]": ("plain:explain",),
+    f"{_MD_TEST}[MW1DN-under-unimported-namespaces]": ("checkout_leave_out:dry_run",),
     f"{_MD_TEST}[MW0DN-present-under-namespaces]": ("plain:status_explain",),
     f"{_MF_TEST}[MW1F-resolved-before-the-restore]": ("plain:dry_run",),
     f"{_MF_TEST}[MW0FT-resolved-after-it-alone]": ("checkout:explain",),
@@ -602,9 +606,7 @@ _PARTS: dict[str, tuple[str, ...]] = {
 }
 
 # The regression rows whose defect was first seen on the dry run, the first prediction each
-# compared, in each run it predicted; each of their parts holds a dry run. The other regression
-# rows (MW1, MW1D, MW1F, ZN1 and the ENS rows that restore the module) were first seen failing on
-# the run itself, which every case makes.
+# compared, in each run it predicted; each of their parts holds a dry run.
 _DRY_RUN_SEEN = (
     f"{_GM_TEST}[GM1-restored-file]",
     f"{_GM_TEST}[GP1-restored-package]",
@@ -628,6 +630,70 @@ _DRY_RUN_SEEN = (
     f"{_CF_TEST}[CV1-called-function-restored]",
 )
 
+# The regression rows: each row a defect was shown on, the test that failed before its fix, so
+# each runs in the normal test job
+_REGRESSIONS = frozenset(
+    {
+        *_DRY_RUN_SEEN,
+        f"{_MW_TEST}[MW1-named-before-the-restore]",
+        f"{_MW_TEST}[MW0T-restored-behind-a-root-link]",
+        f"{_MD_TEST}[MW1D-named-before-the-restore]",
+        f"{_MD_TEST}[MW1DN-under-unimported-namespaces]",
+        f"{_MF_TEST}[MW1F-resolved-before-the-restore]",
+        f"{_ENS_TEST}[ENS1-restored]",
+        f"{_ENS_TEST}[ENSX-restored-explain-first]",
+        f"{_ENS_TEST}[ENSD-restored-dry-run-only]",
+        f"{_ENS_TEST}[ENSC-restored-behind-a-commit]",
+        f"{_ZN_TEST}[ZN1-zip-archive]",
+        f"{_IC_TEST}[IC1-restored-package]",
+        f"{_IC_TEST}[IP1-restored-path-entry]",
+        f"{_FL_TEST}[link-in-removed-output-FL]",
+        f"{_FL_TEST}[link-in-removed-output-FLC]",
+        f"{_CV_TEST}[CV1-restored-order-A-explain-inside-the-run]",
+        f"{_CV_TEST}[CV1-restored-order-B]",
+    }
+)
+
+# The controls: each row whose run leaves as it stands what its case reads, beside the rows of its
+# test that show a defect
+_CONTROLS = frozenset(
+    {
+        f"{_GM_TEST}[GM0-file-present]",
+        f"{_GM_TEST}[GP0-package-present]",
+        f"{_GM_TEST}[GL0-locked-file-present]",
+        f"{_GM_TEST}[GD0-link-target-present]",
+        f"{_FI_TEST}[FI0-link-kept]",
+        f"{_MW_TEST}[MW0-present]",
+        f"{_MW_TEST}[MW0T0-present]",
+        f"{_MD_TEST}[MW0D-present]",
+        f"{_MD_TEST}[MW0DN-present-under-namespaces]",
+        f"{_MF_TEST}[MW0F-link-kept]",
+        f"{_WS_TEST}[WS0-namesake-present]",
+        f"{_WN_TEST}[WN0-namesake-present]",
+        f"{_ENS_TEST}[ENS0-present]",
+        f"{_ENS_TEST}[ENSC0-present-commit]",
+        f"{_VN_TEST}[VN0-portion-untouched]",
+        f"{_ZN_TEST}[ZN0-directory]",
+        f"{_ZT_TEST}[ZT0-present]",
+        f"{_ZD_TEST}[ZD0-archive-untouched]",
+        f"{_PN_TEST}[VN2C-nested-portion-untouched]",
+        f"{_PN_TEST}[VN3C-extended-parent-portion-untouched]",
+        f"{_PC_TEST}[PI0-init-restored-as-it-stands]",
+        f"{_PC_TEST}[PR0-init-kept]",
+        f"{_PC_TEST}[PS0-scanned-portion-kept]",
+        f"{_ZR_TEST}[ZR0-archive-restored-before]",
+        f"{_NB_TEST}[NB0-present]",
+        f"{_CF_TEST}[SK1R0-file-present]",
+        f"{_CF_TEST}[CV0F-file-present]",
+        f"{_IC_TEST}[IC0-package-present]",
+        f"{_IC_TEST}[IP0-path-entry-present]",
+        f"{_FL_TEST}[kept-FL]",
+        f"{_FL_TEST}[kept-FLC]",
+        f"{_CV_TEST}[CV1C-present-order-A-explain-inside-the-run]",
+        f"{_CV_TEST}[CV1C-present-order-B]",
+    }
+)
+
 _EDITABLE_START_TEST = (
     "test_an_editable_start_restore_keeps_the_locked_and_held_lookup_combinations"
 )
@@ -639,29 +705,23 @@ _EDITABLE_START_ROWS = [
 ]
 _EDITABLE_START_CASES = [f"{_EDITABLE_START_TEST}[{param.id}]" for param in _EDITABLE_START_ROWS]
 
-# The controls and pairs that run only where the range PIVOT_DIFFERENTIAL_SEEDS names them: no
-# regression row, and each value each takes of its test's parameters (``_helper_values``) is
-# another case's of the normal test job
+# The cases that run only where the range PIVOT_DIFFERENTIAL_SEEDS names them: no regression row,
+# and each value each takes of its test's parameters (``_helper_values``) is another case's of the
+# normal test job; for a case that is no control, another case's that is no control either
 _SEEDED_ONLY = frozenset(
     {
         f"{_GM_TEST}[GP0-package-present]",
         f"{_GM_TEST}[GL0-locked-file-present]",
         f"{_GM_TEST}[GD0-link-target-present]",
         f"{_MW_TEST}[MW0-present]",
-        f"{_MW_TEST}[MW0T-restored-behind-a-root-link]",
         f"{_MD_TEST}[MW0D-present]",
-        f"{_MD_TEST}[MW0TD-restored-alone]",
-        f"{_MD_TEST}[MW1DN-under-unimported-namespaces]",
         f"{_ENS_TEST}[ENS0-present]",
         f"{_PN_TEST}[VN2C-nested-portion-untouched]",
         f"{_PC_TEST}[PR0-init-kept]",
         f"{_PC_TEST}[PS0-scanned-portion-kept]",
         f"{_CF_TEST}[CV0F-file-present]",
         f"{_IC_TEST}[IC0-package-present]",
-        f"{_IC_TEST}[IP1-restored-path-entry]",
-        f"{_FL_TEST}[link-in-removed-output-FLC]",
         f"{_FL_TEST}[kept-FL]",
-        f"{_CV_TEST}[CV1-restored-order-B]",
         f"{_CV_TEST}[CV1C-present-order-A-explain-inside-the-run]",
     }
 )
@@ -2898,11 +2958,13 @@ def test_body_import_parts_cover_every_prediction() -> None:
     part (``_PARTS``) of the predictions of its runs; between them the parts hold every
     prediction of every run of the module, so every family of ``_COMMANDS`` and every kind of
     prediction; an ENS row's part holds, for each run it names, every prediction of the row's
-    order; each part of ``_DRY_RUN_SEEN`` holds a dry run. ``_SEEDED_ONLY`` names cases of this
-    module's tests and no case of ``_DRY_RUN_SEEN``, and the other cases of each test hold
-    between them each value each of its cases takes of its parameters (``_helper_values``). A
-    set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid, including the locked and held
-    editable start-restore products and the cases of ``_SEEDED_ONLY`` kept only in that grid."""
+    order; each part of ``_DRY_RUN_SEEN`` holds a dry run. ``_SEEDED_ONLY``, ``_REGRESSIONS``
+    and ``_CONTROLS`` name cases of this module's tests; no regression row is a control or a case
+    of ``_SEEDED_ONLY``; and each value a case of ``_SEEDED_ONLY`` takes of its test's parameters
+    (``_helper_values``) is another case's of the normal test job; for a case that is no control,
+    another case's that is no control either. A set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the
+    full grid, including the locked and held editable start-restore products and the cases of
+    ``_SEEDED_ONLY`` kept only in that grid."""
     outside = helpers.seeded_range_outside(_FULL)
     compared = (
         (
@@ -3006,20 +3068,27 @@ def test_body_import_parts_cover_every_prediction() -> None:
     )
 
     assert set(_PARTS) == set(every) - _SEEDED_ONLY
-    assert (
-        sorted(_SEEDED_ONLY - {f"{test}[{param.id}]" for test, params in rows for param in params})
-        == []
-    )
-    assert _SEEDED_ONLY.isdisjoint(_DRY_RUN_SEEN)
+    cases = {f"{test}[{param.id}]" for test, params in rows for param in params}
+    assert sorted((_SEEDED_ONLY | _REGRESSIONS | _CONTROLS) - cases) == []
+    assert sorted(_SEEDED_ONLY & _REGRESSIONS) == []
+    assert sorted(_REGRESSIONS & _CONTROLS) == []
+    # A control's run leaves what its case reads as it stands, so a value only controls hold in the
+    # normal test job is never tested beside the write that changes what a case reads
+    uncovered = list[tuple[str, str]]()
     for test, params in rows:
-        held = {value for param in params for value in _helper_values(param)}
-        normal = {
-            value
-            for param in params
-            if f"{test}[{param.id}]" not in _SEEDED_ONLY
-            for value in _helper_values(param)
-        }
-        assert sorted(held - normal) == [], test
+        normal = [param for param in params if f"{test}[{param.id}]" not in _SEEDED_ONLY]
+        for param in params:
+            case = f"{test}[{param.id}]"
+            if case not in _SEEDED_ONLY:
+                continue
+            held = {
+                value
+                for other in normal
+                if case in _CONTROLS or f"{test}[{other.id}]" not in _CONTROLS
+                for value in _helper_values(other)
+            }
+            uncovered += [(case, value) for value in sorted(_helper_values(param) - held)]
+    assert uncovered == []
     seeded_test = (
         test_an_editable_start_restore_keeps_the_locked_and_held_lookup_combinations.__name__
     )
@@ -3050,7 +3119,7 @@ _BODY_IMPORT_SETTLED = (
 
 
 def test_a_settle_after_a_note_that_changed_nothing_takes_a_body_imports_lookup_by_its_facts(
-    settled_around_a_note: Callable[[str], None], fact_check: fingerprint.FactCheck
+    settled_around_a_note: Callable[[str], None], fact_check: conftest.FactCheck
 ) -> None:
     """A stage imports a library module in its body, read by name, so its check asks where a
     worker imports it. A run's settle on the disk after a note that changed nothing takes that

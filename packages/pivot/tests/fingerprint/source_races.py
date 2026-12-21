@@ -636,7 +636,7 @@ class Fingerprinted(NamedTuple):
 
 
 def fingerprint_stage(stage: Callable[[], object]) -> Fingerprinted:
-    with fingerprint.stage_fingerprint_scope("reload/stage") as scope:
+    with fingerprint.stage_fingerprint_scope("reload/stage", None) as scope:
         manifest = fingerprint.get_stage_fingerprint(stage)
     return Fingerprinted(manifest, scope)
 

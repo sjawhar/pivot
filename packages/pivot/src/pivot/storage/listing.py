@@ -447,21 +447,26 @@ _DIRECTORY_IN_THE_WAY = (
 
 
 def _unreadable_reason(
-    path: pathlib.Path, error: OSError, *, removal: OSError | None = None
+    path: pathlib.Path,
+    error: OSError,
+    view: state_dir_mod.View,
+    *,
+    removal: OSError | None = None,
 ) -> str:
     """The message for the entry at ``path``, a listing path or a cache object, whose read
     raised ``error``. A directory there is named as one, and a symlink to a directory as a link,
-    with its target as ``os.readlink`` gives it; any other entry by the operating system's
-    reason (``strerror``, else the error's words). An entry ``os.readlink`` refuses, a directory
-    or a link changed since the read, is named as a directory. ``removal`` is the error that
-    ``rmdir`` of the entry raised (``write``): its reason follows a directory's text, never a
-    link's, since ``rmdir`` of a link fails whatever it points to. Each path, target and reason
-    prints escaped (``display.escape_control``), so the message stays on one line."""
+    with its target as ``view`` reads it (``View.readlink``: the run's writes before the read
+    leave it); any other entry by the operating system's reason (``strerror``, else the error's
+    words). An entry the readlink refuses, a directory or a link changed since the read, is named
+    as a directory. ``removal`` is the error that ``rmdir`` of the entry raised (``write``): its
+    reason follows a directory's text, never a link's, since ``rmdir`` of a link fails whatever
+    it points to. Each path, target and reason prints escaped (``display.escape_control``), so
+    the message stays on one line."""
     shown = display.escape_control(str(path))
     if not isinstance(error, IsADirectoryError):
         return f"{shown}: cannot be read ({display.escape_control(error.strerror or str(error))})"
     with contextlib.suppress(OSError):
-        target = display.escape_control(os.readlink(path))
+        target = display.escape_control(view.readlink(path))
         return (
             f"{shown}: a symlink to the directory {target}, where pivot keeps a listing file; "
             + "move the link aside before anything else"
@@ -544,7 +549,9 @@ def _read_cached(
         # Removed since it was found
         return None
     except OSError as e:
-        raise exceptions.ListingUnavailableError(_unreadable_reason(cached, e)) from e
+        raise exceptions.ListingUnavailableError(
+            _unreadable_reason(cached, e, workspace.DISK)
+        ) from e
     return _check_cached(data, record, cached, recorded_by=recorded_by)
 
 
@@ -587,7 +594,7 @@ def _resolve(
     object only: a downloaded object sits at its own hash, so it could differ from them only by
     an XXH64 collision.
 
-    ``dangling_target`` is the target ``os.readlink`` gave for a symlink at ``source`` whose
+    ``dangling_target`` is the target the view's readlink gave for a symlink at ``source`` whose
     target does not exist, or does not once the run's writes before the read ran
     (``_read_located``). Such a link gives no bytes, as when no file is there: it is never a
     ``problem``, so under every ``on_stale`` the cache's object is taken in its place with no
@@ -693,9 +700,9 @@ def _read_located(
             # to name. One removed, or replaced by a file, since the read leaves the plain message
             if view.lexists(committed):
                 with contextlib.suppress(OSError):
-                    dangling_target = os.readlink(committed)
+                    dangling_target = view.readlink(committed)
         except OSError as e:
-            problem = exceptions.CorruptListingError(_unreadable_reason(committed, e))
+            problem = exceptions.CorruptListingError(_unreadable_reason(committed, e, view))
     return _resolve(
         found,
         committed,
@@ -748,9 +755,9 @@ def read_bytes_if_matching(
     try:
         found = workspace.read_bytes(view, committed, None)
     except OSError as e:
-        # The reason for a directory costs an os.readlink, which only debug output needs
+        # The reason for a directory costs a readlink, which only debug output needs
         if logger.isEnabledFor(logging.DEBUG):
-            logger.debug("%s; passed over", _unreadable_reason(committed, e))
+            logger.debug("%s; passed over", _unreadable_reason(committed, e, view))
         return None
     if digest(found) != record["hash"]:
         logger.debug("%s: does not hash to directory %s; passed over", committed, record["hash"])
@@ -876,7 +883,7 @@ def write(path: pathlib.Path, data: bytes) -> None:
             path.rmdir()
         except OSError as removal:
             raise exceptions.CorruptListingError(
-                _unreadable_reason(path, e, removal=removal)
+                _unreadable_reason(path, e, workspace.DISK, removal=removal)
             ) from removal
     except OSError:
         pass

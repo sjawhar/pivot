@@ -1414,6 +1414,24 @@ def test_find_orphaned_locks_nonexistent_dir(tmp_path: Path) -> None:
     assert lock.find_orphaned_locks(tmp_path / "nope", {"train"}, workspace.DISK) == []
 
 
+@pytest.mark.parametrize(
+    "view",
+    [
+        pytest.param(workspace.DISK, id="the-run"),
+        pytest.param(workspace.Foreseen.empty(), id="a-prediction"),
+    ],
+)
+def test_a_stages_dir_path_holding_a_nul_byte_holds_no_lock_files(
+    tmp_path: Path, view: state_dir_mod.View
+) -> None:
+    """A configured stages directory whose path holds a NUL byte, which no directory's path can,
+    cannot be listed: it holds no lock file and no orphaned file, as a missing one holds none."""
+    stages_dir = tmp_path / "sta\0ges"
+
+    assert lock.stage_lock_files(stages_dir, view) == {}
+    assert lock.find_orphaned_locks(stages_dir, {"train"}, view) == []
+
+
 def test_find_orphaned_locks_all_registered(tmp_path: Path) -> None:
     stages_dir = tmp_path / "stages"
     stages_dir.mkdir()

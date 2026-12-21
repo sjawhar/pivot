@@ -1,9 +1,10 @@
 """The import lookup of Pivot's predictions: what a new worker's imports find once the run's earlier
 writes ran (`Overlay`), read through a `Backend`: in the parent, a prediction's view of those
 writes (`view_finder.ViewBackend`); in a child, the records the parent gives it of each path they
-change (`restored_records.RecordsBackend`), each module they leave running from its restored
-object (`spec`, `Loader`). Pivot's hidden-dependency probe (`executor.admission`) and the
-interpreter that confirms a worker's imports (`import_origin.report_worker_origins`) both run it.
+change (`restored_records.RecordsBackend`). In a child each finder keeps its own spec and loader,
+and every file loader reads a file the writes change as they leave it (`Overlay.install`).
+Pivot's hidden-dependency probe (`executor.admission`) and the interpreter that confirms a
+worker's imports (`import_origin.report_worker_origins`) both run it.
 
 A child loads this module from its file, or runs its source, before it imports filesystem
 modules, so the module imports only the built-in `errno` and the already-held `sys`: the load
@@ -13,7 +14,8 @@ reader (`restored_archive`), loaded the same way, it is given."""
 import errno
 import sys
 
-# Read as a static condition by the type checkers; this module imports nothing at run time.
+# Read as a static condition by the type checkers; at run time this module imports only `errno`
+# and `sys`.
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     import importlib.abc
@@ -25,16 +27,29 @@ if TYPE_CHECKING:
     from pivot import path_walk, restored_archive
 
     type Loaders = tuple[tuple[str, Callable[[str, str], importlib.abc.Loader]], ...]
-    type Resolve = Callable[
-        [
-            str,
-            bool,
-            Callable[[str], tuple[int | None, bool, bool]],
-            Callable[[str], str],
-            Callable[[str], tuple[bool, bool]],
-        ],
-        path_walk.PathResolution,
-    ]
+
+    class Walk(Protocol):
+        """The realpath walk with the path helpers and file type bits it shares (`path_walk`)."""
+
+        @property
+        def S_IFMT(self) -> int: ...  # noqa: N802 - `stat`'s names
+        @property
+        def S_IFDIR(self) -> int: ...  # noqa: N802
+        @property
+        def S_IFREG(self) -> int: ...  # noqa: N802
+        @property
+        def S_IFLNK(self) -> int: ...  # noqa: N802
+        def resolve_path(
+            self,
+            path: str,
+            whole: bool,
+            entry: Callable[[str], tuple[int | None, bool, bool]],
+            link: Callable[[str], str],
+            searchable: Callable[[str], tuple[bool, bool]],
+            walked: Callable[[str], None] | None = None,
+        ) -> path_walk.PathResolution: ...
+        def parent(self, path: str) -> str: ...
+        def join(self, directory: str, name: str) -> str: ...
 
     class Backend(Protocol):
         """The component facts and bytes the lookup reads: each path's entry as `lstat` gives
@@ -72,17 +87,8 @@ _bootstrap = sys.modules["_frozen_importlib"]
 _external = sys.modules["_frozen_importlib_external"]
 _imp = sys.modules["_imp"]
 _zipimport = sys.modules["zipimport"]
-_INIT_FILES = frozenset(
-    "__init__" + suffix
-    for suffix in (
-        *_external.SOURCE_SUFFIXES,
-        *_external.BYTECODE_SUFFIXES,
-        *_external.EXTENSION_SUFFIXES,
-    )
-)
 # The code every hook `FileFinder.path_hook` makes runs, whatever its loader table.
 _PATH_HOOK_CODE = _external.FileFinder.path_hook().__code__
-_GET_DATA = _external.FileLoader.get_data.__code__
 # The loaders' reads of a module's own source and bytecode, which `get_data` serves an import.
 _IMPORT_LOADS = (
     _external.SourceLoader.get_code.__code__,
@@ -91,9 +97,6 @@ _IMPORT_LOADS = (
 # The standard library's own pkgutil; a program's module of that name shadows it for the run too.
 _STDLIB: object = vars(sys).get("_stdlib_dir")
 _STDLIB_PKGUTIL = _external._path_join(_STDLIB, "pkgutil.py") if isinstance(_STDLIB, str) else None
-_S_IFMT = 0o170000
-_S_IFDIR = 0o040000
-_S_IFREG = 0o100000
 
 
 def editable_mapping(finder: object) -> dict[str, str] | None:
@@ -140,23 +143,16 @@ def filesystem_loaders(finder: object) -> "Loaders | None":
     return None if held is None else tuple(held)
 
 
-def _is_zipimporter(finder: object) -> bool:
+def is_zipimporter(finder: object) -> bool:
     """Whether `finder` looks a module up as zipimport's own finder does."""
     return getattr(type(finder), "find_spec", None) is _zipimport.zipimporter.find_spec
 
 
-def _parent(path: str) -> str:
-    """The directory of the absolute path `path`; `/` for `/` itself."""
-    return path[: path.rfind("/")] or "/"
-
-
-def _join(directory: str, name: str) -> str:
-    return directory + name if directory.endswith("/") else directory + "/" + name
-
-
-def _absolute(path: str) -> str:
-    """`path` against the working directory, as an import names a relative search path entry."""
-    return path if path.startswith("/") else _join(_external._os.getcwd(), path)
+def read_answer(data: bytes) -> "tuple[str, str]":
+    """The answer a child reports for `data`, bytes a read of the disk gave it: their hash, by
+    the hash every interpreter holds from its start (`_imp.source_hash`), which the parent checks
+    against the bytes it reads there again, so the report carries no file's bytes."""
+    return "read", _imp.source_hash(_external._RAW_MAGIC_NUMBER, data).hex()
 
 
 def _with_suffix(path: str, suffix: str) -> str:
@@ -178,13 +174,6 @@ def _table(files: "Mapping[str, Sequence[object]]") -> "tuple[tuple[str, tuple[o
     return tuple(sorted((name, tuple(entry)[1:]) for name, entry in files.items()))
 
 
-def _member_key(archive: str, toc_entry: "Sequence[object]") -> str:
-    """The key of zipimport's read of a member at table entry `toc_entry` of `archive`: the
-    archive's absolute path, then the entry's numbers, without the path it joins to the
-    archive's name."""
-    return ":".join((_absolute(str(archive)), *(str(number) for number in toc_entry[1:])))
-
-
 class _Asked:
     """The answers of the facts of one kind an ask records (`Overlay.fact`)."""
 
@@ -199,17 +188,17 @@ class _Asked:
 
 class Overlay:
     """The one filesystem and editable lookup path of a parent's view and both children. The
-    backend supplies component facts and bytes, `resolve` walks a path as `os.path.realpath`
-    does (`path_walk.resolve_path`), `archive` reads zip archives as zipimport does
-    (`restored_archive`); `observe` receives each fact the lookup reads. `importer` gives the
-    finder of a search path entry; the interpreter's own (`PathFinder._path_importer_cache`)
-    where none is given, as a child's imports ask it. `asked` is told each finder, path hook and
-    loader the lookup asks or makes as it is, whose reads it does not record (`_as_it_is`)."""
+    backend supplies component facts and bytes, `walk` walks a path as `os.path.realpath` does
+    (`path_walk`), `archive` reads zip archives as zipimport does (`restored_archive`); `observe`
+    receives each fact the lookup reads. `importer` gives the finder of a search path entry; the
+    interpreter's own (`PathFinder._path_importer_cache`) where none is given, as a child's
+    imports ask it. `asked` is told each finder, path hook and loader the lookup asks or makes
+    as it is, whose reads it does not record (`_as_it_is`)."""
 
     def __init__(
         self,
         backend: "Backend",
-        resolve: "Resolve",
+        walk: "Walk",
         archive: "Archives",
         *,
         observe: "Callable[[str, str, object], None] | None" = None,
@@ -218,7 +207,7 @@ class Overlay:
     ) -> None:
         self.backend: Backend = backend
         self.observe: Callable[[str, str, object], None] | None = observe
-        self._resolve: Resolve = resolve
+        self._walk: Walk = walk
         self._archives: Archives = archive
         self._importer: Callable[[str], Any] = (
             _external.PathFinder._path_importer_cache if importer is None else importer
@@ -243,6 +232,17 @@ class Overlay:
         hook or a loader) as it is, searching `search`, outside the facts it records."""
         if self._asked is not None:
             self._asked(consult, held, name, search)
+
+    def _absolute(self, path: str) -> str:
+        """`path` against the working directory, as an import names a relative search path
+        entry."""
+        return path if path.startswith("/") else self._walk.join(_external._os.getcwd(), path)
+
+    def _member_key(self, archive: str, toc_entry: "Sequence[object]") -> str:
+        """The key of zipimport's read of a member at table entry `toc_entry` of `archive`: the
+        archive's absolute path, then the entry's numbers, without the path it joins to the
+        archive's name."""
+        return ":".join((self._absolute(str(archive)), *(str(number) for number in toc_entry[1:])))
 
     def _read(self, op: str, path: str, read: "Callable[[str], Any]") -> "Any":
         try:
@@ -280,7 +280,7 @@ class Overlay:
         before it records one is the answer."""
         asked = _Asked(op)
         again = Overlay(
-            self.backend, self._resolve, self._archives, observe=asked, importer=self._importer
+            self.backend, self._walk, self._archives, observe=asked, importer=self._importer
         )
         try:
             again._ask(op, key)
@@ -309,7 +309,7 @@ class Overlay:
                 raise ValueError("not an import fact: " + op)
 
     def resolution(self, path: str, whole: bool = False) -> "path_walk.PathResolution":
-        return self._resolve(path, whole, self._entry, self._link, self._searchable)
+        return self._walk.resolve_path(path, whole, self._entry, self._link, self._searchable)
 
     def realpath(self, path: str) -> str:
         return self.resolution(path, True).path
@@ -325,13 +325,13 @@ class Overlay:
 
     def is_file(self, path: str) -> bool:
         try:
-            return self._status(path)[0] & _S_IFMT == _S_IFREG
+            return self._status(path)[0] & self._walk.S_IFMT == self._walk.S_IFREG
         except (OSError, ValueError):
             return False
 
     def is_dir(self, path: str) -> bool:
         try:
-            return self._status(path)[0] & _S_IFMT == _S_IFDIR
+            return self._status(path)[0] & self._walk.S_IFMT == self._walk.S_IFDIR
         except (OSError, ValueError):
             return False
 
@@ -366,30 +366,30 @@ class Overlay:
 
     def listdir(self, path: str) -> list[str]:
         mode, reached = self._status(path)
-        if mode & _S_IFMT != _S_IFDIR:
+        if mode & self._walk.S_IFMT != self._walk.S_IFDIR:
             raise NotADirectoryError(errno.ENOTDIR, "Not a directory", path)
         return self._read("listing", reached, self.backend.listdir)
 
     def located(
         self, name: str, file: str, loader: "Any", package: str | None
-    ) -> "importlib.machinery.ModuleSpec | None":
+    ) -> "importlib.machinery.ModuleSpec":
+        """The spec `FileFinder` gives module `name` it finds at `file` with the loader class
+        `loader` of its table (`package`: the directory of the package whose `__init__` it is).
+        Where the run's earlier writes restore that file, the restored object's digest is the
+        answer of its bytes, which a child's loader reads as those writes leave them
+        (`install`)."""
         _mode, reached = self._status(file)
-        if self._digest(reached) is None:
-            self._as_it_is("loader", loader, name)
-            found = _external.spec_from_file_location(
-                name,
-                file,
-                loader=loader(name, file),
-                submodule_search_locations=None if package is None else [package],
-            )
-        else:
-            found = spec(name, file, self.backend, reached)
-        if found is not None and package is not None:
-            found.submodule_search_locations = [package]
-        return found
+        self._digest(reached)
+        self._as_it_is("loader", loader, name)
+        return _external.spec_from_file_location(
+            name,
+            file,
+            loader=loader(name, file),
+            submodule_search_locations=None if package is None else [package],
+        )
 
     def _archive(self, entry: str, name: str) -> "importlib.machinery.ModuleSpec | None":
-        candidate = _absolute(entry)
+        candidate = self._absolute(entry)
         inside: list[str] = []
         while True:
             if self.is_file(candidate):
@@ -398,7 +398,7 @@ class Overlay:
                 except OSError:
                     return None
                 return self._archives.spec(data, candidate, "/".join(reversed(inside)), name)
-            parent = _parent(candidate)
+            parent = self._walk.parent(candidate)
             if parent == candidate:
                 return None
             inside.append(candidate.rpartition("/")[2])
@@ -437,11 +437,11 @@ class Overlay:
         disk (`finder` None), the finder the run's new worker makes (`_hooked_spec`)."""
         if finder is None:
             return self._hooked_spec(entry, name, target)
-        if _is_zipimporter(finder):
+        if is_zipimporter(finder):
             # Whether the writes touch the archive, and the members `find_spec` reads, are no fact
             # this lookup records.
             self._as_it_is("zipimporter", finder, name)
-            archive = _absolute(finder.archive)
+            archive = self._absolute(finder.archive)
             found = self.resolution(archive)
             if not found.reached or found.touched or self.backend.digest(found.path) is not None:
                 return self._hooked_spec(entry, name, target)
@@ -468,7 +468,7 @@ class Overlay:
         leave it, answers: zipimport's for a file at or above it, read through the backend;
         else the first hook in `sys.path_hooks` that takes it, `FileFinder.path_hook`'s with its
         own loader table through the backend, any other asked as it is."""
-        directory = _absolute(entry)
+        directory = self._absolute(entry)
         if not self.is_dir(directory):
             return self._archive(entry, name)
         for hook in tuple(sys.path_hooks):
@@ -482,7 +482,7 @@ class Overlay:
                 finder: Any = hook(entry)
             except ImportError:
                 continue
-            if _is_zipimporter(finder) or filesystem_loaders(finder) is None:
+            if is_zipimporter(finder) or filesystem_loaders(finder) is None:
                 self._as_it_is("path entry finder", finder, name)
                 return finder.find_spec(name, target)
             return self.entry_spec(entry, name, finder, target)
@@ -492,15 +492,16 @@ class Overlay:
         self, directory: str, name: str, loaders: "Loaders"
     ) -> "importlib.machinery.ModuleSpec | None":
         """`FileFinder.find_spec` of `name` in `directory`, with its loader table `loaders`."""
+        join = self._walk.join
         try:
             names = set(self.listdir(directory))
         except (FileNotFoundError, PermissionError, NotADirectoryError):
             names = set[str]()
         tail = name.rpartition(".")[2]
-        base = _join(directory, tail)
+        base = join(directory, tail)
         if tail in names:
             for suffix, loader in loaders:
-                init = _join(base, "__init__" + suffix)
+                init = join(base, "__init__" + suffix)
                 if self.is_file(init):
                     return self.located(name, init, loader, base)
         for suffix, loader in loaders:
@@ -537,7 +538,7 @@ class Overlay:
 
     def editable_paths(self, candidate: str) -> "tuple[str, ...]":
         return (
-            _join(candidate, "__init__.py"),
+            self._walk.join(candidate, "__init__.py"),
             *(
                 _with_suffix(candidate, suffix)
                 for suffix in (
@@ -551,13 +552,18 @@ class Overlay:
     def editable_spec(
         self, mapping: "Mapping[str, str]", fullname: str
     ) -> "importlib.machinery.ModuleSpec | None":
+        """What setuptools' editable finder of table `mapping` answers for `fullname`: the first
+        of its candidate files that stands, with the loader `spec_from_file_location` gives it,
+        as that finder makes it; a submodule of a mapped package searched in its directory."""
         if fullname in mapping:
-            for file in self.editable_paths(mapping[fullname]):
+            candidate = mapping[fullname]
+            if not candidate.startswith("/"):
+                # Taken against the working directory, which no fact of the lookup records.
+                self._as_it_is("editable table", candidate, fullname)
+            for file in self.editable_paths(candidate):
                 if self.exists(file):
-                    _mode, reached = self._status(file)
-                    if self._digest(reached) is None:
-                        return _external.spec_from_file_location(fullname, file)
-                    return spec(fullname, file, self.backend, reached)
+                    self._digest(self._status(file)[1])
+                    return _external.spec_from_file_location(fullname, file)
             return None
         parent = fullname.rpartition(".")[0]
         return self.path_spec(fullname, [mapping[parent]]) if parent in mapping else None
@@ -612,20 +618,130 @@ class Overlay:
                     extended.append(line)
         return extended
 
+    def _changed(self, path: object) -> bool:
+        """Whether the run's earlier writes decide an entry on the way to the file `path` (a
+        restore, a removal, a link a restore makes), which a loader then reads through the
+        backend. Asked of every file a loader reads, so it records no fact: the lookup that found
+        the file records its own."""
+        if not self.backend:
+            return False
+        try:
+            text = _external._os.fspath(path)
+        except TypeError:
+            return False
+        if not isinstance(text, str):
+            return False
+        backend = self.backend
+        try:
+            found = self._walk.resolve_path(
+                text, False, backend.entry, backend.link, backend.searchable
+            )
+        except ValueError:
+            return False
+        return found.touched
+
+    def _data(
+        self, held: "Callable[..., bytes]", loader: object, path: object, caller: object
+    ) -> bytes:
+        """`FileLoader.get_data` (`held`) of `loader`, for every file loader of a child: a file
+        the run's earlier writes change, as they leave it (`_changed`), read through the backend
+        with its facts recorded; any other as the disk stands, its bytes recorded where an
+        import's own load of a module's source or bytecode (`caller`) reads them. A read a
+        module's code makes through it (`pkgutil.get_data`) of a file the writes leave alone is
+        that code's, like every other file read of it, and no import fact."""
+        if self._changed(path):
+            return self.read_bytes(_external._os.fspath(path))
+        if self.observe is None or caller not in _IMPORT_LOADS or not isinstance(path, str):
+            return held(loader, path)
+        key = self._absolute(path)
+        try:
+            data = held(loader, path)
+        except OSError as error:
+            self._seen("bytes", key, _error(error))
+            raise
+        self._seen("bytes", key, data)
+        return data
+
+    def _extension(self, spec: "importlib.machinery.ModuleSpec") -> "types.ModuleType":
+        """The extension module `spec` names at a file the run's earlier writes change, created
+        as the run creates it once they ran: from the private copy of the object a restore leaves
+        there (`Backend.extension`), or, where they leave a link to a file that stands, from that
+        file; its module's file is `spec.origin` all the same."""
+        origin = str(spec.origin)
+        _mode, reached = self._status(origin)
+        if self._digest(reached) is None:
+            location, private = reached, False
+        else:
+            location, private = self.backend.extension(reached), True
+            if location is None:
+                raise ImportError(
+                    "Pivot could not read " + origin + " as the run's writes leave it",
+                    name=spec.name,
+                )
+        made = _bootstrap.ModuleSpec(spec.name, spec.loader, origin=location)
+        try:
+            module = _imp.create_dynamic(made)
+        except ImportError as error:
+            if not private or not _extension_location_error(error):
+                raise
+            limit = (
+                PLATFORM_LIMIT_PREFIX
+                + " this platform forbids executing a restored extension module from its "
+                + "anonymous memory file or private temporary copy; the run loads it from the "
+                + "workspace instead."
+            )
+            if not PLATFORM_LIMITS:
+                sys.stderr.write(limit + "\n")
+            PLATFORM_LIMITS.append(limit)
+            raise
+        # A single-phase extension's creation names the copy as its file, which an import keeps.
+        module.__file__ = origin
+        module.__spec__ = spec
+        return module
+
     def install(
         self,
         path_finder: "Any",
         tool: int | None = None,
         started: "Callable[..., None] | None" = None,
     ) -> None:
+        """Make this interpreter's imports read through the overlay: `path_finder` asks each
+        search path entry's finder through it (`entry_spec`), setuptools' editable finders look
+        their tables up through it (`editable_spec`), and every file loader reads a file the run's
+        earlier writes change as they leave it (`_data`), takes no cached bytecode of it, and
+        creates an extension module there from the object they leave (`_extension`); each finder
+        keeps its own spec and loader. Undone by `close`."""
         overlay = self
         importer = self._importer
+        file_loader: Any = _external.FileLoader
+        source_loader: Any = _external.SourceFileLoader
+        extension_loader: Any = _external.ExtensionFileLoader
+        get_data: Callable[[object, object], bytes] = file_loader.__dict__["get_data"]
+        path_stats: Callable[[object, object], object] = source_loader.__dict__["path_stats"]
+        create_module: Callable[[object, object], object] = extension_loader.__dict__[
+            "create_module"
+        ]
 
         def entry_finder(entry: str) -> object:
             finder = importer(entry)
-            if finder is None or _is_zipimporter(finder) or filesystem_loaders(finder) is not None:
+            if finder is None or is_zipimporter(finder) or filesystem_loaders(finder) is not None:
                 return _EntryFinder(overlay, entry, finder)
             return finder
+
+        def read_data(loader: object, path: object) -> bytes:
+            return overlay._data(get_data, loader, path, sys._getframe(1).f_code)  # pyright: ignore[reportPrivateUsage] - the caller's code decides what the read is
+
+        def stats(loader: object, path: object) -> object:
+            if overlay._changed(path):
+                raise OSError(
+                    errno.ESTALE, "the run's writes change this file: no bytecode is cached", path
+                )
+            return path_stats(loader, path)
+
+        def created(loader: object, spec: "importlib.machinery.ModuleSpec") -> object:
+            if overlay._changed(spec.origin):
+                return overlay._extension(spec)
+            return create_module(loader, spec)
 
         try:
             self._patches.append(
@@ -637,6 +753,15 @@ class Overlay:
                 if mapping is not None:
                     self._patches.append((finder, "find_spec", vars(finder)["find_spec"]))
                     finder.find_spec = staticmethod(_EditableFind(self, mapping))
+            patched: tuple[tuple[Any, str, object], ...] = (
+                (file_loader, "get_data", read_data),
+                (source_loader, "path_stats", stats),
+                (extension_loader, "create_module", created),
+            )
+            for owner, name, replacement in patched:
+                held: object = owner.__dict__[name]
+                self._patches.append((owner, name, held))
+                setattr(owner, name, replacement)
             self._install_observer(tool, started)
         except BaseException:
             # This module imports only `sys` and `errno` (see its docstring), so no contextlib.
@@ -710,11 +835,7 @@ class Overlay:
         if self.observe is not None:
             monitoring.register_callback(tool, monitoring.events.PY_UNWIND, self._unwound)
             monitoring.set_events(tool, monitoring.get_events(tool) | monitoring.events.PY_UNWIND)
-            for code in (
-                _GET_DATA,
-                _zipimport.zipimporter._get_files.__code__,
-                _zipimport._get_data.__code__,
-            ):
+            for code in (_zipimport.zipimporter._get_files.__code__, _zipimport._get_data.__code__):
                 self._add_local(code, monitoring.events.PY_RETURN)
 
     def _dispatch(self, code: "Any", offset: int, *value: object) -> None:
@@ -725,29 +846,18 @@ class Overlay:
             self._started(code, offset, frame)
 
     def _returned(self, code: "Any", frame: "Any", value: object) -> None:
-        if code is _GET_DATA:
-            self._loaded(frame, value)
-        elif code is _zipimport.zipimporter._get_files.__code__:
+        if code is _zipimport.zipimporter._get_files.__code__:
             files: Any = value
             self._seen(
-                "archive-directory", _absolute(frame.f_locals["self"].archive), _table(files)
+                "archive-directory", self._absolute(frame.f_locals["self"].archive), _table(files)
             )
         elif code is _zipimport._get_data.__code__:
             locals_ = frame.f_locals
             self._seen(
-                "archive-member", _member_key(locals_["archive"], locals_["toc_entry"]), value
+                "archive-member", self._member_key(locals_["archive"], locals_["toc_entry"]), value
             )
         elif frame.f_locals.get("name") == "pkgutil":
             self._patch_pkgutil()
-
-    def _loaded(self, frame: "Any", answer: object) -> None:
-        """Record what `FileLoader.get_data` gave an import's own load of a module's source or
-        bytecode; a read a module's code makes through it (`pkgutil.get_data`) reads its file as
-        the disk stands, as every file read of that code does, and is no import fact."""
-        path = frame.f_locals.get("path")
-        caller = frame.f_back
-        if isinstance(path, str) and caller is not None and caller.f_code in _IMPORT_LOADS:
-            self._seen("bytes", _absolute(path), answer)
 
     def _unwound(self, code: "Any", _offset: int, error: BaseException) -> None:
         frame = sys._getframe(1)  # pyright: ignore[reportPrivateUsage] - monitoring callback's executing frame
@@ -755,15 +865,15 @@ class Overlay:
             locals_ = frame.f_locals
             self._seen(
                 "archive-member",
-                _member_key(locals_["archive"], locals_["toc_entry"]),
+                self._member_key(locals_["archive"], locals_["toc_entry"]),
                 _error(error),
             )
         elif code is _zipimport.zipimporter._get_files.__code__:
             self._seen(
-                "archive-directory", _absolute(frame.f_locals["self"].archive), _error(error)
+                "archive-directory",
+                self._absolute(frame.f_locals["self"].archive),
+                _error(error),
             )
-        elif code is _GET_DATA and isinstance(error, OSError):
-            self._loaded(frame, _error(error))
 
     def close(self) -> None:
         tool, self._tool = self._tool, None
@@ -823,17 +933,6 @@ class _EditableFind:
         return self.overlay.editable_spec(self.mapping, fullname)
 
 
-def spec(name: str, origin: str, backend: "Backend", path: str) -> "importlib.machinery.ModuleSpec":
-    """The spec of a file a restore leaves at `origin` (reached at `path`), run from its object
-    (`Loader`); an initializer searches its directory."""
-    found = _bootstrap.ModuleSpec(name, Loader(name, origin, backend, path), origin=origin)
-    found.has_location = True
-    directory, tail = _external._path_split(origin)
-    if tail in _INIT_FILES:
-        found.submodule_search_locations = [directory]
-    return found
-
-
 def named_limit(envelope: "Mapping[str, object] | None", stderr: bytes) -> str | None:
     """The platform limit a child met: the first its report `envelope` names
     (`PLATFORM_LIMITS`), else the first line of its `stderr` that names one, else None."""
@@ -855,81 +954,3 @@ def _extension_location_error(error: ImportError) -> bool:
         phrase in message
         for phrase in ("failed to map segment", "Operation not permitted", "Permission denied")
     )
-
-
-class Loader:
-    """Runs module `name` from the object a restore of the run's earlier writes leaves at its
-    file `origin`, read through `backend` at `path` (`origin` reached), under `origin` as the
-    run's import names it: a source file's bytes compiled, or a bytecode file's header checked
-    and its code unmarshalled as Python's sourceless loader does both; an extension module
-    created from its private copy, its module's file being `origin` all the same. A file whose
-    bytes cannot be read fails the load. It writes no bytecode."""
-
-    name: str
-    origin: str
-    backend: "Backend"
-    path: str
-    copy: str | None
-
-    def __init__(self, name: str, origin: str, backend: "Backend", path: str) -> None:
-        self.name = name
-        self.origin = origin
-        self.backend = backend
-        self.path = path
-        self.copy = backend.extension(path)
-
-    def _data(self) -> bytes:
-        try:
-            return self.backend.read_bytes(self.path)
-        except OSError as error:
-            raise ImportError(
-                "Pivot could not read " + self.origin + " as the run's writes leave it",
-                name=self.name,
-            ) from error
-
-    def get_source(self, fullname: str) -> str | None:
-        """The restored source for import-time inspection, decoded as Python's source loader."""
-        if fullname != self.name:
-            raise ImportError("loader for " + self.name + " cannot handle " + fullname)
-        if not self.origin.endswith(tuple(_external.SOURCE_SUFFIXES)):
-            return None
-        return _external.decode_source(self._data())
-
-    def create_module(self, spec: "importlib.machinery.ModuleSpec") -> "types.ModuleType | None":
-        if self.copy is None:
-            return None
-        copy = _bootstrap.ModuleSpec(spec.name, self, origin=self.copy)
-        try:
-            module = _imp.create_dynamic(copy)
-        except ImportError as error:
-            if not _extension_location_error(error):
-                raise
-            limit = (
-                PLATFORM_LIMIT_PREFIX
-                + " this platform forbids executing a restored extension module from its "
-                + "anonymous memory file or private temporary copy; the run loads it from the "
-                + "workspace instead."
-            )
-            if not PLATFORM_LIMITS:
-                sys.stderr.write(limit + "\n")
-            PLATFORM_LIMITS.append(limit)
-            raise
-        # A single-phase extension's creation names the copy as its file, which an import keeps.
-        module.__file__ = self.origin
-        module.__spec__ = spec
-        return module
-
-    def exec_module(self, module: "types.ModuleType") -> None:
-        if self.copy is not None:
-            _imp.exec_dynamic(module)
-            return
-        data = self._data()
-        if self.origin.endswith(tuple(_external.BYTECODE_SUFFIXES)):
-            details = {"name": self.name, "path": self.origin}
-            _external._classify_pyc(data, self.name, details)
-            code = _external._compile_bytecode(
-                memoryview(data)[16:], name=self.name, bytecode_path=self.origin
-            )
-        else:
-            code = compile(data, self.origin, "exec", dont_inherit=True)
-        exec(code, vars(module))

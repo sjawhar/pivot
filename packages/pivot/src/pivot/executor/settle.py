@@ -185,6 +185,7 @@ def settle_stage(  # noqa: PLR0913 - the run's shared state each settle reads be
                     on_lock_status=on_lock_status,
                 ),
                 cache.Published(store.cache_dir),
+                None,
             ),
             prepare=request.prepare,
             no_commit=request.no_commit,
@@ -343,7 +344,7 @@ class StepWrites:
         self,
         run: RunWrites | None,
         published: cache.Published,
-        foresight: Foresight | None = None,
+        foresight: Foresight | None,
     ) -> None:
         self.run: RunWrites | None = run
         self.published: cache.Published = published
@@ -874,14 +875,13 @@ class _Settle:
 
     def _lockless(self) -> bool:
         """Whether the stage has no lock file where its decision reads one
-        (``lock.StageLock.read``): in its state directory and, while the project's state moves
-        (``core.state_dir``), in the project's other one (``state_dir.readable_state_dirs``), each
-        looked up through the view the decision reads its lock through (``lock.view_of`` of
-        ``StepWrites.lock_stores``: the disk in the run, the walk's view in a prediction)."""
+        (``lock.stage_lock_paths``), each looked up through the view the decision reads its lock
+        through (``lock.view_of`` of ``StepWrites.lock_stores``: the disk in the run, the walk's
+        view in a prediction)."""
         view = lock.view_of(self.writes.lock_stores())
         return all(
-            _absent(view, lock.StageLock(self.step.name, lock.get_stages_dir(state_dir)).path)
-            for state_dir in state_dir_mod.readable_state_dirs(self.state_dir)
+            _absent(view, path)
+            for path in lock.stage_lock_paths(lock.get_stages_dir(self.state_dir), self.step.name)
         )
 
     def failed(self, decision: skip.Decision, error: Exception) -> Settled:

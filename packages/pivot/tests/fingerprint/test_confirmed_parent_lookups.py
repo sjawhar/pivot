@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 import xxhash
+from tests import conftest
 
 from pivot import (
     exceptions,
@@ -236,8 +237,28 @@ def test_a_parent_init_written_between_two_disk_checks_is_confirmed_again(
     assert _three("cpb.ns", writes) == (True, True, True)
 
 
+def test_a_held_module_only_the_view_moves_is_confirmed_by_its_own_stages_check(
+    tmp_path: pathlib.Path, hold: "_Hold"
+) -> None:
+    """`vrh_other` and `vrh_moved` are held from ``b``; the run restores both into ``a``, first
+    on the path, so a worker imports them from there. The session's first check, of a stage
+    covering `vrh_other`, also scans every held module on the disk, where `vrh_moved` is where
+    it was held, so no confirmation of it is prepared. The check of a stage covering `vrh_moved`
+    finds it elsewhere through its own view and confirms and refuses it itself, as the run's
+    check does once the restore wrote it."""
+    root = tmp_path.resolve()
+    _layout(root, {"a/": "", "b/vrh_other.py": _PLAIN, "b/vrh_moved.py": _PLAIN})
+    hold([str(root / "a"), str(root / "b")], ["vrh_other", "vrh_moved"])
+    writes = _Writes(root)
+    writes.file("a/vrh_other.py", _PLAIN)
+    writes.file("a/vrh_moved.py", _PLAIN)
+
+    assert _refused("vrh_other", writes.foresee())
+    assert _three("vrh_moved", writes) == (True, True, True)
+
+
 def test_a_check_after_a_note_that_changed_nothing_takes_the_workers_lookup_by_its_facts(
-    tmp_path: pathlib.Path, hold: "_Hold", fact_check: fingerprint.FactCheck
+    tmp_path: pathlib.Path, hold: "_Hold", fact_check: conftest.FactCheck
 ) -> None:
     """As CPI, with no write: inside one fingerprint pass, the check made again after a note of
     the run's writes that changed nothing takes the worker's lookup of the held module by the
@@ -401,7 +422,7 @@ def test_a_confirmed_imports_actual_reads_invalidate_fingerprint_reuse(
         },
     )
     hold([str(root / entry) for entry in ("a", "b", "c")], ["cph", "cph.ns"])
-    with fingerprint.stage_fingerprint_scope("p/s") as scope:
+    with fingerprint.stage_fingerprint_scope("p/s", None) as scope:
         loaded_source.check_worker_imports({"module:cph.ns": ""}, ())
     evidence = scope["source_evidence"]
     assert evidence.reusable()
@@ -502,15 +523,18 @@ def test_a_confirming_child_uses_the_path_hook_installed_at_its_startup(
     package = _helper_startup_hook(monkeypatch, root, finder)
     monkeypatch.setattr(loaded_source, "_confirmed", type(loaded_source._confirmed)())
     init = _helper_init(root).encode()
+    digest = xxhash.xxh64(init).hexdigest()
+    held = root / "objects" / digest
+    held.parent.mkdir()
+    held.write_bytes(init)
+    records = {
+        str(package / "__init__.py"): restored_records.record(
+            0o100444, restored_records.file_payload(digest, str(held))
+        )
+    }
 
     reported, failure = loaded_source._confirm(
-        ["cps.child", "cps.missing"],
-        {
-            str(package / "__init__.py"): restored_records.record(
-                0o100444, restored_records.bytes_payload(xxhash.xxh64(init).hexdigest(), init)
-            )
-        },
-        (),
+        ["cps.child", "cps.missing"], view_finder.OverlayRecords(records, (), None), None
     )
 
     assert failure is None
@@ -595,7 +619,9 @@ def test_a_kept_confirmation_replays_the_native_archive_reads_its_child_made(
     monkeypatch.setattr(loaded_source, "_confirmed", type(loaded_source._confirmed)())
     started = mocker.spy(subprocess, "run")
 
-    first, failure = loaded_source._confirm(["zpk.mod"], {}, ())
+    first, failure = loaded_source._confirm(
+        ["zpk.mod"], view_finder.OverlayRecords({}, (), None), None
+    )
     assert failure is None
     assert first == {"zpk.mod": (("file", str(archive / "zpk" / "mod.py")), False)}
     (kept,) = loaded_source._confirmed.values()
@@ -610,7 +636,9 @@ def test_a_kept_confirmation_replays_the_native_archive_reads_its_child_made(
         for op, key, answer in kept.reads
         if op.startswith("archive-") and fingerprint.import_read(op, key) != answer
     }
-    again, failure = loaded_source._confirm(["zpk.mod"], {}, ())
+    again, failure = loaded_source._confirm(
+        ["zpk.mod"], view_finder.OverlayRecords({}, (), None), None
+    )
 
     assert replayed == differ
     assert failure is None
@@ -639,10 +667,11 @@ def _helper_confirm_fastmod() -> (
 ):
     """A worker's place of `vr_fastmod`, predicted where the stage reads the workspace, then
     confirmed by an interpreter given the records of that view."""
+    foresee = fingerprint.scope_foresee()
     with contextlib.ExitStack() as scratch:
-        records = view_finder.overlay_records(fingerprint.scope_foresee(), scratch)
+        records = view_finder.overlay_records(foresee, scratch)
         loaded_source.worker_origin("vr_fastmod")
-        return loaded_source._confirm(["vr_fastmod"], records.records, records.fds)
+        return loaded_source._confirm(["vr_fastmod"], records, foresee)
 
 
 @pytest.mark.parametrize(

@@ -486,8 +486,9 @@ class _Planning:
 
     def foreseen(self) -> lock.ForeseenStores | None:
         """What a prediction's reads outside its walk keep in place of the stores the run's reads
-        make in the cache (``lock.ForeseenStores.apart``), of the start's own cache
-        (``located``), so the run and each prediction read the same cache, and the workspace they
+        make in the cache, starting from the stores before any write
+        (``lock.ForeseenStores.empty``) of the start's own cache (``located``), so the run and
+        each prediction read the same cache, and the workspace they
         read through: one for every step, which step 4's ``--checkout-missing`` restores' write
         bits and removals join (``_tracked_files``), as the run's steps after it find the disk
         once those restores ran. None in the run, whose steps read the disk itself, and in a
@@ -498,7 +499,7 @@ class _Planning:
             return None
         if self.foresight is None:
             _, cache_dir = self.located()
-            self.foresight = lock.ForeseenStores.apart(cache_dir / "files")
+            self.foresight = lock.ForeseenStores.empty(cache_dir / "files")
         return self.foresight
 
     def tracked_links_refused(self) -> dict[str, str]:

@@ -102,10 +102,11 @@ with Pipeline("tui") as pipeline:
 
 # Runs `pivot repro --tui` in its own process with the released pivot-tui first on sys.path.
 # Before the run it takes WRITE on late's one output, as another process writing it would, so
-# late's settle waits for it. Its probes record what the released poller received, and what the
-# released app shows when it handles a marker update posted after the events the scenario waits
-# for; the app runs headless. Spawned workers import this script as __mp_main__, so only
-# __main__ acts.
+# late's settle waits for it; in the cancel scenario it holds late's settle before it decides
+# instead, where the run's stop does not end the wait. Its probes record what the released
+# poller received, and what the released app shows when it handles a marker update posted after
+# the events the scenario waits for; the app runs headless. Spawned workers import this script as
+# __mp_main__, so only __main__ acts.
 _PROBE = """\
 import importlib.metadata
 import json
@@ -121,6 +122,7 @@ import pivot_tui.run
 import textual.app
 from pivot import cli, types
 from pivot.engine import agent_rpc
+from pivot.engine import engine as engine_mod
 from pivot.engine.types import StageExecutionState
 from pivot.executor import settle
 from pivot.storage import artifact_lock
@@ -153,6 +155,8 @@ def main():
     apps = []
     changed = threading.Condition()
     late_waiting = threading.Event()
+    late_gate = threading.Event()
+    cancel_taken = threading.Event()
     snapshot_taken = threading.Event()
     ended = threading.Event()
 
@@ -177,7 +181,12 @@ def main():
 
     def observed_settle(stage_name, *args, **kwargs):
         told = kwargs.get("on_lock_status")
-        if stage_name == late and told is not None:
+        if stage_name == late and config["scenario"] == "cancel":
+            # Held where no stop of the run ends the wait, so the settle goes on after a cancel
+            late_waiting.set()
+            note_change()
+            late_gate.wait(WAIT_S)
+        elif stage_name == late and told is not None:
 
             def on_lock_status(key, mode, elapsed):
                 told(key, mode, elapsed)
@@ -188,6 +197,15 @@ def main():
         return real_settle(stage_name, *args, **kwargs)
 
     settle.settle_stage = observed_settle
+
+    real_cancel = engine_mod.Engine._handle_cancel_requested
+
+    async def observed_cancel(self):
+        await real_cancel(self)
+        cancel_taken.set()
+        note_change()
+
+    engine_mod.Engine._handle_cancel_requested = observed_cancel
 
     real_process = pivot_tui.event_poller.EventPoller._process_batch
 
@@ -280,11 +298,23 @@ def main():
             lambda: all(completed(stage) for stage in (first, other, late)) and started(extra),
         )
 
-    scenarios = {"fail-fast": fail_fast, "lock-wait": lock_wait}
+    def cancel():
+        until(
+            "connection of the released app's client",
+            lambda: bool(apps) and apps[0]._client is not None,
+        )
+        app = apps[0]
+        evidence["cancel_accepted"] = app.call_from_thread(app._client.cancel)
+        until("the engine's take of the cancel", cancel_taken.is_set)
+        holder.release()
+        late_gate.set()
+        until("completion of late", lambda: completed(late))
+
+    scenarios = {"fail-fast": fail_fast, "lock-wait": lock_wait, "cancel": cancel}
 
     def orchestrate():
         try:
-            until("wait of late's settle ahead on its lock", late_waiting.is_set)
+            until("late's settle ahead under way", late_waiting.is_set)
             scenarios[config["scenario"]]()
             apps[0].post_message(pivot_tui.run.TuiUpdate(SNAPSHOT))
             until("snapshot of the released app", snapshot_taken.is_set)
@@ -292,6 +322,7 @@ def main():
             evidence["errors"].append(f"{type(error).__name__}: {error}")
         finally:
             holder.release()
+            late_gate.set()
             for name in ("first", "other", "extra"):
                 if not (markers / name).exists():
                     write_whole(markers / name, "go")
@@ -497,7 +528,7 @@ def test_pivot_tui_0_12_8_shows_a_stage_settled_ahead_that_ends_cached_after_fai
         _FIRST: [StageStatus.FAILED, _helper_reason(received, _FIRST)],
         _OTHER: [StageStatus.IN_PROGRESS, ""],
         _LATE: [StageStatus.CACHED, "unchanged"],
-        _EXTRA: [StageStatus.BLOCKED, f"upstream '{_FIRST}' failed"],
+        _EXTRA: [StageStatus.BLOCKED, _helper_reason(received, _EXTRA)],
     }, evidence["snapshot"]
     assert _helper_symbols(evidence) == {_FIRST: "✗", _OTHER: "▶", _LATE: "↺", _EXTRA: "◇"}, (
         evidence["snapshot"]
@@ -505,6 +536,43 @@ def test_pivot_tui_0_12_8_shows_a_stage_settled_ahead_that_ends_cached_after_fai
     assert evidence["snapshot"]["title"] == "pivot run (3/4)", evidence["snapshot"]
     assert evidence["records"] == [], "the released pivot-tui logged a failure"
     assert evidence["exit_code"] == 1, "the run of a failed stage did not exit 1"
+
+
+def test_pivot_tui_0_12_8_shows_a_stage_settled_ahead_that_ends_cached_after_a_cancel(
+    tmp_path: pathlib.Path, released_tui: pathlib.Path
+) -> None:
+    """first and other run on the two workers. late, cached by a run before, settles ahead, held
+    before it decides. The released client sends ``cancel``, so the run starts no more stages;
+    once the engine took it, late's settle goes on and ends cached, so its first events after
+    READY, PREPARING then COMPLETED, cached, come after the cancel, with no ``stage_started``.
+    The released poller reads them, and the app shows late cached beside first and other
+    running and extra ready, which the run cancels once first and other have ended."""
+    project = _helper_project(tmp_path)
+    root, home, _ = project
+    helpers.ok(helpers.run_pivot(root, home, "repro", _LATE))
+
+    evidence = _helper_run_released_tui(tmp_path, project, released_tui, "cancel")
+
+    received: list[dict[str, Any]] = evidence["received"]
+    assert evidence["cancel_accepted"] is True, "the engine did not accept the cancel"
+    assert _helper_lifecycle(received, _LATE) == [
+        ("stage_state_changed", StageExecutionState.READY, StageExecutionState.PENDING),
+        ("stage_state_changed", StageExecutionState.PREPARING, StageExecutionState.READY),
+        ("stage_state_changed", StageExecutionState.COMPLETED, StageExecutionState.PREPARING),
+        ("stage_completed", StageStatus.CACHED, "unchanged"),
+    ], received
+    assert evidence["snapshot"]["stages"] == {
+        _FIRST: [StageStatus.IN_PROGRESS, ""],
+        _OTHER: [StageStatus.IN_PROGRESS, ""],
+        _LATE: [StageStatus.CACHED, "unchanged"],
+        _EXTRA: [StageStatus.READY, ""],
+    }, evidence["snapshot"]
+    assert _helper_symbols(evidence) == {_FIRST: "▶", _OTHER: "▶", _LATE: "↺", _EXTRA: "○"}, (
+        evidence["snapshot"]
+    )
+    assert evidence["snapshot"]["title"] == "pivot run (1/4)", evidence["snapshot"]
+    assert evidence["records"] == [], "the released pivot-tui logged a failure"
+    assert evidence["exit_code"] == 0, "a cancelled run with no failed stage did not exit 0"
 
 
 def test_pivot_tui_0_12_8_shows_a_stage_whose_settle_ahead_waited_for_its_lock(

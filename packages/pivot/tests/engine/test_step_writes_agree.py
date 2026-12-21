@@ -28,8 +28,8 @@ shows on each path the run reads outside its write regions, or a prediction read
 read-only mount at each directory one touches. The write regions are where the run reads only to
 decide its writes (``_REGIONS``): the making of a stage's state directory and its check, the
 artifact locks, the hand-on of file hashes, the apply of a decision (restore, row restore,
-membership) and the completion's writes, and the removal of a mapped stage's orphans and the dry
-run's check of it. Their faults are compared by outcome, as every other.
+membership) and the completion's writes, and the removal of a mapped stage's orphans. Their
+faults are compared by outcome, as every other.
 
 For each fault, each stage the run settles and each mapped stage it reaches ends alike in the dry
 run and in status: the same outcome, whole reason and run key, the same instances or the same
@@ -376,7 +376,6 @@ _REGIONS = (
     (state_dir_mod, "make_state_dir"),
     (state_dir_mod, "make_problem"),
     (engine_mod, "_remove_orphans"),
-    (status_mod, "orphaned_instances"),
 )
 _METHOD_REGIONS = (
     (settle.StepWrites, "lock"),

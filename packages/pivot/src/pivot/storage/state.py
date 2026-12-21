@@ -108,7 +108,9 @@ _FORK_DRAIN_TIMEOUT = 1.0
 
 @typing.final
 class _ForkGate:
-    """Allow concurrent transactions while draining them before fork."""
+    """Allow concurrent transactions while draining them before fork. A transaction holds the
+    gate with ``with _fork_gate:``, which leaves the gate it entered: a fork's child replaces
+    the module's gate (``_after_fork_child``)."""
 
     def __init__(self) -> None:
         self._condition = threading.Condition()
@@ -116,21 +118,21 @@ class _ForkGate:
         self._forking = False
 
     def enter(self) -> None:
-        """Begin a transaction, waiting while a fork drains them; ``leave`` ends it. Plain calls,
-        not a context manager: every LMDB transaction passes here, and a generator context
-        manager costs five Python calls a use. A caller leaves the gate it entered, held in a
-        local: a fork's child replaces the module's gate (``_after_fork_child``)."""
+        """Begin a transaction, waiting while a fork drains them; ``leave`` ends it."""
         with self._condition:
             while self._forking:
                 self._condition.wait()
             self._transactions += 1
 
-    def leave(self) -> None:
+    def leave(self, *_: object) -> None:
         """End a transaction ``enter`` began."""
         with self._condition:
             self._transactions -= 1
             if self._transactions == 0:
                 self._condition.notify_all()
+
+    __enter__ = enter
+    __exit__ = leave
 
     def before_fork(self) -> bool:
         """Block new transactions and return whether existing ones drained."""
@@ -597,16 +599,12 @@ class StateDB:
         state_dir_mod.make_state_dir(state_dir)
         lmdb_path = _lmdb_path(state_dir)
 
-        gate = _fork_gate
-        gate.enter()
-        try:
+        with _fork_gate:
             self._shared = _acquire_shared_env(lmdb_path)
             env = self._shared["env"]
             if not readonly and env is not None and env.flags()["readonly"]:
                 _release_shared_env(lmdb_path, self._shared)
                 raise _cannot_write(lmdb_path)
-        finally:
-            gate.leave()
         self._lmdb_path = lmdb_path
         self._owner_pid = os.getpid()
         self._closed = False
@@ -673,6 +671,8 @@ class StateDB:
     @contextlib.contextmanager
     def _read_transaction(self) -> Generator[lmdb.Transaction]:
         """Begin a short read transaction while excluding fork teardown."""
+        # Plain calls, not `with`: inside this generator the statement costs more than the calls,
+        # and every LMDB read passes here. The local leaves the gate it entered (`_ForkGate`).
         gate = _fork_gate
         gate.enter()
         try:
@@ -706,14 +706,10 @@ class StateDB:
                         ) from None
                     time.sleep(0.01)
             try:
-                gate = _fork_gate
-                gate.enter()
-                try:
+                with _fork_gate:
                     self._check_closed()
                     with self._env.begin(write=True) as txn:
                         yield txn
-                finally:
-                    gate.leave()
             finally:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
@@ -1472,16 +1468,12 @@ class StateDB:
 
     def close(self) -> None:
         """Release this StateDB's lease on the shared environment."""
-        gate = _fork_gate
-        gate.enter()
-        try:
+        with _fork_gate:
             if self._closed:
                 return
             self._closed = True
             if self._owner_pid == os.getpid():
                 _release_shared_env(self._lmdb_path, self._shared)
-        finally:
-            gate.leave()
 
     def _check_capacity_warning(self) -> None:
         """Warn if database is approaching capacity limit (80% utilization)."""
@@ -1501,13 +1493,9 @@ class StateDB:
             )
 
     def __enter__(self) -> Self:
-        gate = _fork_gate
-        gate.enter()
-        try:
+        with _fork_gate:
             self._check_closed()
             self._check_capacity_warning()
-        finally:
-            gate.leave()
         return self
 
     def __exit__(self, *_: object) -> None:

@@ -3,11 +3,13 @@
 A removal never chmods a file: it may be a hard link to a read-only cache object, which shares
 its mode. It sets a directory's owner write bit where that is what refuses it. Its model
 (``clear_problem``) reads the workspace through the view as the run's removal finds it once the
-run's earlier writes ran, a restore's entries included: each entry by ``View.lstat`` (a symlink
-is unlinked, never followed), each directory's entries (``View.listdir``), whether this user
-can write in and search a directory (``state_dir.View.writable``), whether a
-chmod gives it the write bit (``_chmod_sets_bit``, on the stat the chmod's maker reads; never
-on a filesystem mounted read-only), and whether a sticky directory lets it remove an entry
+run's earlier writes ran: the entry it removes by ``View.lstat`` (a symlink is unlinked, never
+followed); each directory's entries with their types (``View.entries``: a restore's entries
+included, less each a later removal deleted, in the sorted name order the run's walk lists them
+in, ``_rmtree``); whether this user can write in and search a directory
+(``state_dir.View.writable``); whether a chmod gives it the write bit (``_chmod_sets_bit``, on the
+stat the chmod's maker reads; never on a filesystem mounted read-only, ``View.read_only``, read
+where the view resolves the path); and whether a sticky directory lets it remove an entry
 (``swap_problem``). A bit the run sets belongs to the directory, whatever path reached it, and
 the model keeps it so (``workspace.Foreseen.keep_write_bit``).
 """
@@ -18,17 +20,14 @@ import dataclasses
 import errno
 import os
 import pathlib
-import shutil
 import stat
 from typing import TYPE_CHECKING, Literal
 
 from pivot import state_dir as state_dir_mod
-from pivot.storage import run_writes
+from pivot.storage import run_writes, workspace
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-    from pivot.storage import workspace
 
 
 def is_real_dir(path: pathlib.Path) -> bool:
@@ -87,8 +86,10 @@ def swap_problem(path: pathlib.Path, view: state_dir_mod.View) -> OSError | None
     return None
 
 
-def _make_writable_and_retry(func: Callable[[str], object], path: str, exc: BaseException) -> None:
-    """onexc handler for rmtree: make parent directory writable before retrying.
+def _make_writable_and_retry(
+    func: Callable[[str], object], path: str | pathlib.Path, exc: BaseException
+) -> None:
+    """onexc handler for ``_rmtree``: make parent directory writable before retrying.
 
     IMPORTANT: We only chmod directories, never files. Files may be hardlinks to
     the cache, and chmod would corrupt the cache's read-only permissions (hardlinks
@@ -116,13 +117,79 @@ def _make_writable_and_retry(func: Callable[[str], object], path: str, exc: Base
             raise exc from chmod_exc
 
     if func is os.open:
-        # shutil.rmtree's fd walk hands os.open here when it cannot open a directory
+        # The walk hands os.open here when it cannot open a directory
         # (os.open(name, flags, dir_fd=...)); retrying it as func(path) omits the flags argument
         # and raises TypeError, so the real error is raised. A restore meets this removing what a
         # killed restore left where it holds a directory this user cannot read; a prediction
         # foresees it (``clear_problem``).
         raise exc
-    func(path)
+    func(os.fspath(path))
+
+
+# A step of ``_rmtree``'s walk: the call to make (``os.lstat`` to walk a directory, ``os.close``
+# or ``os.rmdir``), the descriptor of the directory holding the entry (None for the top), the
+# entry's path as the walk names it in errors, and its name in that directory (None for the top)
+type _Pending = tuple[Callable[..., object], int | None, str | pathlib.Path, str | None]
+
+
+def _rmtree(top: pathlib.Path) -> None:
+    """``shutil.rmtree(top, onexc=_make_writable_and_retry)`` as CPython 3.13 walks it by file
+    descriptors (``shutil._rmtree_safe_fd``), step for step, but for one: each directory is
+    listed in sorted name order (``workspace.scandir_entries``), not in the filesystem's, so what
+    a removal that fails partway has deleted (the walk takes the last directory it lists first)
+    turns on names alone, which its model (``_rmtree_problem``) reads as the run does."""
+    stack: list[_Pending] = [(os.lstat, None, top, None)]
+    try:
+        while stack:
+            _rmtree_step(stack)
+    finally:
+        for func, fd, _path, _name in stack:
+            if func is os.close and fd is not None:
+                os.close(fd)
+
+
+def _rmtree_step(stack: list[_Pending]) -> None:
+    """The step of ``_rmtree`` on top of ``stack``, with each error handed to
+    ``_make_writable_and_retry`` as ``shutil._rmtree_safe_fd`` hands it."""
+    func, dirfd, path, name = stack.pop()
+    entry = path if name is None else name
+    try:
+        if func is os.close:
+            assert dirfd is not None, "a close step holds its descriptor"
+            os.close(dirfd)
+            return
+        if func is os.rmdir:
+            os.rmdir(entry, dir_fd=dirfd)
+            return
+        found = os.lstat(entry, dir_fd=dirfd)
+        func = os.open
+        topfd = os.open(entry, os.O_RDONLY | os.O_NONBLOCK, dir_fd=dirfd)
+        func = os.path.islink
+        try:
+            if not os.path.samestat(found, os.fstat(topfd)):
+                raise OSError("Cannot call rmtree on a symbolic link")
+            stack.append((os.rmdir, dirfd, path, name))
+        finally:
+            stack.append((os.close, topfd, path, name))
+        func = os.scandir
+        for child, kind in workspace.scandir_entries(topfd):
+            fullname = os.path.join(path, child)
+            if kind == stat.S_IFDIR:
+                stack.append((os.lstat, topfd, fullname, child))
+                continue
+            try:
+                os.unlink(child, dir_fd=topfd)
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                _make_writable_and_retry(os.unlink, fullname, error)
+    except FileNotFoundError as error:
+        if name is None or func is os.close:
+            error.filename = path
+            _make_writable_and_retry(func, path, error)
+    except OSError as error:
+        error.filename = path
+        _make_writable_and_retry(func, path, error)
 
 
 def clear_path(path: pathlib.Path) -> None:
@@ -144,7 +211,7 @@ def clear_path(path: pathlib.Path) -> None:
         unlink(path)
         return
     with run_writes.noting():
-        shutil.rmtree(path, onexc=_make_writable_and_retry)
+        _rmtree(path)
 
 
 def unlink(path: pathlib.Path) -> None:
@@ -182,12 +249,12 @@ def clear_problem(
     """The error ``clear_path(path)`` raises, as reads through ``view``, a prediction's, tell, or
     None where it removes what stands at ``path``, or nothing stands there: the error of its
     ``lstat`` of the entry but "no such file"; for a file or a symlink, ``unlink``'s
-    (``_unlink_problem``); for a directory, ``shutil.rmtree``'s with
-    ``_make_writable_and_retry`` (``_rmtree_problem``). ``view`` gives the directories the run
-    made writable before, and gains each the removal makes writable, at the point it does, since
-    the run keeps that bit whatever the removal meets next. A filesystem mounted read-only
-    refuses first, where the removal writes: for a symlink, the directory holding it
-    (``state_dir.entry_on_read_only``). Each permission is read as the restore's own checks read
+    (``_unlink_problem``); for a directory, ``_rmtree``'s with ``_make_writable_and_retry``
+    (``_rmtree_problem``). ``view`` gives the directories the run made writable before, and
+    gains each the removal makes writable, at the point it does, since the run keeps that bit
+    whatever the removal meets next. A filesystem mounted read-only refuses first, where the
+    removal writes: for a symlink, the directory holding it (``state_dir.entry_on_read_only``,
+    ``View.read_only``). Each permission is read as the restore's own checks read
     it: the write and search of a directory with ``View.writable``, its read and search with
     ``View.access``, a chmod with ``_chmod_sets_bit`` on the stat its maker reads through the
     view (``lstat`` for the rmtree handler, ``stat`` for ``make_parent_writable``) and a sticky
@@ -324,20 +391,18 @@ def _unlink_problem(path: pathlib.Path, removal: _Removal) -> OSError | None:
 
 
 def _rmtree_problem(top: pathlib.Path, removal: _Removal) -> OSError | None:
-    """The error ``shutil.rmtree(top, onexc=_make_writable_and_retry)`` raises, as reads tell, or
-    None: CPython 3.13's walk by file descriptors (``shutil._rmtree_safe_fd``, a private function
-    this model follows step by step, which ``requires-python`` in pyproject.toml holds to 3.13),
-    with what the handler's chmods change kept in ``removal``. Each directory is stat'd (below
-    ``top``, which needs the search permission of the directory holding it) and opened (its read
-    permission), then listed as the run lists it once its earlier writes ran
-    (``View.listdir`` through ``removal.view``: the listing a restore leaves, less each entry a
-    removal deleted), each entry's type read by ``View.lstat``: each file and
-    symlink in it is unlinked and each directory in it pushed; once those are walked, last pushed
-    first, it is removed. Where the handler raises, that error ends the walk. Where a file's
-    unlink fails even after the handler's retry, the error goes to the handler again as the
-    listing's, whose retry lists the directory and passes: the walk goes on without the rest of
-    that directory, whose removal then fails (``ENOTEMPTY``). Each error names a path as the walk
-    holds it: ``top`` as given, the others as strings."""
+    """The error ``_rmtree(top)`` raises, as reads tell, or None: its walk, which this model
+    follows step by step, with what the handler's chmods change kept in ``removal``. Each
+    directory is stat'd (below ``top``, which needs the search permission of the directory
+    holding it) and opened (its read permission), then listed as the run lists it once its
+    earlier writes ran (``View.entries`` through ``removal.view``: in sorted name order, each
+    entry with its type, the listing a restore leaves less each entry a later removal deleted):
+    each file and symlink in it is unlinked and each directory in it pushed; once those are
+    walked, last pushed first, it is removed. Where the handler raises, that error ends the walk.
+    Where a file's unlink fails even after the handler's retry, the error goes to the handler
+    again as the listing's, whose retry lists the directory and passes: the walk goes on without
+    the rest of that directory, whose removal then fails (``ENOTEMPTY``). Each error names a
+    path as the walk holds it: ``top`` as given, the others as strings."""
     stack: list[tuple[bool, str | pathlib.Path]] = [(False, top)]
     while stack:
         walked, path = stack.pop()
@@ -359,17 +424,11 @@ def _rmtree_problem(top: pathlib.Path, removal: _Removal) -> OSError | None:
         if not removal.view.access(pathlib.Path(name), os.R_OK):
             return _retried_problem("open", path, errno.EACCES, path, removal)
         stack.append((True, path))
-        names = removal.view.listdir(pathlib.Path(name))
-        removal.left[name] = {os.path.join(name, entry) for entry in names}
-        for entry in names:
+        listed = removal.view.entries(pathlib.Path(name))
+        removal.left[name] = {os.path.join(name, entry) for entry, _ in listed}
+        for entry, kind in listed:
             child = os.path.join(name, entry)
-            try:
-                is_dir = stat.S_ISDIR(removal.view.lstat(pathlib.Path(child)).st_mode)
-            except FileNotFoundError:
-                continue
-            except OSError:
-                is_dir = False
-            if is_dir:
+            if kind == stat.S_IFDIR:
                 stack.append((False, child))
                 continue
             number = _removal_errno(child, removal)

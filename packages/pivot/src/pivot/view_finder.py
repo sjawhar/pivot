@@ -10,6 +10,7 @@ import pathlib
 import stat
 import sys
 import tempfile
+import threading
 import zipimport
 from typing import TYPE_CHECKING, NamedTuple, cast, override
 
@@ -27,7 +28,7 @@ from pivot.storage import cache, lock, restore_record, workspace
 
 if TYPE_CHECKING:
     import types
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Sequence
 
     Observer = Callable[[str, str, object], None]
 
@@ -115,13 +116,13 @@ def _overlay(
     if facts is None:
         return restored_load.Overlay(
             ViewBackend(foresee),
-            path_walk.resolve_path,
+            path_walk,
             restored_archive,
             importer=import_origin.entry_finder,
         )
     return restored_load.Overlay(
         ViewBackend(foresee, facts),
-        path_walk.resolve_path,
+        path_walk,
         restored_archive,
         observe=facts.seen,
         importer=facts.entry_finder,
@@ -410,7 +411,7 @@ def _finder_fact(finder: object) -> object:
     loader table; else any other, by its class."""
     if finder is None:
         return None
-    if getattr(type(finder), "find_spec", None) is zipimport.zipimporter.find_spec:
+    if restored_load.is_zipimporter(finder):
         held = cast("zipimport.zipimporter", finder)
         return ("zip", held.archive, held.prefix)
     loaders = restored_load.filesystem_loaders(finder)
@@ -496,60 +497,112 @@ def _answers_none(finder: object, name: str, search: object) -> bool:
     return virtualenv is not None and name not in virtualenv
 
 
+class ObjectBytes:
+    """The bytes of each object a child's records name by digest alone
+    (`restored_records.digest_payload`): those a download of the run publishes, or a lock read
+    stores, which the cache lacks now (`cache.Published.file_bytes`), each read once, when a
+    child first asks for them (`asked`)."""
+
+    def __init__(self, published: cache.Published, digests: frozenset[str]) -> None:
+        self._published: cache.Published = published
+        self._digests: frozenset[str] = digests
+        self._read: dict[str, bytes | None] = {}
+        # Each child's asks are answered on a thread of their own.
+        self._lock: threading.Lock = threading.Lock()
+
+    def bytes_of(self, digest: str) -> bytes | None:
+        """The bytes of object `digest`, one the records name; None for any other, and where
+        none gives them."""
+        with self._lock:
+            if digest not in self._read:
+                self._read[digest] = (
+                    _object_bytes(self._published, digest) if digest in self._digests else None
+                )
+            return self._read[digest]
+
+
 class OverlayRecords(NamedTuple):
+    """What a child that imports through the run's earlier writes is given: the records of the
+    entries they leave (`restored_records.record`), by path; the descriptors of the private
+    copies of the extension modules among them; and the bytes of the objects they name by digest
+    alone, which the child asks for (`asked`), None where they name none."""
+
     records: dict[str, str]
     fds: tuple[int, ...]
+    objects: ObjectBytes | None
+
+
+@contextlib.contextmanager
+def asked(objects: ObjectBytes | None) -> Iterator[tuple[int, int] | None]:
+    """The descriptors one child asks this process for the bytes of an object on and reads the
+    answer from, which a thread of this process gives (`restored_records.serve`) until the
+    child's ends close; None for records that name no object by digest alone. Pass both to the
+    child, and leave this block once it ended."""
+    if objects is None:
+        yield None
+        return
+    asked_read, asked_write = os.pipe()
+    answer_read, answer_write = os.pipe()
+    server = threading.Thread(
+        target=restored_records.serve,
+        args=(asked_read, answer_write, objects.bytes_of),
+        name="pivot-object-bytes",
+        daemon=True,
+    )
+    try:
+        server.start()
+    except BaseException:
+        for fd in (asked_read, asked_write, answer_read, answer_write):
+            os.close(fd)
+        raise
+    try:
+        yield asked_write, answer_read
+    finally:
+        os.close(asked_write)
+        os.close(answer_read)
+        server.join()
 
 
 def overlay_records(
     foresee: lock.ForeseenStores | None, scratch: contextlib.ExitStack
 ) -> OverlayRecords:
-    """Final view records only, including checkout links and cache-target projections. A
-    restored file's record names its object's digest; its bytes a child reads where an import
-    reads them (`_payload`)."""
+    """The final entries the run's earlier writes leave, by path: each removal, and each entry a
+    restore leaves, checkout links and the projections of their targets in the cache included,
+    a restored directory's as the view lists it (`workspace.Foreseen.walk`). A restored file's
+    record names its object's digest, and where a child reads its bytes (`_payload`)."""
     if foresee is None:
-        return OverlayRecords({}, ())
+        return OverlayRecords({}, (), None)
     view = foresee.view
     records = {str(path): restored_records.record(0) for path in view.removed_entries()}
+    restores = sorted(view.restore_records(), key=lambda item: len(item[0].parts), reverse=True)
+    # A symlink checkout's object, keyed where it stands in the cache, goes by the name of the
+    # link that leads to it, which says whether an import loads it as an extension module.
+    names = {
+        str(target): (root / relpath).name
+        for root, restored, alias in restores
+        if not alias
+        for relpath, target in restored.entry.links()
+    }
     extensions = _Extensions(scratch)
-    readable = _ImportReads()
-    for root, restored, alias in sorted(
-        view.restore_records(), key=lambda item: len(item[0].parts), reverse=True
-    ):
-        paths = [("", restored)]
-        members = restored.directory()
-        if members is not None:
-            paths.extend(
-                (
-                    member["relpath"],
-                    restore_record.RestoredAt(
-                        restored.entry,
-                        "/".join(filter(None, (restored.relpath, member["relpath"]))),
-                    ),
-                )
-                for member in members["files"]
-            )
-            paths.extend(
-                (
-                    relpath,
-                    restore_record.RestoredAt(
-                        restored.entry, "/".join(filter(None, (restored.relpath, relpath)))
-                    ),
-                )
-                for relpath in members["empty_dirs"]
-            )
-        for relpath, at in paths:
+    digests = set[str]()
+    for root, restored, alias in restores:
+        checkout = None if alias else restored.entry.checkout(restored.relpath)
+        walked: Iterable[tuple[str, int]] = ()
+        if restored.directory() is not None and not _symlinked(checkout):
+            walked = view.walk(root)
+        for relpath in ("", *(relpath for relpath, _kind in walked)):
             path = root / relpath if relpath else root
             key = str(path)
-            if relpath and any(
-                str(parent) in records
-                for parent in (path, *path.parents)
-                if parent != root and parent.is_relative_to(root)
-            ):
+            at = restore_record.RestoredAt(
+                restored.entry, "/".join(filter(None, (restored.relpath, relpath)))
+            )
+            # A later write below the restore keys the path itself, or one above it.
+            if relpath and (key in records or not at.holds()):
                 continue
             checkout = None if alias else at.entry.checkout(at.relpath)
             file = at.file()
-            if checkout is not None and checkout.mode is config.CheckoutMode.SYMLINK:
+            if _symlinked(checkout):
+                assert checkout is not None
                 mode, link, payload = stat.S_IFLNK | 0o777, str(checkout.target), ""
             elif file is None:
                 mode, link, payload = stat.S_IFDIR | 0o755, "", ""
@@ -563,35 +616,38 @@ def overlay_records(
                     with contextlib.suppress(OSError):
                         mode = view.import_entry(path)[0] or mode
                 link = ""
-                payload = _payload(path, file["hash"], foresee.published, extensions, readable)
+                payload = _payload(
+                    names.get(key, path.name), file["hash"], foresee.published, extensions, digests
+                )
             records[key] = restored_records.record(mode, payload, link, alias)
-    return OverlayRecords(records, tuple(extensions.fds))
+    objects = ObjectBytes(foresee.published, frozenset(digests)) if digests else None
+    return OverlayRecords(records, tuple(extensions.fds), objects)
+
+
+def _symlinked(checkout: restore_record.Checkout | None) -> bool:
+    return checkout is not None and checkout.mode is config.CheckoutMode.SYMLINK
 
 
 def _payload(
-    path: pathlib.Path,
+    name: str,
     digest: str,
     published: cache.Published,
     extensions: _Extensions,
-    readable: _ImportReads,
+    digests: set[str],
 ) -> str:
-    """The payload of the file of object `digest` a restore leaves at `path`: an extension
-    module's private copy; else the cache's file of the object, which a child reads only where
-    an import reads it; else, where only a download publishes the object or a lock read stores
-    it, its bytes, for a file a child's imports can read (`_ImportReads`); else its digest alone,
-    which is all a child records of it."""
-    if path.name.endswith(tuple(importlib.machinery.EXTENSION_SUFFIXES)):
+    """The payload of a restored file named `name` (for a symlink checkout's object, the link's
+    name), of object `digest`: an extension module's private copy; else the cache's file of the
+    object, which a child reads where a read needs it; else its digest alone, added to `digests`,
+    whose bytes a child asks this process for where a read needs them (`asked`)."""
+    if name.endswith(tuple(importlib.machinery.EXTENSION_SUFFIXES)):
         data = _object_bytes(published, digest)
-        if data is None:
-            return restored_records.digest_payload(digest)
-        return restored_records.extension_payload(digest, extensions.place(path.name, data))
+        if data is not None:
+            return restored_records.extension_payload(digest, extensions.place(name, data))
     location = _object_file(published, digest)
     if location is not None:
         return restored_records.file_payload(digest, str(location))
-    data = _object_bytes(published, digest) if readable(path) else None
-    if data is None:
-        return restored_records.digest_payload(digest)
-    return restored_records.bytes_payload(digest, data)
+    digests.add(digest)
+    return restored_records.digest_payload(digest)
 
 
 def _object_file(published: cache.Published, digest: str) -> pathlib.Path | None:
@@ -609,31 +665,6 @@ def _object_bytes(published: cache.Published, digest: str) -> bytes | None:
         return published.file_bytes(digest)
     except OSError:
         return None
-
-
-class _ImportReads:
-    """Whether a child's imports can read the bytes of a file: a module, bytecode, extension or
-    `.pkg` file by its suffix in a loader table a path hook gives a filesystem finder, or a file
-    at or above a search path entry, which zipimport reads as an archive."""
-
-    def __init__(self) -> None:
-        tables = (restored_load.path_hook_loaders(hook) for hook in sys.path_hooks)
-        self.suffixes: tuple[str, ...] = (
-            ".pkg",
-            *importlib.machinery.all_suffixes(),
-            *(suffix for table in tables if table is not None for suffix, _loader in table),
-        )
-        # Typed `list[str]`, but a program can put any object in `sys.path`.
-        entries = cast("list[object]", sys.path)
-        self.entries: tuple[str, ...] = tuple(
-            os.path.abspath(entry) for entry in entries if isinstance(entry, str)
-        )
-
-    def __call__(self, path: pathlib.Path) -> bool:
-        text = str(path)
-        return text.endswith(self.suffixes) or any(
-            entry == text or entry.startswith(text + "/") for entry in self.entries
-        )
 
 
 class _Extensions:

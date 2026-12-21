@@ -949,7 +949,9 @@ disk stands before the run (an accepted case of
 The first such interpreter for one `sys.path`, working directory and set of changes also
 confirms every other held module the prediction places elsewhere (`loaded_source._held_suspects`),
 so a prediction starts one interpreter for each distinct set of changes its view gives the stages
-it checks, and a run one for each stage check that follows a write of its own.
+it checks, a restored file counted by its object's digest, not by where the interpreter reads its
+bytes (`restored_records.confirmation_key`: an extension module's private copy is made again for
+each check), and a run one for each stage check that follows a write of its own.
 The check refuses the stage only when that interpreter also places the module elsewhere, naming
 both origins, with the stage's other refusals (`fingerprint.refuse`); the remedy is renaming one
 of the modules, or a new process when the program imported its own module of that name. When the
@@ -979,7 +981,8 @@ stage, `pivot status` took 3.0% longer (95% interval 2.5% to 3.6%) and an all-ca
 1.7% longer than on main; on `fan-1000` (1,000 stages, each reading one library module, `zlib`),
 `pivot status` took 2.3% longer (95% interval 1.6% to 2.7%; 10 paired runs against main
 64c5db6c). An interpreter starts only when a held module is suspect: in a prediction once for
-each distinct set of changes, in a run once for each stage check that follows a write. In the
+each distinct set of changes (each restored file by its object), in a run once for each stage
+check that follows a write. In the
 worst case measured, 20 stages that each cover such a module and restore their output, a run
 started 9 to 18 interpreters and took 4.34 s (median of nine runs in a gVisor Job); a program
 that holds no suspect module starts none. The count varies with the schedule: stages with no order
@@ -1083,11 +1086,13 @@ with its table: `_distutils_hack`'s, which answers None for every name it has no
 `_virtualenv`'s (the module virtualenv, and uv before 0.13, puts in a virtual environment), which
 answers None for every name off its `_DISTUTILS_PATCH`, each only as its module ships it (no
 subclass, no `find_spec` of an instance's own, for `_virtualenv` a tuple of names); a name in its
-table is asked as it is. A user-module lookup is always made again: whether the module
-it finds is a library's reads the disk past its facts. No memo keeps a computation one of whose
-reads got two answers. The import tests run in check mode (`fingerprint.FactCheck`), which
-makes each lookup a memo takes by its facts in full as well and fails where its answer or its
-facts differ. An output checkout's removal note
+table is asked as it is. A user-module lookup is never taken by its facts: whether the module it
+finds is a library's reads the disk past its facts. In a prediction its answer is kept in the
+view's kept answers while the view, the run's write generation and the walk's cache model stand
+(`workspace.Foreseen.answers`). No memo keeps a computation one of whose reads got two answers.
+The import tests run in check mode through the `fact_check` fixture of
+`packages/pivot/tests/conftest.py`, which also makes each lookup a memo takes by its facts in
+full and fails where its answer or its facts differ. An output checkout's removal note
 precedes its new links, so the checkout notes again once those links stand. A worker can leave
 partial outputs even when it fails, so every worker completion starts a generation before
 dependents are released.
@@ -1127,17 +1132,24 @@ Limits of the comparison:
   `restored_archive.directory` and `restored_archive.member`. The parent hashes the exact
   returned bytes, including initializers, bytecode, archive members and `.pkg` files, without
   adopting them as a loaded-source baseline. Reads under `.pkg`-listed directories and
-  empty-overlay disk imports are included. Both sides record a restored file's bytes as its
-  object's digest. The interpreter is given a restored file's bytes only where only a download
-  of the run publishes the object and the import system can read it (a suffix of a path hook's
-  loaders, a `.pkg` file, a file at or above a `sys.path` entry); otherwise it gets the cache
-  file's path, read only when an import reads it, or the digest alone.
+  empty-overlay disk imports are included; the interpreter reports the bytes a read of the disk
+  gave by their hash (`restored_load.read_answer`), and the parent takes the bytes it reads there
+  again where they hash alike, and keeps no confirmation where they changed since. Both sides
+  record a restored file's bytes as its object's digest. Each restored file's record names where
+  the interpreter reads its bytes: an extension module's private copy (`e`), the cache's file of
+  its object (`f`), or, where only a download of the run publishes the object or a lock read
+  stores it, the digest alone (`h`), whose bytes the interpreter asks the parent for over a pipe
+  of its own when a read needs them (`view_finder.asked`, `restored_records.serve`); a read the
+  parent does not answer fails. In the interpreter each finder keeps its own spec and loader, and
+  every file loader (`FileLoader.get_data`, `SourceFileLoader.path_stats`,
+  `ExtensionFileLoader.create_module`) reads a file the run's earlier writes change as they
+  leave it, a resource its module reads through `pkgutil.get_data` included, and takes no cached
+  bytecode of it.
   A conflicting answer invalidates the attempt; a cached fingerprint is checked again when any
   recorded answer changes, and a run confirms again after each of its writes. Files the
-  package's own code reads at import (an `__init__` that opens a data file, or a resource read
-  through its loader's `get_data`, as `pkgutil.get_data` makes it) are not import lookups and
-  are not recorded: through a prediction's view, the confirming interpreter reads them from the
-  disk, not as the run's earlier writes leave them.
+  package's own code reads at import other than through its loader (an `__init__` that opens a
+  data file) are not import lookups and are not recorded: through a prediction's view, the
+  confirming interpreter reads them from the disk, not as the run's earlier writes leave them.
 - A worker of a warm pool keeps the `sys.path` it started with, while the check reads the current
   one; the two differ only when the program changes `sys.path` between runs and loky reuses the
   pool. In the same way, a pipeline object's fingerprints are kept (`ensure_fingerprint`), so

@@ -740,7 +740,7 @@ async def lookup_row(
     published: cache.Published,
     jobs: int = batch.DEFAULT_CONCURRENCY,
     listings: dict[str, listing.DirListing] | None = None,
-    prediction: workspace.Foreseen | None = None,
+    prediction: workspace.Foreseen | None,
     downloaded: list[str] | None = None,
 ) -> RowHit | RowMiss:
     """Whether the row of ``stage_name`` at ``run_key`` on ``remote`` could restore the stage: the

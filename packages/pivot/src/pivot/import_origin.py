@@ -291,22 +291,25 @@ def report_worker_origins(
     The paths the run's writes before the stage change, which this interpreter cannot see on
     the disk, are read by its imports as those writes leave them (`restored_load.Overlay`,
     through `restored`, over the records of `records`, with the walk of `walk` and the archive
-    reader of `archive`, each loaded by its file). A file the code it runs reads itself, outside
-    the import system (an `__init__` that opens a data file, or `pkgutil.get_data`), is read as
-    the disk stands before those writes: the accepted file-read case (`docs/concepts/caching.md`).
-    The same overlay serves the hidden-dependency probe. An error an import raises is reported as
-    a finder's is. The report has its own descriptor because startup code may write to stdout.
+    reader of `archive`, each loaded by its file), every file loader's read of such a path
+    included (`pkgutil.get_data` too). Any other file the code it runs reads itself, outside the
+    import system (an `__init__` that opens a data file), is read as the disk stands before those
+    writes: the accepted file-read case (`docs/concepts/caching.md`). The same overlay serves the
+    hidden-dependency probe. An error an import raises is reported as a finder's is. The report
+    has its own descriptor because startup code may write to stdout.
 
     Input: NUL-separated fields, encoded with `os.fsencode`: the number of names, the names,
     the changed entries (`restored_records.fields`), then the worker's search-path entries.
-    Output: `repr` of origins, actual observed answers keyed by operation and path, any
-    operations whose answer changed during the imports, and the platform limits the imports met
-    (`restored_load.PLATFORM_LIMITS`). Empty-overlay disk imports are observed too, so a cached
-    confirmation is checked against the exact facts its interpreter read.
+    Output: `repr` of origins, actual observed answers keyed by operation and path (the bytes a
+    read of the disk gave by their hash, `restored_load.read_answer`, which the parent checks
+    against its own read), any operations whose answer changed during the imports, and the
+    platform limits the imports met (`restored_load.PLATFORM_LIMITS`). Empty-overlay disk imports
+    are observed too, so a cached confirmation is checked against the exact facts its
+    interpreter read.
     """
     fields = iter(os.fsdecode(sys.stdin.buffer.read()).split("\0"))
     names = [next(fields) for _ in range(int(next(fields)))]
-    changes = records.read_fields(fields)
+    changes = records.RecordsBackend.read(fields, walk)
     path = list(fields)
     sys.path = path
     started = dict(sys.modules)
@@ -314,15 +317,15 @@ def report_worker_origins(
     conflicts = set[tuple[str, str]]()
 
     def observe(op: str, found: str, answer: object) -> None:
+        if isinstance(answer, bytes):
+            answer = restored.read_answer(answer)
         key = op, found
         if key not in observed:
             observed[key] = answer
         elif observed[key] != answer:
             conflicts.add(key)
 
-    changed = restored.Overlay(
-        records.RecordsBackend(changes), walk.resolve_path, archive, observe=observe
-    )
+    changed = restored.Overlay(changes, walk, archive, observe=observe)
     changed.install(importlib.machinery.PathFinder)
     results = dict[str, tuple[Origin | None, bool]]()
     try:

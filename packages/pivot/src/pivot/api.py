@@ -179,8 +179,9 @@ def stage_decisions(
     order (each target after the targets it reads from, else as given), waiting only on a
     selected target. With ``targets=None`` it decides as ``pivot run`` with every stage named:
     every stage is selected, so a stage that reads a stage that runs waits on it, and a later
-    stage reads what an earlier one's restore leaves. ``pivot commit`` is the caller that decides
-    each stage alone from the workspace bytes. Single-stage mode reads no remote row. Otherwise
+    stage reads what an earlier one's restore leaves. Each stage given alone as the target gets
+    the decision ``pivot commit`` makes of it from the workspace bytes, which that command makes
+    on its own, not through this function. Single-stage mode reads no remote row. Otherwise
     ``remote_run_cache=None`` reads ``remote.run_cache``.
 
     The project is the one at the pipeline's own root. Raises ``PipelineConfigError`` where the
@@ -302,10 +303,10 @@ def handle_pipeline(handle: compose.ArtifactHandle) -> compose.Pipeline:
 def is_user_module(name: str) -> bool:
     """Whether Pivot takes the module ``name`` for user code, whose source it fingerprints,
     rather than library code it records by name; found without importing it or its packages."""
-    return fingerprint._is_user_module_name(name)  # pyright: ignore[reportPrivateUsage] - the API is its public reader
+    return fingerprint._is_user_module_name(name, None)  # pyright: ignore[reportPrivateUsage] - the API is its public reader
 
 
 def find_module_spec(name: str) -> importlib.machinery.ModuleSpec | None:
     """The spec Pivot finds for the module ``name`` when it judges it, found through the import
     finders without running a package's initializer; None when no finder locates it."""
-    return fingerprint._module_spec_without_import(name)  # pyright: ignore[reportPrivateUsage] - the API is its public reader
+    return fingerprint._module_spec_without_import(name, None)  # pyright: ignore[reportPrivateUsage] - the API is its public reader

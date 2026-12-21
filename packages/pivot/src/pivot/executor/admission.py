@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import ast
 import concurrent.futures
 import contextlib
 import enum
@@ -90,27 +89,26 @@ class _ChildCandidate(NamedTuple):
 
 
 class _ProbeContext(NamedTuple):
-    """The replay inputs and candidate classifications shared by child probes, and the records
-    a prediction's probes read the workspace through once the run's earlier writes ran
-    (`view_finder.overlay_records`, `restored_load.Overlay`), with the file descriptors their
-    extension modules load from; none for the run's probes. A file the code a probe runs reads
-    itself, outside the import system, a prediction's probe reads as the disk stands before the
-    run: an accepted exception (`docs/concepts/caching.md`, "The skip decision")."""
+    """The replay inputs and candidate classifications shared by child probes, and what a
+    prediction's probes read the workspace through once the run's earlier writes ran
+    (`view_finder.overlay_records`, `restored_load.Overlay`); none for the run's probes. A file
+    the code a probe runs reads itself, outside the import system and its file loaders, a
+    prediction's probe reads as the disk stands before the run: an accepted exception
+    (`docs/concepts/caching.md`, "The skip decision")."""
 
     main: Mapping[str, str]
     worker_path: list[str]
     argv: tuple[str, ...]
     flags: tuple[str, ...]
     candidates: tuple[tuple[str, str, ChildImportKind], ...]
-    records: Mapping[str, str]
-    fds: tuple[int, ...]
+    changes: view_finder.OverlayRecords
 
 
 def refuse_hidden_dependencies(
     root: pathlib.Path | None,
     loader_modules: Collection[str],
     children: Mapping[str, ChildModules],
-    foresee: lock.ForeseenStores | None = None,
+    foresee: lock.ForeseenStores | None,
 ) -> None:
     """Refuse top-level project or cwd modules that would hide a child's library imports, each
     folder resolved and listed, each search path entry resolved and each module looked up as
@@ -173,7 +171,6 @@ def refuse_hidden_dependencies(
         )
     child_environments = {name: environments[child.environment] for name, child in children.items()}
     with contextlib.ExitStack() as scratch:
-        changes = view_finder.overlay_records(foresee, scratch)
         context = _ProbeContext(
             main=_main_preparation() if any(child.runs_main for child in children.values()) else {},
             worker_path=worker,
@@ -182,8 +179,7 @@ def refuse_hidden_dependencies(
             candidates=tuple(
                 (name, folder, kind) for (name, folder), kind in candidate_kinds.items()
             ),
-            records=changes.records,
-            fds=changes.fds,
+            changes=view_finder.overlay_records(foresee, scratch),
         )
         # Every child is probed at each check, and no child's names are kept for the next: they
         # depend on code that can read any file, the coordinator's main module that the manager
@@ -379,33 +375,23 @@ def _same_import_target(
     realpath: Callable[[str], str],
 ) -> bool:
     """Whether `candidate`'s module, found in its folder through `foresee`, is an alias of
-    `library`, the spec found for its name on the check's path: the same kind of loader as the
-    run's worker gives each (`_run_loader`), its origin resolved by `realpath` (the view's), and
-    for a package the same submodule search locations resolved the same way. Each probe measures
-    the alias's normal imports."""
+    `library`, the spec found for its name on the check's path: the same type of loader, the one
+    the run's finder makes for each, a file the run's earlier writes restore included
+    (`restored_load.Overlay.located`), its origin resolved by `realpath` (the view's), and for a
+    package the same submodule search locations resolved the same way. Each probe measures the
+    alias's normal imports."""
     try:
         own = view_finder.path_spec(candidate.module, [str(candidate.folder)], foresee)
     except Exception:
         # A finder that raises cannot show that the folder's module is the library's.
         return False
-    if own is None or _run_loader(own) is not _run_loader(library):
+    if own is None or type(own.loader) is not type(library.loader):
         return False
     if import_origin.file_of_spec(own) is None or import_origin.file_of_spec(library) is None:
         return False
     return import_origin.of_spec(own, realpath=realpath) == import_origin.of_spec(
         library, realpath=realpath
     ) and (_search_locations(own, realpath) == _search_locations(library, realpath))
-
-
-def _run_loader(spec: importlib.machinery.ModuleSpec) -> type:
-    """The type of the loader the run's worker gives `spec`'s module. A file a restore the view
-    records writes runs from the restored object in a prediction (`restored_load.Loader`); the
-    run's finder, once the restore wrote it, gives it the loader `spec_from_file_location` gives
-    that file."""
-    if isinstance(spec.loader, restored_load.Loader) and spec.origin is not None:
-        found = importlib.util.spec_from_file_location(spec.name, spec.origin)
-        return type(None if found is None else found.loader)
-    return type(spec.loader)
 
 
 def _search_locations(
@@ -522,9 +508,7 @@ for _ in range(10):
 ) = sections
 # A prediction's records of the run's earlier writes, which this child cannot see on the disk.
 overlay = restored_load.Overlay(
-    restored_records.RecordsBackend(restored_records.read_fields(fields)),
-    path_walk.resolve_path,
-    archive=restored_archive,
+    restored_records.RecordsBackend.read(fields, path_walk), path_walk, archive=restored_archive
 )
 main = dict(zip(fields, fields))
 sys.path[:] = path
@@ -1190,13 +1174,6 @@ def _probe_child(
         tuple(folder for _, folder, _ in context.candidates),
         tuple(kind.value for _, _, kind in context.candidates),
     )
-    fields = list[str]()
-    for section in sections:
-        fields.extend((str(len(section)), *section))
-    fields.extend(restored_records.fields(context.records))
-    if child.runs_main:
-        for key, value in sorted(context.main.items()):
-            fields.extend((key, value))
     # Exactly the flags the child's launcher gives it: main's run sees the child's own
     # `sys.flags`. The program replaces `sys.path` before it imports any module.
     command = [
@@ -1205,8 +1182,16 @@ def _probe_child(
         "-c",
         _CHILD_PROBE_PROGRAM,
     ]
+    changes = context.changes
     try:
-        with tempfile.TemporaryFile() as report:
+        with tempfile.TemporaryFile() as report, view_finder.asked(changes.objects) as ask:
+            fields = list[str]()
+            for section in sections:
+                fields.extend((str(len(section)), *section))
+            fields.extend(restored_records.fields(changes.records, ask))
+            if child.runs_main:
+                for key, value in sorted(context.main.items()):
+                    fields.extend((key, value))
             proc = subprocess.run(
                 [
                     *command,
@@ -1219,7 +1204,7 @@ def _probe_child(
                 input=os.fsencode("\0".join(fields)),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
-                pass_fds=(report.fileno(), *context.fds),
+                pass_fds=(report.fileno(), *changes.fds, *(ask or ())),
                 env=environment,
                 # The deadline `loaded_source._confirm` gives its interpreter, shared so a probe
                 # waits as long.
@@ -1230,23 +1215,9 @@ def _probe_child(
             text = report.read()
     except (OSError, subprocess.TimeoutExpired) as exc:
         return None, f"{type(exc).__name__}: {exc}"
-    try:
-        reported = cast("object", ast.literal_eval(text.decode()))
-    except (ValueError, SyntaxError, UnicodeDecodeError) as exc:
-        reported = exc
-    values = cast("dict[object, object]", reported) if isinstance(reported, dict) else None
-    # A limit the probe met is named whether or not it exited cleanly: the code it runs can
-    # catch the import the limit failed.
-    limit = restored_load.named_limit(cast("Mapping[str, object] | None", values), proc.stderr)
-    if limit is not None:
-        return None, limit
-    if proc.returncode != 0:
-        lines = proc.stderr.decode(errors="replace").strip().splitlines()
-        return None, f"exit {proc.returncode}: {lines[-1] if lines else 'no output'}"
-    if isinstance(reported, Exception):
-        return None, f"unreadable report: {reported}"
+    values, failure = loaded_source.child_report(text, proc)
     if values is None:
-        return None, "unreadable report: expected import winners"
+        return None, failure
     if values.keys() != {"start", "other", "platform_limits"}:
         return None, "unreadable report: expected both import phases"
     kinds = {kind.value: kind for kind in ChildImportKind}

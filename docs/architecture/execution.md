@@ -910,15 +910,21 @@ While every worker is busy, a pass also settles ready stages ahead of their
 start (`Engine._settle_ahead`): at most one for each running stage, whose
 resources must hold the waiting stage's own, so at most the worker count. Until
 it starts, a stage settled ahead is a ready stage to the scheduler, to its
-events and to the run's records: it holds no resource, shows no state change,
-keeps none of the file hashes its settle read, and its start time, which its
-duration counts from, is taken when it starts. A cached or failed result
-needs no worker, so its stage starts and completes at once. A stage settled to
-run waits, holding its artifact locks, until the result of the running stage it
-follows has taken its path; it then takes that stage's worker and resources
-before any other stage starts, and goes to the pool. A stage that holds
-artifact locks thus waits only for a running stage, which waits for no lock,
-never for a place or a resource a settle holds. With one worker no stage
+events and to the run's records: it holds no resource, shows no state change
+and keeps none of the file hashes its settle read (a settle the run's stop ends
+saves them, as any stopped settle does). Its duration counts from its start,
+plus the time its settle took: only the wait between the settle's end and the
+start is left out. A watch session defers a change to its outputs while its
+settle is under way, as it does while a stage settles in its turn, so a restore
+by that settle queues no rerun. A cached or failed result needs no worker, so
+its stage starts and completes at once; while the stage it follows still runs,
+it holds its resources and a place past the run's capacity until its completion
+lets them go, which only keeps other stages from starting meanwhile. A stage
+settled to run waits, holding its artifact locks, until the result of the
+running stage it follows has taken its path; it then takes that stage's worker
+and resources before any other stage starts, and goes to the pool. A stage that
+holds artifact locks thus waits only for a running stage, which waits for no
+lock, never for a place or a resource a settle holds. With one worker no stage
 settles ahead: each settles once the stage before it has ended, as the run's
 predictions assume.
 
@@ -954,11 +960,10 @@ A completion reads the stage's lock for the output summary its event carries
 on a task of its own, once its StateDB writes and the record of the lock it
 wrote are in place, since those order a stage's locks in two state
 directories. The read runs from the completion's first await, the emit of its
-state change, and the completion event waits for it where it is emitted, so the
-events and their order are unchanged. A failed read leaves the event without a
-summary; an error the read does not catch is raised where the completion awaits
-it, so the run ends with that error, as when the read ran on the completion's
-own path.
+state change, and the completion event waits for it where it is emitted. A
+failed read leaves the event without a summary; an error the read does not
+catch is raised where the completion awaits it, so the run ends with that
+error.
 
 The settle tells the engine each decision as soon as it makes it, and the run
 keeps the stage's latest decision until the stage completes. A stage that
@@ -1376,9 +1381,14 @@ search through effective `os.access`, including recorded write bits (`state_dir.
 read and search through effective `os.access`; and sticky-directory restrictions through
 `removal.swap_problem`. The rmtree handler decides chmod from `os.lstat`, never chmodding a
 symlink to a directory. An unlink retry and file checkout use `os.stat`
-(`removal.chmod_makes_writable`). Directory removal follows CPython 3.13's `shutil.rmtree`,
-the Python version the project requires. Read-only mounts are checked where each write lands:
-unlinking a symlink writes its parent, not its target (`state_dir.entry_on_read_only`).
+(`removal.chmod_makes_writable`). Directory removal is CPython 3.13's `shutil.rmtree` walk by
+file descriptors, step for step (`removal._rmtree`), but for its listing: each directory is listed
+in sorted name order (`workspace.scandir_entries`), so what a removal that fails partway has
+deleted turns on names alone, and its model (`removal.clear_problem`) lists in the same order
+(`View.entries`). Read-only mounts are checked where each write lands, as the view resolves the
+path (`View.read_only`): unlinking a symlink writes its parent, not its target
+(`state_dir.entry_on_read_only`), and an entry a restore writes, a directory or a hard link,
+stands on the mount of the directory that holds it, not where a link it replaced led.
 
 The restore takes its own lock under the state directory's `locks/` (`cache.restore_lock`).
 Its plan checks making that directory, opening the lock file, then probing the file's

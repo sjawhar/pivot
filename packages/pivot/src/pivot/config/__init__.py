@@ -27,12 +27,12 @@ from pivot.config.io import load_config_file as load_config_file
 from pivot.config.io import locate_cache_dir as locate_cache_dir
 from pivot.config.io import locate_state_dir as locate_state_dir
 from pivot.config.io import make_dirs as make_dirs
-from pivot.config.io import make_dirs_again as make_dirs_again
 from pivot.config.io import merged_config as merged_config
 from pivot.config.io import read_config_files as read_config_files
 from pivot.config.io import refuse_workspace_paths_in_cache as refuse_workspace_paths_in_cache
 from pivot.config.io import register_cache_use as register_cache_use
 from pivot.config.io import set_config_value as set_config_value
+from pivot.config.io import stop_remembering_made_dirs as stop_remembering_made_dirs
 from pivot.config.io import unset_config_value as unset_config_value
 from pivot.config.models import CacheConfig as CacheConfig
 from pivot.config.models import CheckoutMode as CheckoutMode

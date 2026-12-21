@@ -19,14 +19,13 @@ from pivot import (
     read_warnings,
     types,
 )
-from pivot import state_dir as state_dir_mod
 from pivot import status as status_mod
 from pivot.cli import completion, console
 from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
 from pivot.cli import remote as cli_remote
 from pivot.remote import config as remote_config
-from pivot.storage import lock, ownership, workspace
+from pivot.storage import lock, ownership
 from pivot.types import (
     ExplainOutput,
     ExplainStageJson,
@@ -106,16 +105,13 @@ class Explained(NamedTuple):
 
 
 @contextlib.contextmanager
-def _warnings_held_back(reads: status_mod.RemoteReads | None) -> Iterator[None]:
-    """Hold back each warning pivot logs inside the block, so a walk that only feeds `pivot
-    status`'s reports names no lock or listing again, and none of a stage the command does not
-    show: each read's warning through ``read_warnings.held_back``, whatever level its logger
-    has, and counted as not given, and every other warning through ``pivot`` and each of its
-    child loggers with a level of its own (an embedder's), which take ERROR as their level and
-    get their own back after the block. Once the block ends, give each failed read of the
-    command's remote, ``reads``, that the block added (``status.give_held_back_failures``): the
-    remote is named once, whatever walk met its failure."""
-    given = 0 if reads is None else len(reads.failures)
+def _warnings_held_back() -> Iterator[None]:
+    """Hold back each warning pivot logs inside the block, so a read that only feeds `pivot
+    status`'s reports (the run's start, ``_left_by_the_run``) names no lock or listing again, and
+    none of a stage the command does not show: each read's warning through
+    ``read_warnings.held_back``, whatever level its logger has, and counted as not given, and
+    every other warning through ``pivot`` and each of its child loggers with a level of its own
+    (an embedder's), which take ERROR as their level and get their own back after the block."""
     named = [
         logger
         for name, logger in list(logging.Logger.manager.loggerDict.items())
@@ -132,7 +128,40 @@ def _warnings_held_back(reads: status_mod.RemoteReads | None) -> Iterator[None]:
     finally:
         for logger, level in levels:
             logger.setLevel(level)
-    status_mod.give_held_back_failures(reads, given)
+
+
+def _left_by_the_run(
+    pipeline: PipelineLike, targets: list[str] | None, walked: status_mod.WalkResult
+) -> tuple[dict[str, str], lock.ForeseenStores, status_mod.WalkResult | None]:
+    """The instances no plan holds that a ``pivot repro`` of ``targets`` removes, each with its
+    mapped stage or stage (``status.removed_instances``), the stores its writes leave
+    (``WalkResult.stores``) and the walk that decided its stages, as the command's walk of that
+    run (``walked``) decides them. Where the walk changes the workspace
+    (``WalkResult.changes_workspace``), the run's start is asked too, read-only and walking
+    nothing (``cli_helpers.predicted_start``, on a copy of the pipeline, as a start resets the
+    expansions the walk registered): where it refuses before any stage, a file it cannot read
+    (``OSError``) among the refusals, the run removes, writes and decides nothing, so none, the
+    stores before any write (``lock.ForeseenStores.empty``) and no walk."""
+    if not walked.changes_workspace:
+        return {}, walked.stores, walked
+    try:
+        with _warnings_held_back():
+            cli_helpers.predicted_start(
+                targets,
+                single_stage=False,
+                force=False,
+                on_error=types.OnError.FAIL,
+                all_pipelines=cli_decorators.get_all_pipelines_from_context(),
+                allow_uncached_incremental=False,
+                checkout_missing=False,
+                resource_capacity={},
+                watching=False,
+                warn=False,
+                pipeline=pipeline.expansion_copy(),
+            )
+    except (exceptions.PivotError, OSError):
+        return {}, lock.ForeseenStores.empty(config.locate_cache_dir() / "files"), None
+    return status_mod.removed_instances(pipeline, walked), walked.stores, walked
 
 
 def _refused_upstream(
@@ -313,7 +342,6 @@ def status(  # noqa: PLR0913 - one value per option
     # instances and a target may name a mapped stage or one of its instances.
     walked = status_mod.no_walk()
     resolved: list[str] | None = None
-    given_targets = stages_list
     if pipeline is not None:
         resolved = status_mod.decision_targets(pipeline, stages_list, single_stage=False)
         if show_stages:
@@ -328,22 +356,24 @@ def status(  # noqa: PLR0913 - one value per option
     expansion_result = walked.mapped
 
     if state_dir is not None:
-        # Warn, refusing nothing, about a tracked file saved in an output before track refused it
+        # Warn, refusing nothing, about a tracked file saved in an output before track refused it,
+        # as the run's start warns before any of its writes
         for warning in ownership.saved_input_warnings(
             project_root,
             cli_helpers.get_all_stages(),
             cli_helpers.require_workspace_store(),
             state_dir,
             resolved_cache_dir / "files",
-            lock.ForeseenStores.apart(resolved_cache_dir / "files"),
+            lock.ForeseenStores.empty(resolved_cache_dir / "files"),
         ):
             click.echo(display.terminal_message(warning), err=True)
 
-    # A stage's own .pvt member of its output, in any pipeline, is no tracked file or import
+    # A stage's own .pvt member of its output, in any pipeline, is no tracked file or import; the
+    # tracked files are reported as the disk holds them now
     skip = (
         cli_helpers.own_member_skip(
             resolved_cache_dir / "files",
-            foresee=lock.ForeseenStores.apart(resolved_cache_dir / "files"),
+            foresee=lock.ForeseenStores.empty(resolved_cache_dir / "files"),
         )
         if show_tracked or check_imports
         else None
@@ -360,62 +390,23 @@ def status(  # noqa: PLR0913 - one value per option
     orphaned_locks = list[str]()
 
     if show_stages and pipeline is not None:
-        # The lock-file report counts the files the run of the targets leaves
-        # (``status.lock_report_scope``): each mapped stage the targets' walk reached as that walk
-        # expanded it, as that run does, whatever the whole plan's removals and restores change of
-        # what a stage of the targets' closure reads; each other one as a walk of every stage
-        # expands it, since a file of a mapped stage the targets' walk leaves out is no orphan
-        # otherwise. That walk decides every stage again under the whole plan, through the
-        # targets' walk's reads of the command's remote: no row, size or byte that walk read is
-        # read again, nor any of a remote it found unreachable. It warns about nothing
-        # (``_warnings_held_back``): the targets' walk named each warning of the stages shown
-        # once, and a stage outside the targets is not shown. A size or byte read it meets first
-        # can still fail, and that remote is named once; a row it reads first names nothing, as
-        # the run of the targets never reads it. It walks a copy of the pipeline
-        # (``PipelineLike.expansion_copy``), as its plan resets the expansions: the instances the
-        # targets' walk registered stay, for the rows shown and the report.
-        reported_stages = {name: pipeline.get_stage(name) for name in pipeline.list_stages()}
-        reported = expansion_result
-        reads = walked.remote_reads
-        if resolved is not None:
-            copy = pipeline.expansion_copy()
-            with _warnings_held_back(reads):
-                _, everything = status_mod.walk_decisions(
-                    copy,
-                    None,
-                    None,
-                    run_cache_remote,
-                    single_stage=False,
-                    force=False,
-                    remote_reads=reads,
-                )
-            reported_stages, reported = status_mod.lock_report_scope(
-                pipeline, expansion_result, copy, everything.mapped
-            )
         not_expanded = status_mod.not_expanded_status(expansion_result)
         unexpanded_rows = explain_rows(walked, pipeline)
-        # An instance no plan holds that a run of the same targets removes, by that run's own
-        # plan and its walk, which decides each removal as the run does, reading the command's
-        # remote as the run reads it, through the command's own reads of it, and none where that
-        # run refuses before any stage (``cli_helpers.run_removed_instances``, asked only where
-        # an orphan is there to decide on). The orphans to decide on are those of the targets'
-        # walk, the run's expansion: the walk of every stage can leave unexpanded a mapped stage
-        # that run expands and removes from, where the whole plan waits on another. The lock-file
-        # report counts every other old instance, one whose removal the run refuses included, so
-        # neither report hides one.
-        orphans = status_mod.orphaned_instances(pipeline, expansion_result)
-        view: state_dir_mod.View = workspace.DISK
-        published = None
-        if orphans:
-            # A run's plan and walk, for its promise alone: it warns about nothing either, and a
-            # remote read it meets first is named once
-            with _warnings_held_back(reads):
-                orphans, view, published = cli_helpers.run_removed_instances(
-                    given_targets, run_cache_remote, reads
-                )
+        # The orphan rows and the lock-file report read the one walk of the run of the targets:
+        # the instances it removes, the workspace its writes leave and the stages and mapped
+        # stages its expansion registers. A mapped stage that walk does not reach is one the run
+        # does not expand, judged by its producer's lock as that run leaves it
+        # (``status.find_orphaned_lock_files``); an old instance whose removal the run refuses is
+        # counted among the lock files, so neither report hides one.
+        orphans, stores, decided = _left_by_the_run(pipeline, resolved, walked)
         orphaned = status_mod.orphaned_status(pipeline, orphans)
         orphaned_locks = status_mod.find_orphaned_lock_files(
-            reported_stages, pipeline, orphans, reported, view, published
+            {name: pipeline.get_stage(name) for name in pipeline.list_stages()},
+            pipeline,
+            orphans,
+            expansion_result,
+            stores,
+            decided,
         )
         explanations = status_mod.explanations_shown(pipeline, walked, resolved, run_cache_remote)
         if explain:

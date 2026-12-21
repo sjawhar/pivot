@@ -52,6 +52,7 @@ from pivot import (
     loaded_source,
     project,
     stage_code,
+    view_finder,
 )
 from pivot import types as pivot_types
 from pivot.executor import core as executor_core
@@ -61,6 +62,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Sequence
 
     from pytest_mock import MockerFixture
+    from tests import conftest
 
     from pivot.registry import PipelineLike
 
@@ -791,7 +793,9 @@ def test_a_confirmation_is_kept_per_sys_path(
         (tmp_path / directory).mkdir()
         (tmp_path / directory / "wi_ck.py").write_text(_PLAIN)
         monkeypatch.setattr(sys, "path", [str(tmp_path / directory), *base])
-        results, failure = loaded_source._confirm(["wi_ck"], {}, ())
+        results, failure = loaded_source._confirm(
+            ["wi_ck"], view_finder.OverlayRecords({}, (), None), None
+        )
         assert failure is None
         reports.append(results["wi_ck"])
 
@@ -2336,7 +2340,7 @@ _SETTLED = (
 
 
 def test_a_settle_after_a_note_that_changed_nothing_takes_worker_lookups_by_their_facts(
-    settled_around_a_note: Callable[[str], None], fact_check: fingerprint.FactCheck
+    settled_around_a_note: Callable[[str], None], fact_check: conftest.FactCheck
 ) -> None:
     """A stage reads a library module by name, so its check asks where a worker imports it. A
     run's settle after a note that changed nothing takes that lookup by its facts, which this

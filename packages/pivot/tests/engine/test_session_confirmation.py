@@ -41,11 +41,13 @@ if TYPE_CHECKING:
     from pivot.registry import PipelineLike
 
 _REFUSAL = "a worker would import"
+# sc_pp's __init__ in liba names the file it reads from the directory that holds liba, so a copy
+# of that directory reads its own file
 _INIT = """\
 import pathlib
 import pkgutil
 
-if pathlib.Path({mode!r}).read_text() == "extend":
+if pathlib.Path(__file__).parents[2].joinpath({mode!r}).read_text() == "extend":
     __path__ = pkgutil.extend_path(__path__, __name__)
 """
 _EXTENDING = "import pkgutil\n\n__path__ = pkgutil.extend_path(__path__, __name__)\n"
@@ -89,20 +91,28 @@ from pivot import Pipeline
 with Pipeline("holder") as pipeline:
     pass
 """
+# Where the session rows' p/mk writes mode.txt, from the directory holding the libraries
+_SESSION_MODE = "project/data/p/mk/mode.txt"
 
 
-def _helper_libraries(base: pathlib.Path, mode: pathlib.Path) -> list[str]:
-    """``sc_pp`` in ``liba``, whose ``__init__`` reads ``mode``, and in ``libb``, whose
-    ``__init__`` always extends; each holds a portion of ``sc_pp.ns``. The search path entries,
+def _helper_entries(base: pathlib.Path) -> list[str]:
+    """The search path entries of the libraries ``_helper_libraries`` writes in ``base``,
     ``liba`` first."""
+    return [str(base / "liba"), str(base / "libb")]
+
+
+def _helper_libraries(base: pathlib.Path, mode: str) -> list[str]:
+    """``sc_pp`` in ``liba``, whose ``__init__`` reads the file at ``mode`` in ``base``, and in
+    ``libb``, whose ``__init__`` always extends; each holds a portion of ``sc_pp.ns``. Their
+    search path entries (``_helper_entries``)."""
     liba, libb = base / "liba", base / "libb"
     (liba / "sc_pp" / "ns").mkdir(parents=True)
-    (liba / "sc_pp" / "__init__.py").write_text(_INIT.format(mode=str(mode)))
+    (liba / "sc_pp" / "__init__.py").write_text(_INIT.format(mode=mode))
     (liba / "sc_pp" / "ns" / "x.py").write_text("def f(value):\n    return value\n")
     (libb / "sc_pp" / "ns").mkdir(parents=True)
     (libb / "sc_pp" / "__init__.py").write_text(_EXTENDING)
     (libb / "sc_pp" / "ns" / "bmod.py").write_text("VALUE = 1\n")
-    return [str(liba), str(libb)]
+    return _helper_entries(base)
 
 
 @pytest.fixture
@@ -175,7 +185,7 @@ def test_a_cached_fingerprint_confirms_again_after_a_write_of_the_run(
     same bytes, the stage is allowed again."""
     mode = tmp_path / "mode.txt"
     mode.write_text("extend")
-    hold(_helper_libraries(tmp_path, mode))
+    hold(_helper_libraries(tmp_path, mode.name))
     pipeline = helpers.discover_project(tmp_path, monkeypatch, {}, _USE_ONLY)
     root = tmp_path / "project"
     use(pipeline, root)
@@ -190,14 +200,19 @@ def test_a_cached_fingerprint_confirms_again_after_a_write_of_the_run(
         use(pipeline, root)
 
 
-def _helper_session_project(
-    tmp_path: pathlib.Path, locked: str, entries: list[str]
-) -> pathlib.Path:
-    """The project at ``tmp_path/project``: p/mk and p/use run once by ``pivot repro`` in a
-    process that holds nothing, p/mk writing ``mode.txt`` holding ``locked``. Before that run
-    ``mode.txt`` holds ``plain``, so ``sc_pp`` extends nothing there."""
-    root, home = helpers.git_project(tmp_path)
-    mode = root / "data" / "p" / "mk" / "mode.txt"
+@pytest.fixture(scope="module")
+def projects(tmp_path_factory: pytest.TempPathFactory) -> helpers.SharedProjects:
+    return helpers.SharedProjects(tmp_path_factory, "session-confirmation-projects")
+
+
+def _helper_session_seed(locked: str, directory: pathlib.Path) -> None:
+    """In ``directory``, the libraries (``_helper_libraries``) and the project at ``project``,
+    laid out as ``helpers.git_project`` lays it out: p/mk and p/use run once by ``pivot repro``
+    in a process that holds nothing, p/mk writing ``mode.txt`` holding ``locked``. Before that
+    run ``mode.txt`` holds ``plain``, so ``sc_pp`` extends nothing there."""
+    entries = _helper_libraries(directory, _SESSION_MODE)
+    root, home = helpers.git_project(directory)
+    mode = directory / _SESSION_MODE
     mode.parent.mkdir(parents=True)
     mode.write_text("plain")
     (root / "pipeline.py").write_text(_PIPELINE.format(mode=locked, other="o"))
@@ -206,7 +221,6 @@ def _helper_session_project(
         "PYTHONDONTWRITEBYTECODE": "1",
     }
     helpers.ok(helpers.run_pivot(root, home, "repro", extra_env=env))
-    return root
 
 
 async def _helper_snapshot_then_run(pipeline: api.PipelineLike) -> dict[str, StageCompleted]:
@@ -234,6 +248,7 @@ async def _helper_snapshot_then_run(pipeline: api.PipelineLike) -> dict[str, Sta
 )
 def test_a_session_confirms_again_after_its_run_writes_a_file_the_confirmation_read(
     tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
     hold: Callable[[list[str]], None],
     write: str,
     changes: bool,
@@ -246,16 +261,17 @@ def test_a_session_confirms_again_after_its_run_writes_a_file_the_confirmation_r
     holds, p/use skips after a restore of the edited ``other.txt``, and runs after a publication,
     which changed ``other.txt``."""
     locked = "plain" if changes else "extend"
-    mode = tmp_path / "project" / "data" / "p" / "mk" / "mode.txt"
-    entries = _helper_libraries(tmp_path, mode)
-    root = _helper_session_project(tmp_path, locked, entries)
+    root, _ = projects.git_project(
+        f"session-{locked}", functools.partial(_helper_session_seed, locked), tmp_path
+    )
+    mode = tmp_path / _SESSION_MODE
     if write == "publish":
         (root / "pipeline.py").write_text(_PIPELINE.format(mode=locked, other="o2"))
     if changes:
         _helper_replace(mode, "extend")
     else:
         _helper_replace(mode.parent / "other.txt", "edited")
-    hold(entries)
+    hold(_helper_entries(tmp_path))
 
     with agreement._loaded(root) as pipeline:
         results = anyio.run(functools.partial(_helper_snapshot_then_run, pipeline))

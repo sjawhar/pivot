@@ -6,22 +6,25 @@ module by its name; a module of pivot, or a definition of one, imported at the m
 ``if TYPE_CHECKING:`` block included, for annotations) or in a function around the call, by that
 import; a method of the class around through ``self`` or ``cls``; and a method of a class
 through the class, or through an instance of it: one made in place
-(``lock.StageLock(name, stages_dir).read``), one returned by a function whose annotation names
-the class (``expansion.stage_lock(...).read``), or a name bound to one (a parameter or variable
-annotated with the class, alone or in a union with None, a variable assigned one made, a value
-taken from a mapping whose values a class around it declares of the class:
-``held = evidence.defaults.get(key)``, a loop over ``evidence.defaults.values()``, an element of
-a variable assigned a literal container or a comprehension of instances of one class, or the
-target of a loop or a comprehension over one). A call of a class calls its ``__init__``.
+(``lock.StageLock(name, stages_dir).read``), one returned by a function or a method whose
+annotation names the class (``expansion.stage_lock(...).read``, ``self.resolution(path).path``),
+or a name bound to one (a parameter or variable annotated with the class, alone or in a union
+with None, a variable assigned one made or returned, a value taken from a mapping whose values a
+class around it declares of the class: ``held = evidence.defaults.get(key)``, a loop over
+``evidence.defaults.values()``, an element of a variable assigned a literal container or a
+comprehension of instances of one class, or the target of a loop or a comprehension over one). A
+call of a class calls its ``__init__``.
 
 An expression is a view when it is:
 
 - a name that the function around it, or a function around that one, binds to a view: a parameter
-  or a variable annotated with a view type (``View``, ``Foreseen`` or ``Disk``, or the shared
-  import overlay's backend, ``Backend``, ``ViewBackend`` or ``RecordsBackend``, under any module
-  prefix, also in a union with None), the first parameter of a method of a view type (``self``
-  in ``workspace.Foreseen``, ``restored_records.RecordsBackend``), or a variable assigned a view
-  (each branch of a conditional a view or None);
+  or a variable annotated with a view type (``view_classes``: a protocol a read goes through,
+  ``state_dir.View`` or the shared import overlay's backend ``restored_load.Backend``, or a class
+  of the modules scanned that defines each method one of them declares, ``workspace.Foreseen``,
+  ``workspace.Disk``, ``view_finder.ViewBackend``, ``restored_records.RecordsBackend``; under any
+  module prefix, also in a union with None), the first parameter of a method of a view type
+  (``self`` in ``workspace.Foreseen``, ``restored_records.RecordsBackend``), or a variable
+  assigned a view (each branch of a conditional a view or None);
 - a call of a function of pivot whose return annotation is a view (``fingerprint.scope_view()``,
   ``lock.view_of(foresee)``), or of a method of a view that returns one
   (``foreseen.workspace.trial()``);
@@ -40,13 +43,14 @@ An expression is a view when it is:
 Both scans walk a module the same way (``walk``): a class's body and each function's in a scope
 of their own, a function's defaults in its scope, and each branch of a write switch (an ``if``,
 or a conditional expression, that tests whether a foresight or the run's writes is None: a
-parameter, or an attribute its receiver's class sets itself, ``switch_attributes``) with
-whether the run alone takes it; after a switch whose other branch than the run's ends in
-``return`` or ``raise``, the rest of the block is the run's alone."""
+parameter, or an attribute its receiver's class sets itself and never to None,
+``switch_attributes``) with whether the run alone takes it; after a switch whose other branch
+than the run's ends in ``return`` or ``raise``, the rest of the block is the run's alone."""
 
 from __future__ import annotations
 
 import ast
+import functools
 import pathlib
 from typing import TYPE_CHECKING, NamedTuple, Protocol, cast
 
@@ -61,23 +65,27 @@ SOURCE = pathlib.Path(pivot.__file__).parent
 VIEW_MODULE = "storage/workspace.py"
 """The view's own module, where ``DISK`` is the view in every function."""
 
-VIEW_TYPES = frozenset({"View", "Foreseen", "Disk", "Backend", "ViewBackend", "RecordsBackend"})
-"""The types of a view: ``state_dir.View`` and its kinds, and the shared import overlay's backend
-(``restored_load.Backend``: ``view_finder.ViewBackend`` over a prediction's view,
-``restored_records.RecordsBackend`` over a child's records), which the overlay reads through."""
+VIEW_PROTOCOLS: tuple[tuple[str, str], ...] = (
+    ("state_dir.py", "View"),
+    ("restored_load.py", "Backend"),
+)
+"""The protocols a read goes through, by module and name: the view (``state_dir.View``) and the
+shared import overlay's backend (``restored_load.Backend``), which the overlay reads through. A
+view type is one of them, or a class that defines each method one of them declares
+(``view_classes``)."""
 
-_VIEW_CLASSES = ((VIEW_MODULE, "Foreseen"), (VIEW_MODULE, "Disk"), ("state_dir.py", "View"))
-"""The view's classes, by module and name, whose methods a view's method call resolves to."""
+FORESIGHT_TYPES = frozenset({"Foreseen", "ForeseenRestores", "ForeseenStores", "Foresight"})
+"""The types of a foresight, which a caller that makes the writes gives as None: the walk's view,
+its foreseen restores and stores, and what a prediction's steps and removals read beside the disk
+(``settle.Foresight``)."""
 
-FORESIGHT_TYPES = frozenset({"Foreseen", "ForeseenRestores", "ForeseenStores"})
-"""The types of a foresight, which a caller that makes the writes gives as None."""
-
-CARRIER_TYPES = frozenset({"ForeseenStores"})
-"""The foresight its holder reads the workspace through (``lock.view_of``: its view, the disk
-where it is None), which a read given it is given the view by."""
+CARRIER_TYPES = frozenset({"ForeseenStores", "Foresight"})
+"""The foresights their holder reads the workspace through (``lock.view_of``,
+``settle.StepWrites.view``, ``orphans.RemovalWrites.view``: its view, the disk where it is None),
+which a read given one is given the view by."""
 
 RUN_TYPES = frozenset({"RunWrites"})
-"""The type of the run's writes, which a prediction gives as None."""
+"""The type of the run's writes, which a prediction gives as None and never makes."""
 
 type Key = tuple[str, str]
 """A definition of pivot, by module and qualified name."""
@@ -104,9 +112,11 @@ class Imports(NamedTuple):
 
 class Call(NamedTuple):
     """One read or write: its line, the callee as written, for a call of a reader or a write
-    helper that function by module and qualified name, whether it reads the disk where the disk
-    is not the view (``DISK`` used, or None given for a required foresight), and, for a call, the
-    call as written with its arguments, or, for a use of the disk, where it stands."""
+    helper that function by module and qualified name, whether it takes the run's side where a
+    prediction foresees (a read of the disk where the disk is not the view: ``DISK`` used, or None
+    given for a required foresight; a write that makes the run's writes, ``RunWrites(...)``), and,
+    for a call, the call as written with its arguments, or, for a use of the disk, where it
+    stands."""
 
     line: int
     call: str
@@ -150,11 +160,18 @@ class Classes(NamedTuple):
     """Each class's attributes declared with a class, with that class."""
     views: Mapping[Key, frozenset[str]]
     """Each class's attributes declared as a view."""
+    carriers: Mapping[Key, frozenset[str]]
+    """Each class's attributes declared with a foresight its holder reads the workspace through
+    (``CARRIER_TYPES``) alone, never None (``status._Walk.foresight: settle.Foresight``)."""
     bases: Mapping[Key, tuple[Key, ...]]
     """Each class's bases the scan can tell."""
     values: Mapping[Key, Mapping[str, Key]]
     """Each class's attributes declared as a mapping whose values are of a class (``dict[int,
     _ExpectedDefaults]``), with that class."""
+    view_classes: frozenset[Key]
+    """Each view type of the modules scanned (``view_classes``)."""
+    view_types: frozenset[str]
+    """The names a view type is annotated by: those of ``view_classes`` and ``VIEW_PROTOCOLS``."""
 
 
 class Resolution(NamedTuple):
@@ -264,6 +281,17 @@ def is_type(annotation: ast.expr | None, types: frozenset[str]) -> bool:
             return False
 
 
+def _is_alone(annotation: ast.expr | None, types: frozenset[str]) -> bool:
+    """Whether ``annotation`` names one of ``types`` in no union, so never None (``is_type``)."""
+    match annotation:
+        case ast.Constant(value=str(text)):
+            return _is_alone(ast.parse(text, mode="eval").body, types)
+        case ast.BinOp():
+            return False
+        case _:
+            return is_type(annotation, types)
+
+
 def is_disk(node: ast.AST, imports: Imports | None = None) -> bool:
     """Whether ``node`` is ``DISK`` or a ``Disk()`` made, by any module prefix or an imported
     alias."""
@@ -283,6 +311,23 @@ def is_disk(node: ast.AST, imports: Imports | None = None) -> bool:
 def is_none(node: ast.expr | None) -> bool:
     """Whether ``node`` is the constant None."""
     return isinstance(node, ast.Constant) and node.value is None
+
+
+def can_be_none(value: ast.expr | None, nones: frozenset[str]) -> bool:
+    """Whether ``value`` can be None: the constant, a name of ``nones`` (each binding of which can
+    be), a conditional either branch of which can be (``None if d else d``), an ``and`` any of
+    whose values can be, or an ``or`` whose last value can be."""
+    match value:
+        case ast.IfExp(body=body, orelse=orelse):
+            return can_be_none(body, nones) or can_be_none(orelse, nones)
+        case ast.BoolOp(op=ast.And(), values=values):
+            return any(can_be_none(part, nones) for part in values)
+        case ast.BoolOp(op=ast.Or(), values=[*_, last]):
+            return can_be_none(last, nones)
+        case ast.Name(id=name):
+            return name in nones
+        case _:
+            return is_none(value)
 
 
 def decorator_name(decorator: ast.expr) -> str | None:
@@ -325,19 +370,58 @@ def _set_attributes(node: ast.ClassDef) -> Iterator[tuple[str, ast.expr | None]]
                     pass
 
 
+def _set_none(node: ast.ClassDef) -> frozenset[str]:
+    """Each ``self`` attribute a method of class ``node`` sets to a value that can be None
+    (``can_be_none``): ``self.foresee: ForeseenStores | None = None``, filled at a prediction's
+    first need."""
+    found = set[str]()
+    for statement in node.body:
+        if not isinstance(statement, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        positional = [*statement.args.posonlyargs, *statement.args.args]
+        if not positional:
+            continue
+        bound = positional[0].arg
+        for inner in own_nodes(statement):
+            match inner:
+                case ast.Assign(targets=targets, value=value) if can_be_none(value, frozenset()):
+                    found.update(
+                        target.attr
+                        for target in targets
+                        if isinstance(target, ast.Attribute)
+                        and isinstance(target.value, ast.Name)
+                        and target.value.id == bound
+                    )
+                case ast.AnnAssign(
+                    target=ast.Attribute(value=ast.Name(id=name), attr=attribute),
+                    value=ast.expr() as value,
+                ) if name == bound and can_be_none(value, frozenset()):
+                    found.add(attribute)
+                case _:
+                    pass
+    return frozenset(found)
+
+
 def switch_attributes(guarded: Mapping[str, ast.Module]) -> dict[Key, dict[str, bool]]:
     """Each attribute a class of ``guarded`` sets itself (``_set_attributes``) annotated with a
     foresight (True: the run gives it as None) or the run's writes (False), by class: a write
     switch where its receiver is of that class or one derived from it. A field the class's body
     declares (a ``NamedTuple``'s, a dataclass's) is none: whoever makes the record fills it, a
     prediction among them (``status._WalkInputs.foresight``, which ``walk_run_cache`` gives as
-    None), or the class fills it later (``_Planning.foresight``, at a prediction's first need)."""
+    None), or the class fills it later (``_Planning.foresight``, at a prediction's first need);
+    nor is an attribute a method of the class sets to None itself (``_set_none``), which it can
+    fill at a prediction's first need too. A foresight attribute set from a parameter with a None
+    default (``settle.StepWrites.foresight``) is one: each maker that leaves the parameter out
+    answers for that None where it makes the holder (``decide_path_scan``'s ``foresight=None``)."""
     found = dict[Key, dict[str, bool]]()
     for key, node in definitions(guarded).items():
         if not isinstance(node, ast.ClassDef):
             continue
+        lazy = _set_none(node)
         switches = dict[str, bool]()
         for name, annotation in _set_attributes(node):
+            if name in lazy:
+                continue
             if is_type(annotation, FORESIGHT_TYPES):
                 switches[name] = True
             elif is_type(annotation, RUN_TYPES):
@@ -620,16 +704,59 @@ def _declarations(node: ast.ClassDef) -> Iterator[tuple[str, ast.expr | None, bo
                 pass
 
 
+@functools.cache
+def _protocol_methods() -> tuple[frozenset[str], ...]:
+    """The methods each protocol of ``VIEW_PROTOCOLS`` declares, read from pivot's source, where
+    a protocol may be declared for the type checkers alone (``restored_load.Backend``)."""
+    found = list[frozenset[str]]()
+    for module, name in VIEW_PROTOCOLS:
+        declared = next(
+            node
+            for node in ast.walk(parse(module))
+            if isinstance(node, ast.ClassDef) and node.name == name
+        )
+        found.append(frozenset(_methods(declared)))
+    return tuple(found)
+
+
+def _methods(node: ast.ClassDef) -> Iterator[str]:
+    """The name of each method class ``node`` defines in its body."""
+    for statement in node.body:
+        if isinstance(statement, ast.FunctionDef | ast.AsyncFunctionDef):
+            yield statement.name
+
+
+def view_classes(known: Mapping[Key, Definition]) -> frozenset[Key]:
+    """Each view type among the classes of ``known``: a protocol of ``VIEW_PROTOCOLS``, or a class
+    that defines each method one of them declares (``workspace.Foreseen`` and ``workspace.Disk``
+    of ``state_dir.View``, ``view_finder.ViewBackend`` and ``restored_records.RecordsBackend`` of
+    ``restored_load.Backend``)."""
+    protocols = _protocol_methods()
+    return frozenset(
+        key
+        for key, node in known.items()
+        if isinstance(node, ast.ClassDef)
+        and (
+            key in VIEW_PROTOCOLS
+            or any(declared <= frozenset(_methods(node)) for declared in protocols)
+        )
+    )
+
+
 def classes(
     sources: Mapping[str, ast.Module],
     known: Mapping[Key, Definition],
     factories: Mapping[Key, Key],
 ) -> Classes:
     """What each class of ``sources`` declares (``Classes``): each attribute ``_declarations``
-    gives, by what its annotation, or the function that makes it, names."""
+    gives, by what its annotation, or the function that makes it, names; and the view types
+    among them (``view_classes``)."""
     imports = {module: imported(tree) for module, tree in sources.items()}
+    view_keys = view_classes(known)
+    view_types = frozenset(name for _, name in (*view_keys, *VIEW_PROTOCOLS))
     fields = dict[Key, dict[str, Key]]()
     views = dict[Key, frozenset[str]]()
+    carriers = dict[Key, frozenset[str]]()
     bases = dict[Key, tuple[Key, ...]]()
     values = dict[Key, dict[str, Key]]()
     for key, node in known.items():
@@ -638,16 +765,19 @@ def classes(
         module = key[0]
         own_fields = dict[str, Key]()
         own_views = set[str]()
+        own_carriers = set[str]()
         own_values = dict[str, Key]()
         for name, given, made in _declarations(node):
             if given is None:
                 continue
             if made:
                 held = _made_class(given, module, imports[module], known, factories)
-            elif is_type(given, VIEW_TYPES):
+            elif is_type(given, view_types):
                 own_views.add(name)
                 continue
             else:
+                if _is_alone(given, CARRIER_TYPES):
+                    own_carriers.add(name)
                 held = _annotated_class(given, module, imports[module], known)
                 mapped = _mapped_class(given, module, imports[module], known)
                 if mapped is not None:
@@ -656,13 +786,14 @@ def classes(
                 own_fields.setdefault(name, held)
         fields[key] = own_fields
         views[key] = frozenset(own_views)
+        carriers[key] = frozenset(own_carriers)
         values[key] = own_values
         bases[key] = tuple(
             base
             for base in (_class(base, module, imports[module], known) for base in node.bases)
             if base is not None
         )
-    return Classes(fields, views, bases, values)
+    return Classes(fields, views, carriers, bases, values, view_keys, view_types)
 
 
 def _lineage(classes: Classes, key: Key) -> Iterator[Key]:
@@ -680,9 +811,10 @@ def _lineage(classes: Classes, key: Key) -> Iterator[Key]:
 
 def class_of(node: ast.expr, scope: Scope, resolution: Resolution) -> Key | None:
     """The class of the instance ``node`` is, where the scan can tell: ``self`` or ``cls`` in a
-    method, a name bound to an instance, an instance made in place, an attribute, or a subscript
-    by a string, that the class of its receiver, or a base of it, declares with a class, or an
-    element of a name bound to a literal container of instances of one class."""
+    method, a name bound to an instance, an instance made in place or returned by a function or a
+    method whose annotation names the class, an attribute, or a subscript by a string, that the
+    class of its receiver, or a base of it, declares with a class, or an element of a name bound
+    to a literal container of instances of one class."""
     match node:
         case ast.Name(id="self" | "cls") if scope.owner is not None:
             return (resolution.module, scope.owner)
@@ -709,9 +841,24 @@ def class_of(node: ast.expr, scope: Scope, resolution: Resolution) -> Key | None
                 scope.imports,
                 resolution.definitions,
                 resolution.factories,
-            )
+            ) or _returned_class(func, scope, resolution)
         case _:
             return None
+
+
+def holds_carrier(node: ast.expr, scope: Scope, resolution: Resolution) -> bool:
+    """Whether ``node`` is an attribute of a receiver whose class the scan can tell, where that
+    class, or a base of it, declares the name with a foresight its holder reads the workspace
+    through alone, never None (``Classes.carriers``: ``self.foresight`` of ``status._Walk``)."""
+    match node:
+        case ast.Attribute(value=value, attr=name):
+            held = class_of(value, scope, resolution)
+            return held is not None and any(
+                name in resolution.classes.carriers.get(current, frozenset())
+                for current in _lineage(resolution.classes, held)
+            )
+        case _:
+            return False
 
 
 def is_view(node: ast.expr, scope: Scope, resolution: Resolution, *, disk: bool) -> bool:
@@ -743,14 +890,14 @@ def is_view(node: ast.expr, scope: Scope, resolution: Resolution, *, disk: bool)
             ):
                 found = [
                     resolution.definitions.get((module, f"{owner}.{func.attr}"))
-                    for module, owner in _VIEW_CLASSES
+                    for module, owner in resolution.classes.view_classes
                 ]
             else:
                 key = named(func, resolution.module, scope.imports)
                 found = [None if key is None else resolution.definitions.get(key)]
             return any(
                 isinstance(target, ast.FunctionDef | ast.AsyncFunctionDef)
-                and is_type(target.returns, VIEW_TYPES)
+                and is_type(target.returns, resolution.classes.view_types)
                 for target in found
             )
         case ast.IfExp(body=body, orelse=orelse):
@@ -774,11 +921,12 @@ def _bound_views(
     around it, and a method of the class ``owner`` where given: its own, the first parameter of a
     method of a view type (``self`` in ``Foreseen``), and those around it it does not take as a
     parameter of another type; ``DISK`` is a view there where ``disk``."""
+    view_types = resolution.classes.view_types
     taken = parameters(function)
-    names = {parameter.arg for parameter in taken if is_type(parameter.annotation, VIEW_TYPES)}
+    names = {parameter.arg for parameter in taken if is_type(parameter.annotation, view_types)}
     positional = [*function.args.posonlyargs, *function.args.args]
-    if owner is not None and owner.rpartition(".")[2] in VIEW_TYPES and positional:
-        names.add(positional[0].arg)
+    if owner is not None and (resolution.module, owner) in resolution.classes.view_classes:
+        names.update(parameter.arg for parameter in positional[:1])
     names.update(scope.views - {parameter.arg for parameter in taken})
     assignments = [
         node for node in nodes if isinstance(node, ast.Assign | ast.AnnAssign | ast.NamedExpr)
@@ -789,7 +937,7 @@ def _bound_views(
         for node in assignments:
             match node:
                 case ast.AnnAssign(target=ast.Name(id=name), annotation=annotation):
-                    if is_type(annotation, VIEW_TYPES):
+                    if is_type(annotation, view_types):
                         names.add(name)
                 case ast.Assign(targets=targets, value=value):
                     if is_view(value, here, resolution, disk=disk):
@@ -888,7 +1036,8 @@ def _bound_instances(
 ) -> dict[str, Key]:
     """The names bound to an instance of a class inside ``function``, defined in ``scope`` with
     its own imports: each parameter or variable annotated with a class; each variable assigned an
-    instance made by a constructor or factory, an attribute or a subscript whose class the scan
+    instance made by a constructor or factory, returned by a method whose annotation names the
+    class (``found = self.resolution(path)``), an attribute or a subscript whose class the scan
     can tell (``held = self.store``), or a value a mapping's ``get`` gives; each name a ``with``
     binds to an instance whose ``__enter__`` gives it (``with state.StateDB(...) as db``); for a
     variable assigned a literal list, tuple, set or dict, or a comprehension, of instances of one
@@ -915,9 +1064,12 @@ def _bound_instances(
                 ast.Assign(targets=[ast.Name(id=name)], value=ast.Call(func=func))
                 | ast.NamedExpr(target=ast.Name(id=name), value=ast.Call(func=func))
             ):
-                key = _made_class(func, module, imports, known, resolution.factories)
-                if key is None:
-                    key = _mapped_value(func, "get", scope._replace(instances=names), resolution)
+                here = scope._replace(instances=names)
+                key = (
+                    _made_class(func, module, imports, known, resolution.factories)
+                    or _mapped_value(func, "get", here, resolution)
+                    or _returned_class(func, here, resolution)
+                )
             case ast.Assign(
                 targets=[ast.Name(id=name)], value=ast.Attribute() | ast.Subscript() as value
             ):
@@ -1030,6 +1182,17 @@ def callee(
     if isinstance(definitions.get(key), ast.ClassDef):
         return Callee((key[0], f"{key[1]}.__init__"), True)
     return Callee(key, False)
+
+
+def _returned_class(func: ast.expr, scope: Scope, resolution: Resolution) -> Key | None:
+    """The class a call of the method ``func`` returns, where the scan can tell the method
+    (``callee``) and its return annotation names a class (``self.resolution(path)``)."""
+    match func:
+        case ast.Attribute(value=receiver, attr=name):
+            found = callee(receiver, name, scope, resolution)
+            return None if found is None else resolution.factories.get(found.key)
+        case _:
+            return None
 
 
 def parse(module: str) -> ast.Module:

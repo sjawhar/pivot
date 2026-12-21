@@ -244,29 +244,67 @@ class _PendingStage(NamedTuple):
     decision: skip.Decision  # the decision that sent the stage to the worker
 
 
+class _AheadState(Enum):
+    """Where a stage settled ahead of its start stands (``_Ahead``)."""
+
+    SETTLING = "settling"
+    """Its settle is under way and it has not started."""
+    WAITING_ON_LOCK = "waiting_on_lock"
+    """As ``SETTLING``, and the settle found an artifact lock not free: its start announces
+    WAITING_ON_LOCK, which a stage settling in its turn holds from that first wait until its
+    settle returns."""
+    SETTLED = "settled"
+    """Its settle returned and sent it to run: it waits for its turn (``_start_followers``)."""
+    STARTED = "started"
+    DROPPED = "dropped"
+    """The run starts no more stages (fail-fast, a cancel), so it never starts."""
+
+
+class _Leader(Enum):
+    """How far the running stage a stage settled ahead follows (``_Ahead.after``) has ended."""
+
+    RUNNING = "running"
+    ENDING = "ending"
+    """Its result is being taken (``Engine._collect``): no other stage takes its place before
+    its follower (``Engine._follower_waits``)."""
+    ENDED = "ended"
+    """Its result has taken its path: its follower may start (``Engine._start_followers``)."""
+
+
 @dataclass(slots=True)
 class _Ahead:
     """A ready stage settling, or settled to run, while every worker is busy
-    (``Engine._settle_ahead``). Until it starts (``started``) the stage is, to the scheduler, to
-    its events and to the run's records, a ready stage that no settle has reached: what its settle
-    decided waits for its start, and a stage that never starts lets its artifact locks go and keeps
-    none of the hashes its settle read."""
+    (``Engine._settle_ahead``). Until it starts, the stage is, to the scheduler, to its events
+    and to the run's records, a ready stage that no settle has reached: what its settle decided
+    waits for its start, and a stage that never starts lets its artifact locks go and keeps none
+    of the hashes its settle read unless its settle was stopped, which saves them as a stopped
+    settle in its turn does."""
 
     # The running stage whose worker and resources the stage takes once that stage's result has
-    # taken its path (``Engine._collect``), and None from then on
-    after: str | None
-    # That stage's result is being taken, or was: no other stage starts before this one
-    # (``Engine._follower_waits``)
-    claimed: bool = False
+    # taken its path (``Engine._collect``)
+    after: str
+    state: _AheadState = _AheadState.SETTLING
+    leader: _Leader = _Leader.RUNNING
     # Set once the stage is started or dropped
     turn: anyio.Event = field(default_factory=anyio.Event)
-    started: bool = False
-    # The run starts no more stages (fail-fast, a cancel): the stage never starts
-    dropped: bool = False
-    # The settle has returned or raised
-    returned: bool = False
-    # The settle found an artifact lock not free before the stage started
-    waited: bool = False
+    # When the settle began, and how long it took once it returned: the stage's duration counts
+    # its settle and leaves out only the wait between its settle's end and its start
+    began: float = field(default_factory=time.perf_counter)
+    settled_for: float = 0.0
+
+    @property
+    def started(self) -> bool:
+        return self.state is _AheadState.STARTED
+
+    @property
+    def pending(self) -> bool:
+        """Whether the stage may still start: neither started nor dropped."""
+        return self.state not in (_AheadState.STARTED, _AheadState.DROPPED)
+
+    @property
+    def settling(self) -> bool:
+        """Whether its settle is under way and it has not started."""
+        return self.state in (_AheadState.SETTLING, _AheadState.WAITING_ON_LOCK)
 
 
 @dataclass(slots=True)
@@ -775,7 +813,7 @@ def _remove_orphans(
     source = template["source"]
     producer = map_run.all_stages[source.producer]
     removed = list[str]()
-    writes = orphans.RemovalWrites(map_run.store, stop=stop)
+    writes = orphans.RemovalWrites(map_run.store, stop=stop, foresight=None)
     try:
         with orphans.orphans_to_remove(
             template,
@@ -831,7 +869,7 @@ def _remove_old_instances(
     (``exceptions.RunStopped``): those made before it are returned, and the rest stay for a later
     run."""
     removed = dict[str, list[str]]()
-    writes = orphans.RemovalWrites(store, stop=stop)
+    writes = orphans.RemovalWrites(store, stop=stop, foresight=None)
     for instance, stage in old.items():
         try:
             gone = _remove_orphan(
@@ -2762,7 +2800,7 @@ class Engine:
                     await run_push.finished.wait()
             finally:
                 lock.clear_locks_written()
-                config.forget_made_dirs()
+                config.stop_remembering_made_dirs()
 
         # A one-shot command reports a refused start of the pool once, as its Error, with no
         # stage line, once every settle has ended (``_meet_pool_refusal``).
@@ -2827,16 +2865,11 @@ class Engine:
         )
         if first_failed is None:
             return
-        blocked = self._scheduler.apply_fail_fast()
-        settling = {
-            name for name, ahead in self._ahead.items() if not ahead.started and not ahead.returned
-        }
-        for name in settling:
-            _ = self._scheduler.set_state(name, StageExecutionState.READY)
+        blocked = self._scheduler.apply_fail_fast(
+            keep={name for name, ahead in self._ahead.items() if ahead.settling}
+        )
         self._drop_ahead()
         for name, old_state in blocked:
-            if name in settling:
-                continue
             await self.emit(
                 StageStateChanged(
                     type="stage_state_changed",
@@ -3112,17 +3145,17 @@ class Engine:
         """Whether a stage settled ahead waits to take the place and the resources of a leader
         whose result is being taken, or was taken (``_collect``), and has not started yet."""
         return any(
-            ahead.claimed and not ahead.started and not ahead.dropped
-            for ahead in self._ahead.values()
+            ahead.leader is not _Leader.RUNNING and ahead.pending for ahead in self._ahead.values()
         )
 
     def _free_leaders(self) -> list[str]:
         """The running stages, in the order they went to workers, that no stage settled ahead
-        follows. None with one worker: there each stage settles in its turn, after the one before
-        it ended, as each prediction of the run takes them (``settle.StepWrites``)."""
+        and not started yet follows. None with one worker: there each stage settles in its turn,
+        after the one before it ended, as each prediction of the run takes them
+        (``settle.StepWrites``)."""
         if self._effective_max_workers <= 1:
             return []
-        followed = {ahead.after for ahead in self._ahead.values()}
+        followed = {ahead.after for ahead in self._ahead.values() if ahead.pending}
         return [
             pending.stage_name
             for pending in self._futures.values()
@@ -3169,7 +3202,7 @@ class Engine:
         those settles started, unless the run starts no more stages; returns how many."""
         started = 0
         for stage_name, ahead in list(self._ahead.items()):
-            if ahead.after is not None or ahead.started or ahead.dropped:
+            if ahead.leader is not _Leader.ENDED or not ahead.pending:
                 continue
             if self._cancel_event.is_set() or self._scheduler.stop_starting_new:
                 break
@@ -3180,16 +3213,25 @@ class Engine:
     async def _start_ahead_stage(self, stage_name: str, ahead: _Ahead, scope: _RunScope) -> None:
         """Start ``stage_name``, settled ahead, as the start pass starts a ready stage: its
         resources reserved, the stage counted as settling and its start time taken before the
-        first await, so its duration leaves out the wait for a worker, then announced PREPARING,
-        and WAITING_ON_LOCK where its settle still waits for an artifact lock. Its settle task
-        then does what the settle decided."""
-        ahead.started = True
-        ahead.after = None
+        first await, then announced PREPARING, and WAITING_ON_LOCK where its settle, still under
+        way, found an artifact lock not free (``_AheadState.WAITING_ON_LOCK``). Its duration
+        counts its settle's elapsed time and leaves out only the wait between the settle's end
+        and this start. Its settle task then does what the settle decided.
+
+        A stage started where its settle returned a cached result while its leader still runs
+        holds its resources and a place past the run's capacity until its completion lets them
+        go: that only keeps other stages from starting meanwhile, and it runs nothing on a
+        worker."""
+        now = time.perf_counter()
+        settled_for = now - ahead.began if ahead.settling else ahead.settled_for
+        waiting = ahead.state is _AheadState.WAITING_ON_LOCK
+        ahead.state = _AheadState.STARTED
         self._scheduler.acquire_resources(stage_name)
         self._settling.add(stage_name)
-        scope.start_times[stage_name] = time.perf_counter()
+        # The run's durations count from here (``_handle_stage_completion``)
+        scope.start_times[stage_name] = now - settled_for
         await self._set_stage_state(stage_name, StageExecutionState.PREPARING)
-        if ahead.waited and not ahead.returned:
+        if waiting:
             await self._set_stage_state(stage_name, StageExecutionState.WAITING_ON_LOCK)
         ahead.turn.set()
 
@@ -3203,16 +3245,19 @@ class Engine:
         (``_start_followers``). False where the run dropped it (``_drop_ahead``), or stopped
         starting stages while this settle was under way: the stage then ends as the ready stage
         it still is, blocked by fail-fast now or cancelled with the run's other ready stages."""
-        ahead.returned = True
-        if not ahead.started and not ahead.dropped:
-            if settled is None or settled.result is not None:
-                await self._start_ahead_stage(stage_name, ahead, scope)
-            elif self._cancel_event.is_set() or self._scheduler.stop_starting_new:
-                ahead.dropped = True
-                if scope.on_error == OnError.FAIL:
-                    await self._apply_fail_fast(scope.results, scope.run_id)
-            else:
-                await ahead.turn.wait()
+        if ahead.started:
+            return True
+        ahead.settled_for = time.perf_counter() - ahead.began
+        ahead.state = _AheadState.SETTLED
+        if settled is None or settled.result is not None:
+            await self._start_ahead_stage(stage_name, ahead, scope)
+            return True
+        if self._cancel_event.is_set() or self._scheduler.stop_starting_new:
+            ahead.state = _AheadState.DROPPED
+            if scope.on_error == OnError.FAIL:
+                await self._apply_fail_fast(scope.results, scope.run_id)
+            return False
+        await ahead.turn.wait()
         return ahead.started
 
     def _drop_ahead(self) -> None:
@@ -3222,8 +3267,8 @@ class Engine:
         ``_finalize_cancelled_stages``). A stage whose settle is under way is left to finish as a
         settle in its turn does (``_take_turn``)."""
         for ahead in self._ahead.values():
-            if not ahead.started and ahead.returned:
-                ahead.dropped = True
+            if ahead.state is _AheadState.SETTLED:
+                ahead.state = _AheadState.DROPPED
                 ahead.turn.set()
 
     async def _stop_when_cancelled(self, done: anyio.Event) -> None:
@@ -3258,8 +3303,8 @@ class Engine:
         """Move ``stage_name``, whose settle waits for an artifact lock, to WAITING_ON_LOCK. A
         stage settled ahead and not started yet stays ready: its start announces the wait
         (``_start_ahead_stage``)."""
-        if ahead is not None and not ahead.started:
-            ahead.waited = True
+        if ahead is not None and ahead.state is _AheadState.SETTLING:
+            ahead.state = _AheadState.WAITING_ON_LOCK
             return
         await self._set_stage_state(stage_name, StageExecutionState.WAITING_ON_LOCK)
 
@@ -3289,10 +3334,11 @@ class Engine:
         settle takes its dependency hashes from.
 
         With ``ahead``, the stage settles ahead of its start (``_settle_ahead``): what its settle
-        decided waits for that start (``_take_turn``). A stage the run drops before it starts ends
-        as a ready stage no settle reached: no failure line, its artifact locks let go, none of
-        the hashes its settle read kept, and the events fail-fast or the run's cancel give a
-        ready stage."""
+        decided, or its error, waits for that start (``_take_turn``). A stage that never starts
+        ends as a ready stage no settle reached: no failure line, its artifact locks let go, none
+        of the hashes its settle read kept unless the run's stop ended the settle, which saves
+        them (``settle.settle_stage``), and the events fail-fast or the run's cancel give a ready
+        stage."""
         settled: settle.Settled | None = None
         try:
             try:
@@ -3346,7 +3392,7 @@ class Engine:
                 ):
                     await self._apply_fail_fast(scope.results, scope.run_id)
             except exceptions.RunStopped:
-                if ahead is not None and not ahead.started:
+                if ahead is not None and ahead.pending:
                     return
                 if stage_name not in scope.results:
                     await self._end_cancelled(stage_name, scope)
@@ -3587,10 +3633,15 @@ class Engine:
         pending = self._futures.pop(future)
         stage_name = pending.stage_name
         follower = next(
-            (ahead for ahead in self._ahead.values() if ahead.after == stage_name), None
+            (
+                ahead
+                for ahead in self._ahead.values()
+                if ahead.after == stage_name and ahead.pending
+            ),
+            None,
         )
         if follower is not None:
-            follower.claimed = True
+            follower.leader = _Leader.ENDING
         start_time = scope.start_times.get(stage_name, time.perf_counter())
         try:
             # Workers write in another process, including partial outputs on failure; their
@@ -3627,7 +3678,7 @@ class Engine:
             await anyio.lowlevel.checkpoint_if_cancelled()
             await self._fail_stage(stage_name, exc, scope, pending.decision)
         if follower is not None:
-            follower.after = None
+            follower.leader = _Leader.ENDED
 
     async def _complete_stage(
         self,
@@ -4024,7 +4075,8 @@ class Engine:
     ) -> None:
         """Read ``stage_name``'s output summary into ``read`` (``_compute_output_summary``), and
         set ``read.done`` however the read ends. An error the read does not catch is kept for
-        the completion to raise where it awaits the summary, as when the read ran on its path."""
+        the completion, which raises it where it awaits the summary
+        (``_handle_stage_completion``)."""
         try:
             read.summary = await self._compute_output_summary(stage_name, state_dir)
         except anyio.get_cancelled_exc_class():
@@ -4719,7 +4771,16 @@ class Engine:
         coordinator = self._get_watch_coordinator()
         if coordinator is None:
             return False
-        return coordinator.should_filter_path(path, get_stage_state=self._get_stage_state)
+        return coordinator.should_filter_path(path, get_stage_state=self._watch_state)
+
+    def _watch_state(self, stage_name: str) -> StageExecutionState:
+        """``stage_name``'s state as the watch filter reads it: PREPARING for a stage whose
+        settle ahead of its start is under way, as for a stage settling in its turn, since
+        either settle can restore its outputs (``_settle_ahead``)."""
+        ahead = self._ahead.get(stage_name)
+        if ahead is not None and ahead.settling:
+            return StageExecutionState.PREPARING
+        return self._get_stage_state(stage_name)
 
     def _defer_event_for_stage(self, stage: str, event: InputEvent) -> None:
         """Defer an event until the stage completes."""

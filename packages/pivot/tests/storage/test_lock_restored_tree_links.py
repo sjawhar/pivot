@@ -189,6 +189,29 @@ def test_a_stages_directory_linked_into_a_restored_tree_lists_its_restored_locks
     assert foreseen == run == {"b": stages_dir / "b.lock"}
 
 
+@_PLACES
+def test_a_stages_directory_linked_into_a_restored_tree_lists_its_orphaned_files(
+    tmp_path: pathlib.Path, place: Callable[[pathlib.Path, pathlib.Path, dict[str, bytes]], None]
+) -> None:
+    """.pivot/stages is a user's symlink to data/a (in the control, a directory holding the same
+    files of its own); the run restores data/a, whose listing holds b's lock beside a listing and
+    a restart proof of ``old``, which no stage is. The prediction's report of the files of no
+    registered stage (``lock.find_orphaned_locks``) lists the restored directory and finds both,
+    as the run's report does once the restore ran."""
+    files = {"b.lock": b"lock\n", "old=x.listing": b"listing\n", "old.incremental": b"proof\n"}
+    data_a = tmp_path / "data" / "a"
+    stages_dir = tmp_path / ".pivot" / "stages"
+    place(stages_dir, data_a, files)
+    view = workspace.Foreseen.empty()
+    view.restore(data_a, _helper_restored(tmp_path / "cache", files))
+
+    foreseen = lock.find_orphaned_locks(stages_dir, {"b"}, view)
+    _helper_restore_on_disk(data_a, files)
+    run = lock.find_orphaned_locks(stages_dir, {"b"}, workspace.DISK)
+
+    assert foreseen == run == ["old.incremental", "old=x.listing"]
+
+
 def _helper_listing(relpath: str) -> tuple[bytes, DirHash]:
     """The bytes and record of the listing of a directory holding the file ``relpath``."""
     members = listing.DirListing(

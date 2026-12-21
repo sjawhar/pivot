@@ -494,10 +494,10 @@ def test_a_write_bit_a_failed_restore_sets_lets_a_later_stage_restore_in_every_w
     p/k/m@x, whose key p/k/s's listing lacks. With one worker and `--keep-going`, `pivot repro`
     restores k1, fails p/k, restores p/k/s into the directory p/k made writable, expands p/k/m and
     removes p/k/m@x. Each prediction the test reads decides p/k/s and p/k/m's instances so, and
-    status and the dry run name p/k/m@x removed. `pivot status p/k` walks p/k alone, then the
-    whole pipeline again for its orphan and lock-file reports, keeping the bit p/k's failed step
-    set: that walk restores p/k/s and expands p/k/m as the run does, so its lock-file report
-    names p/k/m@x's lock, which a run of p/k keeps."""
+    status and the dry run name p/k/m@x removed. `pivot repro p/k` runs p/k alone: it reaches
+    neither p/k/s nor p/k/m, which is mapped over p/k/s's directory, so it keeps p/k/m@x's files
+    and leaves p/k/s's lock, whose listing lacks x, as it is: `pivot status p/k` counts p/k/m@x's
+    files among the lock files of removed stages, judged by that lock."""
     root, _ = helpers.git_project(tmp_path)
     helpers.ok(agreement._cli(root, "config", "set", "core.max_workers", "1"))
     (root / "pipeline.py").write_text(_KEPT_AND_TREE)
@@ -516,6 +516,14 @@ def test_a_write_bit_a_failed_restore_sets_lets_a_later_stage_restore_in_every_w
     shutil.rmtree(folder / "s")
     folder.chmod(0o555)
 
+    kept = map_removal_project.instance_files(root, "p/k/m@x")
+    producer = {
+        name: (root / ".pivot" / "stages" / name).read_bytes()
+        for name in map_removal_project.instance_files(root, "p/k/s")
+    }
+    copy = tmp_path / "target-run" / "project"
+    shutil.copytree(root, copy, symlinks=True)
+    target_run = agreement._cli(copy, "repro", "p/k", "--jsonl")
     targeted = agreement._cli(root, "status", "p/k", "--json")
     predicted = agreement._prediction(root, extra=_KEEP_GOING, surfaces=_surfaces(request))
     ran = agreement._run(root, extra=_KEEP_GOING)
@@ -534,5 +542,13 @@ def test_a_write_bit_a_failed_restore_sets_lets_a_later_stage_restore_in_every_w
     helpers.ok(targeted)
     document = json.loads(targeted.stdout)
     assert [row["name"] for row in document["stages"] if row["status"] == "orphaned"] == []
-    lock_reports = [line for line in document.get("suggestions", []) if "lock" in line]
-    assert lock_reports == [map_removal_project.removed_stage_report(1)], document
+    assert [line for line in document.get("suggestions", []) if "lock" in line] == [
+        map_removal_project.removed_stage_report(len(kept))
+    ], document
+    reached = [name for name in helpers.completed_stages(target_run.stdout) if "/k/" in name]
+    assert reached == [], target_run.stdout
+    assert map_removal_project.instance_files(copy, "p/k/m@x") == kept != [], target_run.stdout
+    assert {
+        name: (copy / ".pivot" / "stages" / name).read_bytes()
+        for name in map_removal_project.instance_files(copy, "p/k/s")
+    } == producer, "the run of p/k leaves p/k/s's lock and listing as they were"

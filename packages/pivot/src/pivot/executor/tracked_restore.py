@@ -158,8 +158,11 @@ def restore_tracked(
         target["restored_members"] = source.members
 
     checkout_modes = config.get_checkout_mode_order()
-    with run_writes.noting():
-        try:
+    restored: bool | None = None
+    # Outside the note, so the note re-raises the restore's own error over a refused cache drop;
+    # a note's error after a completed restore is not the restore's.
+    try:
+        with run_writes.noting():
             restored = cache.restore_from_cache(
                 path,
                 source.hash,
@@ -170,11 +173,11 @@ def restore_tracked(
                 before_swap=functools.partial(ownership.refuse_swap, project_root, target),
                 recorded=recorded,
             )
-        except OSError as e:
-            if not tolerate_missing:
-                raise
-            _warn_failed(path, e)
-            return Outcome.FAILED
+    except OSError as e:
+        if not tolerate_missing or restored is not None:
+            raise
+        _warn_failed(path, e)
+        return Outcome.FAILED
     return Outcome.RESTORED if restored else Outcome.ABSENT
 
 

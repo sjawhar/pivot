@@ -20,7 +20,7 @@ from tests.integration import test_state_dir_exit_flush as watch_helpers
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
-    from pivot import fingerprint
+    from tests import conftest
 
 pytestmark = pytest.mark.usefixtures("fact_check")
 
@@ -478,7 +478,7 @@ import json
 import os
 import pathlib
 import sys
-from pivot import discovery, loaded_source, registry
+from pivot import discovery, loaded_source, registry, view_finder
 from pivot.executor import admission, core
 root = pathlib.Path(sys.argv[1])
 pipeline = discovery.discover_pipeline(project_root=root)
@@ -491,8 +491,7 @@ context = admission._ProbeContext(
     argv=tuple(sys.argv),
     flags=tuple(admission._launcher_flags()),
     candidates=(),
-    records={},
-    fds=(),
+    changes=view_finder.OverlayRecords({}, (), None),
 )
 children, reason = admission._probe_children(
     {"worker": core.CHILD_MODULES["worker"]},
@@ -1385,7 +1384,7 @@ _SETTLED = (
 
 
 def test_a_settle_after_a_note_that_changed_nothing_takes_worker_lookups_by_their_facts(
-    settled_around_a_note: Callable[[str], None], fact_check: fingerprint.FactCheck
+    settled_around_a_note: Callable[[str], None], fact_check: conftest.FactCheck
 ) -> None:
     """A stage reads a library module by name, which a project module could hide, so its check
     asks where a worker imports it. A run's settle after a note that changed nothing takes that

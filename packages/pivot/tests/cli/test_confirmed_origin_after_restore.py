@@ -144,6 +144,19 @@ _PLAN = {"a": "kept", "x": "after", "y": "before"}
 _REFUSAL = "a worker would import"
 _LOCKED = {"plain.txt": "plain", "extend.txt": "extend", "empty.txt": ""}
 """What p/mk writes into each mode file of its output, so what its lock records."""
+# The sitecustomize of hold: the pivot process alone imports CFR_HOLD. Where CFR_CONFIRMED names a
+# file, each interpreter that confirms worker origins writes a line there as it starts: whether
+# the file CFR_MODE names still stands.
+_HOLD_SITE = """\
+import os
+import sys
+
+if len(sys.orig_argv) > 1 and os.path.basename(sys.orig_argv[1]) == "pivot":
+    __import__(os.environ["CFR_HOLD"])
+elif "CFR_CONFIRMED" in os.environ and "report_worker_origins" in " ".join(sys.orig_argv):
+    with open(os.environ["CFR_CONFIRMED"], "a") as noted:
+        noted.write("stood\\n" if os.path.lexists(os.environ["CFR_MODE"]) else "gone\\n")
+"""
 
 
 @pytest.fixture(scope="module")
@@ -154,7 +167,8 @@ def projects(tmp_path_factory: pytest.TempPathFactory) -> helpers.SharedProjects
 def _helper_build_libraries(root: pathlib.Path) -> dict[str, str]:
     """The libraries every row's commands import, outside each project: ``pp`` in ``liba`` and
     ``libb`` (restore and publication), ``pp`` with ``alt_a`` and ``alt_b`` in ``removal``, and
-    ``hold``, whose ``sitecustomize`` imports ``CFR_HOLD`` in the ``pivot`` process alone."""
+    ``hold``, whose ``sitecustomize`` (``_HOLD_SITE``) imports ``CFR_HOLD`` in the ``pivot``
+    process alone."""
     root.mkdir()
     liba, libb, removal, hold = (root / name for name in ("liba", "libb", "removal", "hold"))
     (liba / "pp" / "ns").mkdir(parents=True)
@@ -176,11 +190,7 @@ def _helper_build_libraries(root: pathlib.Path) -> dict[str, str]:
         (removal / name).parent.mkdir(parents=True, exist_ok=True)
         (removal / name).write_text(text)
     hold.mkdir()
-    (hold / "sitecustomize.py").write_text(
-        "import os\nimport sys\n\n"
-        + "if len(sys.orig_argv) > 1 and os.path.basename(sys.orig_argv[1]) == 'pivot':\n"
-        + "    __import__(os.environ['CFR_HOLD'])\n"
-    )
+    (hold / "sitecustomize.py").write_text(_HOLD_SITE)
     (root / "seed-mode.txt").write_text("plain")
     # The held modules' files must be older, as each command reads its own start, than the
     # margin within which Pivot cannot trust a module imported before its recorder.
@@ -394,9 +404,12 @@ def test_a_kept_confirmation_is_asked_again_after_a_run_removal_of_a_file_its_im
     instances, so one run skips p/early and p/plan, removes the orphans p/t@x and p/t@y with their
     outputs at p/t's expansion, and only then settles p/late@a. No stage runs before it, so the
     removal is the one write between p/early's check, which confirms where a worker imports
-    ``pp.sub``, and p/late@a's, which must ask again. Where the file said ``after``, a worker now
+    ``pp.sub``, and p/late@a's, which must ask again. The run's first confirming interpreter,
+    p/early's, starts while the file stands, so the run holds a confirmation made before the
+    removal that p/late@a's check could reuse. Where the file said ``after``, a worker now
     imports ``pp.sub`` from ``alt_a`` while the program holds ``alt_b``'s, and the run refuses
-    p/late@a; where it said ``before``, it runs ``alt_a``'s code."""
+    p/late@a, which only a confirmation made after the removal finds; where it said ``before``,
+    it runs ``alt_a``'s code."""
     root, home = projects.git_project(
         "removal", functools.partial(_helper_removal_seed, libraries=libraries), tmp_path
     )
@@ -404,7 +417,11 @@ def test_a_kept_confirmation_is_asked_again_after_a_run_removal_of_a_file_its_im
     mode = data / f"t@{mode_key}.txt"
     assert mode.read_text() == f"{_PLAN[mode_key]}\n"
     (root / "pipeline.py").write_text(_REMOVAL_PIPELINE + _LATE)
-    env = _helper_env(libraries, "removal", CFR_HOLD="pp.sub", CFR_MODE=str(mode))
+    confirmed = tmp_path / "confirmed.txt"
+    confirmed.write_text("")
+    env = _helper_env(
+        libraries, "removal", CFR_HOLD="pp.sub", CFR_MODE=str(mode), CFR_CONFIRMED=str(confirmed)
+    )
 
     ran = helpers.run_pivot(root, home, "repro", "--jsonl", extra_env=env)
 
@@ -414,6 +431,7 @@ def test_a_kept_confirmation_is_asked_again_after_a_run_removal_of_a_file_its_im
         shown
     )
     assert [os.path.lexists(data / f"t@{key}.txt") for key in _PLAN] == [True, False, False]
+    assert confirmed.read_text().split()[:1] == ["stood"], shown
     assert stages["p/late@a"]["outcome"] == late, shown
     assert (_REFUSAL in str(stages["p/late@a"]["reason"])) == (late == "cannot_run"), shown
     output = data / "late@a.txt"

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-import subprocess
-import sys
+import shutil
 from typing import TYPE_CHECKING
 
 import pytest
@@ -29,12 +28,9 @@ def run_record() -> Generator[None]:
 
 
 def _helper_removed_by_another_process(path: Path) -> None:
-    """Remove ``path`` and everything under it from another process, as a user's ``rm -rf``
-    while the run goes on would: this one's remembered directories stay remembered."""
-    subprocess.run(
-        [sys.executable, "-c", "import shutil, sys; shutil.rmtree(sys.argv[1])", str(path)],
-        check=True,
-    )
+    """Remove ``path`` and everything under it as a user's ``rm -rf`` while the run goes on
+    would: past the run's own removals, so its remembered directories stay remembered."""
+    shutil.rmtree(path)
 
 
 def _helper_lock_data(code: str) -> LockData:

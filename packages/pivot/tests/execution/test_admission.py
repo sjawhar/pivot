@@ -28,11 +28,13 @@ import pytest
 from packaging import specifiers, version
 
 from pivot import (
+    config,
     discovery,
     exceptions,
     fingerprint,
     loaded_source,
     loaders,
+    path_walk,
     restored_load,
     restored_records,
     view_finder,
@@ -42,7 +44,7 @@ from pivot.cli import _run_common
 from pivot.executor import admission
 from pivot.executor import core as executor_core
 from pivot.storage import cache, listing, lock, restore_record, workspace
-from tests import editable_finders, helpers, installed_dists
+from tests import conftest, editable_finders, helpers, installed_dists
 
 if TYPE_CHECKING:
     from unittest.mock import MagicMock
@@ -103,7 +105,7 @@ def _hidden_project(
 
 def _assert_hidden(root: pathlib.Path | None, modules: Sequence[str], items: Sequence[str]) -> None:
     with pytest.raises(exceptions.HiddenDependencyError) as caught:
-        admission.refuse_hidden_dependencies(root, modules, executor_core.POOL_CHILDREN)
+        admission.refuse_hidden_dependencies(root, modules, executor_core.POOL_CHILDREN, None)
     _assert_hidden_details(str(caught.value), items)
 
 
@@ -197,7 +199,10 @@ def test_a_candidate_that_hides_no_child_import_is_allowed(
     )
     root = _hidden_project(tmp_path, monkeypatch, files, cwd)
     spy = mocker.spy(admission, "_probe_children")
-    assert admission.refuse_hidden_dependencies(root, modules, executor_core.POOL_CHILDREN) is None
+    assert (
+        admission.refuse_hidden_dependencies(root, modules, executor_core.POOL_CHILDREN, None)
+        is None
+    )
     assert bool(spy.call_count) is probes
 
 
@@ -244,7 +249,7 @@ def test_an_edited_main_is_probed_again(
     root = _hidden_project(tmp_path, monkeypatch, {"click/__init__.py": ""})
     monkeypatch.syspath_prepend(mains)
     monkeypatch.syspath_prepend(root)
-    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
     main.write_text("import click\n")
     _assert_hidden(root, (), [item])
 
@@ -269,7 +274,10 @@ def test_an_edited_helper_of_main_is_probed_again(
     monkeypatch.syspath_prepend(root)
     spy = mocker.spy(admission, "_probe_children")
     for _ in range(2):
-        assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+        assert (
+            admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None)
+            is None
+        )
     assert spy.call_count == 2, "each check probes"
     assert set(spy.call_args.args[0]) == set(executor_core.POOL_CHILDREN), "every child again"
     helper.write_text("import click\n")
@@ -431,7 +439,9 @@ def test_child_admission_preserves_worker_import_policy(
     message: str | None = None
     try:
         assert (
-            admission.refuse_hidden_dependencies(root, loader_modules, executor_core.POOL_CHILDREN)
+            admission.refuse_hidden_dependencies(
+                root, loader_modules, executor_core.POOL_CHILDREN, None
+            )
             is None
         )
     except exceptions.HiddenDependencyError as error:
@@ -581,7 +591,10 @@ def test_an_optional_candidate_survives_a_failed_clean_load(
 
     message: str | None = None
     try:
-        assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+        assert (
+            admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None)
+            is None
+        )
     except exceptions.HiddenDependencyError as error:
         message = str(error)
 
@@ -683,7 +696,9 @@ def test_a_candidate_survives_a_failed_clean_load_another_module_catches(
     spy = mocker.spy(admission, "_probe_children")
 
     with pytest.raises(exceptions.HiddenDependencyError) as caught:
-        admission.refuse_hidden_dependencies(root, loader_modules, executor_core.POOL_CHILDREN)
+        admission.refuse_hidden_dependencies(
+            root, loader_modules, executor_core.POOL_CHILDREN, None
+        )
 
     assert spy.call_count == 1, "the calendar suspect must trigger the child probes"
     assert _probe_reason(spy) is None, _probe_reason(spy)
@@ -731,7 +746,9 @@ def test_a_later_caught_load_keeps_the_first_candidate_winner(
     spy = mocker.spy(admission, "_probe_children")
 
     with pytest.raises(exceptions.HiddenDependencyError) as caught:
-        admission.refuse_hidden_dependencies(root, loader_modules, executor_core.POOL_CHILDREN)
+        admission.refuse_hidden_dependencies(
+            root, loader_modules, executor_core.POOL_CHILDREN, None
+        )
 
     assert spy.call_count == 1, "the repeat_target suspect must trigger the child probes"
     assert _probe_reason(spy) is None, _probe_reason(spy)
@@ -759,7 +776,9 @@ def _helper_assert_manual_loader_admission(
     """
     message: str | None = None
     try:
-        assert admission.refuse_hidden_dependencies(root, ("manual_loader",), children) is None
+        assert (
+            admission.refuse_hidden_dependencies(root, ("manual_loader",), children, None) is None
+        )
     except exceptions.HiddenDependencyError as error:
         message = str(error)
 
@@ -1499,7 +1518,9 @@ def test_an_alias_or_earlier_library_keeps_its_ordinary_loader(
     spy = mocker.spy(admission, "_probe_children")
 
     assert (
-        admission.refuse_hidden_dependencies(root, ("manual_loader",), executor_core.POOL_CHILDREN)
+        admission.refuse_hidden_dependencies(
+            root, ("manual_loader",), executor_core.POOL_CHILDREN, None
+        )
         is None
     )
 
@@ -3943,7 +3964,10 @@ def test_a_namespace_that_gains_an_init_is_probed_again(
     monkeypatch.syspath_prepend(root)
     spy = mocker.spy(admission, "_probe_children")
     for _ in range(2):
-        assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+        assert (
+            admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None)
+            is None
+        )
     assert spy.call_count == 2, "each check probes"
     assert set(spy.call_args.args[0]) == set(executor_core.POOL_CHILDREN), "every child again"
     (external / "driver_helpers" / "__init__.py").write_text("import click\nclick.echo\n")
@@ -3981,7 +4005,7 @@ def test_a_main_module_in_the_root_runs_from_the_root(
     spy = mocker.spy(admission, "_probe_children")
     assert (
         admission.refuse_hidden_dependencies(
-            root, loaders.Text.imports_on_save, executor_core.POOL_CHILDREN
+            root, loaders.Text.imports_on_save, executor_core.POOL_CHILDREN, None
         )
         is None
     )
@@ -4031,14 +4055,14 @@ def test_the_manager_probe_runs_main_with_the_coordinators_arguments(
     root = _hidden_project(tmp_path, monkeypatch, _HARMLESS_SUSPECTS)
     spy = mocker.spy(admission, "_probe_children")
     monkeypatch.setattr(sys, "argv", [str(main), "repro"])
-    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
     assert _probe_reason(spy) is None, "the manager's run of main got the coordinator's arguments"
     monkeypatch.setattr(sys, "argv", [str(main), "run"])
     _assert_hidden(root, (), [item])
     assert spy.call_count == 2, "other arguments are measured by the next check's probes"
     assert set(spy.call_args.args[0]) == set(executor_core.POOL_CHILDREN), "every child again"
     monkeypatch.setattr(sys, "argv", [str(main), "repro"])
-    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
     assert spy.call_count == 3, "the first arguments are measured again"
     assert set(spy.call_args.args[0]) == set(executor_core.POOL_CHILDREN), "every child again"
 
@@ -4085,7 +4109,8 @@ def test_a_removed_bytecode_file_of_a_mains_helper_is_probed_again(
     spy = mocker.spy(admission, "_probe_children")
     for _ in range(2):
         assert (
-            admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+            admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None)
+            is None
         ), "the accepted bytecode imports no click"
     assert spy.call_count == 2, "each check probes"
     assert set(spy.call_args.args[0]) == set(executor_core.POOL_CHILDREN), "every child again"
@@ -4130,7 +4155,7 @@ def test_a_mains_helper_bytecode_changed_by_the_measured_run_is_probed_again(
     item = f"click/ would replace module 'click' ({_hidden_description('click')})"
     root, _ = _helper_stale_helper_project(tmp_path, monkeypatch, main_text)
     spy = mocker.spy(admission, "_probe_children")
-    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
     assert _probe_reason(spy) is None, "the measured run imported the stale bytecode"
     _assert_hidden(root, (), [item])
     assert spy.call_count == 2, "main's change of the bytecode is measured by the next check"
@@ -4187,9 +4212,9 @@ def test_a_main_module_runs_the_bytecode_where_its_manager_looks(
     monkeypatch.syspath_prepend(mains)
     monkeypatch.syspath_prepend(root)
     spy = mocker.spy(admission, "_probe_children")
-    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None, (
-        "the manager runs the bytecode, which imports no click"
-    )
+    assert (
+        admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
+    ), "the manager runs the bytecode, which imports no click"
     assert _probe_reason(spy) is None, "no probe may fail"
     bytecode.unlink()
     _assert_hidden(root, (), [item])
@@ -4247,9 +4272,9 @@ def test_a_source_of_mains_run_whose_mtime_alone_moved_is_probed_again(
     item = f"click/ would replace module 'click' ({_hidden_description('click')})"
     root, source, bytecode = stale(tmp_path, monkeypatch)
     spy = mocker.spy(admission, "_probe_children")
-    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None, (
-        "the accepted bytecode imports no click"
-    )
+    assert (
+        admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
+    ), "the accepted bytecode imports no click"
     contents = (source.read_bytes(), bytecode.read_bytes())
     status = source.stat()
     os.utime(source, ns=(status.st_atime_ns, status.st_mtime_ns + 1_000_000_000))
@@ -4285,9 +4310,9 @@ def test_a_data_file_main_reads_changed_between_checks_is_probed_again(
     monkeypatch.setattr(admission, "_main_preparation", lambda: {"init_main_from_path": str(main)})
     root = _hidden_project(tmp_path, monkeypatch, {"click/__init__.py": ""})
     spy = mocker.spy(admission, "_probe_children")
-    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None, (
-        "main read 0 and imported no click"
-    )
+    assert (
+        admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
+    ), "main read 0 and imported no click"
     switch.write_text("1")
     _assert_hidden(root, (), [item])
     assert "manager" in spy.call_args.args[0], "the manager is probed again"
@@ -4317,7 +4342,8 @@ def test_a_worker_import_of_user_code_is_measured_at_each_check(
     monkeypatch.syspath_prepend(root)
     spy = mocker.spy(admission, "_probe_children")
     assert (
-        admission.refuse_hidden_dependencies(root, (module,), executor_core.POOL_CHILDREN) is None
+        admission.refuse_hidden_dependencies(root, (module,), executor_core.POOL_CHILDREN, None)
+        is None
     ), "the worker read 0 and imported no click"
     switch.write_text("1")
     _assert_hidden(root, (module,), [item])
@@ -4340,11 +4366,11 @@ if __name__ == "__main__":
     # As discovery puts the project on the coordinator's path.
     sys.path.insert(0, str(root))
     loaders = (module.stem,)
-    admission.refuse_hidden_dependencies(root, loaders, core.POOL_CHILDREN)
+    admission.refuse_hidden_dependencies(root, loaders, core.POOL_CHILDREN, None)
     print("FIRST_CHECK_PASSED", flush=True)
     module.write_text("import colorsys\\n\\nVALUE = colorsys.rgb_to_hls(0, 0, 0)\\n")
     try:
-        admission.refuse_hidden_dependencies(root, loaders, core.POOL_CHILDREN)
+        admission.refuse_hidden_dependencies(root, loaders, core.POOL_CHILDREN, None)
     except exceptions.HiddenDependencyError as error:
         print(str(error), file=sys.stderr)
         sys.exit(1)
@@ -4407,7 +4433,8 @@ def test_a_later_change_of_the_inherited_environment_is_probed(
     spy = mocker.spy(admission, "_probe_children")
     for _ in range(2):
         assert (
-            admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+            admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None)
+            is None
         ), "a manager that starts without safe-path mode imports no html"
     assert spy.call_count == 2, "each check probes"
     assert set(spy.call_args.args[0]) == set(executor_core.POOL_CHILDREN), "every child again"
@@ -4451,12 +4478,13 @@ def test_probes_start_in_the_environment_the_check_read(
         late = _LateSafePathRun(patched)
         patched.setattr(subprocess, "run", late)
         assert (
-            admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+            admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None)
+            is None
         ), "the probes started in the environment the check read"
         assert late.started, "the probes started through subprocess.run"
     assert _probe_reason(spy) is None, "no probe may fail"
     assert os.environ.get("PYTHONSAFEPATH") is None, "the variable is gone again"
-    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
 
 
 def test_a_root_namespace_portion_joins_the_installed_namespace_in_mains_run(
@@ -4496,7 +4524,7 @@ if __name__ == "__main__":
     )
     assert root == tmp_path / "project"
     spy = mocker.spy(admission, "_probe_children")
-    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
     assert _probe_reason(spy) is None, "no probe may fail"
     value, *portions = observed.read_text().splitlines()
     assert value == "local", "main's run imported the helper from the root's portion"
@@ -4555,7 +4583,7 @@ def test_the_child_probes_start_together(
     barrier.start()
     spy = mocker.spy(admission, "_probe_children")
     try:
-        result = admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN)
+        result = admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None)
     finally:
         barrier.join(120)
     assert not barrier.is_alive(), "the barrier never finished"
@@ -4594,7 +4622,7 @@ def test_names_held_by_sitecustomize_are_not_new_child_imports(
     monkeypatch.syspath_prepend(startup)
     monkeypatch.syspath_prepend(root)
     spy = mocker.spy(admission, "_probe_children")
-    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
     assert spy.call_count == 1
 
 
@@ -4720,7 +4748,7 @@ def test_a_link_to_the_library_module_a_child_imports_is_allowed(
     root = _hidden_project(tmp_path, monkeypatch, {})
     _helper_link(root, name, linked)
     spy = mocker.spy(admission, "_probe_children")
-    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
     assert spy.call_count == 1, "the link is a suspect, so the check probes"
 
 
@@ -4784,7 +4812,7 @@ def test_an_alias_without_the_context_that_imports_a_dependency_is_allowed(
     root = _helper_file_context_alias_project(tmp_path, monkeypatch)
     spy = mocker.spy(admission, "_probe_children")
 
-    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
 
     assert spy.call_count == 1, "the alias is checked rather than ignored"
     assert _probe_reason(spy) is None, "no probe may fail"
@@ -4815,7 +4843,7 @@ def test_an_alias_cache_file_created_by_import_selects_a_measured_dependency(
     spy = mocker.spy(admission, "_probe_children")
 
     with pytest.raises(exceptions.HiddenDependencyError) as caught:
-        admission.refuse_hidden_dependencies(root, ("probe_dep",), children)
+        admission.refuse_hidden_dependencies(root, ("probe_dep",), children, None)
 
     _assert_hidden_details(str(caught.value), [item])
     assert spy.call_count == 1, "the dependency is measured in the worker's import phase"
@@ -4845,7 +4873,7 @@ def test_a_root_alias_is_not_used_by_a_start_only_child_running_from_a_subfolder
     )
     spy = mocker.spy(admission, "_probe_children")
 
-    assert admission.refuse_hidden_dependencies(root, (), {"trackers": child}) is None
+    assert admission.refuse_hidden_dependencies(root, (), {"trackers": child}, None) is None
 
     assert spy.call_count == 1, "the startup import is measured rather than skipped"
     assert _probe_reason(spy) is None, "no probe may fail"
@@ -4872,7 +4900,7 @@ def test_a_workers_later_import_uses_a_root_alias_absent_from_its_startup_path(
     spy = mocker.spy(admission, "_probe_children")
 
     with pytest.raises(exceptions.HiddenDependencyError) as caught:
-        admission.refuse_hidden_dependencies(root, (), {"worker": child})
+        admission.refuse_hidden_dependencies(root, (), {"worker": child}, None)
 
     _assert_hidden_details(str(caught.value), [item])
     assert spy.call_count == 1, "only the worker's imports are measured"
@@ -4928,7 +4956,9 @@ def _helper_assert_tracker_startup_winner(
     )
     spy = mocker.spy(admission, "_probe_children")
 
-    assert admission.refuse_hidden_dependencies(root, (), executor_core.TRACKER_CHILDREN) is None
+    assert (
+        admission.refuse_hidden_dependencies(root, (), executor_core.TRACKER_CHILDREN, None) is None
+    )
 
     assert spy.call_count == 1, "the actual tracker child is probed"
     assert set(spy.call_args.args[0]) == set(executor_core.TRACKER_CHILDREN)
@@ -5001,7 +5031,7 @@ def test_a_tracker_startup_root_winner_is_refused_without_a_cwd_alias(
     spy = mocker.spy(admission, "_probe_children")
 
     with pytest.raises(exceptions.HiddenDependencyError) as caught:
-        admission.refuse_hidden_dependencies(root, (), executor_core.TRACKER_CHILDREN)
+        admission.refuse_hidden_dependencies(root, (), executor_core.TRACKER_CHILDREN, None)
 
     _assert_hidden_details(
         str(caught.value), [f"random.py would replace module 'random' ({library})"]
@@ -5123,7 +5153,7 @@ def test_a_worker_loader_that_loads_the_root_module_by_its_file_is_refused(
 
     with pytest.raises(exceptions.HiddenDependencyError) as caught:
         admission.refuse_hidden_dependencies(
-            root, ("probe_loader",), {"worker": executor_core.CHILD_MODULES["worker"]}
+            root, ("probe_loader",), {"worker": executor_core.CHILD_MODULES["worker"]}, None
         )
 
     _assert_hidden_details(
@@ -5143,7 +5173,7 @@ def test_a_worker_loader_that_loads_the_library_module_by_its_file_runs(
 
     assert (
         admission.refuse_hidden_dependencies(
-            root, ("probe_loader",), {"worker": executor_core.CHILD_MODULES["worker"]}
+            root, ("probe_loader",), {"worker": executor_core.CHILD_MODULES["worker"]}, None
         )
         is None
     )
@@ -5164,7 +5194,7 @@ def test_a_plain_module_alias_with_a_synthetic_dotted_module_is_allowed(
     monkeypatch.setattr(admission, "_main_preparation", lambda: {"init_main_from_path": str(main)})
     spy = mocker.spy(admission, "_probe_children")
 
-    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
 
     assert spy.call_count == 1, "the alias is checked rather than ignored"
     assert _probe_reason(spy) is None, "no probe may fail"
@@ -5261,7 +5291,7 @@ def test_an_alias_with_api_compatible_but_different_bytecode_is_allowed(
     assert copied[0] is not value[0]
     spy = mocker.spy(admission, "_probe_children")
 
-    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
 
     assert spy.call_count == 1, "the alias's imports are checked"
     assert _probe_reason(spy) is None, "no probe may fail"
@@ -5276,13 +5306,13 @@ def test_a_link_beside_the_bytecode_its_child_wrote_is_allowed_at_the_next_check
     link = _helper_link(root, "copy.py", linked)
     monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
     assert not _helper_cache_path(link, monkeypatch).exists(), "the alias cache starts absent"
-    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None, (
-        "the first run"
-    )
+    assert (
+        admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
+    ), "the first run"
     assert _helper_cache_path(link, monkeypatch).is_file()
-    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None, (
-        "the second run reads the bytecode its child wrote"
-    )
+    assert (
+        admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
+    ), "the second run reads the bytecode its child wrote"
 
 
 def test_selected_alias_bytecode_under_a_prefix_imports_a_hidden_dependency(
@@ -5345,9 +5375,9 @@ def test_a_link_under_a_prefix_is_allowed_at_the_next_check(
     root = _hidden_project(tmp_path, monkeypatch, {})
     link = _helper_link(root, "yaml", linked)
     monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(prefix))
-    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None, (
-        "the first run"
-    )
+    assert (
+        admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
+    ), "the first run"
     for source in sorted(link.glob("*.py")):
         py_compile.compile(
             str(source),
@@ -5355,9 +5385,9 @@ def test_a_link_under_a_prefix_is_allowed_at_the_next_check(
             invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP,
             doraise=True,
         )
-    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None, (
-        "the second run reads the bytecode its children wrote"
-    )
+    assert (
+        admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
+    ), "the second run reads the bytecode its children wrote"
 
 
 def test_other_code_at_the_cache_path_of_a_submodule_no_child_imports_is_allowed(
@@ -5377,7 +5407,7 @@ def test_other_code_at_the_cache_path_of_a_submodule_no_child_imports_is_allowed
         unused, _helper_cache_path(unused, monkeypatch, prefix), tmp_path / "scratch"
     )
     monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(prefix))
-    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
 
 
 def test_a_link_to_a_library_compiled_without_debug_ranges_is_allowed(
@@ -5399,7 +5429,7 @@ def test_a_link_to_a_library_compiled_without_debug_ranges_is_allowed(
     )
     assert compiled.returncode == 0, compiled.stdout + compiled.stderr
     _helper_link(root, "yaml", package)
-    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
 
 
 def test_a_link_checked_without_debug_ranges_and_then_with_them_is_allowed(
@@ -5413,9 +5443,9 @@ def test_a_link_checked_without_debug_ranges_and_then_with_them_is_allowed(
     root = _hidden_project(tmp_path, monkeypatch, {})
     link = _helper_link(root, "copy.py", linked)
     monkeypatch.setenv("PYTHONNODEBUGRANGES", "1")
-    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None, (
-        "the first run"
-    )
+    assert (
+        admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
+    ), "the first run"
     compiled = subprocess.run(
         [sys.executable, "-m", "py_compile", str(link)],
         capture_output=True,
@@ -5426,9 +5456,9 @@ def test_a_link_checked_without_debug_ranges_and_then_with_them_is_allowed(
     assert compiled.returncode == 0, compiled.stdout + compiled.stderr
     assert _helper_cache_path(link, monkeypatch).is_file()
     monkeypatch.delenv("PYTHONNODEBUGRANGES")
-    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None, (
-        "the second run reads the bytecode its child wrote"
-    )
+    assert (
+        admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
+    ), "the second run reads the bytecode its child wrote"
 
 
 def test_a_link_to_pyyaml_with_its_extension_module_is_allowed(
@@ -5446,7 +5476,7 @@ def test_a_link_to_pyyaml_with_its_extension_module_is_allowed(
     linked = _helper_pyyaml_package()
     root = _hidden_project(tmp_path, monkeypatch, {})
     _helper_link(root, "yaml", linked)
-    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
 
 
 def test_a_link_added_between_two_checks_is_judged_with_every_child(
@@ -5458,11 +5488,11 @@ def test_a_link_added_between_two_checks_is_judged_with_every_child(
     linked = _helper_pyyaml_package()
     root = _hidden_project(tmp_path, monkeypatch, {"colorsys.py": ""})
     spy = mocker.spy(admission, "_probe_children")
-    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
     _helper_link(root, "yaml", linked)
-    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None, (
-        "the link is judged at the second check"
-    )
+    assert (
+        admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
+    ), "the link is judged at the second check"
     assert [set(call.args[0]) for call in spy.call_args_list] == [
         set(executor_core.POOL_CHILDREN),
         set(executor_core.POOL_CHILDREN),
@@ -5478,7 +5508,7 @@ def test_alias_bytecode_added_after_a_check_imports_a_hidden_dependency_at_the_n
     root = _hidden_project(tmp_path, monkeypatch, {"html.py": ""})
     link = _helper_link(root, "copy.py", linked)
     spy = mocker.spy(admission, "_probe_children")
-    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
     _helper_compile_alias_code(
         link,
         _helper_cache_path(link, monkeypatch),
@@ -5551,7 +5581,7 @@ def test_without_an_import_session_the_cwd_is_checked_on_its_own_path(
     candidate.unlink()
     (cwd / "yaml").mkdir()
     (cwd / "yaml/__init__.py").write_text("")
-    assert admission.refuse_hidden_dependencies(None, (), executor_core.POOL_CHILDREN) is None
+    assert admission.refuse_hidden_dependencies(None, (), executor_core.POOL_CHILDREN, None) is None
 
 
 @pytest.mark.parametrize(
@@ -5592,7 +5622,7 @@ def test_a_failed_child_probe_refuses_every_suspect(
     started = time.monotonic()
     for _ in range(2):
         with pytest.raises(exceptions.HiddenDependencyError) as caught:
-            admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN)
+            admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None)
         result = cast("tuple[dict[str, object], str | None]", spy.spy_return)
         assert result[0] == {}
         reason = result[1]
@@ -5641,7 +5671,7 @@ def test_a_failed_read_of_the_c_environment_refuses_every_suspect(
     monkeypatch.setenv("PIVOT_NATIVE_ENV_SENTINEL", sentinel)
     monkeypatch.setattr(importlib.util, "module_from_spec", _ReusedPosix())
     with pytest.raises(exceptions.HiddenDependencyError) as caught:
-        admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN)
+        admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None)
     message = str(caught.value)
     assert message.count(" would replace module ") == len(items), message
     assert [message.count(item) for item in items] == [1] * len(items), message
@@ -5701,7 +5731,7 @@ def record(*args, **kwargs):
 
 with unittest.mock.patch.object(admission, "_probe_children", side_effect=record):
     try:
-        admission.refuse_hidden_dependencies(root, (), core.POOL_CHILDREN)
+        admission.refuse_hidden_dependencies(root, (), core.POOL_CHILDREN, None)
     except RuntimeError as error:
         (root.parent / "bootstrapping").write_text(str(error))
         raise
@@ -5758,7 +5788,7 @@ def test_a_bootstrapping_process_starts_no_tracker_check(
     scandir = mocker.spy(os, "scandir")
     probe = mocker.spy(admission, "_probe_children")
     with pytest.raises(RuntimeError) as caught:
-        admission.refuse_hidden_dependencies(root, (), executor_core.TRACKER_CHILDREN)
+        admission.refuse_hidden_dependencies(root, (), executor_core.TRACKER_CHILDREN, None)
     assert "bootstrapping" in str(caught.value)
     assert "if __name__ == '__main__':" in str(caught.value)
     scandir.assert_not_called()
@@ -5780,7 +5810,7 @@ for assignment in sys.argv[2:]:
     name, _, value = assignment.partition("=")
     os.environ[name] = value
 try:
-    admission.refuse_hidden_dependencies(root, (), core.TRACKER_CHILDREN)
+    admission.refuse_hidden_dependencies(root, (), core.TRACKER_CHILDREN, None)
 except exceptions.HiddenDependencyError as error:
     print(str(error), file=sys.stderr)
     sys.exit(1)
@@ -5875,7 +5905,7 @@ if __name__ == "__main__":
     root = pathlib.Path(sys.argv[1])
     sys.path.insert(0, str(root))
     try:
-        admission.refuse_hidden_dependencies(root, (), core.POOL_CHILDREN)
+        admission.refuse_hidden_dependencies(root, (), core.POOL_CHILDREN, None)
     except exceptions.HiddenDependencyError as error:
         print(str(error), file=sys.stderr)
         sys.exit(1)
@@ -5909,7 +5939,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(root))
     try:
         admission.refuse_hidden_dependencies(
-            root, (), {"worker": core.CHILD_MODULES["worker"]}
+            root, (), {"worker": core.CHILD_MODULES["worker"]}, None
         )
     except exceptions.HiddenDependencyError as error:
         print(str(error), file=sys.stderr)
@@ -6011,7 +6041,7 @@ def test_an_unlistable_folder_gives_no_candidate(
     monkeypatch.syspath_prepend(root)
     monkeypatch.delenv("PYTHONPATH", raising=False)
     spy = mocker.spy(admission, "_probe_children")
-    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
     spy.assert_not_called()
 
 
@@ -6046,7 +6076,10 @@ def test_each_pool_start_probes_every_child(
     root = _hidden_project(tmp_path, monkeypatch, {"html/__init__.py": "", "colorsys.py": ""})
     spy = mocker.spy(admission, "_probe_children")
     for _ in range(2):
-        assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+        assert (
+            admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None)
+            is None
+        )
     assert [set(call.args[0]) for call in spy.call_args_list] == [
         set(executor_core.POOL_CHILDREN),
         set(executor_core.POOL_CHILDREN),
@@ -6077,7 +6110,7 @@ def _restored_in_view(path: pathlib.Path) -> lock.ForeseenStores:
             pivot_types.FileHash(hash="0123456789abcdef", isexec=False), None, size=1
         ),
     )
-    return lock.ForeseenStores.apart(None, view=view)
+    return lock.ForeseenStores(cache.Published(None), view)
 
 
 @pytest.mark.parametrize(
@@ -6096,7 +6129,10 @@ def test_a_module_the_view_restores_is_refused_as_the_disk_would_be(
     root = _hidden_project(tmp_path, monkeypatch, {}, cwd)
     modules = tuple(loaders.Text.imports_on_save)
     foresee = _restored_in_view(root.resolve() / restored)
-    assert admission.refuse_hidden_dependencies(root, modules, executor_core.POOL_CHILDREN) is None
+    assert (
+        admission.refuse_hidden_dependencies(root, modules, executor_core.POOL_CHILDREN, None)
+        is None
+    )
 
     with pytest.raises(exceptions.HiddenDependencyError) as caught:
         admission.refuse_hidden_dependencies(root, modules, executor_core.POOL_CHILDREN, foresee)
@@ -6160,7 +6196,7 @@ def _removed_in_view(path: pathlib.Path) -> lock.ForeseenStores:
     """A prediction's stores, whose view holds a removal of the run that deletes ``path``."""
     view = workspace.Foreseen.empty()
     view.remove([path])
-    return lock.ForeseenStores.apart(None, view=view)
+    return lock.ForeseenStores(cache.Published(None), view)
 
 
 def _directory_restored_in_view(path: pathlib.Path) -> lock.ForeseenStores:
@@ -6179,7 +6215,7 @@ def _directory_restored_in_view(path: pathlib.Path) -> lock.ForeseenStores:
             listing.DirListing(files=files, empty_dirs=[]),
         ),
     )
-    return lock.ForeseenStores.apart(None, view=view)
+    return lock.ForeseenStores(cache.Published(None), view)
 
 
 @pytest.mark.parametrize(
@@ -6205,7 +6241,7 @@ def test_a_working_directory_the_view_deletes_fails_as_the_runs_getcwd_does(
     (root / "sub").rmdir()
 
     with pytest.raises(FileNotFoundError) as ran:
-        admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN)
+        admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None)
 
     assert (foreseen.value.errno, foreseen.value.strerror, foreseen.value.filename) == (
         ran.value.errno,
@@ -6233,7 +6269,7 @@ def test_a_search_path_entry_resolves_as_the_run_finds_it(
     )
     alias.unlink()
 
-    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
 
     foreseen, ran = (call.args[1] for call in probe.call_args_list)
     assert str(alias) in ran
@@ -6296,7 +6332,9 @@ def test_an_extension_module_setuptools_maps_runs_from_a_private_copy(
     assert _probe_reason(spy) is None, _probe_reason(spy)
     _assert_hidden_details(str(caught.value), [item])
     context = cast("admission._ProbeContext", spy.call_args.args[4])
-    copy = restored_records.RecordsBackend(context.records).extension(str(restored))
+    copy = restored_records.RecordsBackend(context.changes.records, path_walk).extension(
+        str(restored)
+    )
     assert copy is not None and not os.path.lexists(copy)
     if hasattr(os, "memfd_create"):
         assert copy.startswith("/proc/self/fd/")
@@ -6304,12 +6342,76 @@ def test_an_extension_module_setuptools_maps_runs_from_a_private_copy(
         assert not pathlib.Path(copy).is_relative_to(tmp_path)
 
     with pytest.raises(exceptions.HiddenDependencyError) as on_disk:
-        admission.refuse_hidden_dependencies(root, modules, executor_core.POOL_CHILDREN)
+        admission.refuse_hidden_dependencies(root, modules, executor_core.POOL_CHILDREN, None)
 
     reason = _probe_reason(spy)
     assert reason is not None and "_xxhash" in reason, reason
     _assert_hidden_details(str(on_disk.value), [item], reason)
     assert not os.path.lexists(restored)
+
+
+def test_an_extension_module_setuptools_maps_to_a_link_a_restore_makes_loads_from_its_object(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """As the private copy's case, with the restore checking the extension module out as a
+    symlink to its object, which the cache holds: the probe loads it from that object, its
+    module's file being the restored path, so copy.py is refused alone, with no failed probe, as
+    the run refuses it once the restore wrote the link."""
+    root = _hidden_project(tmp_path, monkeypatch, {"copy.py": ""})
+    found = importlib.util.find_spec("xxhash._xxhash")
+    assert found is not None and found.origin is not None
+    extension = pathlib.Path(found.origin)
+    restored = tmp_path / "mapped" / extension.name
+    mapping = {"_xxhash": str(restored.parent / "_xxhash")}
+    editable_finders.install_setuptools(monkeypatch, "ext", mapping)
+    startup = tmp_path / "startup"
+    startup.mkdir()
+    (startup / "sitecustomize.py").write_text(
+        editable_finders.setuptools_site(tmp_path / "site-packages", "ext", mapping)
+    )
+    monkeypatch.setenv("PYTHONPATH", str(startup))
+    library = tmp_path / "library"
+    library.mkdir()
+    (library / "ext_user.py").write_text(
+        f"import _xxhash\nif _xxhash.__file__ != {str(restored)!r}:\n    raise SystemExit(5)\n"
+    )
+    monkeypatch.syspath_prepend(str(library))
+    files = tmp_path / "cache" / "files"
+    key = "0123456789abcdef"
+    held = cache.get_cache_path(files, key)
+    held.parent.mkdir(parents=True)
+    shutil.copyfile(extension, held)
+    view = workspace.Foreseen.empty()
+    view.restore(
+        restored,
+        restore_record.Restored(
+            pivot_types.FileHash(hash=key, isexec=False),
+            None,
+            size=held.stat().st_size,
+            checkouts={"": restore_record.Checkout(config.CheckoutMode.SYMLINK, held)},
+        ),
+    )
+    modules = (*loaders.Text.imports_on_save, "ext_user")
+    spy = mocker.spy(admission, "_probe_children")
+
+    with pytest.raises(exceptions.HiddenDependencyError) as predicted:
+        admission.refuse_hidden_dependencies(
+            root,
+            modules,
+            executor_core.POOL_CHILDREN,
+            lock.ForeseenStores(cache.Published(files), view),
+        )
+    assert _probe_reason(spy) is None, _probe_reason(spy)
+    restored.parent.mkdir()
+    restored.symlink_to(held)
+    with pytest.raises(exceptions.HiddenDependencyError) as ran:
+        admission.refuse_hidden_dependencies(root, modules, executor_core.POOL_CHILDREN, None)
+
+    assert _probe_reason(spy) is None, _probe_reason(spy)
+    _assert_hidden_details(
+        str(ran.value), [f"copy.py would replace module 'copy' ({_hidden_description('copy')})"]
+    )
+    assert str(predicted.value) == str(ran.value)
 
 
 def _restore_probe_source(
@@ -6351,7 +6453,7 @@ def test_a_project_module_an_editables_finder_maps_to_itself_is_an_alias_once_re
     library.mkdir()
     (library / "mod_user.py").write_text("import mod\n")
     monkeypatch.syspath_prepend(str(library))
-    stores = lock.ForeseenStores.apart(tmp_path / "cache", view=workspace.Foreseen.empty())
+    stores = lock.ForeseenStores(cache.Published(tmp_path / "cache"), workspace.Foreseen.empty())
     if written == "restored":
         _restore_probe_source(stores, module, "VALUE = 1\n", "1234567890abcdef")
     else:
@@ -6361,9 +6463,49 @@ def test_a_project_module_an_editables_finder_maps_to_itself_is_an_alias_once_re
         root, ("mod_user",), _ONLY_LOADER_CHILD, stores
     )
     module.write_text("VALUE = 1\n")
-    ran = admission.refuse_hidden_dependencies(root, ("mod_user",), _ONLY_LOADER_CHILD)
+    ran = admission.refuse_hidden_dependencies(root, ("mod_user",), _ONLY_LOADER_CHILD, None)
 
     assert (predicted, ran) == (None, None)
+
+
+class _OwnSourceLoader(importlib.machinery.SourceFileLoader):
+    """The `.py` loader of a path hook of a program's own, as `beartype.claw` installs one."""
+
+
+@pytest.mark.parametrize("written", ["restored", "kept"])
+def test_a_project_module_a_hook_of_its_own_loads_is_no_alias_of_the_one_editables_maps(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, written: str
+) -> None:
+    """As the alias's case, with a path hook of the program's own first in `sys.path_hooks`, whose
+    `.py` loader is a `SourceFileLoader` subclass: the project folder's `mod.py` loads under that
+    loader and the `editables` finder's under Python's own, so the folder's module is no alias
+    but a candidate, which the run's probe sees a worker's import load and refuses. Where a
+    restore the view records writes `mod.py`, the prediction keeps the loader the hook makes for
+    it and refuses as the run does."""
+    root = _hidden_project(tmp_path, monkeypatch, {})
+    module = root / "mod.py"
+    editable_finders.install_editables(monkeypatch, "mapped", {"mod": str(module)})
+    hook = importlib.machinery.FileFinder.path_hook((_OwnSourceLoader, [".py"]))
+    monkeypatch.setattr(sys, "path_hooks", [hook, *sys.path_hooks])
+    monkeypatch.setattr(sys, "path_importer_cache", {})
+    library = tmp_path / "library"
+    library.mkdir()
+    (library / "mod_user.py").write_text("import mod\n")
+    monkeypatch.syspath_prepend(str(library))
+    stores = lock.ForeseenStores(cache.Published(tmp_path / "cache"), workspace.Foreseen.empty())
+    if written == "restored":
+        _restore_probe_source(stores, module, "VALUE = 1\n", "1234567890abcdef")
+    else:
+        module.write_text("VALUE = 1\n")
+
+    with pytest.raises(exceptions.HiddenDependencyError) as predicted:
+        admission.refuse_hidden_dependencies(root, ("mod_user",), _ONLY_LOADER_CHILD, stores)
+    module.write_text("VALUE = 1\n")
+    with pytest.raises(exceptions.HiddenDependencyError) as ran:
+        admission.refuse_hidden_dependencies(root, ("mod_user",), _ONLY_LOADER_CHILD, None)
+
+    assert "mod.py would replace module 'mod'" in str(ran.value), str(ran.value)
+    assert str(predicted.value) == str(ran.value)
 
 
 @pytest.mark.parametrize("written", ["restored", "kept"])
@@ -6397,7 +6539,7 @@ def test_a_namespace_portion_replaces_a_removed_module_in_the_probe(
         generated.parent.mkdir()
         generated.write_text(source)
     with pytest.raises(exceptions.HiddenDependencyError) as ran:
-        admission.refuse_hidden_dependencies(root, ("portion_user",), _ONLY_LOADER_CHILD)
+        admission.refuse_hidden_dependencies(root, ("portion_user",), _ONLY_LOADER_CHILD, None)
     item = f"colorsys.py would replace module 'colorsys' ({_hidden_description('colorsys')})"
     _assert_hidden_details(str(ran.value), [item])
     assert str(predicted.value) == str(ran.value)
@@ -6449,7 +6591,7 @@ def test_an_unreadable_search_path_directory_does_not_cancel_the_probe(
         ),
     )
     messages = list[str]()
-    for foresee in (lock.ForeseenStores.apart(None, view=workspace.Foreseen.empty()), None):
+    for foresee in (lock.ForeseenStores(cache.Published(None), workspace.Foreseen.empty()), None):
         with pytest.raises(exceptions.HiddenDependencyError) as caught:
             admission.refuse_hidden_dependencies(
                 root, ("package_user",), _ONLY_LOADER_CHILD, foresee
@@ -6506,7 +6648,7 @@ def test_an_unreadable_editable_name_does_not_cancel_the_other_suspects(
         ),
     )
     messages = list[str]()
-    for foresee in (lock.ForeseenStores.apart(None, view=workspace.Foreseen.empty()), None):
+    for foresee in (lock.ForeseenStores(cache.Published(None), workspace.Foreseen.empty()), None):
         with pytest.raises(exceptions.HiddenDependencyError) as caught:
             admission.refuse_hidden_dependencies(root, ("colorsys",), _ONLY_LOADER_CHILD, foresee)
         messages.append(str(caught.value))
@@ -6573,7 +6715,7 @@ def test_the_prediction_uses_no_more_monitoring_tools_than_the_runs_probe(
     )
     source = "import colorsys\n" if case.imports else "VALUE = 1\n"
     generated = root / "generated_monitoring.py"
-    stores = lock.ForeseenStores.apart(tmp_path / "cache", view=workspace.Foreseen.empty())
+    stores = lock.ForeseenStores(cache.Published(tmp_path / "cache"), workspace.Foreseen.empty())
     _restore_probe_source(stores, generated, source, "1234567890abcdef")
     messages = list[str | None]()
     for foresee in (stores, None):
@@ -6631,7 +6773,7 @@ def test_a_confirmation_without_a_free_tool_falls_back_through_the_same_workspac
         + loaded_source._CONFIRM_PROGRAM,
     )
     target = library / "monitoring_confirm.py"
-    stores = lock.ForeseenStores.apart(tmp_path / "cache", view=workspace.Foreseen.empty())
+    stores = lock.ForeseenStores(cache.Published(tmp_path / "cache"), workspace.Foreseen.empty())
     if written == "restored":
         _restore_probe_source(stores, target, "VALUE = 2\n", "1234567890abcdef")
     else:
@@ -6738,7 +6880,7 @@ def test_a_platform_limit_of_the_confirming_interpreter_is_named_and_refuses_the
     monkeypatch.setattr(loaded_source, "_confirmed", {})
     monkeypatch.setattr(loaded_source, "_confirmed_held", set[tuple[tuple[str, ...], str]]())
     monkeypatch.syspath_prepend(str(root))
-    stores = lock.ForeseenStores.apart(tmp_path / "cache", view=workspace.Foreseen.empty())
+    stores = lock.ForeseenStores(cache.Published(tmp_path / "cache"), workspace.Foreseen.empty())
     if written == "restored":
         _restore_probe_source(stores, native, "native\n", "1234567890abcdef")
     else:
@@ -6784,7 +6926,7 @@ def test_a_platform_limit_of_a_probe_that_exits_cleanly_is_named(
         "try:\n    import probe_native\nexcept ImportError:\n    pass\nimport copy\n"
     )
     monkeypatch.syspath_prepend(str(library))
-    stores = lock.ForeseenStores.apart(tmp_path / "cache", view=workspace.Foreseen.empty())
+    stores = lock.ForeseenStores(cache.Published(tmp_path / "cache"), workspace.Foreseen.empty())
     if written == "restored":
         _restore_probe_source(stores, native, "native\n", "1234567890abcdef")
     else:
@@ -6809,7 +6951,7 @@ _SETTLED = (
 
 
 def test_a_settle_after_a_note_that_changed_nothing_takes_worker_lookups_by_their_facts(
-    settled_around_a_note: Callable[[str], None], fact_check: fingerprint.FactCheck
+    settled_around_a_note: Callable[[str], None], fact_check: conftest.FactCheck
 ) -> None:
     """A stage reads a library module by name, which a hidden dependency would replace, so its
     check asks where a worker imports it. A run's settle after a note that changed nothing takes

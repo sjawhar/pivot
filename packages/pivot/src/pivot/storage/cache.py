@@ -566,7 +566,7 @@ def walk_artifact_members(
     neither: the dependency hash of a directory input (``store.WorkspaceStore.hash_artifact``),
     so a file ``.pivotignore`` names never makes the input's consumers stale, and a decision's
     check of a directory as the run's earlier removals leave it (``state_dir.View.skipped``,
-    through ``stage_files.hash_output``). An entry it names is left out and a directory it names
+    which ``hash_directory`` adds). An entry it names is left out and a directory it names
     is not entered. Never pass it where the walk feeds the cache or a restore: a file left out
     there is lost on restore.
     A symlink to an object in the cache (left by a symlink checkout; see ``_cache_object_key``)
@@ -769,17 +769,25 @@ def hash_directory(
 
     Read through ``view``: one whose resolution the run's earlier writes remove
     (``View.removed``) is missing, unread; a directory a restore of the run writes there
-    (``View.restored``) is its listing, unread; a restore inside a directory on disk
-    (``View.restored_in``) replaces what stood at its path (``restore_record.restored_listing``),
-    which the walk leaves out unread. ``ignored`` leaves members out of both as out of a walk.
+    (``View.restored``) is its listing, unread; a restore inside it (``View.restored_in``)
+    replaces what stood at its path (``restore_record.restored_listing``), which the walk leaves
+    out unread; an entry a removal deletes there before (``View.skipped``) is left out of the
+    listing or the walk, unread, as is all below it, but for what a later restore inside it writes
+    again. ``ignored`` leaves members out of every part as out of a walk.
     """
     restored = view.restored(path)
+    skipped = view.skipped(path)
+    entries = view.restored_in(path)
     if restored is not None:
         if not restored.holds():
-            raise state_dir_mod.os_error(errno.ENOENT, path)
+            raise state_dir_mod.os_error(restored.missing_errno(), path)
         members = restored.directory()
         if members is None:
             raise state_dir_mod.os_error(errno.ENOTDIR, path)
+        if skipped is not None:
+            members = _without_removed(members, skipped)
+        if entries:
+            members = restore_record.restored_listing(members, entries)
         return filter_listing(members, _keeps_every_member if ignored is None else ignored)
     if view.removed(path):
         raise state_dir_mod.os_error(errno.ENOENT, path)
@@ -789,7 +797,6 @@ def hash_directory(
     left_out = list[pathlib.Path]()
     cache_root = None if cache_dir is None else resolve_cache_root(cache_dir)
     foreseen = list[tuple[str, str]]()
-    entries = view.restored_in(path)
     walk_artifact_members(
         os.fspath(path),
         "",
@@ -797,8 +804,8 @@ def hash_directory(
         files,
         dirs,
         left_out,
-        functools.partial(_replaced, frozenset(relpath for relpath, _ in entries), ignored)
-        if entries
+        functools.partial(_replaced, frozenset(relpath for relpath, _ in entries), skipped, ignored)
+        if entries or skipped is not None
         else ignored,
         view=view,
         published=published,
@@ -905,11 +912,39 @@ def _keeps_every_member(relpath: str, is_dir: bool) -> bool:
 
 
 def _replaced(
-    replaced: frozenset[str], ignored: ignore.MemberFilter | None, relpath: str, is_dir: bool
+    replaced: frozenset[str],
+    skipped: ignore.MemberFilter | None,
+    ignored: ignore.MemberFilter | None,
+    relpath: str,
+    is_dir: bool,
 ) -> bool:
     """The ``ignore.MemberFilter`` that leaves out each entry at a relpath of ``replaced``, which
-    a restore of the run writes over, and each ``ignored`` names."""
-    return relpath in replaced or (ignored is not None and ignored(relpath, is_dir))
+    a restore of the run writes over, each a removal of the run deletes (``skipped``) and each
+    ``ignored`` names."""
+    return (
+        relpath in replaced
+        or (skipped is not None and skipped(relpath, is_dir))
+        or (ignored is not None and ignored(relpath, is_dir))
+    )
+
+
+def _without_removed(
+    members: listing.DirListing, skipped: ignore.MemberFilter
+) -> listing.DirListing:
+    """The listing ``members`` gives once the removals ``skipped`` names ran: each file and
+    directory they delete, and all below it, left out; each directory they leave, an empty one
+    included, kept."""
+    files = [
+        entry
+        for entry in members["files"]
+        if not ignore.member_ignored(skipped, entry["relpath"], is_dir=False)
+    ]
+    kept = {
+        directory
+        for directory in _restored_dirs(members)
+        if not ignore.member_ignored(skipped, directory, is_dir=True)
+    }
+    return {"files": files, "empty_dirs": sorted(kept - _parent_dirs(e["relpath"] for e in files))}
 
 
 def filter_listing(
@@ -1051,32 +1086,32 @@ def cached_listing(
         return members
 
 
-def _stale_restore_temps(parent_dir: pathlib.Path) -> Iterator[pathlib.Path]:
-    """Each restore temporary in ``parent_dir`` older than ``_RESTORE_TEMP_MAX_AGE``, in
-    ``os.scandir`` order: a directory by its mtime, a regular file by its ctime, nothing else. An
-    entry whose stat fails is passed over."""
+def _stale_restore_temps(
+    parent_dir: pathlib.Path, view: state_dir_mod.View
+) -> Iterator[pathlib.Path]:
+    """Each restore temporary in ``parent_dir`` older than ``_RESTORE_TEMP_MAX_AGE``, as reads
+    through ``view`` tell, in its listing's order (``View.entries``): a directory by its mtime, a
+    regular file by its ctime, nothing else. An entry whose stat fails is passed over, and so is
+    a directory no file stands at (``state_dir.NO_FILE_ERRNO``); any other error of its listing
+    is raised. An entry a restore of the run writes there is a fresh one."""
     cutoff = time.time() - _RESTORE_TEMP_MAX_AGE
-
-    if not parent_dir.exists():
-        return
-
-    for entry in os.scandir(parent_dir):
-        if not is_restore_staging_name(entry.name):
+    try:
+        listed = view.entries(parent_dir)
+    except OSError as error:
+        if error.errno in state_dir_mod.NO_FILE_ERRNO:
+            return
+        raise
+    for name, kind in listed:
+        if kind not in (stat.S_IFDIR, stat.S_IFREG) or not is_restore_staging_name(name):
             continue
+        path = parent_dir / name
         try:
-            entry_stat = entry.stat(follow_symlinks=False)
-            is_dir = entry.is_dir(follow_symlinks=False)
+            found = view.lstat(path)
         except OSError as e:
-            logger.debug(f"Failed to clean up temp {entry.path}: {e}")
+            logger.debug(f"Failed to clean up temp {path}: {e}")
             continue
-        if is_dir:
-            age = entry_stat.st_mtime
-        elif stat.S_ISREG(entry_stat.st_mode):
-            age = entry_stat.st_ctime
-        else:
-            continue
-        if age < cutoff:
-            yield pathlib.Path(entry.path)
+        if (found.st_mtime if kind == stat.S_IFDIR else found.st_ctime) < cutoff:
+            yield path
 
 
 def _cleanup_stale_restore_temps(parent_dir: pathlib.Path) -> None:
@@ -1091,7 +1126,7 @@ def _cleanup_stale_restore_temps(parent_dir: pathlib.Path) -> None:
     directory restore of the path considers every one (``_cleanup_fresh_restore_orphans``), and
     the next stage write of the path the one at ``_locked_backup_path``.
     """
-    for stale in _stale_restore_temps(parent_dir):
+    for stale in _stale_restore_temps(parent_dir, workspace_mod.DISK):
         logger.debug(f"Cleaning up stale temp: {stale}")
         try:
             removal.clear_path(stale)
@@ -1113,7 +1148,7 @@ def _stale_cleanup_foreseen(
     removed = list[pathlib.Path]()
     if not state_dir_mod.is_dir(view, directory) or not view.access(directory, os.R_OK):
         return removed
-    for stale in _stale_restore_temps(directory):
+    for stale in _stale_restore_temps(directory, view):
         with contextlib.suppress(OSError):
             _ = removal.clear_problem(stale, view, removed)
     return removed
@@ -1305,6 +1340,18 @@ class Published:
     view's kept answers rest on (``workspace.Foreseen.answers``)."""
     changes: int = dataclasses.field(init=False, compare=False, repr=False, default=0)
     """How many times ``add_row`` and ``add_index`` changed the model."""
+
+    def copy(self) -> Published:
+        """A model of its own that starts from this one, the same remote reads beside it, which
+        nothing either one adds later joins (``lock.ForeseenStores.copy``)."""
+        return Published(
+            self.cache_dir,
+            self.read_sizes,
+            self.read_object,
+            set(self.objects),
+            dict(self.listings),
+            {remote: set(hashes) for remote, hashes in self.remote_hashes.items()},
+        )
 
     def add_row(
         self,
@@ -3365,7 +3412,7 @@ def restore_preflight_problem(
     path: pathlib.Path,
     output_hash: HashInfo,
     cache_dir: pathlib.Path,
-    foreseen: ForeseenRestores | None = None,
+    foreseen: ForeseenRestores | None,
     *,
     checkout_modes: list[CheckoutMode] | None = None,
     stale_cleanup: workspace_mod.Effects | None = None,
@@ -3385,8 +3432,9 @@ def restore_preflight_problem(
     (``workspace.Foreseen.trial``), so ``stale_cleanup`` gains those bits, with the stale
     removal's chmods, and the entries that removal deletes, only where every check passes:
     ``restore_problem`` records them at the point of the call that removes them, so a tree lookup
-    that fails first leaves none. The run's (no ``foreseen``) reads the disk through an empty
-    view."""
+    that fails first leaves none. The run's own call (``foreseen`` None) reads the disk through
+    an empty view.
+    """
     trial = workspace_mod.Foreseen.empty() if foreseen is None else foreseen.workspace.trial()
     problem = _parent_dirs_problem(path.parent, trial)
     if problem is not None:

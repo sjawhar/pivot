@@ -412,7 +412,7 @@ class RemovalWrites:
         store: store_mod.WorkspaceStore,
         *,
         stop: threading.Event | None = None,
-        foresight: settle.Foresight | None = None,
+        foresight: settle.Foresight | None,
     ) -> None:
         self._store: store_mod.WorkspaceStore = store
         self._stop: threading.Event | None = stop
@@ -454,15 +454,18 @@ class RemovalWrites:
     def remove_outputs(self, instance: str, removal: OrphanRemoval) -> None:
         """Remove the outputs of ``instance`` that ``removal`` names, in order
         (``WorkspaceStore.remove_outputs``, which checks each again just before it removes it),
-        then forget the directories the run remembers (``config.forget_made_dirs``), as the
-        removal may have taken one, whether it ended or failed part way. Foreseen:
+        forgetting the directories the run remembers (``config.forget_made_dirs``) before each
+        removal and once the last ends or one fails: each can take one, and the next makes the
+        directory of its restore lock through what the run remembers. Foreseen:
         ``WorkspaceStore.remove_outputs_problem``, raised, each entry it deletes before joining
         the view as it goes."""
         if self._foreseen is None:
             try:
-                self._store.remove_outputs(
-                    instance, removal.paths, removal.claims, state_dir=removal.state_dir
-                )
+                for path in removal.paths:
+                    config.forget_made_dirs()
+                    self._store.remove_outputs(
+                        instance, [path], removal.claims, state_dir=removal.state_dir
+                    )
             finally:
                 config.forget_made_dirs()
             return

@@ -73,7 +73,7 @@ def _helper_cache_process(root: str, route: str, phase: str, case_name: str) -> 
         if stage is None:
             stage = source_races.load_stage(directory, monkeypatch, case.stage)
         value = stage()
-        with fingerprint.stage_fingerprint_scope("reload/stage") as scope:
+        with fingerprint.stage_fingerprint_scope("reload/stage", None) as scope:
             cached = fingerprint.get_stage_fingerprint_cached("reload/stage", stage)
         reused = not any(fingerprint._pending_manifest_writes.values())
         trust = _helper_trust(source_races.Fingerprinted(cached, scope))

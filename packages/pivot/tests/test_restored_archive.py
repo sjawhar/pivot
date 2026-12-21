@@ -71,12 +71,16 @@ def _helper_import(
     if form == "disk":
         archive.write_bytes(data)
     else:
-        payload = restored_records.bytes_payload(xxhash.xxh64(data).hexdigest(), data)
+        digest = xxhash.xxh64(data).hexdigest()
+        held = root / "objects" / digest
+        held.parent.mkdir(parents=True, exist_ok=True)
+        held.write_bytes(data)
+        payload = restored_records.file_payload(digest, str(held))
         overlay = restored_load.Overlay(
             restored_records.RecordsBackend(
-                {str(archive): restored_records.record(0o100444, payload)}
+                {str(archive): restored_records.record(0o100444, payload)}, path_walk
             ),
-            path_walk.resolve_path,
+            path_walk,
             restored_archive,
         )
     try:

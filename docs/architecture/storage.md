@@ -182,11 +182,16 @@ entries (`restore_record.Restored`) and the listing rule.
   cache's own entry, both read on the disk; a copy is its own, writable by its owner (0o644 or
   0o755), with the time it keeps; its size comes from its record (`Restored.size`, or its
   listing entry), a symlink's is the length of the path it holds.
-- One rule lists what restores leave in a directory, `restore_record.restored_listing`: for the
-  hash of a directory (`cache.hash_directory`, whose walk reads no entry a restore replaces), a
-  directory a restore makes on the way to its entry (`Foreseen.restored`), the ownership walk
-  (`ownership._restored_entries`) and a prediction's listing of a directory (`Foreseen.listdir`),
-  such as the sweep's of a prefix directory.
+- One query lists a directory as the run's writes leave it, `View.entries`: its names in sorted
+  name order, each with its type, from a restore's listing with the later restores inside it, less
+  each entry a later removal deletes, or from the disk less the entries the writes remove, with
+  those the restores inside it write; a directory a later restore below a removal, or below a
+  restore whose listing lacks it, makes again on its way counts. The removal model, the ownership
+  walk (`View.walk`), the lock listing and a child's records take their listings from it, and the
+  run's removal walk lists in the same order (`workspace.scandir_entries`).
+  `restore_record.restored_listing` gives what restores leave in a directory for the hash of a
+  directory (`cache.hash_directory`, whose walk reads no entry a restore replaces) and for a
+  directory a restore makes on the way to its entry (`Foreseen.restored`).
 - A time set (`Foreseen.set_times`, `os.utime`) lands on the inode the path resolves to, so it
   holds for each name of that inode, a hard link a later restore makes included, and for a copy
   a later restore makes of it; on an entry only the record holds, until a later removal or

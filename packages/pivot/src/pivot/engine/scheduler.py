@@ -12,7 +12,7 @@ from pivot.engine import graph as engine_graph
 from pivot.engine.types import StageExecutionState
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Collection, Iterator
 
     import networkx as nx
 
@@ -545,11 +545,15 @@ class Scheduler:
                 newly_blocked.append((downstream_name, state))
         return newly_blocked
 
-    def apply_fail_fast(self) -> list[tuple[str, StageExecutionState]]:
+    def apply_fail_fast(self, keep: Collection[str] = ()) -> list[tuple[str, StageExecutionState]]:
+        """Start no more stages, and block each ready or pending stage but those of ``keep``,
+        which stay as they are; returns each stage it blocked with the state it left."""
         self._stop_starting_new = True
         blocked = list[tuple[str, StageExecutionState]]()
         for name, state in self._stage_states.items():
-            if state in (StageExecutionState.READY, StageExecutionState.PENDING):
+            if state in (StageExecutionState.READY, StageExecutionState.PENDING) and (
+                name not in keep
+            ):
                 _ = self.set_state(name, StageExecutionState.BLOCKED)
                 blocked.append((name, state))
         return blocked

@@ -242,7 +242,7 @@ _PIVOT_PACKAGE_DIRS = (pathlib.Path(__file__).resolve().parent, *_pivot_tui_dirs
 # fingerprints the new pipeline's own entries without it, so a request that began before the
 # reload can fingerprint on another thread meanwhile, and both use these caches at once.
 # A prediction's hash never reaches the run; each disk entry keeps the reads that decided it.
-_hash_function_ast_cache: "weakref.WeakKeyDictionary[Callable[..., Any], tuple[loaded_source.CacheEntry[str], _Capture]]" = weakref.WeakKeyDictionary()
+_hash_function_ast_cache: "weakref.WeakKeyDictionary[Callable[..., Any], tuple[loaded_source.CacheEntry[str], dict[_Read, object]]]" = weakref.WeakKeyDictionary()
 
 # Cache for getclosurevars results. This is expensive (~0.5ms per call) and the same
 # function may be visited multiple times during recursive fingerprinting.
@@ -252,7 +252,7 @@ _getclosurevars_cache: "weakref.WeakKeyDictionary[Callable[..., Any], loaded_sou
 # objects. Path resolution is expensive (~0.05ms per call). Kept and taken on the disk only,
 # each verdict with the workspace reads that decided it (whether a code object's file stands),
 # which a hit asks as the attempt asks them (`_cached_reads_hold`).
-_is_user_code_cache: "weakref.WeakKeyDictionary[object, tuple[bool, _Capture]]" = (
+_is_user_code_cache: "weakref.WeakKeyDictionary[object, tuple[bool, dict[_Read, object]]]" = (
     weakref.WeakKeyDictionary()
 )
 
@@ -559,10 +559,10 @@ class _Captured(dict[_Read, object]):
 
 # The workspace reads each memo entry being computed makes, innermost last, so an attempt that
 # later takes the entry records them as its own (`_record_read_answers`). A computation whose
-# value is kept with its reads adds a dict of its own for its duration, once it has read the
-# generation of the run's writes (`_Capture`). It sets and resets this variable itself: every
-# workspace read of a stage takes that path, where a context manager's own calls would cost more
-# than the record.
+# value is kept with its reads adds a dict of its own for its duration, a memo's computation once
+# it has read the generation of the run's writes (`_MemoEntry`). Each sets and resets this
+# variable itself, with no context manager or helper: every workspace read of a stage takes that
+# path, and either's own calls would add to the cost of each.
 _located_captures: contextvars.ContextVar[tuple[_Captured, ...]] = contextvars.ContextVar(
     "fingerprint_located_captures", default=()
 )
@@ -643,17 +643,6 @@ def _record_read_answers(reads: Mapping[_Read, object]) -> None:
             held = captured.setdefault(read, answer)
             if held is not answer and held != answer:
                 captured.conflicted = True
-
-
-class _Capture(typing.NamedTuple):
-    """The workspace reads a computation made (`_located_captures`), with their answers, and the
-    generation of the run's writes (`run_writes.disk_writes`) read before any of them: the
-    generation a memo entry of what was computed there is made at (`_MemoEntry`). Read after, it
-    could stamp an answer read before a write with that write's generation, which `_memo_hit`
-    then takes without asking again."""
-
-    reads: dict[_Read, object]
-    written: int
 
 
 def _expect_default(
@@ -1149,8 +1138,10 @@ _pass_memo: contextvars.ContextVar[dict[tuple[str, int | str], "_MemoEntry"] | N
 class _MemoEntry(typing.NamedTuple):
     """A value the pass memo keeps (`_memo_hit`): its owner, held so its id is not reused within
     the pass, the value, the workspace reads its computation made, which an attempt that takes
-    the value records as its own, and the generation of the run's writes those reads were made
-    at (`_Capture`)."""
+    the value records as its own, and the generation of the run's writes
+    (`run_writes.disk_writes`) read before any of those reads: read after, it could stamp an
+    answer read before a write with that write's generation, which `_memo_hit` then takes
+    without asking again."""
 
     owner: object
     entry: Any
@@ -1608,9 +1599,12 @@ def _answer(
     """The workspace read's answer through `foresee`. On the disk it is made now. Through a
     prediction's view it is made once while the view, the run's writes (`run_writes.disk_writes`)
     and the walk's cache model (`cache.Published.changes`) stay as they were
-    (`workspace.Foreseen.answers`), since it rests on nothing else: a later read through the view
-    takes it, and `observe` is given the import facts the read observed when it was made. A fact
-    of this process's import system (`_LookupFact`) rests on that system too, so it is made now."""
+    (`workspace.Foreseen.answers`): a later read through the view takes it, and `observe` is given
+    the import facts the read observed when it was made. A fact of this process's import system
+    (`_LookupFact`) is made now. A module lookup (`user`, `worker`) is kept as the other reads
+    are, though its answer rests on that system too, and a user module lookup's also on
+    `sys.modules` and on the disk past its facts (`_is_library_spec`): a later read through the
+    view takes it even where those changed meanwhile."""
     if foresee is None or read[0] in _LOOKUP_FACTS:
         return _ask(read, foresee, observe)
     published = foresee.published
@@ -1693,22 +1687,6 @@ def _stands(file: str, view: state_dir_mod.View) -> bool:
     return True
 
 
-@dataclasses.dataclass(slots=True)
-class FactCheck:
-    """Check mode, which the import tests turn on (`fact_check`): each composite read
-    `located_hold` takes by its facts (`_facts_hold`) is also asked in full and counted
-    (`compared`), and each whose answer differs, or whose lookup now reads other facts than the
-    ones held, is described in `differences`. A difference names an input of the lookup it does
-    not record, even where the answer happens to match."""
-
-    compared: int = 0
-    differences: list[str] = dataclasses.field(default_factory=list[str])
-
-
-# Check mode (`FactCheck`); off where None.
-fact_check: FactCheck | None = None
-
-
 def _same_scope(foresee: lock.ForeseenStores | None) -> bool:
     """Whether `foresee` reads the workspace as the active stage scope does, whose pass memo is
     the active one (`stage_fingerprint_scope`): it is the scope's, or a bundle made anew for the
@@ -1724,12 +1702,13 @@ def _same_scope(foresee: lock.ForeseenStores | None) -> bool:
 
 def located_hold(reads: Mapping[_Read, object], foresee: lock.ForeseenStores | None) -> bool:
     """Whether each workspace read of `reads` (`SourceEvidence.located`) gives the answer it
-    holds through `foresee`, each read made again now.
+    holds through `foresee`, each asked again now (`_answer`, which through a prediction's view
+    takes again an answer the view keeps).
 
     A module lookup a worker would make (`("worker", name)`: `loaded_source.find_worker_spec`)
-    is asked last, and holds without being made again where the facts its lookup read all
+    is asked last, and holds without being asked again where the facts its lookup read all
     answered as they did among `reads` (`_facts_hold`): its answer rests on nothing else. A user
-    module lookup (`("user", name)`) is always made again: whether a module it finds is a
+    module lookup (`("user", name)`) is never taken by its facts: whether a module it finds is a
     library's reads the disk past the facts its lookup records (`_is_library_spec`), and a
     loaded module is answered from `sys.modules` with no fact at all."""
     composites = list[tuple[_Read, object]]()
@@ -1742,7 +1721,7 @@ def located_hold(reads: Mapping[_Read, object], foresee: lock.ForeseenStores | N
         return True
     memo = _pass_memo.get() if _same_scope(foresee) else None
     return all(
-        _facts_hold(memo, read, answer, reads, foresee) or _answer(read, foresee) == answer
+        _facts_hold(memo, read, answer, reads) or _answer(read, foresee) == answer
         for read, answer in composites
     )
 
@@ -1752,14 +1731,12 @@ def _facts_hold(
     read: _Read,
     answer: object,
     reads: Mapping[_Read, object],
-    foresee: lock.ForeseenStores | None,
 ) -> bool:
     """Whether the composite read `read`, held with `answer` among `reads`, each other read of
     which answers as it did, gives `answer` again with no lookup: its entry of `memo`, the pass
-    memo of `foresee`'s scope (`located`), holds `answer` and each fact the lookup that gave it
-    read, none marks a lookup that asked something as it is (`unmodelled`), and each is in
-    `reads` with the answer the lookup read. In check mode (`fact_check`) the lookup is also
-    made in full and compared."""
+    memo of the scope the read is asked in (`located`), holds `answer` and each fact the lookup
+    that gave it read, none marks a lookup that asked something as it is (`unmodelled`), and
+    each is in `reads` with the answer the lookup read."""
     if memo is None:
         return False
     held = memo.get((f"located:{read[0]}", read[1]))
@@ -1770,46 +1747,17 @@ def _facts_hold(
             return False
         if fact != read and (fact not in reads or reads[fact] != found):
             return False
-    if (check := fact_check) is not None:
-        _check_facts(check, read, answer, held.reads, foresee)
     return True
 
 
-def _check_facts(
-    check: FactCheck,
-    read: _Read,
-    answer: object,
-    facts: Mapping[_Read, object],
-    foresee: lock.ForeseenStores | None,
-) -> None:
-    """Make the lookup of `read` in full through `foresee` and add to `check` how its answer and
-    the facts it reads differ from `answer` and the held `facts`."""
-    observed = dict[_Read, object]()
-
-    def seen(op: str, path: str, found: object) -> None:
-        observed.setdefault(_import_fact(op, path), import_answer(op, found))
-
-    now = _ask(read, foresee, seen)
-    held = {fact: found for fact, found in facts.items() if fact != read}
-    check.compared += 1
-    missing = object()
-    differing = sorted(
-        (str(fact), held.get(fact, missing), observed.get(fact, missing))
-        for fact in held.keys() | observed.keys()
-        if held.get(fact, missing) != observed.get(fact, missing)
-    )
-    if now != answer or differing:
-        check.differences.append(f"{read}: held {answer!r}, now {now!r}; facts {differing!r}")
-
-
-def _cached_reads_hold(capture: _Capture) -> bool:
-    """Whether each workspace read `capture` holds of a value a cache keeps on the disk answers as
-    it did, asked as the active attempt asks it (`located`: once per `fingerprint_pass()` and
+def _cached_reads_hold(reads: Mapping[_Read, object]) -> bool:
+    """Whether each workspace read of `reads`, kept with a value a cache keeps on the disk, answers
+    as it did, asked as the active attempt asks it (`located`: once per `fingerprint_pass()` and
     again after a write of the run), which records it. A write no run notes (a user's) then
     gives the cached value and the attempt's other reads one answer: a cache that answered from
     the generation alone would keep the old one beside a fresh read, and every retry of the
     attempt would see the change (`until_current`)."""
-    return all(located(read) == answer for read, answer in capture.reads.items())
+    return all(located(read) == answer for read, answer in reads.items())
 
 
 def _get_func_source_info(
@@ -3548,7 +3496,7 @@ class StageFingerprintScope(TypedDict):
 @contextlib.contextmanager
 def stage_fingerprint_scope(
     stage_name: str,
-    foresee: lock.ForeseenStores | None = None,
+    foresee: lock.ForeseenStores | None,
 ) -> Generator[StageFingerprintScope]:
     """Name the stage being fingerprinted, raise all of its unsafe-capture errors together, and
     report whether unsafe fingerprinting downgraded any of them to a warning (`unsafe`).
@@ -4501,7 +4449,7 @@ def _body_import_module(name: str) -> types.ModuleType | None:
 
 def _module_spec_without_import(
     name: str,
-    foresee: lock.ForeseenStores | None = None,
+    foresee: lock.ForeseenStores | None,
     *,
     observe: Callable[[str, str, object], None] | None = None,
 ) -> importlib.machinery.ModuleSpec | None:
@@ -4884,7 +4832,7 @@ def _unloaded_body_import_error(
 
 def _is_user_module_name(
     name: str,
-    foresee: lock.ForeseenStores | None = None,
+    foresee: lock.ForeseenStores | None,
     *,
     observe: Callable[[str, str, object], None] | None = None,
 ) -> bool:
@@ -9615,7 +9563,7 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
             if (
                 (cached := _hash_function_ast_cache.get(func)) is not None
                 and loaded_source.entry_current(cached[0], func, admission)
-                and (not cached[1].reads or _cached_reads_hold(cached[1]))
+                and (not cached[1] or _cached_reads_hold(cached[1]))
             ):
                 metrics.count("fingerprint.hash_function_ast.memory_cache_hit")
                 return cached[0].value
@@ -9644,7 +9592,7 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
                                 loaded_source.cache_entry(
                                     func, persistent_cached, admission, revision=revision
                                 ),
-                                _Capture({}, run_writes.disk_writes()),
+                                {},
                             )
                             return persistent_cached
                     except Exception as error:
@@ -9656,7 +9604,6 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
         # with no source that holds a value no form reads is refused by its node's `ns:` edges
         # (`_process_sourceless_namespace`).
         reads = _Captured()
-        written = run_writes.disk_writes()
         token = _located_captures.set((*_located_captures.get(), reads))
         try:
             result = _compute_function_hash(func)
@@ -9673,7 +9620,7 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
         if current:
             _hash_function_ast_cache[func] = (
                 loaded_source.cache_entry(func, result, admission, revision=revision),
-                _Capture(reads, written),
+                reads,
             )
 
         # 5. Queue persistent write under this run's state directory (if source info
@@ -10495,14 +10442,13 @@ def is_user_code(obj: Any) -> bool:
         # made on each lookup.
         try:
             if (cached := _is_user_code_cache.get(obj)) is not None and (
-                not cached[1].reads or _cached_reads_hold(cached[1])
+                not cached[1] or _cached_reads_hold(cached[1])
             ):
                 return cached[0]
         except* TypeError:
             pass
 
         reads = _Captured()
-        written = run_writes.disk_writes()
         token = _located_captures.set((*_located_captures.get(), reads))
         try:
             result = _is_user_code_impl(obj)
@@ -10511,7 +10457,7 @@ def is_user_code(obj: Any) -> bool:
 
         if not reads.conflicted:
             try:  # noqa: SIM105 - as the lookup above, with no context manager's calls
-                _is_user_code_cache[obj] = (result, _Capture(reads, written))
+                _is_user_code_cache[obj] = (result, reads)
             except* TypeError:
                 pass
 
