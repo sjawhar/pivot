@@ -42,25 +42,28 @@ def main():
             threads.append((self.name, time.perf_counter() - wall, time.thread_time() - cpu))
 
     threading.Thread._bootstrap_inner = timed
-    from pivot.storage import run_writes
-
     note = {"n": 0, "wall": 0.0, "cpu": 0.0, "lock_wait": 0.0}
-    real = run_writes.disk_written
-    lock = run_writes._lock
+    try:
+        from pivot.storage import run_writes
+    except ImportError:
+        run_writes = None
+    if run_writes is not None:
+        real = run_writes.disk_written
+        lock = run_writes._lock
 
-    def counted():
-        wall, cpu = time.perf_counter(), time.thread_time()
-        lock.acquire()
-        note["lock_wait"] += time.perf_counter() - wall
-        lock.release()
-        try:
-            real()
-        finally:
-            note["n"] += 1
-            note["wall"] += time.perf_counter() - wall
-            note["cpu"] += time.thread_time() - cpu
+        def counted():
+            wall, cpu = time.perf_counter(), time.thread_time()
+            lock.acquire()
+            note["lock_wait"] += time.perf_counter() - wall
+            lock.release()
+            try:
+                real()
+            finally:
+                note["n"] += 1
+                note["wall"] += time.perf_counter() - wall
+                note["cpu"] += time.thread_time() - cpu
 
-    run_writes.disk_written = counted
+        run_writes.disk_written = counted
     reasons = {}
     from pivot import fingerprint as fp
 
