@@ -87,8 +87,9 @@ jobs:
           done
 
       # Each shim runs the variant's own console entry point in its own interpreter, as the
-      # `pivot` script does, and appends the process's RUSAGE_SELF and RUSAGE_CHILDREN when the
-      # command returns (the engine has shut its pool down and reaped its workers by then).
+      # `pivot` script does, behind a main guard, since a worker's spawn imports the main module;
+      # it appends the process's RUSAGE_SELF and RUSAGE_CHILDREN when the command returns (the
+      # engine has shut its pool down and reaped its workers by then).
       - name: Write the shims
         run: |-
           mkdir -p shims results
@@ -96,18 +97,21 @@ jobs:
             {
               echo "#!$GITHUB_WORKSPACE/$v/.venv/bin/python"
               echo "import json, resource, sys"
-              echo "from pivot import cli"
-              echo "code = 0"
-              echo "try:"
-              echo "    cli._console_main()"
-              echo "except SystemExit as exc:"
-              echo "    code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)"
-              echo "finally:"
-              echo "    s = resource.getrusage(resource.RUSAGE_SELF)"
-              echo "    c = resource.getrusage(resource.RUSAGE_CHILDREN)"
-              echo "    with open('$GITHUB_WORKSPACE/results/split-$v.jsonl', 'a') as f:"
-              echo "        f.write(json.dumps({'argv': sys.argv[1:], 'exit': code, 'self_s': s.ru_utime + s.ru_stime, 'children_s': c.ru_utime + c.ru_stime}) + '\n')"
-              echo "sys.exit(code)"
+              echo "def main():"
+              echo "    from pivot import cli"
+              echo "    code = 0"
+              echo "    try:"
+              echo "        cli._console_main()"
+              echo "    except SystemExit as exc:"
+              echo "        code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)"
+              echo "    finally:"
+              echo "        s = resource.getrusage(resource.RUSAGE_SELF)"
+              echo "        c = resource.getrusage(resource.RUSAGE_CHILDREN)"
+              echo "        with open('$GITHUB_WORKSPACE/results/split-$v.jsonl', 'a') as f:"
+              echo "            f.write(json.dumps({'argv': sys.argv[1:], 'exit': code, 'self_s': s.ru_utime + s.ru_stime, 'children_s': c.ru_utime + c.ru_stime}) + '\\n')"
+              echo "    return code"
+              echo "if __name__ == '__main__':"
+              echo "    sys.exit(main())"
             } > "shims/$v"
             chmod +x "shims/$v"
           done
