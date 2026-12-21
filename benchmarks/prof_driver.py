@@ -71,6 +71,11 @@ def main():
             def tally(key):
                 reasons[key] = reasons.get(key, 0) + 1
 
+            import sys as _sys
+
+            tally("meta_path: " + ", ".join(
+                f"{type(f).__module__}.{type(f).__qualname__}" for f in _sys.meta_path
+            ))
             if memo is None:
                 tally("memo is None")
             else:
