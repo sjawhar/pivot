@@ -982,9 +982,9 @@ by-name modules per
 stage, `pivot status` took 3.0% longer (95% interval 2.5% to 3.6%) and an all-cached `pivot repro`
 1.7% longer than on main; on `fan-1000` (1,000 stages, each reading one library module, `zlib`),
 `pivot status` took 2.3% longer (95% interval 1.6% to 2.7%; 10 paired runs against main
-64c5db6c). An interpreter starts only when a held module is suspect: in a prediction once for
-each distinct set of changes (each restored file by its object), in a run once for each stage
-check that follows a write. In the
+64c5db6c). An interpreter starts only when a held module is suspect: in a prediction for the
+session's first check and for each later one whose suspects no kept confirmation answers, in a
+run once for each stage check that follows a write of its own (above). In the
 worst case measured, 20 stages that each cover such a module and restore their output, a run
 started 9 to 18 interpreters and took 4.34 s (median of nine runs in a gVisor Job); a program
 that holds no suspect module starts none. The count varies with the schedule: stages with no order
@@ -1053,7 +1053,8 @@ the disk itself. A prediction's module lookups leave the import system's caches 
 them, and call neither zipimport's path hook nor Python's filesystem finder's: a search path
 entry for which `sys.path_importer_cache` holds a finder no path hook would make for it (one
 that loads bytecode alone, a third-party finder) is read by that finder, Python's own
-filesystem finder listing it through the view and zipimport's reading the archive through it;
+filesystem finder listing it through the view; zipimport's own finder answers as it is for an
+archive the run's writes leave alone, and one they change is read through the view;
 any other entry is read through the view alone, as the finder a new worker's path hooks make
 would read it (`view_finder._held_finder`, `restored_load.Overlay._hooked_spec`; a third-party
 hook is asked as it is), whether or not this process holds that finder yet, or dropped it since
@@ -1133,9 +1134,10 @@ Limits of the comparison:
   writes leave them. The confirming interpreter's executed-parent result decides; this process's
   spec-list prediction does not replace it. The shared overlay records the actual entries,
   links, directory searches and listings, and bytes that the import consults, after each read
-  (`fingerprint.record_import_answer`). An archive on a search path, touched by the run's
-  writes or not, is read whole through the records once, and that read is its one recorded
-  fact (`restored_load.Overlay._archive`). The interpreter hashes the bytes
+  (`fingerprint.record_import_answer`). An archive on a search path that the run's writes leave
+  alone is imported from by zipimport's own finder and loader, as a worker imports from it, and
+  its bytes, read whole once, are its one recorded fact; one they change is read through the
+  records (`restored_load.Overlay.entry_spec`). The interpreter hashes the bytes
   each read of the disk gives it, initializers, bytecode, archive members and `.pkg` files
   included, and reports the hash, not the bytes (`restored_load.read_answer`); none becomes a
   loaded-source baseline. Reads under `.pkg`-listed directories and empty-overlay disk imports
@@ -1152,19 +1154,22 @@ Limits of the comparison:
   when a read needs them (`view_finder.asked`, `restored_records.serve`). A read the parent does
   not answer fails, and the parent ends its answers once the interpreter ends, also where a
   process the interpreter started still holds a copy of the pipe (`restored_records.end`). In
-  the interpreter each finder keeps its own spec and loader, but zipimport's, whose modules
-  load and read their members from the archive's bytes the records give, `pkgutil.get_data`
-  and `importlib.resources` included; and every file loader
+  the interpreter each finder keeps its own spec and loader, except zipimport's for an archive
+  the writes change. That archive's modules load and read resources from the recorded bytes;
+  `pkgutil.get_data` and `importlib.resources` use those bytes too. File loaders
   (`FileLoader.get_data`, `SourceFileLoader.path_stats`, `ExtensionFileLoader.create_module`)
-  reads a file the run's earlier writes change as they leave it, a resource its module reads
-  through `pkgutil.get_data` included, and takes no cached bytecode of it. A module whose loader
-  reads its file elsewhere than through Python's own file loaders (its class's `get_data` or
-  `path_stats`, or a load its own `get_code` makes with no read through theirs) reads the disk
-  as it stands, which the overlay cannot change (`restored_load.Overlay.unmodelled`): a name
-  whose package's import ran one has the origin `("unmodelled", <why>)`, and the check places
-  that module by this process's own lookup, as where no interpreter confirms, in the run and in
-  every prediction alike; the pool check's probe refuses every suspect, naming the module and its
-  loader.
+  read changed files through the overlay and take no cached bytecode of them.
+  Loaders in Python's `FileFinder` tables also undergo a separate check. Pivot checks the class
+  that supplies `get_data` and `path_stats`; an override is unmodelled even when it calls
+  `super()` and reaches the overlay. For a custom `get_code`, Pivot checks whether the patched
+  `get_data` read the module's own file during its load, from any calling frame. Reading
+  another file does not satisfy that check. Python's `importlib.util.LazyLoader` is checked
+  through its inner loader; other wrappers keep their own class.
+  A name whose package ran an unmodelled loader has origin `("unmodelled", <why>)`. The
+  worker-import check places that module by this process's lookup, in both the run and every
+  prediction. The pool probe refuses every suspect and names the module, loader and reason,
+  even if user code catches the first refusal. A class-read note is made at lookup, so an
+  `importlib.util.find_spec` for an optional module can refuse without loading that module.
   A conflicting answer invalidates the attempt; a cached fingerprint is checked again when any
   recorded answer changes, and a run confirms again after each of its writes. Files the
   package's own code reads at import other than through its loader (an `__init__` that opens a
@@ -1207,8 +1212,9 @@ Limits of the comparison:
   `find_spec` is Python's `FileFinder.find_spec`, whichever hook made it, reads a directory
   through the view,
   with its own suffixes in its order (the default suffixes read when used, so one a program adds
-  counts); zipimport's reads the archive through the view as above; any other (a subclass with
-  a `find_spec` of its own, a third-party hook's) is asked as the disk stands.
+  counts); zipimport's reads an archive the run's writes change through the view as above and
+  answers as it is for one they leave alone; any other (a subclass with a `find_spec` of its
+  own, a third-party hook's) is asked as the disk stands.
 
 A worker imports some user modules itself, from their files: a stage's module discovery does not
 send by value (outside the root, or under it in a `src` layout), a module outside the root that
@@ -1367,7 +1373,7 @@ Limits:
 | Files a distribution installs outside the directory that holds its `.dist-info` directory: console scripts, data files, headers, and a platlib directory apart from purelib | Not hashed: RECORD lists them with a path that leaves that directory, and a console script's first line names its own virtual environment. A change to them alone reruns nothing |
 | Markers and extras of a requirement (`Requires-Dist`, or a `requires.txt` line, whose `[extra]` and `[:marker]` section headers are not evaluated either) | Not evaluated: only each requirement's leading name is read, so a requirement behind a false marker or an extra that names an installed git or local distribution still adds its key. That can rerun a stage when a library it never imports changes; it never hides a change |
 | A package or namespace package that a stage reads by its name (`import company.vendor` binds `company`) | Every git or local distribution with a file under its directories gives its key, though the stage may use only one of them |
-| A reinstall while a Pivot process runs | Pivot reads the installed distributions, and each keyed distribution's files, once per process for one worker `sys.path` (again when that path changes), so the running process keeps the values it read: `pivot repro --watch`, with or without `--serve`, sees a reinstall when Pivot starts again. The next process reads the new files, and a stage that reaches a changed one reruns once |
+| A reinstall while a Pivot process runs | Pivot reads the installed distributions outside the project root, and each keyed distribution's files there, once per process for one worker `sys.path` (again when that path changes), so the running process keeps the values it read: `pivot repro --watch`, with or without `--serve`, sees a reinstall when Pivot starts again. The next process reads the new files, and a stage that reaches a changed one reruns once. Metadata, RECORD and files at or below the project root are read again after each of the run's writes, and a prediction reads them as the run's earlier writes leave them |
 | An editable install | No key. Its source is user code when it lies outside the interpreter's prefix and outside every `site-packages` or `dist-packages` directory, and the walk hashes it as it hashes the project's code. pip's checkout of a `pip install -e git+…` package, in `<venv>/src`, lies under the interpreter's prefix, so it is library code with no key, recorded by name and not walked: a change to its files is seen only where the walk hashes library code (a stage function it defines, a loader's `load`, `save` and `empty`). Where a `.pth` line puts that checkout itself on `sys.path` and its build left `<name>.egg-info` there, with no RECORD, which requires a library installed from git, a local path or a local archive, a stage that reaches a module of the checkout, or a namespace package by its top name with a part in the checkout, is refused: no RECORD lists that module's file, or a file of that part, beside that metadata (the refusal of a file that no RECORD lists, below). Reinstalling it editable, as the refusal's fix says, leaves that `<name>.egg-info` there, and the refusal stays: install the checkout non-editable instead, or set `core.unsafe_fingerprinting`. Where its build left no `<name>.egg-info` in an entry of `sys.path`, as a build backend that writes no metadata into the source tree leaves it (hatchling, flit-core, pdm, poetry-core, uv_build), and as setuptools leaves it for a flat-layout package (its editable install loads the checkout through a finder module, `__editable___<name>_<version>_finder.py`, and no `.pth` line puts the checkout on `sys.path`, so the `<name>.egg-info` it writes in the checkout lies in no entry of `sys.path`), nothing is refused, and a library installed from git, a local path or a local archive that the checkout requires gets no key through it: the checkout's editable `.dist-info` has a RECORD that lists its `.pth` file and no file of the checkout, so no distribution owns the checkout's modules and Pivot follows none of its requirements, where it follows the requirements of a package-index library that a stage reaches. A change to such a library then reruns no stage that reaches it only through the checkout. Install the checkout non-editable, or keep it outside the virtual environment: there its code is user code, which the walk hashes as it hashes the project's code, and the libraries it calls get their keys as the project's code's do |
 | A distribution in a zip archive on `sys.path`, or behind any entry Pivot cannot list as a directory | Not read: it owns no module and gets no key. pip and uv install into a directory |
 | A git or local library with compiled extensions | Its extension modules have platform-tagged names (`*.cpython-313-x86_64-linux-gnu.so`) and bytes that differ by platform, compiler and build, so its `dist:` value differs between machines, and can differ when the same commit is built again: a lock written on one machine reads stale on another |

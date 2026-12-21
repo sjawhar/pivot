@@ -60,8 +60,10 @@ def load_params_yaml(
     """Load params.yaml from the project root (or ``path``) and check it against ``pipeline``.
 
     The file is read as the run's step 11 reads it (``engine.start``): from the disk (``foresee``
-    None, the run's and every caller's outside a prediction), or, in a prediction, as the run's
-    start leaves it (``foresee``, its one foresight): the bytes a restore of the start wrote there
+    None: the run's own read, and that of a command that models no run, such as ``pivot commit``
+    or ``pivot params show``), or, where a caller models the run (a prediction, or the run-cache
+    walk of ``status.walk_run_cache``), as the run's start leaves it (``foresee``, its one
+    foresight): the bytes a restore of the start wrote there
     (``state_dir.View.restored``), from the cache as the run's reads leave it, and none where the
     start removes what the path reaches, a leftover the path links into included.
 

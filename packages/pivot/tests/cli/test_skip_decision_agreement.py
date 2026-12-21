@@ -948,25 +948,29 @@ def _prediction(
     `stage_decisions` names a stage that cannot run, so each reads `stage_decisions` where
     ``surfaces`` lack it, which then gives no prediction. `stage_decisions`, the RPC and
     `pivot status` take neither `--allow-missing` nor `--checkout-missing`, so none of them
-    predicts a command with either. With ``unshown``, each ``--explain`` surface must refuse to
-    show a change (``_assert_unshown``) and gives no prediction. With ``refused``, the run
-    refuses before any stage starts (a missing dependency, a restart proof), so each command that
+    predicts a command with either; the RPC's `explain` takes no targets, so it predicts no
+    command that names any. With ``unshown``, each ``--explain`` surface must refuse to show a
+    change (``_assert_unshown``) and gives no prediction. With ``refused``, the run refuses
+    before any stage starts (a missing dependency, a restart proof), so each command that
     predicts it refuses too and gives no prediction (``_assert_refused`` checks its words);
     without it, each must succeed. ``surfaces`` that hold the `--dry-run` text hold
     `status --json` and `--dry-run --json` too: the text shows a mapped stage that waits as one
     the run expands, or blocks where the dry run's row names what it waits on.
 
-    The leave-out dry run is held to its own run, the leave-out run, on a fresh copy of the
-    project: where the dry run refuses, which only a ``refused`` one may, that run refuses as it
-    does (``_assert_leave_out_refused``); else that run agrees with each row the dry run shows
-    (``_assert_leave_out_agrees``), but that it gives each stage of ``unforeseen`` the outcome
-    and run key named there, which no prediction can foresee. That run refuses the expansion of
-    each mapped stage of ``refused_expansions`` (``_Ran``)."""
+    The leave-out dry run of the command's targets is held to its own run, the leave-out run of
+    those targets, on a fresh copy of the project: where the dry run refuses, which only a
+    ``refused`` one may, that run refuses as it does (``_assert_leave_out_refused``); else that
+    run agrees with each row the dry run shows (``_assert_leave_out_agrees``), but that it gives
+    each stage of ``unforeseen`` the outcome and run key named there, which no prediction can
+    foresee. That run refuses the expansion of each mapped stage of ``refused_expansions``
+    (``_Ran``)."""
     predicted = _Predicted(root)
     allow_missing = "--allow-missing" in extra
     force = "--force" in extra
     tracked_options = allow_missing or "--checkout-missing" in extra
-    reads_rpc = "rpc" in surfaces and not run_mode and not force and not tracked_options
+    reads_rpc = (
+        "rpc" in surfaces and not targets and not run_mode and not force and not tracked_options
+    )
     rpc = dict[str, dict[str, Any]]()
     if not tracked_options and ("api" in surfaces or reads_rpc or refused):
         with _loaded(root) as pipeline:
@@ -1028,13 +1032,13 @@ def _prediction(
             predicted.rows[surface] = rows
             predicted[surface] = {name: _seen(row) for name, row in rows.items()}
     if not run_mode and not allow_missing and "leave_out" in surfaces:
-        proc = _cli(root, "repro", "--all", "--keep-going", "--dry-run", "--json", *extra)
+        proc = _cli(root, "repro", *targets, "--all", "--keep-going", "--dry-run", "--json", *extra)
         predicted.commands["leave_out"] = proc
         with tempfile.TemporaryDirectory(dir=root.parent) as scratch:
             copied = pathlib.Path(scratch) / "project"
             shutil.copytree(root, copied, symlinks=True, copy_function=_copy_file)
             ran = _Ran(
-                _cli(copied, "repro", "--all", "--keep-going", "--json", *extra),
+                _cli(copied, "repro", *targets, "--all", "--keep-going", "--json", *extra),
                 refused_expansions,
             )
         if refused and proc.returncode != 0:

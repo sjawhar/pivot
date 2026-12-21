@@ -17,9 +17,8 @@ into a namespace parent (``CPN``; control ``CPN0``, a plain one), and the parent
 reached through a search path entry spelled with a `.` component (``CPD``, ``CPDA``; control
 ``CPD0``).
 
-A kept confirmation is reused only while the zip archive reads its child made through
-zipimport's own loader, the archive's table and the member bytes read through a recorded table
-entry, replay to the same answers.
+A kept confirmation whose child imported from an untouched zip archive, through zipimport's own
+loader, is reused only while the archive's bytes replay to the same answer.
 
 The confirming child takes the path hook a worker's startup installs: a stage is allowed where
 that hook's `.custom`-only finder finds the held module (``CPH1``) and refused with the default
@@ -677,11 +676,11 @@ def test_a_kept_confirmation_replays_the_archive_read_its_child_made(
     change: str | None,
     differs: bool,
 ) -> None:
-    """`zpk` is a package in a zip archive the run does not touch. The confirming child reads
-    the archive through its records, as it reads one the run restores, and records that read
-    of the archive's bytes. The kept confirmation is reused while that read replays to the same
-    bytes. New bytes of `__init__.py`, or a member added after the others, change them, and the
-    child is asked again; it answers the same origin."""
+    """`zpk` is a package in a zip archive the run does not touch, so the confirming child
+    imports it through zipimport's own finder and loader, as a worker does, and records the
+    archive's bytes. The kept confirmation is reused while that read replays to the same bytes.
+    New bytes of `__init__.py`, or a member added after the others, change them, and the child
+    is asked again; it answers the same origin."""
     archive = tmp_path.resolve() / "lib.zip"
     members = {"zpk/__init__.py": "VALUE = 1\n", "zpk/mod.py": _PLAIN}
     _helper_zip(archive, members)
@@ -831,20 +830,17 @@ def _helper_linked_tree(
     return str(root / "proj"), "vr_lt.mod"
 
 
+_LINKED = config.CheckoutMode.SYMLINK
+
+
 @pytest.mark.parametrize(
-    "mode",
+    ("place", "mode"),
     [
-        pytest.param(config.CheckoutMode.SYMLINK, id="linked-to-a-standing-object"),
-        pytest.param(config.CheckoutMode.COPY, id="copied"),
-    ],
-)
-@pytest.mark.parametrize(
-    "place",
-    [
-        pytest.param(_helper_linked_init, id="LS-package-init"),
-        pytest.param(_helper_linked_pkg, id="LP-pkg-file"),
-        pytest.param(_helper_linked_archive, id="LZ-search-path-archive"),
-        pytest.param(_helper_linked_tree, id="LT-package-directory"),
+        pytest.param(_helper_linked_init, _LINKED, id="LS-package-init-linked"),
+        pytest.param(_helper_linked_init, config.CheckoutMode.COPY, id="LS-package-init-copied"),
+        pytest.param(_helper_linked_pkg, _LINKED, id="LP-pkg-file-linked"),
+        pytest.param(_helper_linked_archive, _LINKED, id="LZ-search-path-archive-linked"),
+        pytest.param(_helper_linked_tree, _LINKED, id="LT-package-directory-linked"),
     ],
 )
 def test_a_file_a_restore_links_to_a_standing_object_takes_one_confirming_interpreter(
@@ -856,7 +852,7 @@ def test_a_file_a_restore_links_to_a_standing_object_takes_one_confirming_interp
 ) -> None:
     """A restore leaves a file the confirming interpreter reads to import a package as a symlink
     to its object, which the cache holds (a cache on another device takes the symlink
-    checkout), or, as the control, as a copy: the package's `__init__`, a `.pkg` file its
+    checkout): the package's `__init__` (a copy, as the control), a `.pkg` file its
     `pkgutil.extend_path` reads, an archive on the search path, or the package's directory as one
     link to the cache's whole tree. The interpreter reads a linked file's bytes on the disk, where
     the object stands, and the parent's read of that fact gives the same bytes, so one

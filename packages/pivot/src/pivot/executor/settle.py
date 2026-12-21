@@ -243,7 +243,7 @@ def foresee_stage(  # noqa: PLR0913 - the walk's sources beside the stage's step
     the run sends to a worker)."""
     one = _Settle(
         step=step,
-        writes=StepWrites(None, foresight.published, foresight),
+        writes=StepWrites(run=None, published=foresight.published, foresight=foresight),
         prepare=prepare,
         no_commit=no_commit,
         store=store,
@@ -342,6 +342,7 @@ class StepWrites:
 
     def __init__(
         self,
+        *,
         run: RunWrites | None,
         published: cache.Published,
         foresight: Foresight | None,

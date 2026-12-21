@@ -3,10 +3,11 @@ writes leave.
 
 Each case is a seed. It draws a scratch project (a user's directories, files, sidecars and
 symlinks, among them links into the outputs and out of them, perhaps one directory or file with
-a mode of its own, and a stages directory that is a link into an output), cache entries (files,
-and directories with and without a whole-directory tree), and a sequence of steps: restores in
-each checkout mode and order, a directory restored whole or member by member, and removals of
-files, directories and links, below and above a restore. The prediction takes every step first,
+a mode of its own, perhaps stale bytecode of a module a restore then writes beside it, and a
+stages directory that is a link into an output), cache entries (files, and directories with and
+without a whole-directory tree), and a sequence of steps: restores in each checkout mode and
+order, a directory restored whole or member by member, and removals of files, directories and
+links, below and above a restore. The prediction takes every step first,
 as a walk does before the run writes anything: each restore through the checks a stage's restore
 makes before its call (``cache.restore_preflight_problem``), then ``cache.restore_problem`` and
 ``workspace.Foreseen.restore``, each removal through ``cache.remove_output_problem`` and
@@ -40,13 +41,23 @@ import pathlib
 import random
 import shutil
 import stat
-from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol
+import sys
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, cast
 
 import pytest
 
 from pivot import config, exceptions, path_walk, restored_records, types, view_finder
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, listing, lock, ownership, removal, restore_record, workspace
+from pivot.storage import (
+    cache,
+    listing,
+    lock,
+    ownership,
+    regular_file,
+    removal,
+    restore_record,
+    workspace,
+)
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -73,6 +84,9 @@ _MODES = (
 
 _TARGETS = ("w/a", "w/b", "w/a/b", "w/a/c", "w/b/c", "w/a/b/c")
 """The output paths a step names, relative to the project: few, so steps meet each other."""
+
+_TOPS = ("w/a", "w/b")
+"""The top output paths, where the user's project may hold a directory of its own."""
 
 _DIRECTORIES = ("b", "c")
 _LEAVES = ("x.py", "y.pvt", "b.pvt", "T@x.lock", "T@x=o.listing", "T@x.incremental", "f", "b", "c")
@@ -171,7 +185,7 @@ def _helper_layout(rng: random.Random) -> tuple[_Entry, ...]:
         _Entry("ext/x.py", "file", "user"),
         _Entry("ext/b.pvt", "file", "user sidecar"),
     ]
-    for top in ("w/a", "w/b"):
+    for top in _TOPS:
         match rng.choice(("none", "dir", "link", "file")):
             case "dir":
                 entries.extend(
@@ -267,14 +281,77 @@ def _helper_mode(rng: random.Random, layout: tuple[_Entry, ...]) -> tuple[_Entry
     return (*layout[:index], layout[index]._replace(mode=mode), *layout[index + 1 :])
 
 
+_BYTECODE = f"x.{sys.implementation.cache_tag}.pyc"
+"""The name of the bytecode an import caches of the module ``x.py`` in ``__pycache__`` beside
+it, unoptimized (``importlib.util.cache_from_source``)."""
+
+
+def _helper_bytecode(
+    rng: random.Random,
+    layout: tuple[_Entry, ...],
+    contents: tuple[_Content, ...],
+    steps: tuple[_Step, ...],
+) -> tuple[tuple[_Entry, ...], tuple[_Step, ...]]:
+    """``layout`` and ``steps`` with, half the time, stale bytecode of ``x.py`` in one of the
+    user's directories at a top output path, its ``__pycache__`` perhaps one this user cannot
+    write in, and a last restore of a cached file as that directory's ``x.py``, which removes
+    that bytecode."""
+    tops = [entry.relpath for entry in layout if entry.kind == "dir" and entry.relpath in _TOPS]
+    files = [index for index, content in enumerate(contents) if not content.directory]
+    if rng.random() < 0.5 or not tops or not files:
+        return layout, steps
+    top = rng.choice(tops)
+    cached = (
+        _Entry(f"{top}/__pycache__", "dir", mode=rng.choice((None, 0o555))),
+        _Entry(f"{top}/__pycache__/{_BYTECODE}", "file", "stale bytecode"),
+    )
+    restore = _Step("restore", f"{top}/x.py", rng.choice(files), rng.choice(_MODES))
+    return (*layout, *cached), (*steps, restore)
+
+
+def _helper_nested_writes(
+    rng: random.Random,
+    layout: tuple[_Entry, ...],
+    contents: tuple[_Content, ...],
+    steps: tuple[_Step, ...],
+) -> tuple[tuple[_Entry, ...], tuple[_Content, ...], tuple[_Step, ...]]:
+    """Draw both nested write orders under an independent directory, so later unrelated
+    writes cannot erase the final hash's evidence of their order."""
+    root = f"ordering{rng.randrange(3)}"
+    parent, child = rng.sample(("a", "b", "c"), 2)
+    directory = _Content(
+        ((f"{child}/leaf", b"removed\n", False), ("kept", b"kept\n", False)), (), False
+    )
+    file = _Content((("", b"restored\n", False),), (), False)
+    directory_index, file_index = len(contents), len(contents) + 1
+    layout = (
+        *layout,
+        _Entry(root, "dir"),
+        _Entry(f"{root}/gone", "dir"),
+        _Entry(f"{root}/gone/old", "file", "old"),
+    )
+    steps = (
+        *steps,
+        _Step("restore", f"{root}/{parent}", directory_index, rng.choice(_MODES)),
+        _Step("remove", f"{root}/{parent}/{child}"),
+        _Step("remove", f"{root}/gone"),
+        _Step("restore", f"{root}/gone/new", file_index, rng.choice(_MODES)),
+    )
+    return layout, (*contents, directory, file), steps
+
+
 def _case(seed: int) -> _Case:
-    """The case of ``seed``, drawn the same way each time; the user's mode last, so each draw
-    before it stays the one it was without it."""
+    """Draw a reproducible workspace, then modes, bytecode and independent nested write orders
+    without changing the earlier random choices."""
     rng = random.Random(seed)
     contents = tuple(_helper_content(rng, seed, index) for index in range(rng.randint(2, 4)))
     layout = _helper_layout(rng)
     steps = _helper_steps(rng, contents, layout)
-    return _Case(seed, _helper_mode(rng, layout), contents, steps)
+    layout = _helper_mode(rng, layout)
+    layout, steps = _helper_bytecode(rng, layout, contents, steps)
+    if seed % 3 == 1:
+        layout, contents, steps = _helper_nested_writes(rng, layout, contents, steps)
+    return _Case(seed, layout, contents, steps)
 
 
 def _features(case: _Case) -> set[str]:
@@ -319,6 +396,15 @@ def _features(case: _Case) -> set[str]:
     ):
         found.add("stages:inside-a-restore")
     found.update(f"mode:{entry.kind}" for entry in case.layout if entry.mode is not None)
+    sources = {
+        entry.relpath.replace(f"/__pycache__/{_BYTECODE}", "/x.py")
+        for entry in case.layout
+        if entry.relpath.endswith(f"/__pycache__/{_BYTECODE}")
+    }
+    if any(step.kind == "restore" and step.relpath in sources for step in case.steps):
+        found.add("restore:beside-stale-bytecode")
+    if any(entry.relpath.startswith("ordering") for entry in case.layout):
+        found.update(("order:restore-then-remove-below", "order:remove-then-restore-below"))
     return found
 
 
@@ -331,6 +417,9 @@ _FEATURES = frozenset(
         "restore:over-a-user-link",
         "restore:below-a-removal",
         "restore:below-a-restore",
+        "restore:beside-stale-bytecode",
+        "order:restore-then-remove-below",
+        "order:remove-then-restore-below",
         "removal:below-a-restore",
         "removal:above-a-restore",
         "removal:a-user-link",
@@ -542,7 +631,7 @@ class _ViewReads:
         return self.view.readlink(path)
 
     def is_file(self, path: pathlib.Path) -> bool:
-        return state_dir_mod.is_file(self.view, path)
+        return state_dir_mod.is_file_lenient(self.view, path)
 
     def listdir(self, path: pathlib.Path) -> list[str]:
         return self.view.listdir(path)
@@ -891,7 +980,6 @@ def _helper_foresee(case: _Case, scratch: _Scratch) -> _Prediction:
                     record,
                     scratch.cache_dir,
                     foreseen,
-                    published=published,
                     checkout_modes=list(step.modes),
                     stale_cleanup=stale_cleanup,
                 )
@@ -951,7 +1039,6 @@ def _helper_run(case: _Case, scratch: _Scratch, taken: list[bool]) -> _Answers:
                     record,
                     scratch.cache_dir,
                     None,
-                    published=cache.Published(scratch.cache_dir),
                     checkout_modes=list(step.modes),
                 )
                 if problem is not None:
@@ -1341,11 +1428,165 @@ def test_a_prediction_lists_walks_and_finds_read_only_mounts_as_the_run_leaves_t
 def test_overlay_differential_fixed_seeds_cover_every_step_kind() -> None:
     """The fixed seeds are seeds of the full grid and exercise, between them, each checkout
     order, each kind of restore, removals and restores below and above each other, a user's
-    links into and out of the outputs, a stages directory inside a restore, and a user's
-    directory and file with a mode of its own. A set ``PIVOT_DIFFERENTIAL_SEEDS`` names seeds of
-    the full grid."""
+    links into and out of the outputs, a stages directory inside a restore, a user's directory
+    and file with a mode of its own, and a restore of a module beside its stale bytecode. A set
+    ``PIVOT_DIFFERENTIAL_SEEDS`` names seeds of the full grid."""
     outside = helpers.seeded_range_outside(_FULL)
     assert outside is None, outside
     assert all(seed in _FULL for seed in _FIXED)
     covered = set[str]().union(*(_features(_case(seed)) for seed in _FIXED))
     assert covered >= _FEATURES, sorted(_FEATURES - covered)
+
+
+_ERROR_KINDS = ("stat", "lstat", "scandir", "open", "entry-type")
+_ERROR_FIXED = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
+
+
+def _error_case(seed: int) -> tuple[str, int, str]:
+    """A failed call kind with seeded errno and entry; consecutive seeds cover every kind."""
+    rng = random.Random(seed)
+    return (
+        _ERROR_KINDS[seed % len(_ERROR_KINDS)],
+        rng.choice((errno.EACCES, errno.EIO)),
+        f"f{rng.randrange(3)}",
+    )
+
+
+def _error_answer(read: Callable[[], object]) -> object:
+    try:
+        return read()
+    except OSError as error:
+        return type(error).__name__, error.errno
+
+
+def _opened_bytes(open_file: Callable[[pathlib.Path], int], path: pathlib.Path) -> bytes:
+    with open(open_file(path), "rb") as source:
+        return source.read()
+
+
+def _raw_members(directory: pathlib.Path) -> list[str]:
+    """The entry classification the artifact walk used before reads went through a view."""
+    found = list[str]()
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if entry.is_symlink():
+                continue
+            if entry.is_file():
+                found.append(entry.name)
+            elif entry.is_dir():
+                found.extend(
+                    f"{entry.name}/{name}" for name in _raw_members(pathlib.Path(entry.path))
+                )
+    return sorted(found)
+
+
+def _view_members(view: state_dir_mod.View, directory: pathlib.Path) -> list[str]:
+    found = list[tuple[str, cache.Member]]()
+    cache.walk_artifact_members(
+        os.fspath(directory), "", None, found, [], [], view=view, published=None
+    )
+    return sorted(name for name, _ in found)
+
+
+class _UntypedEntry:
+    """A listing entry whose filesystem supplies no type, so a type read needs lstat."""
+
+    def __init__(self, entry: os.DirEntry[str]) -> None:
+        self.name: str = entry.name
+        self.path: str = entry.path
+
+    def is_symlink(self) -> bool:
+        return stat.S_ISLNK(os.lstat(self.path).st_mode)
+
+    def is_file(self, *, follow_symlinks: bool = True) -> bool:
+        return stat.S_ISREG(os.stat(self.path, follow_symlinks=follow_symlinks).st_mode)
+
+    def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+        return stat.S_ISDIR(os.stat(self.path, follow_symlinks=follow_symlinks).st_mode)
+
+
+@pytest.mark.parametrize("seed", helpers.seeded_cases(_FULL, _ERROR_FIXED))
+def test_disk_views_keep_the_raw_reads_error_or_lenient_answer(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, seed: int
+) -> None:
+    """One chosen entry fails stat, lstat, scandir, open or a listing's type read. Both disk
+    views raise the raw read's class and errno; lenient type checks retain its False answer."""
+    kind, number, name = _error_case(seed)
+    directory = tmp_path / "entries"
+    directory.mkdir()
+    for index in range(3):
+        (directory / f"f{index}").write_bytes(b"content")
+    target = directory if kind == "scandir" else directory / name
+    real_stat, real_lstat, real_open, real_scandir = os.stat, os.lstat, os.open, os.scandir
+
+    def failing_stat(
+        path: int | str | os.PathLike[str],
+        *,
+        dir_fd: int | None = None,
+        follow_symlinks: bool = True,
+    ) -> os.stat_result:
+        # Python 3.13's `Path.lstat` is `os.stat(..., follow_symlinks=False)`, not `os.lstat`.
+        failing = kind == "stat" or not follow_symlinks
+        if failing and not isinstance(path, int) and os.fspath(path) == os.fspath(target):
+            raise OSError(number, os.strerror(number), os.fspath(path))
+        return real_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+    def failing_lstat(path: str | os.PathLike[str], *, dir_fd: int | None = None) -> os.stat_result:
+        if os.fspath(path) == os.fspath(target):
+            raise OSError(number, os.strerror(number), os.fspath(path))
+        return real_lstat(path, dir_fd=dir_fd)
+
+    def failing_open(
+        path: str | os.PathLike[str], flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        if os.fspath(path) == os.fspath(target):
+            raise OSError(number, os.strerror(number), os.fspath(path))
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    @contextlib.contextmanager
+    def faulted_listing(path: int | str | os.PathLike[str]) -> Iterator[Iterator[os.DirEntry[str]]]:
+        if kind == "scandir" and path == directory:
+            raise OSError(number, os.strerror(number), os.fspath(directory))
+        with real_scandir(path) as entries:
+            if kind == "entry-type":
+                untyped = (cast("object", _UntypedEntry(entry)) for entry in entries)
+                yield iter(cast("os.DirEntry[str]", entry) for entry in untyped)
+            else:
+                yield iter(entries)
+
+    if kind in ("stat", "lstat"):
+        monkeypatch.setattr(os, "stat", failing_stat)
+    if kind in ("lstat", "entry-type"):
+        monkeypatch.setattr(os, "lstat", failing_lstat)
+    if kind == "open":
+        monkeypatch.setattr(os, "open", failing_open)
+    if kind in ("scandir", "entry-type"):
+        monkeypatch.setattr(os, "scandir", faulted_listing)
+
+    for view in (workspace.DISK, workspace.Foreseen.empty()):
+        if kind == "stat":
+            raw = _error_answer(lambda: target.stat())
+            actual = _error_answer(lambda view=view: view.stat(target))
+            assert state_dir_mod.is_file_lenient(view, target) == os.path.isfile(target)
+            assert state_dir_mod.is_dir_lenient(view, target) == os.path.isdir(target)
+            assert _error_answer(
+                lambda view=view: state_dir_mod.is_file_strict(view, target)
+            ) == _error_answer(target.is_file)
+            assert _error_answer(
+                lambda view=view: state_dir_mod.is_dir_strict(view, target)
+            ) == _error_answer(target.is_dir)
+        elif kind == "lstat":
+            raw = _error_answer(lambda: target.lstat())
+            actual = _error_answer(lambda view=view: view.lstat(target))
+        elif kind == "open":
+            raw = _error_answer(lambda: _opened_bytes(regular_file.open_regular_file, target))
+            actual = _error_answer(lambda view=view: _opened_bytes(view.open_regular, target))
+        else:
+            raw = _error_answer(lambda: _raw_members(directory))
+            actual = _error_answer(lambda view=view: _view_members(view, directory))
+        assert raw == (type(OSError(number, "")).__name__, number), (seed, kind, raw)
+        assert actual == raw, (seed, kind, name, actual, raw)
+
+
+def test_error_seeds_cover_each_failed_call_kind() -> None:
+    assert {_error_case(seed)[0] for seed in _ERROR_FIXED} == set(_ERROR_KINDS)

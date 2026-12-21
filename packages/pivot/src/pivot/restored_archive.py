@@ -6,6 +6,7 @@ if TYPE_CHECKING:
     import importlib.machinery
     import importlib.resources.abc
     import types
+    import zipfile
 
 _bootstrap = sys.modules["_frozen_importlib"]
 _external = sys.modules["_frozen_importlib_external"]
@@ -71,9 +72,10 @@ def spec_from_table(
 
 
 class Loader:
-    """Execute precisely the code selected during lookup, and read the archive's members, from
-    the archive's bytes it holds; never reopen an archive on disk. `archive` and `prefix` are
-    zipimport's (`zipimporter.archive`, `zipimporter.prefix`)."""
+    """Load selected code and resources from held archive bytes, without reopening the disk.
+
+    `prefix` follows zipimport's convention. The overlay supplies an absolute `archive` path,
+    including when the search entry that led to it was relative."""
 
     name: str
     origin: str
@@ -85,6 +87,7 @@ class Loader:
     prefix: str
     source: _ArchiveMember | None
     error: ImportError | None
+    _resources: "zipfile.ZipFile | None"
 
     def __init__(
         self,
@@ -104,6 +107,7 @@ class Loader:
         self.prefix = inside + "/" if inside else ""
         self.source = members.get(module + ("/__init__.py" if package else ".py"))
         self.error = None
+        self._resources = None
         try:
             self.code, self.origin = _module_code(data, members, module, name, archive)
         except ImportError as error:
@@ -151,15 +155,13 @@ class Loader:
         import zipfile
         from importlib import readers
 
-        # ZipReader reads only `prefix`, `is_package` and `archive`, which this loader has as
-        # zipimport's has them.
-        reader = readers.ZipReader(self, fullname)  # pyright: ignore[reportArgumentType] - see above
-        held = zipfile.ZipFile(io.BytesIO(self.data))
-        # The name `zipfile.Path` gives the archive's files; a read never reopens it.
-        held.filename = self.archive
-        # `ZipReader.files` makes `zipfile.Path(reader.archive, reader.prefix)`, which takes a
-        # `ZipFile` as it takes a path.
-        reader.archive = held  # pyright: ignore[reportAttributeAccessIssue] - see above
+        # ZipReader accepts the same prefix/package interface; a held ZipFile supplies its bytes.
+        reader = readers.ZipReader(self, fullname)  # pyright: ignore[reportArgumentType] - ZipReader also accepts this loader's archive/prefix interface
+        held = self._resources
+        if held is None:
+            held = self._resources = zipfile.ZipFile(io.BytesIO(self.data))
+            held.filename = self.archive
+        reader.archive = held  # pyright: ignore[reportAttributeAccessIssue] - zipfile.Path accepts ZipFile as well as a path
         return reader
 
     def exec_module(self, module: "types.ModuleType") -> None:

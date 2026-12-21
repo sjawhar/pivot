@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, NamedTuple, final
 
 from pivot import config, types
 from pivot import state_dir as state_dir_mod
-from pivot.storage import path_forms
+from pivot.storage import path_forms, workspace
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
@@ -75,6 +75,10 @@ class Restored(NamedTuple):
         for relpath, checkout in self.checkouts.items():
             if checkout.mode is config.CheckoutMode.SYMLINK:
                 yield relpath, checkout.target
+
+
+MADE_DIRECTORY = Restored(None, {"files": [], "empty_dirs": []})
+"""An empty directory created on the way to a restored entry."""
 
 
 class RestoredAt(NamedTuple):
@@ -186,9 +190,10 @@ def sub_listing(members: listing.DirListing, relpath: str) -> listing.DirListing
 
 
 type Written = tuple[tuple[str, Restored | None], ...]
-"""The writes of the run that land strictly inside a directory (``View.writes_inside``), each by
-its relpath there, in the run's order: the entry a restore writes there, or None where a removal
-deletes what stands there."""
+"""The writes of the run that land strictly inside a directory and that no later write replaced
+(``View.writes_inside``), each by its relpath there, the shallower first, which keeps each one
+below another after it, as the run made it: the entry a restore writes there, or None where a
+removal deletes what stands there."""
 
 
 def written_listing(base: listing.DirListing, writes: Written) -> listing.DirListing:
@@ -352,7 +357,7 @@ class Projected(NamedTuple):
         parent = path.parent
         while True:
             try:
-                device = os.stat(parent).st_dev
+                device = workspace.DISK.stat(parent).st_dev
                 break
             except (FileNotFoundError, NotADirectoryError):
                 parent = parent.parent
@@ -369,29 +374,24 @@ class Restores:
     both forms of its path (as the restore names it, and where its entry stands), and at the real
     path each of its symlinks names, by the last restore that links there."""
 
-    __slots__ = ("_disk", "_symlinked", "_trie")
+    __slots__ = ("_symlinked", "_trie")
 
     def __init__(
         self,
         trie: pygtrie.Trie[_Restore],
         symlinked: dict[pathlib.Path, list[_Restore]],
-        disk: state_dir_mod.View,
     ) -> None:
         self._trie: pygtrie.Trie[_Restore] = trie
         self._symlinked: dict[pathlib.Path, list[_Restore]] = symlinked
         """For each real path a restore's symlink names, the key of each restore that links
         there, in the run's order."""
-        self._disk: state_dir_mod.View = disk
-        """The disk itself (``workspace.DISK``), through which the record reads the cache's own
-        entries its restores' links and hard links name."""
 
     @classmethod
-    def empty(cls, disk: state_dir_mod.View) -> Restores:
-        """The record before the run restores anything, reading the cache through ``disk``."""
+    def empty(cls) -> Restores:
+        """The record before the run restores anything."""
         return cls(
             path_forms.parts_trie(list[tuple[pathlib.Path, _Restore]]()),
             dict[pathlib.Path, list[_Restore]](),
-            disk,
         )
 
     def copy(self) -> Restores:
@@ -399,7 +399,6 @@ class Restores:
         return Restores(
             self._trie.copy(),
             {target: list(aliases) for target, aliases in self._symlinked.items()},
-            self._disk,
         )
 
     def __bool__(self) -> bool:
@@ -515,14 +514,14 @@ class Restores:
             linked = found.linked()
             if linked is not None:
                 with contextlib.suppress(FileNotFoundError):
-                    held = self._disk.stat(linked)
+                    held = workspace.DISK.stat(linked)
                     return Projected(held.st_mode, found, held)
             copied = checkout is not None and checkout.mode is config.CheckoutMode.COPY
             owner = (0o200 if copied else 0) | (0o555 if record["isexec"] else 0o444)
             return Projected(stat.S_IFREG | owner, found)
         if self._trie.has_subtrie(path.parts) and (
             (removed is not None and path_forms.enclosing(removed, path) is not None)
-            or not os.path.lexists(path)
+            or not workspace.DISK.lexists(path)
         ):
             return Projected(stat.S_IFDIR | 0o755, None)
         return None
@@ -539,13 +538,13 @@ class Restores:
         checkout = None if found is None else found.checkout()
         if checkout is not None and checkout.mode is config.CheckoutMode.SYMLINK:
             return os.fspath(checkout.target)
-        return os.readlink(path)
+        return workspace.DISK.readlink(path)
 
     def _stands(self, path: pathlib.Path) -> bool:
         """Whether the disk's lookup of ``path`` meets more than a missing entry: what stands
         there, or an error the disk's own read of it raises then."""
         try:
-            self._disk.lstat(path)
+            workspace.DISK.lstat(path)
         except (FileNotFoundError, NotADirectoryError):
             return False
         except OSError:

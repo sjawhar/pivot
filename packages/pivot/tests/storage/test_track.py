@@ -2,6 +2,7 @@ import logging
 import os
 import pathlib
 import sys
+from collections.abc import Callable
 
 import pytest
 import xxhash
@@ -501,6 +502,47 @@ def test_discover_pvt_files_refuses_invalid(tmp_path: pathlib.Path) -> None:
             view=workspace.DISK,
             published=cache.Published(tmp_path / "cache"),
         )
+
+
+def _helper_disk() -> workspace.Disk:
+    """The run's view."""
+    return workspace.DISK
+
+
+def _helper_prediction_before_any_write() -> workspace.Foreseen:
+    """A prediction's view before the run writes anything."""
+    return workspace.Foreseen.empty()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root searches a directory whatever its mode")
+@pytest.mark.parametrize(
+    "made_view",
+    [
+        pytest.param(_helper_disk, id="the-run"),
+        pytest.param(_helper_prediction_before_any_write, id="a-prediction"),
+    ],
+)
+def test_discovery_raises_the_stat_error_of_a_sidecar_behind_an_unsearchable_directory(
+    tmp_path: pathlib.Path, made_view: Callable[[], workspace.Disk | workspace.Foreseen]
+) -> None:
+    """``a.csv.pvt`` is a symlink to ``locked/b.pvt``, and ``locked`` cannot be searched, so its
+    ``stat`` fails with ``EACCES``, not "no such file". Discovery raises that error, as
+    ``Path.is_file`` on Python 3.13 does, so the run's start and each prediction of it refuse,
+    naming the sidecar, rather than leave the tracked file out without a word."""
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    track.write_pvt_file(
+        locked / "b.pvt", track.PvtData(path="a.csv", hash="0123456789abcdef", size=1)
+    )
+    (tmp_path / "a.csv.pvt").symlink_to(locked / "b.pvt")
+    locked.chmod(0)
+    try:
+        with pytest.raises(PermissionError) as raised:
+            track.discover_pvt_files(tmp_path, view=made_view(), published=None)
+    finally:
+        locked.chmod(0o755)
+
+    assert raised.value.filename == str(tmp_path / "a.csv.pvt"), raised.value
 
 
 def test_discover_pvt_files_finds_a_directory_by_its_listing_record(

@@ -22,7 +22,7 @@ import pytest
 import xxhash
 from tests import installed_dists
 
-from pivot import installed_distributions
+from pivot import distribution_names, installed_distribution_io, installed_distributions
 
 _FORM = installed_distributions.InstallForm
 _SITE = "/home/user/venv/lib/python3.13/site-packages"
@@ -518,7 +518,13 @@ def test_the_key_and_the_walk_keep_a_sourceless_packages_pyc_files_but_pycache(
         (tmp_path / path).write_bytes(b"")
 
     files = installed_distributions.hashed_files(_SOURCELESS_PACKAGE, "pkg-0.1.dist-info")
-    walked = sorted(installed_distributions._files_under(str(tmp_path / "pkg"), dict[str, str]()))
+    walked = sorted(
+        installed_distributions._files_under(
+            str(tmp_path / "pkg"),
+            dict[str, str](),
+            reads=installed_distribution_io.Reads(None, tmp_path, {}),
+        )
+    )
 
     kept = ["pkg/__init__.pyc", "pkg/mod.pyc"]
     assert files == [(path, path) for path in kept], files
@@ -932,7 +938,7 @@ def test_distribution_name_is_the_pep_503_name_of_a_pep_508_name(
     """`distribution_name` gives the PEP 503 name of text that is a whole PEP 508 name (ASCII
     letters, digits, `.`, `_` and `-`, a letter or digit first and last), and None for any other
     text."""
-    assert installed_distributions.distribution_name(text) == name
+    assert distribution_names.distribution_name(text) == name
 
 
 def test_a_record_path_resolves_to_what_realpath_gives(tmp_path: pathlib.Path) -> None:
@@ -995,9 +1001,12 @@ def test_a_record_path_resolves_to_what_realpath_gives(tmp_path: pathlib.Path) -
     ]
     real_dirs = dict[str, str]()
 
-    fresh = [installed_distributions._real_path(path, dict[str, str]()) for path in paths]
-    first = [installed_distributions._real_path(path, real_dirs) for path in paths]
-    again = [installed_distributions._real_path(path, real_dirs) for path in paths]
+    reads = installed_distribution_io.Reads(None, tmp_path, {})
+    fresh = [
+        installed_distributions._real_path(path, dict[str, str](), reads=reads) for path in paths
+    ]
+    first = [installed_distributions._real_path(path, real_dirs, reads=reads) for path in paths]
+    again = [installed_distributions._real_path(path, real_dirs, reads=reads) for path in paths]
 
     expected = [os.path.realpath(path) for path in paths]
     assert expected[1:3] == [str(target.resolve())] * 2, f"the links must resolve: {expected[:3]}"
@@ -1049,10 +1058,11 @@ def test_resolved_leaves_out_each_record_path_that_names_no_file_and_resolves_a_
     kept = ["fixlib/__init__.py", too_long, longest, twice]
     real_dirs = dict[str, str]()
 
-    found = list(installed_distributions._resolved(installed, [*left_out, *kept], real_dirs))
-    digests = [
-        installed_distributions._file_digest(f"{site}/{path}") for path in [*left_out, too_long]
-    ]
+    reads = installed_distribution_io.Reads(None, tmp_path, {})
+    found = list(
+        installed_distributions._resolved(installed, [*left_out, *kept], real_dirs, reads=reads)
+    )
+    digests = [reads.digest(f"{site}/{path}") for path in [*left_out, too_long]]
 
     through_link = f"{site}/fixlib/{too_long.removeprefix('linked/')}"
     assert os.path.realpath(f"{site}/{too_long}") == through_link, "realpath must follow linked"

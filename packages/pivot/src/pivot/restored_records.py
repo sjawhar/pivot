@@ -79,8 +79,15 @@ def serve(asked: int, answer: int, bytes_of: "Callable[[str], bytes | None]") ->
     ask still waiting fails."""
     asks = _Reader(asked)
     try:
-        while line := asks.line():
-            data = bytes_of(line.decode(errors="replace"))
+        while True:
+            try:
+                line = asks.line(limit=16)
+            except ValueError:
+                data = None
+            else:
+                if not line:
+                    break
+                data = bytes_of(line.decode(errors="replace"))
             _write(answer, b"-\n" if data is None else b"%d\n" % len(data) + data)
     except OSError:
         # The child ended while it was answered.
@@ -121,18 +128,28 @@ class _Reader:
         self.fd: int = fd
         self._held: bytearray = bytearray()
 
-    def line(self) -> bytes | None:
-        """The next line, without its newline; None where the pipe ends first."""
+    def line(self, *, limit: int | None = None) -> bytes | None:
+        """The next line, without its newline; None where the pipe ends first. Discard an
+        overlong line as it arrives, then raise `ValueError` once its newline arrives."""
         start = 0
-        while (stop := self._held.find(b"\n", start)) < 0:
+        overlong = False
+        while True:
+            stop = self._held.find(b"\n", start)
+            if stop >= 0:
+                if overlong or (limit is not None and stop > limit):
+                    del self._held[: stop + 1]
+                    raise ValueError("the ask line is too long")
+                line = bytes(self._held[:stop])
+                del self._held[: stop + 1]
+                return line
+            if limit is not None and len(self._held) > limit:
+                self._held.clear()
+                overlong = True
             start = len(self._held)
             chunk = _os.read(self.fd, _CHUNK)
             if not chunk:
                 return None
             self._held += chunk
-        line = bytes(self._held[:stop])
-        del self._held[: stop + 1]
-        return line
 
     def exactly(self, size: int) -> bytes:
         """The next `size` bytes; an `OSError` where the pipe ends first."""

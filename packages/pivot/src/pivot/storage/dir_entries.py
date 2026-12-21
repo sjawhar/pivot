@@ -38,9 +38,8 @@ def scandir_listed(directory: int | str | os.PathLike[str]) -> list[tuple[str, i
 
 
 def entry_kind(entry: os.DirEntry[str]) -> int:
-    """The file type of ``entry`` as ``lstat`` reads it, from the listing where it gives one:
-    ``stat.S_IFDIR``, ``stat.S_IFLNK`` or ``stat.S_IFREG``; 0 for any other type, or where its
-    read fails."""
+    """The listing's directory, link or regular-file type, or 0 for another or unreadable type.
+    This is the lenient form used by walks that skip failed type reads."""
     try:
         if entry.is_dir(follow_symlinks=False):
             return stat.S_IFDIR
@@ -49,6 +48,24 @@ def entry_kind(entry: os.DirEntry[str]) -> int:
         return stat.S_IFREG if entry.is_file(follow_symlinks=False) else 0
     except OSError:
         return 0
+
+
+def entry_kind_strict(entry: os.DirEntry[str]) -> int:
+    """The entry's file type, raising an error reading it as ``os.DirEntry`` does; 0 for a
+    FIFO, socket or device. A disappeared entry is not a file or directory."""
+    if entry.is_symlink():
+        return stat.S_IFLNK
+    if entry.is_file(follow_symlinks=False):
+        return stat.S_IFREG
+    return stat.S_IFDIR if entry.is_dir(follow_symlinks=False) else 0
+
+
+def scandir_entries_strict(directory: pathlib.Path) -> list[tuple[str, int]]:
+    """The sorted listing, raising an entry's type-read error rather than losing a hash member."""
+    with os.scandir(directory) as listed:
+        found = [(entry.name, entry_kind_strict(entry)) for entry in listed]
+    found.sort()
+    return found
 
 
 def listed_kinds(

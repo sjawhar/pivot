@@ -12,14 +12,16 @@ Pivot cannot measure (`report_worker_origins`).
 
 from __future__ import annotations
 
+import builtins
 import importlib.machinery
+import importlib.util
 import os
 import sys
 import types
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
     type PathFinder = Callable[[str, list[str]], importlib.machinery.ModuleSpec | None]
     type MetaFinder = Callable[
@@ -258,7 +260,7 @@ def report_worker_origins(
     the origin of the spec an import would find (`find_spec`), or None when nothing would; and
     whether startup imported it, which no file the worker's `sys.path` reaches can then shadow.
     The module itself is not imported, but the package holding it is, as a worker's import of
-    the module imports it first (`_import_package`): its `__init__` can extend its `__path__`
+    the module imports it first (`_ImportNotes.package`): its `__init__` can extend its `__path__`
     (`pkgutil.extend_path`), and the module is searched in the path it left (`loaded_path`).
     The paths the run's writes before the stage change, which this interpreter cannot see on
     the disk, are read by its imports as those writes leave them (`restored_load.Overlay`,
@@ -268,12 +270,12 @@ def report_worker_origins(
     `importlib.resources` too, from the archive's bytes they leave). Any other file the code it
     runs reads itself, outside the import system (an `__init__` that opens a data file), is read
     as the disk stands before those writes: the accepted file-read case
-    (`docs/concepts/caching.md`). A name whose package's import ran a module through a loader
-    whose reads the overlay cannot serve (`restored_load.Overlay.unmodelled`) has the
-    origin `("unmodelled", <why>)`, whether or not those writes change its file, so the run's
-    interpreter and a prediction's report it alike. The same overlay serves the
-    hidden-dependency probe. An error an import raises is reported as a finder's is. The report
-    has its own descriptor because startup code may write to stdout.
+    (`docs/concepts/caching.md`). A name whose package's imports reach a loader the overlay
+    cannot measure (`restored_load.Overlay.unmodelled`) has the origin `("unmodelled", <why>)`.
+    Import edges include requests answered from `sys.modules`, so asking another name first
+    does not hide that loader. The same overlay serves the hidden-dependency probe. An error
+    an import raises is reported as a finder's is. The report has its own descriptor because
+    startup code may write to stdout.
 
     Input: NUL-separated fields, encoded with `os.fsencode`: the number of names, the names,
     the changed entries (`restored_records.fields`), then the worker's search-path entries.
@@ -305,8 +307,8 @@ def report_worker_origins(
     changed = restored.Overlay(changes, walk, archive, observe=observe)
     changed.install(importlib.machinery.PathFinder)
     results = dict[str, tuple[Origin | None, bool]]()
-    # Why a module the overlay noted ran in each top-level package's imports (`_import_noted`).
-    ran = dict[str, str]()
+    notes = _ImportNotes(changed)
+    notes.install()
     try:
         for name in names:
             module = started.get(name)
@@ -315,7 +317,7 @@ def report_worker_origins(
                 continue
             found: Origin | None
             try:
-                _import_noted(name, changed, ran)
+                notes.package(name)
                 spec = find_spec(
                     name, path, path_finder=changed.path_spec, package_path=loaded_path
                 )
@@ -323,10 +325,13 @@ def report_worker_origins(
                 found = ("unknown", f"{type(exc).__name__}: {exc}")
             else:
                 found = None if spec is None else of_spec(spec, realpath=changed.realpath)
-            why = ran.get(name.partition(".")[0])
-            results[name] = (found if why is None else ("unmodelled", why), False)
+            results[name] = (found, False)
     finally:
+        notes.close()
         changed.close()
+    for name, (_found, at_start) in results.items():
+        if not at_start and (why := notes.reason(name)) is not None:
+            results[name] = (("unmodelled", why), False)
     with os.fdopen(report_fd, "w", encoding="utf-8") as report:
         report.write(
             repr(
@@ -342,22 +347,111 @@ def report_worker_origins(
         )
 
 
-def _import_package(name: str) -> None:
-    """Import the package holding module `name`, and each above it, as a worker's import of
-    `name` imports them, each `__init__` run; nothing for a top-level name."""
-    package = name.rpartition(".")[0]
-    if package:
-        importlib.import_module(package)
+class _ImportNotes:
+    """Imports reached by each package, including requests answered from `sys.modules`, and
+    the loader notes they reach. Python skips the finder and loader for such a request, so
+    loader notes alone depend on which package was imported first."""
 
+    def __init__(self, overlay: Any) -> None:
+        self._overlay: Any = overlay
+        self._edges: dict[str, set[str]] = {}
+        self._notes: dict[str, str] = {}
+        self._import: Callable[..., types.ModuleType] = builtins.__import__
+        self._module: Callable[..., types.ModuleType] = importlib.import_module
+        self._spec: Callable[..., importlib.machinery.ModuleSpec | None] = importlib.util.find_spec
 
-def _import_noted(name: str, changed: Any, ran: dict[str, str]) -> None:
-    """`_import_package(name)`, keeping in `ran` why each module the overlay `changed` noted as
-    it ran (`restored_load.Overlay.unmodelled`), a failed import's included, by the top-level
-    package of `name` and of that module: a later name in either reads what it ran."""
-    start = len(changed.unmodelled)
-    try:
-        _import_package(name)
-    finally:
-        for held, why in changed.unmodelled[start:]:
-            ran.setdefault(name.partition(".")[0], why)
-            ran.setdefault(held.partition(".")[0], why)
+    def install(self) -> None:
+        builtins.__import__ = self.imported
+        importlib.import_module = self.module
+        importlib.util.find_spec = self.spec
+
+    def close(self) -> None:
+        builtins.__import__ = self._import
+        importlib.import_module = self._module
+        importlib.util.find_spec = self._spec
+
+    def _edge(self, owner: str, name: str) -> None:
+        edges = self._edges.setdefault(owner, set())
+        while name:
+            edges.add(name)
+            name = name.rpartition(".")[0]
+
+    def _keep(self, owner: str, start: int) -> None:
+        for index in range(start, len(self._overlay.unmodelled)):
+            held, why = self._overlay.unmodelled[index]
+            self._notes[held] = min(why, self._notes.get(held, why))
+            self._edge(owner, held)
+
+    def package(self, name: str) -> None:
+        package = name.rpartition(".")[0]
+        if package:
+            start = len(self._overlay.unmodelled)
+            try:
+                self._module(package)
+            finally:
+                self._keep(package, start)
+
+    def imported(
+        self,
+        name: str,
+        globals: Mapping[str, object] | None = None,
+        locals: Mapping[str, object] | None = None,
+        fromlist: Sequence[str] | None = (),
+        level: int = 0,
+    ) -> types.ModuleType:
+        namespace: Mapping[str, object] = {} if globals is None else globals
+        owner = str(namespace.get("__name__", ""))
+        absolute = name
+        if level:
+            package = namespace.get("__package__")
+            if isinstance(package, str):
+                absolute = importlib.util.resolve_name("." * level + name, package)
+        self._edge(owner, absolute)
+        for member in fromlist or ():
+            if member != "*":
+                self._edge(owner, absolute + "." + member)
+        start = len(self._overlay.unmodelled)
+        try:
+            return self._import(name, globals, locals, fromlist, level)
+        finally:
+            self._keep(owner, start)
+
+    def module(self, name: str, package: str | None = None) -> types.ModuleType:
+        caller = sys._getframe(1)  # pyright: ignore[reportPrivateUsage] - the importing module
+        owner = str(caller.f_globals.get("__name__", ""))
+        absolute = importlib.util.resolve_name(name, package) if name.startswith(".") else name
+        self._edge(owner, absolute)
+        start = len(self._overlay.unmodelled)
+        try:
+            return self._module(name, package)
+        finally:
+            self._keep(owner, start)
+
+    def spec(self, name: str, package: str | None = None) -> importlib.machinery.ModuleSpec | None:
+        caller = sys._getframe(1)  # pyright: ignore[reportPrivateUsage] - the asking module
+        owner = str(caller.f_globals.get("__name__", ""))
+        absolute = importlib.util.resolve_name(name, package) if name.startswith(".") else name
+        self._edge(owner, absolute)
+        start = len(self._overlay.unmodelled)
+        try:
+            return self._spec(name, package)
+        finally:
+            self._keep(owner, start)
+
+    def reason(self, name: str) -> str | None:
+        package = name.rpartition(".")[0]
+        pending = list[str]()
+        while package:
+            pending.append(package)
+            package = package.rpartition(".")[0]
+        reached = set[str]()
+        reasons = list[str]()
+        while pending:
+            module = pending.pop()
+            if not module or module in reached:
+                continue
+            reached.add(module)
+            if module in self._notes:
+                reasons.append(self._notes[module])
+            pending.extend(self._edges.get(module, ()))
+        return min(reasons) if reasons else None

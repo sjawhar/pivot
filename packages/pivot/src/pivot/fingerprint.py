@@ -55,6 +55,7 @@ from pivot import (
     exceptions,
     gc_guard,
     import_origin,
+    installed_distribution_io,
     installed_distributions,
     loaded_source,
     loaders,
@@ -408,7 +409,7 @@ _LOOKUP_FACTS = frozenset(typing.get_args(_LookupFact.__value__))
 # resolution, a module lookup, a file's digest, whether a file or entry stands, or a fact a
 # module lookup read.
 type _Read = tuple[
-    typing.Literal["path", "user", "worker", "digest", "file", "stands"]
+    typing.Literal["path", "user", "worker", "digest", "file", "stands", "library-file"]
     | _ImportFact
     | _LookupFact,
     str,
@@ -1494,13 +1495,12 @@ def _view_digest(file: str, foresee: lock.ForeseenStores | None) -> str | None:
     hash is this digest of its bytes), else the file on the disk, unless those writes remove it;
     None where no file can be read there."""
     view = lock.view_of(foresee)
-    path = pathlib.Path(file)
-    if (restored := view.restored(path)) is not None:
+    if (restored := view.restored(file)) is not None:
         record = restored.file()
         return None if record is None else record["hash"]
     published = None if foresee is None else foresee.published
     try:
-        digest = xxhash.xxh64(workspace.read_bytes(view, path, published)).hexdigest()
+        digest = xxhash.xxh64(workspace.read_bytes(view, file, published)).hexdigest()
     except OSError:
         return None
     linecache.cache.pop(file, None)
@@ -1510,7 +1510,7 @@ def _view_digest(file: str, foresee: lock.ForeseenStores | None) -> str | None:
 @typing.overload
 def located(read: tuple[typing.Literal["path", "digest"], str]) -> str | None: ...
 @typing.overload
-def located(read: tuple[typing.Literal["user", "file", "stands"], str]) -> bool: ...
+def located(read: tuple[typing.Literal["user", "file", "stands", "library-file"], str]) -> bool: ...
 @typing.overload
 def located(read: tuple[typing.Literal["worker"], str]) -> "loaded_source.WorkerSpec": ...
 @typing.overload
@@ -1641,14 +1641,16 @@ def _ask(
     match kind:
         case "path":
             return _resolved_text(argument, lock.view_of(foresee))
+        case "library-file":
+            return _is_library_file(argument, foresee=foresee)
         case "user":
-            return _is_user_module_name(argument, foresee, observe=observe)
+            return _is_user_module_name(argument, foresee=foresee, observe=observe)
         case "worker":
             return loaded_source.find_worker_spec(argument, foresee, observe=observe)
         case "digest":
             return _view_digest(argument, foresee)
         case "file":
-            return state_dir_mod.is_file(lock.view_of(foresee), _path_of(argument))
+            return state_dir_mod.is_file_lenient(lock.view_of(foresee), _path_of(argument))
         case "stands":
             return _stands(argument, lock.view_of(foresee))
         case "entry" | "link" | "search" | "listing" | "bytes":
@@ -4444,8 +4446,8 @@ def _body_import_module(name: str) -> types.ModuleType | None:
 
 def _module_spec_without_import(
     name: str,
-    foresee: lock.ForeseenStores | None,
     *,
+    foresee: lock.ForeseenStores | None,
     observe: Callable[[str, str, object], None] | None = None,
 ) -> importlib.machinery.ModuleSpec | None:
     """Resolve `name` through finders without running package initializers, the filesystem
@@ -4713,7 +4715,10 @@ def add_distribution_keys(manifest: dict[str, str]) -> None:
     pivot_dirs = _pivot_dir_names()
     keyed_index_distributions = config_io.get_keyed_index_distributions()
     if not installed_distributions.needs_origins(
-        path, pivot_dirs, keyed_index_distributions=keyed_index_distributions
+        path,
+        pivot_dirs,
+        foresee=scope_foresee(),
+        keyed_index_distributions=keyed_index_distributions,
     ):
         return
     modules = dict[str, installed_distributions.ReachedModule]()
@@ -4726,7 +4731,11 @@ def add_distribution_keys(manifest: dict[str, str]) -> None:
         if reached is not None:
             modules[name] = reached
     found = installed_distributions.distribution_keys(
-        modules, path, pivot_dirs, keyed_index_distributions=keyed_index_distributions
+        modules,
+        path,
+        pivot_dirs,
+        foresee=scope_foresee(),
+        keyed_index_distributions=keyed_index_distributions,
     )
     prefix = _stage_prefix()
     for message in found.refusals:
@@ -4785,7 +4794,8 @@ def reached_module_of(
     name the site directories and the package directory where the chain of links reaches a
     library path. For a file whose path with its directory resolved is a library path already
     (every file of a venv, copied or linked into uv's cache), the first place is
-    `with_real_directory(file)`. The one builder of both a module this process holds and one a
+    the file with its directory resolved and its last name kept. The one builder of both a
+    module this process holds and one a
     worker would import (`loaded_source.worker_spec`), through `_library_part`."""
     return installed_distributions.ReachedModule(origin, () if file is None else _places(file))
 
@@ -4827,12 +4837,12 @@ def _unloaded_body_import_error(
 
 def _is_user_module_name(
     name: str,
-    foresee: lock.ForeseenStores | None,
     *,
+    foresee: lock.ForeseenStores | None,
     observe: Callable[[str, str, object], None] | None = None,
 ) -> bool:
     """Whether `name` locates a user module through `foresee`, without importing its packages."""
-    spec = _module_spec_without_import(name, foresee, observe=observe)
+    spec = _module_spec_without_import(name, foresee=foresee, observe=observe)
     return spec is not None and not _is_library_spec(spec)
 
 
@@ -10539,7 +10549,6 @@ def _under_pivot_package_dirs(resolved: pathlib.Path) -> bool:
     return any(resolved.is_relative_to(directory) for directory in _PIVOT_PACKAGE_DIRS)
 
 
-@functools.lru_cache(maxsize=4096)
 def is_library_file(filename: str) -> bool:
     """Whether the file ``filename`` (a module's ``__file__``, a spec's origin, a code object's
     file) holds library code, not user code, decided in this order:
@@ -10568,16 +10577,45 @@ def is_library_file(filename: str) -> bool:
     rule 2, also through a project file linked to it; it links a package's directory too, whose
     files are judged in the checkout, where that directory resolves: user code by rule 3.
 
-    Decided once per file name per process: no write of the run's makes a file library code.
-    Raises ``OSError`` when the path cannot be resolved."""
-    if is_library_path(pathlib.Path(filename).resolve()):
-        return True
-    judged = judged_file(filename)
-    if not is_library_path(pathlib.Path(judged)):
-        return False
-    return not installed_distributions.listed_by_editable(
-        judged, loaded_source.worker_path(), _pivot_dir_names()
-    )
+    A file whose classification reads nothing at or below the project root is decided once per
+    process and recorded as no read, as no write of the run's lies there: a verdict kept on it
+    (`_is_user_code_cache`) is taken again with no path built, also where building a path imports
+    a module the worker's import hooks record. Any other file is read through the stage's stores,
+    its classification recorded for fingerprint reuse (`located`)."""
+    held = _outside_library_files.get((installed_distribution_io.project_root(), filename))
+    if held is not None:
+        return held
+    foresee = scope_foresee()
+    if _library_paths(filename, foresee=foresee)[2]:
+        return _is_library_file(filename, foresee=foresee)
+    return located(("library-file", filename))
+
+
+# `is_library_file`'s answer for each absolute file name whose classification read nothing at or
+# below the project root, by root: no view or run write changes it. A lock guards eviction.
+_outside_library_files = dict[tuple[pathlib.Path | None, str], bool]()
+_outside_library_files_lock = threading.Lock()
+
+
+def _is_library_file(filename: str, *, foresee: lock.ForeseenStores | None) -> bool:
+    """`is_library_file` of `filename` through `foresee`."""
+    resolved, places, outside = _library_paths(filename, foresee=foresee)
+    if is_library_path(pathlib.Path(resolved)):
+        answer = True
+    elif not is_library_path(pathlib.Path(places[0])):
+        answer = False
+    else:
+        # The editable RECORDs that decide it lie in the site directory that holds `places[0]`:
+        # outside the project wherever the resolution of `places[0]` read nothing there.
+        answer = not installed_distributions.listed_by_editable(
+            places[0], loaded_source.worker_path(), _pivot_dir_names(), foresee=foresee
+        )
+    if outside and os.path.isabs(filename):
+        with _outside_library_files_lock:
+            if len(_outside_library_files) >= 4096:
+                _outside_library_files.pop(next(iter(_outside_library_files)))
+            _outside_library_files[(installed_distribution_io.project_root(), filename)] = answer
+    return answer
 
 
 def judged_file(filename: str) -> str:
@@ -10585,7 +10623,7 @@ def judged_file(filename: str) -> str:
     places (``_places``), which is the first file of its chain of symbolic links that is a
     library path, whatever the resolved path is, so a project file linked by hand to a file of
     ``site-packages`` is judged there both where that file is a copy and where it is a link into
-    uv's cache. The file as the import found it (``with_real_directory``) when no file of the chain
+    uv's cache. The file as the import found it (its directory resolved) when no file of the chain
     is a library path: the chain meets a file that is no library path and no link Pivot can read,
     or reaches no library path within the links ``installed_distributions.link_chain`` follows (a
     loop of links among them). For a file whose own path with its directory resolved is a library
@@ -10594,31 +10632,83 @@ def judged_file(filename: str) -> str:
     return _places(filename)[0]
 
 
-@functools.lru_cache(maxsize=4096)
 def _places(filename: str) -> tuple[str, ...]:
     """The places the file ``filename`` lies in, which ``reached_module_of`` gives
     ``installed_distributions`` (``ReachedModule.places``): the chain of symbolic links from the
-    file as the import found it (``installed_distributions.link_chain`` of
-    ``with_real_directory``), from its first file that is a library path (``judged_file``) to its
+    file as the import found it, its directory resolved, from its first file that is a library
+    path (``judged_file``) to its
     end, every later file included, library path or not, so the check of a file that no RECORD
     lists sees the path entry of each of them: ``A/site-packages/m.py``, a link made by hand to
     ``B/site-packages/m.py`` or to ``P/libs/m.py`` (a ``--target`` directory), lies in both,
     whether that file is a copy or a link into uv's cache. The file as the import found it alone
-    when no file of the chain is a library path. Decided once per file name per process."""
-    chain = installed_distributions.link_chain(with_real_directory(filename))
+    when no file of the chain is a library path."""
+    return _library_paths(filename, foresee=scope_foresee())[1]
+
+
+# The paths `_library_paths` found, and whether their resolution read nothing in the project:
+# process-wide for such a file, else, on the disk, for the run's write generation it was read at.
+# They are no record of reads: a hit's facts may be older than the attempt's own reads, so
+# `is_library_file`'s answer alone is recorded (`located`). A lock guards eviction across threads.
+_library_path_reads = dict[
+    tuple[pathlib.Path | None, str, int | None], tuple[str, tuple[str, ...], bool]
+]()
+_library_path_reads_lock = threading.Lock()
+
+
+def _library_paths(
+    filename: str, *, foresee: lock.ForeseenStores | None
+) -> tuple[str, tuple[str, ...], bool]:
+    """The resolved path of `filename`, its places (`_places`), read through `foresee`, and
+    whether that read nothing at or below the project root."""
+    absolute = os.path.abspath(filename)
+    root = installed_distribution_io.project_root()
+    outside = (root, absolute, None)
+    disk = None if foresee is not None else (root, absolute, run_writes.disk_writes())
+    with _library_path_reads_lock:
+        held = _library_path_reads.get(outside)
+        if held is None and disk is not None:
+            held = _library_path_reads.get(disk)
+    if held is not None:
+        return held
+    kept = None if foresee is None else view_finder.kept_answers(foresee)
+    if kept is not None and isinstance(paths := kept.get(("library paths", absolute)), tuple):
+        return cast("tuple[str, tuple[str, ...], bool]", paths)
+    read = list[str]()
+
+    def seen(op: str, path: str, answer: object) -> None:
+        del op, answer
+        read.append(path)
+
+    overlay = view_finder.overlay(foresee, seen)
+    resolved = overlay.realpath(absolute)
+    chain = [os.path.join(overlay.realpath(os.path.dirname(absolute)), os.path.basename(absolute))]
+    while len(chain) <= installed_distribution_io.MAX_LINK_HOPS:
+        target = overlay.fact("link", chain[-1])
+        read.append(chain[-1])
+        if not isinstance(target, str):
+            break
+        joined = os.path.join(os.path.dirname(chain[-1]), target)
+        chain.append(
+            os.path.join(overlay.realpath(os.path.dirname(joined)), os.path.basename(joined))
+        )
+    places = tuple(chain[:1])
     for index, hop in enumerate(chain):
         if is_library_path(pathlib.Path(hop)):
-            return chain[index:]
-    return chain[:1]
-
-
-def with_real_directory(filename: str) -> str:
-    """The file ``filename`` made absolute, its directory resolved and its last name kept: the
-    file as the import found it, whatever links its directory was reached through, and, where
-    the file is itself a link, not where that link points. ``_places`` starts the chain of links
-    it follows from it."""
-    absolute = os.path.abspath(filename)
-    return os.path.join(os.path.realpath(os.path.dirname(absolute)), os.path.basename(absolute))
+            places = tuple(chain[index:])
+            break
+    if root is None or not any(pathlib.Path(path).is_relative_to(root) for path in read):
+        key, found = outside, (resolved, places, True)
+    elif disk is not None:
+        key, found = disk, (resolved, places, False)
+    else:
+        assert kept is not None, "a read in the project is read through a view or on the disk"
+        found = kept[("library paths", absolute)] = (resolved, places, False)
+        return found
+    with _library_path_reads_lock:
+        if len(_library_path_reads) >= 4096:
+            _library_path_reads.pop(next(iter(_library_path_reads)))
+        _library_path_reads[key] = found
+    return found
 
 
 def _pivot_dir_names() -> list[str]:

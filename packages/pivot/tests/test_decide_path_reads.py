@@ -2,10 +2,10 @@
 decide a stage in a prediction (``MODULES``), every read of a path goes through the view
 (``state_dir.View``: ``workspace.DISK`` in the run, the walk's ``workspace.Foreseen`` in a
 prediction), or the function that makes it is on the outside list (``OUTSIDE``) with the one
-reason (``REASONS``) that fits it, a raw call outside a view's own code only for a named
-exception (``NOT_CONTENT``), a read of no content the run's earlier writes change; and every
-write is a foreseen write point, or the function that makes it is on the outside list of writes
-(``WRITES_OUTSIDE``) with the one reason (``WRITE_REASONS``) that fits it.
+reason (``REASONS``) that fits it. A raw call outside a view's own code needs a named exception
+(``EXCEPTIONS``), with its reason and case. Every write is a foreseen write point, or its
+function is on the outside list of writes (``WRITES_OUTSIDE``) with the one reason
+(``WRITE_REASONS``) that fits it.
 
 ``tests/decide_path_scan.py`` finds the reads and the writes, and says what each is, what goes
 through the view, and what a foreseen write point is, on the names, types and walk of
@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import ast
 import collections
+import copy
 from typing import TYPE_CHECKING, Literal
 
 import pytest
@@ -30,7 +31,7 @@ import pytest
 from tests import decide_path_resolution, decide_path_scan
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Collection, Iterable, Mapping
 
     from tests.decide_path_resolution import Call, Function, Imports, Resolution
     from tests.decide_path_scan import ReadContext, Reads, WriteContext, Writes
@@ -61,6 +62,7 @@ MODULES = (
     "storage/workspace.py",
     "storage/dir_entries.py",
     "storage/resolution.py",
+    "storage/view_permissions.py",
     "storage/restore_record.py",
     "registry.py",
     "code_files.py",
@@ -71,6 +73,7 @@ MODULES = (
     "storage/mounts.py",
     "config_files.py",
     "engine/start.py",
+    "engine/snapshot.py",
     "parameters.py",
     "ignore.py",
     "storage/member_skip.py",
@@ -78,6 +81,7 @@ MODULES = (
     "loaded_source.py",
     "import_origin.py",
     "installed_distributions.py",
+    "installed_distribution_io.py",
     "source_provenance.py",
     "view_finder.py",
     "storage/run_writes.py",
@@ -326,6 +330,14 @@ THIRD_PARTY_FINDER = (
     + "recognise) runs user code, which reads the disk as it stands before the run: a listed "
     + "difference (``docs/concepts/caching.md``)."
 )
+NATIVE_ARCHIVE = (
+    "It delegates an unchanged archive to Python's native zipimporter so its loader remains "
+    + "observable to package-resource code. The overlay first resolves every archive path "
+    + "component through its backend and requires found.reached, not found.touched, and no "
+    + "restored digest at found.path. A changed archive instead reads through the backend. "
+    + "Only Overlay.entry_spec's first finder.find_spec(name, target) call has this delegation; "
+    + "CHECKS pins the path and digest checks there."
+)
 MEMORY_FILE = (
     "It opens, by its descriptor, an anonymous memory file it made itself "
     + "(``os.memfd_create``), to write a copy into it: it names no path, so it reads none."
@@ -435,19 +447,14 @@ WALK_START = (
     + "the run finds them before its first write."
 )
 LOCK_PROBE = (
-    "It reads only whether another process holds a lock, and makes nothing: ``_sweep_lock_free`` "
-    + "opens the prefix lock that stands with ``os.O_RDWR | os.O_NONBLOCK``, or "
-    + "``os.O_RDONLY | os.O_NONBLOCK`` where this user cannot write it, never with ``os.O_CREAT`` "
-    + "(``test_the_lock_probe_opens_create_nothing``), and tries the run's own exclusive lock on "
-    + "it without waiting, letting it go at once (``artifact_lock.try_flock``, ``FLOCK_PROBE``): "
-    + "which process holds a lock is no content of a path. Its one caller, ``_sweep_lock_taken``, "
-    + "calls it only on a lock the run's earlier writes leave untouched through the view "
-    + "(``View.untouched``), so the disk holds the file the run's lock opens; where those writes "
-    + "touch the lock's path it reads no disk past the view but answers as the run would, through "
-    + "``View.landing`` and ``artifact_lock`` (``exclusive_refused``, ``flock_refused``), as "
-    + "``tests/storage/test_cache_view_reads.py::test_a_sweep_through_a_restored_lock_owner_takes"
-    + "_its_exclusive_lock_as_the_run_opens_it`` shows; ``CHECKS`` pins ``view.untouched`` and "
-    + "``view.landing`` there."
+    "It reads only whether another process holds a lock, and makes nothing. "
+    + "``_sweep_lock_free`` resolves the lock through ``view.resolve`` and opens it only where "
+    + "``view.standing`` leaves its inode on the disk. It uses ``os.O_RDWR | os.O_NONBLOCK``, "
+    + "or ``os.O_RDONLY | os.O_NONBLOCK`` where this user cannot write it, never a flag that "
+    + "creates a file (``test_the_lock_probe_opens_create_nothing``). It tries the run's own "
+    + "exclusive lock without waiting and releases it at once (``artifact_lock.try_flock``). "
+    + "Which process holds a lock is no content of a path. ``CHECKS`` pins resolve and standing "
+    + "in the probe; its caller's untouched and landing checks choose which probe the run needs."
 )
 NO_CACHE = (
     "It makes what the run's downloads publish for no cache (``cache.Published(None)``): "
@@ -483,6 +490,7 @@ REASONS: tuple[str, ...] = (
     LIBRARY_CODE,
     CODE_FILE_NAME,
     THIRD_PARTY_FINDER,
+    NATIVE_ARCHIVE,
     MEMORY_FILE,
     VIEW_CALLABLE,
     PROBE_DISK,
@@ -520,14 +528,43 @@ confirms a worker's imports the changes its view records. A call of a function l
 or of a function of a module outside ``MODULES`` that reads, that passes it no view, is a read
 outside the view in the caller too (``decide_path_scan.readers``)."""
 
-CALLER_CHECKS = frozenset({PAST_VIEW, PVT_SIDECAR, VIEW_HELPER})
-"""The reasons of ``CALLER_REASONS`` whose claim can rest on a check each caller makes: a read
-through the view in the caller found the entry standing (``PAST_VIEW``, ``PVT_SIDECAR``), or the
-caller gives a path the view resolved to the disk (``VIEW_HELPER``). A call that
-gives such a reader the view passes as a read through the view, so the guard pins each such
-caller outside a view's own code in ``CHECKS``, the call among what it asks
-(``decide_path_scan.read_contexts``' ``checked``): a new caller, or a new call in one, fails until
-its checks are read again."""
+CHECKED_REASONS = frozenset(
+    {
+        PAST_VIEW,
+        PVT_SIDECAR,
+        CACHE_OBJECTS,
+        VIEW,
+        FLOCK_SUPPORT,
+        LOCK_PROBE,
+        VIEW_HELPER,
+        NATIVE_ARCHIVE,
+    }
+)
+"""The reasons whose claim rests on what the view or the run's downloads answer: a read through
+the view found an entry standing (``PAST_VIEW``, ``PVT_SIDECAR``) or resolved a path to the
+disk, what the run's downloads publish (``cache.Published``) holds a cache object, the view
+itself reads the disk only where its record of those writes holds nothing for the path (the
+overlay's backend asking its records first), or the view resolved the path a probe of
+``flock()`` opens and found it standing, or found a lock untouched by the run's earlier writes
+(``LOCK_PROBE``)."""
+
+CALLER_CHECKS = CHECKED_REASONS & CALLER_REASONS
+"""The reasons of ``CALLER_REASONS`` whose claim rests on a check each caller makes, read from
+the two lists above (those whose claim also rests on what the view answers): a read through the
+view in the caller found the entry standing (``PAST_VIEW``, ``PVT_SIDECAR``), the caller gives a
+path the view resolved to the disk (``VIEW_HELPER``), or found the lock untouched
+(``LOCK_PROBE``). A call that gives such a reader the view passes as a read through the view, so
+the guard pins each such caller outside a view's own code in ``CHECKS``, the call among what it
+asks (``decide_path_scan.read_contexts``' ``checked``): a new caller, or a new call in one, fails
+until its checks are read again."""
+
+PLACE_REASONS = frozenset({NOT_PREDICTED, START, RECORD_END})
+"""The reasons of ``CALLER_REASONS`` whose claim is where the function runs: no prediction calls
+it, it runs at the start, or at the record's end. A view its caller gives it answers for none of
+them, so such a call is a read in the caller still (``decide_path_scan.ReadContext.unanswered``),
+which answers for it. With ``CALLER_CHECKS`` and the reasons a caller answers for by what it
+gives (``DISK_DEFAULT``'s parameter, ``WORKER_CONFIRM``'s changes), they are every caller reason
+(``test_each_caller_reason_rests_on_a_check_a_place_or_what_the_caller_gives``)."""
 
 OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
     "storage/stage_files.py": {
@@ -577,6 +614,7 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
             "(root / '.pivot').resolve()": CONTROL_PATHS,
             "control.resolve()": CONTROL_PATHS,
             "state_root.resolve()": CONTROL_PATHS,
+            "resolution.walked_entries(control)": CONTROL_PATHS,
         },
         "_same_location": {
             "path_a.exists()": NOT_PREDICTED,
@@ -617,13 +655,16 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         },
         "Published.file_bytes": {"path.read_bytes()": CACHE_OBJECTS},
         "Published.file_size": {"path.stat()": CACHE_OBJECTS},
-        "Published.object_access": {"state_dir_mod.effective_access(path, mode)": CACHE_OBJECTS},
-        "Published.object_read": {"path.read_bytes()": CACHE_OBJECTS},
-        "Published.object_realpath": {"os.path.realpath(path)": CACHE_OBJECTS},
-        "Published.object_stat": {"os.stat(path)": CACHE_OBJECTS},
-        "Published.open_object": {"regular_file.open_regular_file(path)": CACHE_OBJECTS},
         "_cache_object_isexec": {"cache_path.stat()": NOT_PREDICTED},
         "_cleanup_problem": {"restore_staging_path(path, token)": PAST_VIEW},
+        "_checkout_problem": {
+            "workspace_mod.DISK in workspace_mod.DISK.open_regular(checkout.target)": CACHE_OBJECTS,
+            "workspace_mod.DISK in workspace_mod.DISK.stat(checkout.target)": CACHE_OBJECTS,
+        },
+        "_checkouts_problem": {
+            "workspace_mod.DISK in workspace_mod.DISK.realpath(checkout.target)": CACHE_OBJECTS,
+            "workspace_mod.DISK in workspace_mod.DISK.realpath(complete)": CACHE_OBJECTS,
+        },
         "_directory_restore_mismatch": {
             "entry.is_dir(follow_symlinks=False)": NOT_PREDICTED,
             "hash_file(member)": NOT_PREDICTED,
@@ -644,6 +685,8 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         },
         "_hardlink_problem": {
             "workspace_mod.DISK in _nearest_existing(checkout.target, workspace_mod.DISK)": CACHE_OBJECTS,
+            "workspace_mod.DISK in workspace_mod.DISK.access(checkout.target, os.R_OK | os.W_OK)": CACHE_OBJECTS,
+            "workspace_mod.DISK in workspace_mod.DISK.stat(source)": CACHE_OBJECTS,
         },
         "_is_cache_object_path": {
             "workspace_mod.DISK in workspace_mod.DISK.lstat(path)": CACHE_OBJECTS
@@ -658,6 +701,9 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         "_object_realpath": {
             "workspace_mod.DISK in _is_real_object_path(real, workspace_mod.DISK)": CACHE_OBJECTS,
             "workspace_mod.DISK in workspace_mod.DISK.realpath(cache_path)": CACHE_OBJECTS,
+        },
+        "_opens_object": {
+            "workspace_mod.DISK in workspace_mod.DISK.stat(cache_path)": CACHE_OBJECTS
         },
         "_protected_hardlinks": {
             "pathlib.Path('/proc/sys/fs/protected_hardlinks').read_text()": KERNEL
@@ -680,10 +726,9 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
             "os.scandir(directory)": CACHE_TREES,
         },
         "_sweep_lock_free": {
-            "os.open(lock_path, os.O_RDONLY | os.O_NONBLOCK)": LOCK_PROBE,
-            "os.open(lock_path, os.O_RDWR | os.O_NONBLOCK)": LOCK_PROBE,
+            "os.open(landing, os.O_RDONLY | os.O_NONBLOCK)": LOCK_PROBE,
+            "os.open(landing, os.O_RDWR | os.O_NONBLOCK)": LOCK_PROBE,
         },
-        "_sweep_lock_taken": {"_sweep_lock_free(lock_path)": LOCK_PROBE},
         "_tree_file_holds": {"hash_file(path)": CACHE_TREES},
         "_tree_file_stats": {"(tree / entry['relpath']).stat()": CACHE_TREES},
         "_tree_matches": {
@@ -711,6 +756,9 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
             "_cleanup_problem(path, output_hash, before_swap, foreseen)": PAST_VIEW
         },
         "restore_staging_path": {"_restore_target_token(path)": NOT_PREDICTED},
+        "restore_preflight_problem": {
+            "workspace_mod.DISK in workspace_mod.DISK.access(cache_path, os.R_OK)": CACHE_OBJECTS
+        },
         "unregistered_roots": {"os.path.realpath(root)": CONTROL_PATHS},
         "validate_restore_members": {
             "_empty_dir_path(path, relpath)": NOT_PREDICTED,
@@ -772,8 +820,8 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
     },
     "storage/artifact_lock.py": {
         "exclusive_refused": {
-            "os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)": FLOCK_SUPPORT,
-            "os.open(path, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)": FLOCK_SUPPORT,
+            "os.open(landing, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)": FLOCK_SUPPORT,
+            "os.open(landing, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)": FLOCK_SUPPORT,
         },
         "flock_refused": {
             "entry.is_file(follow_symlinks=False)": FLOCK_SUPPORT,
@@ -812,9 +860,11 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         "_planned_restores": {
             "tracked_restore.check_tracked(pathlib.Path(path), tracked_files[path], cache_root, checkout_modes, foreseen=foreseen, published=published, project_root=project_root, tolerate_failed=tolerate_failed_restore)": START,
             "workspace.Foreseen.empty() in cache.ForeseenRestores(links_refused, workspace.Foreseen.empty(), state_dir)": WALK_START,
+            "workspace.Foreseen.with_bits(foreseen.workspace.bits()) in view = workspace.Foreseen.with_bits(foreseen.workspace.bits())": WALK_START,
         },
         "verify_tracked_files": {
             "_planned_restores(tracked_files, missing, project_root=project_root, state_dir=state_dir, tolerate_failed_restore=tolerate, links_refused=links_refused, published=published)": START,
+            "track.discover_pvt_files(project_root, skip=skip, view=view, published=published)": START,
             "workspace.DISK in left: state_dir_mod.View = workspace.DISK": NOT_PREDICTED,
             "workspace.Foreseen.empty() in left = workspace.Foreseen.empty()": WALK_START,
         },
@@ -822,6 +872,12 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
     "storage/listing.py": {
         "_read_cached": {
             "workspace.DISK in _unreadable_reason(cached, e, workspace.DISK)": CACHE_OBJECTS,
+            "workspace.read_bytes(workspace.DISK, cached, None)": CACHE_OBJECTS,
+            "workspace.DISK in workspace.read_bytes(workspace.DISK, cached, None)": CACHE_OBJECTS,
+        },
+        "_holds": {
+            "workspace.read_bytes(workspace.DISK, existing_path, None)": CACHE_OBJECTS,
+            "workspace.DISK in workspace.read_bytes(workspace.DISK, existing_path, None)": CACHE_OBJECTS,
         },
         "read_bytes": {
             "_read_located(committed, record, cache_dir, view=view, on_stale=on_stale, recorded_by=recorded_by, published=None)": NOT_PREDICTED
@@ -934,25 +990,28 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
             "workspace_mod.DISK in listing.read(None, record, published.cache_dir, view=workspace_mod.DISK, recorded_by=listing.RUN_CACHE_ROW_RECORDS, published=published)": CACHE_OBJECTS
         },
         "_walk": {
-            "WalkResult(dict(known.explanations), dict(known.restored_locks), dict(known.listings), dict(known.misses), dict(known.hits), dict(known.locks), expansion.empty_expansion(), [], dict(known.errors), set(known.unprepared), dict(known.effects), remote_reads, dict(known.removed), lock.ForeseenStores.empty(None), set[str](), workspace_mod.Foreseen.empty(), None, {})": NO_POOL_START,
-            "_Walk(pipeline=pipeline, stages=dict(inputs.stages), templates=inputs.templates, graph=inputs.graph, stage_dag=inputs.stage_dag, store=store, project_root=project.get_project_root(), overrides=inputs.overrides, default_state_dir=default_state_dir, refusal=inputs.refusal, checks=inputs.checks, no_commit=inputs.no_commit, removes=inputs.removes, lock_producers=decision_inputs.Producers(store.cache_dir, read=read_listings), producers=decision_inputs.Producers(store.cache_dir, read=read_listings), force=force, tracked=explain.TrackedFiles(allow_missing=allow_missing, files=tracked_files, trie=None if tracked_files is None else _tracked_trie(tracked_files), start=lock.view_of(inputs.foresight)), rows=None if remote is None or remote_reads is None or store.cache_dir is None else _WalkRows(remote_reads, store.cache_dir, jobs=jobs, listings=result.listings, effects=result.effects, published=published, prediction=view if foresee_downloads else None), foresight=settle.Foresight(published, cache.ForeseenRestores(inputs.links_refused if inputs.links_refused is not None else naming.register_refuses_links(lambda: (default_state_dir, config.locate_cache_dir()), project.get_project_root(), config.get_checkout_mode_order()), view, default_state_dir)), unrestored=view.copy(), result=result, not_current=set[str](), entries=[], state_dbs=state_dbs, single_stage=single_stage, targets=targets, pull_current=pull_current, fingerprinting=fingerprinting, carried={} if known is None else dict(known.effects), shown=shown, pending=collections.deque(order), pool_start=None)": NO_POOL_START,
+            "WalkResult(dict(known.explanations), dict(known.restored_locks), dict(known.listings), dict(known.misses), dict(known.hits), dict(known.locks), expansion.empty_expansion(), [], dict(known.errors), set(known.unprepared), dict(known.effects), remote_reads, dict(known.removed), lock.ForeseenStores.empty(None), set[str](), workspace_mod.Foreseen.empty(), None, None)": NO_POOL_START,
+            "_Walk(pipeline=pipeline, stages=dict(inputs.stages), templates=inputs.templates, graph=inputs.graph, stage_dag=inputs.stage_dag, store=store, project_root=project.get_project_root(), overrides=inputs.overrides, default_state_dir=default_state_dir, refusal=inputs.refusal, checks=inputs.checks, no_commit=inputs.no_commit, removes=inputs.removes, lock_producers=decision_inputs.Producers(store.cache_dir, read=read_listings), producers=decision_inputs.Producers(store.cache_dir, read=read_listings), force=force, tracked=explain.TrackedFiles(allow_missing=allow_missing, files=tracked_files, trie=None if tracked_files is None else _tracked_trie(tracked_files), start=lock.view_of(inputs.foresight)), rows=None if remote is None or remote_reads is None or store.cache_dir is None else _WalkRows(remote_reads, store.cache_dir, jobs=jobs, listings=result.listings, effects=result.effects, published=published, prediction=view if foresee_downloads else None), foresight=settle.Foresight(published, cache.ForeseenRestores(inputs.links_refused if inputs.links_refused is not None else naming.register_refuses_links(lambda: (default_state_dir, config.locate_cache_dir()), project.get_project_root(), config.get_checkout_mode_order()), view, default_state_dir)), unrestored=view.copy(), result=result, not_current=set[str](), entries=[], state_dbs=state_dbs, single_stage=single_stage, targets=targets, pull_current=pull_current, fingerprinting=fingerprinting, carried={} if known is None else dict(known.effects), shown=shown, pending=collections.deque(order), pool_start=None, pool_start_state=None)": NO_POOL_START,
             "cache.Published(store.cache_dir, read_sizes=None if remote_reads is None else functools.partial(_object_sizes, remote_reads), read_object=None if remote_reads is None else functools.partial(_object_bytes, remote_reads)) in published = cache.Published(store.cache_dir, read_sizes=None if remote_reads is None else functools.partial(_object_sizes, remote_reads), read_object=None if remote_reads is None else functools.partial(_object_bytes, remote_reads))": WALK_START,
-            "lock.ForeseenStores.empty(None) in WalkResult(dict(known.explanations), dict(known.restored_locks), dict(known.listings), dict(known.misses), dict(known.hits), dict(known.locks), expansion.empty_expansion(), [], dict(known.errors), set(known.unprepared), dict(known.effects), remote_reads, dict(known.removed), lock.ForeseenStores.empty(None), set[str](), workspace_mod.Foreseen.empty(), None, {})": WALK_START,
-            "workspace_mod.Foreseen.empty() in WalkResult(dict(known.explanations), dict(known.restored_locks), dict(known.listings), dict(known.misses), dict(known.hits), dict(known.locks), expansion.empty_expansion(), [], dict(known.errors), set(known.unprepared), dict(known.effects), remote_reads, dict(known.removed), lock.ForeseenStores.empty(None), set[str](), workspace_mod.Foreseen.empty(), None, {})": WALK_START,
+            "lock.ForeseenStores.empty(None) in WalkResult(dict(known.explanations), dict(known.restored_locks), dict(known.listings), dict(known.misses), dict(known.hits), dict(known.locks), expansion.empty_expansion(), [], dict(known.errors), set(known.unprepared), dict(known.effects), remote_reads, dict(known.removed), lock.ForeseenStores.empty(None), set[str](), workspace_mod.Foreseen.empty(), None, None)": WALK_START,
+            "workspace_mod.Foreseen.empty() in WalkResult(dict(known.explanations), dict(known.restored_locks), dict(known.listings), dict(known.misses), dict(known.hits), dict(known.locks), expansion.empty_expansion(), [], dict(known.errors), set(known.unprepared), dict(known.effects), remote_reads, dict(known.removed), lock.ForeseenStores.empty(None), set[str](), workspace_mod.Foreseen.empty(), None, None)": WALK_START,
             "workspace_mod.Foreseen.empty() in view = workspace_mod.Foreseen.empty()": WALK_START,
             "_WalkRows(remote_reads, store.cache_dir, jobs=jobs, listings=result.listings, effects=result.effects, published=published, prediction=view if foresee_downloads else None)": ROWS_UNFORESEEN,
             "naming.register_refuses_links(lambda: (default_state_dir, config.locate_cache_dir()), project.get_project_root(), config.get_checkout_mode_order())": CONTROL_PATHS,
         },
         "no_walk": {
-            "WalkResult({}, {}, {}, {}, {}, {}, expansion.empty_expansion(), [], {}, set[str](), {}, None, {}, lock.ForeseenStores.empty(None), set[str](), workspace_mod.Foreseen.empty(), None, {})": NO_POOL_START,
-            "lock.ForeseenStores.empty(None) in WalkResult({}, {}, {}, {}, {}, {}, expansion.empty_expansion(), [], {}, set[str](), {}, None, {}, lock.ForeseenStores.empty(None), set[str](), workspace_mod.Foreseen.empty(), None, {})": WALK_START,
-            "workspace_mod.Foreseen.empty() in WalkResult({}, {}, {}, {}, {}, {}, expansion.empty_expansion(), [], {}, set[str](), {}, None, {}, lock.ForeseenStores.empty(None), set[str](), workspace_mod.Foreseen.empty(), None, {})": WALK_START,
+            "WalkResult({}, {}, {}, {}, {}, {}, expansion.empty_expansion(), [], {}, set[str](), {}, None, {}, lock.ForeseenStores.empty(None), set[str](), workspace_mod.Foreseen.empty(), None, None)": NO_POOL_START,
+            "lock.ForeseenStores.empty(None) in WalkResult({}, {}, {}, {}, {}, {}, expansion.empty_expansion(), [], {}, set[str](), {}, None, {}, lock.ForeseenStores.empty(None), set[str](), workspace_mod.Foreseen.empty(), None, None)": WALK_START,
+            "workspace_mod.Foreseen.empty() in WalkResult({}, {}, {}, {}, {}, {}, expansion.empty_expansion(), [], {}, set[str](), {}, None, {}, lock.ForeseenStores.empty(None), set[str](), workspace_mod.Foreseen.empty(), None, None)": WALK_START,
         },
         "find_orphaned_lock_files": {
             "lock.ForeseenStores.empty(store.cache_dir) in stores = lock.ForeseenStores.empty(store.cache_dir)": WALK_START
         },
         "expand_current": {
             "expansion.expand_current(pipeline, locks, waiting, default_state_dir=config.locate_state_dir(), cache_dir=config.locate_cache_dir() / 'files', fetched={**{directory_hash: members for name in locks if name in walked.effects for directory_hash, members in walked.effects[name].listings.items()}, **(fetched or {})}, resolved=walked.resolved_listing, listing_errors=listing_errors, unfingerprinted=unfingerprinted)": START,
+        },
+        "get_tracked_files_status": {
+            "track.discover_pvt_files(project_root, skip=skip, view=view, published=published)": START
         },
         "get_import_status": {"_check_imports_batch(import_pvts, project_root)": START},
         "get_remote_status": {"transfer.get_local_cache_hashes(cache_dir)": CACHE_OBJECTS},
@@ -963,12 +1022,15 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         "_check_imports_batch": {"import_artifact.check_for_update(pvt_path, pvt_data)": START},
     },
     "storage/track.py": {
-        "_list_directory": {"dir_entries.scandir_listed(path)": START},
+        "_list_directory": {
+            "_special_entry(os.path.join(path, name))": START,
+            "dir_entries.scandir_listed(path)": START,
+        },
         "_memo_root": {"root.resolve()": CONTROL_PATHS},
         "_open_memo": {
             "os.open(path, (os.O_RDWR if write else os.O_RDONLY) | _MEMO_OPEN)": CONTROL_PATHS
         },
-        "_parsed_pvt": {"listing.tracked_listing_path(pvt_path).exists()": NOTICE},
+        "_special_entry": {"workspace.DISK in workspace.DISK.lstat(path)": START},
         "_walk": {
             "_list_directory(path)": START,
             "workspace.DISK in workspace.DISK.lstat(child)": START,
@@ -978,6 +1040,9 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         "discover_pvt_files": {
             "_walk(root, _trusted_listings(memo, root), mount_table, record=False)": START,
             "workspace.DISK in view.within(root) is workspace.DISK": DISK_IDENTITY,
+        },
+        "discover_import_pvt_files": {
+            "discover_pvt_files(root, skip=other_or_skipped, view=view, published=published)": START
         },
         "read_pvt_file": {
             "_load_pvt(pvt_path, workspace.DISK, None)": PVT_SIDECAR,
@@ -994,10 +1059,11 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         "Disk.realpath": {"os.path.realpath(path)": VIEW},
         "Disk.stat": {"os.stat(path)": VIEW},
         "Disk.standing": {"os.path.lexists(path)": VIEW},
-        "Foreseen.access": {"state_dir_mod.effective_access(linked, mode)": CACHE_OBJECTS},
-        "Foreseen._kept_access": {
-            "state_dir_mod.effective_access(path, mode & ~os.W_OK)": VIEW,
-            "state_dir_mod.effective_access(path, mode)": VIEW,
+        "Foreseen.access": {
+            "state_dir_mod.effective_access(linked, mode)": CACHE_OBJECTS,
+            "view_permissions.access_with_kept_bit(path, mode, self._bits)": VIEW_HELPER,
+            "view_permissions.access_with_kept_bit(path, mode, self._bits) #2": VIEW_HELPER,
+            "view_permissions.access_with_kept_bit(resolved.path, mode, self._bits)": VIEW_HELPER,
         },
         "Foreseen._copied_after": {"os.stat(checkout.target)": CACHE_OBJECTS},
         "Foreseen.lexists": {"os.path.lexists(path)": VIEW, "os.path.lexists(path) #2": VIEW},
@@ -1005,28 +1071,47 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
             "regular_file.open_regular_file(held)": CACHE_OBJECTS,
             "regular_file.open_regular_file(path)": VIEW,
             "regular_file.open_regular_file(path) #2": VIEW,
-            "regular_file.open_regular_file(self.resolve(path))": VIEW,
+            "regular_file.open_regular_file(self.resolve(form))": VIEW,
         },
-        "Foreseen._lstat": {"os.lstat(path)": VIEW},
+        "Foreseen._lstat": {
+            "os.lstat(path)": VIEW,
+            "view_permissions.with_kept_bit(os.lstat(path), path, self._bits)": VIEW_HELPER,
+        },
         "Foreseen._stat": {
             "os.stat(path)": VIEW,
             "os.stat(path) #2": VIEW,
             "os.stat(resolved.path)": VIEW,
+            "view_permissions.with_kept_bit(os.stat(path), path, self._bits)": VIEW_HELPER,
+            "view_permissions.with_kept_bit(os.stat(path), path, self._bits) #2": VIEW_HELPER,
+            "view_permissions.with_kept_bit(os.stat(resolved.path), resolved.path, self._bits)": VIEW_HELPER,
         },
         "Foreseen.standing": {
             "os.path.lexists(at)": VIEW,
             "os.path.lexists(path)": VIEW,
             "os.path.lexists(path) #2": VIEW,
         },
-        "Foreseen._recorded_lstat": {"os.lstat(at)": VIEW},
+        "Foreseen._recorded_lstat": {
+            "os.lstat(at)": VIEW,
+            "view_permissions.with_kept_bit(os.lstat(at), at, self._bits)": VIEW_HELPER,
+        },
         "Foreseen.readlink": {"os.readlink(path)": VIEW},
-        "Disk.entries": {"dir_entries.scandir_entries(directory)": VIEW_HELPER},
-        "Disk.read_only": {"_mount_read_only(path)": VIEW_HELPER},
-        "Disk.writable": {"state_dir_mod.writable(directory, _no_bit)": VIEW_HELPER},
-        "Foreseen.bit_kept": {"_reached(directory)": VIEW_HELPER},
-        "Foreseen.entries": {
+        "Disk.entries": {
             "dir_entries.scandir_entries(directory)": VIEW_HELPER,
-            "dir_entries.scandir_entries(form if walked.touched else directory)": VIEW_HELPER,
+            "dir_entries.scandir_listed(directory)": VIEW_HELPER,
+        },
+        "Disk.entries_strict": {"dir_entries.scandir_entries_strict(directory)": VIEW_HELPER},
+        "Disk.read_only": {"view_permissions.mount_read_only(path)": VIEW_HELPER},
+        "Disk.resolve_problem": {"resolution.resolution(path, None, whole=False)": VIEW_HELPER},
+        "Disk.writable": {"state_dir_mod.writable(directory, _no_bit)": VIEW_HELPER},
+        "Foreseen.bit_kept": {"view_permissions.reached(directory)": VIEW_HELPER},
+        "Foreseen._listed": {
+            "dir_entries.scandir_entries": VIEW_HELPER,
+            "dir_entries.scandir_entries_strict": VIEW_HELPER,
+            "dir_entries.scandir_listed": VIEW_HELPER,
+        },
+        "Foreseen._walk": {
+            "resolution.resolution(path, self._entries, whole=whole)": VIEW_HELPER,
+            "resolution.restored_resolution(path, self._entries, self._restores, whole=whole)": VIEW_HELPER,
         },
         "Foreseen.import_entry": {
             "resolution.resolution_entry(path, self._entries, self._restores)": VIEW_HELPER
@@ -1034,10 +1119,10 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         "Foreseen.import_searchable": {
             "resolution.resolution_searchable(path, self._entries, self._restores)": VIEW_HELPER
         },
-        "Foreseen.keep_write_bit": {"_reached(directory)": VIEW_HELPER},
+        "Foreseen.keep_write_bit": {"view_permissions.reached(directory)": VIEW_HELPER},
         "Foreseen.read_only": {
-            "_mount_read_only(path)": VIEW_HELPER,
-            "_mount_read_only(resolved.path)": VIEW_HELPER,
+            "view_permissions.mount_read_only(path)": VIEW_HELPER,
+            "view_permissions.mount_read_only(resolved.path)": VIEW_HELPER,
         },
         "Foreseen.writable": {
             "self.bit_kept": VIEW_HELPER,
@@ -1047,12 +1132,29 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
             "state_dir_mod.writable(directory, self.bit_kept) #2": VIEW_HELPER,
             "state_dir_mod.writable(resolved.path, self.bit_kept)": VIEW_HELPER,
         },
-        "_reached": {"os.path.realpath(directory)": VIEW_HELPER},
-        "_mount_read_only": {"os.statvfs(path)": VIEW_HELPER},
-        "read_bytes": {"held.read_bytes()": CACHE_OBJECTS, "path.read_bytes()": PAST_VIEW},
+        "read_bytes": {
+            "form.read_bytes()": PAST_VIEW,
+            "held.read_bytes()": CACHE_OBJECTS,
+            "open(path, 'rb', buffering=0)": PAST_VIEW,
+        },
+    },
+    "storage/view_permissions.py": {
+        "access_with_kept_bit": {
+            "reached(path)": VIEW_HELPER,
+            "state_dir_mod.effective_access(path, mode & ~os.W_OK)": VIEW_HELPER,
+            "state_dir_mod.effective_access(path, mode)": VIEW_HELPER,
+        },
+        "mount_read_only": {"os.statvfs(path)": VIEW_HELPER},
+        "reached": {"os.path.realpath(directory)": VIEW_HELPER},
+        "with_kept_bit": {"reached(path)": VIEW_HELPER},
     },
     "storage/dir_entries.py": {
         "entry_kind": {
+            "entry.is_dir(follow_symlinks=False)": VIEW_HELPER,
+            "entry.is_file(follow_symlinks=False)": VIEW_HELPER,
+            "entry.is_symlink()": VIEW_HELPER,
+        },
+        "entry_kind_strict": {
             "entry.is_dir(follow_symlinks=False)": VIEW_HELPER,
             "entry.is_file(follow_symlinks=False)": VIEW_HELPER,
             "entry.is_symlink()": VIEW_HELPER,
@@ -1062,8 +1164,17 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
             "entry_kind(entry)": VIEW_HELPER,
             "os.scandir(directory if isinstance(directory, int) else os.fspath(directory))": VIEW_HELPER,
         },
+        "scandir_entries_strict": {
+            "entry_kind_strict(entry)": VIEW_HELPER,
+            "os.scandir(directory)": VIEW_HELPER,
+        },
     },
     "storage/resolution.py": {
+        "walked_entries": {"resolution(path, None, whole=True, walked=walked)": VIEW_HELPER},
+        "resolution": {
+            "entry": VIEW_HELPER,
+            "searchable": VIEW_HELPER,
+        },
         "disk_entry": {"os.lstat(path)": VIEW_HELPER},
         "resolution.<locals>.entry": {
             "disk_entry(candidate)": VIEW_HELPER,
@@ -1075,11 +1186,18 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         },
         "resolution_entry": {"os.lstat(path)": VIEW_HELPER},
         "resolution_searchable": {"state_dir_mod.effective_access(path, os.X_OK)": VIEW_HELPER},
+        "restored_resolution": {
+            "resolution(path, entries, whole=whole, restores=restores)": VIEW_HELPER
+        },
     },
     "storage/restore_record.py": {
-        "Projected.status": {"os.stat(parent)": VIEW},
-        "Restores.link_target": {"os.readlink(path)": VIEW},
-        "Restores.mode": {"os.path.lexists(path)": VIEW},
+        "Projected.status": {"workspace.DISK in workspace.DISK.stat(parent)": VIEW},
+        "Restores._stands": {"workspace.DISK in workspace.DISK.lstat(path)": VIEW},
+        "Restores.link_target": {"workspace.DISK in workspace.DISK.readlink(path)": VIEW},
+        "Restores.mode": {
+            "workspace.DISK in workspace.DISK.lexists(path)": VIEW,
+            "workspace.DISK in workspace.DISK.stat(linked)": CACHE_OBJECTS,
+        },
     },
     "registry.py": {
         "_fingerprint_and_hashed": {
@@ -1155,11 +1273,12 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
             "member_skip.own_member_skip(project_root, planning.all_stages, state_dir, cache_dir / 'files', foresee=foresee)": START,
             "member_skip.own_member_skip(project_root, planning.all_stages, state_dir, cache_dir / 'files', foresee=foresee) #2": START,
             "planning.tracked_links_refused()": START,
+            "executor_core.verify_tracked_files(project_root, writes=planning.writes, checkout_missing=planning.checkout_missing, skip=member_skip.own_member_skip(project_root, planning.all_stages, state_dir, cache_dir / 'files', foresee=foresee), tolerate_missing=planning.tolerate_missing or not refuses, tolerate_failed_restore=planning.leave_out, outputs=planning.outputs if refuses else {}, warn=planning.warn, links_refused=planning.tracked_links_refused(), published=planning.tracked_published(), view=view)": START,
             "track.discover_pvt_files(project_root, skip=skip, view=view, published=None if foresee is None else foresee.published)": START_REFUSAL,
         },
         "_snapshot": {
             "lock.ForeseenStores.empty(planning.cache_dir / 'files') in foresee = None if planning.writes else lock.ForeseenStores.empty(planning.cache_dir / 'files')": WALK_START,
-            "snapshot_errors(planning.pipeline, planning.fingerprinting, foresee=foresee)": START_REFUSAL,
+            "snapshot.snapshot_errors(planning.pipeline, planning.fingerprinting, foresee=foresee)": START_REFUSAL,
         },
         "<module>": {
             "_loaded_state": START,
@@ -1198,7 +1317,7 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
             "project_root.resolve()": NOT_PREDICTED,
             "pvt.parent.resolve()": NOT_PREDICTED,
         },
-        "orphaned_member": {"_recorded": START},
+        "orphaned_member": {"_recorded": START, "claim": NOT_PREDICTED},
         "own_member_skip": {"_recorded": START},
     },
     "fingerprint.py": {
@@ -1219,9 +1338,7 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
             "importlib.metadata.distribution('pivot-tui')": LIBRARY_CODE,
         },
         "_project_module_files": {"pathlib.Path(file).resolve()": MANIFEST_ROW},
-        "is_library_file": {"pathlib.Path(filename).resolve()": LIBRARY_CODE},
         "scope_foresee": {"return None if scope is None else scope['foresee']": FINGERPRINT_SCOPE},
-        "with_real_directory": {"os.path.realpath(os.path.dirname(absolute))": LIBRARY_CODE},
     },
     "loaded_source.py": {
         "_bytecode_reason": {
@@ -1254,6 +1371,7 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         "record_unseen_modules": {"os.path.realpath(filename)": LOADED_SOURCE},
     },
     "import_origin.py": {
+        "_ImportNotes.__init__": {"importlib.util.find_spec": WORKER_CONFIRM},
         "find_one": {
             "importlib.machinery.BuiltinImporter.find_spec(fullname)": INTERPRETER,
             "importlib.machinery.FrozenImporter.find_spec(fullname)": INTERPRETER,
@@ -1269,6 +1387,7 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
             "of_module(module)": WORKER_CONFIRM,
             "of_spec(spec, realpath=changed.realpath)": WORKER_CONFIRM,
             "changed.realpath": WORKER_CONFIRM,
+            "_ImportNotes(changed)": WORKER_CONFIRM,
         },
         "ask_finder": {"find(fullname, search)": THIRD_PARTY_FINDER},
     },
@@ -1276,21 +1395,6 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         "<module>": {
             "os.pathconf('/', 'PC_PATH_MAX')": KERNEL,
             "pathlib.Path(prefix).resolve()": LIBRARY_CODE,
-        },
-        "_file_digest": {"os.open(path, os.O_RDONLY | os.O_NONBLOCK)": LIBRARY_CODE},
-        "_files_under": {"os.walk(directory)": LIBRARY_CODE},
-        "_is_metadata_directory": {"child.is_dir()": LIBRARY_CODE},
-        "_read": {"open(path, 'rb')": LIBRARY_CODE},
-        "_real_child": {
-            "os.path.islink(joined)": LIBRARY_CODE,
-            "os.path.realpath(path)": LIBRARY_CODE,
-        },
-        "_real_dir": {"os.path.realpath(head)": LIBRARY_CODE},
-        "_real_path": {"os.path.realpath(path)": LIBRARY_CODE},
-        "_resolved": {"os.path.realpath(located)": LIBRARY_CODE},
-        "_scan": {
-            "os.path.realpath(entry or '.')": LIBRARY_CODE,
-            "os.scandir(entry or '.')": LIBRARY_CODE,
         },
         "link_chain": {
             "os.path.realpath(os.path.dirname(joined))": LIBRARY_CODE,
@@ -1350,6 +1454,9 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         },
     },
     "cli/helpers.py": {
+        "own_member_skip": {
+            "member_skip.own_member_skip(project.get_project_root(), get_all_stages() if pipeline is not None else {}, config.locate_state_dir(), cache_dir, attribute_listing_errors=attribute_listing_errors, refuse_unreadable_lock=refuse_unreadable_lock, foresee=foresee)": START
+        },
         "expand_mapped_stages": {
             "status_mod.expand_current(get_pipeline(), remote, force=force, fetched=fetched, known=known, jobs=batch.DEFAULT_CONCURRENCY if jobs is None else jobs, pullable=pullable, restorable=restorable, listing_errors=listing_errors, writes=writes)": START
         },
@@ -1370,7 +1477,10 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
             "finder.find_spec(name, target)": THIRD_PARTY_FINDER,
             "hook(entry)": THIRD_PARTY_FINDER,
         },
-        "Overlay.entry_spec": {"finder.find_spec(name, target)": THIRD_PARTY_FINDER},
+        "Overlay.entry_spec": {
+            "finder.find_spec(name, target)": NATIVE_ARCHIVE,
+            "finder.find_spec(name, target) #2": THIRD_PARTY_FINDER,
+        },
         "Overlay.extend_path": {"finder.find_loader(final)": THIRD_PARTY_FINDER},
         "Overlay.finder_spec": {"finder.find_spec(name, search)": THIRD_PARTY_FINDER},
     },
@@ -1392,181 +1502,424 @@ again is listed again, the ``n``-th as ``key #n`` (``decide_path_scan.keyed``). 
 a listed function, made once more, or whose arguments change, is unlisted until its own entry
 is added."""
 
-CHECKED_REASONS = frozenset(
-    {PAST_VIEW, CACHE_OBJECTS, VIEW, FLOCK_SUPPORT, LOCK_PROBE, VIEW_HELPER}
+NOT_CONTENT = frozenset(
+    {
+        NOT_PREDICTED,
+        RECORD_END,
+        MANIFEST_ROW,
+        CONTROL_PATHS,
+        CACHE_TREES,
+        LIBRARY_CODE,
+        LOADED_SOURCE,
+        KERNEL,
+        MEMORY_FILE,
+        INTERPRETER,
+        FLOCK_SUPPORT,
+        LOCK_PROBE,
+        SAME_FILE,
+        NOTICE,
+        SPELLED_OUTSIDE,
+        CODE_FILE_NAME,
+        NAMED_READ,
+        VIEW_CALLABLE,
+        DISK_DEFAULT,
+        THIRD_PARTY_FINDER,
+        WORKER_CONFIRM,
+        PROBE_DISK,
+    }
 )
-"""The reasons whose claim rests on what the view or the run's downloads answer: a read through
-the view found an entry standing or resolved a path to the disk, what the run's downloads
-publish (``cache.Published``) holds a cache object, the view itself reads the disk only where
-its record of those writes holds nothing for the path (the overlay's backend asking its records
-first), or the view resolved the path a probe of ``flock()`` opens and found it standing."""
+"""The reasons a named exception (``EXCEPTIONS``) may rest on: each a read of no workspace or
+cache content that the run's earlier writes change on a prediction's way: a read on no such way
+(``NOT_PREDICTED``, ``RECORD_END``; ``MANIFEST_ROW``, a row kept only of the disk's own
+fingerprint), of a path no write of the run reaches (the control paths, the cache's trees, a
+library's or a loaded module's files, the kernel's tables, an anonymous memory file, a module no
+file holds), of no path's content (whether a filesystem refuses ``flock()`` or another process
+holds a lock, whether another path names a hashed file, a file's change time for a warning, a
+path's resolution outside the project, the name a code object holds, the one access read, held
+where it is called), a read through the view's callables (``VIEW_CALLABLE``) or a default that
+reads only where a caller leaves it out, which that caller answers for (``DISK_DEFAULT``), and an
+interpreter's or a third-party finder's lookup, which the run's earlier writes reach only as a
+listed difference (``docs/concepts/caching.md``). A reason lets no call read by itself: each
+exception names its call."""
 
-NOT_CONTENT: dict[str, tuple[str, str, str]] = {
-    NOT_PREDICTED: ("project.py", "contains_symlink_in_path", "current.is_symlink()"),
-    RECORD_END: ("storage/lock.py", "_find_stale_locks", "os.walk(other_stages_dir)"),
-    MANIFEST_ROW: ("fingerprint.py", "_project_module_files", "pathlib.Path(file).resolve()"),
-    CONTROL_PATHS: ("storage/state.py", "_lmdb_path", "(state_dir / 'state.lmdb').resolve()"),
-    CACHE_TREES: (
-        "storage/cache.py",
-        "_read_tree_marker",
-        "_tree_layout_marker(cache_dir_path).read_bytes()",
-    ),
-    LIBRARY_CODE: ("installed_distributions.py", "_read", "open(path, 'rb')"),
-    LOADED_SOURCE: ("source_provenance.py", "unknown", "os.path.realpath(filename)"),
-    KERNEL: ("storage/mounts.py", "_read_mountinfo", "_MOUNTINFO.read_bytes()"),
-    MEMORY_FILE: ("view_finder.py", "_Extensions.place", "open(fd, 'wb', closefd=False)"),
-    INTERPRETER: (
-        "import_origin.py",
-        "find_one",
-        "importlib.machinery.BuiltinImporter.find_spec(fullname)",
-    ),
-    FLOCK_SUPPORT: ("storage/artifact_lock.py", "flock_refused", "os.scandir(directory)"),
-    LOCK_PROBE: (
-        "storage/cache.py",
-        "_sweep_lock_free",
-        "os.open(lock_path, os.O_RDWR | os.O_NONBLOCK)",
-    ),
-    SAME_FILE: ("storage/state.py", "_names_inode", "os.stat(path)"),
-    NOTICE: ("read_warnings.py", "mtime_ns", "os.stat(path)"),
-    SPELLED_OUTSIDE: ("project.py", "relative_within", "base.resolve()"),
-    CODE_FILE_NAME: ("stage_code.py", "used_modules", "inspect.getsourcefile(stage_func)"),
-    NAMED_READ: (
-        "state_dir.py",
-        "effective_access",
-        "os.access(path, mode, effective_ids=_EFFECTIVE_IDS)",
-    ),
-    VIEW_CALLABLE: (
-        "view_finder.py",
-        "find_spec",
-        "import_origin.find_spec(name, path, path_finder=reads.path_spec, ask=reads.finder_spec, "
-        + "package_path=package_path, seen=None if facts is None else facts.meta_path)",
-    ),
-    DISK_DEFAULT: ("import_origin.py", "of_spec", "os.path.realpath"),
-    THIRD_PARTY_FINDER: ("import_origin.py", "ask_finder", "find(fullname, search)"),
-    WORKER_CONFIRM: (
-        "import_origin.py",
-        "report_worker_origins",
-        "find_spec(name, path, path_finder=changed.path_spec, package_path=loaded_path)",
-    ),
-    PROBE_DISK: (
-        "view_finder.py",
-        "overlay_child",
-        "subprocess.run([*command, str(report.fileno()), restored_load.__file__, "
-        + "restored_records.__file__, path_walk.__file__, restored_archive.__file__], "
-        + "input=os.fsencode('\\x00'.join(fields)), stdout=subprocess.DEVNULL, "
-        + "stderr=subprocess.PIPE, pass_fds=(report.fileno(), *changes.fds, *(ask or ())), "
-        + "env=env, timeout=CHILD_TIMEOUT_S, check=False)",
-    ),
+CONTENT = frozenset(
+    {PAST_VIEW, PVT_SIDECAR, CACHE_OBJECTS, START, VIEW, VIEW_HELPER, NATIVE_ARCHIVE}
+)
+"""The reasons of a read of workspace or cache content: one that rests on what a read through
+the view found (``PAST_VIEW``, ``PVT_SIDECAR``), a cache object's (``CACHE_OBJECTS``, read
+through the cache model), the start's (``START``, read through the start's own view), and the
+view's own (``VIEW``, ``VIEW_HELPER``), and native archive delegation (``NATIVE_ARCHIVE``).
+Only the exact native call in ``DELEGATED_CONTENT`` is excepted; other reasons of content
+exempt no raw call. Each raw call's reason is this or ``NOT_CONTENT``."""
+
+DELEGATED_CONTENT = {
+    ("restored_load.py", "Overlay.entry_spec", "finder.find_spec(name, target)"): NATIVE_ARCHIVE,
+}
+"""Native archive delegation permitted by the observable zipimport-loader contract. Unlike
+``NOT_CONTENT``, this names an actual content read and its single checked call."""
+
+EXCEPTIONS: dict[str, dict[str, tuple[str, ...]]] = {
+    "config_files.py": {"_opened": ("path.open(encoding='utf-8')",)},
+    "engine/worker_pool.py": {"_file_stamp": ("os.stat(path)", "pathlib.Path(path).read_bytes()")},
+    "executor/admission.py": {
+        "_native_environment": ("importlib.machinery.BuiltinImporter.find_spec('posix')",),
+    },
+    "fingerprint.py": {
+        "<module>": ("pathlib.Path(__file__).resolve()",),
+        "_get_func_source_info": ("inspect.getsourcefile(func)",),
+        "_in_pivot_packages": ("pathlib.Path(file).resolve()",),
+        "_is_library_spec": ("pathlib.Path(location).resolve()",),
+        "_is_user_code_impl": ("pathlib.Path(entry).resolve()",),
+        "_normalize_changed_paths": ("candidate.resolve()",),
+        "_pivot_tui_dirs": (
+            "importlib.metadata.distribution('pivot-tui')",
+            "(root / 'pivot_tui').resolve()",
+            "(root / 'pivot_tui').is_dir()",
+        ),
+        "_project_module_files": ("pathlib.Path(file).resolve()",),
+    },
+    "ignore.py": {"IgnoreFilter._detect_is_dir": ("path_obj.lstat()",)},
+    "import_origin.py": {
+        "_ImportNotes.__init__": ("importlib.util.find_spec",),
+        "_namespace": ("os.path.realpath",),
+        "ask_finder": ("find(fullname, search)",),
+        "find_one": (
+            "importlib.machinery.BuiltinImporter.find_spec(fullname)",
+            "importlib.machinery.FrozenImporter.find_spec(fullname)",
+        ),
+        "of_module": ("os.path.realpath",),
+        "of_spec": ("os.path.realpath",),
+        "report_worker_origins": (
+            "find_spec(name, path, path_finder=changed.path_spec, package_path=loaded_path)",
+            "changed.realpath",
+        ),
+    },
+    "installed_distributions.py": {
+        "<module>": ("pathlib.Path(prefix).resolve()", "os.pathconf('/', 'PC_PATH_MAX')"),
+        "link_chain": ("os.readlink(chain[-1])", "os.path.realpath(os.path.dirname(joined))"),
+    },
+    "loaded_source.py": {
+        "_bytecode_reason": ("open(cached, 'rb')", "os.stat(os.path.dirname(cached))"),
+        "_claim_object": ("os.path.realpath(filename)",),
+        "_library_code": ("os.path.realpath(source_file)", "os.path.realpath(code.co_filename)"),
+        "_process_start_ns": ("open('/proc/self/stat')",),
+        "_record_initial_source": ("os.path.realpath(filename)",),
+        "_source_witness": ("os.path.realpath(source_file)", "os.path.realpath(filename)"),
+        "_verified_file": ("open(filename, 'rb')", "os.lstat(filename)"),
+        "getsource": ("inspect.getsource(target)",),
+        "prune": ("os.path.realpath(filename)",),
+        "record": ("os.path.realpath(filename)",),
+        "record_loaded_module": ("os.path.realpath(filename)",),
+        "record_modules": ("os.path.realpath(filename)",),
+        "record_unseen_modules": ("os.path.realpath(filename)",),
+    },
+    "parameters.py": {
+        "_open_no_follow": ("os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC, 420)",),
+    },
+    "project.py": {
+        "bound_root": ("root.resolve()", "(resolved / '.pivot').is_dir()"),
+        "contains_symlink_in_path": ("current.is_symlink()",),
+        "find_project_root": ("pathlib.Path.cwd().resolve()", "(parent / '.pivot').is_dir()"),
+        "relative_within": ("base.resolve()", "ancestor.resolve()"),
+        "resolve_path": ("p.resolve()", "(get_project_root() / p).resolve()"),
+    },
+    "read_warnings.py": {"mtime_ns": ("os.stat(path)",)},
+    "remote/run_cache.py": {"_unreadable_lock": ("open(path)",)},
+    "restored_load.py": {
+        "Overlay._hooked_spec": ("hook(entry)", "finder.find_spec(name, target)"),
+        "Overlay.entry_spec": (
+            "finder.find_spec(name, target)",
+            "finder.find_spec(name, target) #2",
+        ),
+        "Overlay.extend_path": ("finder.find_loader(final)",),
+        "Overlay.finder_spec": ("finder.find_spec(name, search)",),
+    },
+    "source_provenance.py": {
+        "code_witness": ("os.path.realpath(filename)",),
+        "unknown": ("os.path.realpath(filename)",),
+    },
+    "stage_code.py": {"used_modules": ("inspect.getsourcefile(stage_func)",)},
+    "state_dir.py": {
+        "_has_runtime_state": ("state_dir.iterdir()",),
+        "_nearest_existing": ("os.path.lexists(entry)",),
+        "_ran_in_052": (
+            "os.path.isdir(state_dir / entry)",
+            "effective_access(state_dir / entry, os.W_OK | os.X_OK)",
+        ),
+        "_refuse_dangling_component": (
+            "current.is_symlink()",
+            "current.exists()",
+            "os.path.realpath(current)",
+        ),
+        "create_gitignore_if_absent": ("os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 438)",),
+        "database_creation_problem": ("os.path.lexists(data)",),
+        "database_write_problem": (
+            "os.path.lexists(data)",
+            "os.path.lexists(lock_path)",
+            "effective_access(path, needs)",
+        ),
+        "effective_access": ("os.access(path, mode, effective_ids=_EFFECTIVE_IDS)",),
+        "ensure_state_dir": ("os.path.isdir(state_dir)", "(root / '.pivot').is_dir()"),
+        "nearest_entry_problem": (
+            "os.path.lexists(candidate)",
+            "os.path.isdir(candidate)",
+            "effective_access(candidate, os.W_OK | os.X_OK)",
+        ),
+        "report_legacy_state_dir": (
+            "os.path.isdir(source)",
+            "os.path.isdir(state_dir)",
+            "os.path.lexists(destination)",
+        ),
+        "resolve_state_dir_value": ("os.path.realpath(root / value)",),
+    },
+    "storage/artifact_lock.py": {
+        "exclusive_refused": (
+            "os.open(landing, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)",
+            "os.open(landing, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)",
+        ),
+        "flock_refused": (
+            "os.open(landing, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)",
+            "os.scandir(directory)",
+            "entry.is_file(follow_symlinks=False)",
+            "os.open(candidate, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)",
+        ),
+    },
+    "storage/cache.py": {
+        "_cache_object_isexec": ("cache_path.stat()",),
+        "_directory_restore_mismatch": (
+            "os.scandir(pending.pop())",
+            "entry.is_dir(follow_symlinks=False)",
+            "member.stat()",
+        ),
+        "_empty_dir_path": ("target.resolve()", "root.resolve()"),
+        "_fstat_staged": ("os.open(path, os.O_RDONLY)",),
+        "_get_symlink_cache_hash": ("path.is_symlink()",),
+        "_links_to_object": ("os.readlink(link)", "link.resolve()", "cache_path.resolve()"),
+        "_listed_tree_path": ("target.resolve()",),
+        "_protected_hardlinks": ("pathlib.Path('/proc/sys/fs/protected_hardlinks').read_text()",),
+        "_read_tree_marker": ("_tree_layout_marker(cache_dir_path).read_bytes()",),
+        "_refuse_unstored_special_files": (
+            "os.scandir(pending.pop())",
+            "entry.is_dir(follow_symlinks=False)",
+            "entry.is_file(follow_symlinks=False)",
+            "entry.is_symlink()",
+            "entry.stat(follow_symlinks=False)",
+        ),
+        "_scan_entries.<locals>._walk": (
+            "os.scandir(directory)",
+            "entry.is_symlink()",
+            "entry.is_file()",
+            "entry.is_dir()",
+        ),
+        "_sweep_lock_free": (
+            "os.open(landing, os.O_RDWR | os.O_NONBLOCK)",
+            "os.open(landing, os.O_RDONLY | os.O_NONBLOCK)",
+        ),
+        "_tree_file_stats": ("(tree / entry['relpath']).stat()",),
+        "_tree_matches": ("cache_dir_path.resolve()", "os.lstat(tree_file)"),
+        "_tree_object_mode": ("os.lstat(cache_object)",),
+        "allow_links_from": ("os.path.realpath(root)",),
+        "known_file_hashes": ("file_path.stat()",),
+        "resolve_cache_root": ("os.path.realpath(cache_dir)",),
+        "unregistered_roots": ("os.path.realpath(root)",),
+        "validate_restore_members": ("path.resolve()", "file_path.parent.resolve()"),
+    },
+    "storage/lock.py": {
+        "_current_held": ("os.stat(data_file)",),
+        "_find_stale_locks": ("os.walk(other_stages_dir)",),
+        "_held_database": ("os.path.isdir(os.path.join(key, 'state.lmdb'))", "os.stat(data_file)"),
+        "_order_with": (
+            "os.path.realpath(written)",
+            "os.path.realpath(other_state_dir)",
+            "os.path.realpath(primary_state_dir)",
+        ),
+        "_ordering_databases": ("(state_dir / 'state.lmdb').is_dir()",),
+        "stages_rel_path": ("(state_dir / 'stages').resolve()", "root.resolve()"),
+    },
+    "storage/member_skip.py": {
+        "orphaned_member.<locals>.claim": ("pvt.parent.resolve()", "project_root.resolve()"),
+    },
+    "storage/mounts.py": {
+        "_read_mountinfo": ("_MOUNTINFO.read_bytes()",),
+        "_watch_mount_table": (
+            "os.open(_MOUNTS_TABLE, os.O_RDONLY | os.O_CLOEXEC)",
+            "os.stat(_PROC_SELF)",
+        ),
+        "device_allowed": ("os.path.realpath(path)",),
+        "mount_point": ("os.path.realpath(path)",),
+        "read_mount_table": ("os.open(_MOUNTS_TABLE, os.O_RDONLY | os.O_CLOEXEC)",),
+    },
+    "storage/ownership.py": {
+        "_metadata_controls": (
+            "state_root.resolve()",
+            "(root / '.pivot').resolve()",
+            "control.resolve()",
+        ),
+        "_same_location": ("path_a.exists()", "path_b.exists()", "path_a.samefile(path_b)"),
+        "find_declared_overlap": ("path.resolve()",),
+    },
+    "storage/removal.py": {"is_real_dir": ("os.lstat(path)",)},
+    "storage/stage_files.py": {"lock_output_paths": ("project_root.resolve()",)},
+    "storage/state.py": {
+        "StateDB._check_capacity_warning": ("self._env.stat()",),
+        "StateDB._write_transaction": ("self._write_lock_path.open('a+b')",),
+        "_env_identity": ("(lmdb_path / 'data.mdb').stat()", "(lmdb_path / 'lock.mdb').stat()"),
+        "_lmdb_path": ("(state_dir / 'state.lmdb').resolve()",),
+        "_names_inode": ("os.stat(path)",),
+        "_open_env": (
+            "lmdb.open(str(lmdb_path), map_size=_MAP_SIZE, max_spare_txns=0)",
+            "(lmdb_path / 'data.mdb').is_file()",
+            "lmdb.open(str(lmdb_path), map_size=_MAP_SIZE, max_spare_txns=0, readonly=True)",
+        ),
+        "has_database": ("os.path.exists(os.path.join(state_dir, 'state.lmdb'))",),
+        "open_readonly": ("(state_dir / 'state.lmdb').exists()", "os.statvfs(lmdb_path)"),
+    },
+    "storage/store.py": {
+        "WorkspaceStore.__init__": ("project_root.resolve()", "cache_dir.resolve()"),
+        "WorkspaceStore.exists": ("path.exists()",),
+    },
+    "storage/track.py": {
+        "_memo_root": ("root.resolve()",),
+        "_open_memo": ("os.open(path, (os.O_RDWR if write else os.O_RDONLY) | _MEMO_OPEN)",),
+    },
+    "view_finder.py": {
+        "_Extensions.place": ("open(fd, 'wb', closefd=False)",),
+        "find_spec": (
+            "import_origin.find_spec(name, path, path_finder=reads.path_spec, ask=reads.finder_spec, package_path=package_path, seen=None if facts is None else facts.meta_path)",
+        ),
+        "overlay_child": (
+            "subprocess.run([*command, str(report.fileno()), restored_load.__file__, restored_records.__file__, path_walk.__file__, restored_archive.__file__], input=os.fsencode('\\x00'.join(fields)), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, pass_fds=(report.fileno(), *changes.fds, *(ask or ())), env=env, timeout=CHILD_TIMEOUT_S, check=False)",
+        ),
+    },
 }
 """The named exceptions to the rule that a raw call (a read that is no call of a function of
 pivot and no use of the disk) outside a view's own code and the cache model's
-(``_helper_view_code``) is a read the view, or the cache model, has a method for: the reasons
-``OUTSIDE`` may list such a call for, each with its case, one call at its function that the guard
-lets read on the disk (``test_each_exception_lets_its_case_read_on_the_disk``). Each names a read
-of no workspace or cache content that the run's earlier writes change on a prediction's way: a
-read on no such way (``NOT_PREDICTED``, ``RECORD_END``; ``MANIFEST_ROW``, a row kept only of the
-disk's own fingerprint), of a path no write of the run reaches (the control paths, the cache's
-trees, a library's or a loaded module's files, the kernel's tables, an anonymous memory file, a
-module no file holds), of no path's content (whether a filesystem refuses ``flock()`` or another
-process holds a lock, whether another path names a hashed file, a file's change time for a
-warning, a path's resolution outside the project, the name a code object holds, the one access
-read, held where it is called), a read through the view's callables (``VIEW_CALLABLE``) or a
-default that reads only where a caller leaves it out, which that caller answers for
-(``DISK_DEFAULT``), and an interpreter's or a third-party finder's lookup, which the run's
-earlier writes reach only as a listed difference (``docs/concepts/caching.md``). Every other
-reason exempts no raw call: one that rests on what a read through the view found
-(``PAST_VIEW``, ``PVT_SIDECAR``), a cache object's (``CACHE_OBJECTS``, read through the cache
-model), the start's (``START``, read through the start's own view), the view's own (``VIEW``,
-``VIEW_HELPER``, which only a view's own code gives), and one that answers for a
-call of a reader, a use of the disk or a None, never a raw call."""
+(``_helper_view_code``) needs a view method. Each entry names its module, function and exact
+call as ``OUTSIDE`` lists it. Each has its own case
+(``test_each_exception_lets_its_call_read_on_the_disk``). Reasons are non-content
+(``NOT_CONTENT``), except the checked native archive call in ``DELEGATED_CONTENT``. A raw call
+not named here is reported, regardless of its reason."""
 
 
-def _helper_view_record() -> frozenset[tuple[str, str]]:
-    """``VIEW_RECORD``, read from the view's module (``storage/workspace.py``): each method of the
-    record a view there holds (an attribute it sets, annotated with a class of another module of
-    pivot: ``Foreseen._restores``, ``restore_record.Restores``) and of each class of that record's
-    module its methods return (``Restores.mode``'s ``Projected``), and each function of another
-    module that every view there calls from its method of the same name (``state_dir.writable``,
-    which ``Disk.writable`` and ``Foreseen.writable`` call), by module and qualified name."""
+def _helper_view_called(tree: ast.Module | None = None) -> frozenset[tuple[str, str]]:
+    """The functions outside the view's module that its code calls, read from that module
+    (``tree``, else ``storage/workspace.py`` from pivot's source), by module and qualified name:
+    each top-level function of another module ``MODULES`` holds that a function or method there
+    calls by name (``dir_entries.scandir_entries``, ``resolution.resolution``,
+    ``state_dir.writable``); each method of the record a view holds (an attribute it sets,
+    annotated with a class of another such module: ``Foreseen._restores``,
+    ``restore_record.Restores``) that a method calls on it, or on what such a method returned
+    (``Restores.mode``, then ``Projected.status``); and, in turn, each top-level function of the
+    same module one of those functions calls by its bare name (``resolution.disk_entry``), and
+    each method of the same class one of those methods calls on ``self``. A function the guard
+    counts as a read by its name (``NAMES``: ``state_dir.effective_access``) is held at each call,
+    never the view's own; and a function only another module calls (``resolution.walked_entries``,
+    which ``ownership._metadata_controls`` calls) is none of the view's."""
     module = decide_path_resolution.VIEW_MODULE
-    tree = decide_path_resolution.parse(module)
-    imports = decide_path_resolution.imported(tree)
-    definitions = decide_path_resolution.definitions(decide_path_resolution.sources({module: tree}))
-    known = decide_path_resolution.view_classes(definitions)
-    views = [
-        node
-        for node in tree.body
-        if isinstance(node, ast.ClassDef) and (module, node.name) in known
-    ]
+    view = decide_path_resolution.parse(module) if tree is None else tree
+    imports = decide_path_resolution.imported(view)
+    tops = {
+        place: {
+            node.name: node
+            for node in decide_path_resolution.parse(place).body
+            if isinstance(node, ast.FunctionDef | ast.ClassDef)
+        }
+        for place in MODULES
+        if place != module
+    }
+
+    def methods(key: tuple[str, str]) -> dict[str, ast.FunctionDef]:
+        record = tops[key[0]][key[1]]
+        return {node.name: node for node in record.body if isinstance(node, ast.FunctionDef)}
+
+    def returned(key: tuple[str, str], name: str) -> tuple[str, str] | None:
+        method = methods(key).get(name)
+        annotation = None if method is None else method.returns
+        return (
+            next(
+                (
+                    (key[0], node.id)
+                    for node in ast.walk(annotation)
+                    if isinstance(node, ast.Name)
+                    and isinstance(tops[key[0]].get(node.id), ast.ClassDef)
+                ),
+                None,
+            )
+            if annotation is not None
+            else None
+        )
+
     held = {
-        key
-        for view in views
+        ast.unparse(node.target): key
         for node in ast.walk(view)
         if isinstance(node, ast.AnnAssign)
         and ast.unparse(node.target).startswith("self.")
         and (key := decide_path_resolution.named(node.annotation, module, imports)) is not None
-        and key[0] != module
-        and isinstance(definitions.get(key), ast.ClassDef)
+        and isinstance(tops.get(key[0], {}).get(key[1]), ast.ClassDef)
     }
     found = set[tuple[str, str]]()
-    for record_module, record in held:
-        classes = {
-            name: node
-            for (place, name), node in definitions.items()
-            if place == record_module and isinstance(node, ast.ClassDef)
-        }
-        returned = {
-            name.id
-            for method in classes[record].body
-            if isinstance(method, ast.FunctionDef) and method.returns is not None
-            for name in ast.walk(method.returns)
-            if isinstance(name, ast.Name) and name.id in classes
-        }
-        found.update(
-            (record_module, f"{owner}.{method.name}")
-            for owner in {record, *returned}
-            for method in classes[owner].body
-            if isinstance(method, ast.FunctionDef)
-        )
-    methods = [
-        {
-            method.name: method
-            for method in view.body
-            if isinstance(method, ast.FunctionDef | ast.AsyncFunctionDef)
-        }
-        for view in views
-    ]
-    for name in set[str].intersection(*(set(each) for each in methods)):
-        called = [
-            {
-                key
-                for node in ast.walk(each[name])
-                if isinstance(node, ast.Call)
-                and (key := decide_path_resolution.named(node.func, module, imports)) is not None
-                and key[0] != module
-                and key[1] == name
-            }
-            for each in methods
-        ]
-        found.update(set[tuple[str, str]].intersection(*called))
-    return frozenset(found)
+    for root in ast.walk(view):
+        if not isinstance(root, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        bound = dict[str, tuple[str, str]]()
+        for node in ast.walk(root):
+            match node:
+                case (
+                    ast.Assign(
+                        targets=[ast.Name(id=name)], value=ast.Call(func=ast.Attribute() as func)
+                    )
+                    | ast.NamedExpr(
+                        target=ast.Name(id=name), value=ast.Call(func=ast.Attribute() as func)
+                    )
+                ) if ast.unparse(func.value) in held:
+                    made = returned(held[ast.unparse(func.value)], func.attr)
+                    if made is not None:
+                        bound[name] = made
+                case _:
+                    pass
+        for node in ast.walk(root):
+            if not isinstance(node, ast.Call):
+                continue
+            key = decide_path_resolution.named(node.func, module, imports)
+            if key is not None and isinstance(tops.get(key[0], {}).get(key[1]), ast.FunctionDef):
+                found.add(key)
+            if isinstance(node.func, ast.Attribute):
+                receiver = ast.unparse(node.func.value)
+                owner = held.get(receiver) or bound.get(receiver)
+                if owner is not None and node.func.attr in methods(owner):
+                    found.add((owner[0], f"{owner[1]}.{node.func.attr}"))
+    pending = list(found)
+    while pending:
+        place, function = pending.pop()
+        owner, _, name = function.rpartition(".")
+        node = methods((place, owner))[name] if owner else tops[place][function]
+        for call in ast.walk(node):
+            match call:
+                case ast.Call(func=ast.Name(id=callee)) if not owner and isinstance(
+                    tops[place].get(callee), ast.FunctionDef
+                ):
+                    reached = (place, callee)
+                case ast.Call(func=ast.Attribute(value=ast.Name(id="self"), attr=callee)) if (
+                    owner and callee in methods((place, owner))
+                ):
+                    reached = (place, f"{owner}.{callee}")
+                case _:
+                    continue
+            if reached not in found:
+                found.add(reached)
+                pending.append(reached)
+    return frozenset(key for key in found if key[1].rpartition(".")[2] not in NAMES)
 
 
-VIEW_RECORD = _helper_view_record()
-"""The functions of a view's own code outside the view's module and its classes' methods: the
-record of the run's restores ``workspace.Foreseen`` answers from (``restore_record.Restores``,
-which it holds as ``_restores``, and the ``Projected`` entry ``Restores.mode`` gives it), and the
-one write-bit rule both views share (``state_dir.writable``, beside the ``View`` protocol, which
-only ``Disk.writable`` and ``Foreseen.writable`` call). Read from the view's module, not listed
-(``_helper_view_record``), so a record a view comes to hold, or a rule both views come to share,
-is the view's own as the code says it."""
-
-VIEW_MODULES = frozenset(
-    {decide_path_resolution.VIEW_MODULE, "storage/dir_entries.py", "storage/resolution.py"}
-)
-"""The view's own modules: ``storage/workspace.py``, and the helpers only the view's code reads
-the disk through, a directory's listing (``storage/dir_entries.py``) and a path's resolution one
-entry at a time (``storage/resolution.py``)."""
+VIEW_CALLED = _helper_view_called()
+"""The functions of a view's own code outside the view's module and its classes' methods: those
+its code calls, read from it (``_helper_view_called``): a directory's listing
+(``dir_entries``) and a path's resolution one entry at a time (``resolution``) as the view reads
+them, the record of the run's restores ``workspace.Foreseen`` answers from
+(``restore_record.Restores``, which it holds as ``_restores``, and the ``Projected`` entry
+``Restores.mode`` gives it) where the view asks it, and the one write-bit rule both views share
+(``state_dir.writable``). A function of those modules the view does not call is a function as
+any other, whose reads are listed and whose callers answer for them."""
 
 CACHE_MODEL = decide_path_scan.DOWNLOADS
 """The walk's model of the cache (``cache.Published``): what the run's downloads publish beside
@@ -1597,19 +1950,43 @@ CHECKS: dict[str, dict[str, tuple[str, ...]]] = {
             "self.cache_dir",
             "self.sizes_of",
         ),
+        "_checkout_problem": (
+            "_already_checked_out",
+            "removal.swap_problem",
+            "workspace.keep_write_bit",
+        ),
+        "_checkouts_problem": (
+            "_checkout_problem",
+            "_link_place",
+            "_write_problem",
+            "_write_problem",
+            "foreseen.workspace.writable",
+            "removal.swap_problem",
+            "state_dir_mod.is_dir_lenient",
+        ),
         "_cleanup_problem": (
             "_fresh_restore_orphans",
             "_target_token",
             "foreseen.workspace.remove",
             "foreseen.workspace.untouched",
             "removal.clear_problem",
-            "state_dir_mod.is_dir",
+            "state_dir_mod.is_dir_lenient",
         ),
-        "_hardlink_problem": ("published.object_access", "published.object_stat"),
+        "_sweep_lock_free": ("view.resolve", "view.standing"),
         "_sweep_lock_taken": (
+            "_sweep_lock_free",
+            "artifact_lock.exclusive_refused",
             "artifact_lock.flock_refused",
             "view.landing",
             "view.untouched",
+        ),
+        "restore_preflight_problem": (
+            "_parent_dirs_problem",
+            "_stale_cleanup_foreseen",
+            "_write_problem",
+            "foreseen.workspace.trial",
+            "trial.bits",
+            "trial.removal",
         ),
         "restore_problem": (
             "_parent_dirs_problem",
@@ -1617,13 +1994,16 @@ CHECKS: dict[str, dict[str, tuple[str, ...]]] = {
             "published.file_size",
             "published.file_size",
             "removal.swap_problem",
-            "state_dir_mod.is_dir",
+            "state_dir_mod.is_dir_lenient",
             "view.access",
             "view.apply",
             "view.remove",
+            "view.remove",
+            "view.restore",
         ),
     },
     "storage/artifact_lock.py": {
+        "exclusive_refused": ("view.resolve", "view.standing"),
         "flock_refused": (
             "view.resolve",
             "view.standing",
@@ -1631,12 +2011,6 @@ CHECKS: dict[str, dict[str, tuple[str, ...]]] = {
             "view.standing",
             "view.stat",
         ),
-    },
-    "storage/listing.py": {
-        "_read_cached": ("published.object_read",),
-    },
-    "storage/restore_record.py": {
-        "Restores.mode": ("self._disk.stat",),
     },
     "remote/run_cache.py": {
         "_members": ("published.cache_dir",),
@@ -1648,29 +2022,32 @@ CHECKS: dict[str, dict[str, tuple[str, ...]]] = {
         "Observer.outputs": ("stage_files.restore_outputs_to_hashes",),
         "try_skip_via_run_cache": ("stage_files.restore_outputs_to_hashes",),
     },
+    "storage/resolution.py": {
+        "resolution": (
+            "found.made",
+            "found.made",
+            "found.path",
+            "found.reached",
+            "found.removed",
+            "found.touched",
+        ),
+    },
     "storage/stage_files.py": {
         "restore_outputs_to_hashes": ("_checked_hash", "_record_changed"),
     },
     "storage/workspace.py": {
-        "Foreseen.access": (
-            "self._kept_access",
-            "self._kept_access",
-            "self._kept_access",
-            "self._walk",
-            "self.removed",
-            "self.removed",
-        ),
-        "Foreseen._kept_access": ("self.bit_kept",),
-        "Foreseen._lstat": ("self._recorded_lstat", "self._with_kept_bit"),
-        "Foreseen._recorded_lstat": ("self._deletes_entry", "self._walk", "self._with_kept_bit"),
-        "Foreseen.entries": (
+        "Foreseen.access": ("self._walk", "self.removed", "self.removed"),
+        "Foreseen._listed": (
             "self._restored_at",
             "self._walk",
             "self._writes_inside",
             "self.removed",
         ),
+        "Foreseen._lstat": ("self._recorded_lstat",),
+        "Foreseen._recorded_lstat": ("self._deletes_entry", "self._walk"),
         "Foreseen.keep_write_bit": ("self._add_bit",),
         "Foreseen.open_regular": (
+            "_spelling_problem",
             "self.removed",
             "self.resolve",
             "self.restored",
@@ -1678,12 +2055,7 @@ CHECKS: dict[str, dict[str, tuple[str, ...]]] = {
         ),
         "Foreseen.read_only": ("DISK.read_only", "self._walk"),
         "Foreseen.writable": ("self._walk", "self.access", "self.removed"),
-        "Foreseen._stat": (
-            "self._walk",
-            "self._with_kept_bit",
-            "self._with_kept_bit",
-            "self._with_kept_bit",
-        ),
+        "Foreseen._stat": ("self._walk",),
         "Foreseen.lexists": ("self._recorded_lstat",),
         "Foreseen.readlink": ("self._lstat", "self._walk"),
         "Foreseen.standing": (
@@ -1691,13 +2063,23 @@ CHECKS: dict[str, dict[str, tuple[str, ...]]] = {
             "self.removed",
         ),
         "read_bytes": (
+            "_spelling_problem",
             "published.file_bytes",
             "view.removed",
+            "view.restored",
             "view.restored",
         ),
     },
     "view_finder.py": {
         "ViewBackend.read_bytes": ("self._restored", "self.foresee.published.file_bytes"),
+    },
+    "restored_load.py": {
+        "Overlay.entry_spec": (
+            "found.path",
+            "found.reached",
+            "found.touched",
+            "self.backend.digest",
+        ),
     },
     "restored_records.py": {
         "RecordsBackend.entry": ("self._projection",),
@@ -2082,6 +2464,21 @@ def _helper_checked(
     )
 
 
+def _helper_unanswered(
+    outside: Mapping[str, Mapping[str, Mapping[str, str]]],
+    view_classes: frozenset[tuple[str, str]],
+) -> frozenset[tuple[str, str]]:
+    """The readers whose place in the run each caller must answer for (``PLACE_REASONS``), even
+    where the caller gives them the view."""
+    return frozenset(
+        (module, function)
+        for module, entries in outside.items()
+        for function, given in entries.items()
+        if PLACE_REASONS & set(given.values())
+        and not _helper_view_code(module, function, view_classes)
+    )
+
+
 def _helper_run_alone(module: str) -> frozenset[str]:
     """The functions of ``module`` that no prediction calls: those ``WRITES_OUTSIDE`` lists
     ``RUN_ONLY``."""
@@ -2306,13 +2703,19 @@ def _helper_read_findings(
     the view ``OUTSIDE`` does not list, each entry of it for these modules that no longer fits,
     and each function whose checks are not those ``CHECKS`` gives."""
     findings = collections.defaultdict[tuple[str, str], list[str]](list)
-    for key, calls in _helper_unlisted_reads(found, OUTSIDE).items():
+    unlisted = _helper_unlisted_reads(found, OUTSIDE)
+    for key, calls in unlisted.items():
         findings[key].append("unlisted: " + ", ".join(read for read, _ in calls))
     entries = {module: OUTSIDE[module] for module in found if module in OUTSIDE}
     for key, why in _helper_stale_reads(found, entries).items():
         findings[key].append(why)
     for key, why in _helper_unchecked(found, OUTSIDE, CHECKS, view_classes).items():
         findings[key].append(why)
+    for key, calls in _helper_bypasses(found, view_classes, EXCEPTIONS).items():
+        unseen = {read for read, _ in unlisted.get(key, [])}
+        listed = [call for call in calls if call not in unseen]
+        if listed:
+            findings[key].append("reads past the view: " + ", ".join(listed))
     return dict(findings)
 
 
@@ -2497,13 +2900,13 @@ def pr_body(part: Literal["body", "lists", "all"] = "all") -> str:
     ]
     lists = [
         "Reads left outside the view (`OUTSIDE`), under each reason's key, by module: each "
-        + "function with the callees it reads as written. A raw call outside a view's own code "
-        + "is listed only for a named exception (`NOT_CONTENT`: "
-        + ", ".join(f"`{keys[reason]}`" for reason in NOT_CONTENT)
-        + "), each with its case. Each function with a read listed for a reason that rests on "
-        + "what the view or the run's downloads answer, and each caller that gives the view to "
-        + "a reader whose reason rests on its callers' checks, makes exactly the checks of them "
-        + "that `CHECKS` gives it.",
+        + "function with the callees it reads as written. Each raw call outside a view's own code "
+        + "needs its own named exception (`EXCEPTIONS`), with its reason and case. "
+        + "`NOT_CONTENT` classifies the non-content reasons; `DELEGATED_CONTENT` names the one "
+        + "checked native-archive delegation. A reason alone exempts no call. "
+        + "Each function with a read whose reason rests on the view or the run's downloads, and "
+        + "each caller of a reader whose reason rests on callers' checks, makes exactly the "
+        + "checks that `CHECKS` gives it.",
         "```text",
         *_helper_reads_by_reason(OUTSIDE, REASONS),
         "```",
@@ -2533,13 +2936,20 @@ def sources() -> dict[str, ast.Module]:
 
 
 @pytest.fixture(scope="module")
-def view_classes(sources: dict[str, ast.Module]) -> frozenset[tuple[str, str]]:
-    return decide_path_resolution.view_classes(decide_path_resolution.definitions(sources))
+def resolutions(sources: dict[str, ast.Module]) -> dict[str, Resolution]:
+    return decide_path_resolution.resolutions(sources, MODULES)
+
+
+@pytest.fixture(scope="module")
+def view_classes(resolutions: dict[str, Resolution]) -> frozenset[tuple[str, str]]:
+    return next(iter(resolutions.values())).classes.view_classes
 
 
 @pytest.fixture(scope="module")
 def read_contexts(
-    sources: dict[str, ast.Module], view_classes: frozenset[tuple[str, str]]
+    sources: dict[str, ast.Module],
+    view_classes: frozenset[tuple[str, str]],
+    resolutions: dict[str, Resolution],
 ) -> dict[str, ReadContext]:
     return decide_path_scan.read_contexts(
         sources,
@@ -2548,6 +2958,8 @@ def read_contexts(
         {module: _helper_run_alone(module) for module in MODULES},
         NAMES,
         _helper_checked(OUTSIDE, view_classes),
+        _helper_unanswered(OUTSIDE, view_classes),
+        resolutions,
     )
 
 
@@ -2562,9 +2974,11 @@ def reads(
 
 
 @pytest.fixture(scope="module")
-def write_contexts(sources: dict[str, ast.Module]) -> dict[str, WriteContext]:
+def write_contexts(
+    sources: dict[str, ast.Module], resolutions: dict[str, Resolution]
+) -> dict[str, WriteContext]:
     return decide_path_scan.write_contexts(
-        sources, MODULES, WRITE_NAMES, _helper_write_stops(), _helper_write_fallback()
+        sources, MODULES, WRITE_NAMES, _helper_write_stops(), _helper_write_fallback(), resolutions
     )
 
 
@@ -2660,36 +3074,37 @@ def test_each_listed_function_makes_the_checks_its_reasons_rest_on(
 
 
 def _helper_view_code(module: str, function: str, view_classes: frozenset[tuple[str, str]]) -> bool:
-    """Whether ``function`` of ``module`` is a view's own code, or the cache model's: in one of
-    the view's own modules (``VIEW_MODULES``), a method of a view type
+    """Whether ``function`` of ``module`` is a view's own code, or the cache model's: in the
+    view's own module (``storage/workspace.py``), a method of a view type
     (``decide_path_resolution.view_classes``: ``view_finder.ViewBackend``, a child's
-    ``restored_records.RecordsBackend``), part of the view's own record (``VIEW_RECORD``), or a
-    method of the walk's model of the cache (``CACHE_MODEL``)."""
+    ``restored_records.RecordsBackend``), a function the view's code calls (``VIEW_CALLED``) or
+    one defined inside such a function, or a method of the walk's model of the cache
+    (``CACHE_MODEL``)."""
     owner = (module, function.partition(".")[0])
     return (
-        module in VIEW_MODULES
+        module == decide_path_resolution.VIEW_MODULE
         or owner in view_classes
         or owner == CACHE_MODEL
-        or (module, function) in VIEW_RECORD
+        or (module, function.partition(".<locals>.")[0]) in VIEW_CALLED
     )
 
 
 def _helper_bypasses(
     found: Mapping[str, Reads],
     view_classes: frozenset[tuple[str, str]],
-    outside: Mapping[str, Mapping[str, Mapping[str, str]]],
+    exceptions: Mapping[str, Mapping[str, Collection[str]]],
 ) -> dict[tuple[str, str], list[str]]:
     """Each raw call (a read that is neither a call of a function of pivot nor a use of the
     disk) outside a view's own code (``_helper_view_code``), by module and function, but one
-    ``outside`` lists for a named exception (``NOT_CONTENT``): one it does not list, and one it
-    lists for any other reason, are reported alike."""
+    ``exceptions`` names by its call: whatever reason ``OUTSIDE`` lists it for, a call not named
+    there is reported."""
     bypasses = {
         (module, function): [
             key
             for key, call in decide_path_scan.keyed(calls)
             if call.helper is None
             and not call.disk
-            and outside.get(module, {}).get(function, {}).get(key) not in NOT_CONTENT
+            and key not in exceptions.get(module, {}).get(function, ())
         ]
         for module, reads_of in found.items()
         for function, calls in reads_of.raw.items()
@@ -2701,11 +3116,12 @@ def _helper_bypasses(
 def test_only_a_views_own_code_reads_workspace_or_cache_content_on_the_disk(
     reads: dict[str, Reads], view_classes: frozenset[tuple[str, str]]
 ) -> None:
-    """Every raw call outside a view's own code (``storage/workspace.py``, a view type's methods,
-    ``VIEW_RECORD``) is reported, whatever ``OUTSIDE`` gives it, but where it lists the call for a
-    named exception (``NOT_CONTENT``), a read of no content the run's earlier writes change on a
-    prediction's way: each other is a read the view has a method for, or gains one for."""
-    bypasses = _helper_bypasses(reads, view_classes, OUTSIDE)
+    """Each raw call outside a view's own code needs a named exception (``EXCEPTIONS``), whatever
+    reason ``OUTSIDE`` gives it. The view's own code is its module, a view type's methods, the
+    functions its code calls (``VIEW_CALLED``), and the cache model's methods. Exceptions read
+    no content the run's earlier writes change, except the checked native archive delegation
+    that ``DELEGATED_CONTENT`` names."""
+    bypasses = _helper_bypasses(reads, view_classes, EXCEPTIONS)
 
     assert bypasses == {}, (
         "read these paths through a View method, not on the disk past the view: "
@@ -2714,26 +3130,33 @@ def test_only_a_views_own_code_reads_workspace_or_cache_content_on_the_disk(
 
 
 @pytest.mark.parametrize(
-    ("reason", "case"),
+    ("module", "function", "key"),
     [
-        pytest.param(reason, case, id=_helper_reason_keys()[reason])
-        for reason, case in NOT_CONTENT.items()
+        pytest.param(module, function, key, id=f"{module}:{function}:{key}"[:120])
+        for module, functions in EXCEPTIONS.items()
+        for function, keys in functions.items()
+        for key in keys
     ],
 )
-def test_each_exception_lets_its_case_read_on_the_disk(
+def test_each_exception_lets_its_call_read_on_the_disk(
     reads: dict[str, Reads],
     view_classes: frozenset[tuple[str, str]],
-    reason: str,
-    case: tuple[str, str, str],
+    module: str,
+    function: str,
+    key: str,
 ) -> None:
-    """Each named exception (``NOT_CONTENT``) has its case: a raw call outside a view's own code
-    that ``OUTSIDE`` lists for that reason, which the guard lets read on the disk, and reports
-    where ``OUTSIDE`` gives the same call a reason that rests on what a read through the view
-    found (``PAST_VIEW``)."""
-    module, function, key = case
+    """Each named exception is its own case: a raw call outside a view's own code, listed for a
+    non-content reason or the single checked native archive delegation. With the same entry and
+    reason, removing only its exception reports the call. A rule that exempts by reason alone
+    would pass that call too, and fails here."""
     found = {module: reads[module]}
-    entry = OUTSIDE.get(module, {}).get(function, {})
-    content = {module: {function: {**entry, key: PAST_VIEW}}}
+    others = {
+        **EXCEPTIONS,
+        module: {
+            **EXCEPTIONS[module],
+            function: tuple(other for other in EXCEPTIONS[module][function] if other != key),
+        },
+    }
 
     assert (
         [
@@ -2742,41 +3165,176 @@ def test_each_exception_lets_its_case_read_on_the_disk(
             if written == key
         ],
         _helper_view_code(module, function, view_classes),
-        entry.get(key),
-        key in _helper_bypasses(found, view_classes, OUTSIDE).get((module, function), []),
-        key in _helper_bypasses(found, view_classes, content).get((module, function), []),
-    ) == ([(None, False)], False, reason, False, True), (
-        f"{module}: {function}: {key} is a raw call outside a view's own code that the exception "
-        + "lets stand and a reason resting on the view would not"
+        (
+            OUTSIDE.get(module, {}).get(function, {}).get(key) in NOT_CONTENT
+            or DELEGATED_CONTENT.get((module, function, key))
+            == OUTSIDE.get(module, {}).get(function, {}).get(key)
+        ),
+        key in _helper_bypasses(found, view_classes, EXCEPTIONS).get((module, function), []),
+        key in _helper_bypasses(found, view_classes, others).get((module, function), []),
+    ) == ([(None, False)], False, True, False, True), (
+        f"{module}: {function}: {key} is a raw call outside a view's own code, listed for a "
+        + "reason of no content, which only its exception lets read on the disk"
     )
 
 
-def test_the_views_record_and_the_answers_are_read_from_pivots_source() -> None:
-    """``VIEW_RECORD`` and ``decide_path_scan.ANSWERS``, each read from pivot's source by the role
-    it describes, hold what the review read in them: the record of the run's restores a view
-    answers from (``Restores.link_target``, ``Restores.mode``, ``Projected.status``) and the
-    write-bit rule both views share (``state_dir.writable``), in those two modules alone; the
-    walk's model of the cache and a path's resolution through the view. A source that drops one
-    of them from its role (a view that no longer holds the record, a rule one view stops
-    calling) fails here."""
-    reviewed = {
-        ("storage/restore_record.py", "Projected.status"),
-        ("storage/restore_record.py", "Restores.link_target"),
-        ("storage/restore_record.py", "Restores.mode"),
-        ("state_dir.py", "writable"),
+def test_each_raw_calls_reason_is_content_or_not(
+    reads: dict[str, Reads], view_classes: frozenset[tuple[str, str]]
+) -> None:
+    """Each raw call's reason is classified as content or not, never both. A named exception
+    reads no content except where ``DELEGATED_CONTENT`` names that exact call and its reason."""
+    reasons = {
+        OUTSIDE[module][function][key]
+        for module, reads_of in reads.items()
+        for function, calls in reads_of.raw.items()
+        if not _helper_view_code(module, function, view_classes)
+        for key, call in decide_path_scan.keyed(calls)
+        if call.helper is None
+        and not call.disk
+        and key in OUTSIDE.get(module, {}).get(function, {})
     }
+    content_exceptions = [
+        (module, function, key)
+        for module, functions in EXCEPTIONS.items()
+        for function, listed in functions.items()
+        for key in listed
+        if OUTSIDE.get(module, {}).get(function, {}).get(key) not in NOT_CONTENT
+        and DELEGATED_CONTENT.get((module, function, key))
+        != OUTSIDE.get(module, {}).get(function, {}).get(key)
+    ]
+    keys = _helper_reason_keys()
 
     assert (
-        sorted(reviewed - VIEW_RECORD),
-        sorted({module for module, _ in VIEW_RECORD}),
-        [function for module, function in VIEW_RECORD if module == "state_dir.py"],
-        sorted(decide_path_scan.ANSWERS),
+        sorted(keys.get(reason, repr(reason)) for reason in reasons - CONTENT - NOT_CONTENT),
+        sorted(keys[reason] for reason in CONTENT & NOT_CONTENT),
+        sorted(content_exceptions),
+    ) == ([], [], []), "read each reason a raw call is listed for as content or not"
+
+
+@pytest.mark.parametrize(
+    "reason",
+    sorted([*NOT_CONTENT, NATIVE_ARCHIVE], key=_helper_reason_keys().__getitem__),
+    ids=lambda reason: _helper_reason_keys()[reason],
+)
+@pytest.mark.parametrize("content", [True, False], ids=["a-raw-listing", "a-view-listing"])
+def test_a_reason_does_not_exempt_another_call(
+    monkeypatch: pytest.MonkeyPatch, reason: str, content: bool
+) -> None:
+    """A new content read in a function with exceptions stays a read under every allow-reason.
+    Reading the same directory through the view needs no exception."""
+    module, function = "storage/cache.py", "walk_artifact_members"
+    call = "os.scandir(directory)" if content else "view.entries(directory)"
+    tree = ast.parse(f"def {function}(directory, view: View):\n    return {call}\n")
+    context = _helper_context(module, sources={module: tree})
+    found = {module: decide_path_scan.module_reads(context, tree)}
+    monkeypatch.setitem(OUTSIDE, module, {function: {call: reason}})
+
+    assert _helper_bypasses(found, context.resolution.classes.view_classes, EXCEPTIONS) == (
+        {(module, function): [call]} if content else {}
+    ), "a reason alone permits no new raw call"
+
+
+def test_each_caller_reason_rests_on_a_check_a_place_or_what_the_caller_gives() -> None:
+    """Each reason whose claim holds only where the function is called (``CALLER_REASONS``) rests
+    on a check its caller makes through the view (``CALLER_CHECKS``), on where it runs
+    (``PLACE_REASONS``, which a view given answers for none of), or on what its caller gives in
+    place of the disk (a parameter's own value, ``DISK_DEFAULT``; the changes its view records,
+    ``WORKER_CONFIRM``), one alone: a caller reason the guard gains is read as one of them."""
+    given = frozenset({DISK_DEFAULT, WORKER_CONFIRM})
+    keys = _helper_reason_keys()
+
+    assert (
+        sorted(keys[reason] for reason in CALLER_REASONS - CALLER_CHECKS - PLACE_REASONS - given),
+        sorted(
+            keys[reason]
+            for reason in (CALLER_CHECKS & PLACE_REASONS)
+            | (CALLER_CHECKS & given)
+            | (PLACE_REASONS & given)
+        ),
+        sorted(keys[reason] for reason in (CALLER_CHECKS | PLACE_REASONS | given) - CALLER_REASONS),
+    ) == ([], [], []), "read each caller reason as a check, a place, or what the caller gives"
+
+
+_VIEW_SOURCE = decide_path_resolution.parse(decide_path_resolution.VIEW_MODULE)
+"""The view's module, from pivot's source, which the derivation tests change in place."""
+
+
+@pytest.mark.parametrize(
+    ("added", "removed", "gained", "lost"),
+    [
+        pytest.param(
+            "def walked(self, path):\n    return resolution.walked_entries(path)\n",
+            None,
+            [("storage/resolution.py", "walked_entries")],
+            [],
+            id="a-helper-the-view-comes-to-call-is-its-own",
+        ),
+        pytest.param(
+            None,
+            "writable",
+            [],
+            [("state_dir.py", "writable")],
+            id="a-rule-the-view-stops-calling-is-not-its-own",
+        ),
+        pytest.param(None, None, [], [], id="the-views-module-as-it-is"),
+    ],
+)
+def test_the_views_own_code_is_what_its_module_calls(
+    added: str | None,
+    removed: str | None,
+    gained: list[tuple[str, str]],
+    lost: list[tuple[str, str]],
+) -> None:
+    """``VIEW_CALLED`` is read from the view's module, so it follows that module's calls: a call
+    the view's code comes to make (``resolution.walked_entries``, which only
+    ``ownership._metadata_controls`` calls now) makes the callee the view's own, and a method the
+    view drops (both views' ``writable``, which call ``state_dir.writable``) makes its callee no
+    longer the view's; the module as it stands gives ``VIEW_CALLED`` itself, which holds the
+    record's methods the view calls (``Restores.mode``, ``Projected.status``) and no method of
+    the record no view calls."""
+    tree = copy.deepcopy(_VIEW_SOURCE)
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name in {"Disk", "Foreseen"}:
+            if added is not None and node.name == "Disk":
+                node.body.extend(ast.parse(added).body)
+            if removed is not None:
+                node.body = [
+                    method
+                    for method in node.body
+                    if not (isinstance(method, ast.FunctionDef) and method.name == removed)
+                ]
+    derived = _helper_view_called(tree)
+
+    assert (sorted(derived - VIEW_CALLED), sorted(VIEW_CALLED - derived)) == (gained, lost), (
+        "the view's own code follows what the view's module calls"
+    )
+    assert ("storage/resolution.py", "walked_entries") not in VIEW_CALLED, (
+        "a helper only another module calls is not the view's own"
+    )
+
+
+def test_the_answers_are_the_classes_their_roles_in_the_source_name() -> None:
+    """``decide_path_scan.ANSWERS`` follows the source: the class the walk's state names for the
+    run's downloads (``settle.Foresight``'s field that is no foresight) and the class the realpath
+    walk returns; a source that names another class there answers with that one."""
+    settle = decide_path_resolution.parse("executor/settle.py")
+    walk = decide_path_resolution.parse("path_walk.py")
+    for node in ast.walk(settle):
+        if isinstance(node, ast.Attribute) and node.attr == "Published":
+            node.attr = "Model"
+    for node in ast.walk(walk):
+        if isinstance(node, ast.FunctionDef) and node.name == "resolve_path":
+            node.returns = ast.Name(id="Walked")
+
+    assert (
+        decide_path_scan.ANSWERS,
+        decide_path_scan.downloads_class(settle),
+        decide_path_scan.resolution_class(walk),
     ) == (
-        [],
-        ["state_dir.py", "storage/restore_record.py"],
-        ["writable"],
-        [("path_walk.py", "PathResolution"), ("storage/cache.py", "Published")],
-    ), "the view's record and the answers are what their roles in pivot's source name"
+        frozenset({decide_path_scan.downloads_class(), decide_path_scan.resolution_class()}),
+        ("storage/cache.py", "Model"),
+        ("path_walk.py", "Walked"),
+    ), "the answers are what the walk's state and the realpath walk name"
 
 
 def test_the_model_of_no_cache_names_none() -> None:
@@ -2828,27 +3386,28 @@ def test_the_lock_probe_opens_create_nothing() -> None:
 
     assert (opens, flags & {"O_CREAT", "O_TMPFILE"}) == (
         [
-            "os.open(lock_path, os.O_RDONLY | os.O_NONBLOCK)",
-            "os.open(lock_path, os.O_RDWR | os.O_NONBLOCK)",
+            "os.open(landing, os.O_RDONLY | os.O_NONBLOCK)",
+            "os.open(landing, os.O_RDWR | os.O_NONBLOCK)",
         ],
         set[str](),
     ), "the lock probe opens a lock that stands, read-only or to read and write, and makes none"
+
+
+_BACKEND_METHODS = frozenset(
+    method.name
+    for node in ast.walk(decide_path_resolution.parse("restored_load.py"))
+    if isinstance(node, ast.ClassDef) and node.name == "Backend"
+    for method in node.body
+    if isinstance(method, ast.FunctionDef)
+)
+"""The overlay's backend methods, read once from its protocol for synthetic view classes."""
 
 
 _BACKEND = (
     "class Records:\n"
     + "".join(
         f"    def {method}(self, path):\n        return path\n\n"
-        for method in (
-            "entry",
-            "link",
-            "searchable",
-            "listdir",
-            "digest",
-            "read_bytes",
-            "path_stats",
-            "create_dynamic",
-        )
+        for method in sorted(_BACKEND_METHODS - {"extension"})
     )
     + "    def extension(self, path):\n        return os.statvfs(path)\n\n\n"
 )
@@ -2986,10 +3545,18 @@ def test_a_raw_call_outside_a_views_code_fails_the_guard_but_a_named_exception(
     tree = ast.parse(source)
     context = _helper_context(module, sources={module: tree})
     found = {module: decide_path_scan.module_reads(context, tree)}
-    outside = {module: {function: listed}}
+    exceptions = {
+        module: {
+            function: tuple(
+                key
+                for key, reason in listed.items()
+                if reason in {FLOCK_SUPPORT, THIRD_PARTY_FINDER}
+            )
+        }
+    }
     view_classes = context.resolution.classes.view_classes
 
-    assert _helper_bypasses(found, view_classes, outside) == bypasses, (
+    assert _helper_bypasses(found, view_classes, exceptions) == bypasses, (
         "a raw call outside a view's own code fails the guard but where a named exception lists it"
     )
 
@@ -3063,10 +3630,10 @@ def test_a_raw_call_outside_a_views_code_fails_the_guard_but_a_named_exception(
         pytest.param(
             "if (find := getattr(finder, 'find_spec', None)) is not None:\n    find(name)",
             ["find"],
-            id="H5b-a-read-bound-by-a-walrus",
+            id="a-read-bound-by-a-walrus",
         ),
-        pytest.param("for hook in sys.path_hooks:\n    hook(path)", ["hook"], id="H8b-a-path-hook"),
-        pytest.param("finder._get_files()", ["finder._get_files"], id="H8-an-archives-directory"),
+        pytest.param("for hook in sys.path_hooks:\n    hook(path)", ["hook"], id="a-path-hook"),
+        pytest.param("finder._get_files()", ["finder._get_files"], id="an-archives-directory"),
         pytest.param(
             "finder.find_loader(name)", ["finder.find_loader"], id="H-a-legacy-finders-loader"
         ),
@@ -3193,17 +3760,7 @@ def test_prediction_target_resolution_keeps_its_read_checks(
             "class Records:\n"
             + "".join(
                 f"    def {method}(self, path):\n        return path\n\n"
-                for method in (
-                    "entry",
-                    "link",
-                    "searchable",
-                    "listdir",
-                    "digest",
-                    "read_bytes",
-                    "extension",
-                    "path_stats",
-                    "create_dynamic",
-                )
+                for method in sorted(_BACKEND_METHODS)
             )
             + "    def skipped(self, directory):\n        return self.resolve(directory)\n",
             frozenset[str](),
@@ -3519,12 +4076,12 @@ function that returns a view."""
             + "    if (find := getattr(finder, 'find_spec', None)) is not None:\n"
             + "        return find(name, None)\n",
             ["find"],
-            id="H5b-a-name-bound-to-a-read-by-a-walrus",
+            id="a-name-bound-to-a-read-by-a-walrus",
         ),
         pytest.param(
             "def f(entry):\n    for hook in sys.path_hooks:\n        return hook(entry)\n",
             ["hook"],
-            id="H8b-a-path-hook-called",
+            id="a-path-hook-called",
         ),
         pytest.param(
             "def f(entry):\n    for hook in tuple(sys.path_hooks):\n        return hook(entry)\n",
@@ -3539,7 +4096,7 @@ function that returns a view."""
         pytest.param(
             "def f(finder):\n    return finder._get_files()\n",
             ["finder._get_files"],
-            id="H8-an-archives-directory-read-by-its-finder",
+            id="an-archives-directory-read-by-its-finder",
         ),
         pytest.param(
             "def f(finder, name):\n    return finder.find_loader(name)\n",
@@ -3547,49 +4104,34 @@ function that returns a view."""
             id="H-a-legacy-finders-loader-asked",
         ),
         pytest.param(
-            "def f(paths):\n    return list(filter(os.path.isfile, paths))\n",
-            ["os.path.isfile"],
-            id="a-read-given-as-a-value",
+            "def f(path):\n    return vars(os)['lstat'](path)\n",
+            ["vars(os)['lstat']"],
+            id="a-read-taken-from-a-modules-namespace",
         ),
         pytest.param(
-            "def f(paths):\n    return list(filter(None, paths))\n",
+            "def f(path):\n    return os.__dict__['lstat'](path)\n",
+            ["os.__dict__['lstat']"],
+            id="a-read-taken-from-a-modules-dict",
+        ),
+        pytest.param(
+            "def f(path):\n    return operator.methodcaller('is_file')(path)\n",
+            ["operator.methodcaller"],
+            id="a-read-made-a-caller-of-its-name",
+        ),
+        pytest.param(
+            "def f():\n    return vars(os)['getpid']()\n",
             [],
-            id="another-value-given",
+            id="another-name-taken-from-a-modules-namespace",
         ),
         pytest.param(
-            "def f(paths):\n    return sorted(paths, key=os.path.getmtime)\n",
-            ["os.path.getmtime"],
-            id="a-read-given-as-a-key",
-        ),
-        pytest.param(
-            "def f(paths):\n    return sorted(paths, key=str.lower)\n",
+            "def f(name):\n    return operator.methodcaller('upper')(name)\n",
             [],
-            id="another-key-given",
-        ),
-        pytest.param(
-            "def f(path):\n    stat_of = os.lstat\n    return stat_of(path)\n",
-            ["os.lstat", "stat_of"],
-            id="a-read-bound-to-a-new-name",
-        ),
-        pytest.param(
-            "def f(path):\n    stat_of = len\n    return stat_of(path)\n",
-            [],
-            id="another-function-bound-to-that-name",
-        ),
-        pytest.param(
-            "def f(path):\n    from os import lstat as stat_of\n\n    return stat_of(path)\n",
-            ["stat_of"],
-            id="a-read-imported-under-a-new-name",
+            id="a-caller-of-a-method-that-reads-nothing",
         ),
         pytest.param(
             "from os import lstat as stat_of\n\n\ndef f(paths):\n    return [stat_of(p) for p in paths]\n",
             ["stat_of"],
             id="a-read-imported-under-a-new-name-at-the-modules-top",
-        ),
-        pytest.param(
-            "def f(path):\n    from os import fspath as stat_of\n\n    return stat_of(path)\n",
-            [],
-            id="another-function-imported-under-that-name",
         ),
         pytest.param(
             "def f(view: View, paths):\n    return list(map(view.resolve, paths))\n",
@@ -3628,10 +4170,11 @@ def test_a_read_no_name_holds_on_its_own_is_one(source: str, outside: list[str])
     """A call of a function of the standard library that reads files under a name ``NAMES``
     cannot hold on any receiver (``decide_path_scan.MODULE_READS``), a process started, a name
     bound to a read by ``getattr`` (by ``=`` or ``:=``), a path hook called (a name bound to an
-    element of ``sys.path_hooks``) and a parameter's default that names a read are reads; so are
-    a read given as a value (``filter(os.path.isfile, ...)``, ``key=os.path.getmtime``), and a
-    read bound to a new name (``stat_of = os.lstat``, ``from os import lstat as stat_of``), where
-    it is named and where that name is called; a function of ``ast``, another callable called or
+    element of ``sys.path_hooks``) and a parameter's default that names a read are reads; so is
+    a read taken by its name from a module's namespace or a method caller, and a read imported
+    under a new name at a module's top. Reads held as values or bound to new names inside a
+    guarded function are mutation cases of ``test_a_changed_read_is_reported_and_its_control_is_not``.
+    A function of ``ast``, another callable called or
     given, a view's own method given as a value, and ``owner`` on an instance of a class of
     pivot (a value a mapping it declares gives included), are not; a call that returns a view, a
     callable made around the view and a lambda that reads through it each give a read the
@@ -3896,14 +4439,14 @@ _RECEIVERS = (
             "h",
             "Store.remove",
             True,
-            id="H6-an-element-of-a-comprehension",
+            id="an-element-of-a-comprehension",
         ),
         pytest.param(
             "def h(rows):\n    for held in [Store()]:\n        held.remove(rows)\n",
             "h",
             "Store.remove",
             True,
-            id="H6b-the-target-of-a-loop-over-a-literal-container",
+            id="the-target-of-a-loop-over-a-literal-container",
         ),
         pytest.param(
             "def h(rows):\n    return [held.remove(rows) for held in (Store(), Store())]\n",
@@ -4001,14 +4544,14 @@ def test_a_method_is_found_through_each_receiver_the_scan_can_type(
             "def f():\n    invalidate = getattr(importlib, 'invalidate_caches')\n"
             + "    invalidate()\n",
             ["invalidate"],
-            id="I2-a-name-bound-to-a-write-by-getattr",
+            id="a-name-bound-to-a-write-by-getattr",
         ),
         pytest.param(
             "def f():\n"
             + "    if (invalidate := getattr(importlib, 'invalidate_caches', None)) is not None:\n"
             + "        invalidate()\n",
             ["invalidate"],
-            id="H5a-a-name-bound-to-a-write-by-a-walrus",
+            id="a-name-bound-to-a-write-by-a-walrus",
         ),
     ],
 )
@@ -4225,7 +4768,7 @@ foresight field (``Inputs``, ``Held``), and one whose foresight field has a None
             "def f(path, foresee: ForeseenStores):\n"
             + "    for stores in (foresee, None):\n        g(path, stores)\n",
             ["g"],
-            id="H2b-none-through-a-loop-over-a-tuple",
+            id="none-through-a-loop-over-a-tuple",
         ),
         pytest.param(
             "def f(path, foresee: ForeseenStores):\n"
@@ -4236,7 +4779,7 @@ foresight field (``Inputs``, ``Held``), and one whose foresight field has a None
         pytest.param(
             "def f(path, foresee: ForeseenStores):\n    return g(path, foresee and None)\n",
             ["g"],
-            id="H2c-none-chosen-by-an-and",
+            id="none-chosen-by-an-and",
         ),
         pytest.param(
             "def f(path, foresee: ForeseenStores):\n    return g(path, foresee or None)\n",
@@ -4354,14 +4897,14 @@ def test_a_none_given_for_a_foresight_reads_the_disk(caller: str, outside: list[
             "def f(path, foresee: ForeseenStores | None):\n"
             + "    foresee = make(path)\n    return listing.read(path, foresee)\n",
             ["listing.read(path, foresee)"],
-            id="H9-a-foresight-parameter-rebound-in-its-function",
+            id="a-foresight-parameter-rebound-in-its-function",
         ),
         pytest.param(
             "def f(path, foresee: ForeseenStores | None):\n"
             + "    def drop():\n        nonlocal foresee\n        foresee = None\n\n"
             + "    drop()\n    return listing.read(path, foresee)\n",
             ["listing.read(path, foresee)"],
-            id="S2-a-foresight-parameter-rebound-by-a-nested-functions-nonlocal",
+            id="a-foresight-parameter-rebound-by-a-nested-functions-nonlocal",
         ),
         pytest.param(
             "def f(path, foresee: ForeseenStores | None):\n"
@@ -4538,10 +5081,9 @@ def test_a_foresight_its_holder_reads_through_gives_the_view_and_its_none_reads_
     )
 
 
-def test_an_empty_state_is_no_read_in_the_code_that_makes_it() -> None:
-    """The class methods of a walk's state that make an empty one (``ForeseenStores.empty``,
-    ``Published.copy``) are that state's own code, as the view's own module is the view's: a
-    caller of them makes the read, not they."""
+def test_only_state_factories_make_empty_state_for_their_callers() -> None:
+    """A state factory's caller owns its initial empty state. Other state methods retain the
+    state they were given; making a fresh model inside ``copy`` is a disk read there."""
     tree = ast.parse(
         "class Published:\n    def copy(self):\n        return Published(self.cache_dir)\n\n\n"
         + "class ForeseenStores(NamedTuple):\n    published: Published\n\n"
@@ -4552,8 +5094,31 @@ def test_an_empty_state_is_no_read_in_the_code_that_makes_it() -> None:
     found = decide_path_scan.module_reads(_helper_context(sources={"m.py": tree}), tree)
 
     assert {function: [read.call for read in calls] for function, calls in found.raw.items()} == {
-        "f": ["ForeseenStores.empty(cache_dir)"]
-    }, "an empty state is a read where a caller makes it, not in its own code"
+        "Published.copy": ["Published(self.cache_dir)"],
+        "f": ["ForeseenStores.empty(cache_dir)"],
+    }, "only the factory delegates its initial empty state to its caller"
+
+
+def test_the_state_factories_are_the_class_methods_that_make_a_state(
+    sources: dict[str, ast.Module],
+) -> None:
+    """A new state classmethod returning its state class must be counted at its callers."""
+    defined = {
+        method.name
+        for (module, name), record in decide_path_resolution.definitions(sources).items()
+        if name in decide_path_resolution.STATE_TYPES and isinstance(record, ast.ClassDef)
+        for method in record.body
+        if isinstance(method, ast.FunctionDef)
+        and any(
+            decide_path_resolution.decorator_name(decorator) == "classmethod"
+            for decorator in method.decorator_list
+        )
+        and decide_path_resolution.is_type(method.returns, frozenset({name, "Self"}))
+    }
+
+    assert defined == decide_path_scan.STATE_FACTORIES, (
+        "count every state classmethod returning its own class as a factory"
+    )
 
 
 @pytest.mark.parametrize(
@@ -4934,7 +5499,7 @@ def test_every_write_outside_entry_still_writes_outside_a_foreseen_write_point(
             "if (invalidate := getattr(importlib, 'invalidate_caches', None)) is not None:\n"
             + "    invalidate()",
             "invalidate",
-            id="H5a-the-import-caches-dropped-through-a-walrus",
+            id="the-import-caches-dropped-through-a-walrus",
         ),
     ],
 )
@@ -5238,17 +5803,18 @@ def test_a_record_made_with_no_foresight_for_a_prediction_fails_the_guard(
 def test_a_predictions_step_given_the_runs_writes_fails_the_guard(
     write_contexts: dict[str, WriteContext],
 ) -> None:
-    """H13d: a prediction's settle (``settle.foresee_stage``, ``TURNED_OFF``) that gives its step
-    the run's writes, which turns each run's branch of the step's writes on in the prediction:
-    the guard names it with the making."""
+    """A prediction's settle (``settle.foresee_stage``, ``TURNED_OFF``) that gives its step the
+    run's writes, which turns each run's branch of the step's writes on in the prediction: the
+    guard names it with the making."""
     tree = _helper_mutated(
         "executor/settle.py",
         "foresee_stage",
         [
             (
-                "StepWrites(None, foresight.published, foresight)",
-                "StepWrites(RunWrites(cache_dir=None, project_root=None, project_state_dir=None, "
-                + "run_id=None, stop=None, on_lock_status=None), foresight.published, foresight)",
+                "StepWrites(run=None, published=foresight.published, foresight=foresight)",
+                "StepWrites(run=RunWrites(cache_dir=None, project_root=None, "
+                + "project_state_dir=None, run_id=None, stop=None, on_lock_status=None), "
+                + "published=foresight.published, foresight=foresight)",
             )
         ],
     )
@@ -5318,14 +5884,14 @@ def test_a_making_of_the_runs_writes_is_a_write(caller: str, raw: list[tuple[str
             "dependency_hashes",
             "locks = {0: lock.StageLock('s', d)}\nlocks[0].read(foresee=None)",
             ["locks[0].read"],
-            id="R1-a-receiver-of-no-annotated-type",
+            id="a-receiver-of-no-annotated-type",
         ),
         pytest.param(
             "explain.py",
             "dependency_hashes",
             "nothing = None\nlock.StageLock('s', d).read(foresee=nothing)",
             ["lock.StageLock('s', d).read"],
-            id="R2-none-through-a-variable",
+            id="none-through-a-variable",
         ),
         pytest.param(
             "explain.py",
@@ -5379,14 +5945,14 @@ def test_a_module_constant_holding_the_disk_fails_the_read_guard_where_it_is_use
             "validate_dependency_sources",
             "store.remove_outputs([])",
             ["store.remove_outputs"],
-            id="W1-a-run-only-method-of-a-parameter",
+            id="a-run-only-method-of-a-parameter",
         ),
         pytest.param(
             "explain.py",
             "dependency_hashes",
             "lock.StageLock('s', d).write(x)",
             ["lock.StageLock('s', d).write"],
-            id="W2-a-run-only-method-of-an-instance-made",
+            id="a-run-only-method-of-an-instance-made",
         ),
         pytest.param(
             "decision_inputs.py",
@@ -5407,35 +5973,35 @@ def test_a_module_constant_holding_the_disk_fails_the_read_guard_where_it_is_use
             "dependency_hashes",
             "invalidate = getattr(importlib, 'invalidate_caches')\ninvalidate()",
             ["invalidate"],
-            id="I2-the-import-caches-dropped-through-getattr",
+            id="the-import-caches-dropped-through-getattr",
         ),
         pytest.param(
             "explain.py",
             "dependency_hashes",
             "locks = {n: lock.StageLock(n, d) for n in names}\nlocks[0].write(x)",
             ["locks[0].write"],
-            id="H6-a-run-only-method-of-a-comprehension-element",
+            id="a-run-only-method-of-a-comprehension-element",
         ),
         pytest.param(
             "explain.py",
             "dependency_hashes",
             "for held in [lock.StageLock('s', d)]:\n    held.write(x)",
             ["held.write"],
-            id="H6b-a-run-only-method-of-a-loop-target",
+            id="a-run-only-method-of-a-loop-target",
         ),
         pytest.param(
             "storage/store.py",
             "WorkspaceStore.hash_artifact",
             "savers = {n: loaders.Text() for n in names}\nsavers[0].save(x, p)",
             ["savers[0].save"],
-            id="H6c-a-write-helper-no-entry-lists-of-a-comprehension-element",
+            id="a-write-helper-no-entry-lists-of-a-comprehension-element",
         ),
         pytest.param(
             "storage/store.py",
             "WorkspaceStore.hash_artifact",
             "for held in [loaders.Text()]:\n    held.save(x, p)",
             ["held.save"],
-            id="H6d-a-write-helper-no-entry-lists-of-a-loop-target",
+            id="a-write-helper-no-entry-lists-of-a-loop-target",
         ),
         pytest.param(
             "explain.py",
@@ -5503,19 +6069,19 @@ def _helper_mutated(module: str, function: str, changes: Iterable[tuple[str, str
             "storage/cache.py",
             "_sweep_lock_taken",
             [("view.untouched(lock_path)", "True")],
-            id="M1-the-sweep-opens-the-lock-wherever-the-run-touched-it",
+            id="the-sweep-opens-the-lock-wherever-the-run-touched-it",
         ),
         pytest.param(
             "storage/cache.py",
             "_sweep_lock_taken",
             [("landing = view.landing(lock_path)", "landing = lock_path")],
-            id="M1b-the-sweep-probes-a-touched-lock-where-it-is-not-where-it-lands",
+            id="the-sweep-probes-a-touched-lock-where-it-is-not-where-it-lands",
         ),
         pytest.param(
             "storage/cache.py",
             "_sweep_lock_free",
             [("os.O_RDWR | os.O_NONBLOCK", "os.O_RDWR | os.O_NONBLOCK | os.O_CREAT")],
-            id="M1c-the-lock-probe-makes-the-lock-it-tries",
+            id="the-lock-probe-makes-the-lock-it-tries",
         ),
         pytest.param(
             "storage/cache.py",
@@ -5526,13 +6092,13 @@ def _helper_mutated(module: str, function: str, changes: Iterable[tuple[str, str
                     "if checkout.held and os.path.lexists(get_cache_path(cache_dir, key)) else None",
                 )
             ],
-            id="M2-a-disk-only-presence-test-of-a-cache-object",
+            id="a-disk-only-presence-test-of-a-cache-object",
         ),
         pytest.param(
             "storage/cache.py",
             "Published.holds",
             [("content_hash in self.objects and ", "")],
-            id="M2b-presence-without-what-the-downloads-publish",
+            id="presence-without-what-the-downloads-publish",
         ),
         pytest.param(
             "storage/cache.py",
@@ -5543,7 +6109,7 @@ def _helper_mutated(module: str, function: str, changes: Iterable[tuple[str, str
                     "",
                 )
             ],
-            id="M2c-bytes-without-the-listings-a-lock-read-stores",
+            id="bytes-without-the-listings-a-lock-read-stores",
         ),
         pytest.param(
             "storage/ownership.py",
@@ -5560,18 +6126,18 @@ def _helper_mutated(module: str, function: str, changes: Iterable[tuple[str, str
                     "cache.hash_file(path)[0]",
                 ),
             ],
-            id="M3-a-restored-path-hashed-on-the-disk",
+            id="a-restored-path-hashed-on-the-disk",
         ),
         pytest.param(
             "storage/workspace.py",
-            "Foreseen.entries",
+            "Foreseen._listed",
             [
                 (
                     "restored = self._restored_at(form) if self._restores else None",
                     "restored = None",
                 )
             ],
-            id="M3d-a-restored-directory-walked-on-the-disk",
+            id="a-restored-directory-walked-on-the-disk",
         ),
     ],
 )
@@ -5583,10 +6149,9 @@ def test_a_listed_read_that_loses_its_check_fails_the_guard(
     function: str,
     changes: list[tuple[str, str]],
 ) -> None:
-    """Each mutation the guard's review ran against a listed function (a check through the view,
-    or of what the run's downloads publish, dropped before a read outside the view, or a raw read
-    added beside it) fails the read guard at that function: a new callee is unlisted, and a check
-    dropped leaves the function's checks short of ``CHECKS``."""
+    """A listed function's view or download-model check dropped before a read, or a raw read
+    added beside it, fails the read guard there. A new call is unlisted; a missing check leaves
+    the function short of ``CHECKS``."""
     found = decide_path_scan.module_reads(
         read_contexts[module], _helper_mutated(module, function, changes)
     )
@@ -5696,7 +6261,7 @@ def test_a_fingerprint_read_taken_back_to_the_disk_fails_the_guard(
             "_checkout_problem",
             [("    cached_isexec = ", "    os.stat(checkout.link)\n    cached_isexec = ")],
             ["unlisted: os.stat(checkout.link)"],
-            id="A2-a-workspace-path-read-by-a-listed-callee",
+            id="a-workspace-path-read-by-a-listed-callee",
         ),
         pytest.param(
             "storage/cache.py",
@@ -5708,7 +6273,7 @@ def test_a_fingerprint_read_taken_back_to_the_disk_fails_the_guard(
                 )
             ],
             ["unlisted: os.stat(get_cache_path(cache_dir, key))"],
-            id="M2s-a-disk-only-presence-test-by-a-listed-callee",
+            id="a-disk-only-presence-test-by-a-listed-callee",
         ),
         pytest.param(
             "view_finder.py",
@@ -5718,7 +6283,7 @@ def test_a_fingerprint_read_taken_back_to_the_disk_fails_the_guard(
                 "asks ('self.foresee.published.file_bytes',), where CHECKS gives "
                 + "('self._restored', 'self.foresee.published.file_bytes')"
             ],
-            id="V1-the-disks-bytes-read-for-a-file-the-run-restores",
+            id="the-disks-bytes-read-for-a-file-the-run-restores",
         ),
         pytest.param(
             "fingerprint.py",
@@ -5731,7 +6296,7 @@ def test_a_fingerprint_read_taken_back_to_the_disk_fails_the_guard(
                 )
             ],
             ["unlisted: import_origin.of_module"],
-            id="V2b-a-module-located-on-the-disk-by-a-reader-given-as-a-value",
+            id="a-module-located-on-the-disk-by-a-reader-given-as-a-value",
         ),
         pytest.param(
             "decision_inputs.py",
@@ -5761,7 +6326,7 @@ def test_a_fingerprint_read_taken_back_to_the_disk_fails_the_guard(
                 f"{_NO_READ} of workspace_mod.DISK in _nearest_existing(checkout.target, "
                 + "workspace_mod.DISK)",
             ],
-            id="H1b-the-disk-given-for-another-path",
+            id="the-disk-given-for-another-path",
         ),
         pytest.param(
             "storage/cache.py",
@@ -5776,7 +6341,7 @@ def test_a_fingerprint_read_taken_back_to_the_disk_fails_the_guard(
             [
                 "unlisted: workspace_mod.DISK in _nearest_existing(checkout.link, workspace_mod.DISK)"
             ],
-            id="H1d-the-disk-given-to-another-call",
+            id="the-disk-given-to-another-call",
         ),
         pytest.param(
             "storage/ownership.py",
@@ -5792,7 +6357,7 @@ def test_a_fingerprint_read_taken_back_to_the_disk_fails_the_guard(
                 "unlisted: workspace.DISK in listing.read(None, output_hash, files_dir, "
                 + "view=workspace.DISK, published=published) #2"
             ],
-            id="H1e-the-same-disk-read-made-twice",
+            id="the-same-disk-read-made-twice",
         ),
         pytest.param(
             "engine/start.py",
@@ -5805,7 +6370,7 @@ def test_a_fingerprint_read_taken_back_to_the_disk_fails_the_guard(
                 )
             ],
             ["unlisted: return None #2"],
-            id="H1g-a-second-none-returned-for-a-foresight",
+            id="a-second-none-returned-for-a-foresight",
         ),
         pytest.param(
             "fingerprint.py",
@@ -5818,7 +6383,7 @@ def test_a_fingerprint_read_taken_back_to_the_disk_fails_the_guard(
                 )
             ],
             ["unlisted: view_finder.path_spec(name, path, stores, observe=observe)"],
-            id="H2b-none-given-through-a-loop-over-a-tuple",
+            id="none-given-through-a-loop-over-a-tuple",
         ),
         pytest.param(
             "fingerprint.py",
@@ -5830,7 +6395,7 @@ def test_a_fingerprint_read_taken_back_to_the_disk_fails_the_guard(
                 )
             ],
             ["unlisted: view_finder.path_spec(name, path, foresee and None, observe=observe)"],
-            id="H2c-none-given-through-an-and",
+            id="none-given-through-an-and",
         ),
         pytest.param(
             "status.py",
@@ -5846,7 +6411,7 @@ def test_a_fingerprint_read_taken_back_to_the_disk_fails_the_guard(
                 f"{_NO_READ} of workspace_mod.Foreseen.empty() in view = "
                 + "workspace_mod.Foreseen.empty()",
             ],
-            id="H7a-the-disk-in-a-branch-only-a-prediction-takes",
+            id="the-disk-in-a-branch-only-a-prediction-takes",
         ),
         pytest.param(
             "status.py",
@@ -5859,7 +6424,7 @@ def test_a_fingerprint_read_taken_back_to_the_disk_fails_the_guard(
                 )
             ],
             ["unlisted: os.stat(store.cache_dir)"],
-            id="H7b-a-read-in-a-branch-only-a-prediction-takes",
+            id="a-read-in-a-branch-only-a-prediction-takes",
         ),
         pytest.param(
             "engine/start.py",
@@ -5871,7 +6436,7 @@ def test_a_fingerprint_read_taken_back_to_the_disk_fails_the_guard(
                 )
             ],
             ["unlisted: os.stat(cache_dir)"],
-            id="H7c-a-read-in-a-lazy-setup-only-a-prediction-reaches",
+            id="a-read-in-a-lazy-setup-only-a-prediction-reaches",
         ),
         pytest.param(
             "restored_load.py",
@@ -5883,7 +6448,7 @@ def test_a_fingerprint_read_taken_back_to_the_disk_fails_the_guard(
                 )
             ],
             ["unlisted: hook(entry) #2"],
-            id="H8b-a-second-path-hook-call",
+            id="a-second-path-hook-call",
         ),
         pytest.param(
             "engine/worker_pool.py",
@@ -5899,7 +6464,7 @@ def test_a_fingerprint_read_taken_back_to_the_disk_fails_the_guard(
                 "unlisted: admission.refuse_hidden_dependencies(discovery.import_session_root(), "
                 + "loader_modules, executor_core.POOL_CHILDREN, foresee)"
             ],
-            id="H9a-a-foresight-parameter-rebound-in-its-function",
+            id="a-foresight-parameter-rebound-in-its-function",
         ),
         pytest.param(
             "fingerprint.py",
@@ -5910,8 +6475,8 @@ def test_a_fingerprint_read_taken_back_to_the_disk_fails_the_guard(
                     "    foresee = stores(file)\n    view = lock.view_of(foresee)\n",
                 )
             ],
-            ["unlisted: workspace.read_bytes(view, path, published)"],
-            id="H9b-a-foresight-parameter-rebound-to-another-value",
+            ["unlisted: workspace.read_bytes(view, file, published)"],
+            id="a-foresight-parameter-rebound-to-another-value",
         ),
         pytest.param(
             "cli/helpers.py",
@@ -5934,14 +6499,14 @@ def test_a_fingerprint_read_taken_back_to_the_disk_fails_the_guard(
             "RecordsBackend.read_bytes",
             [("projected = self._projection(path)", "projected = None")],
             ["asks ('self._asked',), where CHECKS gives ('self._asked', 'self._projection')"],
-            id="H3b-a-childs-bytes-read-on-the-disk-for-a-file-the-run-restores",
+            id="a-childs-bytes-read-on-the-disk-for-a-file-the-run-restores",
         ),
         pytest.param(
             "restored_records.py",
             "RecordsBackend.entry",
             [("projected = self._projection(path)", "projected = None")],
             ["asks (), where CHECKS gives ('self._projection',)"],
-            id="H3c-a-childs-entry-read-on-the-disk-for-a-path-the-run-changes",
+            id="a-childs-entry-read-on-the-disk-for-a-path-the-run-changes",
         ),
         pytest.param(
             "restored_load.py",
@@ -5953,8 +6518,8 @@ def test_a_fingerprint_read_taken_back_to_the_disk_fails_the_guard(
                     + "    if finder is None or is_zipimporter(finder):\n",
                 )
             ],
-            ["unlisted: finder.find_spec(name, target) #2"],
-            id="H4-an-entrys-finder-asked-before-the-overlay-models-its-lookup",
+            ["unlisted: finder.find_spec(name, target) #3"],
+            id="an-entrys-finder-asked-before-the-overlay-models-its-lookup",
         ),
         pytest.param(
             "restored_load.py",
@@ -5966,7 +6531,7 @@ def test_a_fingerprint_read_taken_back_to_the_disk_fails_the_guard(
                 )
             ],
             ["unlisted: finder._get_files()"],
-            id="H8-an-archives-directory-read-by-its-finder-not-through-the-backend",
+            id="an-archives-directory-read-by-its-finder-not-through-the-backend",
         ),
         pytest.param(
             "fingerprint.py",
@@ -5980,19 +6545,19 @@ def test_a_fingerprint_read_taken_back_to_the_disk_fails_the_guard(
                 )
             ],
             ["unlisted: hook(argument)"],
-            id="H12-an-entrys-finder-made-as-the-disk-stands-by-a-new-caller",
+            id="an-entrys-finder-made-as-the-disk-stands-by-a-new-caller",
         ),
         pytest.param(
             "executor/settle.py",
             "foresee_stage",
             [
                 (
-                    "StepWrites(None, foresight.published, foresight)",
-                    "StepWrites(None, foresight.published, None)",
+                    "StepWrites(run=None, published=foresight.published, foresight=foresight)",
+                    "StepWrites(run=None, published=foresight.published, foresight=None)",
                 )
             ],
-            ["unlisted: StepWrites(None, foresight.published, None)"],
-            id="H13a-a-predictions-step-given-no-foresight",
+            ["unlisted: StepWrites(run=None, published=foresight.published, foresight=None)"],
+            id="a-predictions-step-given-no-foresight",
         ),
         pytest.param(
             "status.py",
@@ -6004,7 +6569,7 @@ def test_a_fingerprint_read_taken_back_to_the_disk_fails_the_guard(
                 )
             ],
             ["unlisted: orphans_mod.RemovalWrites(self.store, foresight=None)"],
-            id="H13b-a-predictions-removal-given-no-foresight",
+            id="a-predictions-removal-given-no-foresight",
         ),
         pytest.param(
             "status.py",
@@ -6016,14 +6581,14 @@ def test_a_fingerprint_read_taken_back_to_the_disk_fails_the_guard(
                 )
             ],
             ["unlisted: orphans_mod.RemovalWrites(self.store, foresight=None)"],
-            id="H13c-a-predictions-removal-of-an-instance-given-no-foresight",
+            id="a-predictions-removal-of-an-instance-given-no-foresight",
         ),
         pytest.param(
             "fingerprint.py",
             "_answer",
             [("    answer = _ask(read, foresee, seen)\n", "    answer = _ask(read, None, seen)\n")],
             ["unlisted: _ask(read, None, seen)"],
-            id="N1-none-handed-by-a-prediction-to-a-function-that-passes-it-on",
+            id="none-handed-by-a-prediction-to-a-function-that-passes-it-on",
         ),
         pytest.param(
             "fingerprint.py",
@@ -6039,7 +6604,7 @@ def test_a_fingerprint_read_taken_back_to_the_disk_fails_the_guard(
                 "unlisted: _ask(read, foresee, observe), view_finder.kept_answers(foresee), "
                 + "_ask(read, foresee, seen)"
             ],
-            id="N2-none-passed-on-through-a-rebound-foresight-parameter",
+            id="none-passed-on-through-a-rebound-foresight-parameter",
         ),
     ],
 )
@@ -6091,14 +6656,14 @@ _SIDECARS = "    root_prefix = os.path.join(root, '')\n"
             "flock_refused",
             [("landing = view.resolve(path)", "landing = path")],
             True,
-            id="8a-a-flock-probe-of-a-path-the-view-did-not-resolve",
+            id="a-flock-probe-of-a-path-the-view-did-not-resolve",
         ),
         pytest.param(
             "storage/artifact_lock.py",
             "flock_refused",
             [("landing = view.resolve(path)", "landing = view.resolve(pathlib.Path(path))")],
             False,
-            id="8a-control-a-flock-probe-of-a-path-the-view-resolved",
+            id="control-a-flock-probe-of-a-path-the-view-resolved",
         ),
         pytest.param(
             "storage/artifact_lock.py",
@@ -6110,14 +6675,14 @@ _SIDECARS = "    root_prefix = os.path.join(root, '')\n"
                 )
             ],
             True,
-            id="8a-a-flock-probe-of-an-entry-the-view-did-not-find-standing",
+            id="a-flock-probe-of-an-entry-the-view-did-not-find-standing",
         ),
         pytest.param(
             "storage/artifact_lock.py",
             "flock_refused",
             [("view.standing(candidate)", "view.standing(directory / entry.name)")],
             False,
-            id="8a-control-a-flock-probe-of-an-entry-the-view-found-standing",
+            id="control-a-flock-probe-of-an-entry-the-view-found-standing",
         ),
         pytest.param(
             "status.py",
@@ -6129,7 +6694,7 @@ _SIDECARS = "    root_prefix = os.path.join(root, '')\n"
                 )
             ],
             True,
-            id="8b-a-waiting-mapped-stages-paths-read-in-empty-stores",
+            id="a-waiting-mapped-stages-paths-read-in-empty-stores",
         ),
         pytest.param(
             "status.py",
@@ -6141,7 +6706,7 @@ _SIDECARS = "    root_prefix = os.path.join(root, '')\n"
                 )
             ],
             False,
-            id="8b-control-a-waiting-mapped-stages-paths-read-in-the-walks-stores",
+            id="control-a-waiting-mapped-stages-paths-read-in-the-walks-stores",
         ),
         pytest.param(
             "status.py",
@@ -6153,7 +6718,7 @@ _SIDECARS = "    root_prefix = os.path.join(root, '')\n"
                 )
             ],
             True,
-            id="8b-an-expansion-planned-in-empty-stores",
+            id="an-expansion-planned-in-empty-stores",
         ),
         pytest.param(
             "status.py",
@@ -6166,7 +6731,7 @@ _SIDECARS = "    root_prefix = os.path.join(root, '')\n"
                 )
             ],
             True,
-            id="8b-the-walks-view-with-nothing-published",
+            id="the-walks-view-with-nothing-published",
         ),
         pytest.param(
             "status.py",
@@ -6179,33 +6744,34 @@ _SIDECARS = "    root_prefix = os.path.join(root, '')\n"
                 )
             ],
             False,
-            id="8b-control-the-walks-view-with-what-the-walk-publishes",
+            id="control-the-walks-view-with-what-the-walk-publishes",
         ),
         pytest.param(
             "executor/settle.py",
             "foresee_stage",
             [
                 (
-                    "StepWrites(None, foresight.published, foresight)",
-                    "StepWrites(None, foresight.published, Foresight(foresight.published, "
-                    + "foresight.restores._replace(workspace=workspace_mod.Foreseen.empty())))",
+                    "StepWrites(run=None, published=foresight.published, foresight=foresight)",
+                    "StepWrites(run=None, published=foresight.published, foresight=Foresight("
+                    + "foresight.published, foresight.restores._replace("
+                    + "workspace=workspace_mod.Foreseen.empty())))",
                 )
             ],
             True,
-            id="8b-a-predictions-settle-given-an-empty-view",
+            id="a-predictions-settle-given-an-empty-view",
         ),
         pytest.param(
             "executor/settle.py",
             "foresee_stage",
             [
                 (
-                    "StepWrites(None, foresight.published, foresight)",
-                    "StepWrites(None, foresight.published, "
-                    + "Foresight(foresight.published, foresight.restores))",
+                    "StepWrites(run=None, published=foresight.published, foresight=foresight)",
+                    "StepWrites(run=None, published=foresight.published, "
+                    + "foresight=Foresight(foresight.published, foresight.restores))",
                 )
             ],
             False,
-            id="8b-control-a-predictions-settle-given-the-walks-view",
+            id="control-a-predictions-settle-given-the-walks-view",
         ),
         pytest.param(
             "storage/stage_files.py",
@@ -6217,7 +6783,7 @@ _SIDECARS = "    root_prefix = os.path.join(root, '')\n"
                 )
             ],
             True,
-            id="8b-an-output-hashed-with-nothing-published",
+            id="an-output-hashed-with-nothing-published",
         ),
         pytest.param(
             "storage/stage_files.py",
@@ -6229,7 +6795,7 @@ _SIDECARS = "    root_prefix = os.path.join(root, '')\n"
                 )
             ],
             False,
-            id="8b-control-an-output-hashed-with-what-the-walk-publishes",
+            id="control-an-output-hashed-with-what-the-walk-publishes",
         ),
         pytest.param(
             "storage/store.py",
@@ -6241,7 +6807,7 @@ _SIDECARS = "    root_prefix = os.path.join(root, '')\n"
                 )
             ],
             True,
-            id="8b-an-artifact-hashed-with-nothing-published",
+            id="an-artifact-hashed-with-nothing-published",
         ),
         pytest.param(
             "decision_inputs.py",
@@ -6255,7 +6821,7 @@ _SIDECARS = "    root_prefix = os.path.join(root, '')\n"
                 )
             ],
             True,
-            id="8c-a-second-call-of-a-reader-its-callers-checks-cover",
+            id="a-second-call-of-a-reader-its-callers-checks-cover",
         ),
         pytest.param(
             "decision_inputs.py",
@@ -6267,7 +6833,7 @@ _SIDECARS = "    root_prefix = os.path.join(root, '')\n"
                 )
             ],
             False,
-            id="8c-control-another-call-in-the-same-place",
+            id="control-another-call-in-the-same-place",
         ),
         pytest.param(
             "decision_inputs.py",
@@ -6281,7 +6847,7 @@ _SIDECARS = "    root_prefix = os.path.join(root, '')\n"
                 )
             ],
             True,
-            id="8c-a-new-caller-of-a-reader-whose-callers-check-given-the-view",
+            id="a-new-caller-of-a-reader-whose-callers-check-given-the-view",
         ),
         pytest.param(
             "decision_inputs.py",
@@ -6293,49 +6859,49 @@ _SIDECARS = "    root_prefix = os.path.join(root, '')\n"
                 )
             ],
             False,
-            id="8c-control-a-new-call-of-no-reader",
+            id="control-a-new-call-of-no-reader",
         ),
         pytest.param(
             "storage/ownership.py",
             "_find_sidecars",
             [(_SIDECARS, _SIDECARS + "    list(filter(os.path.isfile, [output_path]))\n")],
             True,
-            id="8d-a-read-given-as-a-value",
+            id="a-read-given-as-a-value",
         ),
         pytest.param(
             "storage/ownership.py",
             "_find_sidecars",
             [(_SIDECARS, _SIDECARS + "    list(filter(None, [output_path]))\n")],
             False,
-            id="8d-control-another-value-given",
+            id="control-another-value-given",
         ),
         pytest.param(
             "storage/ownership.py",
             "_find_sidecars",
             [(_SIDECARS, _SIDECARS + "    sorted([output_path], key=os.path.getmtime)\n")],
             True,
-            id="8d-a-read-given-as-a-key",
+            id="a-read-given-as-a-key",
         ),
         pytest.param(
             "storage/ownership.py",
             "_find_sidecars",
             [(_SIDECARS, _SIDECARS + "    sorted([output_path], key=str)\n")],
             False,
-            id="8d-control-another-key-given",
+            id="control-another-key-given",
         ),
         pytest.param(
             "storage/ownership.py",
             "_find_sidecars",
             [(_SIDECARS, _SIDECARS + "    stat_of = os.lstat\n    stat_of(output_path)\n")],
             True,
-            id="8d-a-read-bound-to-a-new-name",
+            id="a-read-bound-to-a-new-name",
         ),
         pytest.param(
             "storage/ownership.py",
             "_find_sidecars",
             [(_SIDECARS, _SIDECARS + "    stat_of = len\n    stat_of(output_path)\n")],
             False,
-            id="8d-control-another-function-bound-to-that-name",
+            id="control-another-function-bound-to-that-name",
         ),
         pytest.param(
             "storage/ownership.py",
@@ -6347,7 +6913,7 @@ _SIDECARS = "    root_prefix = os.path.join(root, '')\n"
                 )
             ],
             True,
-            id="8d-a-read-imported-under-a-new-name",
+            id="a-read-imported-under-a-new-name",
         ),
         pytest.param(
             "storage/ownership.py",
@@ -6359,18 +6925,171 @@ _SIDECARS = "    root_prefix = os.path.join(root, '')\n"
                 )
             ],
             False,
-            id="8d-control-another-function-imported-under-that-name",
+            id="control-another-function-imported-under-that-name",
         ),
         pytest.param(
             "storage/ownership.py",
             "_find_sidecars",
             [(_SIDECARS, _SIDECARS + "    os.path.isfile(output_path)\n")],
             True,
-            id="8d-a-read-called",
+            id="a-read-called",
         ),
+        *[
+            pytest.param(
+                "storage/artifact_lock.py",
+                "exclusive_refused",
+                [change],
+                reported,
+                id=name,
+            )
+            for change, reported, name in (
+                (
+                    ("landing = view.resolve(path)", "landing = path"),
+                    True,
+                    "an-exclusive-probe-without-resolution",
+                ),
+                (
+                    ("view.standing(landing)", "True"),
+                    True,
+                    "an-exclusive-probe-without-a-standing-entry",
+                ),
+                (
+                    ("landing = view.resolve(path)", "landing = view.resolve(pathlib.Path(path))"),
+                    False,
+                    "an-exclusive-probes-resolved-path-control",
+                ),
+            )
+        ],
+        *[
+            pytest.param(module, function, [change], reported, id=name)
+            for module, function, change, reported, name in (
+                (
+                    "storage/lock.py",
+                    "ForeseenStores.copy",
+                    (
+                        "return ForeseenStores(self.published.copy(), self.view.copy())",
+                        "return ForeseenStores.empty(self.published.cache_dir)",
+                    ),
+                    True,
+                    "a-stores-copy-replaced-by-empty-stores",
+                ),
+                (
+                    "storage/lock.py",
+                    "ForeseenStores.copy",
+                    (
+                        "return ForeseenStores(self.published.copy(), self.view.copy())",
+                        "return ForeseenStores(self.published.copy(), self.view)",
+                    ),
+                    False,
+                    "a-stores-copy-retaining-the-walks-view-control",
+                ),
+                (
+                    "executor/settle.py",
+                    "Foresight.lock_stores",
+                    (
+                        "lock.ForeseenStores(self.published, self.workspace)",
+                        "lock.ForeseenStores(self.published, workspace_mod.Foreseen.empty())",
+                    ),
+                    True,
+                    "a-steps-lock-stores-made-with-an-empty-view",
+                ),
+                (
+                    "executor/settle.py",
+                    "Foresight.lock_stores",
+                    (
+                        "lock.ForeseenStores(self.published, self.workspace)",
+                        "lock.ForeseenStores(cache.Published(self.published.cache_dir), self.workspace)",
+                    ),
+                    True,
+                    "a-steps-lock-stores-made-with-a-fresh-cache-model",
+                ),
+                (
+                    "executor/settle.py",
+                    "Foresight.lock_stores",
+                    (
+                        "lock.ForeseenStores(self.published, self.workspace)",
+                        "lock.ForeseenStores(self.published, self.workspace.copy())",
+                    ),
+                    False,
+                    "a-steps-lock-stores-retaining-the-walks-state-control",
+                ),
+                (
+                    "status.py",
+                    "_Walk.expand",
+                    (
+                        "foresee=self.foresight.lock_stores().copy()",
+                        "foresee=lock.ForeseenStores(self.foresight.published, workspace_mod.Foreseen.with_bits(()))",
+                    ),
+                    True,
+                    "an-expansion-given-a-fresh-view-with-only-bits",
+                ),
+            )
+        ],
+        *[
+            pytest.param(
+                "storage/ownership.py",
+                "_find_sidecars",
+                [(_SIDECARS, _SIDECARS + "    " + call + "\n")],
+                reported,
+                id=name,
+            )
+            for call, reported, name in (
+                (
+                    "listing.read_bytes(None, {}, None, view=view)",
+                    True,
+                    "a-view-given-to-a-run-only-reader",
+                ),
+                (
+                    "track.discover_pvt_files(pathlib.Path(root), view=view, published=published)",
+                    True,
+                    "a-view-given-to-a-start-only-reader",
+                ),
+                (
+                    "resolution.walked_entries(output_path)",
+                    True,
+                    "a-disk-walk-outside-the-views-own-code",
+                ),
+                ("view.entries(output_path)", False, "a-listing-through-the-view-control"),
+                ("len(root)", False, "a-call-of-no-reader-control"),
+            )
+        ],
+        *[
+            pytest.param(
+                "restored_load.py",
+                "Overlay.entry_spec",
+                [change],
+                reported,
+                id=name,
+            )
+            for change, reported, name in (
+                (
+                    ("self.backend.digest(found.path) is None", "True"),
+                    True,
+                    "native-zipimport-without-the-backends-digest",
+                ),
+                (
+                    ("found.reached and (not found.touched) and ", "found.reached and "),
+                    True,
+                    "native-zipimport-without-the-touched-path-check",
+                ),
+                (
+                    ("found.reached and (not found.touched) and ", "(not found.touched) and "),
+                    True,
+                    "native-zipimport-without-the-reached-path-check",
+                ),
+                (
+                    (
+                        "self.backend.digest(found.path) is None",
+                        "None is self.backend.digest(found.path)",
+                    ),
+                    False,
+                    "native-zipimports-backend-check-control",
+                ),
+            )
+        ],
     ],
 )
-def test_a_mutation_of_finding_8_is_reported_and_its_control_is_not(
+def test_a_changed_read_is_reported_and_its_control_is_not(
     reads: dict[str, Reads],
     read_contexts: dict[str, ReadContext],
     view_classes: frozenset[tuple[str, str]],
@@ -6379,14 +7098,11 @@ def test_a_mutation_of_finding_8_is_reported_and_its_control_is_not(
     changes: list[tuple[str, str]],
     reported: bool,
 ) -> None:
-    """The probes of the guard's review, each a mutation of a function the guard holds, and a
-    control in the same place that keeps what the guard holds there: a probe of ``flock()`` whose
-    path the view did not resolve (``View.resolve``) or find standing (``View.standing``); an
-    empty walk state, or one with nothing published, given in place of the walk's (the stores of
-    a waiting mapped stage's paths or of an expansion, a step's view, a hash's ``published``); a
-    call that gives the view to a reader whose reason rests on its callers' checks, by a caller
-    or in a caller ``CHECKS`` does not pin so; and a read held as a value or under a new name.
-    Each probe fails the read guard at its function, and each control fails it nowhere."""
+    """Each mutation changes a read the guard holds; its control keeps that read. A flock probe's
+    path must be resolved and standing through the view. Fresh walk state cannot replace the
+    walk's own state; callers answer for a reader's place or view checks; native zipimport
+    requires the archive's resolution and backend digest; reads held as values still count.
+    Each mutation fails the guard at its function, and each control fails it nowhere."""
     found = decide_path_scan.module_reads(
         read_contexts[module], _helper_mutated(module, function, changes)
     )
@@ -6628,9 +7344,9 @@ answers for."""
         pytest.param("Writes", [], id="an-attribute-its-class-sets-itself"),
         pytest.param("Derived", [], id="an-attribute-a-base-sets"),
         pytest.param("Other", ["os.stat"], id="the-same-name-on-another-class"),
-        pytest.param("Record", ["os.stat"], id="H7-a-field-a-records-maker-fills"),
+        pytest.param("Record", ["os.stat"], id="a-field-a-records-maker-fills"),
         pytest.param("", ["os.stat"], id="a-receiver-of-no-class-the-scan-can-tell"),
-        pytest.param("Lazy", ["os.stat"], id="S1-an-attribute-its-class-sets-to-none-itself"),
+        pytest.param("Lazy", ["os.stat"], id="an-attribute-its-class-sets-to-none-itself"),
         pytest.param("Dropped", ["os.stat"], id="an-attribute-a-method-sets-to-none-again"),
         pytest.param("Steps", [], id="a-foresight-attribute-set-from-a-defaulted-parameter"),
     ],
@@ -6710,15 +7426,7 @@ _OVERLAY = (
     + "        return os.lstat(path)\n\n"
     + "".join(
         f"    def {method}(self, path):\n        return self.payload(path)\n\n"
-        for method in (
-            "link",
-            "searchable",
-            "listdir",
-            "digest",
-            "extension",
-            "path_stats",
-            "create_dynamic",
-        )
+        for method in sorted(_BACKEND_METHODS - {"entry", "read_bytes"})
     )
 )
 """The shared import overlay's zipimport test over its backend and its resolution of the
@@ -6737,28 +7445,28 @@ archive's path, and a child's backend over its records, which implements the ove
             ),
             ["found.path", "found.reached", "found.touched", "self.backend.payload"],
             ["found.reached"],
-            id="H3-zipimport-asked-of-an-archive-a-restore-writes",
+            id="zipimport-asked-of-an-archive-a-restore-writes",
         ),
         pytest.param(
             "Overlay.entry_spec",
             ("found.reached and not found.touched and ", "found.reached and "),
             ["found.path", "found.reached", "found.touched", "self.backend.payload"],
             ["found.path", "found.reached", "self.backend.payload"],
-            id="H3t-zipimport-asked-of-an-archive-reached-through-a-path-the-run-changes",
+            id="zipimport-asked-of-an-archive-reached-through-a-path-the-run-changes",
         ),
         pytest.param(
             "RecordsBackend.read_bytes",
             ("payload = self.payload(path)", "payload = None"),
             ["self.payload"],
             [],
-            id="H3b-a-childs-bytes-read-for-a-file-the-run-restores",
+            id="a-childs-bytes-read-for-a-file-the-run-restores",
         ),
         pytest.param(
             "RecordsBackend.entry",
             ("projected = self._projection(path)", "projected = None"),
             ["self._projection"],
             [],
-            id="H3c-a-childs-entry-read-for-a-path-the-run-changes",
+            id="a-childs-entry-read-for-a-path-the-run-changes",
         ),
     ],
 )
@@ -6793,31 +7501,13 @@ _BACKENDS = (
     "class Full:\n"
     + "".join(
         f"    def {method}(self, path):\n        return path\n\n"
-        for method in (
-            "entry",
-            "link",
-            "searchable",
-            "listdir",
-            "digest",
-            "read_bytes",
-            "path_stats",
-            "create_dynamic",
-        )
+        for method in sorted(_BACKEND_METHODS - {"extension"})
     )
     + "    def extension(self, path):\n        return path\n\n\n"
     + "class Partial:\n"
     + "".join(
         f"    def {method}(self, path):\n        return path\n\n"
-        for method in (
-            "entry",
-            "link",
-            "searchable",
-            "listdir",
-            "digest",
-            "read_bytes",
-            "path_stats",
-            "create_dynamic",
-        )
+        for method in sorted(_BACKEND_METHODS - {"extension"})
     )
     + "\n"
 )

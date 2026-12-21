@@ -523,14 +523,10 @@ def _read_cached(
     *,
     notice: bool,
     recorded_by: str = LOCK_OR_PVT_RECORDS,
-    published: cache.Published,
 ) -> _CachedListing | None:
     """The cache's listing object at ``record``'s hash (``cache.resolve_cache_object_path``), its
-    bytes read as ``published`` models the cache (``cache.Published.object_read``) and checked
-    against ``record`` (``_check_cached``), or None with no cache or no such object. Where neither
-    the configured nor the legacy cache holds it, what the run's downloads put there
-    (``published``, ``_downloaded_bytes``) is that object, as the run reads it once the download
-    put it there (``_downloaded``).
+    bytes read through the disk view and checked against ``record`` (``_check_cached``), or None
+    with no cache or no such object.
     The lookup's ``OSError`` (a prefix directory this user cannot search) is raised as it is.
     An object that cannot be read raises ``ListingUnavailableError`` from the ``OSError``,
     naming the object and the operating system's reason (``_unreadable_reason``). An object
@@ -540,12 +536,9 @@ def _read_cached(
         return None
     cached = cache.resolve_cache_object_path(cache_dir, record["hash"], notice=notice)
     if cached is None:
-        downloaded = _downloaded_bytes(published, record["hash"])
-        if downloaded is None:
-            return None
-        return _downloaded(cache_dir, record, downloaded, recorded_by=recorded_by)
+        return None
     try:
-        data = published.object_read(cached)
+        data = workspace.read_bytes(workspace.DISK, cached, None)
     except FileNotFoundError:
         # Removed since it was found
         return None
@@ -588,12 +581,11 @@ def _resolve(
     and the lock. Only when the cache lacks that object too is the committed file refused.
 
     ``published`` is what the run's downloads put into the cache before this read
-    (``cache.Published``; None, the run's own read, models the cache as it stands). Where the
-    cache lacks the object, what a row's read downloaded at its hash stands in for it
-    (``_read_cached``): a committed file that is missing or passed over gives way to it, with the
-    same warning, as it gives way to that cache object in the run. Committed bytes that hash to
-    ``record`` are compared with that object too, as the run compares them with the object its
-    download left in the cache.
+    (``cache.Published``; None reads the cache as it stands). Where the cache lacks the object,
+    a committed file that is missing or passed over gives way to the earlier row's download
+    (``_downloaded_bytes``), with the same warning as for a cache object. Valid committed bytes
+    are compared with the cache's existing object only. Reading a download solely for that
+    comparison could find a difference only from a hash collision, so it needs no remote read.
 
     ``dangling_target`` is the target the view's readlink gave for a symlink at ``source`` whose
     target does not exist, or does not once the run's writes before the read ran
@@ -611,8 +603,6 @@ def _resolve(
     do not hash to ``record`` names ``recorded_by``, who records the directory.
     """
     notice = on_stale is not OnStale.QUIET
-    # The run's own read, which no download precedes, models the cache as it stands
-    model = cache.Published(cache_dir) if published is None else published
     if found is not None:
         assert source is not None, "committed bytes come from a named file"
         try:
@@ -620,9 +610,7 @@ def _resolve(
         except exceptions.CorruptListingError as e:
             problem = e
         else:
-            cached = _read_cached(
-                cache_dir, record, notice=notice, recorded_by=recorded_by, published=model
-            )
+            cached = _read_cached(cache_dir, record, notice=notice, recorded_by=recorded_by)
             _read_clean(source)
             if cached is None:
                 return checked, source
@@ -636,9 +624,11 @@ def _resolve(
         _read_clean(source)
     if problem is not None and on_stale is OnStale.REFUSE:
         raise problem
-    cached = _read_cached(
-        cache_dir, record, notice=notice, recorded_by=recorded_by, published=model
-    )
+    cached = _read_cached(cache_dir, record, notice=notice, recorded_by=recorded_by)
+    if cached is None and cache_dir is not None and published is not None:
+        downloaded = _downloaded_bytes(published, record["hash"])
+        if downloaded is not None:
+            cached = _downloaded(cache_dir, record, downloaded, recorded_by=recorded_by)
     if cached is not None:
         if problem is not None:
             if notice:
@@ -926,8 +916,7 @@ def store_object(cache_dir: pathlib.Path, directory_hash: str, data: bytes) -> N
     ``ListingCollisionError``, each naming the object, so each prints its own remedy. Those
     checks come before the staging (``held_object``).
     """
-    published = cache.Published(cache_dir)
-    if held_object(cache_dir, directory_hash, data, published):
+    if held_object(cache_dir, directory_hash, data):
         return
     cache_path = cache.get_cache_path(cache_dir, directory_hash)
     with cache.staged_cache_file(cache_path) as staged:
@@ -935,15 +924,13 @@ def store_object(cache_dir: pathlib.Path, directory_hash: str, data: bytes) -> N
         os.chmod(staged, 0o444)
         if cache.publish_cache_object(staged, cache_path):
             return
-    _ = _holds(cache_path, directory_hash, data, published)
+    _ = _holds(cache_path, directory_hash, data)
 
 
-def held_object(
-    cache_dir: pathlib.Path, directory_hash: str, data: bytes, published: cache.Published
-) -> bool:
+def held_object(cache_dir: pathlib.Path, directory_hash: str, data: bytes) -> bool:
     """Whether the configured cache holds ``data`` as the object at ``directory_hash`` already, so
-    ``store_object`` stages nothing: its checks before the staging, which only read, each object
-    read as ``published`` models the cache (``_holds``). Bytes that do not hash to
+    ``store_object`` stages nothing: its checks before staging read each object through the
+    disk view (``_holds``). Bytes that do not hash to
     ``directory_hash`` raise ``ValueError``; the configured cache's object, and, where the
     configured cache holds none, the legacy cache's, raise what ``_holds`` raises."""
     cache_path = cache.get_cache_path(cache_dir, directory_hash)
@@ -952,24 +939,22 @@ def held_object(
         raise ValueError(
             f"Listing bytes hash to {actual}, not to directory hash {directory_hash}; not cached"
         )
-    if _holds(cache_path, directory_hash, data, published):
+    if _holds(cache_path, directory_hash, data):
         return True
     legacy_path = cache.resolve_cache_object_path(cache_dir, directory_hash)
     if legacy_path is not None and legacy_path != cache_path:
-        _ = _holds(legacy_path, directory_hash, data, published)
+        _ = _holds(legacy_path, directory_hash, data)
     return False
 
 
-def _holds(
-    existing_path: pathlib.Path, directory_hash: str, data: bytes, published: cache.Published
-) -> bool:
-    """Whether the object at ``existing_path``, read as ``published`` models the cache
-    (``cache.Published.object_read``), holds ``data``, the bytes of the listing at
+def _holds(existing_path: pathlib.Path, directory_hash: str, data: bytes) -> bool:
+    """Whether the object at ``existing_path``, read through the disk view, holds ``data``,
+    the bytes of the listing at
     ``directory_hash``: False where there is none. One whose bytes hash to another value raises
     ``CachedListingHashError``, and one of other bytes at the same hash ``ListingCollisionError``,
     each naming the object."""
     try:
-        existing = published.object_read(existing_path)
+        existing = workspace.read_bytes(workspace.DISK, existing_path, None)
     except FileNotFoundError:
         return False
     if existing == data:

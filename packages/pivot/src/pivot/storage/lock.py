@@ -1447,7 +1447,7 @@ def _foresee_store(
     raised, and the published object, which joins ``foresee.published`` and, inside
     ``recording_stores``, its record. What only the write tells (a full disk, an I/O error, an
     object another process publishes meanwhile) is the run's alone."""
-    if listing.held_object(cache_dir, directory_hash, data, foresee.published):
+    if listing.held_object(cache_dir, directory_hash, data):
         return
     problem = cache.staging_problem(cache.get_cache_path(cache_dir, directory_hash), foresee.view)
     if problem is not None:
@@ -1729,7 +1729,7 @@ class StageLock:
         problem = state_dir_mod.made_dirs_problem(directory, view)
         if problem is not None:
             return problem
-        if state_dir_mod.is_dir(view, directory) and not view.writable(directory):
+        if state_dir_mod.is_dir_lenient(view, directory) and not view.writable(directory):
             return state_dir_mod.os_error(errno.EACCES, self.path)
         return None
 
@@ -2024,10 +2024,10 @@ def may_hold_restart_proofs(lock_data: LockData | None, outs: Iterable[ArtifactR
 
 
 def _listed_file(view: state_dir_mod.View, path: pathlib.Path, kind: int) -> bool:
-    """``state_dir.is_file`` of ``path``, an entry a listing gives with the file type ``kind``
+    """``state_dir.is_file_lenient`` of ``path``, an entry a listing gives with file type ``kind``
     (``View.entries``, ``View.walk``): only a symlink costs a ``stat``."""
     if kind == stat.S_IFLNK:
-        return state_dir_mod.is_file(view, path)
+        return state_dir_mod.is_file_lenient(view, path)
     return kind == stat.S_IFREG and not view.removed(path)
 
 
@@ -2054,7 +2054,7 @@ def restart_proofs(
         return []
     candidates = [stage_lock.restart_proof_path]
     candidates.extend(stage_lock.output_listing_path(ref.identity) for ref in refs)
-    return [path for path in candidates if state_dir_mod.is_file(view, path)]
+    return [path for path in candidates if state_dir_mod.is_file_lenient(view, path)]
 
 
 def restarted_reason(stage_lock: StageLock, proofs: list[pathlib.Path]) -> str:
@@ -2169,7 +2169,7 @@ def instance_files(
     for stages_dir in stages_dirs:
         for parent, names in bases.items():
             directory = stages_dir / parent if parent else stages_dir
-            if not state_dir_mod.is_dir(view, directory):
+            if not state_dir_mod.is_dir_lenient(view, directory):
                 continue
             try:
                 entries = view.entries(directory)

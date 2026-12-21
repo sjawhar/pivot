@@ -4,11 +4,14 @@ import concurrent.futures
 import errno
 import fcntl
 import functools
+import importlib.machinery
+import importlib.util
 import logging
 import mmap
 import multiprocessing
 import os
 import pathlib
+import py_compile
 import queue
 import re
 import shutil
@@ -24,6 +27,7 @@ import xxhash
 from pivot import exceptions, project
 from pivot.storage import (
     cache,
+    dir_entries,
     listing,
     mounts,
     ownership,
@@ -721,6 +725,201 @@ def test_restore_directory_from_cache(tmp_path: pathlib.Path) -> None:
 
     assert restored is True
     assert (test_dir / "file.txt").exists()
+
+
+# === A restore of a module source removes its bytecode ===
+
+
+def _helper_cached_source(tmp_path: pathlib.Path, text: str, mtime: float) -> FileHash:
+    """Save ``text`` to the cache at tmp_path/cache, its object's mtime set to ``mtime``."""
+    staged = tmp_path / "staging" / "source.py"
+    staged.parent.mkdir(exist_ok=True)
+    staged.write_text(text)
+    record = cache.save_to_cache(staged, tmp_path / "cache", checkout_mode=cache.CheckoutMode.COPY)
+    assert "nfiles" not in record
+    os.utime(cache.get_cache_path(tmp_path / "cache", record["hash"]), (mtime, mtime))
+    removal.clear_path(staged.parent)
+    return record
+
+
+def _helper_bytecode(source: pathlib.Path) -> list[pathlib.Path]:
+    """Where an import caches the bytecode of ``source``, at each optimization level."""
+    return [
+        pathlib.Path(importlib.util.cache_from_source(os.fspath(source), optimization=level))
+        for level in ("", 1, 2)
+    ]
+
+
+def _helper_loaded_value(source: pathlib.Path) -> object:
+    """``VALUE`` of the module ``source`` as an import loads it, its cached bytecode included."""
+    loader = importlib.machinery.SourceFileLoader("restored_module", os.fspath(source))
+    spec = importlib.util.spec_from_loader("restored_module", loader)
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return cast("object", module.VALUE)
+
+
+@pytest.mark.parametrize(
+    "mode", [cache.CheckoutMode.COPY, cache.CheckoutMode.HARDLINK, cache.CheckoutMode.SYMLINK]
+)
+def test_a_restored_module_source_loads_its_own_code_not_the_bytecode_before_it(
+    tmp_path: pathlib.Path, mode: cache.CheckoutMode
+) -> None:
+    """out/mod.py is restored holding ``VALUE = 1`` and compiled, then restored holding
+    ``VALUE = 2``. Both objects have one size and one mtime, which each checkout leaves on
+    mod.py, so the first's bytecode header matches the second: the second restore removes that
+    bytecode, and an import of mod.py runs ``VALUE = 2``."""
+    cache_dir = tmp_path / "cache"
+    first = _helper_cached_source(tmp_path, "VALUE = 1\n", 1_700_000_000)
+    second = _helper_cached_source(tmp_path, "VALUE = 2\n", 1_700_000_000)
+    module = tmp_path / "out" / "mod.py"
+    cache.restore_from_cache(module, first, cache_dir, checkout_mode=mode)
+    py_compile.compile(
+        os.fspath(module),
+        cfile=os.fspath(_helper_bytecode(module)[0]),
+        doraise=True,
+        invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP,
+    )
+    assert _helper_loaded_value(module) == 1
+
+    cache.restore_from_cache(module, second, cache_dir, checkout_mode=mode)
+
+    assert _helper_loaded_value(module) == 2
+
+
+def test_a_restore_removes_a_sources_bytecode_at_each_optimization_and_nothing_else(
+    tmp_path: pathlib.Path,
+) -> None:
+    """out/__pycache__ holds bytecode of mod.py at each optimization level, of other.py, and of
+    the name data.txt. Restoring mod.py removes its three; restoring data.txt, no module source,
+    removes nothing; other.py's stays."""
+    cache_dir = tmp_path / "cache"
+    record = _helper_cached_source(tmp_path, "VALUE = 1\n", 1_700_000_000)
+    out = tmp_path / "out"
+    held = [
+        *_helper_bytecode(out / "mod.py"),
+        *_helper_bytecode(out / "other.py"),
+        *_helper_bytecode(out / "data.txt"),
+    ]
+    for path in held:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"bytecode")
+
+    for name in ("mod.py", "data.txt"):
+        cache.restore_from_cache(out / name, record, cache_dir)
+
+    assert [path.exists() for path in held] == [False] * 3 + [True] * 6
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes a directory whatever its mode")
+def test_a_restore_whose_bytecode_cannot_be_removed_fails_with_the_source_restored(
+    tmp_path: pathlib.Path,
+) -> None:
+    """out/__pycache__, which this user cannot search, may hold mod.py's bytecode: the restore of
+    mod.py writes it, then fails on the ``lstat`` of that bytecode, naming it."""
+    cache_dir = tmp_path / "cache"
+    record = _helper_cached_source(tmp_path, "VALUE = 1\n", 1_700_000_000)
+    module = tmp_path / "out" / "mod.py"
+    (module.parent / "__pycache__").mkdir(parents=True)
+    (module.parent / "__pycache__").chmod(0)
+
+    with pytest.raises(PermissionError) as raised:
+        cache.restore_from_cache(module, record, cache_dir)
+
+    assert (raised.value.errno, raised.value.filename) == (
+        errno.EACCES,
+        os.fspath(_helper_bytecode(module)[0]),
+    )
+    assert module.read_text() == "VALUE = 1\n"
+
+
+def test_a_directory_restore_removes_its_sources_bytecode_only_outside_it(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With a bytecode prefix (``sys.pycache_prefix``), the bytecode of the directory's member
+    pkg/mod.py lies outside it: a restore of the directory removes it. Without one it lies in
+    pkg/__pycache__, which the restore writes as the listing holds it: the bytecode the
+    listing names stays."""
+    source = tmp_path / "pkg"
+    (source / "__pycache__").mkdir(parents=True)
+    (source / "mod.py").write_text("VALUE = 1\n")
+    listed = _helper_bytecode(source / "mod.py")[0]
+    listed.write_bytes(b"listed bytecode")
+    cache_dir = tmp_path / "cache"
+    record = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
+    cache.remove_output(source)
+    cache.restore_from_cache(source, record, cache_dir)
+    assert listed.read_bytes() == b"listed bytecode"
+    monkeypatch.setattr(sys, "pycache_prefix", os.fspath(tmp_path / "prefix"))
+    outside = _helper_bytecode(source / "mod.py")
+    for path in outside:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"stale bytecode")
+    cache.remove_output(source)
+
+    cache.restore_from_cache(source, record, cache_dir)
+
+    assert [path.exists() for path in outside] == [False] * 3
+    assert listed.read_bytes() == b"listed bytecode"
+
+
+def _helper_bytecode_reads(view: state_dir.View, module: pathlib.Path) -> tuple[bool, bool, int]:
+    """Through ``view``: whether ``module`` stands, whether its bytecode does, and the
+    permission bits of the directory holding that bytecode."""
+    compiled = _helper_bytecode(module)[0]
+    return (
+        view.lexists(module),
+        view.lexists(compiled),
+        stat.S_IMODE(view.stat(compiled.parent).st_mode),
+    )
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes a directory whatever its mode")
+@pytest.mark.parametrize(
+    "bytecode_mode", [0o755, 0o555, 0o000], ids=["writable", "read-only", "unsearchable"]
+)
+@pytest.mark.parametrize(
+    "mode", [cache.CheckoutMode.COPY, cache.CheckoutMode.HARDLINK, cache.CheckoutMode.SYMLINK]
+)
+def test_a_prediction_foresees_a_restores_removal_of_its_sources_bytecode(
+    tmp_path: pathlib.Path, bytecode_mode: int, mode: cache.CheckoutMode
+) -> None:
+    """out/__pycache__ holds mod.py's bytecode, with ``bytecode_mode``: the removal deletes it;
+    makes the directory writable, then deletes it; or fails, as the restore of mod.py does
+    after writing mod.py. The prediction of that restore (``restore_problem``) meets what the
+    restore meets, and through its view mod.py, its bytecode and that directory then read as
+    the disk does."""
+    cache_dir = tmp_path / "cache"
+    record = _helper_cached_source(tmp_path, "VALUE = 1\n", 1_700_000_000)
+    module = tmp_path / "out" / "mod.py"
+    compiled = _helper_bytecode(module)[0]
+    compiled.parent.mkdir(parents=True)
+    compiled.write_bytes(b"stale bytecode")
+    compiled.parent.chmod(bytecode_mode)
+    view = workspace.Foreseen.empty()
+
+    foreseen = cache.restore_problem(
+        module,
+        record,
+        cache_dir,
+        cache.ForeseenRestores({}, view, tmp_path / ".pivot"),
+        published=cache.Published(cache_dir),
+        checkout_modes=[mode],
+    )
+    if isinstance(foreseen, restore_record.Restored):
+        view.restore(module, foreseen)
+        foreseen = None
+    predicted = _helper_bytecode_reads(view, module)
+    try:
+        cache.restore_from_cache(module, record, cache_dir, checkout_modes=[mode])
+    except OSError as error:
+        met = error
+    else:
+        met = None
+
+    assert _helper_words(foreseen) == _helper_words(met)
+    assert predicted == _helper_bytecode_reads(workspace.DISK, module)
 
 
 def _helper_restore_again(
@@ -5329,6 +5528,92 @@ def test_walk_artifact_members_stack_allowed_directory_keeps_members(
         assert len(dirs) == depth
 
 
+def _helper_kind_read_by_lstat(entry: os.DirEntry[str]) -> int:
+    """The entry kind on a filesystem with no listing type, whose type read needs ``lstat``."""
+    kind = stat.S_IFMT(os.lstat(entry.path).st_mode)
+    return kind if kind in (stat.S_IFDIR, stat.S_IFLNK, stat.S_IFREG) else 0
+
+
+def _helper_kind_read_by_lstat_lenient(entry: os.DirEntry[str]) -> int:
+    try:
+        return _helper_kind_read_by_lstat(entry)
+    except OSError:
+        return 0
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root searches a directory whatever its mode")
+@pytest.mark.parametrize("foreseen", [False, True], ids=["run", "prediction"])
+def test_a_hash_walk_raises_the_error_of_an_entry_type_it_cannot_read(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, foreseen: bool
+) -> None:
+    """The listing gives no entry's type, so the walk reads each one: in d, which this user can
+    list but not search, that read of x.txt fails. The hash of d raises that read's ``EACCES``,
+    naming x.txt, in the run and through a prediction's view, rather than hash d without x.txt.
+    In e, a FIFO beside f.txt stays out of e's hash."""
+    monkeypatch.setattr(dir_entries, "entry_kind_strict", _helper_kind_read_by_lstat)
+    monkeypatch.setattr(dir_entries, "entry_kind", _helper_kind_read_by_lstat_lenient)
+    view = workspace.Foreseen.empty() if foreseen else workspace.DISK
+    locked = tmp_path / "d"
+    locked.mkdir()
+    (locked / "x.txt").write_text("x")
+    locked.chmod(0o444)
+    special = tmp_path / "e"
+    special.mkdir()
+    (special / "f.txt").write_text("f")
+    os.mkfifo(special / "pipe")
+
+    with pytest.raises(PermissionError) as raised:
+        cache.hash_directory(locked, view=view, published=None)
+    hashed = cache.hash_directory(special, view=view, published=None)
+
+    assert (raised.value.errno, raised.value.filename) == (
+        errno.EACCES,
+        os.fspath(locked / "x.txt"),
+    )
+    assert [entry["relpath"] for entry in hashed["listing"]["files"]] == ["f.txt"]
+
+
+@pytest.mark.parametrize("number", [errno.EACCES, errno.EIO], ids=["permission", "io-error"])
+def test_a_hash_raises_a_links_type_error_after_its_bytes_were_read(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, number: int
+) -> None:
+    """A cache-object link hashes successfully but its subsequent type read fails. That
+    failure must not disappear merely because the listing had classified the link earlier."""
+    cache_dir = tmp_path / "cache" / "files"
+    source = tmp_path / "source"
+    source.write_bytes(b"content")
+    record = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
+    directory = tmp_path / "data"
+    directory.mkdir()
+    link = directory / "member"
+    link.symlink_to(cache.get_cache_path(cache_dir, record["hash"]))
+    real_hash, real_lstat = cache._hash_contents, os.lstat
+    read = False
+
+    def hashing(path: pathlib.Path, size: int, view: state_dir.View) -> str:
+        nonlocal read
+        result = real_hash(path, size, view)
+        read = True
+        return result
+
+    def lstat(path: str | os.PathLike[str], *, dir_fd: int | None = None) -> os.stat_result:
+        if read and os.fspath(path) == os.fspath(link):
+            raise OSError(number, os.strerror(number), os.fspath(path))
+        return real_lstat(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(cache, "_hash_contents", hashing)
+    monkeypatch.setattr(os, "lstat", lstat)
+
+    with pytest.raises(OSError) as raised:
+        cache.hash_directory(directory, view=workspace.DISK, cache_dir=cache_dir, published=None)
+
+    assert (type(raised.value), raised.value.errno, raised.value.filename) == (
+        type(OSError(number, "")),
+        number,
+        os.fspath(link),
+    )
+
+
 # =============================================================================
 # What staging an object in the cache meets, foreseen
 # =============================================================================
@@ -5445,6 +5730,32 @@ def test_staging_problem_is_the_error_staging_the_object_meets(
         None if error is None else (error.errno, str(error.filename)) for error in (foreseen, met)
     ] == [None if met is None else (met.errno, str(met.filename))] * 2
     assert (met is None) == (fault in _STAGING_PASSES), met
+
+
+@pytest.mark.parametrize("effect", ["removed", "restored", "untouched"])
+def test_a_sweep_probe_opens_only_the_resolved_inode_the_view_leaves_on_disk(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, effect: str
+) -> None:
+    lock = tmp_path / "lock"
+    lock.write_text("")
+    link = tmp_path / "link"
+    link.symlink_to(lock)
+    view = workspace.Foreseen.empty()
+    if effect == "removed":
+        view.remove([lock])
+    elif effect == "restored":
+        view.restore(lock, restore_record.Restored(FileHash(hash="0" * 16, isexec=False), None))
+    opened = list[pathlib.Path]()
+    real_open = os.open
+
+    def open_lock(path: pathlib.Path, flags: int) -> int:
+        opened.append(path)
+        return real_open(path, flags)
+
+    monkeypatch.setattr(os, "open", open_lock)
+
+    assert cache._sweep_lock_free(link, view) is True
+    assert opened == ([lock] if effect == "untouched" else [])
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root writes in a directory whatever its mode")
@@ -5647,9 +5958,7 @@ def test_restore_problem_foresees_a_symlink_to_nothing_on_the_way_as_the_restore
     link.parent.mkdir(parents=True, exist_ok=True)
     link.symlink_to(tmp_path / "nowhere")
 
-    foreseen = cache.restore_preflight_problem(
-        path, stored, cache_dir, None, published=cache.Published(cache_dir)
-    )
+    foreseen = cache.restore_preflight_problem(path, stored, cache_dir, None)
     met = _helper_met(lambda: cache.restore_from_cache(path, stored, cache_dir))
 
     assert (
@@ -5992,7 +6301,6 @@ def test_restore_replaces_a_symlink_output_into_a_read_only_cache_as_foreseen(
         stored,
         cache_dir,
         foreseen,
-        published=cache.Published(cache_dir),
         checkout_modes=modes,
     )
     predicted = cache.restore_problem(

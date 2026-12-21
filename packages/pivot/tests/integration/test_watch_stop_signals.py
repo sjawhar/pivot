@@ -537,6 +537,7 @@ if "repro" in sys.orig_argv and "--watch" in sys.orig_argv:
 # CPython reports the discarded exception after the callback returns.
 _CALLBACK_STOP_GATE = """\
 import collections
+import faulthandler
 import logging
 import os
 import pathlib
@@ -552,12 +553,18 @@ stop_handlers = dict()
 
 raised_exception = None
 deferred_exception = None
+# The worker's own fault file (worker-faults-<pid>.txt in the gate), which the failure message of
+# `_helper_assert_callback_stage_stopped` shows: a crash, or a main thread that a stop leaves
+# stuck past 5 s, writes every thread's stack there.
+worker_faults = None
 
 def _helper_observe_stop(signum: int, frame: object) -> None:
     global stop_delivered, raised_exception, deferred_exception
     if not stop_delivered:
         stop_delivered = True
         (gate / "stop-delivered").write_text(signal.Signals(signum).name)
+        if worker_faults is not None:
+            faulthandler.dump_traceback_later(5, file=worker_faults)
     try:
         stop_handlers[signum](signum, frame)
     except BaseException as exc:
@@ -599,9 +606,12 @@ def _helper_hold_callback() -> None:
             if signal.getsignal(signum) is _helper_observe_stop:
                 signal.signal(signum, handler)
         (gate / "callback-complete").write_text("complete")
+        faulthandler.cancel_dump_traceback_later()
 
 
 if "loky.backend.popen_loky_posix" in sys.orig_argv:
+    worker_faults = (gate / f"worker-faults-{{os.getpid()}}.txt").open("w")
+    faulthandler.enable(file=worker_faults)
 {callback_hook}
 """
 
@@ -1606,6 +1616,16 @@ def _helper_logs(tmp_path: pathlib.Path) -> str:
     )
 
 
+def _helper_gate_files(gate: pathlib.Path) -> str:
+    """Each file the stage, its worker and the stop gate left in ``gate``, with its text's tail:
+    among them the worker's fault file (``_CALLBACK_STOP_GATE``) and its discarded-stop reports."""
+    return "\n".join(
+        f"{path.name}:\n{path.read_text(errors='replace')[-3000:]}"
+        for path in sorted(gate.iterdir())
+        if path.is_file()
+    )
+
+
 def _helper_wait_until(
     proc: subprocess.Popen[bytes], tmp_path: pathlib.Path, what: str, done: Callable[[], bool]
 ) -> None:
@@ -1880,7 +1900,7 @@ def _helper_assert_callback_stage_stopped(
     child_pid: int,
 ) -> None:
     """Assert bounded callback completion, process cleanup and rejection of cancelled output."""
-    logs = _helper_logs(tmp_path)
+    logs = f"{_helper_logs(tmp_path)}\ngate:\n{_helper_gate_files(gate)}"
     assert (gate / "stop-delivered").exists(), (
         f"no real stop reached the held {callback_kind}\n{logs}"
     )

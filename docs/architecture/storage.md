@@ -160,7 +160,9 @@ docstring says its order of forms and questions.
 (`workspace.Write`; a stage's share is `workspace.Effects.writes`) in the run's order, and a
 later walk replays a stage's writes where they landed (`Foreseen.apply`). Its restores are a
 record of their own, `storage/restore_record.py` (`restore_record.Restores`), with the restored
-entries (`restore_record.Restored`) and the listing rule.
+entries (`restore_record.Restored`) and the listing rule. `storage/view_permissions.py` keeps
+disk permission reads separate: the owner write bits earlier chmods set, their status and
+access answers, and read-only mount checks.
 
 - A read whose resolution meets nothing the record holds makes the run's own call on the disk
   (`os.stat`, `os.lstat`, `os.access`, `os.path.realpath`) for the path as given. Any other read
@@ -183,16 +185,20 @@ entries (`restore_record.Restored`) and the listing rule.
   0o755), with the time it keeps; its size comes from its record (`Restored.size`, or its
   listing entry), a symlink's is the length of the path it holds.
 - One query lists a directory as the run's writes leave it, `View.entries`: its names in sorted
-  name order, each with its type, from a restore's listing with the later restores inside it, less
+  name order by default, or disk order with new writes appended when `sort=False`, each with its
+  type, from a restore's listing with the later restores inside it, less
   each entry a later removal deletes, or from the disk less the entries the writes remove, with
   those the restores inside it write; a directory a later restore below a removal, or below a
   restore whose listing lacks it, makes again on its way counts. The removal model, the ownership
   walk (`View.walk`), the lock listing and a child's records take their listings from it, and the
-  run's removal walk lists in the same order (`dir_entries.scandir_entries`).
+  run's removal walk lists in the same order (`dir_entries.scandir_entries`). Artifact hashes
+  use the strict type-read form (`View.entries_strict`): an unreadable entry must fail the hash,
+  not disappear from it; other walks retain their deliberate leniency.
   `restore_record.written_listing` applies the writes inside a directory (`View.writes_inside`),
-  in their order, to its listing before them (a restore's or the disk walk's) for the hash of a
-  directory (`cache.hash_directory`, whose walk reads no entry a write replaces) and for a
-  directory a restore makes on the way to its entry (`Foreseen.restored`).
+  the shallower first, to its listing before them (a restore's or the disk walk's) for the hash
+  of a directory (`cache.hash_directory`, whose walk reads no entry a write replaces).
+  A directory made on the way to a restored entry starts empty, then receives those writes
+  once when its reader lists or hashes it.
 - A time set (`Foreseen.set_times`, `os.utime`) lands on the inode the path resolves to, so it
   holds for each name of that inode, a hard link a later restore makes included, and for a copy
   a later restore makes of it; on an entry only the record holds, until a later removal or

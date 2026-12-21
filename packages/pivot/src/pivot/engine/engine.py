@@ -46,6 +46,7 @@ from pivot.config import io as config_io
 from pivot.engine import agent_rpc
 from pivot.engine import graph as engine_graph
 from pivot.engine import scheduler as engine_scheduler
+from pivot.engine import snapshot as engine_snapshot
 from pivot.engine import start as start_mod
 from pivot.engine import watch as engine_watch
 from pivot.engine import worker_pool as worker_pool_mod
@@ -4414,7 +4415,7 @@ class Engine:
         returns (see ``wait_for_fingerprints``), so the startup run's skip check reuses the
         cached values.
 
-        The snapshot is ``start.snapshot_errors``, stage by stage: a stage that fails to
+        The snapshot is ``engine.snapshot.snapshot_errors``, stage by stage: a stage that fails to
         fingerprint, or a ``params.yaml`` that fails a check a run makes before any stage starts,
         makes the pipeline invalid, as a ``pipeline.py`` syntax error does on reload: the errors
         are logged and no run starts until an edit reloads a valid pipeline. A value a stage's
@@ -4429,11 +4430,11 @@ class Engine:
         with fingerprint.fingerprint_pass():
             for stage_name in pipeline.list_stages():
                 error = await anyio.to_thread.run_sync(
-                    start_mod.snapshot_error, pipeline, stage_name, self._fingerprinting
+                    engine_snapshot.snapshot_error, pipeline, stage_name, self._fingerprinting
                 )
                 if error is not None:
                     errors.append(display.text_of(error))
-        params = start_mod.params_error(pipeline, foresee=None)
+        params = engine_snapshot.params_error(pipeline, foresee=None)
         if params is not None:
             errors.append(display.text_of(params))
         if errors:
@@ -4956,7 +4957,7 @@ class Engine:
         # The new pipeline is no other thread's yet, so no lock is held around its fingerprints
         errors.extend(
             display.text_of(error)
-            for error in start_mod.snapshot_errors(new_pipeline, None, foresee=None)
+            for error in engine_snapshot.snapshot_errors(new_pipeline, None, foresee=None)
         )
         return new_pipeline, errors, file_stages
 

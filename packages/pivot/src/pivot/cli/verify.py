@@ -367,7 +367,7 @@ def _get_stage_misplaced_directory_outputs(stage_name: str, view: state_dir_mod.
         if out.tag is not types.ArtifactTag.DIRECTORY:
             continue
         path = workspace_store.resolve_display_path(out)
-        if state_dir_mod.exists(view, path) and not state_dir_mod.is_dir(view, path):
+        if state_dir_mod.exists(view, path) and not state_dir_mod.is_dir_lenient(view, path):
             misplaced.append(project.to_relative_path(path))
     return misplaced
 

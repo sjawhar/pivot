@@ -1065,7 +1065,7 @@ def _regular_file_bytes(filename: str, view: state_dir_mod.View) -> bytes:
     Raises:
         OSError: The file cannot be opened or read, or it is not a regular file.
     """
-    with open(view.open_regular(pathlib.Path(filename)), "rb") as source:
+    with open(view.open_regular(filename), "rb") as source:
         return source.read()
 
 
@@ -1472,11 +1472,11 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
     `pkgutil.extend_path` reading the directories and `.pkg` files as they leave them. Any other
     file that code reads itself, outside the import system (an `__init__` that opens a data
     file), a prediction's interpreter reads as the disk stands before the run: an accepted
-    exception (`docs/concepts/caching.md`, "The skip decision"). The confirming interpreter's
-    executed-parent answer decides; a spec-list lookup in this process cannot override it. A
-    worker's startup imports still win over every later path lookup. The filesystem facts the
-    shared overlay actually consults during parent lookups and the confirming imports are
-    recorded as fingerprint evidence (`fingerprint.record_import_answer`) and kept with each
+    exception (`docs/concepts/caching.md`, "The skip decision"). A confirmed executed-parent
+    answer decides; when a loader note leaves it unmodelled, this process's spec-list lookup
+    places the module instead. A worker's startup imports still win over every later path lookup.
+    The filesystem facts the shared overlay consults during parent lookups and confirming imports
+    are recorded as fingerprint evidence (`fingerprint.record_import_answer`) and kept with each
     confirmation, so a cached fingerprint is made again once a write changes a consulted entry
     or byte read, including the empty-overlay disk case. The files that interpreter's own code
     reads are not recorded, so neither a kept confirmation nor a cached fingerprint whose check
@@ -1511,6 +1511,7 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
             to_confirm, view_finder.overlay_records(foresee, scratch), foresee
         )
     problems = list[str]()
+    unmodelled = False
     for name, held in suspects.items():
         unconfirmed = ""
         if failure is not None:
@@ -1518,9 +1519,6 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
         else:
             worker, _at_start = confirmed[name]
             if worker is not None and worker[0] == "unmodelled":
-                # That interpreter, the run's as a prediction's, ran a module whose loader reads
-                # what Pivot cannot measure: this process's own lookup places the module, as
-                # where no interpreter confirms.
                 unconfirmed = f" (Pivot could not confirm this: {worker[1]})"
                 worker = worker_origin(name)
             elif worker is not None and worker[0] == "unknown":
@@ -1531,6 +1529,7 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
             f"module '{name}' is {import_origin.describe(held)} in this process, but a worker "
             + f"would import {import_origin.describe(worker)}{unconfirmed}"
         )
+        unmodelled |= bool(unconfirmed)
     if not problems:
         return
     checked = (
@@ -1538,9 +1537,16 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
         if failure is None
         else f"Pivot could not start an interpreter to confirm this ({failure})"
     )
+    loader_fix = (
+        "load the module each note above names through one of Python's own file loaders, "
+        + "instead of the loader named in that note, so Pivot can confirm the worker's import; or "
+        if unmodelled
+        else ""
+    )
     fingerprint.refuse(
         "; ".join(problems)
         + f". The stage would run code its fingerprint does not describe ({checked}). Fix: "
+        + loader_fix
         + "rename one of the two modules; or, when this program imported its own module of that "
         + "name before it ran Pivot, run Pivot in a new process (the `pivot` command)."
     )

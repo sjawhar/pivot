@@ -625,6 +625,35 @@ def test_a_flock_probe_never_opens_a_fallback_file_the_view_replaces(
 
 
 @pytest.mark.parametrize(
+    ("effect", "flocked"), [("removed", False), ("restored", False), ("untouched", True)]
+)
+def test_an_exclusive_probe_opens_only_a_file_the_view_leaves_to_the_disk(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, effect: str, flocked: bool
+) -> None:
+    """A regular file stands at ``path`` on the disk. Where the run's writes before the probe
+    remove it or restore another entry there, the inode the run's open would reach is not this
+    one, so the exclusive probe (``exclusive_refused``) locks nothing and observes no refusal;
+    where they leave it untouched, it tries the run's exclusive lock on it."""
+    path = tmp_path / "lock"
+    path.write_text("")
+    view = workspace.Foreseen.empty()
+    if effect == "removed":
+        view.remove([path])
+    elif effect == "restored":
+        view.restore(
+            path, restore_record.Restored(types.FileHash(hash="0" * 16, isexec=False), None)
+        )
+    calls = list[tuple[int, int]]()
+    monkeypatch.setattr(
+        fcntl, "flock", functools.partial(_helper_recorded_flock, fcntl.flock, calls)
+    )
+
+    refused = _flock_mod.exclusive_refused(path, view)
+
+    assert (refused, bool(calls)) == (None, flocked)
+
+
+@pytest.mark.parametrize(
     ("number", "refused"),
     [
         pytest.param(errno.ENOLCK, errno.ENOLCK, id="ENOLCK"),

@@ -437,6 +437,43 @@ def _helper_plain_unlink(path: pathlib.Path) -> None:
 
 
 @_ROOT_SEARCHES
+def test_a_removal_that_fails_deep_closes_every_directory_it_opened(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """top/a/b/c holds d, which this user cannot read, so the walk fails opening it with four
+    directories open. Closing the first of them fails too: each is closed all the same, and the
+    removal raises the walk's own ``EACCES``, naming d."""
+    top = tmp_path / "top"
+    locked = top / "a" / "b" / "c" / "d"
+    locked.mkdir(parents=True)
+    locked.chmod(0)
+    real_open, real_close = os.open, os.close
+    opened = list[int]()
+    closed = list[int]()
+
+    def recording_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        fd = real_open(path, flags, *args, **kwargs)
+        if flags == os.O_RDONLY | os.O_NONBLOCK:
+            opened.append(fd)
+        return fd
+
+    def failing_first_close(fd: int) -> None:
+        real_close(fd)
+        closed.append(fd)
+        if len(closed) == 1:
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    monkeypatch.setattr(os, "open", recording_open)
+    monkeypatch.setattr(os, "close", failing_first_close)
+    with pytest.raises(PermissionError) as raised:
+        removal.clear_path(top)
+    monkeypatch.undo()
+
+    assert (raised.value.errno, raised.value.filename) == (errno.EACCES, os.fspath(locked))
+    assert (len(opened), sorted(closed)) == (4, sorted(opened))
+
+
+@_ROOT_SEARCHES
 @pytest.mark.parametrize(
     ("foresee", "remove"),
     [

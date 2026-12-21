@@ -321,7 +321,7 @@ def _load_pvt(
         data = workspace.read_bytes(view, pvt_path, published)
     except (FileNotFoundError, PermissionError):
         return None
-    return _parsed_pvt(_read_yaml(io.TextIOWrapper(io.BytesIO(data))), pvt_path)
+    return _parsed_pvt(_read_yaml(io.TextIOWrapper(io.BytesIO(data))), pvt_path, view)
 
 
 def _read_yaml(stream: TextIO) -> tuple[object] | str | None:
@@ -337,15 +337,16 @@ def _read_yaml(stream: TextIO) -> tuple[object] | str | None:
 
 
 def _parsed_pvt(
-    loaded: tuple[object] | str | None, pvt_path: pathlib.Path
+    loaded: tuple[object] | str | None, pvt_path: pathlib.Path, view: state_dir_mod.View
 ) -> tuple[PvtData, listing.DirListing | None] | str | None:
     """``_load_pvt``'s answer for the .pvt at ``pvt_path`` whose YAML read gave ``loaded``
-    (``_read_yaml``)."""
+    (``_read_yaml``), the listing file beside it, which picks the notice an older pivot's .pvt
+    gets, read through ``view``."""
     if not isinstance(loaded, tuple):
         return loaded
     parsed = parse_pvt(loaded[0])
     if isinstance(parsed, tuple) and parsed[1] is not None:
-        if listing.tracked_listing_path(pvt_path).exists():
+        if state_dir_mod.exists(view, listing.tracked_listing_path(pvt_path)):
             _warn_stale_listing(pvt_path)
         else:
             _warn_old_format(pvt_path)
@@ -361,10 +362,13 @@ def read_pvt_file(pvt_path: pathlib.Path) -> PvtData | None:
     return parsed[0] if isinstance(parsed, tuple) else None
 
 
-def read_pvt_bytes(data: bytes, pvt_path: pathlib.Path) -> PvtData | None:
+def read_pvt_bytes(
+    data: bytes, pvt_path: pathlib.Path, *, view: state_dir_mod.View
+) -> PvtData | None:
     """``read_pvt_file`` of the .pvt at ``pvt_path`` once it holds ``data``: decoded as ``open``
-    decodes that file (the locale's encoding, universal newlines), then read and checked alike."""
-    parsed = _parsed_pvt(_read_yaml(io.TextIOWrapper(io.BytesIO(data))), pvt_path)
+    decodes that file (the locale's encoding, universal newlines), then read and checked alike,
+    the listing file beside it read through ``view``."""
+    parsed = _parsed_pvt(_read_yaml(io.TextIOWrapper(io.BytesIO(data))), pvt_path, view)
     return parsed[0] if isinstance(parsed, tuple) else None
 
 
@@ -656,14 +660,15 @@ def _times_trusted(dir_stat: os.stat_result, settled_before: int) -> bool:
 
 def _list_directory(path: str) -> tuple[list[str], list[str], bool] | None:
     """List a directory the way ``os.walk(followlinks=False)`` descends it, through the disk's
-    own listing in its own order (``dir_entries.scandir_listed``, which every view's listing
-    takes).
+    unsorted listing (``dir_entries.scandir_listed``).
 
     Returns its real subdirectories (not symlinks) and every name ending in ``.pvt``, both in
-    listing order, and whether each entry's type is known to be a directory, a symlink or a
-    regular file. The listing gives the same 0 for an entry of any other type and for one whose
-    type cannot be read (not a subdirectory, as in ``os.walk``), so a directory holding either
-    is never recorded. None when it cannot be listed (``os.walk`` skips it).
+    listing order, and whether every entry's type could be read. The listing gives the same 0
+    for an entry of another type than a directory, a symlink or a regular file and for one whose
+    type cannot be read (not a subdirectory, as in ``os.walk``); only such an entry costs an
+    ``lstat`` (``_special_entry``), which tells the two apart, so a directory holding a FIFO, a
+    socket or a device is recorded and one holding an entry of unreadable type is not. None when
+    it cannot be listed (``os.walk`` skips it).
     """
     try:
         entries = dir_entries.scandir_listed(path)
@@ -671,7 +676,20 @@ def _list_directory(path: str) -> tuple[list[str], list[str], bool] | None:
         return None
     subdirs = [name for name, kind in entries if kind == stat.S_IFDIR]
     pvt_names = [name for name, _ in entries if name.endswith(".pvt")]
-    return subdirs, pvt_names, all(kind != 0 for _, kind in entries)
+    typed = all(kind != 0 or _special_entry(os.path.join(path, name)) for name, kind in entries)
+    return subdirs, pvt_names, typed
+
+
+def _special_entry(path: str) -> bool:
+    """Whether the entry at ``path``, to which the listing gives no type of its three, is one of
+    another type as its ``lstat`` on the disk reads it (a FIFO, a socket, a device), not one whose
+    type cannot be read: an ``lstat`` that fails, or that now reads one of those three types,
+    says the listing's answer cannot be kept."""
+    try:
+        mode = workspace.DISK.lstat(path).st_mode
+    except OSError:
+        return False
+    return not (stat.S_ISDIR(mode) or stat.S_ISLNK(mode) or stat.S_ISREG(mode))
 
 
 def _pack_listing(stamp: bytes, subdirs: list[str], pvt_names: list[str]) -> bytes:
@@ -702,7 +720,7 @@ def _walk(
     directory is listed unless ``memo`` holds a listing under its current stamp, its filesystem is
     on the allowlist (``mounts``, read once per walk), and ``_times_trusted`` accepts its times.
     With ``record``, the second result holds the listing of every such directory whose entries'
-    types could all be read.
+    types could all be read, a FIFO's, a socket's and a device's included (``_list_directory``).
     """
     allowed_devices = dict[int, bool]()
     real_root = workspace.DISK.realpath(root)
@@ -786,7 +804,7 @@ def _read_pvt_files(
 ) -> dict[str, PvtData]:
     result = dict[str, PvtData]()
     for pvt_path in candidates:
-        if data_path_for(pvt_path, view=view) == pvt_path or not state_dir_mod.is_file(
+        if data_path_for(pvt_path, view=view) == pvt_path or not state_dir_mod.is_file_strict(
             view, pvt_path
         ):
             continue
@@ -1115,7 +1133,11 @@ def discover_pvt_files(
     feeds writes there (see ``restore_target``). ``skip`` receives None for unreadable files.
     Those left out are warned about, each once while its file is unchanged (``_warn_skipped``),
     and optionally collected in ``unreadable``; the command's ownership checks or
-    ``refuse_unreadable_pvt_files`` decide whether they block its operation.
+    ``refuse_unreadable_pvt_files`` decide whether they block its operation. A candidate whose
+    ``stat`` fails for another reason than "no such file", such as a sidecar symlink into a
+    directory this user cannot search, raises that error (``state_dir.is_file_strict``, as
+    ``Path.is_file`` on Python 3.13 raises it), so no command leaves its tracked file out without
+    a word.
     """
     if view.within(root) is workspace.DISK:
         mount_table = mounts.read_mounts()

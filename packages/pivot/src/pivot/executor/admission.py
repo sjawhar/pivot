@@ -83,12 +83,11 @@ class _ChildCandidate(NamedTuple):
 
 
 class _ProbeContext(NamedTuple):
-    """The replay inputs and candidate classifications shared by child probes, and what a
-    prediction's probes read the workspace through once the run's earlier writes ran
-    (`view_finder.overlay_records`, `restored_load.Overlay`); none for the run's probes. A file
-    the code a probe runs reads itself, outside the import system and its file loaders, a
-    prediction's probe reads as the disk stands before the run: an accepted exception
-    (`docs/concepts/caching.md`, "The skip decision")."""
+    """Replay inputs and candidate classifications for child probes.
+
+    A prediction supplies records of the run's earlier writes; the run supplies no changes.
+    Both use `restored_load.Overlay`. Reads outside import-system loaders remain reads of the
+    standing disk, an accepted difference described in `docs/concepts/caching.md`."""
 
     main: Mapping[str, str]
     worker_path: list[str]
@@ -114,12 +113,12 @@ def refuse_hidden_dependencies(
     (`view_finder.overlay_records`), as the run's read the disk once those writes ran, except a
     file the code they run reads itself, outside the import system, which they read as the disk
     stands before the run: an accepted exception (`docs/concepts/caching.md`, "The skip
-    decision"). A module a probe's import locates through a loader that reads its file elsewhere
-    than through Python's own file loaders (its class's `get_data` or `path_stats`, or a load
-    its own `get_code` makes with no read through theirs) reads the disk as it stands, which no
-    prediction's probe can make read the run's earlier writes: it ends the probe, the run's as
-    a prediction's, and every suspect is refused with the module and its loader named
-    (`restored_load.Overlay.unmodelled`)."""
+    decision"). Loaders in Python's `FileFinder` tables are checked by
+    `restored_load.Overlay`: class overrides of `get_data` or `path_stats` are noted at lookup,
+    even when they call `super()`; an own `get_code` is judged by whether its load reads the
+    module's own file through the patched `get_data`. Python's `LazyLoader` is checked through
+    its inner loader. A note ends the probe and refuses every suspect, with the module and
+    loader named, even if user code catches the first refusal."""
     view = lock.view_of(foresee)
     if getattr(multiprocessing.process.current_process(), "_inheriting", False):
         raise RuntimeError(
@@ -214,7 +213,7 @@ def refuse_hidden_dependencies(
     if not refused:
         return
     failure = (
-        "Pivot could not start an interpreter to confirm which of them a child process imports "
+        "Pivot could not confirm which of them a child process imports "
         + f"({reason}), so it refuses each one. "
         if reason is not None
         else ""
@@ -321,12 +320,15 @@ def _child_candidates(folder: pathlib.Path, view: state_dir_mod.View) -> list[_C
         module = inspect.getmodulename(name)
         # An entry that cannot be read, such as a symlink loop, is neither a file nor a folder,
         # as for os.path.isfile and os.path.isdir; it hides no sibling.
-        if module and "." not in module and state_dir_mod.is_file(view, entry):
+        if module and "." not in module and state_dir_mod.is_file_lenient(view, entry):
             candidates.append(_ChildCandidate(folder, entry, module, False))
         elif (
             "." not in name
-            and state_dir_mod.is_dir(view, entry)
-            and any(state_dir_mod.is_file(view, entry / f"__init__{suffix}") for suffix in suffixes)
+            and state_dir_mod.is_dir_lenient(view, entry)
+            and any(
+                state_dir_mod.is_file_lenient(view, entry / f"__init__{suffix}")
+                for suffix in suffixes
+            )
         ):
             candidates.append(_ChildCandidate(folder, entry, name, True))
     return candidates
@@ -507,13 +509,11 @@ for _ in range(10):
 ) = sections
 
 def refuse_unmodelled(why):
-    # A module whose loader reads its file elsewhere than through Python's own file loaders,
-    # which the overlay cannot serve: the parent refuses every suspect with this reason, the last
-    # line of stderr, as for an attribution failure; at once where the loader's class shows it,
-    # else as that module's load ends, whatever it gave.
+    # Stop before an unmeasurable loader runs; the held note is also checked after imports
+    # because user code can catch SystemExit.
     raise SystemExit(why)
 
-# A prediction's records of the run's earlier writes, which this child cannot see on the disk.
+# The run supplies no changes; predictions supply records of its earlier writes.
 overlay = restored_load.Overlay(
     restored_records.RecordsBackend.read(fields, path_walk),
     path_walk,
@@ -1002,8 +1002,7 @@ if "candidate" in candidate_kinds:
     monitoring.use_tool_id(tool, "pivot admission probe")
     for code in load_starts.values():
         add_local(code)
-# Installed over no records too, so the run's probe notes each module a prediction's probe notes
-# (`restored_load.Overlay.unmodelled`): the note reads only the loader's class.
+# Both run and prediction check FileFinder loader classes and watch custom get_code loads.
 overlay.install(path_finder, tool, entry_started if tool is not None else None)
 
 def entry_lookup(name, entry):
@@ -1104,6 +1103,8 @@ if tool is not None:
 overlay.close()
 if tool is not None:
     monitoring.free_tool_id(tool)
+if overlay.unmodelled:
+    raise SystemExit(overlay.unmodelled[0][1])
 if attribution_failures:
     # The parent refuses every suspect, with this reason, the last line of stderr.
     raise SystemExit(attribution_failures[0])

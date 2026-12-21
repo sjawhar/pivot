@@ -348,7 +348,6 @@ def test_a_cleanup_s_chmod_stays_for_a_later_restore_after_its_own_restore_is_re
             record,
             cache_dir,
             foreseen,
-            published=cache.Published(cache_dir),
             checkout_modes=modes,
         )
         if preflight is not None:
@@ -583,7 +582,6 @@ def test_restore_reads_the_write_permission_the_kernel_grants_not_the_mode_bits(
             record,
             cache_dir,
             foreseen,
-            published=cache.Published(cache_dir),
             checkout_modes=modes,
         )
         problem = cache.restore_problem(
@@ -717,9 +715,7 @@ def _helper_stage_restore(
     ``store.WorkspaceStore.restore_from_cache`` makes it: its checks before the call
     (``cache.restore_preflight_problem``), whose error it raises, then ``cache.restore_from_cache``
     itself."""
-    problem = cache.restore_preflight_problem(
-        path, record, cache_dir, None, published=cache.Published(cache_dir), checkout_modes=modes
-    )
+    problem = cache.restore_preflight_problem(path, record, cache_dir, None, checkout_modes=modes)
     if problem is not None:
         return _helper_said(problem)
     return _helper_ran(
@@ -752,7 +748,6 @@ def _helper_stage_prediction(
         record,
         cache_dir,
         foreseen,
-        published=cache.Published(cache_dir),
         checkout_modes=modes,
         stale_cleanup=stale_cleanup,
     )

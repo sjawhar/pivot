@@ -1369,7 +1369,6 @@ def _helper_foreseen_restore(
         record,
         cache_dir,
         foreseen,
-        published=cache.Published(cache_dir),
         checkout_modes=modes,
         stale_cleanup=stale_cleanup,
     )

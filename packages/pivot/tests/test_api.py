@@ -32,6 +32,7 @@ from pivot import (
     loaders,
     project,
     registry,
+    source_compilation,
     stage_def,
 )
 from pivot import exceptions as pivot_exceptions
@@ -487,7 +488,9 @@ def _key_a_stage_records(
 ) -> str:
     """The value of ``dist:apifixlib`` a stage that reaches the module records, by Pivot's own
     computation for a stage (``installed_distributions.distribution_keys``)."""
-    found = installed_distributions.distribution_keys(reached, [str(site)], pivot_dirs)
+    found = installed_distributions.distribution_keys(
+        reached, [str(site)], pivot_dirs, foresee=None
+    )
     assert found.refusals == [], found
     return found.keys["dist:apifixlib"]
 
@@ -504,15 +507,17 @@ def test_the_install_that_is_pivots_own_gives_no_key_as_a_stage_records_none(
     own = (str((site / "apifixlib").resolve()),)
     other = (str(installed_dists.pivot_package_dir()),)
 
-    as_own = installed_distributions.distribution_keys(reached, [str(site)], own)
+    as_own = installed_distributions.distribution_keys(reached, [str(site)], own, foresee=None)
     installed_distributions.reset()
-    as_other = installed_distributions.distribution_keys(reached, [str(site)], other)
+    as_other = installed_distributions.distribution_keys(reached, [str(site)], other, foresee=None)
 
     assert as_own.refusals == [] and "dist:apifixlib" not in as_own.keys, as_own
-    assert installed_distributions.install_key_values("apifixlib", [str(site)], own) == [None]
-    assert installed_distributions.install_key_values("apifixlib", [str(site)], other) == [
-        as_other.keys["dist:apifixlib"]
-    ]
+    assert installed_distributions.install_key_values(
+        "apifixlib", [str(site)], own, foresee=None
+    ) == [None]
+    assert installed_distributions.install_key_values(
+        "apifixlib", [str(site)], other, foresee=None
+    ) == [as_other.keys["dist:apifixlib"]]
 
 
 _PIVOT_PACKAGE = pathlib.Path(__file__).resolve().parents[1]
@@ -1258,6 +1263,50 @@ def test_a_source_edited_between_load_and_the_first_call_is_refused(
         with pytest.raises(pivot_exceptions.PipelineConfigError) as refused:
             _decisions(pipeline)
         _assert_reload_refusal(str(refused.value), changed)
+
+
+def _helper_remembered(root: pathlib.Path, spelling: str) -> tuple[compose.Pipeline, str]:
+    """The pipeline of ``root``, to whose sources a caller adds ``pipeline.py``'s identity
+    (``Pipeline.remember_source_files``) under its name followed by ``spelling``, with the digest
+    of its bytes now; and that name."""
+    pipeline = _load_decision_pipeline(root)
+    assert isinstance(pipeline, compose.Pipeline)
+    source = root / "pipeline.py"
+    named = str(source) + spelling
+    pipeline.remember_source_files(
+        frozenset({(named, source_compilation.digest_of(source.read_bytes()))})
+    )
+    return pipeline, named
+
+
+def test_a_source_remembered_by_a_name_that_spells_a_directory_is_refused(
+    projects: helpers.SharedProjects, tmp_path: pathlib.Path
+) -> None:
+    """A caller names `pipeline.py` with a trailing slash among its pipeline's sources: that is a
+    directory's name, which a read cannot open as the file (`ENOTDIR`), so the source check after
+    the decisions finds that source unreadable and refuses them, naming it as remembered, until
+    the pipeline is loaded again."""
+    root, _home = _decision_project(projects, tmp_path)
+    with api.project_scope(root):
+        pipeline, named = _helper_remembered(root, "/")
+        with pytest.raises(pivot_exceptions.PipelineConfigError) as refused:
+            _decisions(pipeline)
+
+    assert f"older load of {named}." in str(refused.value), refused.value
+    _assert_reload_refusal(str(refused.value), root / "pipeline.py")
+
+
+def test_a_source_remembered_by_its_file_name_and_current_digest_is_decided(
+    projects: helpers.SharedProjects, tmp_path: pathlib.Path
+) -> None:
+    """The control of the row above: `pipeline.py` remembered by its own name, with the digest of
+    its bytes now, matches the disk, and the decisions come back."""
+    root, _home = _decision_project(projects, tmp_path)
+    with api.project_scope(root):
+        pipeline, _named = _helper_remembered(root, "")
+        decided = [row["stage"] for row in _decisions(pipeline)]
+
+    assert sorted(decided) == ["test/read", "test/value"]
 
 
 _VALUE_STAGE = "from pivot import stage\n\n@stage\ndef value() -> str:\n    return 'old'\n"

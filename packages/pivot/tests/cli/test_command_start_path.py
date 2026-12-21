@@ -47,8 +47,8 @@ from conftest import isolated_pivot_dir
 from pivot import cli, compose, exceptions, project, state_dir
 from pivot.cli import _run_common, repro, run
 from pivot.cli import helpers as cli_helpers
-from pivot.engine import agent_rpc, engine, start
-from pivot.storage import mounts
+from pivot.engine import agent_rpc, engine, snapshot, start
+from pivot.storage import lock, mounts
 from tests import buckets, helpers, owner_access
 from tests.cli import test_skip_decision_agreement as agreement
 from tests.cli import tui_stub_runner
@@ -185,8 +185,8 @@ class _ReachedStart(BaseException):  # noqa: N818 - a signal that ends the trace
 
 
 _PLAN = start.plan.__code__
-_SNAPSHOT = start.snapshot_error.__code__
-_PARAMS_CHECK = start.params_error.__code__
+_SNAPSHOT = snapshot.snapshot_error.__code__
+_PARAMS_CHECK = snapshot.params_error.__code__
 _SNAPSHOT_CHECKS = (_SNAPSHOT, _PARAMS_CHECK)
 # What the run passes that a prediction cannot: its writes, its replay callback and its engine's
 # fingerprint lock
@@ -215,7 +215,11 @@ _COMMAND_LAYERS = frozenset(code for command in (repro.repro, run.run) for code 
 # each stage it runs in a worker thread, outside its own frames, and its check of params.yaml (it
 # refuses nothing: an error leaves the session logging and waiting for a reload, and each
 # prediction takes the same snapshot as `start.plan`'s first step, which `_snapshots` checks);
-# and the run's own output, whose failure is a failed write
+# and the run's own output, whose failure is a failed write; and the choice of the view a read
+# goes through (`lock.view_of`), which the start's steps call by name but which refuses nothing:
+# a module's first classification in this process (`fingerprint.is_user_code`, which each
+# discovery asks of every loaded module) reads the disk through it, so whether a command calls it
+# before its start depends on what the commands before it in this process imported
 _EXEMPT = frozenset(
     {
         _run_common.planned_run.__code__,
@@ -224,6 +228,7 @@ _EXEMPT = frozenset(
         inspect.unwrap(engine.Engine._fingerprint_watched_stages).__code__,
         _SNAPSHOT,
         cli_helpers.emit_jsonl.__code__,
+        lock.view_of.__code__,
     }
 )
 # Each (caller, callee) whose calls are exempt where that caller makes them: the serve session's
@@ -674,8 +679,8 @@ def _agree(ran: _Trace, predicted: _Trace) -> None:
 
 def _snapshot_check(code: types.CodeType, frame: types.FrameType) -> str:
     """What the call of ``code`` at ``frame``, one of ``_SNAPSHOT_CHECKS``, checks as a watch or
-    serve session's snapshot does: a stage's fingerprint (``start.snapshot_error``), by the
-    stage's name, or ``params.yaml`` (``start.params_error``)."""
+    serve session's snapshot does: a stage's fingerprint (``snapshot.snapshot_error``), by the
+    stage's name, or ``params.yaml`` (``snapshot.params_error``)."""
     return str(frame.f_locals["stage_name"]) if code is _SNAPSHOT else "params.yaml"
 
 
@@ -1039,16 +1044,20 @@ def test_each_prediction_takes_its_runs_steps_to_the_start(
     state directory a serve session makes for that socket (`state_dir.ensure_state_dir`, where
     `repro._run_serve_mode` calls it), which it writes after the state-directory check that
     every surface makes first; a watch or serve session's startup snapshot
-    (`engine.Engine._fingerprint_watched_stages`, with `start.snapshot_error`, which it runs for
-    each stage in a worker thread, and `start.params_error`), which refuses nothing: an error
-    leaves the session logging and waiting for a reload. A prediction takes that snapshot as
+    (`engine.Engine._fingerprint_watched_stages`, with `snapshot.snapshot_error`, which it runs
+    for each stage in a worker thread, and `snapshot.params_error`), which refuses nothing: an
+    error leaves the session logging and waiting for a reload. A prediction takes that snapshot as
     `start.plan`'s first step, and the test checks that it makes each check the session made
     before its start, each stage's fingerprint and params.yaml, in the same order (`_snapshots`),
-    so the exemption hides no dropped check. Also exempt is the run's
-    JSONL output (`cli_helpers.emit_jsonl`), whose failure is a failed write. Usage errors
-    (exit 2) are excluded by their class, `--fail-fast` beside `--keep-going` among them:
-    `pivot repro --explain` takes that pair (exit 0), as the way it leaves leave-out mode, where
-    the run and `--dry-run` refuse it.
+    so the exemption hides no dropped check. Also exempt are the run's JSONL output
+    (`cli_helpers.emit_jsonl`), whose failure is a failed write, and the choice of the view a
+    read goes through (`lock.view_of`), which the start's steps call by name but which refuses
+    nothing: a module's first classification in this process (`fingerprint.is_user_code`, which
+    each discovery asks of every loaded module) reads the disk through it, so whether a command
+    calls it before its start depends on what the commands before it in this process imported.
+    Usage errors (exit 2) are excluded by their class, `--fail-fast` beside `--keep-going` among
+    them: `pivot repro --explain` takes that pair (exit 0), as the way it leaves leave-out mode,
+    where the run and `--dry-run` refuse it.
 
     A watch session with its terminal interface (`--watch --tui`) is not traced: what it does
     before its start that its predictions do not (its stage order, `repro._display_order`; its

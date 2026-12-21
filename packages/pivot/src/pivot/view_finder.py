@@ -110,16 +110,8 @@ class ViewBackend:
                 if self._facts is not None:
                     self._facts.observe("unmodelled", "restored bytes", True)
                 raise
-        # Kept while the view stands as it is: each lookup that walks past a search path archive
-        # no finder of this process holds reads it whole (`restored_load.Overlay._archive`).
-        kept = kept_answers(self.foresee)
-        key = ("disk bytes", path)
-        held = kept.get(key)
-        if not isinstance(held, bytes):
-            with open(path, "rb") as file:
-                held = file.read()
-            kept[key] = held
-        return held
+        with open(path, "rb") as file:
+            return file.read()
 
     def extension(self, path: str) -> str | None:
         """None: the parent's lookup runs no module it finds, so it makes no copy to run one."""
@@ -407,18 +399,15 @@ def _held_finder(entry: str) -> object:
 
 
 def _hooks_make(finder: object, entry: str) -> bool:
-    """Whether `finder`, held for the absolute search path entry `entry`, is the finder a hook of
-    `sys.path_hooks` makes for it: zipimport's of the archive at `entry`, or Python's own
-    filesystem finder of the directory at `entry` with the loader table of a hook
-    `FileFinder.path_hook` made."""
+    """Whether `finder`, held for the absolute search path entry `entry`, is the finder a hook
+    of `sys.path_hooks` makes for it: zipimport's of an archive or a directory inside it, or a
+    filesystem finder with the loader table of a hook `FileFinder.path_hook` made."""
     if type(finder) is zipimport.zipimporter:
-        return (
-            zipimport.zipimporter in sys.path_hooks
-            and finder.archive == entry
-            and not finder.prefix
+        return zipimport.zipimporter in sys.path_hooks and (
+            os.path.join(finder.archive, finder.prefix).rstrip(os.sep) == entry.rstrip(os.sep)
         )
     loaders = restored_load.filesystem_loaders(finder)
-    if type(finder) is not importlib.machinery.FileFinder or loaders is None:
+    if loaders is None or not isinstance(finder, importlib.machinery.FileFinder):
         return False
     if finder.path != entry:
         return False
@@ -577,7 +566,7 @@ class ObjectBytes:
 
     def bytes_of(self, digest: str) -> bytes | None:
         """The bytes of object `digest`, one the records name; None for any other, and where
-        none gives them, a read that raises included, which is named: that ask fails, and the
+        none gives them. A raised read is logged by `_read_once` and answered as failed; the
         child's later asks are answered."""
         with self._lock:
             if digest not in self._read:
@@ -636,9 +625,13 @@ def asked(objects: ObjectBytes | None) -> Iterator[tuple[int, int] | None]:
     try:
         yield asked_write, answer_read
     finally:
-        restored_records.end(asked_write, answer_read)
-        os.close(asked_write)
-        os.close(answer_read)
+        try:
+            restored_records.end(asked_write, answer_read)
+        finally:
+            try:
+                os.close(asked_write)
+            finally:
+                os.close(answer_read)
         server.join()
 
 
@@ -829,10 +822,11 @@ def _object_file(published: cache.Published, digest: str) -> pathlib.Path | None
 
 
 def _object_bytes(published: cache.Published, digest: str) -> bytes | None:
-    """The bytes of object `digest` once the run's downloads ran; None where none gives them."""
+    """The bytes of object `digest` once the run's downloads ran; None where the object is
+    missing. Other read errors propagate so `ObjectBytes` can name them."""
     try:
         return published.file_bytes(digest)
-    except OSError:
+    except FileNotFoundError:
         return None
 
 

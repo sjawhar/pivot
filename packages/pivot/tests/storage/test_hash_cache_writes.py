@@ -125,10 +125,15 @@ def test_a_link_re_pointed_at_another_filesystem_reads_the_new_file(
     link.symlink_to(tmp_path / "a")
     path = link / "f.txt"
     old_stat = (tmp_path / "a" / "f.txt").stat()
-    real_stat = workspace.Disk.stat
+    real_stat = os.stat
 
-    def stat_as_another_mount(self: workspace.Disk, target: pathlib.Path) -> os.stat_result:
-        found = real_stat(self, target)
+    def stat_as_another_mount(
+        target: str | bytes | os.PathLike[str] | os.PathLike[bytes] | int,
+        *,
+        dir_fd: int | None = None,
+        follow_symlinks: bool = True,
+    ) -> os.stat_result:
+        found = real_stat(target, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
         if target != path or not link.resolve().samefile(tmp_path / "b"):
             return found
         visible = list(old_stat)
@@ -150,7 +155,7 @@ def test_a_link_re_pointed_at_another_filesystem_reads_the_new_file(
         first_hash, _ = cache.hash_file(path, state_db)
         link.unlink()
         link.symlink_to(tmp_path / "b")
-        monkeypatch.setattr(workspace.Disk, "stat", stat_as_another_mount)
+        monkeypatch.setattr(os, "stat", stat_as_another_mount)
         second_hash, second_stat = cache.hash_file(path, state_db)
 
     assert (second_stat.st_ino, second_stat.st_size, second_stat.st_mtime_ns) == (

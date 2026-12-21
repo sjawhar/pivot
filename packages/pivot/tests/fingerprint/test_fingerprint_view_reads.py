@@ -150,8 +150,8 @@ def test_a_module_a_restore_leaves_is_located_through_the_view(
     spec = view_finder.path_spec(_MODULE, [str(search)], _helper_foresee(view))
 
     assert spec is not None and spec.origin == str(search / origin), spec
-    assert fingerprint._is_user_module_name(_MODULE, _helper_foresee(view))
-    assert not fingerprint._is_user_module_name(_MODULE, None)
+    assert fingerprint._is_user_module_name(_MODULE, foresee=_helper_foresee(view))
+    assert not fingerprint._is_user_module_name(_MODULE, foresee=None)
     assert loaded_source.find_worker_spec(
         _MODULE, _helper_foresee(view)
     ) == loaded_source.WorkerSpec(("file", str(search / origin)), str(search / origin))
@@ -171,8 +171,8 @@ def test_a_module_the_run_removes_is_not_located_through_the_view(
     gone = search / f"{_MODULE}.py" if removed == "." else search
     view = _helper_removed(gone)
 
-    assert fingerprint._is_user_module_name(_MODULE, None)
-    assert not fingerprint._is_user_module_name(_MODULE, _helper_foresee(view))
+    assert fingerprint._is_user_module_name(_MODULE, foresee=None)
+    assert not fingerprint._is_user_module_name(_MODULE, foresee=_helper_foresee(view))
     assert loaded_source.find_worker_spec(
         _MODULE, _helper_foresee(view)
     ) == loaded_source.WorkerSpec(None, None)
@@ -193,12 +193,42 @@ def test_a_dangling_link_a_restore_makes_whole_is_located_through_the_view(
     spec = view_finder.path_spec(_MODULE, [str(search)], _helper_foresee(view))
 
     assert spec is not None and spec.origin == str(search / f"{_MODULE}.py"), spec
-    assert fingerprint._is_user_module_name(_MODULE, _helper_foresee(view))
-    assert not fingerprint._is_user_module_name(_MODULE, None)
+    assert fingerprint._is_user_module_name(_MODULE, foresee=_helper_foresee(view))
+    assert not fingerprint._is_user_module_name(_MODULE, foresee=None)
     assert loaded_source.find_worker_spec(
         _MODULE, _helper_foresee(view)
     ) == loaded_source.WorkerSpec(("file", str(target)), str(search / f"{_MODULE}.py"))
     assert loaded_source.find_worker_spec(_MODULE, None) == loaded_source.WorkerSpec(None, None)
+
+
+@pytest.mark.parametrize(
+    ("restored", "spelling", "digest"),
+    [
+        pytest.param(False, "", xxhash.xxh64(b"VALUE = 1\n").hexdigest(), id="disk-file"),
+        pytest.param(False, "/", None, id="disk-file-spelled-as-a-directory"),
+        pytest.param(True, "", "0123456789abcdef", id="restored-file"),
+        pytest.param(True, "/", None, id="restored-file-spelled-as-a-directory"),
+    ],
+)
+def test_a_source_digest_reads_the_file_by_the_spelling_it_is_given(
+    search: pathlib.Path, restored: bool, spelling: str, digest: str | None
+) -> None:
+    """The digest a fingerprint takes of a source file (`("digest", <file>)`, read through the
+    stage's view) reads the file by the name it is given, as `open` does: a name that ends in a
+    slash spells a directory, so a regular file there gives no digest (`ENOTDIR`), on the disk
+    and where a restore of the run's earlier writes leaves the file. A class's source file comes
+    from `inspect.getsourcefile`, which hands on its module's `__file__` as that module holds
+    it."""
+    source = search / f"{_MODULE}.py"
+    source.write_text("VALUE = 1\n")
+    view = workspace.Foreseen.empty()
+    if restored:
+        view.restore(source, _FILE)
+
+    with fingerprint.stage_fingerprint_scope("p/s", _helper_foresee(view)):
+        found = fingerprint.located(("digest", str(source) + spelling))
+
+    assert found == digest
 
 
 def test_a_view_that_touches_no_entry_of_the_module_answers_as_the_disk(
@@ -600,7 +630,7 @@ def test_a_lookup_through_a_view_leaves_the_import_caches_as_it_found_them(
 
     found = view_finder.path_spec(_MODULE, [str(entry), str(search)], _helper_foresee(view))
     walked = [
-        fingerprint._is_user_module_name(name, _helper_foresee(view))
+        fingerprint._is_user_module_name(name, foresee=_helper_foresee(view))
         for name in ("gen.sub", "absent_mod")
     ]
     worker = loaded_source.find_worker_spec("gen.sub", _helper_foresee(view))
@@ -732,12 +762,12 @@ def test_a_loaded_namespace_package_has_the_portions_the_run_computes_after_its_
     view = workspace.Foreseen.empty()
     view.restore(second / "vr_ns", _helper_package("b.py"))
 
-    assert fingerprint._is_user_module_name("vr_ns.b", _helper_foresee(view))
-    assert not fingerprint._is_user_module_name("vr_ns.b", None)
+    assert fingerprint._is_user_module_name("vr_ns.b", foresee=_helper_foresee(view))
+    assert not fingerprint._is_user_module_name("vr_ns.b", foresee=None)
     (second / "vr_ns").mkdir()
     (second / "vr_ns" / "b.py").write_text("VALUE = 2\n")
     run_writes.disk_written()
-    assert fingerprint._is_user_module_name("vr_ns.b", None)
+    assert fingerprint._is_user_module_name("vr_ns.b", foresee=None)
 
 
 def test_a_module_under_an_unimported_namespace_package_is_found_in_its_portions(
@@ -1277,8 +1307,8 @@ def test_a_module_setuptools_editable_finder_maps_is_located_through_the_view(
         view = _helper_removed(mapped.with_suffix(".py"))
         origin = mapped.with_suffix(".py")
 
-    assert fingerprint._is_user_module_name(lookup, None) == on_disk
-    assert fingerprint._is_user_module_name(lookup, _helper_foresee(view)) == through_view
+    assert fingerprint._is_user_module_name(lookup, foresee=None) == on_disk
+    assert fingerprint._is_user_module_name(lookup, foresee=_helper_foresee(view)) == through_view
     worker = loaded_source.find_worker_spec(lookup, _helper_foresee(view)).origin
     assert worker == (("file", str(origin)) if through_view else None), worker
 
@@ -1296,7 +1326,7 @@ def test_an_editable_finder_whose_table_is_not_recognised_is_asked_as_it_is(
     view = workspace.Foreseen.empty()
     view.restore(mapped.with_suffix(".py"), _FILE)
 
-    assert not fingerprint._is_user_module_name("vr_edit_mod", _helper_foresee(view))
+    assert not fingerprint._is_user_module_name("vr_edit_mod", foresee=_helper_foresee(view))
     assert loaded_source.find_worker_spec("vr_edit_mod", _helper_foresee(view)).origin is None
 
 
@@ -1397,7 +1427,7 @@ def test_a_module_setuptools_namespace_finder_reaches_is_found_by_the_worker_loo
         monkeypatch.delitem(sys.modules, name, raising=False)
 
     assert module.PATH_PLACEHOLDER in loaded_source.worker_path()
-    assert fingerprint._is_user_module_name("vr_ens.sub.mod", None)
+    assert fingerprint._is_user_module_name("vr_ens.sub.mod", foresee=None)
     worker = loaded_source.find_worker_spec("vr_ens.sub.mod", None)
     assert worker.origin == ("file", str(impl / "sub" / "mod.py"))
 
@@ -1718,12 +1748,12 @@ def test_a_user_lookup_is_asked_once_per_pass_until_the_run_writes(
 
     def counting(
         name: str,
-        foresee: lock.ForeseenStores | None = None,
         *,
+        foresee: lock.ForeseenStores | None,
         observe: "Callable[[str, str, object], None] | None" = None,
     ) -> bool:
         asked.append(name)
-        return real(name, foresee, observe=observe)
+        return real(name, foresee=foresee, observe=observe)
 
     monkeypatch.setattr(fingerprint, "_is_user_module_name", counting)
     del search

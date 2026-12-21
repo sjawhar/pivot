@@ -16,6 +16,7 @@ the model keeps it so (``workspace.Foreseen.keep_write_bit``).
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import errno
 import os
@@ -139,17 +140,22 @@ def _rmtree(top: pathlib.Path) -> None:
     descriptors (``shutil._rmtree_safe_fd``), but in three ways. Each directory is listed in
     sorted name order (``dir_entries.scandir_entries``), not in the filesystem's, so what a removal
     that fails partway has deleted (the walk takes the last directory it lists first) turns on
-    names alone, which its model (``_rmtree_problem``) reads as the run does. A descriptor still
-    open once the walk ends or fails is closed with its error raised, where CPython hands that
-    error to the handler. No ``shutil.rmtree`` audit event is raised."""
+    names alone, which its model (``_rmtree_problem``) reads as the run does. Each descriptor
+    still open once the walk fails is closed, the innermost first, whatever closing another
+    meets, and the walk's own error propagates, where CPython hands a close error to the handler.
+    No ``shutil.rmtree`` audit event is raised."""
     stack: list[_Pending] = [(os.lstat, None, top, None)]
     try:
         while stack:
             _rmtree_step(stack)
-    finally:
-        for func, fd, _path, _name in stack:
+    except BaseException:
+        for func, fd, _path, _name in reversed(stack):
             if func is os.close and fd is not None:
-                os.close(fd)
+                # The walk's error is the removal's, which its model foresees; a close that
+                # fails after it changes nothing on the disk
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+        raise
 
 
 def _rmtree_step(stack: list[_Pending]) -> None:

@@ -290,6 +290,7 @@ def distribution_key_values(
         name,
         sys.path,
         fingerprint._pivot_dir_names(),  # pyright: ignore[reportPrivateUsage] - the API is its public reader
+        foresee=None,
         keyed_index_distributions=frozenset(cast("list[str]", names)),
     )
 

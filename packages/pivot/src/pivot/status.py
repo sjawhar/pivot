@@ -191,9 +191,14 @@ class WalkResult(NamedTuple):
     workers import (``cli.helpers.refuse_as_the_pool_start``): the start's, each removal before
     any stage and the writes of each settle and expansion up to that one, in the run's order.
     None where the walk sends no stage to a worker."""
-    pool_start_removed: dict[str, str]
-    """The instances of ``removed`` the run removes before that point (``pool_start``), with
-    their mapped stage or stage; none where the walk sends no stage to a worker."""
+    pool_start_state: WalkResult | None
+    """What a run whose pool refuses to start there (``cli.helpers.refuse_as_the_pool_start``)
+    leaves, as this walk's state at that point (``pool_start``): each stage settled before it
+    that the run takes as current, with the lock its restore wrote or its step read, each
+    mapped stage expanded before it with its instances, the removals made before it, and the
+    view and a copy of the model of the cache there. The pool-start stage, which the run does
+    not run, and every stage after it are left out, so a reader judges each of their locks as
+    it stands. None where the walk sends no stage to a worker."""
 
     @property
     def workspace(self) -> workspace_mod.Foreseen:
@@ -201,17 +206,6 @@ class WalkResult(NamedTuple):
         (``settle.Foresight.workspace``): each entry the run's removals and restores delete,
         those of a removal that fails partway included, and each write bit they set."""
         return self.stores.view
-
-    def at_pool_start(self) -> WalkResult:
-        """What a run whose pool refuses to start (``cli.helpers.refuse_as_the_pool_start``)
-        leaves, as a walk that decided no stage and expanded no mapped stage: the view at this
-        walk's pool-start point (``pool_start``) with its model of the cache, and the removals
-        the run made before it (``pool_start_removed``). Nothing more runs, expands or removes."""
-        assert self.pool_start is not None, "a run starts its pool only for a stage in a worker"
-        return no_walk()._replace(
-            removed=dict(self.pool_start_removed),
-            stores=lock.ForeseenStores(self.stores.published, self.pool_start),
-        )
 
     def current(self, explanation: StageExplanation) -> bool:
         """Whether the run takes the stage ``explanation`` explains, as this walk decided it, as
@@ -311,7 +305,7 @@ class WalkResult(NamedTuple):
             set[str](),
             self.unrestored,
             self.pool_start,
-            dict(self.pool_start_removed),
+            self.pool_start_state,
         )
 
 
@@ -335,7 +329,7 @@ def no_walk() -> WalkResult:
         set[str](),
         workspace_mod.Foreseen.empty(),
         None,
-        {},
+        None,
     )
 
 
@@ -903,9 +897,10 @@ class _Walk:
     # The stages and mapped stages left to decide, in the run's order: the plan's, then each
     # expansion's instances behind every one already in it (``expand``)
     pending: collections.deque[str]
-    # ``WalkResult.pool_start``, taken once the first stage the walk sends to a worker settled;
-    # None before
+    # ``WalkResult.pool_start`` and ``WalkResult.pool_start_state``, taken once the first stage
+    # the walk sends to a worker settled; None before
     pool_start: workspace_mod.Foreseen | None
+    pool_start_state: WalkResult | None
     # Each source directory's keys, read once so chained mapped stages expand over the same keys
     keys_by_source: dict[ArtifactIdentity, list[tuple[str, str]]] = dataclasses.field(
         default_factory=dict[ArtifactIdentity, list[tuple[str, str]]]
@@ -977,11 +972,45 @@ class _Walk:
         assert "outcome" in explanation, "the walk reuses only stage decisions"
         if self.pool_start is None and skip.runs_in_a_worker(explanation["outcome"]):
             self.pool_start = self.foresight.workspace.copy()
-            self.result.pool_start_removed.update(self.result.removed)
+            self.pool_start_state = self._state_at_pool_start(stage_name, self.pool_start)
         current = self._current(stage_name)
         self._keep(stage_name, current=current)
         if not current:
             self.not_current.add(stage_name)
+
+    def _state_at_pool_start(self, stage_name: str, view: workspace_mod.Foreseen) -> WalkResult:
+        """``WalkResult.pool_start_state`` once ``stage_name``, the first stage the walk sends to
+        a worker, settled, ``view`` being the walk's view there: each stage settled before
+        ``stage_name`` that the run takes as current (``_current``), with every lock the walk kept
+        and every listing it read, each mapped stage expanded before it with its listed
+        instances, each removal made before it, and a copy of the model of the cache, which rows
+        read after that point add to."""
+        result = self.result
+        reached = result.mapped
+        mapped = expansion.Expansion(
+            expanded=dict(reached["expanded"]),
+            listed=dict(reached["listed"]),
+            not_expanded=dict(reached["not_expanded"]),
+            listings=dict(reached["listings"]),
+            refused=set(reached["refused"]),
+            waits_on=dict(reached["waits_on"]),
+        )
+        return no_walk()._replace(
+            explanations={
+                name: explanation
+                for name, explanation in result.explanations.items()
+                if name != stage_name and self._current(name)
+            },
+            restored_locks=dict(result.restored_locks),
+            listings=dict(result.listings),
+            locks=dict(result.locks),
+            errors=dict(result.errors),
+            held_back=set(result.held_back),
+            mapped=mapped,
+            removed=dict(result.removed),
+            stores=lock.ForeseenStores(self.foresight.published.copy(), view),
+            pool_start=view,
+        )
 
     def _failed(
         self, stage_name: str, decision: skip.Decision, error: Exception
@@ -1516,7 +1545,7 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
                 set[str](),
                 workspace_mod.Foreseen.empty(),
                 None,
-                {},
+                None,
             )
         )
         read_listings: explain.ReadListings = {}
@@ -1591,6 +1620,7 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
             shown=shown,
             pending=collections.deque(order),
             pool_start=None,
+            pool_start_state=None,
         )
         try:
             walk.remove_old_instances(inputs.old_instances)
@@ -1616,6 +1646,7 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
             stores=walk.foresight.lock_stores(),
             unrestored=walk.unrestored,
             pool_start=walk.pool_start,
+            pool_start_state=walk.pool_start_state,
         )
 
 
@@ -2351,14 +2382,15 @@ def _producer_keys(
     targets leaves it, read through ``stores``: for a producer the walk of that run (``decided``)
     takes as current, the lock it decided (``WalkResult.decided_lock``); for any other, the lock
     as it stands there, which the run does not write: one it did not reach, one it fails or
-    blocks behind a failure (``WalkResult.fails``), and every producer of a run that refuses,
-    whose walk decided no stage. A mapped stage mapped over another one's instances has that
-    one's source, a registered stage's directory (``compose``'s ``map_source``), so its keys are
-    read the same way. Each read names nothing: the walk names what it reads of a producer it
-    shows, and the run of the targets reads no other. None where nothing proves which keys that
-    run leaves: the run may still run the producer (decided ``run``, or waiting on none it fails
-    or blocks), whose new listing no read before the run knows; or the lock or its listing is
-    missing or cannot be read."""
+    blocks behind a failure (``WalkResult.fails``), every producer of a run refused at its start,
+    which no walk decides, and, of a run whose pool refuses to start, each producer the walk had
+    not settled as current by then (``WalkResult.pool_start_state``). A mapped stage mapped over
+    another one's instances has that one's source, a registered stage's directory (``compose``'s
+    ``map_source``), so its keys are read the same way. Each read names nothing: the walk names
+    what it reads of a producer it shows, and the run of the targets reads no other. None where
+    nothing proves which keys that run leaves: the run may still run the producer (decided
+    ``run``, or waiting on none it fails or blocks), whose new listing no read before the run
+    knows; or the lock or its listing is missing or cannot be read."""
     source = template["source"]
     producer = source.producer
     info = all_stages.get(producer)
@@ -2405,8 +2437,8 @@ def find_orphaned_lock_files(
 ) -> list[str]:
     """Find lock and listing files in the registered stages' state dirs that belong to no
     registered stage, output or input, as the run of the targets leaves them, which ``decided``
-    gives: the walk of that run, or the state it leaves where its pool refuses to start
-    (``WalkResult.at_pool_start``); None where it refuses before any stage, so it leaves every
+    gives: the walk of that run, or the walk's state where its pool refuses to start
+    (``WalkResult.pool_start_state``); None where it refuses before any stage, so it leaves every
     file as it stands. Each file is read through the stores of that walk (``WalkResult.stores``;
     the stores before any write, ``lock.ForeseenStores.empty``, for None): through its view, so a
     file its removals unlink is gone, those of a removal that fails partway included, and one its

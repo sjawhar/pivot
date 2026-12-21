@@ -6,7 +6,7 @@ from typing import Annotated, Any, Self, cast
 import pydantic
 import pydantic_core
 
-from pivot import config_files, depth_bound, display, exceptions, gc_guard, installed_distributions
+from pivot import config_files, depth_bound, display, distribution_names, exceptions, gc_guard
 
 _REMOTES_PREFIX = "remotes."
 
@@ -108,7 +108,7 @@ class CacheConfig(pydantic.BaseModel):
 
 def _distribution_name(name: str) -> str:
     """Validate a distribution name and store its PEP 503 form."""
-    normalized = installed_distributions.distribution_name(name)
+    normalized = distribution_names.distribution_name(name)
     if normalized is None:
         raise ValueError(
             f"{name!r} is not a distribution name: PEP 508 allows ASCII letters, digits, "

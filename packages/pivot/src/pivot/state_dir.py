@@ -150,8 +150,9 @@ class StateDirInvocation(typing.TypedDict):
     # The directories ``config.make_dirs`` made or found during this record's run, by
     # ``os.fspath``, which it then makes no more: an open, create or listing in one that finds it
     # gone, another process having removed it, makes it again (``config.again_in_made_dir``). The
-    # run forgets them at its start and around each removal of an instance's output
-    # (``config.forget_made_dirs``). None outside a run, before one starts here and once it ends
+    # run forgets them once its start is planned, inside the ``try`` that stops remembering them,
+    # and once the outputs of an instance no plan holds are removed (``config.forget_made_dirs``).
+    # None outside a run, before one starts here and once it ends
     # (``config.stop_remembering_made_dirs``), so a worker's stage, a command that runs no stage
     # and a make after the run each read the disk.
     made_dirs: set[str] | None
@@ -632,7 +633,7 @@ class View(typing.Protocol):
         remove), ``EINVAL`` for an entry that is no symlink."""
         ...
 
-    def stat(self, path: pathlib.Path) -> os.stat_result:
+    def stat(self, path: str | os.PathLike[str]) -> os.stat_result:
         """``os.stat`` of ``path``; ``FileNotFoundError`` where the writes remove what it
         reaches (``removed``)."""
         ...
@@ -667,21 +668,24 @@ class View(typing.Protocol):
         trailing slash, ``.`` or ``..``), which such an open refuses whatever stands there."""
         ...
 
-    def restored(self, path: pathlib.Path) -> "RestoredAt | None":
+    def restored(self, path: str | os.PathLike[str]) -> "RestoredAt | None":
         """What a restore of the run's earlier writes leaves at ``path``: the restored entry that
         is or holds what a read of ``path`` reaches, by ``path`` as given or resolved through the
         view, with ``path``'s relpath inside it (``storage.restore_record.RestoredAt``). None where
         no such restore writes it, or a later removal of the writes deleted what it wrote: the
-        read takes the disk through the view. The disk answers None: it holds what the run
-        restored."""
+        read takes the disk through the view. None too where ``path``, a string as a caller spells
+        it, reaches nothing as the kernel reads that spelling: the empty name, or a name ending in
+        ``/`` whose entry is no directory (``pathlib.Path`` would read ``.`` or drop the ``/``).
+        The disk answers None: it holds what the run restored."""
         ...
 
     def writes_inside(self, directory: pathlib.Path) -> "Written":
-        """Each of the run's earlier writes that lands strictly inside ``directory``, by its
-        relpath there, in the run's order: the entry a restore writes there, or None where a
-        removal deletes what stands there and all below it, which a later restore below writes
-        again. A listing of the directory before them, a restore's or the disk's, gives what the
-        run then finds there once they apply to it in that order
+        """Each of the run's earlier writes that lands strictly inside ``directory`` and that no
+        later write replaced, by its relpath there, the shallower first: the entry a restore
+        writes there, or None where a removal deletes what stands there and all below it, which a
+        later restore below writes again. One that stays below another came after it, so a
+        listing of the directory before them, a restore's or the disk's, gives what the run then
+        finds there once they apply to it in that order
         (``storage.restore_record.written_listing``). The disk answers none."""
         ...
 
@@ -689,24 +693,33 @@ class View(typing.Protocol):
         """The names ``entries`` gives, in its order."""
         ...
 
-    def entries(self, directory: pathlib.Path) -> list[tuple[str, int]]:
-        """Each entry ``os.scandir(directory)`` lists once the writes ran, in sorted name order,
+    def entries(self, directory: pathlib.Path, *, sort: bool = True) -> list[tuple[str, int]]:
+        """Each entry ``os.scandir(directory)`` lists once the writes ran, sorted by name unless
+        ``sort=False`` asks for the underlying disk order with new writes appended,
         with its file type as ``lstat`` reads it: ``stat.S_IFDIR``, ``stat.S_IFLNK``,
         ``stat.S_IFREG``, or 0 for any other type or one the listing cannot read. Of a directory
         a restore writes, or one holding a path a restore writes: what that restore lists there,
         then the writes inside it (``writes_inside``); of one on the disk, its entries, then the
-        writes inside it. The one listing every check takes (the removal model, the ownership
-        walk, the lock listing, a child's records, a directory's hash), and the run's removal walk
-        lists in the same order (``storage.dir_entries.scandir_entries``). Raises the ``OSError``
-        the listing meets; the disk answers with one ``os.scandir`` of ``directory``."""
+        writes inside it. Removal, ownership, lock and child-record walks use this lenient
+        type-read form. The run's removal walk takes the default sorted order
+        (``storage.dir_entries.scandir_entries``). Raises the ``OSError`` the listing meets;
+        the disk answers with one ``os.scandir`` of ``directory``."""
         ...
 
-    def open_regular(self, path: pathlib.Path) -> int:
+    def entries_strict(self, directory: pathlib.Path) -> list[tuple[str, int]]:
+        """``entries`` with each entry's type-read error raised, as the artifact hash requires.
+        The lenient listing is for walks that deliberately skip an unreadable entry's type."""
+        ...
+
+    def open_regular(self, path: str | os.PathLike[str]) -> int:
         """A descriptor, open for reading, of the regular file a read of ``path`` reaches once
         the writes ran (``storage.regular_file.open_regular_file``, each symlink followed): where
         a restore of the writes leaves a file there (``restored``), of the cache object it checks
         that file out of, as the cache holds it now; ``FileNotFoundError`` where the writes
-        remove what the read reaches; else the disk's own. The caller closes it."""
+        remove what the read reaches; else the disk's own, of ``path`` as spelled. A string
+        keeps its spelling: the empty name fails with ``ENOENT`` and a name ending in ``/``
+        whose entry is no directory with ``ENOTDIR``, as the kernel's open fails, each error
+        naming ``path``. The caller closes it."""
         ...
 
     def walk(
@@ -1234,14 +1247,14 @@ def creation_errno(directory: pathlib.Path, view: View) -> int | None:
     for candidate in (directory, *directory.parents):
         if not view.lexists(candidate):
             continue
-        if is_dir(view, candidate) and view.writable(candidate):
+        if is_dir_lenient(view, candidate) and view.writable(candidate):
             return None
         return errno.EACCES
     return None
 
 
-def is_dir(view: View, path: pathlib.Path) -> bool:
-    """``os.path.isdir`` of ``path`` read through ``view``."""
+def is_dir_lenient(view: View, path: pathlib.Path) -> bool:
+    """``os.path.isdir`` through ``view``: every lookup error gives False."""
     try:
         return stat.S_ISDIR(view.stat(path).st_mode)
     except (OSError, ValueError):
@@ -1252,7 +1265,7 @@ def is_dir_strict(view: View, path: pathlib.Path) -> bool:
     """``Path.is_dir`` of ``path`` on Python 3.13, read through ``view``: False where its
     ``stat`` meets no file (``NO_FILE_ERRNO``), an entry the run's earlier writes remove
     included, or the path cannot be encoded, and any other error raised, such as the
-    ``EACCES`` of a directory on the way this user cannot search, which ``is_dir`` hides."""
+    ``EACCES`` of a directory on the way this user cannot search, which ``is_dir_lenient`` hides."""
     try:
         return stat.S_ISDIR(view.stat(path).st_mode)
     except OSError as error:
@@ -1263,15 +1276,30 @@ def is_dir_strict(view: View, path: pathlib.Path) -> bool:
         return False
 
 
-# What ``Path.exists()``, ``Path.is_dir()`` and ``Path.is_symlink()`` read as "no such file" on
-# Python 3.13 (pathlib's ``_IGNORED_ERRNOS``). ``exists``, ``is_dir_strict`` and ``is_symlink``
-# test errno themselves, not through pathlib: from Python 3.14 those methods hide every error, as
-# ``os.path`` does:
+def is_file_strict(view: View, path: pathlib.Path) -> bool:
+    """``Path.is_file`` of ``path`` on Python 3.13, read through ``view``: False where its
+    ``stat`` meets no file (``NO_FILE_ERRNO``), an entry the run's earlier writes remove
+    included, or the path cannot be encoded, and any other error raised, such as the
+    ``EACCES`` of a directory on the way this user cannot search, which ``is_file_lenient`` hides."""
+    try:
+        return stat.S_ISREG(view.stat(path).st_mode)
+    except OSError as error:
+        if error.errno not in NO_FILE_ERRNO:
+            raise
+        return False
+    except ValueError:
+        return False
+
+
+# What ``Path.exists()``, ``Path.is_dir()``, ``Path.is_file()`` and ``Path.is_symlink()`` read as
+# "no such file" on Python 3.13 (pathlib's ``_IGNORED_ERRNOS``). ``exists``, ``is_dir_strict``,
+# ``is_file_strict`` and ``is_symlink`` test errno themselves, not through pathlib: from Python
+# 3.14 those methods hide every error, as ``os.path`` does:
 # https://github.com/python/cpython/blob/v3.14.0/Lib/pathlib/__init__.py#L690-L696
 NO_FILE_ERRNO = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP})
 
 
-def is_file(view: View, path: pathlib.Path) -> bool:
+def is_file_lenient(view: View, path: pathlib.Path) -> bool:
     """``os.path.isfile`` of ``path`` read through ``view``, which hides every error: a regular
     file, or a symlink that resolves to one, where nothing the run's writes before the read
     remove is on the way. The run and each prediction of it read a restart proof or a listing
@@ -1335,13 +1363,13 @@ def _made_dirs_problem(directory: pathlib.Path, view: View) -> OSError | None:
         view.lstat(directory)
     except FileNotFoundError:
         parent = directory.parent
-        if not is_dir(view, parent):
+        if not is_dir_lenient(view, parent):
             return _made_dirs_problem(parent, view)
         number = creation_errno(parent, view)
         return None if number is None else os_error(number, directory)
     except OSError as error:
         return OSError(error.errno, error.strerror, os.fspath(directory))
-    return None if is_dir(view, directory) else os_error(errno.EEXIST, directory)
+    return None if is_dir_lenient(view, directory) else os_error(errno.EEXIST, directory)
 
 
 def os_error(number: int, path: str | os.PathLike[str]) -> OSError:

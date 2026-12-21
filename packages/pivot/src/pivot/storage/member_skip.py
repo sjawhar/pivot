@@ -153,10 +153,10 @@ def own_member_skip(
     ``refuse_unreadable_lock`` (checkout, verify, track, update, gc, push, pull and fetch, which
     act on the files) that error raises here, naming the lock (``ownership.members_reader``).
     Each lock of a stage of ``stages``, and the members it claims, are read with ``foresee``
-    (``ownership.locked_output``, ``ownership.members_reader``): a prediction's (a dry run's
-    start, ``pivot status``) writes nothing and reads the workspace through its view; the run's
-    start and the commands that act on the files pass None. Other stages' recorded outputs are
-    read on the disk, as the start's discovery finds them.
+    (``ownership.locked_output``, ``ownership.members_reader``): a prediction's start writes
+    nothing and reads the workspace through its view; the run's start and commands that act
+    on files pass None. ``pivot status`` discovers through the run's planned start state.
+    Other stages' recorded outputs are read on the disk, as the start's discovery finds them.
     """
     outputs = ownership.registry_outputs(
         stages, lambda out: project_root / store_mod.relative_output_path(out), default_state_dir
@@ -196,7 +196,7 @@ def own_member_skip(
         recorded_hashes = other.no_commit.get(path)
         if (
             recorded_hashes is not None
-            and state_dir_mod.is_file(view, path)
+            and state_dir_mod.is_file_strict(view, path)
             and cache.hash_file_through(path, view=view)[0] in recorded_hashes
         ):
             return True

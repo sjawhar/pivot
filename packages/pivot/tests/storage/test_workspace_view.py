@@ -1031,6 +1031,116 @@ def test_an_entry_made_in_a_directory_a_chmod_made_writable_is_foreseen_made(
 
 
 # =============================================================================
+# A strict type check raises what its ``stat`` meets, but "no such file"
+# =============================================================================
+
+
+def _helper_strict(
+    check: Callable[[state_dir.View, pathlib.Path], bool],
+    view: state_dir.View,
+    path: pathlib.Path,
+) -> bool | int | None:
+    """``check`` of ``path`` through ``view``, or the errno it raises."""
+    try:
+        return check(view, path)
+    except OSError as error:
+        return error.errno
+
+
+def _helper_open_answer(
+    call: Callable[[], object],
+) -> tuple[type[OSError], int | None, object] | str:
+    """The error ``call`` raises, by type, errno and name, or "read" where it succeeds (a
+    descriptor it returns is closed)."""
+    try:
+        found = call()
+    except OSError as error:
+        return type(error), error.errno, error.filename
+    if isinstance(found, int):
+        os.close(found)
+    return "read"
+
+
+@pytest.mark.parametrize("spelled", [True, False], ids=["trailing-slash", "empty"])
+@pytest.mark.parametrize("kind", ["disk", "untouched", "touched"])
+def test_a_read_of_a_spelling_pathlib_would_change_meets_what_its_raw_open_meets(
+    tmp_path: pathlib.Path, spelled: bool, kind: str
+) -> None:
+    """``pathlib.Path`` reads ``x.py/`` as ``x.py`` and ``""`` as ``.``, but the kernel refuses
+    ``x.py/`` where x.py is no directory (ENOTDIR) and finds nothing at ``""`` (ENOENT). x.py is
+    a file on the disk, or, for the touched view, a directory the run's restore replaces with a
+    file. Each view's open and byte read of the spelling meet what the raw open meets once the
+    run's writes ran, and no restored entry answers for the spelling, though one answers for
+    x.py itself in the touched view."""
+    path = tmp_path / "x.py"
+    view: state_dir.View = workspace.DISK
+    if kind == "touched":
+        path.mkdir()
+        foreseen = workspace.Foreseen.empty()
+        foreseen.restore(path, _helper_file_restored(tmp_path / "source.py", "x"))
+        view = foreseen
+    else:
+        path.write_text("x")
+        if kind == "untouched":
+            foreseen = workspace.Foreseen.empty()
+            foreseen.remove([tmp_path / "other"])
+            view = foreseen
+    text = f"{path}/" if spelled else ""
+
+    opened = _helper_open_answer(lambda: view.open_regular(text))
+    read = _helper_open_answer(lambda: workspace.read_bytes(view, text, None))
+    restored = (view.restored(text), view.restored(os.fspath(path)) is not None)
+    if kind == "touched":
+        removal.clear_path(path)
+        path.write_text("x")
+    ran = _helper_open_answer(lambda: os.open(text, os.O_RDONLY))
+
+    assert ran != "read"
+    assert (opened, read, restored) == (ran, ran, (None, kind == "touched"))
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root searches a directory whatever its mode")
+@pytest.mark.parametrize(
+    ("strict", "plain", "kind", "other"),
+    [
+        pytest.param(
+            state_dir.is_dir_strict, state_dir.is_dir_lenient, "d", "f.txt", id="directory"
+        ),
+        pytest.param(state_dir.is_file_strict, state_dir.is_file_lenient, "f.txt", "d", id="file"),
+    ],
+)
+def test_a_strict_type_check_raises_what_its_stat_meets_but_no_such_file(
+    tmp_path: pathlib.Path,
+    strict: Callable[[state_dir.View, pathlib.Path], bool],
+    plain: Callable[[state_dir.View, pathlib.Path], bool],
+    kind: str,
+    other: str,
+) -> None:
+    """top holds a directory d, a file f.txt, gone (a file the run removes) and locked, a
+    directory this user cannot search that holds one of each. Through a prediction's view a
+    strict check answers True for its own kind and False for the other kind, a missing path and
+    gone; for its kind in locked it raises the ``EACCES`` of the lookup, which the plain check
+    hides."""
+    top = tmp_path / "top"
+    locked = top / "locked"
+    for directory in (top, locked):
+        (directory / "d").mkdir(parents=True)
+        (directory / "f.txt").write_text("x")
+    (top / "gone").write_text("x")
+    locked.chmod(0)
+    view = workspace.Foreseen.empty()
+    view.remove([top / "gone"])
+
+    found = [
+        _helper_strict(strict, view, top / name)
+        for name in (kind, other, "missing", "gone", f"locked/{kind}")
+    ]
+
+    assert found == [True, False, False, False, errno.EACCES]
+    assert plain(view, locked / kind) is False
+
+
+# =============================================================================
 # ``lexists`` and ``lstat`` of a removed entry
 # =============================================================================
 
@@ -1231,9 +1341,9 @@ def test_a_restore_over_a_path_the_run_removed_before_reads_as_restored(
     assert view.removed(tmp_path / "out") is False
     assert view.lexists(tmp_path / "out" / "old.txt") is False
     assert (
-        state_dir.is_dir(view, tmp_path / "out" / "sub"),
-        state_dir.is_file(view, tmp_path / "out" / "sub" / "a.txt"),
-        state_dir.is_dir(view, tmp_path / "out" / "empty"),
+        state_dir.is_dir_lenient(view, tmp_path / "out" / "sub"),
+        state_dir.is_file_lenient(view, tmp_path / "out" / "sub" / "a.txt"),
+        state_dir.is_dir_lenient(view, tmp_path / "out" / "empty"),
         state_dir.exists(view, tmp_path / "out" / "old.txt"),
     ) == (True, True, True, False)
 
@@ -1315,9 +1425,9 @@ def test_a_restore_recreates_the_directories_above_its_path(tmp_path: pathlib.Pa
     view.restore(target, _FILE)
 
     assert (
-        state_dir.is_dir(view, tmp_path / "gone"),
-        state_dir.is_dir(view, target.parent),
-        state_dir.is_file(view, target),
+        state_dir.is_dir_lenient(view, tmp_path / "gone"),
+        state_dir.is_dir_lenient(view, target.parent),
+        state_dir.is_file_lenient(view, target),
         state_dir.exists(view, target.parent / "absent.txt"),
     ) == (True, True, True, False)
 
@@ -1537,6 +1647,23 @@ def test_a_walk_through_the_view_meets_what_the_runs_writes_leave(tmp_path: path
     assert met == ran_met == [str(top / "locked")]
 
 
+@pytest.mark.parametrize("prediction", [False, True], ids=["disk", "empty-prediction"])
+def test_an_unsorted_view_listing_keeps_the_filesystems_sequence(
+    tmp_path: pathlib.Path, prediction: bool
+) -> None:
+    """An untouched directory's metadata precedence is its native listing order, not names."""
+    directory = tmp_path / "metadata"
+    directory.mkdir()
+    for name in ("version-z.dist-info", "version-a.dist-info", "version-m.egg-info"):
+        (directory / name).mkdir()
+    with os.scandir(directory) as entries:
+        native = [(entry.name, stat.S_IFDIR) for entry in entries]
+    view = workspace.Foreseen.empty() if prediction else workspace.DISK
+
+    assert view.entries(directory, sort=False) == native
+    assert view.entries(directory) == sorted(native)
+
+
 def test_the_disks_listing_is_one_scandir_of_the_directory_as_given(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1743,8 +1870,8 @@ def _helper_d_reads(view: state_dir.View, d: pathlib.Path) -> tuple[object, ...]
     return (
         _helper_names(view.listdir, d),
         _helper_names(view.listdir, d / "x"),
-        state_dir.is_dir(view, d / "x"),
-        state_dir.is_file(view, d / "x" / "y.py"),
+        state_dir.is_dir_lenient(view, d / "x"),
+        state_dir.is_file_lenient(view, d / "x" / "y.py"),
     )
 
 
@@ -1952,11 +2079,11 @@ def test_a_directory_a_restore_makes_on_its_way_reads_as_the_run_leaves_it(  # n
     view = workspace.Foreseen.empty()
     record(view, d)
 
-    foreseen = (_helper_listed_or_refused(view, d / read), state_dir.is_dir(view, d / read))
+    foreseen = (_helper_listed_or_refused(view, d / read), state_dir.is_dir_lenient(view, d / read))
     write(d)
     ran = (
         _helper_listed_or_refused(workspace.DISK, d / read),
-        state_dir.is_dir(workspace.DISK, d / read),
+        state_dir.is_dir_lenient(workspace.DISK, d / read),
     )
 
     assert (foreseen, ran) == (reads, reads)
@@ -1983,8 +2110,8 @@ def test_a_linked_restored_directory_reads_as_a_symlink_to_a_directory(
 
     assert (
         state_dir.is_symlink(start, tree),
-        state_dir.is_dir(start, tree),
-        state_dir.is_file(start, tree / "sub" / "a.txt"),
+        state_dir.is_dir_lenient(start, tree),
+        state_dir.is_file_lenient(start, tree / "sub" / "a.txt"),
         start.writes_inside(tmp_path / "data"),
     ) == (True, True, True, (("tree", linked),))
     assert (walk.restored(tree), walk.writes_inside(tmp_path / "data")) == (
@@ -2057,7 +2184,7 @@ def test_replaying_a_directory_restore_keeps_a_later_member_removal(
     assert (view.restored(member), view.lexists(member)) == (None, False)
     assert (replayed.restored(member), replayed.lexists(member)) == (None, False)
     assert replayed.restored(tree) == restore_record.RestoredAt(_DIRECTORY, "")
-    assert state_dir.is_dir(replayed, tree / "empty") is True
+    assert state_dir.is_dir_lenient(replayed, tree / "empty") is True
 
 
 def _helper_check_planned_restore_order(

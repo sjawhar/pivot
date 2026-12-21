@@ -6733,10 +6733,10 @@ def test_the_prediction_uses_no_more_monitoring_tools_than_the_runs_probe(
     assert messages[0] == messages[1]
     if case.held == 6 and not case.alias:
         assert messages[0] is not None
-        assert "could not start an interpreter" in messages[0], messages[0]
+        assert "could not confirm" in messages[0], messages[0]
         assert "sys.monitoring" in messages[0], messages[0]
     elif case.imports and not case.alias:
-        assert messages[0] is not None and "could not start an interpreter" not in messages[0]
+        assert messages[0] is not None and "could not confirm" not in messages[0]
     else:
         assert messages == [None, None]
 

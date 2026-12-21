@@ -1383,13 +1383,14 @@ read and search through effective `os.access`; and sticky-directory restrictions
 `removal.swap_problem`. The rmtree handler decides chmod from `os.lstat`, never chmodding a
 symlink to a directory. An unlink retry and file checkout use `os.stat`
 (`removal.chmod_makes_writable`). Directory removal is CPython 3.13's `shutil.rmtree` walk by
-file descriptors, step for step (`removal._rmtree`), but for its listing: each directory is listed
-in sorted name order (`dir_entries.scandir_entries`), so what a removal that fails partway has
-deleted turns on names alone, and its model (`removal.clear_problem`) lists in the same order
-(`View.entries`). Read-only mounts are checked where each write lands, as the view resolves the
-path (`View.read_only`): unlinking a symlink writes its parent, not its target
-(`state_dir.entry_on_read_only`), and an entry a restore writes, a directory or a hard link,
-stands on the mount of the directory that holds it, not where a link it replaced led.
+file descriptors (`removal._rmtree`), but in three ways: each directory is listed in sorted name
+order (`dir_entries.scandir_entries`), so what a removal that fails partway has deleted turns on
+names alone, and its model (`removal.clear_problem`) lists in the same order (`View.entries`);
+each descriptor still open once the walk fails is closed and the walk's own error propagates;
+and no `shutil.rmtree` audit event is raised. Read-only mounts are checked where each write
+lands, as the view resolves the path (`View.read_only`): unlinking a symlink writes its parent,
+not its target (`state_dir.entry_on_read_only`), and an entry a restore writes, a directory or a
+hard link, stands on the mount of the directory that holds it, not where a link it replaced led.
 
 The restore takes its own lock under the state directory's `locks/` (`cache.restore_lock`).
 Its plan checks making that directory, opening the lock file, then probing the file's

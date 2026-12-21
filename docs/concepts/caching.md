@@ -513,7 +513,11 @@ records and the unlink of its listings and lock, each reading the write bits
 the run's chmods set before it, where a write that fails keeps the instance,
 with the outputs deleted before it gone. A removal deletes an instance's output
 paths in sorted order, in the run and in every prediction. A mapped stage that
-waits names no removal and no orphaned lock file, as it names no instance; a
+waits on a producer the run may still run names no removal and no orphaned lock
+file, as it names no instance. A mapped stage the run blocks behind a failure,
+and every mapped stage of a run refused at its start or where its pool would
+start, is judged by its producer's lock as that run leaves it, so an instance
+whose key that lock lacks counts among the lock files of removed stages. A
 later stage that reads a path an existing instance of it holds, by that
 instance's lock or its `nocommit:` records, `waits` on that mapped stage where
 the run can still expand it.
@@ -596,6 +600,13 @@ under gVisor, `access(2)` refuses a write on a read-only mount for a FIFO or a
 device, which Linux allows as the open does, so a prediction there refuses a
 lock the run opens.
 
+So is the order of a directory's new entries, which the filesystem picks. Where
+the run's earlier writes add a second metadata directory (`.dist-info` or
+`.egg-info`) for a distribution name that a directory on `sys.path` already
+holds, a prediction places the added directory after the existing ones, while
+the run reads them in the filesystem's order, so which one gives the stage's
+`dist:` key can differ.
+
 The child interpreters a prediction starts load a restored extension module from
 an anonymous memory file on Linux, or a private temporary copy elsewhere, rather
 than from the workspace. A platform that forbids executing that scratch file
@@ -634,24 +645,25 @@ in the child, and removed names are absent. Python's filesystem finder uses
 each search entry's own suffixes, including entries added by a static `.pth`
 file or `PYTHONPATH`, and follows links inside regular packages and namespace
 portions through those changes. Setuptools' recognized editable finder reads
-the same changes. Unchanged files keep their native loaders; a ZIP archive's
-modules, restored or not, run the member Python's ZIP importer would select from
-the archive's bytes read through the view, and read members (`pkgutil.get_data`,
-`importlib.resources`) from those bytes too. A loader that a path hook's table
-gives Python's filesystem finder reads a changed file through the view where it
-reads through Python's own file loaders: Python's source, bytecode and extension
-loaders, a subclass that changes only how the source compiles, as typeguard's
-import hook does, and one whose own `get_code` reads the file through theirs, as
-beartype.claw's does. Pivot reads `get_data` and `path_stats` from the loader's
-class, so an override of either counts even when it calls `super()`; and it
-watches the load of a module whose loader class has a `get_code` of its own,
-which counts where that load read the file through no `get_code` of Python's own
-loaders, whatever the load gave. Such a loader reads the disk as it stands, which
-Pivot cannot measure, so the run's children treat its modules as a prediction's
-do: the probe ends at such a module and the pool refuses every file it suspects,
-naming the module, its loader class and the reason, and the interpreter that
-confirms where a worker imports a module leaves a module whose package such a
-loader ran to the place the check's own lookup gives. Custom finders keep the boundary
+the same changes. Unchanged files and untouched ZIP archives keep their native
+loaders. A ZIP archive changed by the run's earlier writes runs the member
+Python's ZIP importer would select from the archive's bytes read through the
+view, and reads members (`pkgutil.get_data`, `importlib.resources`) from those
+bytes too. Loaders in Python's filesystem finder tables read changed files
+through the view when they use Python's own file loaders. Pivot reads
+`get_data` and `path_stats` from the loader's class, so an override counts even
+when it calls `super()`. A custom `get_code` counts only when its load reads the
+module's own file through the patched `get_data`; another file does not count.
+`LazyLoader` around a custom `get_code` is refused because it defers that read
+until after the watched load. Otherwise, Python's `importlib.util.LazyLoader` is
+checked through its inner loader. When Pivot cannot measure the loader's reads,
+the probe ends at its module and the pool refuses every suspected file, naming
+the module, loader class and reason. This also applies when user code catches
+the first refusal. A class
+read is checked at lookup, so `importlib.util.find_spec` for an optional module
+can refuse even if the module never loads. The confirming interpreter leaves a
+module whose package used such a loader at the place the check's own lookup
+gives. Custom finders keep the boundary
 described above, and a file that code in the probe interpreters reads itself
 keeps the boundary described below. The overlay in a probe interpreter shares
 that interpreter's one monitoring tool when import attribution needs it, and
@@ -891,6 +903,19 @@ mode. A file that cannot be a link is a private copy in the tree (see
 [Content-Addressable Cache](#content-addressable-cache)). A marked tree is used without a
 check, so an object changed outside Pivot shows through each tree that links it: a published
 object must never change, its mode included.
+
+Each mode leaves a restored file with its cache object's modification time. Python loads a
+module's cached bytecode (`__pycache__/<name>.<tag>.pyc`) wherever its header holds the source's
+size and modification time in whole seconds, so bytecode compiled from other content of that
+size and second would run in place of a restored module. A restore of a Python source file (a
+suffix of `importlib.machinery.SOURCE_SUFFIXES`) therefore removes its bytecode, at each
+optimization level, once it has restored the file: a stage output, a tracked file, `pivot
+checkout` and `pivot get` alike. A directory output's restore replaces the whole directory, its
+`__pycache__` directories included (`pivot checkout --only-missing` restores files in place only
+where the directory holds no file its listing lacks), so it removes only its modules' bytecode
+that a bytecode prefix (`PYTHONPYCACHEPREFIX`) keeps outside it. Where that bytecode cannot be
+removed (in a `__pycache__` this user cannot search, say), the restore fails after it wrote the
+file, and a prediction of the run says so.
 
 The default order is `hardlink → symlink → copy`. A hard link refused because
 the cache object already has as many links as the filesystem allows (65,000 on

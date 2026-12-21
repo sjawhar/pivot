@@ -8,23 +8,23 @@ mapped stage that walk does not reach, or that a run refused at its start or whe
 start never expands, is one the run does not expand: an instance whose lock names it is judged by
 its key in the producer's listing as that run leaves it, counted where the key left it, and kept
 where the listing holds it or nothing proves which keys it holds. The run leaves the lock of a
-producer it does not run as it stands.
+producer it neither runs nor restores as it stands: a run refused at its start restores nothing,
+and one whose pool refuses to start keeps what it settled before that point.
 """
 
 from __future__ import annotations
 
-import contextlib
+import errno
 import functools
 import json
 import shutil
 from typing import TYPE_CHECKING
 
-import click.testing
 import pytest
 
 from conftest import isolated_pivot_dir
-from pivot import cli, discovery, orphans, project
-from pivot.config import io as config_io
+from pivot import cli, discovery, orphans
+from pivot.engine import worker_pool
 from pivot.storage import lock
 from tests import helpers
 from tests import test_orphan_removal as orphan_removal
@@ -32,7 +32,11 @@ from tests.cli import map_removal_project
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable
+
+    import click.testing
+    from pytest_mock import MockerFixture
+
 
 _PLAN = """\
 import pathlib
@@ -94,8 +98,9 @@ with Pipeline("p") as pipeline:
 )
 
 
-def _helper_commit(runner: click.testing.CliRunner, *targets: str) -> list[click.testing.Result]:
-    return [runner.invoke(cli.cli, ["commit", target]) for target in targets]
+def _helper_commit(root: pathlib.Path, home: pathlib.Path, *targets: str) -> None:
+    for target in targets:
+        helpers.ok(helpers.run_pivot(root, home, "commit", target))
 
 
 def _helper_lock_lines(result: click.testing.Result) -> list[str]:
@@ -108,41 +113,6 @@ def projects(tmp_path_factory: pytest.TempPathFactory) -> helpers.SharedProjects
     return helpers.SharedProjects(tmp_path_factory, "status-lock-report-targets-projects")
 
 
-def _helper_built(
-    build: Callable[[click.testing.CliRunner, pathlib.Path], object], directory: pathlib.Path
-) -> None:
-    """The project ``build`` makes in ``directory``, made as ``isolated_pivot_dir`` makes one:
-    with ``directory`` the working directory and the project root and its configuration found
-    there."""
-    try:
-        with pytest.MonkeyPatch.context() as patch:
-            patch.chdir(directory)
-            for made in (".pivot", ".git"):
-                (directory / made).mkdir()
-            project._project_root_cache = None
-            build(click.testing.CliRunner(), directory)
-    finally:
-        project._project_root_cache = None
-        config_io.clear_config_cache()
-
-
-@contextlib.contextmanager
-def _helper_copied(
-    runner: click.testing.CliRunner,
-    tmp_path: pathlib.Path,
-    projects: helpers.SharedProjects,
-    key: str,
-    build: Callable[[click.testing.CliRunner, pathlib.Path], object],
-) -> Iterator[pathlib.Path]:
-    """``isolated_pivot_dir`` holding a copy of the project ``build`` makes, built once a session
-    under ``key`` (``helpers.SharedProjects``)."""
-    with isolated_pivot_dir(runner, tmp_path) as root:
-        for made in (".pivot", ".git"):
-            (root / made).rmdir()
-        projects.copy(key, functools.partial(_helper_built, build), root)
-        yield root
-
-
 def _helper_split_keys(root: pathlib.Path, keys: tuple[str, ...]) -> None:
     """p/split's output on disk holding a file for each of ``keys``."""
     split = root / "data" / "p" / "split"
@@ -153,8 +123,8 @@ def _helper_split_keys(root: pathlib.Path, keys: tuple[str, ...]) -> None:
 
 
 def _helper_project(
-    runner: click.testing.CliRunner,
     root: pathlib.Path,
+    home: pathlib.Path,
     *,
     row: tuple[str, ...],
     locked: tuple[str, ...],
@@ -173,17 +143,16 @@ def _helper_project(
     (plots / "keep.yaml").write_text("keep: 1\n")
     (root / "pipeline.py").write_text(_SPLIT_OVER_PLOTS)
     _helper_split_keys(root, row)
-    committed = _helper_commit(runner, "p/split")
+    _helper_commit(root, home, "p/split")
     (root / "pipeline.py").write_text(_COUNT_MAPPED)
     orphan_removal._plan_files(root, ("a",))
     (plots / "count@a.yaml").write_text("count: 1\n")
-    committed.extend(_helper_commit(runner, "p/plan", "p/count"))
+    _helper_commit(root, home, "p/plan", "p/count")
     (root / "pipeline.py").write_text(_SPLIT_OVER_PLOTS)
     _helper_split_keys(root, locked)
     for key in locked:
         (root / "data" / "p" / f"part@{key}.yaml").write_text("part: 1\n")
-    committed.extend(_helper_commit(runner, "p/split", "p/part"))
-    assert [result.exit_code for result in committed] == [0] * 5, [r.output for r in committed]
+    _helper_commit(root, home, "p/split", "p/part")
     if refused:
         stages = lock.get_stages_dir(root / ".pivot")
         shutil.copyfile(
@@ -229,7 +198,8 @@ def test_status_of_targets_counts_the_lock_files_their_run_leaves(  # noqa: PLR0
     p/part@z's where p/split's listing, as the run leaves it, lacks z."""
     key = f"split-{'-'.join(row)}-locked-{'-'.join(locked)}-refused-{refused}"
     build = functools.partial(_helper_project, row=row, locked=locked, refused=refused)
-    with _helper_copied(runner, tmp_path, projects, key, build) as root:
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        projects.isolated_project(key, build, root)
         shown = runner.invoke(cli.cli, ["status", target, "--json"])
         ran = runner.invoke(cli.cli, ["repro", target, "--jsonl"])
         completed = helpers.completed_stages(ran.stdout)
@@ -278,9 +248,7 @@ with Pipeline("p") as pipeline:
 )
 
 
-def _helper_part_project(
-    runner: click.testing.CliRunner, root: pathlib.Path, row: tuple[str, ...]
-) -> None:
+def _helper_part_project(root: pathlib.Path, home: pathlib.Path, row: tuple[str, ...]) -> None:
     """``_PART_BESIDE_OTHER`` with p/plan committed over ``row``, which leaves the local run-cache
     row of that input, then p/plan, p/part and p/other committed over y and z; p/part@z's lock
     is then a copy of p/part@y's, which names p/part@y's output, so a run refuses to remove it."""
@@ -290,12 +258,11 @@ def _helper_part_project(
     (root / "data" / "p").mkdir(parents=True)
     (root / "data" / "p" / "other.txt").write_text("other\n")
     orphan_removal._plan_files(root, row)
-    committed = _helper_commit(runner, "p/plan")
+    _helper_commit(root, home, "p/plan")
     orphan_removal._plan_files(root, ("y", "z"))
     for key in ("y", "z"):
         (root / "data" / "p" / f"part@{key}.yaml").write_text("part: 1\n")
-    committed.extend(_helper_commit(runner, "p/plan", "p/part", "p/other"))
-    assert [result.exit_code for result in committed] == [0] * 4, [r.output for r in committed]
+    _helper_commit(root, home, "p/plan", "p/part", "p/other")
     stages = lock.get_stages_dir(root / ".pivot")
     shutil.copyfile(
         lock.StageLock("p/part@y", stages).path, lock.StageLock("p/part@z", stages).path
@@ -320,23 +287,22 @@ def _helper_no_producer_lock(root: pathlib.Path) -> None:
         (stages / name).unlink()
 
 
-def _helper_row_y(runner: click.testing.CliRunner, root: pathlib.Path) -> None:
+def _helper_row_y(root: pathlib.Path, home: pathlib.Path) -> None:
     """``_helper_part_project`` over the run-cache row of p/plan's input y alone."""
-    _helper_part_project(runner, root, ("y",))
+    _helper_part_project(root, home, ("y",))
 
 
-def _helper_row_yz(runner: click.testing.CliRunner, root: pathlib.Path) -> None:
+def _helper_row_yz(root: pathlib.Path, home: pathlib.Path) -> None:
     """``_helper_part_project`` over the run-cache row of p/plan's input y and z."""
-    _helper_part_project(runner, root, ("y", "z"))
+    _helper_part_project(root, home, ("y", "z"))
 
 
-def _helper_y_alone(runner: click.testing.CliRunner, root: pathlib.Path) -> None:
+def _helper_y_alone(root: pathlib.Path, home: pathlib.Path) -> None:
     """``_helper_row_yz``'s project, then p/plan committed over y alone: its lock lists y, and
     p/part@z keeps its lock, which names p/part."""
-    _helper_row_yz(runner, root)
+    _helper_row_yz(root, home)
     orphan_removal._plan_files(root, ("y",))
-    (committed,) = _helper_commit(runner, "p/plan")
-    assert committed.exit_code == 0, committed.output
+    _helper_commit(root, home, "p/plan")
 
 
 # ``_PART_BESIDE_OTHER`` with p/b, which reads data/raw/absent.txt, which no file is: the run
@@ -377,6 +343,62 @@ def _helper_refused_input_of_the_row(root: pathlib.Path) -> None:
     _helper_refused(root)
 
 
+# ``_PART_BESIDE_OTHER`` with p/part's code edited, so an instance whose lock matches runs again
+_PART_EDITED = _PART_BESIDE_OTHER.replace(
+    'return {"part": entry["value"]}', 'return {"part": entry["value"] + 1}'
+)
+
+
+def _helper_part_runs(root: pathlib.Path) -> None:
+    """``_helper_input_of_the_row`` with p/part's code edited (``_PART_EDITED``): the run
+    restores p/plan from the row, expands p/part over y, refuses to remove p/part@z and sends
+    p/part@y to a worker."""
+    _helper_input_of_the_row(root)
+    (root / "pipeline.py").write_text(_PART_EDITED)
+
+
+def _helper_part_runs_json_hidden(root: pathlib.Path) -> None:
+    """``_helper_part_runs`` with `json.py` in the project root, which hides a module the run's
+    workers import: the run's pool refuses to start when p/part@y goes to a worker, after the run
+    restored p/plan and expanded p/part."""
+    _helper_part_runs(root)
+    (root / "json.py").write_text("")
+
+
+def _helper_plan_runs_json_hidden(root: pathlib.Path) -> None:
+    """p/plan's input `y: 2`, of no run-cache row, with `json.py` in the project root: p/plan is
+    the first stage the run sends to a worker, where its pool refuses to start."""
+    (root / "data" / "raw" / "plan.yaml").write_text("y: 2\n")
+    (root / "json.py").write_text("")
+
+
+def _helper_row_wy(root: pathlib.Path, home: pathlib.Path) -> None:
+    """``_PART_BESIDE_OTHER`` with p/plan and p/part committed over w and y, which leaves the
+    local run-cache row of that input and p/part@w's lock, then p/plan, p/part and p/other
+    committed over y and z: p/plan's lock lists y and z, and p/part@w keeps its lock, which
+    names p/part."""
+    (root / "pipeline.py").write_text(_PART_BESIDE_OTHER)
+    (root / "data" / "raw").mkdir(parents=True)
+    (root / "data" / "raw" / "other.txt").write_text("other\n")
+    (root / "data" / "p").mkdir(parents=True)
+    (root / "data" / "p" / "other.txt").write_text("other\n")
+    orphan_removal._plan_files(root, ("w", "y"))
+    for key in ("w", "y", "z"):
+        (root / "data" / "p" / f"part@{key}.yaml").write_text("part: 1\n")
+    _helper_commit(root, home, "p/plan", "p/part")
+    orphan_removal._plan_files(root, ("y", "z"))
+    _helper_commit(root, home, "p/plan", "p/part", "p/other")
+    assert map_removal_project.instance_files(root, "p/part@w") == ["p/part@w.lock"]
+
+
+def _helper_refused_input_wy(root: pathlib.Path) -> None:
+    """p/plan's input back to w and y, the input of its run-cache row, in a run that refuses
+    (``_helper_refused``): its walk restores p/plan from the row and registers p/part@w and
+    p/part@y, while p/plan's lock, which the refused run leaves, lists y and z."""
+    (root / "data" / "raw" / "plan.yaml").write_text("w: 1\ny: 1\n")
+    _helper_refused(root)
+
+
 # p/plan reads what p/make writes and writes a directory, over which p/part is mapped
 _PART_OVER_MADE = """\
 from typing import Annotated
@@ -406,7 +428,7 @@ with Pipeline("p") as pipeline:
 """
 
 
-def _helper_made(runner: click.testing.CliRunner, root: pathlib.Path) -> None:
+def _helper_made(root: pathlib.Path, home: pathlib.Path) -> None:
     """``_PART_OVER_MADE`` with p/make, p/plan and p/part committed over y and z, then p/plan
     committed over y alone: p/plan's lock lists y, and p/part@z keeps its lock, which names
     p/part."""
@@ -419,10 +441,9 @@ def _helper_made(runner: click.testing.CliRunner, root: pathlib.Path) -> None:
     for key in ("y", "z"):
         (output / "plan" / f"{key}.yaml").write_text("value: 1\n")
         (output / f"part@{key}.yaml").write_text("part: 1\n")
-    committed = _helper_commit(runner, "p/make", "p/plan", "p/part")
+    _helper_commit(root, home, "p/make", "p/plan", "p/part")
     (output / "plan" / "z.yaml").unlink()
-    committed.extend(_helper_commit(runner, "p/plan"))
-    assert [result.exit_code for result in committed] == [0] * 4, [r.output for r in committed]
+    _helper_commit(root, home, "p/plan")
     assert map_removal_project.instance_files(root, "p/part@z") == ["p/part@z.lock"]
 
 
@@ -498,6 +519,18 @@ _FIXED_BEFORE_THE_RUN = [
         [map_removal_project.removed_stage_report(1)],
         id="a-run-that-expands-control",
     ),
+    pytest.param(
+        _helper_row_y,
+        _helper_part_runs_json_hidden,
+        [map_removal_project.removed_stage_report(1)],
+        id="a-pool-start-refused-after-the-producers-restore",
+    ),
+    pytest.param(
+        _helper_y_alone,
+        _helper_plan_runs_json_hidden,
+        [map_removal_project.removed_stage_report(1)],
+        id="a-pool-start-refused-at-the-producer",
+    ),
 ]
 """Each project, change and lock-file report of a run that leaves p/plan's lock as it stands
 before the run, or as its restore from a row writes it, so the report before the run gives what
@@ -518,29 +551,47 @@ before the run, ``test_a_run_leaves_the_lock_files_status_counts_before_it`` aft
         pytest.param(
             _helper_made, _helper_plan_listing_lost, [], id="the-producers-listing-is-lost"
         ),
+        pytest.param(
+            _helper_row_y,
+            _helper_part_runs,
+            [map_removal_project.removed_stage_report(1)],
+            id="a-run-past-its-pool-start-control",
+        ),
+        pytest.param(
+            _helper_row_wy,
+            _helper_refused_input_wy,
+            [map_removal_project.removed_stage_report(1)],
+            id="a-refused-run-whose-walk-registers-an-instance-the-lock-lacks",
+        ),
     ],
 )
 def test_status_judges_an_instance_by_the_producers_lock_a_run_leaves(  # noqa: PLR0913 - the case beside the fixtures
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
     projects: helpers.SharedProjects,
-    build: Callable[[click.testing.CliRunner, pathlib.Path], None],
+    build: Callable[[pathlib.Path, pathlib.Path], None],
     arrange: Callable[[pathlib.Path], None],
     reported: list[str],
 ) -> None:
-    """`pivot status` counts p/part@z's lock, of an instance of p/part the run does not expand,
-    where z left p/plan's listing as the run leaves it. The run leaves p/plan's lock as it
-    stands where it does not run p/plan: a producer blocked behind a stage the run fails, and
-    every producer of a run that refuses before any stage or where its pool would start. So
-    p/plan's lock, listing y alone, counts p/part@z in those: where the start refuses, whether
-    or not its walk restores a stage (p/other), and where the pool start refuses, judged by the
-    walk's state there. A refused run whose walk restores p/plan from a row listing y alone
-    leaves p/plan's lock listing y and z, so it keeps p/part@z, where the same run unrefused
-    expands p/part over y and keeps p/part@z's lock, whose removal it refuses. Where the run runs
-    p/plan, its new listing is not known before the run, so p/part@z is kept; so it is where
-    p/plan's lock or its listing cannot be read, beside the blocked producer whose lock lists y,
-    the control of both."""
-    with _helper_copied(runner, tmp_path, projects, build.__name__, build) as root:
+    """`pivot status` counts an instance's lock, of p/part where the run does not expand it,
+    where its key left p/plan's listing as the run leaves it. The run leaves p/plan's lock as it
+    stands where it does not run p/plan: a producer blocked behind a stage the run fails, every
+    producer of a run that refuses before any stage, and, of a run whose pool refuses to start,
+    each producer that has not settled as current by then, the pool-start stage itself among
+    them. So p/plan's lock, listing y alone, counts p/part@z in those: where the start refuses,
+    whether or not its walk restores a stage (p/other), and where the pool refuses to start at
+    a stage before p/plan, or at p/plan. Where the pool refuses to start after the run restored
+    p/plan from a row listing y alone and expanded p/part over y, the run leaves the restored
+    lock and p/part@z's lock, whose removal it refuses, so it counts p/part@z, as the same run
+    does past its pool start. A refused run whose walk restores p/plan from a row leaves p/plan's
+    lock as it stands, listing y and z: it keeps p/part@z, where the same run unrefused expands
+    p/part over y and keeps p/part@z's lock, whose removal it refuses; and it counts p/part@w,
+    whose key that lock lacks, though the walk registered p/part@w from the row. Where the run
+    runs p/plan, its new listing is not known before the run, so p/part@z is kept; so it is
+    where p/plan's lock or its listing cannot be read, beside the blocked producer whose lock
+    lists y, the control of both."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        projects.isolated_project(build.__name__, build, root)
         arrange(root)
         shown = runner.invoke(cli.cli, ["status", "--json"])
 
@@ -571,7 +622,7 @@ def test_a_run_leaves_the_lock_files_status_counts_before_it(  # noqa: PLR0913 -
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
     projects: helpers.SharedProjects,
-    build: Callable[[click.testing.CliRunner, pathlib.Path], None],
+    build: Callable[[pathlib.Path, pathlib.Path], None],
     arrange: Callable[[pathlib.Path], None],
     reported: list[str],
 ) -> None:
@@ -579,13 +630,38 @@ def test_a_run_leaves_the_lock_files_status_counts_before_it(  # noqa: PLR0913 -
     p/plan's lock listing y, where status before it counts that lock; and p/plan's lock listing
     z, or no lock of p/part@z, where status counts none. No stage runs: each run refuses,
     fails or blocks p/plan, or restores it from its row."""
-    with _helper_copied(runner, tmp_path, projects, build.__name__, build) as root:
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        projects.isolated_project(build.__name__, build, root)
         arrange(root)
         ran = runner.invoke(cli.cli, ["repro", "--jsonl"])
         left = _helper_left_unheld(root)
 
     assert "ran" not in helpers.stage_statuses(ran.stdout).values(), ran.output
     assert left == reported
+
+
+def test_status_fails_where_the_pool_start_check_fails_as_the_run_does(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
+    mocker: MockerFixture,
+) -> None:
+    """The check of what the run's workers import (``worker_pool.refuse_hidden_dependencies``)
+    fails with an error that is no refusal. The run takes only the check's refusal
+    (``exceptions.HiddenDependencyError``) as its pool refusing to start, and raises any other
+    error; `pivot status`, which asks that check where p/make goes to a worker, fails with it
+    too, as the command fails on any error, and counts nothing as left at the pool start."""
+    error = OSError(errno.EIO, "the check could not read the project")
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        projects.isolated_project(_helper_made.__name__, _helper_made, root)
+        _helper_make_runs(root)
+        mocker.patch.object(
+            worker_pool, "refuse_hidden_dependencies", autospec=True, side_effect=error
+        )
+        shown = runner.invoke(cli.cli, ["status", "--json"])
+
+    assert shown.exit_code == 1, shown.output
+    assert "the check could not read the project" in shown.output, shown.output
 
 
 @pytest.mark.parametrize(
@@ -615,7 +691,7 @@ def test_status_of_targets_judges_an_unreached_instance_by_its_producers_lock_af
     tmp_path: pathlib.Path,
     projects: helpers.SharedProjects,
     target: str,
-    build: Callable[[click.testing.CliRunner, pathlib.Path], None],
+    build: Callable[[pathlib.Path, pathlib.Path], None],
     arrange: Callable[[pathlib.Path], None],
     reported: list[str],
 ) -> None:
@@ -631,7 +707,8 @@ def test_status_of_targets_judges_an_unreached_instance_by_its_producers_lock_af
     writes (``status.WalkResult.decided_lock``): judged by its lock on disk, which lists z, the
     report counts no file. The last guards a producer whose lock cannot prove the key left: a
     report that counts its instance there counts one file."""
-    with _helper_copied(runner, tmp_path, projects, build.__name__, build) as root:
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        projects.isolated_project(build.__name__, build, root)
         arrange(root)
         before = runner.invoke(cli.cli, ["status", target, "--json"])
         ran = runner.invoke(cli.cli, ["repro", target, "--jsonl"])
@@ -672,22 +749,19 @@ with Pipeline("p") as pipeline:
 )
 
 
-def _helper_wrap_project(
-    runner: click.testing.CliRunner, root: pathlib.Path, row: tuple[str, ...]
-) -> None:
+def _helper_wrap_project(root: pathlib.Path, home: pathlib.Path, row: tuple[str, ...]) -> None:
     """``_WRAP_OVER_PART`` with p/plan committed over ``row``, which leaves the local run-cache
     row of that input, then p/plan, p/part and p/wrap committed over y and z; p/part@z's and
     p/wrap@z's locks are then copies of their @y's, which name the @y outputs, so a run refuses
     to remove either."""
     (root / "pipeline.py").write_text(_WRAP_OVER_PART)
     orphan_removal._plan_files(root, row)
-    committed = _helper_commit(runner, "p/plan")
+    _helper_commit(root, home, "p/plan")
     orphan_removal._plan_files(root, ("y", "z"))
     for key in ("y", "z"):
         (root / "data" / "p" / f"part@{key}.yaml").write_text("part: 1\n")
         (root / "data" / "p" / f"wrap@{key}.yaml").write_text("wrap: 1\n")
-    committed.extend(_helper_commit(runner, "p/plan", "p/part", "p/wrap"))
-    assert [result.exit_code for result in committed] == [0] * 4, [r.output for r in committed]
+    _helper_commit(root, home, "p/plan", "p/part", "p/wrap")
     stages = lock.get_stages_dir(root / ".pivot")
     for stage in ("p/part", "p/wrap"):
         shutil.copyfile(
@@ -695,14 +769,14 @@ def _helper_wrap_project(
         )
 
 
-def _helper_wrap_row_y(runner: click.testing.CliRunner, root: pathlib.Path) -> None:
+def _helper_wrap_row_y(root: pathlib.Path, home: pathlib.Path) -> None:
     """``_helper_wrap_project`` over the run-cache row of p/plan's input y alone."""
-    _helper_wrap_project(runner, root, ("y",))
+    _helper_wrap_project(root, home, ("y",))
 
 
-def _helper_wrap_row_yz(runner: click.testing.CliRunner, root: pathlib.Path) -> None:
+def _helper_wrap_row_yz(root: pathlib.Path, home: pathlib.Path) -> None:
     """``_helper_wrap_project`` over the run-cache row of p/plan's input y and z."""
-    _helper_wrap_project(runner, root, ("y", "z"))
+    _helper_wrap_project(root, home, ("y", "z"))
 
 
 def _helper_input_y_alone(root: pathlib.Path) -> None:
@@ -741,7 +815,7 @@ def test_status_of_targets_judges_a_chained_mapped_stages_instance_by_its_root_p
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
     projects: helpers.SharedProjects,
-    build: Callable[[click.testing.CliRunner, pathlib.Path], None],
+    build: Callable[[pathlib.Path, pathlib.Path], None],
     arrange: Callable[[pathlib.Path], None],
     before: list[str],
     after: list[str],
@@ -757,7 +831,8 @@ def test_status_of_targets_judges_a_chained_mapped_stages_instance_by_its_root_p
     status after it counts both. The first case guards that p/wrap takes p/plan's directory as
     its source (``compose``'s ``map_source``): a report that finds no keys for it keeps p/wrap@z
     and counts one file."""
-    with _helper_copied(runner, tmp_path, projects, build.__name__, build) as root:
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        projects.isolated_project(build.__name__, build, root)
         arrange(root)
         shown = runner.invoke(cli.cli, ["status", "p/plan", "--json"])
         ran = runner.invoke(cli.cli, ["repro", "p/plan", "--jsonl"])

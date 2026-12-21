@@ -580,7 +580,7 @@ def _lstat_mode(path: str | pathlib.Path, view: state_dir_mod.View) -> int | Non
     file type) when ``lstat`` fails otherwise.
 
     The checks below ask this first, so a path where nothing is costs one read. Only
-    ``_find_sidecars`` reads on past a 0: it asks ``state_dir.is_file`` and
+    ``_find_sidecars`` reads on past a 0: it asks ``state_dir.is_file_lenient`` and
     ``state_dir.is_symlink`` through ``view`` whether a sidecar stands there, and the last raises
     each error but no file and a path it cannot encode. ``_find_in_tree`` walks only a path this
     reads as a directory. A string ``_find_sidecars`` gives goes to ``View.lstat`` as it is, so
@@ -605,7 +605,7 @@ def is_stage_member(  # noqa: PLR0913 - the sidecar beside where its content is 
     """Whether the ``*.pvt`` at ``pvt_path``, whose bytes are at ``located`` and parse to
     ``data``, is a member: listed, and either unparsed or holding a recorded content as the
     run's downloads leave it (``published``) and as read through ``view`` (``_current_hash``).
-    The start's member check (``member_skip.own_member_skip``) passes the start's stores."""
+    Every command that discovers sidecars uses this check (``member_skip.own_member_skip``)."""
     if pvt_path not in members:
         return False
     return data is None or _current_hash(located, published, view) in members[pvt_path]
@@ -626,19 +626,19 @@ def read_sidecar(
         if record is None:
             return None
         try:
-            return track.read_pvt_bytes(published.file_bytes(record["hash"]), path)
+            return track.read_pvt_bytes(published.file_bytes(record["hash"]), path, view=view)
         except OSError:
             return None
     if view.removed(path):
         return None
     try:
-        data = track.read_pvt_bytes(workspace.read_bytes(view, path, published), path)
+        data = track.read_pvt_bytes(workspace.read_bytes(view, path, published), path, view=view)
     except (FileNotFoundError, PermissionError):
         data = None
     if data is not None or not state_dir_mod.is_symlink(view, path):
         return data
     linked = published.linked_bytes(path, view)
-    return None if linked is None else track.read_pvt_bytes(linked, path)
+    return None if linked is None else track.read_pvt_bytes(linked, path, view=view)
 
 
 def _find_sidecars(  # noqa: PLR0913 - the walk's bounds beside what it reads
@@ -670,7 +670,7 @@ def _find_sidecars(  # noqa: PLR0913 - the walk's bounds beside what it reads
                 or (
                     mode == 0
                     and (
-                        state_dir_mod.is_file(view, pvt_path)
+                        state_dir_mod.is_file_lenient(view, pvt_path)
                         or state_dir_mod.is_symlink(view, pvt_path)
                     )
                 )
@@ -695,7 +695,7 @@ def _find_in_tree(  # noqa: PLR0913 - the walk's place beside what it reads
     moved_to: pathlib.Path | None = None,
 ) -> None:
     """Add to ``found`` each ``*.pvt`` under ``output_path`` that is not one of its members, read
-    as the run's downloads leave it (``published``, ``read_sidecar``, ``_is_member``), and each
+    as the run's downloads leave it (``published``, ``read_sidecar``, ``is_stage_member``), and each
     directory there Pivot cannot read, as the run's walk meets them once its earlier writes ran
     (``_walk_viewed``, through ``view``).
 
@@ -748,14 +748,14 @@ def _walk_viewed(
     """Each entry under ``directory`` that the run's walk of it (``os.walk``, top down, entering
     no symlink) meets once the run's earlier writes ran, read through ``view`` (``View.walk``):
     its relpath there, and whether the walk sorts it as a directory, as ``os.walk`` sorts a
-    symlink by following it (``state_dir.is_dir`` through ``view``: one naming a directory, a
-    restored one included, is a directory the walk does not enter, and any other a file, one
-    whose resolution meets a removed entry included). Each error the walk meets listing a
-    directory goes to ``on_error``, as ``os.walk``'s ``onerror``; without ``on_error`` the walk
-    goes on past it."""
+    symlink by following it (``state_dir.is_dir_lenient`` through ``view``: one naming a
+    directory, a restored one included, is a directory the walk does not enter; any other is a
+    file, including one whose resolution meets a removed entry). Each error the walk meets
+    listing a directory goes to ``on_error``, as ``os.walk``'s ``onerror``; without ``on_error``
+    the walk goes on past it."""
     for relpath, kind in view.walk(directory, on_error):
         if kind == stat.S_IFLNK:
-            yield relpath, state_dir_mod.is_dir(view, directory / relpath)
+            yield relpath, state_dir_mod.is_dir_lenient(view, directory / relpath)
         else:
             yield relpath, kind == stat.S_IFDIR
 
@@ -1096,7 +1096,7 @@ def control_path_refusal(
     state_root = state_dir_mod.locate_state_dir(root)
     cache_root = (
         config.locate_cache_dir(root)
-        if state_dir_mod.is_dir(view, root / ".pivot")
+        if state_dir_mod.is_dir_lenient(view, root / ".pivot")
         else state_root / "cache"
     )
     protected = _metadata_controls(

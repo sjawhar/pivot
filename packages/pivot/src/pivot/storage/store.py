@@ -586,7 +586,6 @@ class WorkspaceStore:
             output_hash,
             self._cache_dir,
             foreseen,
-            published=published,
             checkout_modes=self._checkout_modes,
             stale_cleanup=stale_cleanup,
         )
@@ -619,7 +618,7 @@ class WorkspaceStore:
         """
         path = self._resolve_path(ref)
         if ref.directory is None and (
-            ref.tag == types.ArtifactTag.DIRECTORY or state_dir_mod.is_dir(view, path)
+            ref.tag == types.ArtifactTag.DIRECTORY or state_dir_mod.is_dir_lenient(view, path)
         ):
             ignored = self._input_member_filter(ref, view, published)
             hashed = cache.hash_directory(

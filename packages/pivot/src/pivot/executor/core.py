@@ -4313,10 +4313,12 @@ def verify_tracked_files(  # noqa: PLR0913 - the run's options for its pre-fligh
             holds inline that the run's reads of the stages' locks store before this pass; one
             given another cache (a library run's) reads the configured cache as it stands, which
             the run's reads leave alone. The restore's plan reads each missing directory's listing
-            through it, and so do the discovery and the hashes of the tracked paths.
-        view: How the control-path check of the restores and the hashes of every pass read the
-            workspace: the start's view (``lock.view_of`` of its foresight), which holds nothing
-            before this pass; ``workspace.DISK`` in the run.
+            through it, and so do the hashes of the tracked paths and a prediction's discovery of
+            them; the run's discovery, which records its walk, reads the cache as it stands.
+        view: How a prediction's discovery of the tracked files, the control-path check of the
+            restores and the hashes of every pass read the workspace: the start's view
+            (``lock.view_of`` of its foresight), which holds nothing before this pass;
+            ``workspace.DISK`` in the run.
 
     Returns:
         The tracked files still missing (the absolute normalized paths discovery gives),

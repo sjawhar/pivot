@@ -480,7 +480,7 @@ def hash_output(
     that removal ran, and an entry a restore of the run writes is read as it writes it
     (``View.restored``).
     """
-    if state_dir_mod.is_dir(view, path):
+    if state_dir_mod.is_dir_lenient(view, path):
         hashed = cache.hash_directory(
             path,
             state_db,

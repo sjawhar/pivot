@@ -292,6 +292,43 @@ def test_a_directory_the_run_made_in_an_orphan_it_removes_is_made_again_for_a_wr
         assert (inside / "written.yaml").read_text() == "value: 2\n"
 
 
+@pytest.mark.usefixtures("set_project_root")
+def test_an_orphans_later_output_remakes_the_restore_lock_directory_an_earlier_output_removed(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The first output contains the instance's restore locks. Removing it deletes the lock
+    directory while the run still remembers making it; the second output's lock open must
+    remake that directory before the removal can finish."""
+    first = tmp_path / "data" / "a"
+    second = tmp_path / "data" / "z"
+    state_dir = first / "state"
+    locks = state_dir / "locks"
+    first.mkdir(parents=True)
+    second.write_text("stage output\n")
+    published = cache.Published(None)
+    claims = ownership.StageClaims(
+        locked={},
+        no_commit={},
+        recorder=None,
+        cache_dir=None,
+        published=published,
+        view=workspace.DISK,
+    )
+    plan = orphans.OrphanRemoval([first, second], claims, [], [], state_dir)
+    store = store_mod.WorkspaceStore(tmp_path, "pipe", {})
+    token = state_dir_mod.begin_invocation(report=False)
+    try:
+        config.forget_made_dirs()
+        config.make_dirs(locks)
+        orphans.RemovalWrites(store, foresight=None).remove_outputs("pipe/stage@old", plan)
+    finally:
+        state_dir_mod.end_invocation(token)
+
+    assert not second.exists()
+    assert locks.is_dir()
+    assert not (first / "state" / "stages").exists()
+
+
 def test_a_key_the_producers_listing_holds_now_is_kept(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:

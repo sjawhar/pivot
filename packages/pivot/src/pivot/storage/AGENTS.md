@@ -39,10 +39,10 @@ Test: `uv run pytest packages/pivot/tests/storage -n auto`.
 - `cache.hash_directory` leaves out members (`ignored`) for one reason only: a `pipeline.input`
   directory's `.pivotignore` rule (`WorkspaceStore.hash_artifact`). In a prediction it hashes the
   directory as the run's earlier writes inside it leave it (`state_dir.View.writes_inside`): its walk
-  reads nothing at or below an entry a write lands at, and the writes then apply to the listing
-  in the run's order (`restore_record.written_listing`). Outputs, tracked data and restores
-  otherwise hash every file (a file left out is lost on restore); no restore reads an `=inputs`
-  listing.
+  reads nothing at or below an entry a write lands at, and the writes then apply to the listing,
+  the shallower first (`restore_record.written_listing`). Outputs, tracked data and restores
+  otherwise hash every regular file and every link to a cache object (a file left out is lost on
+  restore), and raise where an entry's type cannot be read; no restore reads an `=inputs` listing.
 - `ignore.py` is a port of git's matcher; keep it a port (a regex backtracks where `dowild`
   aborts). `packages/pivot/tests/storage/test_input_ignore_matches_git.py` compares it with git.
 - `track.discover_pvt_files` finds every `.pvt` that `os.walk` finds: never prune it by directory

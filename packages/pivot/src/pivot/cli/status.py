@@ -140,7 +140,9 @@ def _left_by_the_run(
     expansions the walk registered), where it refuses before any stage, a file it cannot read
     (``OSError``) among the refusals, leaves every file as it stands, so None; where the run's
     pool refuses to start (``cli_helpers.refuse_as_the_pool_start``), the state of the walk at
-    that point (``WalkResult.at_pool_start``); else the walk."""
+    that point (``WalkResult.pool_start_state``); else the walk. As the run, it takes only the
+    pool check's refusal (``exceptions.HiddenDependencyError``) as one, and raises any other
+    error of that check."""
     try:
         with _warnings_held_back():
             cli_helpers.predicted_start(
@@ -158,11 +160,14 @@ def _left_by_the_run(
             )
     except (exceptions.PivotError, OSError):
         return None
+    at_pool_start = walked.pool_start_state
+    if at_pool_start is None:
+        return walked
     try:
         with _warnings_held_back():
-            cli_helpers.refuse_as_the_pool_start(pipeline, walked)
-    except (exceptions.PivotError, OSError):
-        return walked.at_pool_start()
+            cli_helpers.refuse_as_the_pool_start(pipeline, at_pool_start)
+    except exceptions.HiddenDependencyError:
+        return at_pool_start
     return walked
 
 

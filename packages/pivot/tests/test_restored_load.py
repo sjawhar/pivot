@@ -15,7 +15,6 @@ import os
 import pathlib
 import pkgutil
 import py_compile
-import shutil
 import subprocess
 import sys
 import types
@@ -897,10 +896,13 @@ def test_a_restored_module_runs_under_the_loader_its_finder_makes(
 # without `super()`) or a `path_stats`; one whose `get_code` compiles a file outside Python's
 # install with `open`; beartype.claw's form, whose `get_code` calls `super()` and whose
 # `source_to_code` changes the source; one whose `source_to_code` calls `super()`, as typeguard's
-# import hook does; and Python's own file loaders.
+# import hook does; one whose `get_code` compiles what `get_data` reads of the module's own file,
+# and one that compiles another file read so; `importlib.util.LazyLoader` around Python's source
+# loader and around one with a `get_data` of its own; and Python's own file loaders.
 _LOADERS = """\
 import importlib.abc
 import importlib.machinery
+import importlib.util
 import os
 import sys
 
@@ -958,31 +960,42 @@ class Beartype(SourceFileLoader):
 class Transforming(SourceFileLoader):
     def source_to_code(self, data, path, *, _optimize=-1):
         return super().source_to_code(data + b"\\nTRANSFORMED = True\\n", path)
+
+
+class DirectData(SourceFileLoader):
+    def get_code(self, fullname):
+        return compile(self.get_data(self.path), self.path, "exec")
+
+
+class OtherPath(SourceFileLoader):
+    def get_code(self, fullname):
+        original = self.path
+        self.path = os.path.join(os.path.dirname(original), "vr_other.txt")
+        try:
+            return super().get_code(fullname)
+        finally:
+            self.path = original
+
+
+LazySource = importlib.util.LazyLoader.factory(SourceFileLoader)
+LazyOwnData = importlib.util.LazyLoader.factory(OwnData)
+LazyDirectData = importlib.util.LazyLoader.factory(DirectData)
 """
 
 
 def _helper_loader(name: str) -> type:
-    """The class `name` of `_LOADERS`, loaded as module `vr_loaders`."""
+    """The loader `name` of `_LOADERS`, loaded as module `vr_loaders`: a class, or the
+    `LazyLoader` factory a table names in a class's place."""
     namespace: dict[str, object] = {"__name__": "vr_loaders"}
     exec(compile(_LOADERS, "vr_loaders.py", "exec"), namespace)
     return cast("type", namespace[name])
 
 
-def _helper_unmodelled(module: str, loader: str, read: str) -> str:
-    """Why a child notes `module`, loaded through `vr_loaders.<loader>`, whose `read` is its own:
-    `get_data` or `path_stats`, read from the class, or `get_code`, read at the load."""
-    if read == "get_code":
-        return (
-            f"module '{module}' loads through vr_loaders.{loader}, whose get_code did not read "
-            + "the module's file through Python's own file loaders, so Pivot cannot measure what "
-            + "this loader reads"
-        )
-    return (
-        f"module '{module}' loads through vr_loaders.{loader}, whose {read} is not the one of "
-        + "Python's own file loaders, so Pivot cannot measure what this loader reads (Pivot "
-        + "reads get_data and path_stats from the loader's class, not its calls: an override "
-        + "that calls super() counts too)"
-    )
+def _helper_named(module: str, loader: str, read: str) -> str:
+    """The words of a child's note of `module` that name its loader class `vr_loaders.<loader>`
+    and the read of its own the child cannot serve: `get_data` or `path_stats`, read from the
+    class, or `get_code`, judged at the load."""
+    return f"module '{module}' loads through vr_loaders.{loader}, whose {read} "
 
 
 # The import hook a `sitecustomize` puts first in the rows that start interpreters: a table that
@@ -1081,6 +1094,10 @@ def _helper_source_bytes(directory: pathlib.Path) -> bytes:
             None,
             id="pythons-extension-loader",
         ),
+        pytest.param("LazySource", ".py", _helper_source_bytes, None, id="lazy-source-loader"),
+        pytest.param(
+            "LazyOwnData", ".py", _helper_source_bytes, "get_data", id="lazy-own-get-data"
+        ),
     ],
 )
 def test_a_child_notes_a_module_whose_loader_class_takes_its_reads_from_elsewhere(
@@ -1094,12 +1111,13 @@ def test_a_child_notes_a_module_whose_loader_class_takes_its_reads_from_elsewher
 ) -> None:
     """A path hook of its own, first in `sys.path_hooks`, makes the loader of `vr_lr`, found in
     its directory. In a child, where the overlay serves the reads of Python's own file loaders,
-    the module is unmodelled, with that fact, where its loader class takes `get_data`,
-    `path_stats` or `get_code` from elsewhere, an override that calls `super()` included; not
-    under Python's own bytecode or extension loader, nor under a subclass whose own
-    `source_to_code` calls `super()`. The check reads only the class, so a restored file and one
-    on the disk, as the run's interpreter finds it, are noted alike; the parent's lookup, which
-    installs nothing and runs no module, notes none."""
+    the module is unmodelled, with that fact, as it is looked up, where its loader class takes
+    `get_data`, `path_stats` or `get_code` from elsewhere, an override that calls `super()`
+    included, also inside `importlib.util.LazyLoader`, whose own class is not read; not under
+    Python's own bytecode or extension loader, a subclass whose own `source_to_code` calls
+    `super()`, or `LazyLoader` around Python's source loader. The check reads only the class, so
+    a restored file and one on the disk, as the run's interpreter finds it, are noted alike; the
+    parent's lookup, which installs nothing and runs no module, notes none."""
     root = tmp_path.resolve()
     entry = root / "entry"
     entry.mkdir()
@@ -1122,9 +1140,14 @@ def test_a_child_notes_a_module_whose_loader_class_takes_its_reads_from_elsewher
         found = child.path_spec("vr_lr", [str(entry)])
     parent.path_spec("vr_lr", [str(entry)])
 
-    assert found is not None and type(found.loader) is table
-    noted = [] if bypassed is None else [("vr_lr", _helper_unmodelled("vr_lr", loader, bypassed))]
-    assert child.unmodelled == noted
+    made = importlib.util.LazyLoader if loader.startswith("Lazy") else table
+    assert found is not None and type(found.loader) is made
+    if bypassed is None:
+        assert child.unmodelled == []
+    else:
+        ((name, why),) = child.unmodelled
+        assert name == "vr_lr"
+        assert _helper_named("vr_lr", loader.removeprefix("Lazy"), bypassed) in why, why
     assert (("unmodelled", "loader") in facts) is (bypassed is not None), facts
     assert parent.unmodelled == []
 
@@ -1134,25 +1157,27 @@ _BROKEN = b"def broken(:\n"
 
 
 def _helper_load(name: str) -> str:
-    """How importing module `name` ends: `loaded`, or the name of the error it raised."""
+    """How importing module `name` and reading its `VALUE` end: that value's `repr`, or the name
+    of the error raised; a module `LazyLoader` loads runs at that read."""
     try:
-        importlib.import_module(name)
+        return repr(importlib.import_module(name).VALUE)
     except Exception as error:  # noqa: BLE001 - the outcome is the error's name
         return type(error).__name__
     finally:
         sys.modules.pop(name, None)
-    return "loaded"
 
 
 @pytest.mark.parametrize(
     ("loader", "form", "old", "loaded", "noted"),
     [
-        pytest.param("Beartype", "restored", None, "loaded", False, id="beartype-claws-restored"),
-        pytest.param("Beartype", "disk", None, "loaded", False, id="beartype-claws-disk"),
+        pytest.param(
+            "Beartype", "restored", None, "'restored'", False, id="beartype-claws-restored"
+        ),
+        pytest.param("Beartype", "disk", None, "'restored'", False, id="beartype-claws-disk"),
         pytest.param(
             "OwnCode", "restored", None, "FileNotFoundError", True, id="own-get-code-restored"
         ),
-        pytest.param("OwnCode", "disk", None, "loaded", True, id="own-get-code-disk"),
+        pytest.param("OwnCode", "disk", None, "'restored'", True, id="own-get-code-disk"),
         pytest.param(
             "OwnCode",
             "restored",
@@ -1160,6 +1185,38 @@ def _helper_load(name: str) -> str:
             "SyntaxError",
             True,
             id="own-get-code-over-old-bytes-that-do-not-compile",
+        ),
+        pytest.param(
+            "DirectData",
+            "restored",
+            _BROKEN,
+            "'restored'",
+            False,
+            id="get-code-compiling-its-own-file-read-through-get-data-restored",
+        ),
+        pytest.param(
+            "DirectData",
+            "disk",
+            None,
+            "'restored'",
+            False,
+            id="get-code-compiling-its-own-file-read-through-get-data-disk",
+        ),
+        pytest.param(
+            "OtherPath",
+            "disk",
+            None,
+            "'other'",
+            True,
+            id="get-code-compiling-another-file-read-through-get-data",
+        ),
+        pytest.param(
+            "LazySource",
+            "restored",
+            _BROKEN,
+            "'restored'",
+            False,
+            id="lazy-source-loader-over-old-bytes-that-do-not-compile",
         ),
     ],
 )
@@ -1173,14 +1230,19 @@ def test_a_child_notes_a_module_whose_get_code_reads_its_file_itself_at_its_load
     noted: bool,
 ) -> None:
     """A path hook's table loads `vr_rt` with a loader whose class has a `get_code` of its own:
-    beartype.claw's form, which calls `super()`, or one that compiles the file read with `open`.
-    The child notes the module where its load read the file through no `get_code` of Python's
-    own file loaders, whatever the load gave: the restored module whose file the disk lacks,
-    the module on the disk, and the restored module over old bytes that do not compile alike;
-    beartype.claw's form loads the restored bytes and is not noted."""
+    beartype.claw's form, which calls `super()`, one that compiles the file read with `open`,
+    one that compiles what `get_data` reads of the module's own file, or one that compiles
+    another file read so; or Python's source loader inside `importlib.util.LazyLoader`. The child
+    notes the module where its load read the module's own file through no `get_data` of
+    Python's own file loaders, whatever the load gave: the restored module whose file the disk
+    lacks, the module on the disk, the restored module over old bytes that do not compile, and
+    the module compiled from another file alike. The others load the restored bytes and are not
+    noted, and a read of the module's file on the disk is recorded as Python's own loaders'
+    is."""
     root = tmp_path.resolve()
     entry = root / "entry"
     entry.mkdir()
+    (entry / "vr_other.txt").write_bytes(b"VALUE = 'other'\n")
     placed = entry / "vr_rt.py"
     records = dict[str, str]()
     if form == "disk":
@@ -1202,75 +1264,53 @@ def test_a_child_notes_a_module_whose_get_code_reads_its_file_itself_at_its_load
         outcome = _helper_load("vr_rt")
 
     assert outcome == loaded
-    assert child.unmodelled == (
-        [("vr_rt", _helper_unmodelled("vr_rt", loader, "get_code"))] if noted else []
-    )
+    if noted:
+        ((name, why),) = child.unmodelled
+        assert name == "vr_rt"
+        assert _helper_named("vr_rt", loader, "get_code") in why, why
+    else:
+        assert child.unmodelled == []
     assert (("unmodelled", "loader") in facts) is noted, facts
+    if form == "disk":
+        assert (("bytes", str(placed)) in facts) is not noted, facts
 
 
-def _helper_xxhash_extension(directory: pathlib.Path) -> None:
-    """A copy of xxhash's compiled extension module `_xxhash` in `directory`."""
-    found = importlib.util.find_spec("xxhash._xxhash")
-    assert found is not None and found.origin is not None
-    shutil.copyfile(found.origin, directory / pathlib.Path(found.origin).name)
-
-
-def _helper_no_extension(directory: pathlib.Path) -> None:
-    del directory
-
-
-# The rows of the children's agreement tests: the loader of `.py` files, the module a restore
-# leaves, by its file's name below the library directory, how its text is made, what else the
-# library holds on the disk, the read of the loader's own the children note, if any, and the
-# bytes the disk holds at that file before the run, if any
+# The rows of the children's agreement tests, one for each rule the in-process rows above hold
+# loader by loader: the loader of `.py` files, the read of the loader's own the children note, if
+# any, and the bytes the disk holds at the module's file before the run, if any. A class that
+# takes `get_data` from elsewhere, also inside `LazyLoader`; a `get_code` of its own that reads
+# the file itself, judged at the load, over old bytes that do not compile; one that compiles
+# what `get_data` reads of the module's own file; and one whose `source_to_code` calls `super()`.
 _AGREEMENT_ROWS = [
-    pytest.param("Opening", ".py", _helper_no_extension, "get_data", None, id="a-source-loader"),
-    pytest.param("OwnData", ".py", _helper_no_extension, "get_data", None, id="own-get-data"),
+    pytest.param("OwnData", "get_data", None, id="own-get-data"),
+    pytest.param("LazyOwnData", "get_data", None, id="lazy-own-get-data"),
+    pytest.param("LazyDirectData", "get_code", None, id="lazy-get-code-own-file-read-deferred"),
     pytest.param(
-        "SuperData", ".py", _helper_no_extension, "get_data", None, id="get-data-calling-super"
+        "OwnCode", "get_code", _BROKEN, id="own-get-code-over-old-bytes-that-do-not-compile"
     ),
-    pytest.param("OwnCode", ".py", _helper_no_extension, "get_code", None, id="own-get-code"),
     pytest.param(
-        "OwnCode",
-        ".py",
-        _helper_no_extension,
-        "get_code",
-        _BROKEN,
-        id="own-get-code-over-old-bytes-that-do-not-compile",
+        "DirectData", None, _BROKEN, id="get-code-compiling-its-own-file-read-through-get-data"
     ),
-    pytest.param("Beartype", ".py", _helper_no_extension, None, None, id="beartype-claws-form"),
-    pytest.param(
-        "Transforming", ".py", _helper_no_extension, None, None, id="source-to-code-super"
-    ),
-    pytest.param("SourceFileLoader", ".pyc", _helper_no_extension, None, None, id="bytecode-only"),
-    pytest.param(
-        "SourceFileLoader", ".py", _helper_xxhash_extension, None, None, id="an-extension"
-    ),
+    pytest.param("Transforming", None, None, id="source-to-code-super"),
 ]
 
 
-@pytest.mark.parametrize(("loader", "suffix", "extension", "bypassed", "old"), _AGREEMENT_ROWS)
-def test_a_probe_refuses_through_a_loader_that_takes_its_reads_from_elsewhere_as_its_run_does(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    mocker: "MockerFixture",
-    loader: str,
-    suffix: str,
-    extension: "Callable[[pathlib.Path], None]",
-    bypassed: str | None,
-    old: bytes | None,
-) -> None:
-    """Every child has a path hook first whose table loads `.py` files with `loader`; the
-    project's copy.py hides `copy`, and a worker imports `vr_user`, a library module the run's
-    earlier writes restore, which imports `copy` (and xxhash's extension module, which the
-    library holds, for the extension row). The pool's check of a prediction refuses as the run's
-    does, once the restore wrote the file: where the loader's class takes `get_data` from
-    elsewhere, even through `super()`, each probe ends at the first module it locates, and where
-    its `get_code` reads the file itself, at the end of that module's load, even where the
-    prediction's old bytes do not compile; either names the module, the loader and why, so every
-    suspect is refused. Under beartype.claw's form, the subclass whose `source_to_code` calls
-    `super()`, or Python's own bytecode or extension loader, the probes run and refuse copy.py
-    alone."""
+def _helper_restored_library(
+    tmp_path: pathlib.Path, placed: pathlib.Path, data: bytes, old: bytes | None
+) -> lock.ForeseenStores:
+    """A prediction's stores, whose view the run's earlier writes leave `placed` holding `data`
+    in; `old`, if any, stands there on the disk before the run."""
+    if old is not None:
+        placed.write_bytes(old)
+    key = _helper_object(tmp_path / "cache", data)
+    view = workspace.Foreseen.empty()
+    view.restore(placed, _helper_restored_file(key, len(data)))
+    return lock.ForeseenStores(cache.Published(tmp_path / "cache"), view)
+
+
+def _helper_probe_project(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib.Path:
+    """The project whose copy.py hides `copy`, the working directory and first on the search
+    path, with the directory `library` beside it on the search path; the project's root."""
     root = tmp_path.resolve() / "project"
     root.mkdir()
     (root / "copy.py").write_text("")
@@ -1278,77 +1318,113 @@ def test_a_probe_refuses_through_a_loader_that_takes_its_reads_from_elsewhere_as
     monkeypatch.syspath_prepend(str(root))
     library = tmp_path.resolve() / "library"
     library.mkdir()
-    extension(library)
     monkeypatch.syspath_prepend(str(library))
+    return root
+
+
+@pytest.mark.parametrize(("loader", "bypassed", "old"), _AGREEMENT_ROWS)
+def test_a_probe_refuses_through_a_loader_that_takes_its_reads_from_elsewhere_as_its_run_does(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    loader: str,
+    bypassed: str | None,
+    old: bytes | None,
+) -> None:
+    """Every child has a path hook first whose table loads `.py` files with `loader`; the
+    project's copy.py hides `copy`, and a worker imports `vr_user`, a library module the run's
+    earlier writes restore, which imports `copy`. The pool's check of a prediction refuses as the
+    run's does, once the restore wrote the file: where the loader's class takes `get_data` from
+    elsewhere, each probe ends at the first module it locates, and where its `get_code` reads the
+    file itself, at the end of that module's load, even where the prediction's old bytes do not
+    compile; either names the module, the loader and why, so every suspect is refused. Where
+    `get_code` compiles what `get_data` reads of the module's own file, or `source_to_code` calls
+    `super()`, the probes run the restored bytes and refuse copy.py alone."""
+    root = _helper_probe_project(tmp_path, monkeypatch)
     _helper_loader_startup(monkeypatch, tmp_path, loader)
-    text = (
-        b"import _xxhash\nimport copy\n"
-        if extension is _helper_xxhash_extension
-        else b"import copy\n"
-    )
-    data = text if suffix == ".py" else _helper_bytecode(tmp_path, text)
-    placed = library / f"vr_user{suffix}"
-    if old is not None:
-        placed.write_bytes(old)
-    key = _helper_object(tmp_path / "cache", data)
-    view = workspace.Foreseen.empty()
-    view.restore(placed, _helper_restored_file(key, len(data)))
-    stores = lock.ForeseenStores(cache.Published(tmp_path / "cache"), view)
-    probed = mocker.spy(admission, "_probe_children")
+    placed = tmp_path.resolve() / "library" / "vr_user.py"
+    stores = _helper_restored_library(tmp_path, placed, b"import copy\n", old)
 
     with pytest.raises(exceptions.HiddenDependencyError) as predicted:
         admission.refuse_hidden_dependencies(
             root, ("vr_user",), executor_core.POOL_CHILDREN, stores
         )
-    predicted_failure = cast("tuple[object, str | None]", probed.spy_return)[1]
-    placed.write_bytes(data)
+    placed.write_bytes(b"import copy\n")
     with pytest.raises(exceptions.HiddenDependencyError) as ran:
         admission.refuse_hidden_dependencies(root, ("vr_user",), executor_core.POOL_CHILDREN, None)
-    failure = cast("tuple[object, str | None]", probed.spy_return)[1]
 
-    assert str(predicted.value) == str(ran.value)
-    assert predicted_failure == failure
-    assert "copy.py would replace module 'copy'" in str(ran.value), ran.value
+    message = str(ran.value)
+    assert str(predicted.value) == message
+    assert "copy.py would replace module 'copy'" in message, message
     if bypassed is None:
-        assert failure is None, failure
+        assert "so it refuses each one" not in message, message
     else:
-        assert failure is not None, ran.value
-        why = _helper_unmodelled("vr_user", loader, bypassed).removeprefix("module 'vr_user' ")
-        assert ": exit 1: module '" in failure and failure.endswith(why), failure
+        named = _helper_named("vr_user", loader.removeprefix("Lazy"), bypassed)
+        assert ": exit 1: " + named in message, message
 
 
-@pytest.mark.parametrize(("loader", "suffix", "extension", "bypassed", "old"), _AGREEMENT_ROWS)
+def test_a_probe_refuses_through_such_a_loader_though_the_users_code_swallows_the_note(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A worker imports `vr_wrap`, from a directory the path hook leaves to Python's own
+    finder, which imports `vr_user` inside a bare `except:`, and `copy`; `vr_user`'s loader class
+    takes `get_data` from elsewhere. The note that ends the probe at `vr_user`'s lookup is
+    swallowed there, and the probe refuses with it at its end all the same, the run's as a
+    prediction's: every suspect is refused, naming the module and its loader."""
+    root = _helper_probe_project(tmp_path, monkeypatch)
+    plain = tmp_path.resolve() / "plain"
+    plain.mkdir()
+    (plain / "vr_wrap.py").write_text("try:\n    import vr_user\nexcept:\n    pass\nimport copy\n")
+    monkeypatch.syspath_prepend(str(plain))
+    _helper_loader_startup(monkeypatch, tmp_path, "OwnData")
+    placed = tmp_path.resolve() / "library" / "vr_user.py"
+    stores = _helper_restored_library(tmp_path, placed, b"VALUE = 1\n", None)
+
+    with pytest.raises(exceptions.HiddenDependencyError) as predicted:
+        admission.refuse_hidden_dependencies(
+            root, ("vr_wrap",), executor_core.POOL_CHILDREN, stores
+        )
+    placed.write_bytes(b"VALUE = 1\n")
+    with pytest.raises(exceptions.HiddenDependencyError) as ran:
+        admission.refuse_hidden_dependencies(root, ("vr_wrap",), executor_core.POOL_CHILDREN, None)
+
+    message = str(ran.value)
+    assert str(predicted.value) == message
+    assert ": exit 1: " + _helper_named("vr_user", "OwnData", "get_data") in message, message
+
+
+@pytest.mark.parametrize(
+    ("loader", "bypassed", "old"),
+    [
+        *_AGREEMENT_ROWS,
+        pytest.param(
+            "LazySource",
+            None,
+            _BROKEN,
+            id="lazy-source-loader-over-old-bytes-that-do-not-compile",
+        ),
+    ],
+)
 def test_a_confirmation_reports_a_package_run_through_such_a_loader_as_its_run_does(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     loader: str,
-    suffix: str,
-    extension: "Callable[[pathlib.Path], None]",
     bypassed: str | None,
     old: bytes | None,
 ) -> None:
     """Every interpreter has a path hook first whose table loads `.py` files with `loader`; the
     interpreter that confirms where a worker imports `vr_cp.sub` imports package `vr_cp`, whose
-    `__init__` the run's earlier writes restore (it imports xxhash's extension module, which the
-    library holds, for the extension row). A prediction's interpreter reports what the run's
-    reports once the restore wrote the file: where the loader's class takes `get_data` from
-    elsewhere, even through `super()`, or its `get_code` reads the file itself, even over old
+    `__init__` the run's earlier writes restore. A prediction's interpreter reports what the
+    run's reports once the restore wrote the file: where the loader's class takes `get_data` from
+    elsewhere, also inside `LazyLoader`, or its `get_code` reads the file itself, even over old
     bytes that do not compile, the name is unmodelled, naming the package, the loader and why,
-    whatever the loader read; else the file the worker imports."""
+    whatever the loader read; else, the restored `__init__` run even where the old bytes do not
+    compile (`LazyLoader` around Python's source loader too), the file the worker imports."""
     library = tmp_path.resolve() / "library"
     (library / "vr_cp").mkdir(parents=True)
     (library / "vr_cp" / "sub.py").write_text("")
-    extension(library)
     _helper_loader_startup(monkeypatch, tmp_path, loader)
-    text = b"import _xxhash\n" if extension is _helper_xxhash_extension else b"VALUE = 1\n"
-    data = text if suffix == ".py" else _helper_bytecode(tmp_path, text)
-    placed = library / "vr_cp" / f"__init__{suffix}"
-    if old is not None:
-        placed.write_bytes(old)
-    key = _helper_object(tmp_path / "cache", data)
-    view = workspace.Foreseen.empty()
-    view.restore(placed, _helper_restored_file(key, len(data)))
-    stores = lock.ForeseenStores(cache.Published(tmp_path / "cache"), view)
+    placed = library / "vr_cp" / "__init__.py"
+    stores = _helper_restored_library(tmp_path, placed, b"VALUE = 1\n", old)
     monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
     monkeypatch.setattr(sys, "path", [str(library), *sys.path])
     monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
@@ -1362,16 +1438,20 @@ def test_a_confirmation_reports_a_package_run_through_such_a_loader_as_its_run_d
         predicted = loaded_source._confirm(
             ["vr_cp.sub"], view_finder.overlay_records(stores, scratch), stores
         )
-    placed.write_bytes(data)
+    placed.write_bytes(b"VALUE = 1\n")
     ran = loaded_source._confirm(["vr_cp.sub"], view_finder.OverlayRecords({}, (), None), None)
 
-    origin = (
-        ("file", str(library / "vr_cp" / "sub.py"))
-        if bypassed is None
-        else ("unmodelled", _helper_unmodelled("vr_cp", loader, bypassed))
-    )
-    assert ran == ({"vr_cp.sub": (origin, False)}, None)
     assert predicted == ran
+    confirmed, failure = ran
+    assert failure is None
+    origin, held = confirmed["vr_cp.sub"]
+    assert held is False
+    if bypassed is None:
+        assert origin == ("file", str(library / "vr_cp" / "sub.py"))
+    else:
+        named = _helper_named("vr_cp", loader.removeprefix("Lazy"), bypassed)
+        assert origin is not None and origin[0] == "unmodelled", origin
+        assert named in str(origin[1]), origin
 
 
 @pytest.mark.parametrize("form", ["restored", "disk"])
@@ -1475,6 +1555,73 @@ def test_a_package_in_a_restored_archive_reads_its_resources_from_that_archive(
 
     assert expected == module.SCHEMA
     assert module.__file__ == str(archive / "vr_zres" / "__init__.py")
+
+
+# A package that reads its template through its loader as it is imported, as jinja2's and
+# pkg_resources' package readers do, which know zipimport's own loader by its class
+_TEMPLATE_INIT = """\
+import copy
+
+import jinja2
+import pkg_resources
+
+TEMPLATE = jinja2.Environment(loader=jinja2.PackageLoader("vr_tpl")).get_template("hello.txt")
+RESOURCE = pkg_resources.resource_string("vr_tpl", "templates/hello.txt")
+"""
+
+
+def _helper_template_package(directory: pathlib.Path, zipped: bool) -> pathlib.Path:
+    """The search path entry in `directory` that holds package `vr_tpl` (`_TEMPLATE_INIT`, its
+    module `sub` and its template `templates/hello.txt`): the zip archive `lib.zip` where
+    `zipped`, else the directory `libdir`."""
+    members = {
+        "vr_tpl/__init__.py": _TEMPLATE_INIT,
+        "vr_tpl/sub.py": "",
+        "vr_tpl/templates/hello.txt": "hello\n",
+    }
+    if zipped:
+        entry = directory / "lib.zip"
+        with zipfile.ZipFile(entry, "w") as archive:
+            for name, text in members.items():
+                archive.writestr(name, text)
+        return entry
+    entry = directory / "libdir"
+    for name, text in members.items():
+        (entry / name).parent.mkdir(parents=True, exist_ok=True)
+        (entry / name).write_text(text)
+    return entry
+
+
+@pytest.mark.parametrize("zipped", [True, False], ids=["an-untouched-archive", "a-directory"])
+def test_a_package_reading_its_template_through_zipimports_loader_imports_in_the_runs_children(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, zipped: bool
+) -> None:
+    """Package `vr_tpl` lies in a zip archive on the search path that no write changes (in a
+    directory, for the control), and reads its template as it is imported through
+    `jinja2.PackageLoader` and `pkg_resources`, which read through zipimport's own loader. The
+    run's probe imports it as a worker does, so the pool refuses the project's copy.py, which
+    hides `copy`, for that alone; and the run's confirming interpreter places `vr_tpl.sub` where
+    a worker imports it."""
+    root = _helper_probe_project(tmp_path, monkeypatch)
+    entry = _helper_template_package(tmp_path.resolve(), zipped)
+    monkeypatch.syspath_prepend(str(entry))
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    monkeypatch.setattr(loaded_source, "_confirmed", type(loaded_source._confirmed)())
+
+    with pytest.raises(exceptions.HiddenDependencyError) as refused:
+        admission.refuse_hidden_dependencies(root, ("vr_tpl",), executor_core.POOL_CHILDREN, None)
+    monkeypatch.setattr(sys, "path", [path for path in sys.path if path != str(root)])
+    confirmed = loaded_source._confirm(
+        ["vr_tpl.sub"], view_finder.OverlayRecords({}, (), None), None
+    )
+
+    message = str(refused.value)
+    assert "copy.py would replace module 'copy'" in message, message
+    assert "so it refuses each one" not in message, message
+    assert confirmed == (
+        {"vr_tpl.sub": (("file", str(entry / "vr_tpl" / "sub.py")), False)},
+        None,
+    )
 
 
 _OBJECT = b"VALUE = 'object'\n" * 64
@@ -2132,7 +2279,7 @@ def test_a_packages_own_resource_read_is_no_import_fact(
     [
         pytest.param("source", importlib.machinery.SourceFileLoader, id="source"),
         pytest.param("bytecode", importlib.machinery.SourcelessFileLoader, id="bytecode"),
-        pytest.param("archive", restored_archive.Loader, id="archive"),
+        pytest.param("archive", zipimport.zipimporter, id="archive"),
         pytest.param("restored-archive", restored_archive.Loader, id="restored-archive"),
     ],
 )
@@ -2364,13 +2511,12 @@ def test_a_failed_observer_install_restores_the_importer_and_preserves_the_error
 
 
 @pytest.mark.parametrize("installed", [False, True], ids=["parent", "child"])
-def test_an_unchanged_archive_is_read_through_the_backend_as_one_fact(
+def test_an_unchanged_archive_keeps_zipimports_loader_and_records_its_bytes(
     tmp_path: pathlib.Path, installed: bool
 ) -> None:
-    """zipimport's own finder of an archive no write changes is not asked: the overlay reads the
-    archive through its backend, records that read, and loads the module and its members from
-    those bytes, as for an archive the writes restore; asked again, the fact gives the same
-    answer."""
+    """zipimport's own finder of an archive no write changes answers, and its loader runs the
+    module and reads its members, as a worker's does; the overlay records the archive's bytes as
+    one fact, which asked again gives the same answer."""
     archive = tmp_path / "native.zip"
     source = b"VALUE = 1\n"
     with zipfile.ZipFile(archive, "w") as opened:
@@ -2382,11 +2528,9 @@ def test_an_unchanged_archive_is_read_through_the_backend_as_one_fact(
         reads.install(importlib.machinery.PathFinder)
     try:
         found = reads.entry_spec(str(archive), "observed_archive", native)
-        assert found is not None and isinstance(found.loader, restored_archive.Loader)
-        loaded = importlib.util.module_from_spec(found)
-        found.loader.exec_module(loaded)
-        assert loaded.VALUE == 1
-        assert found.loader.get_data(f"{archive}/observed_archive.py") == source
+        again = reads.entry_spec(str(archive), "observed_archive", native)
+        assert found is not None and found.loader is native
+        assert again is not None and again.loader is native
     finally:
         reads.close()
 

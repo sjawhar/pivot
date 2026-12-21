@@ -85,10 +85,37 @@ CARRIER_TYPES = frozenset({"ForeseenStores", "Foresight"})
 ``settle.StepWrites.view``, ``orphans.RemovalWrites.view``: its view, the disk where it is None),
 which a read given one is given the view by."""
 
-DOWNLOADS_TYPES = frozenset({"Published"})
+
+def downloads_types(settle: ast.Module | None = None) -> frozenset[str]:
+    """The names of the types of what the run's downloads publish, read from the walk's state
+    (``settle.Foresight`` in ``settle``, else ``executor/settle.py`` from pivot's source): each
+    field's class that is no foresight (``FORESIGHT_TYPES``), ``cache.Published``."""
+    tree = (
+        ast.parse((SOURCE / "executor/settle.py").read_text(encoding="utf-8"))
+        if settle is None
+        else settle
+    )
+    record = next(
+        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Foresight"
+    )
+    return frozenset(
+        name
+        for statement in record.body
+        if isinstance(statement, ast.AnnAssign)
+        and isinstance(statement.annotation, ast.Name | ast.Attribute)
+        and (
+            name := statement.annotation.id
+            if isinstance(statement.annotation, ast.Name)
+            else statement.annotation.attr
+        )
+        not in FORESIGHT_TYPES
+    )
+
+
+DOWNLOADS_TYPES = downloads_types()
 """The type of what the run's downloads publish (``cache.Published``), which a prediction's reads
 of the cache are given beside a foresight: a None given for it, or one made anew, reads the cache
-as it stands before the run."""
+as it stands before the run. Read from the walk's state (``downloads_types``)."""
 
 STATE_TYPES = FORESIGHT_TYPES | DOWNLOADS_TYPES
 """The types of a walk's state a prediction's reads are given: each foresight, and what the run's
@@ -1057,6 +1084,9 @@ def _entered_class(func: ast.expr, scope: Scope, resolution: Resolution) -> Key 
 _SEQUENCES = frozenset(
     {"list", "Sequence", "Iterable", "Iterator", "Collection", "set", "frozenset"}
 )
+"""The supported container annotations for a tuple's typed elements. Only these spellings are
+interpreted by ``_tuple_parts``; other annotations retain unknown element types. The scan
+does not import user annotation code to inspect whether it is iterable."""
 
 
 def _tuple_parts(
@@ -1238,6 +1268,12 @@ def callee(
     module, imports, definitions = resolution.module, scope.imports, resolution.definitions
     match receiver:
         case None:
+            local = scope.qualname
+            while local:
+                key = (module, f"{local}.<locals>.{name}")
+                if key in definitions:
+                    return Callee(key, False)
+                local = local.rpartition(".<locals>.")[0] if ".<locals>." in local else ""
             key = imports.names.get(name, (module, name))
         case ast.expr() if ast.unparse(receiver) in imports.modules:
             key = (imports.modules[ast.unparse(receiver)], name)
@@ -1284,8 +1320,8 @@ def parse(module: str) -> ast.Module:
 
 
 def definitions(sources: Mapping[str, ast.Module]) -> dict[Key, Definition]:
-    """Each function, class and method at the top of a module of ``sources``, and each method of
-    a class in a class, by module and qualified name."""
+    """Each function, class and method of ``sources``, including nested functions, by module
+    and qualified name."""
     found = dict[Key, Definition]()
     for module, tree in sources.items():
         pending = [("", statement) for statement in tree.body]
@@ -1297,6 +1333,8 @@ def definitions(sources: Mapping[str, ast.Module]) -> dict[Key, Definition]:
             found[module, qualname] = node
             if isinstance(node, ast.ClassDef):
                 pending.extend((f"{qualname}.", statement) for statement in node.body)
+            else:
+                pending.extend((f"{qualname}.<locals>.", statement) for statement in node.body)
     return found
 
 

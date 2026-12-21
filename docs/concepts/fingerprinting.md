@@ -852,8 +852,10 @@ Results are cached at two levels:
    seen
 
 The `dist:` keys are not cached in StateDB: Pivot reads the installed files of
-each keyed library once per process, when a stage first reaches it. This includes
-package-index installs whose names `core.keyed_index_distributions` lists. When
+each keyed library outside the project root once per process, when a stage first
+reaches it, and reads those at or below the root again after each of the run's
+writes. This includes package-index installs whose names
+`core.keyed_index_distributions` lists. When
 no library on the workers' `sys.path` can give a key or a classification refusal,
 Pivot does not look up where a stage's library modules come from at all.
 

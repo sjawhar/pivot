@@ -1411,6 +1411,29 @@ def test_listing_with_an_unclassifiable_entry_is_not_reused(
     _helper_assert_matches_main(_helper_discover(memo_project), memo_project)
 
 
+@pytest.mark.parametrize("kind", ["fifo", "socket"])
+def test_a_listing_holding_a_fifo_or_a_socket_is_recorded(
+    memo_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+    kind: str,
+) -> None:
+    """A FIFO or a socket in P is neither a directory, a symlink nor a regular file, but its
+    type is read: P's listing is recorded, so the next walk lists no directory and finds what
+    main finds."""
+    _helper_track(memo_project / "top.csv", "top\n")
+    _helper_track(memo_project / "P" / "x.csv", "x\n")
+    helpers.occupy(memo_project / "P" / "special", kind)
+    _helper_settle(monkeypatch)
+
+    _helper_preflight(memo_project)
+    found, listings = _helper_listings(mocker, lambda: _helper_discover(memo_project))
+
+    assert "P" in _helper_memo()["dirs"], "the listing with a typed special entry is recorded"
+    assert listings == 0, "the memo vouches for every directory"
+    _helper_assert_matches_main(found, memo_project)
+
+
 @pytest.mark.parametrize("seconds", [10_413_792_000], ids=["year-2300"])
 def test_directory_mtime_past_2262_is_walked(memo_project: pathlib.Path, seconds: int) -> None:
     """ext4 and XFS keep mtimes past 2262, which a signed 64-bit nanosecond count cannot hold:

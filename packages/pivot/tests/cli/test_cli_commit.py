@@ -1409,6 +1409,14 @@ with Pipeline("test") as pipeline:
 """
 """test/a reads data/raw/input.txt, test/b reads test/a's output, test/c reads test/b's."""
 
+_THREE_STAGE_METRIC_PIPELINE = _THREE_STAGE_PIPELINE.replace(
+    "from pivot import Pipeline, stage",
+    "from typing import Annotated\n\nfrom pivot import Pipeline, metric, stage",
+).replace(
+    'def c(text: str) -> str:\n    return text + "?"',
+    'def c(text: str) -> Annotated[dict[str, int], metric]:\n    return {"chars": len(text)}',
+)
+
 _THREE_STAGES = ("test/a", "test/b", "test/c")
 
 
@@ -1421,47 +1429,77 @@ def _helper_leave(output: pathlib.Path) -> None:
     del output
 
 
+def _helper_edit_metric(output: pathlib.Path) -> None:
+    output.unlink()
+    output.write_text('{"chars": 0}\n')
+
+
 @pytest.mark.parametrize(
-    ("edit", "alone", "together", "committed", "a_text"),
+    (
+        "pipeline_code",
+        "edited_stage",
+        "edit",
+        "alone",
+        "together",
+        "committed",
+        "a_text",
+        "edited_text",
+    ),
     [
         pytest.param(
+            _THREE_STAGE_PIPELINE,
+            "test/a",
             _helper_edit_by_hand,
             {"test/a": "restore", "test/b": "run", "test/c": "skip"},
             {"test/a": "restore", "test/b": "skip", "test/c": "skip"},
             {"test/b"},
             "HAND EDITED",
+            "HAND EDITED",
             id="a-output-edited",
         ),
         pytest.param(
+            _THREE_STAGE_PIPELINE,
+            "test/a",
             _helper_leave,
             dict.fromkeys(_THREE_STAGES, "skip"),
             dict.fromkeys(_THREE_STAGES, "skip"),
             set[str](),
             "ALPHA",
+            "ALPHA",
             id="control-no-edit",
+        ),
+        pytest.param(
+            _THREE_STAGE_METRIC_PIPELINE,
+            "test/c",
+            _helper_edit_metric,
+            {"test/a": "skip", "test/b": "skip", "test/c": "run"},
+            {"test/a": "skip", "test/b": "skip", "test/c": "run"},
+            {"test/c"},
+            "ALPHA",
+            '{"chars": 0}\n',
+            id="terminal-metric-edited",
         ),
     ],
 )
 def test_commit_decides_each_stage_of_a_chain_alone_from_the_workspace_bytes(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
+    pipeline_code: str,
+    edited_stage: str,
     edit: Callable[[pathlib.Path], None],
     alone: dict[str, str],
     together: dict[str, str],
     committed: set[str],
     a_text: str,
+    edited_text: str,
 ) -> None:
-    """After a run of the chain test/a -> test/b -> test/c, test/a's output is edited by hand and
-    the cache holds the version its lock records. A bare `pivot commit` commits exactly each
-    stage that `stage_decisions([stage], single_stage=True)`, each stage decided alone from the
-    workspace bytes, names neither skip nor restore, plus each stage with a `--no-commit` record
-    (none here): test/b, which reads the edited bytes. Decided with every stage named, a model of
-    test/a's restore first, test/b skips, so a commit that modelled that restore would commit
-    nothing; a commit that compared each lock on its own would also commit test/a, whose output
-    differs from its lock. It leaves test/a's lock and edited output as they are. Control: with
-    no edit, every stage skips and commit commits nothing."""
+    """Commit judges each stage against the workspace without applying its producer's restore.
+    An edited cached output is restored, so commit leaves it while committing its consumer's
+    changed inputs. An edited non-cached terminal metric must be committed even when its code,
+    params, dependency hashes and output identities match the lock.
+    """
     with isolated_pivot_dir(runner, tmp_path) as root:
-        (root / "pipeline.py").write_text(_THREE_STAGE_PIPELINE)
+        (root / "pipeline.py").write_text(pipeline_code)
         raw = root / "data" / "raw" / "input.txt"
         raw.parent.mkdir(parents=True)
         raw.write_text("alpha")
@@ -1469,7 +1507,8 @@ def test_commit_decides_each_stage_of_a_chain_alone_from_the_workspace_bytes(
         pipeline = discovery.discover_pipeline(root)
         assert pipeline is not None, "the project defines a pipeline"
         output_a = helpers.get_output_path("test/a", pipeline=pipeline)
-        edit(output_a)
+        edited_output = helpers.get_output_path(edited_stage, pipeline=pipeline)
+        edit(edited_output)
         decided_alone = {
             stage: {
                 row["stage"]: row["outcome"]
@@ -1504,6 +1543,7 @@ def test_commit_decides_each_stage_of_a_chain_alone_from_the_workspace_bytes(
             stage for stage, path in locks.items() if path.read_bytes() != locks_before[stage]
         } == committed
         assert output_a.read_text() == a_text
+        assert edited_output.read_text() == edited_text
 
 
 def test_commit_of_a_left_no_commit_record_keeps_the_code_its_lock_records(

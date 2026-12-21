@@ -1,19 +1,15 @@
-"""The import lookup of Pivot's predictions: what a new worker's imports find once the run's earlier
-writes ran (`Overlay`), read through a `Backend`: in the parent, a prediction's view of those
-writes (`view_finder.ViewBackend`); in a child, the records the parent gives it of each path they
-change (`restored_records.RecordsBackend`). In a child each finder keeps its own spec and loader,
-but zipimport's, whose archive the overlay reads through the backend, as for every other read
-of the disk, so its modules load and read their members from those bytes
-(`restored_archive.Loader`); every file loader reads a file the writes change as they leave it
-(`Overlay.install`), and a module whose loader reads its file elsewhere is one the child cannot
-model (`Overlay.unmodelled`).
-Pivot's hidden-dependency probe (`executor.admission`) and the interpreter that confirms a
-worker's imports (`import_origin.report_worker_origins`) both run it.
+"""Import lookup after the run's earlier writes, shared by the parent's prediction and children.
 
-A child loads this module from its file, or runs its source, before it imports filesystem
-modules, so the module imports only the built-in `errno` and the already-held `sys`: the load
-adds no filesystem module the child measures. The realpath walk (`path_walk`) and zipimport's
-reader (`restored_archive`), loaded the same way, it is given."""
+`Overlay` reads a `Backend`: the parent's view (`view_finder.ViewBackend`) or the entries the
+run's writes leave (`restored_records.RecordsBackend`). Untouched archives keep zipimport's
+finder and loader. An archive the writes change loads from their bytes (`restored_archive`).
+File loaders read changed paths through the backend. Loaders from a `FileFinder` table whose
+reads cannot be measured are noted (`Overlay.unmodelled`), at lookup or after a watched load.
+
+The admission probe and worker-origin confirmation load this file before measuring imports.
+It therefore imports only built-in `errno` and already-held `sys`; its realpath walk and archive
+reader are supplied separately. Keeping the lookup and its installed import hooks together
+avoids another bootstrap file and argv entry in `view_finder.overlay_child`."""
 
 import errno
 import sys
@@ -203,16 +199,14 @@ class _Asked:
 
 
 class Overlay:
-    """The one filesystem and editable lookup path of a parent's view and both children. The
-    backend supplies component facts and bytes, `walk` walks a path as `os.path.realpath` does
-    (`path_walk`), `archive` reads zip archives as zipimport does (`restored_archive`); `observe`
-    receives each fact the lookup reads. `importer` gives the finder of a search path entry; the
-    interpreter's own (`PathFinder._path_importer_cache`) where none is given, as a child's
-    imports ask it. `asked` is told each finder, path hook and loader the lookup asks or makes
-    as it is, whose reads it does not record (`_as_it_is`). Once installed, `unmodelled` holds
-    each module an import located through a loader that reads its file elsewhere than through
-    Python's own file loaders, with why, in the order noted (`_check_loader`); `noted` is told
-    why as each is noted, before a loader whose class shows it reads anything."""
+    """Filesystem and editable lookup shared by the parent's view and both children.
+
+    `backend` supplies entries and bytes; `walk` resolves paths; `archive` reads ZIP bytes.
+    `observe` receives lookup facts. `importer` gives each entry's held finder, defaulting to
+    `PathFinder._path_importer_cache`. `asked` receives finders, hooks and loaders consulted as
+    they stand, outside recorded facts. Once installed, `unmodelled` holds notes about loaders
+    from `FileFinder` tables: class-read notes at lookup, own-`get_code` notes after loads that
+    read no module file through the patched `get_data`. `noted` receives each reason."""
 
     def __init__(
         self,
@@ -244,14 +238,11 @@ class Overlay:
         # class's reads give, by class (`_class_reads`).
         self._reads: tuple[object, object] | None = None
         self._bypassed: dict[type, tuple[str | None, bool]] = {}
-        # Each loader whose loads are watched, by id, with its module and why it is noted where
-        # a load reads no file through Python's own `get_code`; and whether each load running
-        # now did (`_watch`).
-        self._watched: dict[int, tuple[object, str, str]] = {}
-        self._reading: dict[int, list[bool]] = {}
-        # Each archive's bytes and zipimport's directory of them, by path, read once for the
-        # lookups this overlay makes (`_archive`).
+        # A watched load must read its own module file, not merely another path with its loader.
+        self._watched: dict[int, tuple[object, str, str, str]] = {}
+        self._reading: dict[int, tuple[str, list[bool]]] = {}
         self._archive_data: dict[str, tuple[bytes, dict[str, dict[str, int]] | None]] = {}
+        self._native_archives: set[str] = set()
 
     def __bool__(self) -> bool:
         return bool(self.backend) or self.observe is not None
@@ -407,7 +398,7 @@ class Overlay:
         self._as_it_is("loader", loader, name)
         made: object = loader(name, file)
         if self._reads is not None:
-            self._check_loader(name, made)
+            self._check_loader(name, file, made)
         return _external.spec_from_file_location(
             name,
             file,
@@ -415,13 +406,17 @@ class Overlay:
             submodule_search_locations=None if package is None else [package],
         )
 
-    def _check_loader(self, name: str, made: object) -> None:
-        """Note module `name` as unmodelled where its loader `made` reads its file elsewhere than
-        through Python's own file loaders, whose reads the installed overlay serves: such a read
-        takes the file as the disk stands, whatever the run's earlier writes leave there. A class
-        that takes `get_data` or `path_stats` from elsewhere is noted at once; one whose
-        `get_code` is its own has each load watched (`_watch`). The run's interpreters note the
-        same modules, as neither reads the bytes."""
+    def _check_loader(self, name: str, file: str, made: object) -> None:
+        """Check a loader from a `FileFinder` table. Class overrides of `get_data` or
+        `path_stats` are noted at lookup, even if they call `super()`. An own `get_code` is
+        judged by its load's read of this module's file through the patched `get_data`.
+
+        Only Python's `LazyLoader` wrapper is unwrapped; other wrappers keep their own class."""
+        watched_loader = made
+        util = sys.modules.get("importlib.util")
+        lazy = None if util is None else vars(util).get("LazyLoader")
+        while lazy is not None and type(made) is lazy:
+            made = vars(made)["loader"]
         loader = type(made)
         if loader not in self._bypassed:
             self._bypassed[loader] = self._class_reads(loader)
@@ -443,8 +438,9 @@ class Overlay:
             )
             return
         self._watch(
-            made,
+            watched_loader,
             name,
+            file,
             f"{named}, whose get_code did not read the module's file through Python's own file "
             + "loaders, so Pivot cannot measure what this loader reads",
         )
@@ -475,11 +471,9 @@ class Overlay:
             return "path_stats", watched
         return None, watched
 
-    def _watch(self, made: object, name: str, why: str) -> None:
-        """Watch each load of module `name` by its loader `made`: one in which no `get_code` of
-        Python's own file loaders reads a file through the overlay's `get_data` (`_data`) notes
-        the module, with `why`, whatever the load returned or raised, so the run's and a
-        prediction's interpreters note it alike, whatever bytes the disk holds."""
+    def _watch(self, made: object, name: str, file: str, why: str) -> None:
+        """Note `name` after a load through `made` reads no bytes of its own file through the
+        patched `get_data`, whatever the load returns or raises."""
         if not self._watched:
             held: Callable[[Any], Any] = vars(_bootstrap)["_load_unlocked"]
             overlay = self
@@ -488,17 +482,18 @@ class Overlay:
                 watched = overlay._watched.get(id(spec.loader))
                 if watched is None or watched[0] is not spec.loader:
                     return held(spec)
-                read = overlay._reading[id(spec.loader)] = [False]
+                read = [False]
+                overlay._reading[id(spec.loader)] = (watched[2], read)
                 try:
                     return held(spec)
                 finally:
                     overlay._reading.pop(id(spec.loader), None)
                     if not read[0]:
-                        overlay._note(watched[1], watched[2])
+                        overlay._note(watched[1], watched[3])
 
             self._patches.append((_bootstrap, "_load_unlocked", held))
             vars(_bootstrap)["_load_unlocked"] = load_unlocked
-        self._watched[id(made)] = (made, name, why)
+        self._watched[id(made)] = (made, name, file, why)
 
     def _archive(self, entry: str) -> "tuple[str, str, bytes, dict[str, dict[str, int]]] | None":
         """The archive zipimport's path hook takes for search path entry `entry`, as the run's
@@ -535,12 +530,17 @@ class Overlay:
     def entry_spec(
         self, entry: str, name: str, finder: "Any", target: object = None
     ) -> "importlib.machinery.ModuleSpec | None":
-        """What the finder `finder` of search path entry `entry` answers for module `name` once
-        the run's earlier writes ran: Python's own filesystem finder of a directory those writes
-        leave reads it through the backend, every other finder but zipimport's is asked as it
-        is; for zipimport's, a filesystem finder of a path that is no directory once they ran,
-        or an entry no hook takes on the disk (`finder` None), the finder the run's new worker
-        makes answers (`_hooked_spec`)."""
+        """Answer through the backend where writes change an entry; keep an untouched archive's
+        zipimporter and loader, which package readers can identify by class."""
+        if is_zipimporter(finder):
+            archive = self._absolute(finder.archive)
+            found = self.resolution(archive)
+            if found.reached and not found.touched and self.backend.digest(found.path) is None:
+                self._as_it_is("zipimporter", finder, name)
+                if self.observe is not None and archive not in self._native_archives:
+                    self.read_bytes(archive)
+                    self._native_archives.add(archive)
+                return finder.find_spec(name, target)
         if finder is None or is_zipimporter(finder):
             return self._hooked_spec(entry, name, target)
         loaders = filesystem_loaders(finder)
@@ -741,20 +741,22 @@ class Overlay:
     def _data(
         self, held: "Callable[..., bytes]", loader: object, path: object, caller: object
     ) -> bytes:
-        """`FileLoader.get_data` (`held`) of `loader`, for every file loader of a child: a file
-        the run's earlier writes change, as they leave it (`_changed`), read through the backend
-        with its facts recorded; any other as the disk stands, its bytes recorded where an
-        import's own load of a module's source or bytecode (`caller`) reads them. A read a
-        module's code makes through it (`pkgutil.get_data`) of a file the writes leave alone is
-        that code's, like every other file read of it, and no import fact. Such a load marks the
-        watched load of `loader` running now as one that read its file through it (`_watch`)."""
-        if self._reading and caller in _IMPORT_LOADS:
-            reading = self._reading.get(id(loader))
-            if reading is not None:
-                reading[0] = True
+        """Serve changed files through the backend. Record import-system reads and a watched
+        loader's read of its own module file, regardless of the calling frame. Other reads of
+        unchanged files, such as a module's resource reads, remain that program's own reads."""
+        own_file = False
+        reading = self._reading.get(id(loader)) if self._reading else None
+        if reading is not None and isinstance(path, str):
+            own_file = self._absolute(path) == self._absolute(reading[0])
+            if own_file:
+                reading[1][0] = True
         if self._changed(path):
             return self.read_bytes(_external._os.fspath(path))
-        if self.observe is None or caller not in _IMPORT_LOADS or not isinstance(path, str):
+        if (
+            self.observe is None
+            or (caller not in _IMPORT_LOADS and not own_file)
+            or not isinstance(path, str)
+        ):
             return held(loader, path)
         key = self._absolute(path)
         try:
@@ -808,14 +810,12 @@ class Overlay:
         tool: int | None = None,
         started: "Callable[..., None] | None" = None,
     ) -> None:
-        """Make this interpreter's imports read through the overlay: `path_finder` asks each
-        search path entry's finder through it (`entry_spec`), setuptools' editable finders look
-        their tables up through it (`editable_spec`), and every file loader reads a file the run's
-        earlier writes change as they leave it (`_data`), takes no cached bytecode of it, and
-        creates an extension module there from the object they leave (`_extension`). Each finder
-        keeps its own spec and loader, but zipimport's, whose archives are read through the
-        backend (`_archive`); a module whose loader reads its file elsewhere is noted
-        (`_check_loader`). Undone by `close`."""
+        """Install lookup and file-read hooks, undone by `close`.
+
+        `FileFinder` tables and setuptools' editable finders look through the backend.
+        Changed files bypass bytecode; changed extensions load from the backend's copy.
+        Untouched archives keep zipimport's loader; changed archives use `_archive`.
+        Loaders from `FileFinder` tables are checked at lookup or after a watched load."""
         overlay = self
         importer = self._importer
         file_loader: Any = _external.FileLoader
@@ -965,6 +965,7 @@ class Overlay:
             self._bypassed.clear()
             self._watched.clear()
             self._reading.clear()
+            self._native_archives.clear()
 
 
 class _EntryFinder:

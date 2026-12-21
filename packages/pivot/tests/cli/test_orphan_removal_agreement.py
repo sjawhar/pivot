@@ -159,10 +159,13 @@ _PARTS: dict[str, tuple[str, ...]] = {
         "dry_run",
     ),
     "test_a_removal_that_fails_partway_deletes_the_same_outputs_under_any_hash_seed": ("status",),
-    "test_a_write_bit_a_failed_restore_sets_lets_a_later_stage_restore_in_every_walk": (
+    "test_a_write_bit_a_failed_restore_sets_lets_a_later_stage_restore_in_every_walk[full]": (
         "status",
         "dry_run",
         "dry_run_text",
+    ),
+    "test_a_write_bit_a_failed_restore_sets_lets_a_later_stage_restore_in_every_walk[targeted]": (
+        "status",
     ),
 }
 
@@ -234,7 +237,7 @@ def test_orphan_removal_fixed_cases_cover_every_read_path_and_place_in_the_order
         assert "dry_run_text" not in part or {"status", "dry_run"} <= set(part), case
     assert {surface for part in _PARTS.values() for surface in part} == every
     reads_orphans = test_a_write_bit_a_failed_restore_sets_lets_a_later_stage_restore_in_every_walk
-    assert {"status", "dry_run"} <= set(_PARTS[reads_orphans.__name__])
+    assert {"status", "dry_run"} <= set(_PARTS[f"{reads_orphans.__name__}[full]"])
     assert outside is None, outside
 
 
@@ -483,21 +486,9 @@ pipeline.include(inner)
 """
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root writes into any directory")
-def test_a_write_bit_a_failed_restore_sets_lets_a_later_stage_restore_in_every_walk(
-    tmp_path: pathlib.Path, request: pytest.FixtureRequest
-) -> None:
-    """data/p/k is this user's, with its owner write bit clear. p/k's k1 there was edited by
-    hand, so its restore replaces that entry and makes data/p/k writable; its k2 is missing, and a
-    directory stands where k2's restore lock belongs, so p/k fails after that bit is set. p/k/s,
-    after p/k in the order, lost its directory output there, and p/k/m is mapped over it with
-    p/k/m@x, whose key p/k/s's listing lacks. With one worker and `--keep-going`, `pivot repro`
-    restores k1, fails p/k, restores p/k/s into the directory p/k made writable, expands p/k/m and
-    removes p/k/m@x. Each prediction the test reads decides p/k/s and p/k/m's instances so, and
-    status and the dry run name p/k/m@x removed. `pivot repro p/k` runs p/k alone: it reaches
-    neither p/k/s nor p/k/m, which is mapped over p/k/s's directory, so it keeps p/k/m@x's files
-    and leaves p/k/s's lock, whose listing lacks x, as it is: `pivot status p/k` counts p/k/m@x's
-    files among the lock files of removed stages, judged by that lock."""
+def _failed_restore_project(tmp_path: pathlib.Path) -> None:
+    """The cached outputs of p/k and its included pipeline, with x left over from an older
+    listing and the first restore poised to make their directory writable before it fails."""
     root, _ = helpers.git_project(tmp_path)
     helpers.ok(agreement._cli(root, "config", "set", "core.max_workers", "1"))
     (root / "pipeline.py").write_text(_KEPT_AND_TREE)
@@ -512,6 +503,23 @@ def test_a_write_bit_a_failed_restore_sets_lets_a_later_stage_restore_in_every_w
     (folder / "k1.txt").unlink()
     (folder / "k1.txt").write_text("edited")
     (folder / "k2.txt").unlink()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes into any directory")
+@pytest.mark.parametrize(
+    "targets",
+    [pytest.param((), id="full"), pytest.param(("p/k",), id="targeted")],
+)
+def test_a_write_bit_a_failed_restore_sets_lets_a_later_stage_restore_in_every_walk(
+    tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
+    projects: helpers.SharedProjects,
+    targets: tuple[str, ...],
+) -> None:
+    """The full run restores p/k/s after p/k makes their directory writable, then removes
+    p/k/m@x. Targeting p/k reaches neither stage, so their outputs and producer lock remain."""
+    root, _ = projects.git_project("failed-restore-write-bit", _failed_restore_project, tmp_path)
+    folder = root / "data" / "p" / "k"
     _block_restore_lock(root, folder / "k2.txt")
     shutil.rmtree(folder / "s")
     folder.chmod(0o555)
@@ -521,34 +529,33 @@ def test_a_write_bit_a_failed_restore_sets_lets_a_later_stage_restore_in_every_w
         name: (root / ".pivot" / "stages" / name).read_bytes()
         for name in map_removal_project.instance_files(root, "p/k/s")
     }
-    copy = tmp_path / "target-run" / "project"
-    shutil.copytree(root, copy, symlinks=True)
-    target_run = agreement._cli(copy, "repro", "p/k", "--jsonl")
-    targeted = agreement._cli(root, "status", "p/k", "--json")
-    predicted = agreement._prediction(root, extra=_KEEP_GOING, surfaces=_surfaces(request))
-    ran = agreement._run(root, extra=_KEEP_GOING)
+    predicted = agreement._prediction(
+        root, targets=targets, extra=_KEEP_GOING, surfaces=_surfaces(request)
+    )
+    ran = agreement._run(root, targets=targets, extra=_KEEP_GOING)
 
     agreement.assert_agree(predicted, ran)
     assert isinstance(predicted, agreement._Predicted)
-    assert (ran["p/k"].outcome, ran["p/k/s"].outcome) == ("restore", "restore")
+    assert ran["p/k"].outcome == "restore"
     assert (folder / "k1.txt").read_text() == "hello"
     assert not (folder / "k2.txt").exists()
-    assert (folder / "s" / "a.txt").is_file()
-    assert map_removal_project.instance_files(root, "p/k/m@x") == []
-    untargeted = json.loads(predicted.commands["status"].stdout)
-    orphans = [row["name"] for row in untargeted["stages"] if row["status"] == "orphaned"]
-    assert orphans == ["p/k/m@x"], untargeted
-    assert list(json.loads(predicted.commands["dry_run"].stdout)["would_remove"]) == ["p/k/m@x"]
-    helpers.ok(targeted)
-    document = json.loads(targeted.stdout)
-    assert [row["name"] for row in document["stages"] if row["status"] == "orphaned"] == []
-    assert [line for line in document.get("suggestions", []) if "lock" in line] == [
-        map_removal_project.removed_stage_report(len(kept))
-    ], document
-    reached = [name for name in helpers.completed_stages(target_run.stdout) if "/k/" in name]
-    assert reached == [], target_run.stdout
-    assert map_removal_project.instance_files(copy, "p/k/m@x") == kept != [], target_run.stdout
-    assert {
-        name: (copy / ".pivot" / "stages" / name).read_bytes()
-        for name in map_removal_project.instance_files(copy, "p/k/s")
-    } == producer, "the run of p/k leaves p/k/s's lock and listing as they were"
+    document = json.loads(predicted.commands["status"].stdout)
+    orphans = [row["name"] for row in document["stages"] if row["status"] == "orphaned"]
+    if targets:
+        assert not (folder / "s").exists()
+        assert [name for name in ran if "/k/" in name] == [], ran
+        assert orphans == [], document
+        assert [line for line in document.get("suggestions", []) if "lock" in line] == [
+            map_removal_project.removed_stage_report(len(kept))
+        ], document
+        assert map_removal_project.instance_files(root, "p/k/m@x") == kept != []
+        assert {
+            name: (root / ".pivot" / "stages" / name).read_bytes()
+            for name in map_removal_project.instance_files(root, "p/k/s")
+        } == producer, "the run of p/k leaves p/k/s's lock and listing as they were"
+    else:
+        assert ran["p/k/s"].outcome == "restore"
+        assert (folder / "s" / "a.txt").is_file()
+        assert map_removal_project.instance_files(root, "p/k/m@x") == []
+        assert orphans == ["p/k/m@x"], document
+        assert list(json.loads(predicted.commands["dry_run"].stdout)["would_remove"]) == ["p/k/m@x"]

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import logging
 from typing import TYPE_CHECKING, NamedTuple
@@ -11,7 +10,6 @@ from pivot import (
     display,
     exceptions,
     expansion,
-    fingerprint,
     incremental_checks,
     orphans,
     parameters,
@@ -21,6 +19,7 @@ from pivot import (
 )
 from pivot import state_dir as state_dir_mod
 from pivot.engine import graph as engine_graph
+from pivot.engine import snapshot
 from pivot.executor import core as executor_core
 from pivot.storage import cache, lock, member_skip, naming, ownership, track, workspace
 from pivot.storage import state as state_mod
@@ -167,10 +166,10 @@ def plan(  # noqa: PLR0913 - the run's options
     error, a change between a read and the write) is the run's alone.
 
     In order, each step one function of ``STEPS``:
-    0. With ``watching`` alone, the snapshot a watch or serve session makes of its stages before
-       its first run (``snapshot_errors``): every error it finds refuses, all together as the
-       session shows them, with its pipeline invalid. ``fingerprinting``, where given, is held
-       around each stage's fingerprint (``engine.Engine.fingerprinting``).
+    0. With ``watching`` alone, ``snapshot.snapshot_errors`` checks the session's stages before
+       its first run: every error refuses, all together as the session shows them, with its
+       pipeline invalid. ``fingerprinting``, where given, is held around each stage's
+       fingerprint (``engine.Engine.fingerprinting``).
     1. The pipeline's state directories are the ones it loaded with (``discovery``). Then the
        state directory: the run refuses where it has no state database and cannot make one, as
        reads tell (``state_dir.start_refusal``), the one check every command that predicts or
@@ -907,15 +906,15 @@ def _resources(planning: _Planning) -> None:
 
 def _snapshot(planning: _Planning) -> None:
     """Step 0 of ``plan``: with ``watching`` alone, the session's snapshot of its stages
-    (``snapshot_errors``), whose errors leave it waiting with its pipeline invalid, refusing with
-    every one, as the session shows them."""
+    (``snapshot.snapshot_errors``), whose errors leave it waiting with its pipeline invalid,
+    refusing with every one, as the session shows them."""
     if not planning.watching:
         return
     # Before any write the run reads the disk and a prediction an empty foresight of its start's
     # own cache, which ``plan`` is given: making it costs no config read the run's step 0 skips
     assert planning.cache_dir is not None, "the one start that watches is given its cache"
     foresee = None if planning.writes else lock.ForeseenStores.empty(planning.cache_dir / "files")
-    errors = snapshot_errors(planning.pipeline, planning.fingerprinting, foresee=foresee)
+    errors = snapshot.snapshot_errors(planning.pipeline, planning.fingerprinting, foresee=foresee)
     if not errors:
         return
     shown = (
@@ -935,65 +934,10 @@ def _params(planning: _Planning) -> None:
         planning.overrides = parameters.load_params_yaml(
             planning.pipeline, validate_values=False, foresee=planning.foreseen()
         )
-    except _PARAMS_ERRORS as exc:
+    except snapshot.PARAMS_ERRORS as exc:
         if not planning.watching:
             raise
         raise StartInvalid(display.text_of(exc)) from exc
-
-
-_PARAMS_ERRORS = (exceptions.ParamsError, exceptions.PipelineConfigError)
-"""What ``params.yaml`` refuses with before any stage (``parameters.load_params_yaml``); a value
-a stage's params class rejects is no such error, but that stage's ``cannot_run``."""
-
-
-def snapshot_error(
-    pipeline: PipelineLike, stage_name: str, fingerprinting: threading.Lock | None
-) -> exceptions.PivotError | None:
-    """The error of ``stage_name``'s fingerprint, holding ``fingerprinting`` where given, or None
-    where it computes: the check a watch or serve session's snapshot makes of each stage
-    (``snapshot_errors``)."""
-    try:
-        with fingerprinting or contextlib.nullcontext():
-            pipeline.ensure_fingerprint(stage_name)
-    except exceptions.PivotError as error:
-        return error
-    return None
-
-
-def params_error(
-    pipeline: PipelineLike, *, foresee: lock.ForeseenStores | None
-) -> exceptions.PivotError | None:
-    """The error ``params.yaml`` refuses with before any stage, or None (``_PARAMS_ERRORS``),
-    read through ``foresee`` (``parameters.load_params_yaml``): a prediction's empty foresight
-    at step 0 of ``plan``, or the disk (None) in the run and a session's own snapshot."""
-    try:
-        parameters.load_params_yaml(pipeline, validate_values=False, foresee=foresee)
-    except _PARAMS_ERRORS as error:
-        return error
-    return None
-
-
-def snapshot_errors(
-    pipeline: PipelineLike,
-    fingerprinting: threading.Lock | None,
-    *,
-    foresee: lock.ForeseenStores | None,
-) -> list[exceptions.PivotError]:
-    """What a watch or serve session's snapshot of ``pipeline`` finds, which leaves it waiting
-    with the pipeline invalid until an edit: the error of each stage whose fingerprint cannot be
-    computed (``snapshot_error``), in the pipeline's order, then ``params.yaml``'s, read through
-    ``foresee`` (``params_error``). The session takes it at its start and after each reload, and
-    step 0 of ``plan`` under ``watching``, so a session's prediction refuses with what the
-    session shows. A value one stage's params class rejects is that stage's ``cannot_run``, not
-    an error here."""
-    with fingerprint.fingerprint_pass():
-        errors = [
-            error
-            for name in pipeline.list_stages()
-            if (error := snapshot_error(pipeline, name, fingerprinting)) is not None
-        ]
-    params = params_error(pipeline, foresee=foresee)
-    return errors if params is None else [*errors, params]
 
 
 STEPS: tuple[Callable[[_Planning], None], ...] = (

@@ -21,6 +21,8 @@ from pivot import path_walk, restored_archive, restored_load, restored_records
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from pytest_mock import MockerFixture
+
 _TIME = (2020, 1, 2, 3, 4, 6)
 _MTIME = int(time.mktime((*_TIME, -1, -1, -1)))
 _SOURCE = b"VALUE = 'source'\n"
@@ -414,18 +416,23 @@ def test_archive_lookup_adds_only_the_modules_zipimport_adds(
 
 @pytest.mark.parametrize("compression", [zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED])
 @pytest.mark.parametrize("prefix", [b"", b"executable-prefix\n"])
+@pytest.mark.parametrize("inside", ["", "sub"], ids=["archive-root", "archive-subdirectory"])
 def test_an_archives_table_and_member_reads_are_zipimports(
-    tmp_path: pathlib.Path, compression: int, prefix: bytes
+    tmp_path: pathlib.Path, compression: int, prefix: bytes, inside: str
 ) -> None:
+    member_prefix = inside + "/" if inside else ""
     data = prefix + _helper_archive(
-        {"observed.py": (_SOURCE, compression), "empty/": (b"", zipfile.ZIP_STORED)}
+        {
+            member_prefix + "observed.py": (_SOURCE, compression),
+            member_prefix + "empty/": (b"", zipfile.ZIP_STORED),
+        }
     )
     archive = tmp_path / "observed.zip"
     archive.write_bytes(data)
-    native = zipimport.zipimporter(str(archive))
+    native = zipimport.zipimporter(str(archive / inside))
     files = cast("dict[str, tuple[object, ...]]", vars(type(native))["_get_files"](native))
     members = restored_archive.table(data)
-    found = restored_archive.spec(data, str(archive), "", "observed")
+    found = restored_archive.spec(data, str(archive), inside, "observed")
 
     assert members is not None
     assert {name: tuple(member.values()) for name, member in members.items()} == {
@@ -434,3 +441,28 @@ def test_an_archives_table_and_member_reads_are_zipimports(
     assert found is not None and isinstance(found.loader, restored_archive.Loader)
     for name in files:
         assert found.loader.get_data(f"{archive}/{name}") == native.get_data(name)
+
+
+def test_a_loaders_resource_readers_read_the_archive_it_parsed_once(
+    mocker: "MockerFixture",
+) -> None:
+    """Each resource reader a loader gives reads the archive's directory the loader parsed the
+    first time, not again for each reader."""
+    data = _helper_archive(
+        {
+            "ra_res/__init__.py": (b"", zipfile.ZIP_STORED),
+            "ra_res/data.txt": (b"held\n", zipfile.ZIP_STORED),
+        }
+    )
+    found = restored_archive.spec(data, "/vr/lib.zip", "", "ra_res")
+    assert found is not None and isinstance(found.loader, restored_archive.Loader)
+    loader = found.loader
+    parsed = mocker.spy(zipfile.ZipFile, "__init__")
+
+    texts = [
+        loader.get_resource_reader("ra_res").files().joinpath("data.txt").read_bytes()
+        for _ in range(2)
+    ]
+
+    assert texts == [b"held\n", b"held\n"]
+    assert parsed.call_count == 1

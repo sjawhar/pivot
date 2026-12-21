@@ -10,19 +10,21 @@ import os
 import pathlib
 import sys
 import threading
+import tracemalloc
 import zipfile
 from typing import TYPE_CHECKING
 
 import pytest
 import xxhash
 
-from pivot import config, path_walk, read_warnings, restored_records, view_finder
+from pivot import config, fingerprint, path_walk, read_warnings, restored_records, view_finder
 from pivot import types as pivot_types
 from pivot.storage import cache, lock, restore_record, workspace
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from _typeshed.importlib import PathEntryFinderProtocol
     from pytest_mock import MockerFixture
 
 _EXTENSION = importlib.machinery.EXTENSION_SUFFIXES[0]
@@ -130,25 +132,28 @@ def _helper_child(
     return restored_records.RecordsBackend(records, path_walk, ask)
 
 
-def _helper_failing_reads(objects: dict[str, bytes]) -> "cache.ObjectReader":
+def _helper_failing_reads(
+    objects: dict[str, bytes], error: type[Exception]
+) -> "cache.ObjectReader":
     def read(key: str) -> bytes | None:
         if key not in objects:
-            raise ValueError(f"no reader for {key}")
+            raise error(f"no reader for {key}")
         return objects[key]
 
     return read
 
 
+@pytest.mark.parametrize("error", [ValueError, OSError], ids=["value-error", "os-error"])
 def test_an_ask_whose_read_raises_is_answered_as_failed_and_the_next_ask_served(
-    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture, error: type[Exception]
 ) -> None:
-    """A child asks for the bytes of two objects only a download of the run publishes; the
-    remote read of the first raises an error that is no `OSError`. That ask fails, as a read the
-    parent cannot answer does, Pivot names the error, and the second ask gets its bytes."""
+    """A child asks for the bytes of two objects only a download of the run publishes. The
+    remote read of the first raises. Pivot logs the error and answers that ask as failed, then
+    serves the second ask."""
     root = tmp_path.resolve()
     broken, kept = "0123456789abcdef", xxhash.xxh64(b"kept\n").hexdigest()
     published = cache.Published(
-        root / "cache", read_object=_helper_failing_reads({kept: b"kept\n"})
+        root / "cache", read_object=_helper_failing_reads({kept: b"kept\n"}, error)
     )
     published.add_row([broken, kept], {})
 
@@ -233,45 +238,99 @@ def test_a_copy_of_a_childs_ask_end_left_open_does_not_hold_the_block(
     assert reads == [_DATA]
 
 
-class _CountedOpens:
-    """`open`, for `view_finder`, each path it opens noted."""
-
-    def __init__(self) -> None:
-        self.opened: list[str] = []
-
-    def __call__(self, path: str, mode: str = "r") -> object:
-        self.opened.append(str(path))
-        return open(path, mode)  # noqa: SIM115 - the caller closes what it opened
-
-
-def test_an_archive_no_finder_holds_is_read_once_for_every_lookup_through_one_view(
+def test_a_block_whose_end_of_the_serve_is_interrupted_still_closes_its_ends_and_the_serve(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`lib.zip`, a search path entry that no finder of this process holds, holds the modules
-    `vr_za` and `vr_zb`. A lookup through a prediction's view asks no path hook: it reads the
-    archive through the view, which keeps its bytes while it stands as it is, so two lookups read
-    it once, and each finds its module in it."""
+    """Ctrl-C reaches the block while it ends the serve (`restored_records.end`): the block
+    still closes its own ends of the pipes, so the serve, whose asks then end, ends and closes
+    its ends too, and the interrupt goes on."""
+    root = tmp_path.resolve()
+    objects = view_finder.ObjectBytes(_helper_downloaded(root, {_KEY: _DATA}), frozenset({_KEY}))
+    running = set(threading.enumerate())
+    held = list[int]()
+
+    def interrupted(asked: int, answer: int) -> None:
+        del asked, answer
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(restored_records, "end", interrupted)
+    with pytest.raises(KeyboardInterrupt), view_finder.asked(objects) as ask:
+        assert ask is not None
+        held.extend(ask)
+    serves = [thread for thread in threading.enumerate() if thread not in running]
+    for thread in serves:
+        thread.join(5)
+
+    assert [thread.name for thread in serves if thread.is_alive()] == []
+    for fd in held:
+        with pytest.raises(OSError, match="Bad file descriptor"):
+            os.fstat(fd)
+
+
+def test_archive_byte_checks_reuse_a_digest_without_retaining_the_archive_bytes(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lookup through a prediction's view reads the archive. Its byte fact is checked across
+    stage scopes through that view, retaining a digest rather than the archive's bytes; a
+    16 MiB archive therefore occupies less than 1 MiB once those reads return."""
     root = tmp_path.resolve()
     archive = root / "lib.zip"
     with zipfile.ZipFile(archive, "w") as written:
         written.writestr("vr_za.py", "A = 1\n")
         written.writestr("vr_zb.py", "B = 1\n")
+        written.writestr("large.bin", b"x" * 2**24)
     monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
     sys.path_importer_cache.pop(str(archive), None)
-    counted = _CountedOpens()
-    monkeypatch.setattr(view_finder, "open", counted, raising=False)
     stores = lock.ForeseenStores(cache.Published(root / "cache"), workspace.Foreseen.empty())
 
-    found = [view_finder.find_spec(name, [str(archive)], stores) for name in ("vr_za", "vr_zb")]
+    tracemalloc.start()
+    try:
+        found = view_finder.find_spec("vr_za", [str(archive)], stores)
+        assert found is not None and found.origin == str(archive / "vr_za.py")
+        del found
+        with fingerprint.stage_fingerprint_scope("p/one", stores):
+            first = fingerprint.import_read("bytes", str(archive))
+        with fingerprint.stage_fingerprint_scope("p/two", stores):
+            second = fingerprint.import_read("bytes", str(archive))
+        retained, _peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
 
-    assert [None if spec is None else spec.origin for spec in found] == [
-        str(archive / "vr_za.py"),
-        str(archive / "vr_zb.py"),
-    ]
-    assert counted.opened.count(str(archive)) == 1
+    assert first == second == xxhash.xxh64(archive.read_bytes()).hexdigest()
+    assert retained < 2**20, retained
 
 
-def _helper_bytecode_finder(entry: pathlib.Path) -> importlib.machinery.FileFinder:
+def _helper_directory(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib.Path:
+    """The project root `root`, holding `vr_ff.py`, as a search path entry."""
+    del monkeypatch
+    root.mkdir()
+    (root / "vr_ff.py").write_text("VALUE = 1\n")
+    return root
+
+
+def _helper_inside_archive(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib.Path:
+    """The directory `sub` inside the archive `root/a.zip`, holding `vr_ff.py`, as a search path
+    entry, which zipimport's hook takes."""
+    del monkeypatch
+    root.mkdir()
+    with zipfile.ZipFile(root / "a.zip", "w") as archive:
+        archive.writestr("sub/vr_ff.py", "VALUE = 1\n")
+    return root / "a.zip" / "sub"
+
+
+class _SourceOnlyFinder(importlib.machinery.FileFinder):
+    """A subclass of Python's filesystem finder that keeps its lookup."""
+
+
+def _helper_subclass_hooked(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib.Path:
+    """`_helper_directory`, with a hook `_SourceOnlyFinder.path_hook` made first in
+    `sys.path_hooks`."""
+    hook = _SourceOnlyFinder.path_hook((importlib.machinery.SourceFileLoader, [".py"]))
+    monkeypatch.setattr(sys, "path_hooks", [hook, *sys.path_hooks])
+    return _helper_directory(root, monkeypatch)
+
+
+def _helper_bytecode_finder(entry: pathlib.Path) -> "PathEntryFinderProtocol":
     """Python's own filesystem finder of `entry` that loads bytecode alone, which no hook of
     `sys.path_hooks` makes."""
     return importlib.machinery.FileFinder(
@@ -280,41 +339,65 @@ def _helper_bytecode_finder(entry: pathlib.Path) -> importlib.machinery.FileFind
     )
 
 
-def _helper_hooked_finder(entry: pathlib.Path) -> importlib.machinery.FileFinder:
+def _helper_hooked_finder(entry: pathlib.Path) -> "PathEntryFinderProtocol":
     """The finder `PathFinder` makes and holds for `entry` as an import through it asks for one,
     which reads no module."""
     importlib.machinery.PathFinder.find_spec("vr_ff", [str(entry)])
     made = sys.path_importer_cache[str(entry)]
-    assert isinstance(made, importlib.machinery.FileFinder), made
+    assert made is not None
+    return made
+
+
+def _helper_subclass_finder(entry: pathlib.Path) -> "PathEntryFinderProtocol":
+    """`_helper_hooked_finder`, which the hook of `_helper_subclass_hooked` makes."""
+    made = _helper_hooked_finder(entry)
+    assert type(made) is _SourceOnlyFinder, made
     return made
 
 
 @pytest.mark.parametrize(
-    ("held", "alike"),
+    ("entry", "held", "alike"),
     [
-        pytest.param(_helper_hooked_finder, True, id="the-finder-the-path-hooks-make"),
-        pytest.param(_helper_bytecode_finder, False, id="a-finder-no-hook-makes"),
+        pytest.param(
+            _helper_directory, _helper_hooked_finder, True, id="the-finder-the-path-hooks-make"
+        ),
+        pytest.param(
+            _helper_inside_archive,
+            _helper_hooked_finder,
+            True,
+            id="zipimports-finder-of-a-directory-inside-an-archive",
+        ),
+        pytest.param(
+            _helper_subclass_hooked,
+            _helper_subclass_finder,
+            True,
+            id="the-finder-a-filefinder-subclasss-hook-makes",
+        ),
+        pytest.param(
+            _helper_directory, _helper_bytecode_finder, False, id="a-finder-no-hook-makes"
+        ),
     ],
 )
 def test_the_finder_fact_of_an_entry_answers_alike_before_and_after_this_process_holds_one(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
-    held: "Callable[[pathlib.Path], importlib.machinery.FileFinder]",
+    entry: "Callable[[pathlib.Path, pytest.MonkeyPatch], pathlib.Path]",
+    held: "Callable[[pathlib.Path], PathEntryFinderProtocol]",
     alike: bool,
 ) -> None:
-    """`sys.path_importer_cache` holds no finder for the project root `root` (an import session's
-    end dropped it), until an import through it makes the one the path hooks make. A lookup's
-    fact of the root's finder answers the same before and after, so a fingerprint that reads it
-    on either side of that import is current. A held finder no hook makes (one that loads
-    bytecode alone) is the lookup's own, and its fact names it."""
-    root = tmp_path.resolve() / "root"
-    root.mkdir()
-    (root / "vr_ff.py").write_text("VALUE = 1\n")
+    """`sys.path_importer_cache` holds no finder for a search path entry (an import session's end
+    dropped it), until an import through it makes the one the path hooks make: Python's own
+    finder of the project root, zipimport's of a directory inside an archive, or the finder a
+    hook of a `FileFinder` subclass makes. A lookup's fact of the entry's finder answers the same
+    before and after, so a fingerprint that reads it on either side of that import is current.
+    A held finder no hook makes (one that loads bytecode alone) is the lookup's own, and its fact
+    names it."""
+    path = entry(tmp_path.resolve() / "root", monkeypatch)
     monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
-    sys.path_importer_cache.pop(str(root), None)
+    sys.path_importer_cache.pop(str(path), None)
 
-    before = view_finder.lookup_fact("finder", str(root), None)
-    sys.path_importer_cache[str(root)] = held(root)
-    after = view_finder.lookup_fact("finder", str(root), None)
+    before = view_finder.lookup_fact("finder", str(path), None)
+    sys.path_importer_cache[str(path)] = held(path)
+    after = view_finder.lookup_fact("finder", str(path), None)
 
     assert (before == after) is alike, (before, after)

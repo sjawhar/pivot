@@ -204,6 +204,44 @@ def test_read_takes_the_committed_file_and_refuses_one_that_does_not_hash_to_the
     assert record["hash"] in str(info.value)
 
 
+@pytest.mark.parametrize("committed_state", ["valid", "missing", "stale"])
+@pytest.mark.parametrize("downloaded_as", ["object", "listing"])
+def test_read_uses_downloads_only_when_the_committed_listing_cannot_supply_its_members(
+    tmp_path: pathlib.Path, committed_state: str, downloaded_as: str
+) -> None:
+    """A valid committed listing stays readable even if the pending remote object is damaged.
+    A missing or stale listing still uses the earlier row's download.
+    """
+    data = f"{_A} 1 - a.txt\n".encode()
+    record = _helper_record(data, size=1, nfiles=1)
+    cache_dir = tmp_path / "files"
+    committed = tmp_path / "s=k.listing"
+    if committed_state != "missing":
+        committed.write_bytes(data if committed_state == "valid" else b"stale\n")
+    remote_reads = list[str]()
+
+    def read_object(key: str) -> bytes:
+        remote_reads.append(key)
+        assert key == record["hash"]
+        return b"damaged remote object" if committed_state == "valid" else data
+
+    published = cache.Published(cache_dir, read_object=read_object)
+    members = listing.DirListing(files=_helper_files(("a.txt", _A, 1, False)), empty_dirs=[])
+    published.add_row(
+        [record["hash"]], {record["hash"]: members} if downloaded_as == "listing" else {}
+    )
+
+    found = listing.read(
+        committed, record, cache_dir, view=workspace.Foreseen.empty(), published=published
+    )
+
+    assert found == members
+    assert remote_reads == (
+        [record["hash"]] if downloaded_as == "object" and committed_state != "valid" else []
+    )
+    assert not cache.get_cache_path(cache_dir, record["hash"]).exists()
+
+
 def test_read_falls_back_to_the_cache_object_at_the_directory_hash(
     tmp_path: pathlib.Path,
 ) -> None:
