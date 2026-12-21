@@ -187,9 +187,7 @@ def recorded_made_dirs() -> set[str] | None:
 def remember_made_dirs() -> None:
     """Remember directories in this record afresh, none yet (``config.forget_made_dirs``);
     outside a record, nothing."""
-    invocation = _invocation.get()
-    if invocation is not None:
-        invocation["made_dirs"] = set[str]()
+    return
 
 
 def first_unreachable_cache_report(cache_id: str) -> bool:
