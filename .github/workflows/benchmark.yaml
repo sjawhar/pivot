@@ -138,6 +138,8 @@ jobs:
           for v in ("main", "d1d", "noahead"):
               harness = [json.loads(l) for l in (out / f"{v}.jsonl").read_text().splitlines()]
               split = [json.loads(l) for l in (out / f"split-{v}.jsonl").read_text().splitlines()]
+              # The harness's `pivot init` of each project goes through the shim too
+              split = [s for s in split if s["argv"][:1] != ["init"]]
               assert len(harness) == len(split), (v, len(harness), len(split))
               cold = {}
               for h, s in zip(harness, split):
