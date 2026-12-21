@@ -30,6 +30,7 @@ import cProfile, json, os, resource, sys, threading, time
 
 def main():
     out = os.environ["PROF_OUT"]
+    os.environ["PROF_PARENT"] = str(os.getpid())
     threads = []
     original = threading.Thread._bootstrap_inner
 
@@ -98,22 +99,34 @@ if __name__ == "__main__":
 '''
 
 _SITECUSTOMIZE = r'''
-import os, sys
+import os
 
-if os.environ.get("PROF_OUT") and any("loky" in a for a in sys.argv):
-    import atexit, cProfile, resource
+if os.environ.get("PROF_OUT") and os.environ.get("PROF_PARENT") not in (None, str(os.getpid())):
+    import atexit, cProfile, resource, sys
 
     _profile = cProfile.Profile()
     _profile.enable()
+    _done = []
 
     def _dump():
+        if _done:
+            return
+        _done.append(True)
         _profile.disable()
-        _profile.dump_stats(os.path.join(os.environ["PROF_OUT"], f"worker-{os.getpid()}.prof"))
+        out = os.environ["PROF_OUT"]
+        kind = "worker" if any("loky" in a for a in sys.argv) or "loky" in sys.modules.get("__main__", sys).__dict__.get("__spec__", None).__repr__() else "child"
+        _profile.dump_stats(os.path.join(out, f"{kind}-{os.getpid()}.prof"))
         own = resource.getrusage(resource.RUSAGE_SELF)
-        with open(os.path.join(os.environ["PROF_OUT"], f"worker-{os.getpid()}.cpu"), "w") as f:
+        with open(os.path.join(out, f"{kind}-{os.getpid()}.cpu"), "w") as f:
             f.write(str(own.ru_utime + own.ru_stime))
 
     atexit.register(_dump)
+    try:
+        from multiprocessing import util as _util
+
+        _util.Finalize(None, _dump, exitpriority=100)
+    except Exception:
+        pass
 '''
 
 

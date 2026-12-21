@@ -37,7 +37,7 @@ def _summary(root: pathlib.Path) -> dict[str, float]:
         out[f"thread_cpu:{k}"] = statistics.median(values)
     workers = []
     for p in _runs(root):
-        workers.append(sum(float(f.read_text()) for f in p.glob("worker-*.cpu")))
+        workers.append(sum(float(f.read_text()) for f in p.glob("*-*.cpu")))
     out["workers_cpu_selfreported"] = statistics.median(workers) if workers else float("nan")
     out["runs"] = len(rows)
     return out
@@ -67,7 +67,7 @@ def main() -> None:
         va, vb = sa.get(key, float("nan")), sb.get(key, float("nan"))
         change = f"{100 * (vb / va - 1):+.1f}%" if va else ""
         print(f"  {key:40} {va:9.4f} -> {vb:9.4f} {change}")
-    for label, pattern in (("main thread", "main.prof"), ("loky workers", "worker-*.prof")):
+    for label, pattern in (("coordinator (all threads)", "main.prof"), ("loky workers", "worker-*.prof"), ("other children", "child-*.prof")):
         ta, tb = _tottime(out / a, pattern), _tottime(out / b, pattern)
         total_a, total_b = sum(ta.values()), sum(tb.values())
         print(f"{label}: profiled own time per run {total_a:.3f} s -> {total_b:.3f} s")
