@@ -1523,11 +1523,11 @@ def _sweep_writable(prefix_dir: pathlib.Path, view: workspace_mod.Foreseen) -> O
     which the run makes and no process holds yet, on a filesystem that takes ``flock()``
     (``artifact_lock.flock_refused``), so no live process holds it shared, and the sweep removes
     every one of pivot's own temporaries, whatever its age, as the run's does (``_swept``). The
-    directory is listed as the run's earlier writes leave it (``restore_record.listed_names``);
-    returns the error that listing meets, which the sweep raises."""
+    directory is listed as the run's earlier writes leave it (``View.listdir``); returns the
+    error that listing meets, which the sweep raises."""
     cutoff = time.time() - _CACHE_SWEEP_INTERVAL
     try:
-        names = restore_record.listed_names(prefix_dir, view)
+        names = view.listdir(prefix_dir)
     except OSError as error:
         return error
     for name in names:

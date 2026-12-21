@@ -589,12 +589,13 @@ class StateDBs:
     def read(self, state_dir: pathlib.Path) -> state.StateDB | None:
         """``state_dir``'s database to read, from any thread; None where there is none to read."""
         with self._lock:
-            if state_dir not in self._read:
+            db = self._read.get(state_dir)
+            if db is None:
                 db = self._opened.enter_context(state.open_readonly(state_dir, create=False))
                 if db is None:
                     return None
                 self._read[state_dir] = db
-            return self._read[state_dir]
+            return db
 
     def write(self, state_dir: pathlib.Path) -> state.StateDB:
         """``state_dir``'s database to write, made where there is none. Only one thread writes

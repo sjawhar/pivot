@@ -1030,6 +1030,104 @@ def test_a_removed_link_cannot_reach_a_restore_through_its_old_target(
     assert state_dir.exists(view, link / "a.txt") is False
 
 
+def _helper_remove_inside(directory: pathlib.Path, view: workspace.Foreseen) -> None:
+    view.remove([directory / "kept.txt"])
+
+
+def _helper_restore_inside(directory: pathlib.Path, view: workspace.Foreseen) -> None:
+    view.restore(directory / "new.txt", _FILE)
+
+
+def _helper_restore_whole(directory: pathlib.Path, view: workspace.Foreseen) -> None:
+    view.restore(directory, _DIRECTORY)
+
+
+@pytest.mark.parametrize(
+    ("record", "listed"),
+    [
+        pytest.param(_helper_remove_inside, [], id="a-removal-inside"),
+        pytest.param(_helper_restore_inside, ["kept.txt", "new.txt"], id="a-restore-inside"),
+        pytest.param(_helper_restore_whole, ["sub", "empty"], id="a-restored-directory"),
+    ],
+)
+def test_a_listing_through_a_view_with_records_goes_through_its_records(
+    tmp_path: pathlib.Path,
+    record: Callable[[pathlib.Path, workspace.Foreseen], None],
+    listed: list[str],
+) -> None:
+    """A directory that holds ``kept.txt`` lists through a prediction's view as the run's writes
+    leave it (``View.listdir``): without the entry a removal deletes, with the file a restore
+    writes inside it after the disk's entries, or as the members of a restore that writes the
+    directory whole in place of the disk's. The disk itself lists what stands there."""
+    directory = tmp_path / "dir"
+    directory.mkdir()
+    (directory / "kept.txt").write_text("kept")
+    view = workspace.Foreseen.empty()
+    record(directory, view)
+
+    assert (view.listdir(directory), workspace.DISK.listdir(directory)) == (listed, ["kept.txt"])
+
+
+def test_the_disks_listing_is_one_scandir_of_the_directory_as_given(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The disk records no write, so its listing of a directory reached through a link is the
+    kernel's own of the path as given: one ``os.scandir``, no entry's status read to resolve the
+    path first."""
+    (tmp_path / "real").mkdir()
+    (tmp_path / "real" / "a.txt").write_text("a")
+    (tmp_path / "link").symlink_to("real")
+    directory = tmp_path / "link"
+    looked = list[str]()
+    scanned = list[str]()
+    real_lstat, real_scandir = os.lstat, os.scandir
+
+    def lstat(path: str | os.PathLike[str]) -> os.stat_result:
+        looked.append(os.fspath(path))
+        return real_lstat(path)
+
+    def scandir(path: str | os.PathLike[str]) -> object:
+        scanned.append(os.fspath(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    monkeypatch.setattr(os, "scandir", scandir)
+
+    names = workspace.DISK.listdir(directory)
+
+    assert (names, looked, scanned) == (["a.txt"], [], [str(directory)])
+
+
+@pytest.mark.parametrize(
+    "spelled",
+    [
+        pytest.param("link/", id="a-trailing-slash"),
+        pytest.param("link//a.txt", id="a-doubled-slash"),
+        pytest.param("./link/./a.txt", id="dot-parts"),
+        pytest.param("link/../real", id="dot-dot-after-a-link"),
+        pytest.param("dangling/x", id="a-dangling-link"),
+        pytest.param("loop1/x", id="a-loop"),
+        pytest.param("missing/../real", id="dot-dot-after-a-missing-entry"),
+        pytest.param("", id="empty"),
+    ],
+)
+def test_the_disks_resolution_of_a_spelled_path_is_that_of_a_path_object_made_of_it(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, spelled: str
+) -> None:
+    """``DISK.realpath`` of a spelled path, relative to the working directory, gives the text of
+    ``DISK.resolve`` of the path object made of it, whose spelling drops empty and ``.`` parts:
+    ``os.path.realpath`` passes over those parts itself."""
+    (tmp_path / "real").mkdir()
+    (tmp_path / "real" / "a.txt").write_text("a")
+    (tmp_path / "link").symlink_to("real")
+    (tmp_path / "dangling").symlink_to("nothere")
+    (tmp_path / "loop1").symlink_to("loop2")
+    (tmp_path / "loop2").symlink_to("loop1")
+    monkeypatch.chdir(tmp_path)
+
+    assert workspace.DISK.realpath(spelled) == str(workspace.DISK.resolve(pathlib.Path(spelled)))
+
+
 def _helper_q_layout(root: pathlib.Path, linked: bool) -> pathlib.Path:
     """root/ext/T@x/f, a project file, and root/data/q: a user's symlink to ../ext
     (``linked``), else a directory holding a T@x/f of its own. Returns root/data/q."""

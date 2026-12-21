@@ -27,6 +27,7 @@ import xxhash
 
 from pivot import (
     config,
+    fingerprint,
     import_origin,
     loaded_source,
     path_walk,
@@ -838,8 +839,10 @@ def test_every_fact_a_lookup_records_is_asked_again_with_its_answer(
     """A lookup of `vr_fx`, which a restore leaves in `entry` from an object the cache lacks,
     beside a link and a removed module, through a prediction's view or through the records a
     child is given: each fact it records, asked again through the view by the step that records
-    it (`restored_load.Overlay.fact`, as a memo or a kept confirmation asks it), gives the answer
-    it recorded."""
+    it, as a memo or a kept confirmation asks it, gives the answer it recorded: an import fact by
+    the overlay's step (`restored_load.Overlay.fact`), and a fact of this process's import system
+    that the parent's lookup reads beside them (`fingerprint._LOOKUP_FACTS`) by
+    `view_finder.lookup_fact`."""
     entry = tmp_path.resolve() / "entry"
     entry.mkdir()
     (entry / "vr_gone.py").write_text("")
@@ -860,7 +863,12 @@ def test_every_fact_a_lookup_records_is_asked_again_with_its_answer(
 
     assert ("bytes", str(entry / "vr_fx.py")) in observed, observed
     for (op, key), answer in observed.items():
-        assert view_finder.overlay(stores).fact(op, key) == answer, (op, key)
+        asked = (
+            view_finder.lookup_fact(op, key, stores)
+            if op in fingerprint._LOOKUP_FACTS
+            else view_finder.overlay(stores).fact(op, key)
+        )
+        assert asked == answer, (op, key)
 
 
 # --- Disk imports the overlay observes ---

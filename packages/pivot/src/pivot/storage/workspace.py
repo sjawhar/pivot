@@ -59,7 +59,10 @@ class Disk:
         return None
 
     def resolve(self, path: pathlib.Path) -> pathlib.Path:
-        return pathlib.Path(os.path.realpath(path))
+        return pathlib.Path(self.realpath(path))
+
+    def realpath(self, path: str | os.PathLike[str]) -> str:
+        return os.path.realpath(path)
 
     def resolve_problem(self, path: pathlib.Path) -> OSError | None:
         return _resolution(path, None, whole=False).made
@@ -73,6 +76,10 @@ class Disk:
     ) -> tuple[tuple[str, restore_record.Restored], ...]:
         del directory
         return ()
+
+    def listdir(self, directory: str | os.PathLike[str]) -> list[str]:
+        with os.scandir(directory) as entries:
+            return [entry.name for entry in entries]
 
     def standing(self, path: pathlib.Path) -> bool:
         return os.path.lexists(path)
@@ -192,7 +199,9 @@ class Foreseen:
             "import_searchable",
             "landing",
             "lexists",
+            "listdir",
             "lstat",
+            "realpath",
             "recording",
             "removal",
             "removed",
@@ -650,6 +659,11 @@ class Foreseen:
         resolved = self._walk(path, whole=True)
         return resolved.path if resolved.touched else DISK.resolve(path)
 
+    def realpath(self, path: str) -> str:
+        if not self._entries and not self._restores:
+            return DISK.realpath(path)
+        return str(self.resolve(pathlib.Path(path)))
+
     def _form(self, path: pathlib.Path) -> pathlib.Path:
         """``path`` resolved through the record, for a lookup in it (``restored``,
         ``restored_in``, ``skipped``): ``DISK``'s counterparts of those read nothing, so where
@@ -685,6 +699,35 @@ class Foreseen:
         if not self._restores:
             return ()
         return self._restores.inside(self._form(directory))
+
+    def listdir(self, directory: pathlib.Path) -> list[str]:
+        restored = self.restored(directory)
+        if restored is not None:
+            if not restored.holds():
+                raise state_dir_mod.os_error(errno.ENOENT, directory)
+            members = restored.directory()
+            if members is None:
+                raise state_dir_mod.os_error(errno.ENOTDIR, directory)
+            listed = restore_record.restored_listing(members, self.restored_in(directory))
+            relpaths = (*(entry["relpath"] for entry in listed["files"]), *listed["empty_dirs"])
+            return list(dict.fromkeys(relpath.split("/", 1)[0] for relpath in relpaths))
+        if self.removed(directory):
+            raise state_dir_mod.os_error(errno.ENOENT, directory)
+        skipped = self.skipped(directory)
+        with os.scandir(self.resolve(directory)) as entries:
+            names = [
+                entry.name
+                for entry in entries
+                if skipped is None or not skipped(entry.name, entry.is_dir(follow_symlinks=False))
+            ]
+        names.extend(
+            name
+            for name in dict.fromkeys(
+                relpath.split("/", 1)[0] for relpath, _ in self.restored_in(directory)
+            )
+            if name not in names
+        )
+        return names
 
     def removed_entries(self) -> tuple[pathlib.Path, ...]:
         """Each entry the record removes, by where it stands (``Write.at``), in path order, as it
@@ -859,6 +902,17 @@ def resolution_entry(
         return None, gone, False
 
 
+def disk_entry(path: str) -> tuple[int | None, bool, bool]:
+    """``resolution_entry`` of the disk, which records nothing, for a component the realpath
+    walk gives (``path_walk.resolve_path``): an absolute path with no empty, ``.`` or ``..`` part
+    and no trailing slash, so ``os.lstat`` of its text reads the entry a path object made of it
+    names."""
+    try:
+        return os.lstat(path).st_mode, False, False
+    except FileNotFoundError:
+        return None, False, False
+
+
 def resolution_searchable(
     path: pathlib.Path,
     entries: pygtrie.Trie[Write] | None,
@@ -886,13 +940,7 @@ def _resolution(
 
     def entry(candidate: str) -> tuple[int | None, bool, bool]:
         if entries is None and restores is None:
-            # The disk, as `resolution_entry` reads it: each component the walk gives is an
-            # absolute path with no empty, `.` or `..` part and no trailing slash, so it names
-            # the entry a path object made of it names, and needs none
-            try:
-                return os.lstat(candidate).st_mode, False, False
-            except FileNotFoundError:
-                return None, False, False
+            return disk_entry(candidate)
         return resolution_entry(pathlib.Path(candidate), entries, restores)
 
     def link(candidate: str) -> str:

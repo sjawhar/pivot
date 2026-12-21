@@ -640,6 +640,11 @@ class View(typing.Protocol):
         component, so a link they remove, or one whose target they remove, dangles."""
         ...
 
+    def realpath(self, path: str) -> str:
+        """``resolve`` of the path spelled ``path``, as a string: ``os.path.realpath`` of it once
+        the writes ran."""
+        ...
+
     def resolve_problem(self, path: pathlib.Path) -> OSError | None:
         """The error the kernel meets resolving ``path`` as an open that makes its entry where
         none stands walks it (``O_CREAT``, each symlink followed, the last one included), once
@@ -663,6 +668,15 @@ class View(typing.Protocol):
     def restored_in(self, directory: pathlib.Path) -> "tuple[tuple[str, Restored], ...]":
         """Each entry a restore of the run's earlier writes leaves strictly inside ``directory``,
         as ``(relpath, entry)`` pairs (empty where none); the disk answers empty."""
+        ...
+
+    def listdir(self, directory: pathlib.Path) -> list[str]:
+        """The names ``os.scandir(directory)`` lists once the writes ran: of a directory a
+        restore writes, its listing's, with the restores inside it
+        (``storage.restore_record.restored_listing``); of one on the disk, its entries but those
+        the writes remove (``skipped``), in the disk's order, then the names the restores inside
+        it add (``restored_in``). Raises the ``OSError`` the listing meets. The disk answers with
+        one ``os.scandir`` of ``directory`` as given."""
         ...
 
     def standing(self, path: pathlib.Path) -> bool:
@@ -1245,10 +1259,10 @@ def exists(view: View, path: pathlib.Path) -> bool:
 
 def resolver(view: View) -> Callable[[str], str]:
     """``os.path.realpath`` of a path spelled as a string, as reads through ``view`` resolve it
-    (``View.resolve``): for an origin compared where ``view`` reads the workspace
+    (``View.realpath``): for an origin compared where ``view`` reads the workspace
     (``import_origin.of_spec``) and for a lookup of the module loaded from a file
     (``loaded_source.modules_without_one_run``, ``loaded_source.modules_from_files``)."""
-    return lambda path: str(view.resolve(pathlib.Path(path)))
+    return view.realpath
 
 
 def written(view: View, path: pathlib.Path) -> bool:

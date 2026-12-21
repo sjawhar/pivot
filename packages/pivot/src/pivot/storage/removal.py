@@ -4,8 +4,8 @@ A removal never chmods a file: it may be a hard link to a read-only cache object
 its mode. It sets a directory's owner write bit where that is what refuses it. Its model
 (``clear_problem``) reads the workspace through the view as the run's removal finds it once the
 run's earlier writes ran, a restore's entries included: each entry by ``View.lstat`` (a symlink
-is unlinked, never followed), each directory's entries (``restore_record.listed_names``),
-whether this user can write in and search a directory (``state_dir.View.writable``), whether a
+is unlinked, never followed), each directory's entries (``View.listdir``), whether this user
+can write in and search a directory (``state_dir.View.writable``), whether a
 chmod gives it the write bit (``_chmod_sets_bit``, on the stat the chmod's maker reads; never
 on a filesystem mounted read-only), and whether a sticky directory lets it remove an entry
 (``swap_problem``). A bit the run sets belongs to the directory, whatever path reached it, and
@@ -23,7 +23,7 @@ import stat
 from typing import TYPE_CHECKING, Literal
 
 from pivot import state_dir as state_dir_mod
-from pivot.storage import restore_record, run_writes
+from pivot.storage import run_writes
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -330,8 +330,8 @@ def _rmtree_problem(top: pathlib.Path, removal: _Removal) -> OSError | None:
     with what the handler's chmods change kept in ``removal``. Each directory is stat'd (below
     ``top``, which needs the search permission of the directory holding it) and opened (its read
     permission), then listed as the run lists it once its earlier writes ran
-    (``restore_record.listed_names`` through ``removal.view``: the listing a restore leaves, less
-    each entry a removal deleted), each entry's type read by ``View.lstat``: each file and
+    (``View.listdir`` through ``removal.view``: the listing a restore leaves, less each entry a
+    removal deleted), each entry's type read by ``View.lstat``: each file and
     symlink in it is unlinked and each directory in it pushed; once those are walked, last pushed
     first, it is removed. Where the handler raises, that error ends the walk. Where a file's
     unlink fails even after the handler's retry, the error goes to the handler again as the
@@ -359,7 +359,7 @@ def _rmtree_problem(top: pathlib.Path, removal: _Removal) -> OSError | None:
         if not removal.view.access(pathlib.Path(name), os.R_OK):
             return _retried_problem("open", path, errno.EACCES, path, removal)
         stack.append((True, path))
-        names = restore_record.listed_names(pathlib.Path(name), removal.view)
+        names = removal.view.listdir(pathlib.Path(name))
         removal.left[name] = {os.path.join(name, entry) for entry in names}
         for entry in names:
             child = os.path.join(name, entry)

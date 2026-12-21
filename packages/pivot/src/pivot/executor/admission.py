@@ -29,7 +29,7 @@ from pivot import (
     view_finder,
 )
 from pivot import state_dir as state_dir_mod
-from pivot.storage import lock, restore_record
+from pivot.storage import lock
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Mapping
@@ -313,11 +313,11 @@ def _native_environment() -> tuple[dict[str, str] | None, str | None]:
 
 
 def _child_candidates(folder: pathlib.Path, view: state_dir_mod.View) -> list[_ChildCandidate]:
-    """List one folder once, as reads through `view` find it (`restore_record.listed_names`),
-    retaining only top-level files and regular packages Python imports."""
+    """List one folder once, as reads through `view` find it (`View.listdir`), retaining only
+    top-level files and regular packages Python imports."""
     suffixes = importlib.machinery.all_suffixes()
     try:
-        names = restore_record.listed_names(folder, view)
+        names = view.listdir(folder)
     except (FileNotFoundError, PermissionError, NotADirectoryError):
         return []
     candidates = list[_ChildCandidate]()

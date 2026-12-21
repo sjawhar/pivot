@@ -36,7 +36,7 @@ import yaml
 
 from pivot import display, exceptions, gc_guard, path_policy, read_warnings, yaml_config
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, listing, restore_record, workspace
+from pivot.storage import cache, listing, workspace
 from pivot.types import (
     ArtifactIdentity,
     ArtifactRef,
@@ -1996,12 +1996,12 @@ def _listed(
     that is no directory, symlink or regular file): an entry on the disk typed as the listing
     gives it, so only a symlink costs a ``stat`` later; and, typed by ``View.lstat``
     (``_typed``), each entry a restore of those writes leaves there in place of the disk's, and
-    each entry of a directory a restore leaves (``restore_record.listed_names``). An entry whose
-    type cannot be read is left out. None where the directory cannot be listed (on the disk:
+    each entry of a directory a restore leaves (``View.listdir``). An entry whose type cannot be
+    read is left out. None where the directory cannot be listed (on the disk:
     absent, unreadable, a path holding a NUL byte)."""
     if view.restored(directory) is not None:
         try:
-            return _typed(view, directory, restore_record.listed_names(directory, view))
+            return _typed(view, directory, view.listdir(directory))
         except OSError:
             return None
     try:

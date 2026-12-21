@@ -1011,8 +1011,9 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
     "storage/workspace.py": {
         "Disk.access": {"state_dir_mod.effective_access(path, mode)": VIEW},
         "Disk.lexists": {"os.path.lexists(path)": VIEW},
+        "Disk.listdir": {"os.scandir(directory)": VIEW},
         "Disk.lstat": {"os.lstat(path)": VIEW},
-        "Disk.resolve": {"os.path.realpath(path)": VIEW},
+        "Disk.realpath": {"os.path.realpath(path)": VIEW},
         "Disk.stat": {"os.stat(path)": VIEW},
         "Disk.standing": {"os.path.lexists(path)": VIEW},
         "Foreseen.access": {
@@ -1023,6 +1024,10 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         },
         "Foreseen._copied_after": {"os.stat(checkout.target)": CACHE_OBJECTS},
         "Foreseen.lexists": {"os.path.lexists(path)": VIEW, "os.path.lexists(path) #2": VIEW},
+        "Foreseen.listdir": {
+            "entry.is_dir(follow_symlinks=False)": VIEW,
+            "os.scandir(self.resolve(directory))": VIEW,
+        },
         "Foreseen._lstat": {"os.lstat(path)": VIEW},
         "Foreseen._stat": {
             "os.stat(path)": VIEW,
@@ -1036,8 +1041,8 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         },
         "Foreseen._recorded_lstat": {"os.lstat(at)": VIEW},
         "_reached": {"os.path.realpath(directory)": VIEW},
-        "_resolution.<locals>.entry": {"os.lstat(candidate)": VIEW},
         "_resolution.<locals>.link": {"os.readlink(at)": VIEW},
+        "disk_entry": {"os.lstat(path)": VIEW},
         "read_bytes": {"held.read_bytes()": CACHE_OBJECTS, "path.read_bytes()": PAST_VIEW},
         "resolution_entry": {"os.lstat(path)": VIEW},
         "resolution_searchable": {"state_dir_mod.effective_access(path, os.X_OK)": VIEW},
@@ -1047,10 +1052,6 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         "Restores.link_target": {"os.readlink(path)": VIEW},
         "Restores.mode": {"os.path.lexists(path)": VIEW, "os.stat(linked)": CACHE_OBJECTS},
         "_stands": {"os.lstat(path)": CACHE_OBJECTS},
-        "listed_names": {
-            "entry.is_dir(follow_symlinks=False)": VIEW,
-            "os.scandir(view.resolve(directory))": VIEW,
-        },
     },
     "registry.py": {
         "_fingerprint_and_hashed": {
@@ -1309,7 +1310,7 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         "unknown": {"os.path.realpath(filename)": LOADED_SOURCE},
     },
     "view_finder.py": {
-        "ViewBackend.read_bytes": {"pathlib.Path(path).read_bytes()": PAST_VIEW},
+        "ViewBackend.read_bytes": {"open(path, 'rb')": PAST_VIEW},
         "_Extensions.place": {"open(fd, 'wb', closefd=False)": MEMORY_FILE},
         "find_spec": {
             "import_origin.find_spec(name, path, path_finder=reads.path_spec, ask=reads.finder_spec, package_path=package_path, seen=None if facts is None else facts.meta_path)": VIEW_CALLABLE
@@ -1548,7 +1549,7 @@ CHECKS: dict[str, dict[str, tuple[str, ...]]] = {
         "_listed": (
             "_typed",
             "_typed",
-            "restore_record.listed_names",
+            "view.listdir",
             "view.restored",
             "view.restored_in",
         ),
@@ -1565,16 +1566,6 @@ CHECKS: dict[str, dict[str, tuple[str, ...]]] = {
             "workspace.read_bytes",
         ),
         "read_bytes_if_matching": ("workspace.read_bytes",),
-    },
-    "storage/restore_record.py": {
-        "listed_names": (
-            "view.removed",
-            "view.resolve",
-            "view.restored",
-            "view.restored_in",
-            "view.restored_in",
-            "view.skipped",
-        ),
     },
     "state_dir.py": {
         "on_read_only": ("view.removed",),
@@ -1621,6 +1612,14 @@ CHECKS: dict[str, dict[str, tuple[str, ...]]] = {
         ),
         "Foreseen._stat": ("self._walk",),
         "Foreseen.lexists": ("self._recorded_lstat",),
+        "Foreseen.listdir": (
+            "self.removed",
+            "self.resolve",
+            "self.restored",
+            "self.restored_in",
+            "self.restored_in",
+            "self.skipped",
+        ),
         "Foreseen.standing": (
             "self._walk",
             "self.removed",
@@ -4550,13 +4549,8 @@ def test_a_listed_read_that_loses_its_check_fails_the_guard(
         pytest.param(
             "fingerprint.py",
             "_resolved_text",
-            [
-                (
-                    "str(view.resolve(pathlib.Path(filename)))",
-                    "str(pathlib.Path(filename).resolve())",
-                )
-            ],
-            "unlisted: pathlib.Path(filename).resolve()",
+            [("view.realpath(filename)", "os.path.realpath(filename)")],
+            "unlisted: os.path.realpath(filename)",
             id="a-code-file-resolved-on-the-disk",
         ),
         pytest.param(

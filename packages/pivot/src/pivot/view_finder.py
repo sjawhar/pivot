@@ -45,34 +45,35 @@ class ViewBackend:
         self._facts: _LookupFacts | None = facts
 
     def entry(self, path: str) -> tuple[int | None, bool, bool]:
-        candidate = pathlib.Path(path)
         if self.foresee is None:
-            return workspace.resolution_entry(candidate, None, None)
-        return self.foresee.view.import_entry(candidate)
+            return workspace.disk_entry(path)
+        return self.foresee.view.import_entry(pathlib.Path(path))
 
     def link(self, path: str) -> str:
-        candidate = pathlib.Path(path)
         return (
-            os.readlink(candidate)
+            os.readlink(path)
             if self.foresee is None
-            else self.foresee.view.import_link(candidate)
+            else self.foresee.view.import_link(pathlib.Path(path))
         )
 
     def searchable(self, path: str) -> tuple[bool, bool]:
-        candidate = pathlib.Path(path)
         if self.foresee is None:
-            return workspace.resolution_searchable(candidate, None, None)
-        return self.foresee.view.import_searchable(candidate)
+            return state_dir_mod.effective_access(path, os.X_OK), False
+        return self.foresee.view.import_searchable(pathlib.Path(path))
 
     def listdir(self, path: str) -> list[str]:
-        return restore_record.listed_names(pathlib.Path(path), self.view)
+        if self.foresee is None:
+            return workspace.DISK.listdir(path)
+        return self.view.listdir(pathlib.Path(path))
 
     def digest(self, path: str) -> str | None:
+        # The disk restores nothing (`Disk.restored`): no digest, and no restore to record.
+        if self.foresee is None:
+            return None
         restored = self.view.restored(pathlib.Path(path))
         record = None if restored is None else restored.file()
         digest = None if record is None else record["hash"]
-        # The disk restores nothing, so only a prediction's view has a restore to record.
-        if self._facts is not None and self.foresee is not None:
+        if self._facts is not None:
             self._facts.observe("restored", path, digest)
         return digest
 
@@ -90,7 +91,8 @@ class ViewBackend:
                     if self._facts is not None:
                         self._facts.observe("unmodelled", "restored bytes", True)
                     raise
-        return pathlib.Path(path).read_bytes()
+        with open(path, "rb") as file:
+            return file.read()
 
     def extension(self, path: str) -> str | None:
         """None: the parent's lookup runs no module it finds, so it makes no copy to run one."""
@@ -268,6 +270,14 @@ class _Held:
     @override
     def __hash__(self) -> int:
         return id(self.held)
+
+    # Equal only to a fact that holds the same object, so a copy (a copied memo's) holds it too.
+    def __copy__(self) -> _Held:
+        return self
+
+    def __deepcopy__(self, memo: dict[int, object]) -> _Held:
+        del memo
+        return self
 
 
 class _LookupFacts:

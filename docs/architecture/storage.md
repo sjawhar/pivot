@@ -185,8 +185,8 @@ entries (`restore_record.Restored`) and the listing rule.
 - One rule lists what restores leave in a directory, `restore_record.restored_listing`: for the
   hash of a directory (`cache.hash_directory`, whose walk reads no entry a restore replaces), a
   directory a restore makes on the way to its entry (`Foreseen.restored`), the ownership walk
-  (`ownership._restored_entries`) and the sweep's listing of a prefix directory
-  (`restore_record.listed_names`).
+  (`ownership._restored_entries`) and a prediction's listing of a directory (`Foreseen.listdir`),
+  such as the sweep's of a prefix directory.
 - A time set (`Foreseen.set_times`, `os.utime`) lands on the inode the path resolves to, so it
   holds for each name of that inode, a hard link a later restore makes included, and for a copy
   a later restore makes of it; on an entry only the record holds, until a later removal or

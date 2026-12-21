@@ -38,7 +38,7 @@ decides whether that record is involved, a read of the prediction's model the ru
 An entry the run's restores write or its start removes, a path that resolves into one through a
 link, and the listing of a directory that holds one, are compared by what each read of them
 returns, a read of the disk or of a view (``_Recorder.compared``, ``_helper_answer``; a
-prediction lists a directory through its view, ``restore_record.listed_names``), not by the order of
+prediction lists a directory through its view, ``View.listdir``), not by the order of
 the disk reads behind that answer: the run reads the entry on the disk its restore changed, while
 the prediction, which makes no restore, answers from its record of it. A symlink answers with
 what it holds, relative to the copy's root, so that each copy's link to its own cache reads alike.
@@ -88,7 +88,7 @@ from pivot import api, cli, compose, config
 from pivot import state_dir as state_dir_mod
 from pivot.engine import start
 from pivot.executor import tracked_restore
-from pivot.storage import cache, naming, restore_record, track, workspace
+from pivot.storage import cache, naming, track, workspace
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import OnError
@@ -287,7 +287,7 @@ _REGIONS = (
 # Each read of a view (``state_dir.View``): the disk reads behind one at an entry the run's
 # restores write or remove leave the order compared, and the answer of each but
 # ``_UNANSWERED``'s is compared in their place (``_Recorder.compared``). A listing through a view
-# (``restore_record.listed_names``) is one too, the view's ``scandir`` (``_helper_listing``).
+# (``View.listdir``) is one too, reported as the view's ``scandir`` (``_recording``).
 _VIEW_READS = (
     "removed",
     "lexists",
@@ -989,22 +989,6 @@ def _helper_view_read(
     return recorder.view_read(op, method, view, path, *args)
 
 
-def _helper_listing(
-    recorder: _Recorder,
-    listed: Callable[[pathlib.Path, state_dir_mod.View], list[str]],
-    directory: pathlib.Path,
-    view: state_dir_mod.View,
-) -> list[str]:
-    """``restore_record.listed_names`` (``listed``) of ``directory`` through ``view``, a view read
-    reported to ``recorder`` as the view's ``scandir`` of it: the names an ``os.scandir`` of it
-    gives once the run's earlier writes ran."""
-
-    def listing(through: state_dir_mod.View, path: pathlib.Path) -> list[str]:
-        return listed(path, through)
-
-    return recorder.view_read("scandir", listing, view, directory)
-
-
 def _helper_below(absolute: str, directories: tuple[str, ...]) -> bool:
     """Whether ``absolute`` is one of ``directories`` or lies below one."""
     return any(
@@ -1018,7 +1002,7 @@ def _recording(recorder: _Recorder) -> Generator[None]:
     """Patch the I/O entry points, ``_REGIONS``, a prediction's walk through its record of
     restores (``workspace.restored_resolution``), the restore of a tracked path and each view
     read (``_VIEW_READS``, of the disk and of a prediction's view, and a listing through a view,
-    ``_helper_listing``) to report to ``recorder``."""
+    ``View.listdir``, as the view's ``scandir``) to report to ``recorder``."""
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(os, "open", recorder.os_open)
         patch.setattr(io, "open", recorder.file_open)
@@ -1045,11 +1029,6 @@ def _recording(recorder: _Recorder) -> Generator[None]:
             functools.partial(recorder.region, workspace.restored_resolution),
         )
         patch.setattr(
-            restore_record,
-            "listed_names",
-            functools.partial(_helper_listing, recorder, restore_record.listed_names),
-        )
-        patch.setattr(
             tracked_restore,
             "restore_tracked",
             functools.partial(recorder.restore, tracked_restore.restore_tracked),
@@ -1061,6 +1040,11 @@ def _recording(recorder: _Recorder) -> Generator[None]:
                     name,
                     functools.partialmethod(_helper_view_read, recorder, name, getattr(view, name)),
                 )
+            patch.setattr(
+                view,
+                "listdir",
+                functools.partialmethod(_helper_view_read, recorder, "scandir", view.listdir),
+            )
         yield
 
 
