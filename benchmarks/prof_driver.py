@@ -61,6 +61,40 @@ def main():
             note["cpu"] += time.thread_time() - cpu
 
     run_writes.disk_written = counted
+    reasons = {}
+    from pivot import fingerprint as fp
+
+    real_hold = getattr(fp, "_facts_hold", None)
+    if real_hold is not None:
+
+        def diag(memo, read, answer, reads, foresee):
+            def tally(key):
+                reasons[key] = reasons.get(key, 0) + 1
+
+            if memo is None:
+                tally("memo is None")
+            else:
+                held = memo.get((f"located:{read[0]}", read[1]))
+                if held is None:
+                    tally("no located entry")
+                elif held.entry != answer:
+                    tally("entry answer differs")
+                else:
+                    for fact, found in held.reads.items():
+                        if fact[0] == "unmodelled":
+                            tally("unmodelled: " + repr(fact[1])[:120])
+                            break
+                        if fact != read and fact not in reads:
+                            tally("fact not in reads: " + fact[0] + " " + repr(fact[1])[:80])
+                            break
+                        if fact != read and reads[fact] != found:
+                            tally("fact differs: " + fact[0] + " " + repr(fact[1])[:80])
+                            break
+                    else:
+                        tally("holds")
+            return real_hold(memo, read, answer, reads, foresee)
+
+        fp._facts_hold = diag
     from pivot import cli
 
     profile = cProfile.Profile()
@@ -88,6 +122,7 @@ def main():
                     "main_thread_cpu": main_cpu,
                     "threads": threads,
                     "note": note,
+                    "facts_hold": reasons,
                 },
                 f,
             )

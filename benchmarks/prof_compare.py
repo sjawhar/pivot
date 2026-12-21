@@ -58,6 +58,14 @@ def _tottime(root: pathlib.Path, pattern: str) -> dict[str, float]:
     return out
 
 
+def _reasons(root: pathlib.Path) -> dict[str, int]:
+    total: dict[str, int] = {}
+    for p in _runs(root):
+        for k, v in json.loads((p / "summary.json").read_text()).get("facts_hold", {}).items():
+            total[k] = total.get(k, 0) + v
+    return total
+
+
 def main() -> None:
     out, a, b = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
     top = int(sys.argv[4]) if len(sys.argv) > 4 else 25
@@ -67,6 +75,10 @@ def main() -> None:
         va, vb = sa.get(key, float("nan")), sb.get(key, float("nan"))
         change = f"{100 * (vb / va - 1):+.1f}%" if va else ""
         print(f"  {key:40} {va:9.4f} -> {vb:9.4f} {change}")
+    for v in (a, b):
+        print(f"facts_hold reasons, {v}, summed over runs:")
+        for k, n in sorted(_reasons(out / v).items(), key=lambda kv: -kv[1])[:15]:
+            print(f"  {n:6d}  {k}")
     for label, pattern in (("coordinator (all threads)", "main.prof"), ("loky workers", "worker-*.prof"), ("other children", "child-*.prof")):
         ta, tb = _tottime(out / a, pattern), _tottime(out / b, pattern)
         total_a, total_b = sum(ta.values()), sum(tb.values())
