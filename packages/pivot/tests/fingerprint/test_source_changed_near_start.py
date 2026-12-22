@@ -93,7 +93,8 @@ def test_a_stage_from_a_module_saved_just_before_the_start_warns_with_that_cause
     before_ns: int,
 ) -> None:
     """The module is fingerprinted in this process with no record of it, as a stage that a test
-    or a script imports is; the warning of the stage's check names why its code is not trusted."""
+    or a script imports is; the warning of the stage's check names why its code is not trusted,
+    with the fix of running again, not of importing the module from elsewhere."""
     module = _helper_saved_before_start(tmp_path, monkeypatch, before_ns)
     name = module.__name__
 
@@ -106,6 +107,7 @@ def test_a_stage_from_a_module_saved_just_before_the_start_warns_with_that_cause
     (warning,) = [r.getMessage() for r in caplog.records if r.name == "pivot.loaded_source"]
     assert f"Pivot cannot trust the code of user module '{name}'" in warning
     assert _SETTLING in warning, warning
+    assert _ELSEWHERE not in warning, warning
 
 
 def test_a_module_written_with_no_wait_before_the_start_is_said_to_change_at_it(
@@ -133,6 +135,25 @@ def test_a_module_written_with_no_wait_before_the_start_is_said_to_change_at_it(
         assert _ELSEWHERE not in text, text
 
 
+def test_a_module_changed_well_after_the_start_is_said_to_change_after_it(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The file is written 1 s after the start this process reads, as a notebook imports its
+    helper, edits it, then runs Pivot: the warning of a stage that uses it says the file changed
+    after this process started, with the fix of importing it from the pipeline or a stage."""
+    module = _helper_saved_before_start(tmp_path, monkeypatch, -1_000_000_000)
+    name = module.__name__
+
+    manifest = fingerprint.get_stage_fingerprint(module.value)
+    with caplog.at_level(logging.WARNING, logger="pivot.loaded_source"):
+        checked = loaded_source.check_stage(manifest, (), set(), "", None)
+
+    assert checked == ([], [name])
+    (warning,) = [r.getMessage() for r in caplog.records if r.name == "pivot.loaded_source"]
+    assert "because its file changed after this process started. " + _ELSEWHERE in warning
+    assert _AT_START not in warning, warning
+
+
 def test_a_stage_from_a_test_module_saved_just_before_the_start_warns_with_that_cause(
     saved_test_module: types.ModuleType, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -149,6 +170,25 @@ def test_a_stage_from_a_test_module_saved_just_before_the_start_warns_with_that_
     (warning,) = [r.getMessage() for r in caplog.records if r.name == "pivot.loaded_source"]
     assert f"Pivot cannot trust the code of user module '{name}'" in warning
     assert _SETTLING in warning, warning
+
+
+def test_a_test_modules_refusal_outlives_the_end_of_an_import_session(
+    saved_test_module: types.ModuleType, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The end of an import session (`prune`) keeps the record of the test module's refused
+    file, which nothing records again in that test: a later check of a stage it defines still
+    names the recent change, not the loader pytest imported it with."""
+    name = saved_test_module.__name__
+
+    loaded_source.prune()
+    manifest = fingerprint.get_stage_fingerprint(_helper_value)
+    with caplog.at_level(logging.WARNING, logger="pivot.loaded_source"):
+        checked = loaded_source.check_stage(manifest, (), set(), "", None)
+
+    assert checked == ([], [name])
+    (warning,) = [r.getMessage() for r in caplog.records if r.name == "pivot.loaded_source"]
+    assert _SETTLING in warning, warning
+    assert "AssertionRewritingHook" not in warning, warning
 
 
 def test_a_worker_is_sent_the_cause_for_a_test_module_saved_just_before_the_start(

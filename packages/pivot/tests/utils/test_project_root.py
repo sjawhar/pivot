@@ -1,9 +1,24 @@
 import contextlib
+import os
 from pathlib import Path
 
 import pytest
 
 from pivot import exceptions, project
+
+
+def _helper_counted_lookups(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The working directory of each walk up for a project (`find_project_root`) from now on."""
+    counted = list[str]()
+    real = project.find_project_root
+
+    def counting() -> Path:
+        counted.append(os.getcwd())
+        return real()
+
+    monkeypatch.setattr(project, "find_project_root", counting)
+    return counted
+
 
 # --- Tests for find_project_root() ---
 
@@ -181,6 +196,60 @@ def test_get_project_root_respects_cached_value(
         root2 = project.get_project_root()
         assert root2 == tmp_path, "Should return cached root, not re-search"
         assert root2 is root1
+
+
+def test_no_project_is_kept_for_the_working_directory_it_was_looked_for_from_until_forget_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no `.pivot` above the working directory, `project_root_if_any` walks up once from it:
+    again from another working directory, and again from that one after `forget_root()`."""
+    first, second = tmp_path.resolve() / "first", tmp_path.resolve() / "second"
+    first.mkdir()
+    second.mkdir()
+    assert not any((parent / ".pivot").exists() for parent in tmp_path.resolve().parents)
+    looked = _helper_counted_lookups(monkeypatch)
+
+    monkeypatch.chdir(first)
+    project.forget_root()
+    found = [project.project_root_if_any(), project.project_root_if_any()]
+    monkeypatch.chdir(second)
+    found.append(project.project_root_if_any())
+    project.forget_root()
+    found.append(project.project_root_if_any())
+
+    assert found == [None] * 4
+    assert looked == [str(first), str(second), str(second)]
+
+
+def test_a_lookup_that_finds_no_project_keeps_a_root_another_thread_bound_meanwhile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A `project_root_if_any` that finds no project above the working directory while another
+    thread binds a root (`bound_root`, entered while the lookup walks up) leaves that root bound:
+    inside the block, `get_project_root` gives it."""
+    work = tmp_path.resolve() / "work"
+    work.mkdir()
+    bound = tmp_path.resolve() / "bound"
+    (bound / ".pivot").mkdir(parents=True)
+    assert not any((parent / ".pivot").exists() for parent in work.parents)
+    monkeypatch.chdir(work)
+    project.forget_root()
+    real = project.find_project_root
+    binds = list[Path]()
+
+    with contextlib.ExitStack() as blocks:
+
+        def binding() -> Path:
+            if not binds:
+                binds.append(bound)
+                blocks.enter_context(project.bound_root(bound))
+            return real()
+
+        monkeypatch.setattr(project, "find_project_root", binding)
+        found = project.project_root_if_any()
+        held = project.get_project_root()
+
+    assert [found, held] == [None, bound]
 
 
 # --- Tests for resolve_path() ---

@@ -160,7 +160,7 @@ class SkipContractMachine(stateful.RuleBasedStateMachine):
     _tmp: tempfile.TemporaryDirectory[str]
     root: pathlib.Path
     _saved_cwd: str
-    _saved_root: pathlib.Path | None
+    _saved_root: pathlib.Path | project._NoProject | None
     pipeline: compose.Pipeline
     output_paths: dict[str, pathlib.Path]
     n: int

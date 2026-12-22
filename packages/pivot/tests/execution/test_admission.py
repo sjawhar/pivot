@@ -4879,6 +4879,30 @@ def test_a_root_alias_is_not_used_by_a_start_only_child_running_from_a_subfolder
     assert _probe_reason(spy) is None, "no probe may fail"
 
 
+@pytest.mark.parametrize("given", [None, "7"], ids=["unset", "set-by-the-user"])
+def test_each_probe_child_starts_with_a_workers_hash_seed(
+    monkeypatch: pytest.MonkeyPatch, given: str | None
+) -> None:
+    """A prediction makes no executor, so this process's environment holds no `PYTHONHASHSEED`
+    where the user set none. Each kind of probe child, whether its launcher takes `os.environ`
+    or the C environment, starts with the seed the executor gives its workers (`0`), or the
+    user's."""
+    if given is None:
+        monkeypatch.delenv("PYTHONHASHSEED", raising=False)
+    else:
+        monkeypatch.setenv("PYTHONHASHSEED", given)
+    children = {
+        kind.value: admission.ChildModules(start=(), other=(), environment=kind)
+        for kind in admission.ChildEnvironment
+    }
+
+    environments, failure = admission._child_environments(children)
+
+    assert failure is None
+    seeds = {kind: environ.get("PYTHONHASHSEED") for kind, environ in environments.items()}
+    assert seeds == dict.fromkeys(admission.ChildEnvironment, given or "0")
+
+
 def test_a_workers_later_import_uses_a_root_alias_absent_from_its_startup_path(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
 ) -> None:

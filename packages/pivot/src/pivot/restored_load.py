@@ -57,10 +57,10 @@ if TYPE_CHECKING:
         search permission; a directory's names; the digest of the object a restore leaves at
         a file (None for a file it leaves to the disk); a file's bytes; an archive's answer
         of its bytes (the bytes, or their digest), its reads, its size and its directory as
-        `table` reads it (None, unread, with no `table`); the private copy a restored extension
-        module is created from (None where none is made); and, for a child's loaders, a file's
-        stats a cached bytecode file is checked against and an extension module created from
-        its file."""
+        `table` reads it, once first asked; the private copy a restored extension module is
+        created from (None where none is made); and, for a child's loaders, a file's stats a
+        cached bytecode file is checked against and an extension module created from its
+        file."""
 
         def entry(self, path: str) -> tuple[int | None, bool, bool]: ...
         def link(self, path: str) -> str: ...
@@ -69,8 +69,8 @@ if TYPE_CHECKING:
         def digest(self, path: str) -> str | None: ...
         def read_bytes(self, path: str) -> bytes: ...
         def archive(
-            self, path: str, table: Callable[[Read, int], Members | None] | None
-        ) -> tuple[object, Read, int, Members | None]: ...
+            self, path: str, table: Callable[[Read, int], Members | None]
+        ) -> tuple[object, Read, int, Callable[[], Members | None]]: ...
         def extension(self, path: str) -> str | None: ...
         def path_stats(self, path: str) -> dict[str, float]: ...
         def create_dynamic(self, spec: importlib.machinery.ModuleSpec) -> types.ModuleType: ...
@@ -284,9 +284,7 @@ class Overlay:
         self._watched: dict[int, _Watched] = {}
         self._reading: dict[int, tuple[str, list[bool]]] = {}
         self._deferred: list[tuple[_Watched, list[bool], object]] = []
-        # Each archive's reads, size and directory by its path; None where only the answer of
-        # its bytes was recorded, its directory unread (`entry_spec`).
-        self._archive_data: dict[str, tuple[Read, int, Members | None] | None] = {}
+        self._archive_data: dict[str, tuple[Read, int, Callable[[], Members | None]]] = {}
 
     def __bool__(self) -> bool:
         return bool(self.backend) or self.observe is not None
@@ -558,17 +556,18 @@ class Overlay:
         if not read[0]:
             self._note(watched.name, watched.why)
 
-    def run_deferred(self) -> "dict[str, Exception]":
+    def run_deferred(self) -> "dict[str, BaseException]":
         """Run each module `LazyLoader` deferred that no read ran yet, and each one those runs
         import, while the overlay is installed, so its body's imports and reads are the
         installed overlay's; then note each watched load whose module ran, here or before, that
         read no bytes of its module's file through the patched `get_data` (`_watch`). A deferred
         load whose module did not run, as where the program dropped it from `sys.modules`
         unread, ran no code, so it is judged only once a later call finds it ran. Returns the
-        modules whose run here raised, by their names in `sys.modules`, each with its error: a
-        worker's first read of such a module raises it."""
+        modules whose run here raised an `Exception` or `SystemExit`, by their names in
+        `sys.modules`, each with its error: a worker's first read of such a module raises it, and
+        the error ends no more than what is read below that module."""
         lazy = _lazy_module()
-        raised: dict[str, Exception] = {}
+        raised: dict[str, BaseException] = {}
         ran = set[int]()
         while lazy is not None:
             waiting = [
@@ -583,7 +582,7 @@ class Overlay:
                 try:
                     # Any attribute's read runs the body; `__dict__` is never missing after it.
                     vars(module)
-                except Exception as error:  # noqa: BLE001 - returned: see the docstring
+                except (Exception, SystemExit) as error:  # noqa: BLE001 - see the docstring
                     raised[name] = error
         deferred, self._deferred = self._deferred, []
         for watched, read, module in deferred:
@@ -613,37 +612,32 @@ class Overlay:
         if mode & self._walk.S_IFMT != self._walk.S_IFREG:
             return None
         try:
-            read, size, members = self._archive_reads(reached)
+            read, size, directory = self._archive_reads(reached)
+            members = directory()
         except OSError:
             return None
         if members is None:
             return None
         return candidate, "/".join(reversed(inside)), read, size, members
 
-    def _archive_reads(self, path: str) -> "tuple[Read, int, Members | None]":
-        """The reads of the archive at `path`, reached, its size and its directory, each taken
-        once for the lookups this overlay makes (`Backend.archive`), with the answer of its bytes
-        recorded (`_archive_answer`)."""
+    def _archive_reads(self, path: str) -> "tuple[Read, int, Callable[[], Members | None]]":
+        """The reads of the archive at `path`, reached, its size and its directory, read once
+        first asked, each taken once for the lookups this overlay makes (`Backend.archive`), with
+        the answer of its bytes recorded as `_bytes` records it."""
         held = self._archive_data.get(path)
-        if held is None:
-            held = self._archive_data[path] = self._archive_answer(path, self._archives.table)
-        return held
-
-    def _archive_answer(
-        self, path: str, table: "Callable[[Read, int], Members | None] | None"
-    ) -> "tuple[Read, int, Members | None]":
-        """`Backend.archive` of the archive at `path`, reached, with the answer of its bytes
-        recorded as `_bytes` records it."""
+        if held is not None:
+            return held
         digest = self._digest(path)
         try:
-            answer, read, size, members = self.backend.archive(path, table)
+            answer, read, size, directory = self.backend.archive(path, self._archives.table)
         except OSError as error:
             if digest is None:
                 self._seen("bytes", path, _error(error))
             raise
         if digest is None:
             self._seen("bytes", path, answer)
-        return read, size, members
+        held = self._archive_data[path] = (read, size, directory)
+        return held
 
     def entry_spec(
         self, entry: str, name: str, finder: "Any", target: object = None
@@ -658,10 +652,9 @@ class Overlay:
             found = self.resolution(archive)
             if found.reached and not found.touched and self.backend.digest(found.path) is None:
                 self._as_it_is("zipimporter", finder, name)
-                if self.observe is not None and found.path not in self._archive_data:
+                if self.observe is not None:
                     # zipimport's own loader reads the directory: this lookup reads none.
-                    self._archive_answer(found.path, None)
-                    self._archive_data[found.path] = None
+                    self._archive_reads(found.path)
                 return finder.find_spec(name, target)
         if finder is None or is_zipimporter(finder):
             return self._hooked_spec(entry, name, target)

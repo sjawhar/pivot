@@ -1363,6 +1363,29 @@ def test_a_deferred_run_that_raises_is_returned_with_its_error(
     assert child.unmodelled == []
 
 
+def test_a_deferred_run_that_exits_is_returned_with_its_exit(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`vr_rx`'s deferred body calls `sys.exit(3)`. `run_deferred` returns it with that
+    `SystemExit`, as a worker's first read of the module raises it, and the process that ran it
+    goes on."""
+    _helper_lazy_entry(
+        tmp_path.resolve(),
+        monkeypatch,
+        "LazySource",
+        {"vr_rx/__init__.py": "import sys\nsys.exit(3)\n"},
+    )
+    child = _helper_overlay({})
+    try:
+        with _helper_installed(child):
+            importlib.import_module("vr_rx")
+            raised = child.run_deferred()
+    finally:
+        sys.modules.pop("vr_rx", None)
+
+    assert {name: repr(error) for name, error in raised.items()} == {"vr_rx": "SystemExit(3)"}
+
+
 def test_a_deferred_load_the_program_dropped_unread_is_noted_only_once_it_runs(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

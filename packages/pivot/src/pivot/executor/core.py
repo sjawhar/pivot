@@ -70,6 +70,7 @@ from pivot import (
     project,
     registry,
     types,
+    view_finder,
 )
 from pivot import state_dir as state_dir_mod
 from pivot.executor import admission, tracked_restore, worker
@@ -4012,12 +4013,15 @@ def _run_inner(
 
 @functools.cache
 def _ensure_deterministic_environment() -> None:
-    """Set environment variables for deterministic worker execution.
+    """Set environment variables for deterministic worker execution
+    (`view_finder.worker_environment`, whose rule the children that model a worker share).
 
     Must be called before ANY loky executor creation, as workers inherit
     parent environment at spawn time. Using setdefault respects user overrides.
     """
-    os.environ.setdefault("PYTHONHASHSEED", "0")
+    os.environ.setdefault(
+        "PYTHONHASHSEED", view_finder.worker_environment(os.environ)["PYTHONHASHSEED"]
+    )
 
 
 def create_executor(

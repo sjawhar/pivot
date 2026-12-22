@@ -11,7 +11,7 @@ path can give a key, and the fingerprint, through the registry, of a stage that 
 installed library only in its body, whose error names the stage once before its refusals. Last,
 over files uv links into its cache (`--link-mode symlink`) and the editable layouts uv and flit's
 `install --symlink` make:
-`installed_distributions.listed_by_editable`, which reads only the RECORDs of one directory's
+`installed_distributions.editable_record_lists`, which reads only the RECORDs of one directory's
 editable installs and builds no index of the candidates; `fingerprint.is_library_file`, which
 asks it only about a file linked under a library path; the keys of a namespace package and of a
 package that holds another install's file, which are those of a venv whose files are copies; and
@@ -37,7 +37,7 @@ import sys
 import pytest
 import pytest_mock
 import xxhash
-from tests import helpers, installed_dists
+from tests import dist_reads, helpers, installed_dists
 
 from pivot import (
     api,
@@ -104,7 +104,7 @@ def _helper_namespace(directory: pathlib.Path) -> installed_distributions.Reache
 def _helper_real(path: pathlib.Path) -> str:
     """`path` with its directory resolved and its last name kept: for a file in a site directory,
     the first place `fingerprint._places` gives, in which form `fingerprint.is_library_file` asks
-    `listed_by_editable` about it and `fingerprint.add_distribution_keys` gives the first place of
+    the editable check about it and `fingerprint.add_distribution_keys` gives the first place of
     a module's file."""
     return os.path.join(os.path.realpath(path.parent), path.name)
 
@@ -1200,7 +1200,7 @@ def test_no_origin_is_found_when_no_install_on_the_path_can_give_a_key(
     assert calls == [[mocker.call(sys.modules["json"])], [mocker.call("fixlib")]], calls
 
 
-def test_listed_by_editable_reads_only_the_records_of_editable_installs_that_list_a_linked_file(
+def test_the_editable_check_reads_only_the_records_of_editable_installs_that_list_a_linked_file(
     tmp_path: pathlib.Path, mocker: pytest_mock.MockerFixture
 ) -> None:
     """Over real installs that uv links into its cache (`--link-mode symlink`): `idxlib`,
@@ -1273,12 +1273,10 @@ def test_listed_by_editable_reads_only_the_records_of_editable_installs_that_lis
     build_index = mocker.spy(installed_distributions, "_build_index")
 
     found = {
-        name: installed_distributions.listed_by_editable(
-            _helper_real(file), path, _PIVOT_DIRS, foresee=None
-        )
+        name: dist_reads.editable_lists(_helper_real(file), path, _PIVOT_DIRS, foresee=None)
         for name, file in files.items()
     }
-    found["fixlib-target"] = installed_distributions.listed_by_editable(
+    found["fixlib-target"] = dist_reads.editable_lists(
         os.path.realpath(files["fixlib"]), path, _PIVOT_DIRS, foresee=None
     )
     real_tmp = os.path.realpath(tmp_path)

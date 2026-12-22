@@ -266,7 +266,8 @@ def reset_pivot_state(_default_project_root: pathlib.Path) -> Generator[None]:
     Tests using isolated_filesystem() that create their own .pivot should
     reset the cache: project.forget_root()
     """
-    # Direct assignment (not mocker.patch) so tests can override by setting to None
+    # Direct assignment, not mocker.patch, so a test can replace the root (`project.forget_root`,
+    # `project.bound_root`) without a patch's undo putting this value back under it.
     project._project_root_cache = _default_project_root
     config_io.clear_config_cache()
     installed_distributions.reset()
@@ -318,7 +319,7 @@ def declare_rewritten_source(module: types.ModuleType, config: pytest.Config) ->
         return
     source = _assertion_source(filename)
     if isinstance(source, str):
-        loaded_source.record_refused_source(module, filename, source)
+        loaded_source._record_refused_source(module, filename, source)
     else:
         loaded_source._record_initial_source(
             module, filename, source, _assertion_code(filename, config)

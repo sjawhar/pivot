@@ -37,6 +37,12 @@ from pivot.storage import (
 _FIRST_VERSION = "5"
 _SECOND_VERSION = "2"
 
+# No key, and the key of the local install `foo` (`dist_reads.local`).
+_NO_KEY = installed_distributions.DistributionKeys({}, [])
+_FOO_KEY = installed_distributions.DistributionKeys(
+    {"dist:foo": dist_reads.key({"foo.py": b"VALUE = 1\n"})}, []
+)
+
 
 def _helper_metadata(name: str, *requirements: str) -> bytes:
     """A METADATA file of distribution `name` 0.1 that requires each of `requirements`."""
@@ -151,6 +157,31 @@ def _helper_foresee_removal(
         )
     finally:
         stores.view.remove(removed)
+
+
+def _helper_through_one_write(
+    answer: Callable[..., object],
+    foresee: Callable[[], lock.ForeseenStores],
+    write: Callable[[], object],
+) -> list[object]:
+    """What `answer(foresee=...)` gives through one write at its real site: on the disk before
+    it, which keeps the disk's answers; through a prediction of it (`foresee()`, made after that
+    first answer); on the disk once the run made it (`write()`); and in a fresh read after
+    `reset`."""
+    before = answer(foresee=None)
+    predicted = answer(foresee=foresee())
+    write()
+    ran = answer(foresee=None)
+    installed_distributions.reset()
+    return [before, predicted, ran, answer(foresee=None)]
+
+
+def _helper_library_files(*files: str, foresee: lock.ForeseenStores | None) -> list[bool]:
+    """`fingerprint.is_library_file` of each of `files`, through `foresee` in a stage's scope."""
+    if foresee is None:
+        return [fingerprint.is_library_file(file) for file in files]
+    with fingerprint.stage_fingerprint_scope("p/predicted", foresee):
+        return [fingerprint.is_library_file(file) for file in files]
 
 
 @pytest.mark.parametrize("entry", ["", ".", "absolute", "alias"])
@@ -410,14 +441,16 @@ def test_a_metadata_file_a_restore_makes_a_directory_is_refused_as_unreadable(
     assert "its direct_url.json cannot be read ([Errno 21]" in found.refusals[0], found
 
 
+@pytest.mark.parametrize("reached", ["wrapper", "first"], ids=["through-a-requirement", "directly"])
 def test_a_second_install_of_one_name_gives_one_key_in_the_run_and_a_prediction(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, reached: str
 ) -> None:
-    """`wrapper` requires `duplicate`, installed once at the root: its key covers that install
-    alone, in the run and a prediction. The run's writes add a second `.dist-info` of
-    `duplicate` beside it, made out of name order, which a filesystem may list before or after
-    the first: the key then covers both, in the run and in the prediction that restores the same
-    files, and a change to a file of either install changes it in both."""
+    """The stage reaches `duplicate`, installed once at the root, through `wrapper`, which
+    requires it, or directly through its module `first`: its key covers that install alone, in
+    the run and a prediction. The run's writes add a second `.dist-info` of `duplicate` beside
+    it, made out of name order, which a filesystem may list before or after the first, whose
+    RECORD lists another file: the key then covers both, in the run and in the prediction that
+    restores the same files, and a change to a file of either install changes it in both."""
     root = dist_reads.project_at(tmp_path, monkeypatch)
     wrapper = dist_reads.local(root, "wrapper")
     (wrapper / "METADATA").write_bytes(_helper_metadata("wrapper", "duplicate"))
@@ -438,7 +471,7 @@ def test_a_second_install_of_one_name_gives_one_key_in_the_run_and_a_prediction(
     stores, objects = dist_reads.stores(tmp_path)
     keys = functools.partial(
         installed_distributions.distribution_keys,
-        {"wrapper": dist_reads.module(root / "wrapper.py")},
+        {reached: dist_reads.module(root / f"{reached}.py")},
         [str(root)],
         (),
     )
@@ -457,10 +490,14 @@ def test_a_second_install_of_one_name_gives_one_key_in_the_run_and_a_prediction(
         run_writes.disk_written([path])
         found.append((keys(foresee=None), keys(foresee=stores)))
 
-    wrapper_key = dist_reads.key({"wrapper.py": b"VALUE = 1\n"})
+    wrapper_keys = {"dist:wrapper": dist_reads.key({"wrapper.py": b"VALUE = 1\n"})}
     expected = [
         installed_distributions.DistributionKeys(
-            {"dist:duplicate": dist_reads.key(*installs), "dist:wrapper": wrapper_key}, []
+            {
+                "dist:duplicate": dist_reads.key(*installs),
+                **(wrapper_keys if reached == "wrapper" else {}),
+            },
+            [],
         )
         for installs in (
             [{"first.py": b"FIRST = 1\n"}],
@@ -472,21 +509,18 @@ def test_a_second_install_of_one_name_gives_one_key_in_the_run_and_a_prediction(
     assert found == [(value, value) for value in expected]
 
 
-def test_listed_by_editable_follows_the_held_prediction(
+def test_the_editable_check_follows_the_held_prediction(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The root's editable install lists `editable.py` in its RECORD on the disk; a restored
-    RECORD that no longer lists it, then a removal of the metadata, each change the answer."""
+    RECORD that no longer lists it, then a removal of the metadata, each change the answer of
+    the editable check (`installed_distributions.editable_record_lists`)."""
     root = dist_reads.project_at(tmp_path, monkeypatch)
     metadata = dist_reads.local(root, "editable")
     (metadata / "direct_url.json").write_bytes(dist_reads.EDITABLE_URL)
     stores, objects = dist_reads.stores(tmp_path)
     listed = functools.partial(
-        installed_distributions.listed_by_editable,
-        str(root / "editable.py"),
-        [str(root)],
-        (),
-        foresee=stores,
+        dist_reads.editable_lists, str(root / "editable.py"), [str(root)], (), foresee=stores
     )
 
     before = listed()
@@ -712,22 +746,11 @@ def test_a_tracked_restore_below_a_missing_path_entry_keys_alike_in_the_run_and_
         (),
     )
 
-    before = keys(foresee=None)
-    predicted = keys(foresee=_helper_foresee_tracked(root, site, saved))
-    _helper_restore_tracked(root, site, saved)
-    ran = keys(foresee=None)
-    installed_distributions.reset()
-    fresh = keys(foresee=None)
-
-    keyed = installed_distributions.DistributionKeys(
-        {"dist:foo": dist_reads.key({"foo.py": b"VALUE = 1\n"})}, []
-    )
-    assert [before, predicted, ran, fresh] == [
-        installed_distributions.DistributionKeys({}, []),
-        keyed,
-        keyed,
-        keyed,
-    ]
+    assert _helper_through_one_write(
+        keys,
+        functools.partial(_helper_foresee_tracked, root, site, saved),
+        functools.partial(_helper_restore_tracked, root, site, saved),
+    ) == [_NO_KEY, _FOO_KEY, _FOO_KEY, _FOO_KEY]
 
 
 def test_a_declared_output_restored_below_a_missing_path_entry_keys_alike_in_the_run_and_a_prediction(
@@ -768,29 +791,27 @@ def test_a_declared_output_restored_below_a_missing_path_entry_keys_alike_in_the
         (),
     )
     stores = lock.ForeseenStores(cache.Published(cache_dir), workspace.Foreseen.empty())
+    restored = list[bool]()
 
-    before = keys(foresee=None)
-    restore(
-        restore=False,
-        published=stores.published,
-        through=cache.ForeseenRestores({}, stores.view, state_dir),
+    def foresee() -> lock.ForeseenStores:
+        restore(
+            restore=False,
+            published=stores.published,
+            through=cache.ForeseenRestores({}, stores.view, state_dir),
+        )
+        return stores
+
+    seen = _helper_through_one_write(
+        keys,
+        foresee,
+        lambda: restored.append(restore(published=cache.Published(cache_dir), through=disk.DISK)),
     )
-    predicted = keys(foresee=stores)
-    restored = restore(published=cache.Published(cache_dir), through=disk.DISK)
-    ran = keys(foresee=None)
-    installed_distributions.reset()
-    fresh = keys(foresee=None)
 
     keyed = installed_distributions.DistributionKeys(
         {"dist:foo": dist_reads.key({"foo.py": None})}, []
     )
-    assert restored, "the cache must restore the output"
-    assert [before, predicted, ran, fresh] == [
-        installed_distributions.DistributionKeys({}, []),
-        keyed,
-        keyed,
-        keyed,
-    ]
+    assert restored == [True], "the cache must restore the output"
+    assert seen == [_NO_KEY, keyed, keyed, keyed]
 
 
 def test_a_directory_removed_by_renaming_it_aside_drops_the_key_in_the_run_and_a_prediction(
@@ -814,27 +835,22 @@ def test_a_directory_removed_by_renaming_it_aside_drops_the_key_in_the_run_and_a
     )
     stores, _objects = dist_reads.stores(tmp_path)
     checked = list[pathlib.Path]()
+    problems = list[OSError | None]()
 
-    before = keys(foresee=None)
-    problem = _helper_foresee_removal(stores, site, checked.append, state_dir)
-    predicted = keys(foresee=stores)
-    cache.remove_output_checked(site, checked.append, state_dir)
-    ran = keys(foresee=None)
-    installed_distributions.reset()
-    fresh = keys(foresee=None)
+    def foresee() -> lock.ForeseenStores:
+        problems.append(_helper_foresee_removal(stores, site, checked.append, state_dir))
+        return stores
 
-    empty = installed_distributions.DistributionKeys({}, [])
-    assert problem is None, problem
+    seen = _helper_through_one_write(
+        keys,
+        foresee,
+        functools.partial(cache.remove_output_checked, site, checked.append, state_dir),
+    )
+
+    assert problems == [None], problems
     assert len(checked) == 2 and checked[1] != site, "the run must remove it under another name"
     assert not site.exists()
-    assert [before, predicted, ran, fresh] == [
-        installed_distributions.DistributionKeys(
-            {"dist:foo": dist_reads.key({"foo.py": b"VALUE = 1\n"})}, []
-        ),
-        empty,
-        empty,
-        empty,
-    ]
+    assert seen == [_FOO_KEY, _NO_KEY, _NO_KEY, _NO_KEY]
 
 
 def test_a_tracked_restore_at_an_outside_link_s_target_keys_alike_in_the_run_and_a_prediction(
@@ -864,22 +880,43 @@ def test_a_tracked_restore_at_an_outside_link_s_target_keys_alike_in_the_run_and
         (),
     )
 
-    before = keys(foresee=None)
-    predicted = keys(foresee=_helper_foresee_tracked(root, target, saved))
-    _helper_restore_tracked(root, target, saved)
-    ran = keys(foresee=None)
-    installed_distributions.reset()
-    fresh = keys(foresee=None)
+    assert _helper_through_one_write(
+        keys,
+        functools.partial(_helper_foresee_tracked, root, target, saved),
+        functools.partial(_helper_restore_tracked, root, target, saved),
+    ) == [_NO_KEY, _FOO_KEY, _FOO_KEY, _FOO_KEY]
 
-    keyed = installed_distributions.DistributionKeys(
-        {"dist:foo": dist_reads.key({"foo.py": b"VALUE = 1\n"})}, []
+
+def test_a_restore_at_an_outside_direct_url_link_s_target_keys_alike_in_the_run_and_a_prediction(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`site-packages/foo-0.1.dist-info`, outside the root, is a directory there, but its
+    `direct_url.json` is a link to `meta/direct_url.json` under the root, which is missing, so
+    `foo` reads as an index install, with no key. The run's restore of that tracked file at the
+    link's target (`tracked_restore.restore_tracked`) makes it a local install, keyed at the next
+    read, though no path outside the root changed: on the disk the read of the file resolves the
+    link its own name is, so it lies under the root. So does the restore's prediction, asked
+    after the first read kept the disk's answers, and so does a fresh read after `reset`."""
+    root = dist_reads.project_at(tmp_path, monkeypatch)
+    site = tmp_path / "outside" / "site-packages"
+    metadata = dist_reads.local(site, "foo")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    (metadata / "direct_url.json").rename(scratch / "direct_url.json")
+    saved = _helper_saved(scratch, ["direct_url.json"], root / ".pivot" / "cache" / "files")
+    (metadata / "direct_url.json").symlink_to(root / "meta" / "direct_url.json")
+    keys = functools.partial(
+        installed_distributions.distribution_keys,
+        {"foo": dist_reads.module(site / "foo.py")},
+        [str(site)],
+        (),
     )
-    assert [before, predicted, ran, fresh] == [
-        installed_distributions.DistributionKeys({}, []),
-        keyed,
-        keyed,
-        keyed,
-    ]
+
+    assert _helper_through_one_write(
+        keys,
+        functools.partial(_helper_foresee_tracked, root, root / "meta", saved),
+        functools.partial(_helper_restore_tracked, root, root / "meta", saved),
+    ) == [_NO_KEY, _FOO_KEY, _FOO_KEY, _FOO_KEY]
 
 
 def test_a_tracked_restore_below_a_missing_link_target_keys_alike_in_the_run_and_a_prediction(
@@ -908,22 +945,11 @@ def test_a_tracked_restore_below_a_missing_link_target_keys_alike_in_the_run_and
         (),
     )
 
-    before = keys(foresee=None)
-    predicted = keys(foresee=_helper_foresee_tracked(root, root / "meta", saved))
-    _helper_restore_tracked(root, root / "meta", saved)
-    ran = keys(foresee=None)
-    installed_distributions.reset()
-    fresh = keys(foresee=None)
-
-    keyed = installed_distributions.DistributionKeys(
-        {"dist:foo": dist_reads.key({"foo.py": b"VALUE = 1\n"})}, []
-    )
-    assert [before, predicted, ran, fresh] == [
-        installed_distributions.DistributionKeys({}, []),
-        keyed,
-        keyed,
-        keyed,
-    ]
+    assert _helper_through_one_write(
+        keys,
+        functools.partial(_helper_foresee_tracked, root, root / "meta", saved),
+        functools.partial(_helper_restore_tracked, root, root / "meta", saved),
+    ) == [_NO_KEY, _FOO_KEY, _FOO_KEY, _FOO_KEY]
 
 
 def test_a_tracked_restore_at_an_outside_link_s_target_reclassifies_in_the_run_and_a_prediction(
@@ -951,17 +977,11 @@ def test_a_tracked_restore_at_an_outside_link_s_target_reclassifies_in_the_run_a
     metadata.symlink_to(target, target_is_directory=True)
     monkeypatch.setattr(sys, "path", [str(site)])
 
-    before = fingerprint.is_library_file(file)
-    with fingerprint.stage_fingerprint_scope(
-        "p/predicted", _helper_foresee_tracked(root, target, saved)
-    ):
-        predicted = fingerprint.is_library_file(file)
-    _helper_restore_tracked(root, target, saved)
-    ran = fingerprint.is_library_file(file)
-    installed_distributions.reset()
-    fresh = fingerprint.is_library_file(file)
-
-    assert [before, predicted, ran, fresh] == [True, False, False, False]
+    assert _helper_through_one_write(
+        functools.partial(_helper_library_files, file),
+        functools.partial(_helper_foresee_tracked, root, target, saved),
+        functools.partial(_helper_restore_tracked, root, target, saved),
+    ) == [[True], [False], [False], [False]]
 
 
 def test_a_tracked_restore_below_a_missing_path_entry_reclassifies_in_the_run_and_a_prediction(
@@ -998,18 +1018,14 @@ def test_a_tracked_restore_below_a_missing_path_entry_reclassifies_in_the_run_an
     file = str(site / "editable.py")
     monkeypatch.setattr(sys, "path", [str(site), str(outside)])
 
-    before = [fingerprint.is_library_file(str(other)), fingerprint.is_library_file(file)]
-    with fingerprint.stage_fingerprint_scope(
-        "p/predicted", _helper_foresee_tracked(root, site, saved)
-    ):
-        predicted = fingerprint.is_library_file(file)
-    _helper_restore_tracked(root, site, saved)
-    ran = [fingerprint.is_library_file(str(other)), fingerprint.is_library_file(file)]
-    installed_distributions.reset()
-    fresh = fingerprint.is_library_file(file)
+    seen = _helper_through_one_write(
+        functools.partial(_helper_library_files, str(other), file),
+        functools.partial(_helper_foresee_tracked, root, site, saved),
+        functools.partial(_helper_restore_tracked, root, site, saved),
+    )
 
     assert os.path.islink(file), "a symlink checkout must restore the file as a link"
-    assert [before, predicted, ran, fresh] == [[True, True], False, [True, False], False]
+    assert seen == [[True, True], [True, False], [True, False], [True, False]]
 
 
 def test_a_directory_removed_by_renaming_it_aside_reclassifies_in_the_run_and_a_prediction(
@@ -1029,16 +1045,18 @@ def test_a_directory_removed_by_renaming_it_aside_reclassifies_in_the_run_and_a_
     file = str(_helper_editable_site(site, root / "checkout" / "editable.py"))
     monkeypatch.setattr(sys, "path", [str(site)])
     stores, _objects = dist_reads.stores(tmp_path)
+    problems = list[OSError | None]()
 
-    before = fingerprint.is_library_file(file)
-    problem = _helper_foresee_removal(stores, output, lambda _path: None, state_dir)
-    with fingerprint.stage_fingerprint_scope("p/predicted", stores):
-        predicted = fingerprint.is_library_file(file)
-    cache.remove_output_checked(output, lambda _path: None, state_dir)
-    ran = fingerprint.is_library_file(file)
-    installed_distributions.reset()
-    fresh = fingerprint.is_library_file(file)
+    def foresee() -> lock.ForeseenStores:
+        problems.append(_helper_foresee_removal(stores, output, lambda _path: None, state_dir))
+        return stores
 
-    assert problem is None, problem
+    seen = _helper_through_one_write(
+        functools.partial(_helper_library_files, file),
+        foresee,
+        functools.partial(cache.remove_output_checked, output, lambda _path: None, state_dir),
+    )
+
+    assert problems == [None], problems
     assert not output.exists()
-    assert [before, predicted, ran, fresh] == [False, True, True, True]
+    assert seen == [[False], [True], [True], [True]]

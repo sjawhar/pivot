@@ -87,9 +87,7 @@ def _helper_asked_of_the_venv(
         installed_distributions.distribution_keys(
             {"local": dist_reads.module(site / "local.py")}, [str(site)], pivot_dirs, foresee=None
         ),
-        installed_distributions.listed_by_editable(
-            str(site / "linked.py"), [str(site)], pivot_dirs, foresee=None
-        ),
+        dist_reads.editable_lists(str(site / "linked.py"), [str(site)], pivot_dirs, foresee=None),
         fingerprint.is_library_file(str(site / "linked.py")),
     )
 
@@ -469,7 +467,7 @@ def test_another_worker_path_inside_the_root_finds_its_own_installs(
     ]
 
 
-def test_a_file_outside_the_root_keeps_its_links_and_is_judged_again_on_another_worker_path(
+def test_a_file_outside_the_root_is_judged_again_on_another_worker_path_from_its_directories_kept(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """`site-packages/flitlib.py`, outside the root, links to a checkout's file, as flit's
@@ -477,8 +475,9 @@ def test_a_file_outside_the_root_keeps_its_links_and_is_judged_again_on_another_
     path that holds that `site-packages`, the RECORD makes it user code; on one that does not,
     it is library code. Its answer reads nothing at or below the root, and is kept for the
     process, but for one worker path: asked again on the other path, it is worked out again,
-    from the chain of links kept from the first path, which no worker path changes, with no
-    `lstat` of the file or of its link's target."""
+    its chain of links read again as part of it (one `lstat` of the file, one of its link's
+    target) from the real path of each directory kept from the first path, which no worker path
+    changes."""
     dist_reads.project_at(tmp_path, monkeypatch)
     site = tmp_path / "outside" / "site-packages"
     site.mkdir(parents=True)
@@ -497,7 +496,10 @@ def test_a_file_outside_the_root_keeps_its_links_and_is_judged_again_on_another_
     other = fingerprint.is_library_file(file)
 
     assert [*held, other] == [False, False, True]
-    assert [path for path in lstats if path.endswith("flitlib.py")] == []
+    assert [path for path in lstats if path.endswith("flitlib.py")] == [
+        os.path.join(os.path.realpath(site), "flitlib.py"),
+        os.path.join(os.path.realpath(checkout.parent), "flitlib.py"),
+    ]
 
 
 def test_a_relative_worker_path_entry_follows_the_working_directory(
@@ -598,8 +600,9 @@ def test_with_no_project_the_root_is_looked_for_once_per_working_directory(
 def test_one_prediction_state_scans_the_path_once_for_the_editable_check_and_the_origins(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """In one prediction state, `needs_origins` with the project's keyed names, after
-    `listed_by_editable`, reads nothing that check read: one scan of the path serves both."""
+    """In one prediction state, `needs_origins` with the project's keyed names, after the editable
+    check (`installed_distributions.editable_record_lists`), reads nothing that check read: one
+    scan of the path serves both."""
     root = dist_reads.project_at(tmp_path, monkeypatch)
     site = root / "site-packages"
     (dist_reads.local(site, "editable") / "direct_url.json").write_bytes(dist_reads.EDITABLE_URL)
@@ -607,9 +610,7 @@ def test_one_prediction_state_scans_the_path_once_for_the_editable_check_and_the
     stores, _objects = dist_reads.stores(tmp_path)
 
     counted = _helper_counted_reads(monkeypatch)
-    listed = installed_distributions.listed_by_editable(
-        str(site / "editable.py"), [str(site)], (), foresee=stores
-    )
+    listed = dist_reads.editable_lists(str(site / "editable.py"), [str(site)], (), foresee=stores)
     checked = len(counted)
     origins = installed_distributions.needs_origins(
         [str(site)], (), foresee=stores, keyed_index_distributions=frozenset({"other"})
@@ -793,3 +794,138 @@ def test_an_answer_that_caught_an_inner_error_is_read_again_once_a_write_reaches
     second = reads.held(("outer",), outer, lifetime)
 
     assert [first, second] == ["refused", b"accept"]
+
+
+def test_a_computation_under_way_when_the_scope_changes_takes_no_answer_of_the_other_scope(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An answer on worker path `/a` is computed outside the store's lock (`Reads.held`); while it
+    runs, an answer on worker path `/b` changes the store's scope and keeps `/b`'s answers of the
+    keys `/a` then asks, each depending on the scope: one that reads nothing under the root (the
+    process's), one that reads `flag.txt` there (the disk's), and the key of the computation
+    itself. Each answer `/a` gets is its own, worked out on `/a`."""
+    root = dist_reads.project_at(tmp_path, monkeypatch)
+    flag = root / "flag.txt"
+    flag.write_bytes(b"flag")
+    stores = installed_distribution_io.Stores()
+    lifetime = installed_distribution_io.Lifetime.SCOPE
+    on_b = list[object]()
+
+    def answers(reads: installed_distribution_io.Reads, name: str) -> list[object]:
+        return [
+            reads.held(("outside",), lambda: name, lifetime),
+            reads.held(("inside",), lambda: (name, reads.read(str(flag))), lifetime),
+        ]
+
+    def on_a() -> list[object]:
+        reads_b = stores.reads(("/b",), frozenset(), root, None)
+        on_b.extend([*answers(reads_b, "b"), reads_b.held(("own",), lambda: "b", lifetime)])
+        return answers(reads_a, "a")
+
+    reads_a = stores.reads(("/a",), frozenset(), root, None)
+    own = reads_a.held(("own",), on_a, lifetime)
+
+    assert on_b == ["b", ("b", b"flag"), "b"]
+    assert own == ["a", ("a", b"flag")]
+
+
+def test_a_scope_change_during_distribution_keys_gives_neither_path_the_other_s_answers(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`distribution_keys` on worker path A (`site-packages` under the root, holding `alpha`) is
+    in its scan of the path when a call on worker path B (`site-packages` outside the root,
+    holding `beta`) changes the store's scope and keeps B's scan, index and keys, as another
+    thread's fingerprint does while a watch session's reload takes the root off `sys.path`. A's
+    call goes on with its own answers: its scan once worked out, the index it builds from that
+    scan, and its later reads of each install's RECORD and files. It gives A's key, the call on
+    B gave B's, and a fresh call on each path gives the same."""
+    root = dist_reads.project_at(tmp_path, monkeypatch)
+    site_a = root / "site-packages"
+    dist_reads.local(site_a, "alpha")
+    site_b = tmp_path / "outside" / "site-packages"
+    dist_reads.local(site_b, "beta")
+    keys_a = functools.partial(
+        installed_distributions.distribution_keys,
+        {"alpha": dist_reads.module(site_a / "alpha.py")},
+        [str(site_a)],
+        (),
+        foresee=None,
+    )
+    keys_b = functools.partial(
+        installed_distributions.distribution_keys,
+        {"beta": dist_reads.module(site_b / "beta.py")},
+        [str(site_b)],
+        (),
+        foresee=None,
+    )
+    inside = list[installed_distributions.DistributionKeys]()
+    real = installed_distributions._scan_entry
+
+    def scanning(entry: str, *, reads: installed_distribution_io.Reads) -> object:
+        if entry == str(site_a) and not inside:
+            inside.append(keys_b())
+        return real(entry, reads=reads)
+
+    monkeypatch.setattr(installed_distributions, "_scan_entry", scanning)
+    during = keys_a()
+    after = [keys_a(), keys_b()]
+
+    expected_a = installed_distributions.DistributionKeys(
+        {"dist:alpha": dist_reads.key({"alpha.py": b"VALUE = 1\n"})}, []
+    )
+    expected_b = installed_distributions.DistributionKeys(
+        {"dist:beta": dist_reads.key({"beta.py": b"VALUE = 1\n"})}, []
+    )
+    assert [during, *inside, *after] == [expected_a, expected_b, expected_a, expected_b]
+
+
+def test_a_change_of_sys_path_while_the_worker_scope_is_worked_out_keeps_the_scope_of_its_copy(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`sys.path` gains an entry while the worker's scope is worked out from it (another thread's
+    import puts a directory on it, here while pivot's directories are read): the scope is that of
+    the copy of `sys.path` it was worked out from, kept for that copy alone, so the next ask, with
+    `sys.path` unchanged since, gives the scope that holds the entry."""
+    first, added = str(tmp_path / "first"), str(tmp_path / "added")
+    monkeypatch.setattr(sys, "path", [first])
+    installed_distributions.reset()
+    real = fingerprint._pivot_dir_names
+
+    def adding() -> list[str]:
+        if added not in sys.path:
+            sys.path.append(added)
+        return real()
+
+    monkeypatch.setattr(fingerprint, "_pivot_dir_names", adding)
+    during = fingerprint._library_scope()
+    after = fingerprint._library_scope()
+
+    assert [during.path, after.path] == [(first,), (first, added)]
+
+
+def test_a_file_is_judged_again_after_each_change_of_sys_path_in_place(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`site-packages/flitlib.py`, outside the root, links to a checkout's file, with an editable
+    install's RECORD that lists it (flit's `install --symlink`): library code on a worker path
+    without that `site-packages`, user code on one with it. `sys.path`, the same list throughout,
+    gains that entry and loses it again in place; each change gives the other answer."""
+    dist_reads.project_at(tmp_path, monkeypatch)
+    site = tmp_path / "outside" / "site-packages"
+    metadata = dist_reads.local(site, "flitlib")
+    (metadata / "direct_url.json").write_bytes(dist_reads.EDITABLE_URL)
+    checkout = tmp_path / "checkout" / "flitlib.py"
+    checkout.parent.mkdir()
+    (site / "flitlib.py").rename(checkout)
+    (site / "flitlib.py").symlink_to(checkout)
+    file = str(site / "flitlib.py")
+    path = [str(tmp_path / "other")]
+    monkeypatch.setattr(sys, "path", path)
+
+    found = [fingerprint.is_library_file(file)]
+    path.append(str(site))
+    found.append(fingerprint.is_library_file(file))
+    path.remove(str(site))
+    found.append(fingerprint.is_library_file(file))
+
+    assert found == [True, False, True]

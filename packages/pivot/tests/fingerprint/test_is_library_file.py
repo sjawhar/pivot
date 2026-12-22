@@ -6,7 +6,7 @@ from a project file (to a file of `site-packages`, copied or linked into a cache
 install's link there, to a file outside every library path, a loop, and chains of 40 and 41
 links). No test starts a process.
 
-`installed_distributions.listed_by_editable` and `fingerprint.is_library_file` over real installs
+`installed_distributions.editable_record_lists` and `fingerprint.is_library_file` over real installs
 that uv links into its cache are in `test_installed_distributions_snapshot.py`, and the pure
 functions of `pivot.installed_distributions` in `test_installed_distributions_rules.py`.
 """

@@ -17,6 +17,7 @@ import time
 from typing import TYPE_CHECKING, cast
 
 import pytest
+import xxhash
 
 from pivot import (
     exceptions,
@@ -29,7 +30,7 @@ from pivot import (
     restored_records,
     view_finder,
 )
-from pivot.storage import run_writes
+from pivot.storage import cache, run_writes
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -467,14 +468,16 @@ def test_a_process_a_packages_import_starts_ends_with_its_answer_or_deadline(
 ) -> None:
     """`vr_od`'s `__init__` starts a process that runs for an hour, then waits forever or
     returns. Each package's import runs in a process group of its own, which is killed once its
-    answer is in, or at its deadline, long before Pivot's timeout of the confirming interpreter:
-    the process the import started does not outlive the confirmation. `vr_od.x` is its file where
-    the import returned, else unknown, as one Pivot ended; the other names get their files."""
+    answer is in, or at its deadline (3 s here), long before Pivot's timeout of the confirming
+    interpreter: the process the import started does not outlive the confirmation. `vr_od.x` is
+    its file where the import returned, else unanswered, as one Pivot ended; the other names get
+    their files."""
     root = tmp_path.resolve()
     mark = root / "mark"
     files = _helper_positions(
         root, _STARTING_INIT.format(mark=str(mark), waits=waits), path, monkeypatch
     )
+    monkeypatch.setattr(import_origin, "GROUP_S", 3.0)
     names = _POSITIONS[position]
 
     started = time.monotonic()
@@ -483,7 +486,7 @@ def test_a_process_a_packages_import_starts_ends_with_its_answer_or_deadline(
 
     origin = confirmed.pop("vr_od.x")
     if waits:
-        assert origin is not None and origin[0] == "unknown", origin
+        assert origin is not None and origin[0] == "unanswered", origin
         assert "Pivot ended this package's import" in origin[1], origin
     else:
         assert origin == files["vr_od.x"]
@@ -526,11 +529,11 @@ def test_a_package_whose_import_gave_no_report_is_asked_again_once_fixed(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, path: str
 ) -> None:
     """`vr_od`'s `__init__` ends its process with `os._exit(3)`, so its import gives no report
-    and `vr_od.x` is unknown. Nothing that import read is known, so no change of its files could
-    end that answer's reuse: it is not kept. Once `__init__` is fixed, the next check asks again
-    and gives `vr_od.x` its file."""
+    and `vr_od.x` is unanswered. Nothing that import read is known, so no change of its files
+    could end that answer's reuse: it is not kept. Once `__init__` is fixed, the next check asks
+    again and gives `vr_od.x` its file."""
     root = tmp_path.resolve()
-    files = _helper_positions(root, "import os\nos._exit(3)\n", path, monkeypatch)
+    files = _helper_positions(root, _NO_REPORT, path, monkeypatch)
     nothing = view_finder.OverlayRecords({}, (), None)
 
     first, first_failure = loaded_source._confirm(["vr_od.x"], nothing, None)
@@ -539,9 +542,214 @@ def test_a_package_whose_import_gave_no_report_is_asked_again_once_fixed(
 
     assert (first_failure, later_failure) == (None, None)
     origin, _at_start = first["vr_od.x"]
-    assert origin is not None and origin[0] == "unknown", origin
-    assert "gave no report (exit 3)" in origin[1], origin
+    assert origin is not None and origin[0] == "unanswered", origin
+    assert "ended with no report (exit 3)" in origin[1], origin
     assert later == {"vr_od.x": (files["vr_od.x"], False)}
+
+
+# `vr_od`'s `__init__`: it ends its process with no report.
+_NO_REPORT = "import os\nos._exit(3)\n"
+
+
+@pytest.mark.parametrize("path", ["copy", "new-interpreter"])
+@pytest.mark.parametrize(
+    "names",
+    [["vr_oz.m"], ["vr_oz.m", "vr_od.x"], ["vr_od.x", "vr_oz.m"]],
+    ids=["alone", "first", "last"],
+)
+def test_a_restored_file_read_after_a_package_gave_no_report_is_read_as_the_run_reads_it(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, names: list[str], path: str
+) -> None:
+    """A prediction's earlier writes restore `vr_oz/__init__.py` from an object only the run's
+    download publishes, whose bytes the confirming interpreter asks Pivot for. `vr_od`'s import
+    ends its process with no report. Asked alone, first or after `vr_od.x`, `vr_oz.m` is its file
+    in that prediction as in the run, which reads that file from the disk: a process that ends
+    leaves the asks of the later packages working."""
+    root = tmp_path.resolve()
+    files = _helper_positions(root, _NO_REPORT, path, monkeypatch)
+    init = root / "library" / "vr_oz" / "__init__.py"
+    data = init.read_bytes()
+    digest = xxhash.xxh64(data).hexdigest()
+    published = cache.Published(root / "cache", read_object={digest: data}.get)
+    published.add_row([digest], {})
+    predicted = view_finder.OverlayRecords(
+        {str(init): restored_records.record(0o100444, restored_records.digest_payload(digest))},
+        (),
+        view_finder.ObjectBytes(published, frozenset({digest})),
+    )
+
+    run, run_failure = loaded_source._confirm(names, view_finder.OverlayRecords({}, (), None), None)
+    prediction, failure = loaded_source._confirm(names, predicted, None)
+
+    assert (run_failure, failure) == (None, None)
+    assert prediction["vr_oz.m"] == run["vr_oz.m"] == (files["vr_oz.m"], False)
+
+
+def test_a_package_ended_at_its_deadline_is_placed_by_this_processs_lookup(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The program holds `vr_hk.m` from `program`; a worker's `sys.path` finds `vr_hk` in
+    `other`, whose `__init__` waits forever. The confirming interpreter ends that import at its
+    deadline with no answer, so the check places the module by this process's lookup, in
+    `other`, and refuses the stage, naming why it could not confirm that."""
+    root = tmp_path.resolve()
+    for directory, init in (("program", ""), ("other", "import time\ntime.sleep(3600)\n")):
+        (root / directory / "vr_hk").mkdir(parents=True)
+        (root / directory / "vr_hk" / "__init__.py").write_text(init)
+        (root / directory / "vr_hk" / "m.py").write_text("VALUE = 1\n")
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    monkeypatch.setattr(import_origin, "GROUP_S", 2.0)
+    library = list(sys.path)
+    monkeypatch.setattr(sys, "path", [str(root / "program"), *library])
+    importlib.invalidate_caches()
+    try:
+        held = {name: importlib.import_module(name) for name in ("vr_hk", "vr_hk.m")}
+        monkeypatch.setattr(loaded_source, "_held", held)
+        monkeypatch.setattr(sys, "path", [str(root / "other"), *library])
+        monkeypatch.setattr(loaded_source, "_confirmed", type(loaded_source._confirmed)())
+        monkeypatch.setattr(loaded_source, "_confirmed_held", type(loaded_source._confirmed_held)())
+        with (
+            pytest.raises(exceptions.StageDefinitionError) as raised,
+            fingerprint.stage_fingerprint_scope("p/s", None),
+        ):
+            loaded_source.check_worker_imports({"module:vr_hk.m": ""}, ())
+    finally:
+        for name in ("vr_hk.m", "vr_hk"):
+            sys.modules.pop(name, None)
+
+    message = str(raised.value)
+    assert f"a worker would import {root / 'other' / 'vr_hk' / 'm.py'}" in message, message
+    assert "Pivot could not confirm this: Pivot ended this package's import" in message, message
+
+
+# Appended to the startup file: module `vr_sl`, left in `sys.modules` by a `LazyLoader` that
+# defers its body to its first read; the body marks that it ran, then exits.
+_STARTUP_LAZY = """
+import importlib.util
+
+_LAZY_FILE = {file!r}
+_loader = importlib.util.LazyLoader(importlib.machinery.SourceFileLoader("vr_sl", _LAZY_FILE))
+_spec = importlib.util.spec_from_file_location("vr_sl", _LAZY_FILE, loader=_loader)
+_module = importlib.util.module_from_spec(_spec)
+sys.modules["vr_sl"] = _module
+_loader.exec_module(_module)
+"""
+
+
+@pytest.mark.parametrize(
+    "names", [["vr_sl"], ["vr_sl", "vr_oz.m"], ["vr_oa.m", "vr_sl"]], ids=["alone", "first", "last"]
+)
+def test_a_module_startup_deferred_is_answered_without_running_its_body(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, names: list[str]
+) -> None:
+    """Startup leaves `vr_sl` deferred by `LazyLoader`; its body marks that it ran, then calls
+    `sys.exit(3)`. Asked by name, `vr_sl` is the file startup loaded it from, read without running
+    its body. A package's import runs the modules startup deferred, as a worker's first read of
+    them does: `vr_sl`'s `SystemExit` there ends no more than what lies below `vr_sl`, so the
+    other names get their files."""
+    root = tmp_path.resolve()
+    mark = root / "mark"
+    lazy = root / "lazy" / "vr_sl.py"
+    lazy.parent.mkdir()
+    lazy.write_text(f"with open({str(mark)!r}, 'a') as marked:\n    marked.write('ran')\n")
+    with lazy.open("a") as body:
+        body.write("import sys\nsys.exit(3)\n")
+    files = _helper_positions(root, "", "copy", monkeypatch)
+    with (root / "startup" / "sitecustomize.py").open("a") as startup:
+        startup.write(_STARTUP_LAZY.format(file=str(lazy)))
+
+    confirmed = _helper_confirmed(names)
+
+    assert confirmed == {
+        name: ("file", str(lazy)) if name == "vr_sl" else files[name] for name in names
+    }
+    if names == ["vr_sl"]:
+        assert not mark.exists()
+
+
+# `vr_od`'s `__init__`: it forks a process that keeps the import's descriptors and waits, and
+# writes that process's id to `mark`.
+_FORKING_INIT = """\
+import os
+import time
+
+forked = os.fork()
+if not forked:
+    time.sleep(3600)
+    os._exit(0)
+with open({mark!r}, "w") as marked:
+    marked.write(str(forked))
+"""
+
+
+@pytest.mark.parametrize("path", ["copy", "new-interpreter"])
+def test_a_package_whose_import_forks_is_answered_once_its_process_ends(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """`vr_od`'s `__init__` forks a process that keeps the report's descriptor open and waits.
+    The report is whole once the process that imported `vr_od` ended, not when the descriptor's
+    last holder closes it: `vr_od.x` is its file well before its deadline (20 s here), and the
+    forked process ends with the import's process group."""
+    root = tmp_path.resolve()
+    mark = root / "mark"
+    files = _helper_positions(root, _FORKING_INIT.format(mark=str(mark)), path, monkeypatch)
+    monkeypatch.setattr(import_origin, "GROUP_S", 20.0)
+
+    started = time.monotonic()
+    confirmed = _helper_confirmed(["vr_od.x"])
+    elapsed = time.monotonic() - started
+
+    assert confirmed == {"vr_od.x": files["vr_od.x"]}
+    assert elapsed < 15, elapsed
+    assert not _helper_running(int(mark.read_text()))
+
+
+def test_a_package_left_no_time_is_unanswered(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pivot gives the confirming interpreter 13 s, so its report is due 3 s after Pivot starts
+    it. `vr_od`'s import waits forever and is ended when the report is due; `vr_oz` is left no
+    time to run: both are unanswered, and the interpreter reports before Pivot ends it."""
+    root = tmp_path.resolve()
+    _helper_positions(root, "import time\ntime.sleep(3600)\n", "copy", monkeypatch)
+    monkeypatch.setattr(view_finder, "CHILD_TIMEOUT_S", 13)
+
+    reports, failure = loaded_source._confirm(
+        ["vr_od.x", "vr_oz.m"], view_finder.OverlayRecords({}, (), None), None
+    )
+
+    assert failure is None
+    assert reports["vr_od.x"][0] is not None and reports["vr_od.x"][0][0] == "unanswered"
+    assert reports["vr_oz.m"] == (
+        ("unanswered", "Pivot had no time left to import this package"),
+        False,
+    )
+
+
+def test_a_slow_startup_leaves_no_import_running_past_pivots_timeout(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Startup takes 2 s, and Pivot gives the confirming interpreter 16 s. `vr_od`'s import
+    starts a process, then waits forever. Its deadline counts from Pivot's start of the
+    interpreter, not from the end of startup, so the import's process group is killed and the
+    report written before Pivot's timeout: the confirmation stands and the started process does
+    not outlive it."""
+    root = tmp_path.resolve()
+    mark = root / "mark"
+    _helper_positions(root, _STARTING_INIT.format(mark=str(mark), waits=True), "copy", monkeypatch)
+    with (root / "startup" / "sitecustomize.py").open("a") as startup:
+        startup.write("import time\ntime.sleep(2)\n")
+    monkeypatch.setattr(view_finder, "CHILD_TIMEOUT_S", 16)
+
+    reports, failure = loaded_source._confirm(
+        ["vr_od.x"], view_finder.OverlayRecords({}, (), None), None
+    )
+
+    assert failure is None
+    assert reports["vr_od.x"][0] is not None and reports["vr_od.x"][0][0] == "unanswered"
+    assert not _helper_running(int(mark.read_text()))
 
 
 # Appended to the startup file: a change of the environment it starts in, which a worker's own
@@ -572,6 +780,27 @@ def test_a_new_interpreter_starts_in_the_environment_its_confirming_interpreter_
 
     assert mark.read_text() == "given+startup"
     assert confirmed == {name: files[name] for name in _POSITIONS["first"]}
+
+
+@pytest.mark.parametrize("path", ["copy", "new-interpreter"])
+def test_the_confirming_interpreter_starts_with_a_workers_hash_seed(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """This process's environment holds no `PYTHONHASHSEED`, as in a prediction, which makes no
+    executor. `vr_od`'s import, in a forked copy or a new interpreter, runs with the seed the
+    executor gives its workers, so an import that follows the order strings hash in goes as in a
+    worker."""
+    root = tmp_path.resolve()
+    mark = root / "mark"
+    seed = "repr((os.environ.get('PYTHONHASHSEED'), sys.flags.hash_randomization))"
+    init = f"import os, sys\nwith open({str(mark)!r}, 'w') as marked:\n    marked.write({seed})\n"
+    files = _helper_positions(root, init, path, monkeypatch)
+    monkeypatch.delenv("PYTHONHASHSEED", raising=False)
+
+    confirmed = _helper_confirmed(["vr_od.x"])
+
+    assert mark.read_text() == repr(("0", 0))
+    assert confirmed == {"vr_od.x": files["vr_od.x"]}
 
 
 _RAISING_INIT = "__path__.append('elsewhere')\nraise RuntimeError('init fails')\n"
@@ -656,6 +885,81 @@ def test_the_reporter_in_this_process_leaves_a_raising_packages_names_unknown(
         envelope = cast("dict[str, object]", ast.literal_eval(report.read()))
 
     assert envelope["origins"] == {"vr_re.m": (("unknown", "RuntimeError: init fails"), False)}
+
+
+def _helper_refused_fork() -> int:
+    raise BlockingIOError(11, "Resource temporarily unavailable")
+
+
+@pytest.mark.parametrize(
+    ("threads", "environ", "why"),
+    [
+        pytest.param(
+            1, {}, "Pivot could not fork this interpreter (BlockingIOError", id="fork-refused"
+        ),
+        pytest.param(
+            2,
+            {"": "x"},
+            "Pivot could not start a new interpreter (ValueError",
+            id="environment-entry-with-no-name",
+        ),
+    ],
+)
+def test_a_package_whose_process_cannot_start_is_unanswered(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    threads: int,
+    environ: dict[str, str],
+    why: str,
+) -> None:
+    """`import_origin.report_worker_origins`, made in this process, where no process of it can
+    start: a fork the system refuses, or a new interpreter `os.posix_spawn` refuses for an
+    environment entry with no name. Each package's names are unanswered, naming why, and the
+    descriptors made for each process are closed."""
+    entry = tmp_path.resolve() / "entry"
+    for package in ("vr_sa", "vr_sb"):
+        (entry / package).mkdir(parents=True)
+        (entry / package / "__init__.py").write_text("")
+        (entry / package / "m.py").write_text("VALUE = 1\n")
+    stdin = "\0".join(
+        [
+            "2",
+            "vr_sa.m",
+            "vr_sb.m",
+            *import_origin.deadline_fields(60),
+            *import_origin.environment_fields(environ),
+            *restored_records.fields({}, None),
+            str(entry),
+        ]
+    )
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(os.fsencode(stdin))))
+    monkeypatch.setattr(import_origin, "_threads", lambda: threads)
+    monkeypatch.setattr(os, "fork", _helper_refused_fork)
+    # Were the spawn not refused, the interpreter it started would do nothing.
+    monkeypatch.setattr(sys, "orig_argv", [sys.executable, "-c", "pass"])
+    monkeypatch.setattr(sys, "argv", ["-c"])
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    monkeypatch.setattr(
+        importlib.machinery.PathFinder,
+        "_path_importer_cache",
+        vars(importlib.machinery.PathFinder)["_path_importer_cache"],
+    )
+    monkeypatch.setattr(pkgutil, "extend_path", pkgutil.extend_path)
+    opened = sorted(os.listdir("/proc/self/fd"))
+    read_fd, write_fd = os.pipe()
+    import_origin.report_worker_origins(
+        write_fd, restored_load, restored_records, path_walk, restored_archive
+    )
+    with os.fdopen(read_fd) as report:
+        envelope = cast("dict[str, object]", ast.literal_eval(report.read()))
+
+    assert sorted(os.listdir("/proc/self/fd")) == opened
+    origins = cast("dict[str, tuple[tuple[str, ...], bool]]", envelope["origins"])
+    assert sorted(origins) == ["vr_sa.m", "vr_sb.m"]
+    for origin, at_start in origins.values():
+        assert (origin[0], origin[1].startswith(why), at_start) == ("unanswered", True, False)
 
 
 @pytest.mark.parametrize(

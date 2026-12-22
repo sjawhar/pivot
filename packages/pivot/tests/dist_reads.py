@@ -2,8 +2,9 @@
 with the run (`fingerprint/test_installed_distributions_view.py`) and the lifetime of the answers
 kept (`fingerprint/test_installed_distributions_memo.py`). A project root, the site directory of a
 venv under it, a prediction's stores and the restores it records, a local install laid out by
-hand, what `distribution_keys` takes of a module's file, and the value of the `dist:` key such
-installs give. Each test starts no process."""
+hand, what `distribution_keys` takes of a module's file, the value of the `dist:` key such
+installs give, and the editable check of a linked file on a given worker path. Each test starts
+no process."""
 
 from __future__ import annotations
 
@@ -18,7 +19,7 @@ from tests import installed_dists
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Mapping
+    from collections.abc import Collection, Mapping, Sequence
 
     import pytest
 
@@ -32,6 +33,22 @@ def project_at(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathl
     root.mkdir()
     monkeypatch.setattr(project, "_project_root_cache", root)
     return root
+
+
+def editable_lists(
+    file: str,
+    path: Sequence[str],
+    pivot_dirs: Collection[str],
+    *,
+    foresee: lock.ForeseenStores | None,
+) -> bool:
+    """Whether an editable install's RECORD in the site directory of `file` lists it, with `path`
+    as the worker path and `pivot_dirs` as pivot's directories, through `foresee`
+    (`installed_distributions.editable_record_lists`)."""
+    reads = installed_distributions.workspace_reads(
+        installed_distributions.scope(path, pivot_dirs), foresee=foresee
+    )
+    return installed_distributions.editable_record_lists(file, reads=reads)
 
 
 def venv_site(root: pathlib.Path) -> pathlib.Path:

@@ -984,7 +984,7 @@ def test_a_module_whose_file_changed_since_the_process_started_is_unreadable(
     loaded_source.record_unseen_modules()
 
     assert loaded_source.digests()[name] == (
-        f"{path.resolve()}\0\0{_unseen(loaded_source._CHANGED_AT_START)}"
+        f"{path.resolve()}\0\0{_unseen('its file changed after this process started')}"
     )
     assert loaded_source.digest(str(path)) is None
     with caplog.at_level(logging.WARNING, logger="pivot.loaded_source"):
@@ -997,9 +997,8 @@ def test_a_module_whose_file_changed_since_the_process_started_is_unreadable(
     assert len(warnings) == 1, warnings
     assert f"Pivot cannot trust the code of user module '{name}'" in warnings[0]
     assert "pivot did not see it compile" in warnings[0]
-    assert f"because {loaded_source._CHANGED_AT_START}" in warnings[0]
-    assert "run again once the file has stayed unchanged for 2 s" in warnings[0]
-    assert "Fix: import it from the pipeline" not in warnings[0]
+    assert "because its file changed after this process started" in warnings[0]
+    assert "Fix: import it from the pipeline or from a stage instead" in warnings[0]
 
 
 def test_a_module_another_loader_loaded_before_the_recorder_is_unreadable(
@@ -1476,10 +1475,37 @@ def test_bytecode_written_after_the_process_started(
     loaded_source.record_unseen_modules()
 
     assert loaded_source.digests()[module.__name__] == (
-        _text(path, data)
-        if trusted
-        else f"{path.resolve()}\0\0{_unseen('its bytecode file changed after this process started')}"
+        _text(path, data) if trusted else f"{path.resolve()}\0\0{_unseen(_BYTECODE_CHANGED)}"
     )
+
+
+_BYTECODE_CHANGED = "its bytecode file changed less than 2 s before this process started, or since"
+
+
+def test_bytecode_changed_just_before_the_start_is_not_said_to_change_after_it(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bytecode beside `stale.py` was compiled from an older text of it and written again
+    0.5 s before the process started, while the source stayed unchanged for longer: CPython
+    rejects that bytecode, but Pivot cannot show the import saw no other file there. The reason
+    says the bytecode changed less than 2 s before the start, or since, not that it changed
+    after the start."""
+    path = tmp_path / "stale.py"
+    path.write_bytes(b'def value():\n    return "old"\n')
+    py_compile.compile(str(path))
+    cached = pathlib.Path(importlib.util.cache_from_source(str(path)))
+    data = b'def value():\n    return "current, longer"\n'
+    path.write_bytes(data)
+    time.sleep(loaded_source._CHANGE_TIME_SLACK_NS / 1e9)
+    cached.write_bytes(cached.read_bytes())
+    written = cached.stat().st_ctime_ns
+    monkeypatch.setattr(loaded_source, "_process_start_ns", lambda: written + 500_000_000)
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    module = helpers.import_before_recorder(path, monkeypatch)
+
+    loaded_source.record_unseen_modules()
+
+    assert _reason(module.__name__) == _unseen(_BYTECODE_CHANGED)
 
 
 def test_a_module_imported_without_bytecode_is_recorded_unless_bytecode_was_removed(
@@ -1506,7 +1532,7 @@ def test_a_module_imported_without_bytecode_is_recorded_unless_bytecode_was_remo
 
     assert loaded_source.digests()[kept_module.__name__] == _text(kept, b"VALUE = 1\n")
     assert _reason(removed_module.__name__) == _unseen(
-        "its bytecode directory changed after this process started"
+        "its bytecode directory changed less than 2 s before this process started, or since"
     )
 
 
@@ -1681,7 +1707,7 @@ def test_a_worker_judges_the_modules_it_imported_before_its_initializer(
 
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip() == repr(
-        f"{path.resolve()}\0\0{_unseen(loaded_source._CHANGED_AT_START)}"
+        f"{path.resolve()}\0\0{_unseen('its file changed after this process started')}"
     )
 
 

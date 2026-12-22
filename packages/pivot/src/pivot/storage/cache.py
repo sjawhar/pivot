@@ -1,3 +1,11 @@
+"""The content-addressed cache and each write of the workspace from it: hashing, publishing
+objects, and checking out, restoring and removing outputs in every checkout mode. Each write
+has a prediction beside it (`restore_problem`, `remove_output_problem`, `_staging_in_problem`,
+`restore_preflight_problem`) that reads through a view the checks the write makes, and the writes
+share one protocol of staging and backup names (`restore_staging_path`, `_backup_path`,
+`_rename_aside`, `_put_back_checked`); a write and its prediction stay in one module so that a
+change to either is made to both."""
+
 from __future__ import annotations
 
 import contextlib

@@ -1,22 +1,27 @@
-"""The `dist:` key of an installed distribution, checked through the `pivot` CLI: seven cases.
+"""The `dist:` key of an installed distribution, checked through the `pivot` CLI: eight cases.
 
 Each test makes its own venv with uv over this test environment (`tests.installed_dists`) and its
-own pivot project, whose one stage `p/make` calls an installed library. The project is set up
-the same way each time: `git init -q`, `pivot init`, the library installed, `pivot repro` runs the
-stage and `pivot status --json` reports it `cached`. Then the library changes, and the test reads
-what pivot reports, in this order: "stale" means `pivot status --json` reports the stage `stale`
-and `pivot status --explain --json` names exactly one code change, the named key; "marks nothing"
-means `cached` and no code change. The stage's lock is read after those reports.
+own pivot project. In the first seven, the project's one stage `p/make` calls an installed library,
+and the project is set up the same way each time: `git init -q`, `pivot init`, the library
+installed, `pivot repro` runs the stage and `pivot status --json` reports it `cached`. Then the
+library changes, and the test reads what pivot reports, in this order: "stale" means `pivot status
+--json` reports the stage `stale` and `pivot status --explain --json` names exactly one code
+change, the named key; "marks nothing" means `cached` and no code change. The stage's lock is read
+after those reports.
 
 A library installed from a local path or from git, and the library it depends on, each get a key
 that hashes its installed files; a package-index install, an editable install and pivot itself
-get none.
+get none. In the eighth, a stage writes a local install into a site directory under the project
+root, and a later stage of the same `pivot repro` imports it: the run's lock holds its key, the
+key `pivot status` reads from the disk in a new process.
 """
 
 import importlib.metadata
+import os
 import pathlib
 import shutil
 
+import pytest
 from tests import installed_dists
 
 _IDXLIB = 'def value():\n    return "idx-{version}"\n'
@@ -50,6 +55,49 @@ include = ["pivot", "pivot.*"]
 
 [tool.setuptools.package-data]
 "*" = ["*"]
+"""
+
+# The project of test 8. `p/vendor` writes the local install `vendlib` 0.1 into the site directory
+# of its directory output, `data/p/vendor.dat`, and `p/use` imports `vendlib` in its body. The
+# library modules `p/vendor` reads by name (`json`, `pathlib`, `tempfile`) make the run read the
+# worker path for their distributions before `p/vendor` runs, while that site directory is missing.
+_VENDOR_PIPELINE = """\
+import pathlib
+import tempfile
+from typing import Annotated
+
+from pivot import Pipeline, loaders, stage
+
+
+@stage
+def vendor() -> Annotated[pathlib.Path, loaders.PathOnly()]:
+    import json
+
+    out = pathlib.Path(tempfile.mkdtemp()) / "vendor"
+    metadata = out / "site-packages" / "vendlib-0.1.dist-info"
+    metadata.mkdir(parents=True)
+    (out / "site-packages" / "vendlib.py").write_text("VALUE = 1\\n")
+    (metadata / "METADATA").write_text("Metadata-Version: 2.4\\nName: vendlib\\nVersion: 0.1\\n")
+    url = {"url": "file:///src/vendlib", "dir_info": {}}
+    (metadata / "direct_url.json").write_text(json.dumps(url))
+    (metadata / "RECORD").write_text(
+        "vendlib.py,,\\n"
+        "vendlib-0.1.dist-info/METADATA,,\\n"
+        "vendlib-0.1.dist-info/direct_url.json,,\\n"
+        "vendlib-0.1.dist-info/RECORD,,\\n"
+    )
+    return out
+
+
+@stage
+def use(vendored: Annotated[pathlib.Path, loaders.PathOnly()]) -> str:
+    import vendlib
+
+    return str(vendlib.VALUE)
+
+
+with Pipeline("p") as pipeline:
+    use(vendor())
 """
 
 
@@ -244,3 +292,29 @@ def test_a_reinstall_of_pivot_itself_from_another_commit_changes_no_stage(
     installed_dists.assert_marks_nothing(project, installed_dists.STAGE)
     manifest = installed_dists.lock_manifest(project, installed_dists.STAGE)
     assert installed_dists.dist_keys(manifest) == [], f"the lock must hold no dist: key: {manifest}"
+
+
+def test_a_local_install_written_by_a_stage_under_the_root_keys_a_later_stage_of_the_run(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`p/vendor` writes `vendlib` (`_VENDOR_PIPELINE`) into `data/p/vendor.dat/site-packages`,
+    an entry of every pivot's `PYTHONPATH` that is missing when `pivot repro` starts, and `p/use`
+    imports it. The run reads that entry, missing, before `p/vendor` runs; its note of the
+    worker's write of `p/vendor`'s output reaches that read, so `p/use`'s lock holds
+    `dist:vendlib`, and `pivot status`, reading the disk in a new process, marks nothing."""
+    venv = installed_dists.make_venv(tmp_path / "venv")
+    project = installed_dists.make_project_in(tmp_path, venv, _VENDOR_PIPELINE)
+    site = project.root.resolve() / "data" / "p" / "vendor.dat" / "site-packages"
+    monkeypatch.setenv("PYTHONPATH", str(site), prepend=os.pathsep)
+    # CPython would write vendlib's bytecode into p/vendor's output, which p/use reads.
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+
+    statuses, shown = installed_dists.repro_statuses(project)
+    assert statuses == {"p/vendor": "ran", "p/use": "ran"}, f"both stages must run:\n{shown}"
+    assert (project.root / "data" / "p" / "use.txt").read_text() == "1", shown
+
+    installed_dists.assert_marks_nothing(project, "p/use")
+    manifest = installed_dists.lock_manifest(project, "p/use")
+    assert installed_dists.dist_keys(manifest) == ["dist:vendlib"], (
+        f"the lock must hold dist:vendlib alone: {manifest}"
+    )

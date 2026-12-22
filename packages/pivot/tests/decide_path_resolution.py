@@ -20,8 +20,8 @@ An expression is a view when it is:
 - a name that the function around it, or a function around that one, binds to a view: a parameter
   or a variable annotated with a view type (``view_classes``: a protocol a read goes through,
   ``state_dir.View`` or the shared import overlay's backend ``restored_load.Backend``, or a class
-  of the modules scanned that defines each method one of them declares, ``workspace.Foreseen``,
-  ``disk.Disk``, ``view_finder.ViewBackend``, ``restored_records.RecordsBackend``; under any
+  the guard names as implementing one (``VIEW_CLASSES``: ``workspace.Foreseen``, ``disk.Disk``,
+  ``view_finder.ViewBackend``, ``restored_records.RecordsBackend``); under any
   module prefix, also in a union with None), the first parameter of a method of a view type
   (``self`` in ``workspace.Foreseen``, ``restored_records.RecordsBackend``), or a variable
   assigned a view (each branch of a conditional a view or None);
@@ -69,8 +69,22 @@ VIEW_PROTOCOLS: tuple[tuple[str, str], ...] = (
 )
 """The protocols a read goes through, by module and name: the view (``state_dir.View``) and the
 shared import overlay's backend (``restored_load.Backend``), which the overlay reads through. A
-view type is one of them, or a class that defines each method one of them declares
-(``view_classes``)."""
+view type is one of them, or a class ``VIEW_CLASSES`` names (``view_classes``)."""
+
+VIEW_CLASSES = frozenset(
+    {
+        ("restored_records.py", "RecordsBackend"),
+        ("storage/disk.py", "Disk"),
+        ("storage/workspace.py", "Foreseen"),
+        ("view_finder.py", "ViewBackend"),
+    }
+)
+"""The classes that implement a protocol of ``VIEW_PROTOCOLS``, by module and name: the run's
+view (``disk.Disk``) and the prediction's (``workspace.Foreseen``) of ``state_dir.View``, and
+the backends of ``restored_load.Backend`` over a prediction's view
+(``view_finder.ViewBackend``) and over a child's records (``restored_records.RecordsBackend``).
+Named, not derived, so that a class that comes to define every method of a protocol is no view
+type, and no read through it passes; the guard holds this to ``implementing_classes``."""
 
 
 VIEW_MODULES = frozenset({"storage/disk.py", "storage/workspace.py"})
@@ -813,20 +827,27 @@ def _methods(node: ast.ClassDef) -> Iterator[str]:
             yield statement.name
 
 
-def view_classes(known: Mapping[Key, Definition]) -> frozenset[Key]:
-    """Each view type among the classes of ``known``: a protocol of ``VIEW_PROTOCOLS``, or a class
-    that defines each method one of them declares (``workspace.Foreseen`` and ``disk.Disk``
-    of ``state_dir.View``, ``view_finder.ViewBackend`` and ``restored_records.RecordsBackend`` of
-    ``restored_load.Backend``)."""
+def implementing_classes(known: Mapping[Key, Definition]) -> frozenset[Key]:
+    """Each class among ``known`` that defines each method a protocol of ``VIEW_PROTOCOLS``
+    declares, but the protocols themselves: the classes ``VIEW_CLASSES`` names, where no other
+    class defines them."""
     protocols = _protocol_methods()
     return frozenset(
         key
         for key, node in known.items()
         if isinstance(node, ast.ClassDef)
-        and (
-            key in VIEW_PROTOCOLS
-            or any(declared <= frozenset(_methods(node)) for declared in protocols)
-        )
+        and key not in VIEW_PROTOCOLS
+        and any(declared <= frozenset(_methods(node)) for declared in protocols)
+    )
+
+
+def view_classes(known: Mapping[Key, Definition]) -> frozenset[Key]:
+    """Each view type among the classes of ``known``: a protocol of ``VIEW_PROTOCOLS``, or a class
+    ``VIEW_CLASSES`` names."""
+    return frozenset(
+        key
+        for key, node in known.items()
+        if isinstance(node, ast.ClassDef) and (key in VIEW_PROTOCOLS or key in VIEW_CLASSES)
     )
 
 

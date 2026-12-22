@@ -11,16 +11,17 @@ every distribution's requirements read (its METADATA, PKG-INFO, or an `.egg-info
 each that depends on one. A reached module's owners come from those RECORDs, resolved, and a
 keyed owner's listed files are hashed, with those of each keyed distribution it depends on. A
 file that no RECORD lists beside a distribution with no RECORD has the directories it covers
-walked (`_unlisted`). `listed_by_editable` scans the path and reads the RECORDs of one site
-directory's editable installs alone.
+walked (`_unlisted`). The editable check of a linked file (`editable_record_lists`) scans the path
+and reads the RECORDs of one site directory's editable installs alone.
 
 Every read goes through the stage's workspace state, the disk or a prediction's stores, and its
 answer is kept (`installed_distribution_io.Stores`): for the process where it read nothing at or
-below the project root, until `reset` or a change of the worker path, of pivot's directories or
-of the root; on the disk until a write of the run reaches a path it read; in a prediction for
-the state of its view where one of its writes reaches it. The scan keeps a project's own
-metadata at the root (a setuptools `.egg-info`, which has no RECORD), which can connect a
-reached install to a keyed dependency and never refuses the project's own files
+below the project root; on the disk until a write of the run reaches a path it read; in a
+prediction for the state of its view where one of its writes reaches it. An answer that depends
+on the worker path or on pivot's directories (`installed_distribution_io.Lifetime.SCOPE`) goes
+with a change of either, and every answer with a change of the root or `reset`. The scan keeps a
+project's own metadata at the root (a setuptools `.egg-info`, which has no RECORD), which can
+connect a reached install to a keyed dependency and never refuses the project's own files
 (`_projects_own`).
 """
 
@@ -45,7 +46,7 @@ import xxhash
 from pivot import depth_bound, distribution_names, installed_distribution_io, project
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 
     from pivot import import_origin
     from pivot.storage import lock
@@ -69,15 +70,37 @@ INTERPRETER_PREFIXES = tuple(
 def in_site_packages(path: pathlib.PurePath) -> bool:
     """Whether the resolved path `path` lies in a site-packages directory: one of its names is in
     `_SITE_PACKAGE_PATHS`."""
-    return any(name in _SITE_PACKAGE_PATHS for name in path.parts)
+    return _names_site_packages(os.fspath(path))
 
 
 def in_library_location(path: pathlib.PurePath) -> bool:
     """Whether the resolved path `path` lies in a library location: in a site-packages directory
     (`in_site_packages`), or under one of `INTERPRETER_PREFIXES`."""
-    return in_site_packages(path) or any(
-        path.is_relative_to(prefix) for prefix in INTERPRETER_PREFIXES
+    return library_location(os.fspath(path))
+
+
+def library_location(path: str) -> bool:
+    """`in_library_location` of `path` given as text: the text of a `pathlib.PurePath`, or an
+    absolute path whose directory is normalised and whose last name is any, of which a `.` or an
+    empty one names that directory, as `pathlib` reads it (a file of a chain of links,
+    `installed_distribution_io.Reads.link_chain`). The text decides, with no path built, which
+    costs many times as much: a worker classifies each loaded module's file."""
+    return _names_site_packages(path) or any(
+        lies_in(path, os.fspath(prefix)) for prefix in INTERPRETER_PREFIXES
     )
+
+
+def lies_in(path: str, directory: str) -> bool:
+    """`pathlib.PurePosixPath(path).is_relative_to(directory)` of `path` as `library_location`
+    takes it and the normalised absolute path `directory`: `path` is `directory` or lies below
+    it. Only `/` is below `/`, as `pathlib` reads the anchor `//` of a path as its own."""
+    if directory == "/":
+        return path.startswith("/") and not path.startswith("//")
+    return path == directory or path.startswith(directory + "/")
+
+
+def _names_site_packages(path: str) -> bool:
+    return "-packages" in path and any(name in _SITE_PACKAGE_PATHS for name in path.split("/"))
 
 
 # The prefix of every key this module makes.
@@ -619,7 +642,7 @@ def install_key_values(
     )
     installed = _scan(reads=reads).installed
     digests = {
-        entry.dist_info: _own_digest(entry, pivot_dirs, keyed_index_distributions, reads=reads)
+        entry.dist_info: _own_digest(entry, keyed_index_distributions, reads=reads)
         for entry in installed
         if entry.name == name
     }
@@ -640,7 +663,6 @@ def install_key_values(
 
 def _own_digest(
     installed: Installed,
-    pivot_dirs: Collection[str],
     keyed_index_distributions: frozenset[str],
     *,
     reads: installed_distribution_io.Reads,
@@ -654,36 +676,23 @@ def _own_digest(
     if paths is None:
         return None
     files = list(_resolved(installed, paths, reads=reads))
-    if not frozenset(pivot_dirs).isdisjoint(_owned_directories(installed.site_dir, paths, files)):
+    if not reads.pivot_dirs.isdisjoint(_owned_directories(installed.site_dir, paths, files)):
         return None
     return _install_digest(installed, paths, reads=reads)
 
 
-def listed_by_editable(
-    file: str,
-    path: Sequence[str],
-    pivot_dirs: Collection[str],
-    *,
-    foresee: lock.ForeseenStores | None,
-) -> bool:
+def editable_record_lists(file: str, *, reads: installed_distribution_io.Reads) -> bool:
     """Whether the RECORD of an editable distribution (`InstallForm.EDITABLE`) in the site
     directory of `file`, an absolute path whose directory is resolved and whose last name is not,
-    lists it, with `path` as the worker's `sys.path` and `pivot_dirs` as pivot's own resolved
-    package directories. Its site directory is the deepest entry of the path that the scan listed
-    and that holds it (`_site_dir`); a RECORD lists it with a row whose path, normalised, is
-    `file`'s path relative to that directory. No RECORD path is resolved: in a venv uv links into
-    its cache, every listed file is a link. False for a file that no entry of the path holds, for
-    one that only the RECORD of a distribution of another form lists, and for one whose editable
-    distribution has no RECORD Pivot can read. Scans the path as `distribution_keys` does,
-    through `foresee`, and reads the RECORD of each editable distribution of the file's site
-    directory, and no other RECORD; it reads no requirement and builds no index of the
-    candidates, which a worker never needs."""
-    return editable_record_lists(file, reads=_reads_on(path, pivot_dirs, foresee))
-
-
-def editable_record_lists(file: str, *, reads: installed_distribution_io.Reads) -> bool:
-    """`listed_by_editable` of `file` through `reads`, which carry the worker path and pivot's
-    directories."""
+    lists it, on the worker path that `reads` carry. Its site directory is the deepest entry of
+    the path that the scan listed and that holds it (`_site_dir`); a RECORD lists it with a row
+    whose path, normalised, is `file`'s path relative to that directory. No RECORD path is
+    resolved: in a venv uv links into its cache, every listed file is a link. False for a file
+    that no entry of the path holds, for one that only the RECORD of a distribution of another
+    form lists, and for one whose editable distribution has no RECORD Pivot can read. Scans the
+    path as `distribution_keys` does, and reads the RECORD of each editable distribution of the
+    file's site directory, and no other RECORD; it reads no requirement and builds no index of
+    the candidates, which a worker never needs."""
     site_dir = _site_dir(file, reads=reads)
     if site_dir is None:
         return False
@@ -696,8 +705,16 @@ def editable_record_lists(file: str, *, reads: installed_distribution_io.Reads) 
 _STORES = installed_distribution_io.Stores()
 
 
+# The scope worked out from one `sys.path` (`sys_path_scope`): a copy of that `sys.path`, and the
+# scope; None after `reset`.
+_sys_path_scope: tuple[list[object], Scope] | None = None
+
+
 def reset() -> None:
-    """Forget what was read of the installed distributions, so the next stage reads them again."""
+    """Forget what was read of the installed distributions, and the scope kept for `sys.path`
+    (`sys_path_scope`), so the next stage reads them again."""
+    global _sys_path_scope
+    _sys_path_scope = None
     _STORES.forget()
 
 
@@ -712,9 +729,27 @@ class Scope(NamedTuple):
 def scope(path: Sequence[str], pivot_dirs: Collection[str]) -> Scope:
     """The scope of the worker path `path` and pivot's directories `pivot_dirs`: each relative
     entry of the path joined to the working directory a new worker inherits."""
-    given, dirs = tuple(path), tuple(pivot_dirs)
-    found = _absolute_scope(given, dirs)
-    return Scope(_absolute_path(given), frozenset(dirs)) if found is None else found
+    return Scope(_absolute_path(path), frozenset(pivot_dirs))
+
+
+def sys_path_scope(pivot_dirs: Callable[[], Collection[str]]) -> Scope | None:
+    """The scope of the worker path of this process's `sys.path` and pivot's directories
+    `pivot_dirs()`, worked out from one copy of `sys.path` and kept for it until `sys.path`
+    changes or `reset`: a worker classifies each loaded module's file, and `sys.path` seldom
+    changes between two. None where an entry is empty or relative, whose worker path depends on
+    the directory a worker starts in or the working directory (`loaded_source.worker_path`)."""
+    global _sys_path_scope
+    kept = _sys_path_scope
+    if kept is not None and kept[0] == sys.path:
+        return kept[1]
+    entries = list[object](sys.path)
+    # `loaded_source.worker_path` of these entries, none of which is empty: each `str` one.
+    path = tuple(entry for entry in entries if isinstance(entry, str))
+    if not all(os.path.isabs(entry) for entry in path):
+        return None
+    found = Scope(path, frozenset(pivot_dirs()))
+    _sys_path_scope = (entries, found)
+    return found
 
 
 def workspace_reads(
@@ -737,16 +772,6 @@ def _reads_on(
 ) -> installed_distribution_io.Reads:
     """`workspace_reads` in the scope of `path` and `pivot_dirs` (`scope`)."""
     return workspace_reads(scope(path, pivot_dirs), foresee=foresee)
-
-
-@functools.lru_cache(maxsize=8)
-def _absolute_scope(path: tuple[str, ...], pivot_dirs: tuple[str, ...]) -> Scope | None:
-    """`scope` of a path whose every entry is absolute, None for one with a relative entry,
-    whose scope depends on the working directory. Kept: nearly every call gives the worker path
-    from the same `sys.path`, and the checks are a cost on each classification of a file."""
-    if not all(os.path.isabs(entry) for entry in path):
-        return None
-    return Scope(path, frozenset(pivot_dirs))
 
 
 def _absolute_path(path: Sequence[str]) -> tuple[str, ...]:

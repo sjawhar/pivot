@@ -918,8 +918,8 @@ def _unseen_reason(why: str) -> str:
         + "recorder does not wrap), and cannot show that its file holds the code it runs, "
         + f"because {why}"
     )
-    if why == _CHANGED_AT_START:
-        # The edit is the cause, not where the module is imported: `why` says to run again.
+    if why in _RUN_AGAIN:
+        # The recent edit is the cause, not where the module is imported: `why` says to run again.
         return cause
     return (
         cause
@@ -1464,11 +1464,13 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
     through the same changes takes its answers: a prediction starts an interpreter for that first
     check and for each later one whose suspects no kept confirmation answers (a check through
     other changes, or one of a module the first check's stores placed where it was held), and a
-    run one for each check that follows a write of its own. A module nothing would find, or whose
-    finder raised, is left alone: the worker's import fails loudly. A module whose confirmation
-    ran a module through a loader whose reads Pivot cannot measure
-    (`restored_load.Overlay.unmodelled`) is placed by the prediction in this process, as where no
-    interpreter confirms, in the run and in every prediction alike. A module the session
+    run one for each check that follows a write of its own. A module nothing would find, or
+    whose package's import or finder raised in that interpreter, is left alone: the worker's
+    import fails loudly. A module whose confirmation ran a module through a loader whose reads
+    Pivot cannot measure (`restored_load.Overlay.unmodelled`), or whose package's import there
+    gave no answer (its process ended with no report, ran past its deadline, or had no time left
+    to run), is placed by the prediction in this process, as where no interpreter confirms, in
+    the run and in every prediction alike. A module the session
     imported itself resolved on the worker's `sys.path`; one replaced in `sys.modules` during the
     session is not the program's any more. The program's `__main__` is never compared: a worker
     gets its functions by value.
@@ -1522,11 +1524,13 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
     unmodelled = False
     for name, held in suspects.items():
         note: str | None = None
+        loader = False
         if failure is not None:
             worker = worker_origin(name)
         else:
             worker, _at_start = confirmed[name]
-            if worker is not None and worker[0] == "unmodelled":
+            if worker is not None and worker[0] in ("unmodelled", "unanswered"):
+                loader = worker[0] == "unmodelled"
                 note = worker[1]
                 worker = worker_origin(name)
             elif worker is not None and worker[0] == "unknown":
@@ -1538,7 +1542,7 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
             + f"would import {import_origin.describe(worker)}"
             + ("" if note is None else f" (Pivot could not confirm this: {note})")
         )
-        unmodelled = unmodelled or note is not None
+        unmodelled = unmodelled or loader
     if not problems:
         return
     checked = (
@@ -1704,7 +1708,8 @@ def find_worker_spec(
 
 
 # A new interpreter started as a loky worker starts (`python -m loky.backend.popen_loky_posix`,
-# with this process's environment and working directory): it imports what that module imports
+# in a worker's environment, `view_finder.worker_environment`, and this process's working
+# directory): it imports what that module imports
 # before `prepare()` gives it the worker's `sys.path`, then reports from `import_origin`. The
 # shared lookup, its record codec, path walk and archive reader are loaded by file before the
 # report's startup snapshot, so none imports pivot. The report goes to its own file descriptor in
@@ -1777,11 +1782,18 @@ def _confirm(
         return reports, None
     # A limit the interpreter met is named whether or not it exited cleanly: its per-name
     # handler reports the import the limit failed as an unknown origin.
+    environ = view_finder.worker_environment(os.environ)
     values, failure = view_finder.overlay_child(
         [sys.executable, "-c", _CONFIRM_PROGRAM, import_origin.__file__],
         changes,
-        [str(len(missing)), *missing, *import_origin.environment_fields(os.environ)],
+        [
+            str(len(missing)),
+            *missing,
+            *import_origin.deadline_fields(view_finder.CHILD_TIMEOUT_S),
+            *import_origin.environment_fields(environ),
+        ],
         path,
+        env=environ,
     )
     if values is None:
         return {}, failure
@@ -1789,7 +1801,6 @@ def _confirm(
         reported = cast("dict[str, tuple[import_origin.Origin | None, bool]]", values["origins"])
         observed = cast("tuple[tuple[str, str, object], ...]", values["observed"])
         conflicts = cast("tuple[tuple[str, str], ...]", values["conflicts"])
-        unanswered = cast("tuple[str, ...]", values["unanswered"])
     except KeyError as exc:
         return {}, f"unreadable report: {exc}"
     observed, changed = _disk_bytes(observed, foresee)
@@ -1803,10 +1814,17 @@ def _confirm(
     )
     for name in missing:
         origin = reported.get(name, (None, False))
-        if not conflicts and name not in unanswered:
+        if not conflicts and not _unanswered(origin[0]):
             _confirmed[keys[name]] = _Confirmation(origin, reads, writes)
         reports[name] = origin
     return reports, None
+
+
+def _unanswered(origin: import_origin.Origin | None) -> bool:
+    """Whether `origin` is a confirmation's where its interpreter's import of the module's
+    package gave no answer (`import_origin.report_worker_origins`): nothing it read vouches for
+    it, so it is not kept, and this process's lookup places the module."""
+    return origin is not None and origin[0] == "unanswered"
 
 
 def _disk_bytes(
@@ -2224,6 +2242,7 @@ def _declarations(
 class _ClaimKind(enum.Enum):
     RECORDER = enum.auto()
     PROVISIONAL = enum.auto()
+    REFUSED = enum.auto()
     FALLBACK = enum.auto()
     COMPILATION = enum.auto()
     VERIFICATION = enum.auto()
@@ -2240,6 +2259,8 @@ class _ClaimPolicy(NamedTuple):
 _CLAIM_POLICIES = {
     _ClaimKind.RECORDER: _ClaimPolicy(writes_bulk=True, claims=True),
     _ClaimKind.PROVISIONAL: _ClaimPolicy(resident_only=True, writes_bulk=True),
+    # Unlike a fallback, kept when an import session ends (`prune`): nothing records it again.
+    _ClaimKind.REFUSED: _ClaimPolicy(resident_only=True, writes_bulk=True),
     _ClaimKind.FALLBACK: _ClaimPolicy(
         resident_only=True, verifies=True, writes_bulk=True, marks_unseen=True
     ),
@@ -2937,12 +2958,11 @@ def _record_initial_source(
     )
 
 
-def record_refused_source(module: types.ModuleType, filename: str, why: str) -> bool:
+def _record_refused_source(module: types.ModuleType, filename: str, why: str) -> None:  # pyright: ignore[reportUnusedFunction] - the test suite's conftest declares its rewritten modules
     """Publish that `module`'s code cannot be trusted because its file `filename` cannot be shown
-    to hold it, and `why` (`_verified_file`'s reason), as `record_unseen_modules` records a
-    refused module: a stage that uses it is never reused, its check's warning names `why`, and
-    so does the record a worker is sent (`stage_records`)."""
-    return _claim(
+    to hold it, and `why` (`_verified_file`'s reason): a stage that uses it is never reused, its
+    check's warning names `why`, and so does the record a worker is sent (`stage_records`)."""
+    _claim(
         source_types.Loaded(
             filename,
             os.path.realpath(filename),
@@ -2952,7 +2972,7 @@ def record_refused_source(module: types.ModuleType, filename: str, why: str) -> 
             why,
         ),
         module,
-        kind=_ClaimKind.FALLBACK,
+        kind=_ClaimKind.REFUSED,
     )
 
 
@@ -2986,13 +3006,18 @@ _CHANGED_BEFORE_START = (
     + "this process started, too close to the start for pivot to tell whether the change came "
     + "before it or while it runs; run again once the file has stayed unchanged that long"
 )
-# The start `_process_start_ns` gives is up to one clock tick early, so a change time at or after
-# it is also that of an edit made just before the start.
+# How much earlier than the true start `_process_start_ns` can be: one clock tick on Linux, which
+# counts the start in ticks since boot; elsewhere psutil's microsecond.
+_START_TICK_NS = 1_000_000_000 // os.sysconf("SC_CLK_TCK") if sys.platform == "linux" else 1_000
+# A change time in the tick after the start Pivot reads is also that of an edit made just before
+# the true start.
 _CHANGED_AT_START = (
     "its file changed just before this process started or while it runs, and pivot cannot tell "
     + "which; run again once the file has stayed unchanged for "
     + f"{_CHANGE_TIME_SLACK_NS // 1_000_000_000} s"
 )
+_CHANGED_AFTER_START = "its file changed after this process started"
+_RUN_AGAIN = frozenset({_CHANGED_BEFORE_START, _CHANGED_AT_START})
 
 
 def _verified_file(
@@ -3014,7 +3039,9 @@ def _verified_file(
     except OSError as error:
         return None, None, f"its file cannot be read ({error.strerror})"
     changed = max(source.st_ctime_ns, link.st_ctime_ns)
-    if changed >= started or len(data) != source.st_size:
+    if changed >= started + _START_TICK_NS or len(data) != source.st_size:
+        return None, None, _CHANGED_AFTER_START
+    if changed >= started:
         return None, None, _CHANGED_AT_START
     if changed >= since:
         return None, None, _CHANGED_BEFORE_START
@@ -3078,7 +3105,12 @@ def _bytecode_reason(
             return None
         except OSError as error:
             return f"its bytecode directory cannot be read ({error.strerror})"
-        return "its bytecode directory changed after this process started" if removed else None
+        return (
+            "its bytecode directory changed less than "
+            + f"{_CHANGE_TIME_SLACK_NS // 1_000_000_000} s before this process started, or since"
+            if removed
+            else None
+        )
     except OSError as error:
         return f"its bytecode file cannot be read ({error.strerror})"
     accepted = _bytecode_accepted(bytecode, data, source)
@@ -3094,7 +3126,10 @@ def _bytecode_reason(
         except (EOFError, TypeError, ValueError):
             pass
     if changed:
-        return "its bytecode file changed after this process started"
+        return (
+            "its bytecode file changed less than "
+            + f"{_CHANGE_TIME_SLACK_NS // 1_000_000_000} s before this process started, or since"
+        )
     return "its cached bytecode is not the code of its file"
 
 

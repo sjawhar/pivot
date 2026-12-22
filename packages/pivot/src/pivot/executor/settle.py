@@ -1,3 +1,9 @@
+"""The settle of one stage: its decision, then the restores, removals and links that decision
+makes, taken by the run on the disk (`settle_stage`) and by a prediction through the walk's view
+and its model of the cache (`foresee_stage`). Both go through one `_Settle` and one `StepWrites`,
+so every step the run takes a prediction takes too, in the same order; the two halves stay in
+one module so that neither can change without the other."""
+
 from __future__ import annotations
 
 import abc
