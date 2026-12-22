@@ -663,3 +663,31 @@ def test_a_childs_lookup_in_an_untouched_archive_reads_no_directory_of_it(
     assert facts[("bytes", str(archive))] == data
     assert [call.args[1] for call in reads.call_args_list] == [str(archive)]
     assert tables.call_count == 0
+
+
+def test_a_held_lookup_then_a_hooked_one_read_an_untouched_archive_once(
+    tmp_path: pathlib.Path, mocker: "MockerFixture"
+) -> None:
+    """One lookup of a child asks zipimport's own finder held for `lib.zip`, which the run's
+    writes leave untouched; a later one, with no finder held, makes the finder a worker's path
+    hooks make, which reads the archive's directory. The archive is read once, its directory
+    once, and the later lookup finds the module."""
+    data = _helper_archive({"ra_twice.py": (b"VALUE = 1\n", zipfile.ZIP_STORED)})
+    archive = tmp_path / "lib.zip"
+    archive.write_bytes(data)
+    tables = mocker.spy(restored_archive, "table")
+    reads = mocker.spy(restored_records.RecordsBackend, "read_bytes")
+    overlay = restored_load.Overlay(
+        restored_records.RecordsBackend({}, path_walk),
+        path_walk,
+        restored_archive,
+        observe=lambda _op, _key, _answer: None,
+    )
+
+    held = overlay.entry_spec(str(archive), "ra_twice", zipimport.zipimporter(str(archive)))
+    hooked = overlay.entry_spec(str(archive), "ra_twice", None)
+
+    assert held is not None and hooked is not None
+    assert hooked.origin == str(archive / "ra_twice.py")
+    assert [call.args[1] for call in reads.call_args_list] == [str(archive)]
+    assert tables.call_count == 1

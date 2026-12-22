@@ -6,6 +6,7 @@ import ast
 import contextlib
 import contextvars
 import errno
+import functools
 import importlib.machinery
 import logging
 import os
@@ -38,9 +39,6 @@ if TYPE_CHECKING:
     Observer = Callable[[str, str, object], None]
 
 logger = logging.getLogger(__name__)
-
-# An archive's directory not read yet, beside the kept answer of its bytes (`ViewBackend.archive`).
-_UNREAD = object()
 
 
 class ViewBackend:
@@ -121,25 +119,26 @@ class ViewBackend:
     def archive(
         self,
         path: str,
-        table: Callable[[restored_archive.Read, int], restored_archive.Members | None] | None,
-    ) -> tuple[object, restored_archive.Read, int, restored_archive.Members | None]:
+        table: Callable[[restored_archive.Read, int], restored_archive.Members | None],
+    ) -> tuple[object, restored_archive.Read, int, Callable[[], restored_archive.Members | None]]:
         """The archive at `path`: the answer of its bytes fact, its reads, its size and its
-        directory as `table` reads it, None with no `table` (`restored_load.Backend`). Through a
-        prediction's view the answer (a digest) and the directory once read are kept while the
-        view stands as it is (`lock.kept_answers`), as zipimport keeps an archive's directory, so a
-        later lookup reads only the members it selects, through the view (`View.open_regular`):
-        the disk's file, or the object a restore leaves there."""
+        directory as `table` reads it, once first asked (`restored_load.Backend`). Through a
+        prediction's view the answer (a digest) and the directory are kept while the view stands
+        as it is (`lock.kept_answers`), as zipimport keeps an archive's directory, so a later
+        lookup reads only the members it selects, through the view (`View.open_regular`): the
+        disk's file, or the object a restore leaves there."""
         if self.foresee is None:
             data = self.read_bytes(path)
             read = restored_archive.reads_of(data)
-            return data, read, len(data), None if table is None else table(read, len(data))
+            return data, read, len(data), functools.cache(functools.partial(table, read, len(data)))
         restored = self._restored(path)
         kept = lock.kept_answers(self.foresee)
-        held = kept.get(("archive", path))
         if restored is None:
             read = self._reads(path)
+            held = kept.get(("archive", path))
             if not isinstance(held, tuple):
-                held = (*self._digest_and_size(path), _UNREAD)
+                held = kept[("archive", path)] = self._digest_and_size(path)
+            answer, size = cast("tuple[str, int]", held)
         else:
             record = restored.file()
             if record is None:
@@ -151,15 +150,15 @@ class ViewBackend:
                 if self._facts is not None:
                     self._facts.observe("unmodelled", "restored bytes", True)
                 raise
-            if not isinstance(held, tuple) or held[0] != record["hash"]:
-                held = (record["hash"], size, _UNREAD)
-        answer, size, members = cast("tuple[str, int, object]", held)
-        if members is _UNREAD and table is not None:
-            members = table(read, size)
-        kept[("archive", path)] = (answer, size, members)
-        if members is _UNREAD:
-            return answer, read, size, None
-        return answer, read, size, cast("restored_archive.Members | None", members)
+            answer = record["hash"]
+        key = ("archive directory", path, answer)
+
+        def directory() -> restored_archive.Members | None:
+            if key not in kept:
+                kept[key] = table(read, size)
+            return cast("restored_archive.Members | None", kept[key])
+
+        return answer, read, size, directory
 
     def _reads(self, path: str) -> restored_archive.Read:
         """The reads by offset and size of the file a read of `path` reaches through the view,
@@ -713,6 +712,14 @@ def asked(objects: ObjectBytes | None) -> Iterator[tuple[int, int] | None]:
 
 # How long a child Pivot starts to import through the run's earlier writes may run.
 CHILD_TIMEOUT_S = 120
+
+
+def worker_environment(environ: Mapping[str, str]) -> dict[str, str]:
+    """`environ` as Pivot's workers start in it: `PYTHONHASHSEED` set to `0` where unset, as the
+    executor sets it before it starts them (`executor.core._ensure_deterministic_environment`),
+    which a prediction makes none of; so a child that models a worker's imports hashes strings
+    as the worker does, in the run and every prediction alike."""
+    return {**environ, "PYTHONHASHSEED": environ.get("PYTHONHASHSEED", "0")}
 
 
 def overlay_child(

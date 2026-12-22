@@ -466,15 +466,15 @@ class Foreseen:
         return os.path.lexists(path) if found is None else True
 
     def lstat(self, path: str | os.PathLike[str]) -> os.stat_result:
-        if isinstance(path, pathlib.Path):
-            return self._timed(*self._lstat(path))
         text = os.fspath(path)
-        if not text or text.endswith(("/", "/.")):
-            # The kernel resolves a name written as a directory to its end, a final symlink
-            # included, so its lstat is the stat of that spelling
-            return self.stat(text)
+        if not isinstance(path, pathlib.Path):
+            if not text or text.endswith(("/", "/.")):
+                # The kernel resolves a name written as a directory to its end, a final symlink
+                # included, so its lstat is the stat of that spelling
+                return self.stat(text)
+            path = pathlib.Path(text)
         try:
-            return self._timed(*self._lstat(pathlib.Path(text)))
+            return self._timed(*self._lstat(path))
         except OSError as error:
             error.filename = text
             raise
@@ -482,11 +482,15 @@ class Foreseen:
     def readlink(self, path: pathlib.Path) -> str:
         if not self._entries and not self._restores:
             return os.readlink(path)
-        found, _ = self._lstat(path)
-        if not stat.S_ISLNK(found.st_mode):
-            raise state_dir_mod.os_error(errno.EINVAL, path)
-        parent = self._walk(path.parent, whole=False)
-        return self._restores.link_target(parent.path / path.name)
+        try:
+            found, _ = self._lstat(path)
+            if not stat.S_ISLNK(found.st_mode):
+                raise state_dir_mod.os_error(errno.EINVAL, path)
+            parent = self._walk(path.parent, whole=False)
+            return self._restores.link_target(parent.path / path.name)
+        except OSError as error:
+            error.filename = os.fspath(path)
+            raise
 
     def _lstat(self, path: pathlib.Path) -> tuple[os.stat_result, pathlib.Path | None]:
         """``lstat`` of ``path`` and the key of a time set on the entry only the record holds

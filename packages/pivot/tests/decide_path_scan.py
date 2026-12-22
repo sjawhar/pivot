@@ -58,14 +58,20 @@ weak reference ``fingerprint._ExpectedDefaults`` holds). A read is also:
   field's default, is counted where it is made (``status._WalkInputs(..., foresight=None)``);
 - a call of a function of the standard library that reads files by a name the guard's ``NAMES``
   cannot hold on any receiver (``MODULE_READS``: ``inspect.getsourcefile``,
-  ``importlib.metadata.distribution``), and any call of ``subprocess``, or of a function of ``os``
-  that starts a process (``os.posix_spawn``, ``os.fork``, ``os.execv``, ``os.spawnv``), whose
-  process reads the disk itself (``loaded_source._confirm``'s interpreter, a copy of it);
+  ``importlib.metadata.distribution``), and any call of ``subprocess``, or of another function
+  that starts a process (``os.posix_spawn``, ``os.fork``, ``os.execv``, ``pty.fork``,
+  ``multiprocessing.Process``, ``loky.get_reusable_executor``), whose process reads the disk
+  itself (``loaded_source._confirm``'s interpreter, a copy of it); the module named as written,
+  through a name a module or a function binds to it (``import os as o``, ``import subprocess as
+  sp``, the import system's own ``os`` that ``restored_records`` binds as ``_os``), or taken by
+  its name (``__import__('os')``, ``importlib.import_module('os')``, ``sys.modules['os']``);
 - a read taken by its name as text, called or held as a value: an item of a namespace's mapping
   (``vars(os)['lstat']``, ``os.__dict__['lstat']``), an attribute taken by its name
   (``getattr(os, 'lstat')``, ``os.__getattribute__('lstat')``, ``object.__getattribute__(os,
-  'lstat')``, ``operator.attrgetter('lstat')(os)``), and a caller of a method made of its name
-  (``operator.methodcaller('is_file')``), but one bound to a name, each call of which is the read
+  'lstat')``, ``operator.attrgetter('lstat')(os)``), a function of ``MODULE_READS`` so taken from
+  its module (``getattr(os, 'fork')``, ``vars(inspect)['getsource']``), and a caller of a method
+  made of its name (``operator.methodcaller('is_file')``, or one applied to such a module,
+  ``operator.methodcaller('fork')(os)``), but one bound to a name, each call of which is the read
   (below), or compared, which calls nothing;
 - a call of a name a function binds to a read taken by its name (``getattr(finder,
   "find_spec")``, by ``=`` or ``:=``), a read of that name, and of a path hook, a name a function
@@ -257,6 +263,10 @@ one replaced (``execv``). A program it starts reads the disk itself, as one ``su
 starts does."""
 
 MODULE_READS: Mapping[str, frozenset[str] | None] = {
+    "_posixsubprocess": frozenset({"fork_exec"}),
+    "asyncio": frozenset({"create_subprocess_exec", "create_subprocess_shell"}),
+    "concurrent.futures": frozenset({"ProcessPoolExecutor"}),
+    "concurrent.futures.process": frozenset({"ProcessPoolExecutor"}),
     "importlib.metadata": frozenset(
         {
             "distribution",
@@ -271,15 +281,24 @@ MODULE_READS: Mapping[str, frozenset[str] | None] = {
     ),
     "inspect": frozenset({"findsource", "getsource", "getsourcefile", "getsourcelines"}),
     "linecache": frozenset({"checkcache", "getline", "getlines", "updatecache"}),
+    "loky": frozenset({"ProcessPoolExecutor", "get_reusable_executor"}),
+    "loky.backend.fork_exec": frozenset({"fork_exec"}),
+    "loky.backend.resource_tracker": frozenset({"ensure_running"}),
+    "multiprocessing": frozenset({"Manager", "Pool", "Process"}),
+    "multiprocessing.forkserver": frozenset({"ensure_running"}),
+    "multiprocessing.resource_tracker": frozenset({"ensure_running"}),
     "os": _PROCESS_STARTS,
+    "pty": frozenset({"fork", "spawn"}),
     "subprocess": None,
     "tokenize": frozenset({"open"}),
 }
-"""Each module of the standard library, by the name a module imports it under, with its
-functions that read files under a name the guard's ``NAMES`` cannot hold on any receiver
-(``inspect.getsource``, where ``loaded_source.getsource`` reads a record), or start a process
-that reads the disk itself (``os``'s ``_PROCESS_STARTS``); None for every function
-(``subprocess``, each of whose processes reads the disk itself)."""
+"""Each module of the standard library, or of loky (the pool pivot's workers run on), by its own
+name (``_module_of`` follows a name bound to it), with its functions that read files under a
+name the guard's ``NAMES`` cannot hold on any receiver (``inspect.getsource``, where
+``loaded_source.getsource`` reads a record), or start a process that reads the disk itself
+(``os``'s ``_PROCESS_STARTS``, ``pty.fork``, ``multiprocessing.Process``,
+``loky.get_reusable_executor``, a helper process such as ``multiprocessing``'s resource tracker);
+None for every function (``subprocess``, each of whose processes reads the disk itself)."""
 
 
 def _defined(tree: ast.Module, name: str) -> ast.ClassDef | ast.FunctionDef:
@@ -584,11 +603,83 @@ def _is_pivot_function(
     )
 
 
-def _is_module_read(receiver: ast.expr | None, name: str) -> bool:
-    """Whether a call of ``name`` on ``receiver`` is a function of ``MODULE_READS``."""
-    return isinstance(receiver, ast.Name | ast.Attribute) and _is_module_function(
-        ast.unparse(receiver), name
-    )
+def _module_names(statements: Iterable[ast.AST]) -> dict[str, str]:
+    """The names ``statements`` (a module's top, or a function's own nodes) bind to a module
+    outside pivot under another name than its own, with that module: by an import (``import os
+    as o``, ``import subprocess as sp``, ``from concurrent import futures``), to the import
+    system's own ``os`` (an attribute ``_os``: ``restored_records._os``, as ``os_names``), or by
+    an assignment of a module of ``MODULE_READS`` so named (``runner = subprocess``)."""
+    nodes = tuple(statements)
+    found = dict[str, str]()
+    for node in nodes:
+        match node:
+            case ast.Import(names=aliases):
+                found.update(
+                    (alias.asname, alias.name)
+                    for alias in aliases
+                    if alias.asname is not None and alias.name.partition(".")[0] != "pivot"
+                )
+            case ast.ImportFrom(module=str(module), names=aliases, level=0) if (
+                module.partition(".")[0] != "pivot"
+            ):
+                found.update(
+                    (alias.asname or alias.name, f"{module}.{alias.name}") for alias in aliases
+                )
+            case ast.Assign(targets=targets, value=ast.Attribute(attr="_os")):
+                found.update(
+                    (target.id, "os") for target in targets if isinstance(target, ast.Name)
+                )
+            case _:
+                pass
+    for node in nodes:
+        if not (isinstance(node, ast.Assign) and isinstance(node.value, ast.Name | ast.Attribute)):
+            continue
+        module = _module_of(node.value, found)
+        if module is not None and module in MODULE_READS:
+            found.update(
+                (target.id, module) for target in node.targets if isinstance(target, ast.Name)
+            )
+    return found
+
+
+def _module_of(receiver: ast.expr, modules: Mapping[str, str]) -> str | None:
+    """The module outside pivot ``receiver`` names, where it names one: as written
+    (``subprocess``, ``importlib.metadata``) or through a name bound to it (``modules``:
+    ``_module_names``), the import system's own ``os`` (``sys.modules[...]._os``), or a module
+    taken by its name (``__import__('os')``, ``importlib.import_module('os')``,
+    ``sys.modules['os']``)."""
+    match receiver:
+        case ast.Attribute(attr="_os"):
+            return "os"
+        case ast.Name() | ast.Attribute():
+            head, dot, rest = ast.unparse(receiver).partition(".")
+            return modules.get(head, head) + dot + rest
+        case ast.Call(
+            func=ast.Name(id="__import__"), args=[ast.Constant(value=str(name))], keywords=[]
+        ):
+            return name.partition(".")[0]
+        case (
+            ast.Call(func=ast.Name(id="__import__"), args=[ast.Constant(value=str(name)), *_])
+            | ast.Call(
+                func=ast.Attribute(value=ast.Name(id="importlib"), attr="import_module")
+                | ast.Name(id="import_module"),
+                args=[ast.Constant(value=str(name)), *_],
+            )
+            | ast.Subscript(
+                value=ast.Attribute(value=ast.Name(id="sys"), attr="modules"),
+                slice=ast.Constant(value=str(name)),
+            )
+        ):
+            return name
+        case _:
+            return None
+
+
+def _is_module_read(receiver: ast.expr | None, name: str, modules: Mapping[str, str]) -> bool:
+    """Whether a call of ``name`` on ``receiver`` is a function of ``MODULE_READS``, of the
+    module ``receiver`` names (``_module_of``)."""
+    module = None if receiver is None else _module_of(receiver, modules)
+    return module is not None and _is_module_function(module, name)
 
 
 def _is_module_function(module: str, name: str) -> bool:
@@ -753,44 +844,67 @@ def _returned_nones(function: Function, nodes: Sequence[ast.AST]) -> dict[int, a
     return found
 
 
-def _taken_name(node: ast.expr) -> str | None:
-    """The name of the attribute ``node`` takes by its name as text, where it takes one: an item
-    of a namespace's mapping (``vars(os)['lstat']``, ``os.__dict__['lstat']``), or an attribute
-    taken by its name (``getattr(os, 'lstat')``, ``getattr(path, 'is_file')``,
+def _taken(node: ast.expr) -> tuple[ast.expr, str] | None:
+    """What ``node`` takes an attribute of by its name as text, and that name, where it takes
+    one: an item of a namespace's mapping (``vars(os)['lstat']``, ``os.__dict__['lstat']``), or
+    an attribute taken by its name (``getattr(os, 'lstat')``, ``getattr(path, 'is_file')``,
     ``os.__getattribute__('lstat')``, ``object.__getattribute__(os, 'lstat')``,
-    ``operator.attrgetter('lstat')(os)``, the last part of a dotted one:
+    ``operator.attrgetter('lstat')(os)``, a dotted name as given:
     ``operator.attrgetter('path.isfile')(os)``)."""
     match node:
         case ast.Subscript(
-            value=ast.Call(func=ast.Name(id="vars")) | ast.Attribute(attr="__dict__"),
+            value=ast.Call(func=ast.Name(id="vars"), args=[held])
+            | ast.Attribute(value=held, attr="__dict__"),
             slice=ast.Constant(value=str(name)),
             ctx=ast.Load(),
         ):
-            return name
-        case ast.Call(func=ast.Name(id="getattr"), args=[_, ast.Constant(value=str(name)), *_]):
-            return name
-        case ast.Call(
-            func=ast.Attribute(attr="__getattribute__"),
-            args=[ast.Constant(value=str(name))] | [_, ast.Constant(value=str(name))],
+            return held, name
+        case (
+            ast.Call(func=ast.Name(id="getattr"), args=[held, ast.Constant(value=str(name)), *_])
+            | ast.Call(
+                func=ast.Attribute(value=held, attr="__getattribute__"),
+                args=[ast.Constant(value=str(name))],
+            )
+            | ast.Call(
+                func=ast.Attribute(attr="__getattribute__"),
+                args=[held, ast.Constant(value=str(name))],
+            )
+            | ast.Call(
+                func=ast.Call(
+                    func=ast.Attribute(value=ast.Name(id="operator"), attr="attrgetter")
+                    | ast.Name(id="attrgetter"),
+                    args=[ast.Constant(value=str(name))],
+                ),
+                args=[held],
+            )
         ):
-            return name
-        case ast.Call(
-            func=ast.Call(
-                func=ast.Attribute(value=ast.Name(id="operator"), attr="attrgetter")
-                | ast.Name(id="attrgetter"),
-                args=[ast.Constant(value=str(dotted))],
-            ),
-            args=[_],
-        ):
-            return dotted.rpartition(".")[2]
+            return held, name
         case _:
             return None
 
 
-def _read_by_text(node: ast.Call, names: frozenset[str]) -> bool:
-    """Whether ``node`` calls a read of ``names`` taken by its name as text (``_taken_name``:
-    ``getattr(os, 'lstat')(path)``, ``vars(os)['lstat'](path)``), or makes a caller of a method
-    of its name (``operator.methodcaller('is_file')``, whose call on a path is that read)."""
+def _takes_read(node: ast.expr, names: frozenset[str], modules: Mapping[str, str] | None) -> bool:
+    """Whether ``node`` takes by its name as text (``_taken``) a read or write of ``names``, on
+    any receiver, or, where ``modules`` gives the names bound to modules (``_module_names``), a
+    function of ``MODULE_READS`` of the module it takes it from (``getattr(os, 'fork')``,
+    ``getattr(inspect, 'getsource')``, ``getattr(__import__('subprocess'), 'run')``)."""
+    taken = _taken(node)
+    if taken is None:
+        return False
+    held, dotted = taken
+    prefix, dot, name = dotted.rpartition(".")
+    if name in names:
+        return True
+    module = None if modules is None else _module_of(held, modules)
+    return module is not None and _is_module_function(module + dot + prefix, name)
+
+
+def _read_by_text(node: ast.Call, names: frozenset[str], modules: Mapping[str, str]) -> bool:
+    """Whether ``node`` calls a read taken by its name as text (``_takes_read``:
+    ``getattr(os, 'lstat')(path)``, ``vars(os)['fork']()``), or makes a caller of a method of
+    its name (``operator.methodcaller('is_file')``, whose call on a path is that read), or
+    applies one to a module of whose functions ``MODULE_READS`` holds it
+    (``operator.methodcaller('fork')(os)``)."""
     match node:
         case ast.Call(
             func=ast.Attribute(value=ast.Name(id="operator"), attr="methodcaller")
@@ -798,33 +912,44 @@ def _read_by_text(node: ast.Call, names: frozenset[str]) -> bool:
             args=[ast.Constant(value=str(name)), *_],
         ):
             return name in names
+        case ast.Call(
+            func=ast.Call(
+                func=ast.Attribute(value=ast.Name(id="operator"), attr="methodcaller")
+                | ast.Name(id="methodcaller"),
+                args=[ast.Constant(value=str(name)), *_],
+            ),
+            args=[held],
+        ):
+            return _is_module_read(held, name, modules)
         case _:
-            return _taken_name(node.func) in names
+            return _takes_read(node.func, names, modules)
 
 
-def _names_a_read(node: ast.expr, names: frozenset[str]) -> bool:
+def _names_a_read(node: ast.expr, names: frozenset[str], modules: Mapping[str, str]) -> bool:
     """Whether ``node`` names a read without calling it (``os.path.realpath``,
     ``PathFinder.find_spec``, ``inspect.getsourcefile``)."""
     match node:
         case ast.Name(id=name):
             return name in names
         case ast.Attribute(value=receiver, attr=name):
-            return name in names or _is_module_read(receiver, name)
+            return name in names or _is_module_read(receiver, name, modules)
         case _:
             return False
 
 
-def _read_aliases(nodes: Iterable[ast.AST], names: frozenset[str]) -> frozenset[str]:
+def _read_aliases(
+    nodes: Iterable[ast.AST], names: frozenset[str], modules: Mapping[str, str] | None
+) -> frozenset[str]:
     """The names ``nodes`` (a function's own nodes, or a module's top) bind, by ``=`` or ``:=``,
-    to a read or write of ``names`` taken by its name as text (``_taken_name``: ``find =
+    to a read or write taken by its name as text (``_takes_read``, with ``modules``: ``find =
     getattr(finder, "find_spec", None)``), each call of which is that read or write."""
     found = set[str]()
     for node in nodes:
         match node:
-            case ast.Assign(targets=targets, value=value) if _taken_name(value) in names:
+            case ast.Assign(targets=targets, value=value) if _takes_read(value, names, modules):
                 found.update(target.id for target in targets if isinstance(target, ast.Name))
-            case ast.NamedExpr(target=ast.Name(id=target), value=value) if (
-                _taken_name(value) in names
+            case ast.NamedExpr(target=ast.Name(id=target), value=value) if _takes_read(
+                value, names, modules
             ):
                 found.add(target)
             case _:
@@ -833,24 +958,24 @@ def _read_aliases(nodes: Iterable[ast.AST], names: frozenset[str]) -> frozenset[
 
 
 def _named_aliases(
-    statements: Iterable[ast.AST], names: frozenset[str]
+    statements: Iterable[ast.AST], names: frozenset[str], modules: Mapping[str, str]
 ) -> dict[str, ast.Attribute | None]:
     """The names ``statements`` (a function's own nodes, or a module's top) bind to a read held
     as a value, each call of which is that read, with the attribute each is bound to: by ``=`` or
-    ``:=`` to an attribute that names one (``stat_of = os.lstat``), or, with None, by an import
-    from a module outside pivot, under its own name or another (``from os import lstat as
-    stat_of``)."""
+    ``:=`` to an attribute that names one (``stat_of = os.lstat``, ``start = o.fork`` where
+    ``modules`` binds ``o`` to ``os``), or, with None, by an import from a module outside pivot,
+    under its own name or another (``from os import lstat as stat_of``)."""
     found = dict[str, ast.Attribute | None]()
     for node in statements:
         match node:
             case ast.Assign(targets=targets, value=ast.Attribute() as value) if _names_a_read(
-                value, names
+                value, names, modules
             ):
                 found.update(
                     (target.id, value) for target in targets if isinstance(target, ast.Name)
                 )
             case ast.NamedExpr(target=ast.Name(id=target), value=ast.Attribute() as value) if (
-                _names_a_read(value, names)
+                _names_a_read(value, names, modules)
             ):
                 found[target] = value
             case ast.ImportFrom(module=str(module), names=aliases, level=0) if (
@@ -1145,6 +1270,9 @@ class _ReadScan:
     returned: dict[int, ast.Return]
     """The places a function whose return annotation is a foresight returns None from
     (``_returned_nones``), by node identity, with the ``return`` around each."""
+    modules: dict[str, dict[str, str]]
+    """The names each function, with those around it, or its module at its top (under ``""``),
+    binds to a module outside pivot under another name (``_module_names``), by qualified name."""
 
     def __init__(self, context: ReadContext, reads: Reads, tree: ast.Module) -> None:
         self.context = context
@@ -1162,6 +1290,7 @@ class _ReadScan:
         }
         self.given = set()
         self.returned = {}
+        self.modules = {}
 
     def enter(self, function: Function, qualname: str, scope: Scope) -> Scope:
         """The scope of ``function``'s body: the run's where the scope around is, or where no
@@ -1185,9 +1314,11 @@ class _ReadScan:
             parameter.arg for parameter in decide_path_resolution.parameters(function)
         )
         bound = _bound_names(nodes)
+        outer = self.module_names(scope)
+        self.modules[qualname] = {**outer, **_module_names(nodes)}
         self.named[qualname] = (
             self.raw_aliases(nodes, inner)
-            | _read_aliases(nodes, self.context.names)
+            | _read_aliases(nodes, self.context.names, self.modules[qualname])
             | (self.named.get("", frozenset()) - taken - bound.keys())
         )
         self.aliases[qualname] = _path_hooks(nodes) | self.named[qualname]
@@ -1195,7 +1326,7 @@ class _ReadScan:
         named = [
             decide_path_resolution.Call(default.lineno, ast.unparse(default))
             for default in decide_path_resolution.defaults(function)
-            if _names_a_read(default, self.context.names)
+            if _names_a_read(default, self.context.names, outer)
         ] + [
             decide_path_resolution.Call(default.lineno, f"{name}=None", disk=True)
             for name, default in foresight_defaults(function)
@@ -1226,12 +1357,18 @@ class _ReadScan:
             },
         )
 
+    def module_names(self, scope: Scope) -> dict[str, str]:
+        """The names bound to a module outside pivot under another name where ``scope`` is: its
+        function's (``modules``), else its module's top's, a class body's included."""
+        return self.modules.get(scope.qualname, self.modules[""])
+
     def raw_aliases(self, statements: Iterable[ast.AST], scope: Scope) -> frozenset[str]:
         """The names ``statements``, in ``scope``, bind to a read held as a value that is no
         view's and no code of pivot's (``_named_aliases``, ``_raw_attribute``)."""
+        found = _named_aliases(statements, self.context.names, self.module_names(scope))
         return frozenset(
             name
-            for name, value in _named_aliases(statements, self.context.names).items()
+            for name, value in found.items()
             if value is None or self._raw_attribute(value, scope)
         )
 
@@ -1271,13 +1408,17 @@ class _ReadScan:
                     node.lineno, ast.unparse(node), disk=True, written=self._stands_in(node)
                 )
             )
-        if isinstance(node, ast.Call) and not scope.run and _read_by_text(node, context.names):
+        if (
+            isinstance(node, ast.Call)
+            and not scope.run
+            and _read_by_text(node, context.names, self.module_names(scope))
+        ):
             self.reads.raw.setdefault(scope.qualname or "<module>", []).append(
                 decide_path_resolution.Call(
                     node.lineno, ast.unparse(node.func), written=ast.unparse(node)
                 )
             )
-        if isinstance(node, ast.expr) and not scope.run and self._taken_as_value(node):
+        if isinstance(node, ast.expr) and not scope.run and self._taken_as_value(node, scope):
             self.reads.raw.setdefault(scope.qualname or "<module>", []).append(
                 decide_path_resolution.Call(node.lineno, ast.unparse(node))
             )
@@ -1377,12 +1518,12 @@ class _ReadScan:
             node.id not in scope.parameters
         )
 
-    def _taken_as_value(self, node: ast.expr) -> bool:
-        """Whether ``node`` takes a read by its name as text (``_taken_name``) and holds it as a
+    def _taken_as_value(self, node: ast.expr, scope: Scope) -> bool:
+        """Whether ``node`` takes a read by its name as text (``_takes_read``) and holds it as a
         value (``map(getattr(os, 'lstat'), paths)``): neither the callee of a call, which
         ``_read_by_text`` holds, nor bound to a name, each call of which is the read
         (``_read_aliases``), nor an operand of a comparison, which calls nothing."""
-        if _taken_name(node) not in self.context.names:
+        if not _takes_read(node, self.context.names, self.module_names(scope)):
             return False
         match self.parents.get(id(node)):
             case ast.Call(func=func) if func is node:
@@ -1402,8 +1543,10 @@ class _ReadScan:
         ``MODULE_READS``, whose name begins in lower case, as a function's does, where a class or
         a constant's does not (``subprocess.PIPE``)."""
         receiver, name = node.value, node.attr
+        modules = self.module_names(scope)
         if name in _KEYWORD_ONLY_READS or not (
-            name in self.context.names or (_is_module_read(receiver, name) and name[:1].islower())
+            name in self.context.names
+            or (_is_module_read(receiver, name, modules) and name[:1].islower())
         ):
             return False
         if isinstance(receiver, ast.Name) and receiver.id in _SYNTAX_MODULES:
@@ -1576,7 +1719,7 @@ class _ReadScan:
             )
         ):
             return decide_path_resolution.Call(line, written, disk=True)
-        if aliased or _is_module_read(receiver, name):
+        if aliased or _is_module_read(receiver, name, self.module_names(scope)):
             return decide_path_resolution.Call(line, written)
         if (
             name in context.names
@@ -1614,8 +1757,9 @@ def module_reads(context: ReadContext, tree: ast.Module) -> Reads:
     )
     scan = _ReadScan(context, reads, tree)
     top = _top_statements(tree)
+    scan.modules[""] = _module_names(top)
     scan.aliases[""] = scan.named[""] = scan.raw_aliases(top, scope) | _read_aliases(
-        top, context.names
+        top, context.names, scan.modules[""]
     )
     decide_path_resolution.walk_block(tree.body, scope, scan)
     return reads
@@ -1928,8 +2072,8 @@ class _WriteScan:
     writes: Writes
     resolution: Resolution
     aliases: dict[str, frozenset[str]]
-    """The names each function binds to a write by ``getattr`` (``_read_aliases``), by
-    qualified name."""
+    """The names each function binds to a write taken by its name (``_read_aliases``:
+    ``getattr(os, 'unlink')``), by qualified name."""
     files: dict[str, frozenset[str]]
     """The names each function binds to a file it opens (``_opened_files``) or to ``os``
     (``os_names``), by qualified name."""
@@ -1946,7 +2090,7 @@ class _WriteScan:
         foreseen write point only in its own function's switch."""
         self.writes.functions[qualname] = function
         nodes = tuple(decide_path_resolution.own_nodes(function))
-        self.aliases[qualname] = _read_aliases(nodes, self.context.names)
+        self.aliases[qualname] = _read_aliases(nodes, self.context.names, None)
         self.files[qualname] = _opened_files(nodes) | os_names(nodes)
         return decide_path_resolution.function_scope(
             function, qualname, scope, self.resolution, disk=True, run=False, nodes=nodes

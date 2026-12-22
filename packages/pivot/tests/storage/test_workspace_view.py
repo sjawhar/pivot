@@ -1265,6 +1265,80 @@ def test_a_strict_listing_through_a_restored_directory_names_the_entry_as_spelle
     )
 
 
+def _helper_entry_under_a_removed_directory(
+    root: pathlib.Path, view: workspace.Foreseen, below: str
+) -> tuple[pathlib.Path, Callable[[], None]]:
+    """root/gone holds ``below``; the run removes gone. Returns root/gone/``below`` and the
+    run's write."""
+    (root / "gone" / below).parent.mkdir(parents=True, exist_ok=True)
+    (root / "gone" / below).write_text("x")
+    view.remove([root / "gone"])
+    return root / "gone" / below, functools.partial(removal.clear_path, root / "gone")
+
+
+def _helper_entry_under_a_restored_file(
+    root: pathlib.Path, view: workspace.Foreseen, below: str
+) -> tuple[pathlib.Path, Callable[[], None]]:
+    """root/f is a directory holding ``below``; the run restores the file f in its place.
+    Returns root/f/``below`` and the run's write."""
+    (root / "f" / below).parent.mkdir(parents=True, exist_ok=True)
+    (root / "f" / below).write_text("x")
+    view.restore(root / "f", _helper_file_restored(root.parent / "source", "x"))
+
+    def write() -> None:
+        removal.clear_path(root / "f")
+        (root / "f").write_text("x")
+
+    return root / "f" / below, write
+
+
+def _helper_entry_past_a_restored_directory(
+    root: pathlib.Path, view: workspace.Foreseen, below: str
+) -> tuple[pathlib.Path, Callable[[], None]]:
+    """The run restores the directory root/r; root holds nothing at ``below``. Returns
+    root/r/../``below`` and the run's write."""
+    view.restore(root / "r", _DIRECTORY)
+    return root / "r" / ".." / below, functools.partial(
+        _helper_restore_on_disk, root / "r", _DIRECTORY
+    )
+
+
+@pytest.mark.parametrize("read", ["lstat", "readlink"])
+@pytest.mark.parametrize("below", ["x", "y/x"], ids=["in-it", "two-below"])
+@pytest.mark.parametrize(
+    "layout",
+    [
+        pytest.param(_helper_entry_under_a_removed_directory, id="under-a-removed-directory"),
+        pytest.param(_helper_entry_under_a_restored_file, id="under-a-restored-file"),
+        pytest.param(_helper_entry_past_a_restored_directory, id="past-a-restored-directory"),
+    ],
+)
+def test_an_entry_read_through_a_record_names_the_path_it_was_given(
+    tmp_path: pathlib.Path,
+    read: str,
+    below: str,
+    layout: Callable[
+        [pathlib.Path, workspace.Foreseen, str], tuple[pathlib.Path, Callable[[], None]]
+    ],
+) -> None:
+    """A path object whose directory the record resolves, to or below a removed directory or a
+    file a restore writes, or past a directory a restore writes by ``..``: its ``lstat`` and
+    ``readlink`` through the view fail as the run's do once the writes ran, naming the path as
+    given, not a directory on its way or the entry its directory resolves to."""
+    root = tmp_path / "root"
+    root.mkdir()
+    view = workspace.Foreseen.empty()
+    path, write = layout(root, view, below)
+
+    predicted = _helper_open_answer(lambda: getattr(view, read)(path))
+    write()
+
+    ran = _helper_open_answer(lambda: getattr(os, read)(path))
+    assert isinstance(ran, tuple), ran
+    assert ran[2] == os.fspath(path)
+    assert predicted == ran
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root searches a directory whatever its mode")
 @pytest.mark.parametrize(
     ("strict", "plain", "kind", "other"),

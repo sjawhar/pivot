@@ -255,17 +255,18 @@ def _child_environments(
     children: Mapping[str, ChildModules],
 ) -> tuple[dict[ChildEnvironment, dict[str, str]], str | None]:
     """The environment each launcher of `children` gives its child, read once for each source:
-    `os.environ` for `PYTHON`, the C environment for `NATIVE` (`_native_environment`); or no
-    environment and why the read of the C environment failed."""
+    `os.environ` for `PYTHON`, the C environment for `NATIVE` (`_native_environment`), each as a
+    worker of the run starts in it (`view_finder.worker_environment`); or no environment and why
+    the read of the C environment failed."""
     sources = {child.environment for child in children.values()}
     environments = dict[ChildEnvironment, dict[str, str]]()
     if ChildEnvironment.PYTHON in sources:
-        environments[ChildEnvironment.PYTHON] = dict(os.environ)
+        environments[ChildEnvironment.PYTHON] = view_finder.worker_environment(os.environ)
     if ChildEnvironment.NATIVE in sources:
         native, failure = _native_environment()
         if native is None:
             return {}, failure
-        environments[ChildEnvironment.NATIVE] = native
+        environments[ChildEnvironment.NATIVE] = view_finder.worker_environment(native)
     return environments, None
 
 

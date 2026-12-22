@@ -70,14 +70,18 @@ def fields(records: "Mapping[str, str]", ask: "tuple[int, int] | None") -> list[
     section = [str(len(records))]
     for path in sorted(records):
         section.extend((path, records[path]))
-    section.append("" if ask is None else f"{ask[0]},{ask[1]}")
+    section.append(_ask_field(ask))
     return section
 
 
-def unasked(section: list[str]) -> list[str]:
-    """The section `fields` gives, with no descriptors to ask the parent for an object's bytes
-    on: its last field."""
-    return [*section[:-1], ""]
+def asking(section: list[str], ask: "tuple[int, int] | None") -> list[str]:
+    """The section `fields` gives, with `ask` as the descriptors to ask the parent for an
+    object's bytes on (none where None): its last field."""
+    return [*section[:-1], _ask_field(ask)]
+
+
+def _ask_field(ask: "tuple[int, int] | None") -> str:
+    return "" if ask is None else f"{ask[0]},{ask[1]}"
 
 
 def serve(asked: int, answer: int, bytes_of: "Callable[[str], bytes | None]") -> None:
@@ -324,24 +328,54 @@ class RecordsBackend:
     def archive(
         self,
         path: str,
-        table: "Callable[[restored_archive.Read, int], restored_archive.Members | None] | None",
-    ) -> "tuple[object, restored_archive.Read, int, restored_archive.Members | None]":
+        table: "Callable[[restored_archive.Read, int], restored_archive.Members | None]",
+    ) -> "tuple[object, restored_archive.Read, int, Callable[[], restored_archive.Members | None]]":
         """The archive at `path` read whole (`read_bytes`): its bytes, the answer of its bytes
-        fact, are the ones its reads take, and `table` reads its directory from them (None,
-        unread, with no `table`)."""
+        fact, are the ones its reads take, and `table` reads its directory from them once it is
+        first asked."""
         data = self.read_bytes(path)
 
         def read(offset: int, size: int) -> bytes:
             return data[offset : offset + size]
 
-        return data, read, len(data), None if table is None else table(read, len(data))
+        parsed: list[restored_archive.Members | None] = []
 
-    def stop_asking(self) -> None:
-        """Ask the parent for no object's bytes again, so a read of one fails as where there is
-        no parent to ask: a killed process that shared these descriptors can have left an ask
-        unanswered or an answer unread, which a later ask would take as its own."""
-        self._asks = None
-        self._answers = None
+        def directory() -> "restored_archive.Members | None":
+            if not parsed:
+                parsed.append(table(read, len(data)))
+            return parsed[0]
+
+        return data, read, len(data), directory
+
+    @property
+    def asks(self) -> bool:
+        """Whether this child has a parent to ask for an object's bytes (`serve`)."""
+        return self._asks is not None
+
+    def ask_through(self, ask: "tuple[int, int]") -> None:
+        """Ask on the descriptors `ask` from now on, those of the process that started this one,
+        which passes each ask on (`relay`); close the ones this child asked on before."""
+        if self._asks is not None:
+            _os.close(self._asks)
+        if self._answers is not None:
+            _os.close(self._answers.fd)
+        self._asks, self._answers = ask[0], _Reader(ask[1])
+
+    def relay(self, line: bytes) -> bytes:
+        """The parent's answer to `line`, an ask a process this one started makes
+        (`ask_through`), as `serve` writes it, each read whole, so these descriptors stay in step
+        whatever becomes of that process; a failed answer where the parent gives none."""
+        if self._asks is None or self._answers is None:
+            return b"-\n"
+        try:
+            with self._asking:
+                _write(self._asks, line + b"\n")
+                size = self._answers.line()
+                if size is None or size == b"-":
+                    return b"-\n"
+                return size + b"\n" + self._answers.exactly(int(size))
+        except OSError:
+            return b"-\n"
 
     def _asked(self, digest: str, path: str) -> bytes:
         """The bytes of object `digest`, of the restored file at `path`, the parent answers this

@@ -2,6 +2,7 @@ import contextlib
 import logging
 import os
 import pathlib
+import threading
 import typing
 from collections.abc import Iterator
 
@@ -21,6 +22,10 @@ class _NoProject(typing.NamedTuple):
 # (`project_root_if_any`: a library caller with no project would look again on every read of the
 # installed distributions); None before any lookup. One state, so resetting the root resets both.
 _project_root_cache: pathlib.Path | _NoProject | None = None
+
+# Held to bind a root (`bound_root`) and to keep a lookup's finding of no project, which must not
+# replace a root another thread bound while that lookup walked up.
+_root_lock = threading.Lock()
 
 
 def find_project_root() -> pathlib.Path:
@@ -80,7 +85,9 @@ def project_root_if_any() -> pathlib.Path | None:
         return get_project_root()
     except exceptions.ProjectNotInitializedError:
         if cwd is not None:
-            _project_root_cache = _NoProject(cwd)
+            with _root_lock:
+                if _project_root_cache is found:
+                    _project_root_cache = _NoProject(cwd)
         return None
 
 
@@ -95,12 +102,14 @@ def bound_root(root: pathlib.Path) -> Iterator[None]:
     resolved = root.resolve()
     if not (resolved / ".pivot").is_dir():
         raise exceptions.ProjectNotInitializedError(f"No .pivot directory in '{resolved}'")
-    previous = _project_root_cache
-    _project_root_cache = resolved
+    with _root_lock:
+        previous = _project_root_cache
+        _project_root_cache = resolved
     try:
         yield
     finally:
-        _project_root_cache = previous
+        with _root_lock:
+            _project_root_cache = previous
 
 
 def resolve_path(path: str | pathlib.Path) -> pathlib.Path:
