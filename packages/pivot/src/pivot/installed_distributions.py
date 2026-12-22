@@ -678,7 +678,12 @@ def listed_by_editable(
     through `foresee`, and reads the RECORD of each editable distribution of the file's site
     directory, and no other RECORD; it reads no requirement and builds no index of the
     candidates, which a worker never needs."""
-    reads = _reads_on(path, pivot_dirs, foresee)
+    return editable_record_lists(file, reads=_reads_on(path, pivot_dirs, foresee))
+
+
+def editable_record_lists(file: str, *, reads: installed_distribution_io.Reads) -> bool:
+    """`listed_by_editable` of `file` through `reads`, which carry the worker path and pivot's
+    directories."""
     site_dir = _site_dir(file, reads=reads)
     if site_dir is None:
         return False
@@ -696,51 +701,52 @@ def reset() -> None:
     _STORES.forget()
 
 
+class Scope(NamedTuple):
+    """The worker path, made absolute, and pivot's own resolved package directories as a set:
+    what the answers of this module depend on beside the reads (`scope`)."""
+
+    path: tuple[str, ...]
+    pivot_dirs: frozenset[str]
+
+
+def scope(path: Sequence[str], pivot_dirs: Collection[str]) -> Scope:
+    """The scope of the worker path `path` and pivot's directories `pivot_dirs`: each relative
+    entry of the path joined to the working directory a new worker inherits."""
+    given, dirs = tuple(path), tuple(pivot_dirs)
+    found = _absolute_scope(given, dirs)
+    return Scope(_absolute_path(given), frozenset(dirs)) if found is None else found
+
+
 def workspace_reads(
-    path: Sequence[str], pivot_dirs: Collection[str], *, foresee: lock.ForeseenStores | None
+    found: Scope, *, foresee: lock.ForeseenStores | None
 ) -> installed_distribution_io.Reads:
-    """The reads of the workspace state `foresee` (None: the disk) for the worker path `path`
-    and pivot's own resolved package directories `pivot_dirs`, whose answers every function of
-    this module keeps (`installed_distribution_io.Stores`)."""
-    return _reads_on(path, pivot_dirs, foresee)
+    """The reads of the workspace state `foresee` (None: the disk) in the scope `found`, whose
+    answers every function of this module keeps (`installed_distribution_io.Stores`)."""
+    return _STORES.reads(found.path, found.pivot_dirs, project.project_root_if_any(), foresee)
 
 
-def kept_outside(
-    key: tuple[object, ...], path: Sequence[str], pivot_dirs: Collection[str]
-) -> tuple[bool, object]:
-    """Whether the answer for `key` on the worker path `path` with pivot's own resolved package
-    directories `pivot_dirs`, which read nothing at or below the project root, is kept, and that
-    answer, with no reads built (`installed_distribution_io.Stores.kept_outside`)."""
-    return _STORES.kept_outside(*_scope(path, pivot_dirs), project.project_root_if_any(), key)
+def kept_outside(key: tuple[object, ...], found: Scope) -> tuple[bool, object]:
+    """Whether the answer for `key` in the scope `found`, which read nothing at or below the
+    project root, is kept, and that answer, with no reads built
+    (`installed_distribution_io.Stores.kept_outside`)."""
+    return _STORES.kept_outside(found.path, found.pivot_dirs, project.project_root_if_any(), key)
 
 
 def _reads_on(
     path: Sequence[str], pivot_dirs: Collection[str], foresee: lock.ForeseenStores | None
 ) -> installed_distribution_io.Reads:
-    """`workspace_reads`, with the path made absolute and pivot's directories as a set, which its
-    answers depend on (`_scope`), as the reads carry them."""
-    return _STORES.reads(*_scope(path, pivot_dirs), project.project_root_if_any(), foresee)
-
-
-def _scope(
-    path: Sequence[str], pivot_dirs: Collection[str]
-) -> tuple[tuple[str, ...], frozenset[str]]:
-    """The path made absolute (`_absolute_path`) and pivot's directories as a set."""
-    given, dirs = tuple(path), tuple(pivot_dirs)
-    found = _absolute_scope(given, dirs)
-    return (_absolute_path(given), frozenset(dirs)) if found is None else found
+    """`workspace_reads` in the scope of `path` and `pivot_dirs` (`scope`)."""
+    return workspace_reads(scope(path, pivot_dirs), foresee=foresee)
 
 
 @functools.lru_cache(maxsize=8)
-def _absolute_scope(
-    path: tuple[str, ...], pivot_dirs: tuple[str, ...]
-) -> tuple[tuple[str, ...], frozenset[str]] | None:
-    """`_scope` of a path whose every entry is absolute, None for one with a relative entry,
+def _absolute_scope(path: tuple[str, ...], pivot_dirs: tuple[str, ...]) -> Scope | None:
+    """`scope` of a path whose every entry is absolute, None for one with a relative entry,
     whose scope depends on the working directory. Kept: nearly every call gives the worker path
     from the same `sys.path`, and the checks are a cost on each classification of a file."""
     if not all(os.path.isabs(entry) for entry in path):
         return None
-    return path, frozenset(pivot_dirs)
+    return Scope(path, frozenset(pivot_dirs))
 
 
 def _absolute_path(path: Sequence[str]) -> tuple[str, ...]:

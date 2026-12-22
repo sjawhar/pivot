@@ -10592,34 +10592,28 @@ def _classified(filename: str, foresee: lock.ForeseenStores | None) -> tuple[boo
     or below the project root. Such an answer, which serves every workspace state, is taken with
     no reads built: a worker asks about each loaded module's file again and again."""
     key = ("library file", _absolute_file(filename))
-    held, answer = installed_distributions.kept_outside(
-        key, loaded_source.worker_path(), _pivot_dir_names()
-    )
+    scope = _library_scope()
+    held, answer = installed_distributions.kept_outside(key, scope)
     if held:
         return cast("bool", answer), True
-    reads = _library_reads(foresee)
+    reads = installed_distributions.workspace_reads(scope, foresee=foresee)
     answer = reads.held(
         key,
-        functools.partial(_library_answer, key[1], foresee, reads=reads),
+        functools.partial(_library_answer, key[1], reads=reads),
         installed_distribution_io.Lifetime.SCOPE,
     )
     return answer, reads.outside(key)
 
 
-def _library_answer(
-    absolute: str,
-    foresee: lock.ForeseenStores | None,
-    *,
-    reads: installed_distribution_io.Reads,
-) -> bool:
+def _library_answer(absolute: str, *, reads: installed_distribution_io.Reads) -> bool:
     resolved, chain = reads.links(absolute)
     if is_library_path(pathlib.Path(resolved)):
         return True
     judged = next(
         (hop for hop in chain if hop != resolved and is_library_path(pathlib.Path(hop))), None
     )
-    return judged is not None and not installed_distributions.listed_by_editable(
-        judged, loaded_source.worker_path(), _pivot_dir_names(), foresee=foresee
+    return judged is not None and not installed_distributions.editable_record_lists(
+        judged, reads=reads
     )
 
 
@@ -10644,9 +10638,38 @@ def _places(filename: str) -> tuple[str, ...]:
 def _library_reads(foresee: lock.ForeseenStores | None) -> installed_distribution_io.Reads:
     """The reads of the workspace state `foresee` on the worker's path, which keep the answers of
     the editable check (`installed_distributions.listed_by_editable`) too."""
-    return installed_distributions.workspace_reads(
-        loaded_source.worker_path(), _pivot_dir_names(), foresee=foresee
-    )
+    return installed_distributions.workspace_reads(_library_scope(), foresee=foresee)
+
+
+# The `sys.path` (a copy), pivot's directories and the worker-path function the worker's scope
+# was last worked out from, and that scope (`_library_scope`).
+_library_scope_memo: (
+    tuple[list[str], tuple[pathlib.Path, ...], object, installed_distributions.Scope] | None
+) = None
+
+
+def _library_scope() -> installed_distributions.Scope:
+    """The worker path and pivot's own directories as `installed_distributions` takes them
+    (`installed_distributions.scope` of `loaded_source.worker_path`), worked out again only once
+    `sys.path`, pivot's directories or the function that gives the worker path change: a worker
+    classifies each loaded module's file, and `sys.path` seldom changes between two. Not kept
+    where the worker path depends on more than `sys.path`: an empty entry (the directory the
+    process started in) or a relative one (the working directory)."""
+    global _library_scope_memo
+    memo = _library_scope_memo
+    give = loaded_source.worker_path
+    if (
+        memo is not None
+        and memo[1] is _PIVOT_PACKAGE_DIRS
+        and memo[2] is give
+        and memo[0] == sys.path
+    ):
+        return memo[3]
+    path = give()
+    found = installed_distributions.scope(path, _pivot_dir_names())
+    if "" not in sys.path and all(os.path.isabs(entry) for entry in path):
+        _library_scope_memo = (list(sys.path), _PIVOT_PACKAGE_DIRS, give, found)
+    return found
 
 
 def _absolute_file(filename: str) -> str:

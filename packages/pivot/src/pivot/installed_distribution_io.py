@@ -163,7 +163,9 @@ class Stores:
     root at a time, but the answers whose `Lifetime` outlives a change of scope. One lock guards
     them, held only to look an answer up and to publish one, never across a read: a process
     fingerprints a stage on the thread that asks for it, and two threads can ask at once (the
-    comment on `fingerprint._hash_function_ast_cache` lists them)."""
+    comment on `fingerprint._hash_function_ast_cache` lists them). The process's answers are
+    looked up without it: a change of scope or root puts them in a new dictionary, never
+    removing one from the dictionary a reader may hold."""
 
     def __init__(self) -> None:
         self.lock = threading.RLock()
@@ -172,6 +174,8 @@ class Stores:
         # The process's answers that depend on the scope (`Lifetime.SCOPE`), forgotten with it.
         self._scoped = set[tuple[object, ...]]()
         self._key: tuple[tuple[str, ...], frozenset[str], pathlib.Path | None] | None = None
+        # The scope and root the process's answers are kept for, beside them, read together.
+        self._outside: tuple[object, dict[tuple[object, ...], object]] = (None, self.library)
         self._root: str | None = None
         self.era = object()
         self._disk_reads: Reads | None = None
@@ -196,8 +200,9 @@ class Stores:
         with self.lock:
             if (path, pivot_dirs, root) != self._key:
                 if self._key is not None and self._key[2] == root:
-                    for key in self._scoped:
-                        del self.library[key]
+                    self.library = {
+                        key: value for key, value in self.library.items() if key not in self._scoped
+                    }
                     self._scoped = set[tuple[object, ...]]()
                     self.disk = {
                         key: kept
@@ -210,6 +215,7 @@ class Stores:
                     self.forget()
                     self._root = None if root is None else os.fspath(root)
                 self._key = (path, pivot_dirs, root)
+                self._outside = (self._key, self.library)
             if foresee is None:
                 if self._disk_reads is None:
                     self._disk_reads = Reads(self, None, self._root, path, pivot_dirs)
@@ -230,22 +236,23 @@ class Stores:
     ) -> tuple[bool, object]:
         """Whether the answer for `key` that read nothing at or below the root is kept for the
         scope and root `reads` would take, and that answer: what `Reads.held` looks up first,
-        with no reads built. The process's answers (`library`) go with every forgetting of the
-        store."""
-        with self.lock:
-            if (path, pivot_dirs, root) == self._key:
-                found = self.library.get(key, _MISSING)
-                if found is not _MISSING:
-                    return True, found
+        with no reads built and no lock taken. The process's answers (`library`) go with every
+        forgetting of the store."""
+        scope, library = self._outside
+        if scope == (path, pivot_dirs, root):
+            found = library.get(key, _MISSING)
+            if found is not _MISSING:
+                return True, found
         return False, None
 
     def forget(self) -> None:
         """Forget every answer kept, so the next reads read again."""
         with self.lock:
-            self.library = {}
+            self.library = dict[tuple[object, ...], object]()
             self.disk = {}
             self._scoped = set[tuple[object, ...]]()
             self._key = None
+            self._outside = (None, self.library)
             self._root = None
             self.era = object()
             self._disk_reads = None
@@ -338,8 +345,11 @@ class Reads:
         scope as `lifetime` says. It runs outside the store's lock, which only looks answers up
         and publishes them: where two threads compute one key at once, both give the answer
         published first. Where it raises, the paths it read go with the answer that catches its
-        error."""
+        error. An answer of the process's, which read no path to keep, is taken with no lock."""
         stores = self._stores
+        found = stores.library.get(key, _MISSING)
+        if found is not _MISSING:
+            return cast("T", found)
         with stores.lock:
             found = self._lookup(key)
         if found is None:
@@ -365,8 +375,7 @@ class Reads:
 
     def outside(self, key: tuple[object, ...]) -> bool:
         """Whether the answer kept for `key` read nothing at or below the root."""
-        with self._stores.lock:
-            return key in self._stores.library
+        return key in self._stores.library
 
     def _lookup(self, key: tuple[object, ...]) -> _Found | None:
         """The answer kept for `key`, looked up under the store's lock."""
@@ -538,7 +547,7 @@ class Reads:
         chain = [os.path.join(self.realpath(directory), name)]
         resolved = None
         while len(chain) <= MAX_LINK_HOPS:
-            if not self.islink(chain[-1]):
+            if not self._is_link(chain[-1]):
                 # With its directory resolved and a name `realpath` takes as it is, the file is
                 # the real path.
                 if os.path.basename(chain[-1]) not in _SPECIAL_NAMES:
@@ -554,11 +563,9 @@ class Reads:
             )
         return (self.realpath(path) if resolved is None else resolved), tuple(chain)
 
-    def islink(self, path: str) -> bool:
-        """`os.path.islink` of `path`, whose directory is resolved."""
-        return self.held(("islink", path), functools.partial(self._is_link, path), Lifetime.FILES)
-
     def _is_link(self, path: str) -> bool:
+        """`os.path.islink` of `path`, whose directory is resolved, kept with the answer that
+        asks: each file of a chain of links is asked about by its chain alone."""
         self._record(path)
         try:
             return stat.S_ISLNK(self.view.lstat(path).st_mode)
