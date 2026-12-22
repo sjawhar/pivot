@@ -25,7 +25,7 @@ import yaml
 
 from pivot import config, exceptions, gc_guard, project, read_warnings, types
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, dir_entries, listing, mounts, regular_file, workspace
+from pivot.storage import cache, disk, listing, mounts, regular_file, workspace
 
 logger = logging.getLogger(__name__)
 
@@ -358,7 +358,7 @@ def _parsed_pvt(
 
 def read_pvt_file(pvt_path: pathlib.Path) -> PvtData | None:
     """Read the .pvt manifest file on the disk; returns None if missing, invalid, or insecure."""
-    parsed = _load_pvt(pvt_path, workspace.DISK, None)
+    parsed = _load_pvt(pvt_path, disk.DISK, None)
     return parsed[0] if isinstance(parsed, tuple) else None
 
 
@@ -660,7 +660,7 @@ def _times_trusted(dir_stat: os.stat_result, settled_before: int) -> bool:
 
 def _list_directory(path: str) -> tuple[list[str], list[str], bool] | None:
     """List a directory the way ``os.walk(followlinks=False)`` descends it, through the disk's
-    unsorted listing (``dir_entries.scandir_listed``).
+    listing in the filesystem's own order (``disk.DISK.entries_unsorted``).
 
     Returns its real subdirectories (not symlinks) and every name ending in ``.pvt``, both in
     listing order, and whether every entry's type could be read. The listing gives the same 0
@@ -671,7 +671,7 @@ def _list_directory(path: str) -> tuple[list[str], list[str], bool] | None:
     it cannot be listed (``os.walk`` skips it).
     """
     try:
-        entries = dir_entries.scandir_listed(path)
+        entries = disk.DISK.entries_unsorted(pathlib.Path(path))
     except OSError:
         return None
     subdirs = [name for name, kind in entries if kind == stat.S_IFDIR]
@@ -686,7 +686,7 @@ def _special_entry(path: str) -> bool:
     type cannot be read: an ``lstat`` that fails, or that now reads one of those three types,
     says the listing's answer cannot be kept."""
     try:
-        mode = workspace.DISK.lstat(path).st_mode
+        mode = disk.DISK.lstat(path).st_mode
     except OSError:
         return False
     return not (stat.S_ISDIR(mode) or stat.S_ISLNK(mode) or stat.S_ISREG(mode))
@@ -714,7 +714,7 @@ def _walk(
     root: pathlib.Path, memo: dict[str, bytes], mount_table: mounts.Mounts, *, record: bool
 ) -> tuple[list[pathlib.Path], dict[str, bytes]]:
     """Return every .pvt candidate under root, in ``os.walk`` order, and the listings to record,
-    each read on the disk itself (``workspace.DISK``, ``dir_entries.scandir_listed``).
+    each read on the disk itself (``disk.DISK``, ``disk.DISK.entries_unsorted``).
 
     Visits the directories ``os.walk(root, followlinks=False)`` visits, with one stat each. A
     directory is listed unless ``memo`` holds a listing under its current stamp, its filesystem is
@@ -723,12 +723,12 @@ def _walk(
     types could all be read, a FIFO's, a socket's and a device's included (``_list_directory``).
     """
     allowed_devices = dict[int, bool]()
-    real_root = workspace.DISK.realpath(root)
+    real_root = disk.DISK.realpath(root)
     settled_before = time.time_ns() - _MEMO_SETTLE_NS
     candidates = list[pathlib.Path]()
     listings = dict[str, bytes]()
     try:
-        root_stat = workspace.DISK.stat(root)  # os.walk lists the root through a symlink
+        root_stat = disk.DISK.stat(root)  # os.walk lists the root through a symlink
     except OSError:
         return candidates, listings
     if not stat.S_ISDIR(root_stat.st_mode):
@@ -766,7 +766,7 @@ def _walk(
         for name in reversed(subdirs):
             child = os.path.join(path, name)
             try:
-                child_stat = workspace.DISK.lstat(child)
+                child_stat = disk.DISK.lstat(child)
             except OSError:
                 continue
             if stat.S_ISDIR(child_stat.st_mode):  # a symlink or file now: not descended
@@ -1139,7 +1139,7 @@ def discover_pvt_files(
     ``Path.is_file`` on Python 3.13 raises it), so no command leaves its tracked file out without
     a word.
     """
-    if view.within(root) is workspace.DISK:
+    if view.within(root) is disk.DISK:
         mount_table = mounts.read_mounts()
         fd, memo = _open_memo(mount_table, write=False)
         if fd is not None:
@@ -1174,7 +1174,7 @@ def discover_pvt_files_and_update_memo(
     finally:
         if fd is not None:
             os.close(fd)
-    return _read_pvt_files(candidates, root, skip, None, view=workspace.DISK, published=None)
+    return _read_pvt_files(candidates, root, skip, None, view=disk.DISK, published=None)
 
 
 def is_import(data: PvtData) -> bool:
@@ -1222,7 +1222,7 @@ def tracked_members(
     view: state_dir_mod.View,
 ) -> listing.DirListing:
     """A tracked directory's listing, its ``.pvt`` and committed listing read through ``view``
-    (the run's, ``workspace.DISK``, or a prediction's, where what the run's writes before the
+    (the run's, ``disk.DISK``, or a prediction's, where what the run's writes before the
     read remove is absent and what a restore of them writes reads as its object, with
     ``published``): for a .pvt an older pivot wrote, the listing it holds inline (a
     ``<path>.pvt.listing`` beside it is a stale one of this pivot's, and is named in a warning,

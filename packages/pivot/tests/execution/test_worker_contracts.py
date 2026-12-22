@@ -50,7 +50,16 @@ import pytest
 from pivot import exceptions, loaders, stage_def, stage_io, types
 from pivot import project as pivot_project
 from pivot.executor import worker
-from pivot.storage import artifact_lock, cache, lock, naming, ownership, state, track, workspace
+from pivot.storage import (
+    artifact_lock,
+    cache,
+    disk,
+    lock,
+    naming,
+    ownership,
+    state,
+    track,
+)
 from pivot.storage import store as store_mod
 from pivot.types import (
     DeferredWrites,
@@ -2832,7 +2841,7 @@ def test_pvt_files_inside_a_returned_directory_named_like_a_pvt_are_recorded(
             recorder=lambda m: recorded.append(dict(m)),
             cache_dir=None,
             published=cache.Published(None),
-            view=workspace.DISK,
+            view=disk.DISK,
         ),
     )
 
@@ -2877,7 +2886,7 @@ def test_output_write_records_a_pvt_member_before_the_file_exists(tmp_path: path
             recorder=record,
             cache_dir=None,
             published=cache.Published(None),
-            view=workspace.DISK,
+            view=disk.DISK,
         ),
     )
 
@@ -2928,7 +2937,7 @@ def test_output_write_stages_a_pvt_member_beside_the_output_never_in_it(
             recorder=record,
             cache_dir=None,
             published=cache.Published(None),
-            view=workspace.DISK,
+            view=disk.DISK,
         ),
     )
 
@@ -2988,7 +2997,7 @@ def test_output_write_that_cannot_record_a_pvt_member_leaves_no_member(
                 no_commit={},
                 cache_dir=None,
                 published=cache.Published(None),
-                view=workspace.DISK,
+                view=disk.DISK,
                 recorder=functools.partial(
                     ownership.record_members, tmp_path, tmp_path / ".pivot", helpers.WORKER_STAGE
                 ),
@@ -3025,7 +3034,7 @@ def test_member_record_failure_on_a_later_output_leaves_an_earlier_one(
                 no_commit={},
                 cache_dir=None,
                 published=cache.Published(None),
-                view=workspace.DISK,
+                view=disk.DISK,
                 recorder=functools.partial(
                     ownership.record_members, tmp_path, tmp_path / ".pivot", helpers.WORKER_STAGE
                 ),

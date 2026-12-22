@@ -608,7 +608,7 @@ def effective_access(path: str | os.PathLike[str], mode: int) -> bool:
 
 
 class View(typing.Protocol):
-    """How a check reads the workspace: the disk itself, for the run (``storage.workspace.DISK``),
+    """How a check reads the workspace: the disk itself, for the run (``storage.disk.DISK``),
     or the disk as the run's earlier writes leave it, for a prediction, which makes none of them
     (``storage.workspace.Foreseen``: each entry those writes remove is absent, each entry they
     restore reads as restored (``restored``), and each owner write bit their chmods set counts).
@@ -693,22 +693,27 @@ class View(typing.Protocol):
         """The names ``entries`` gives, in its order."""
         ...
 
-    def entries(self, directory: pathlib.Path, *, sort: bool = True) -> list[tuple[str, int]]:
-        """Each entry ``os.scandir(directory)`` lists once the writes ran, sorted by name unless
-        ``sort=False`` asks for the underlying disk order with new writes appended,
-        with its file type as ``lstat`` reads it: ``stat.S_IFDIR``, ``stat.S_IFLNK``,
+    def entries(self, directory: pathlib.Path) -> list[tuple[str, int]]:
+        """Each entry ``os.scandir(directory)`` lists once the writes ran, sorted by name, with
+        its file type as ``lstat`` reads it: ``stat.S_IFDIR``, ``stat.S_IFLNK``,
         ``stat.S_IFREG``, or 0 for any other type or one the listing cannot read. Of a directory
         a restore writes, or one holding a path a restore writes: what that restore lists there,
         then the writes inside it (``writes_inside``); of one on the disk, its entries, then the
-        writes inside it. Removal, ownership, lock and child-record walks use this lenient
-        type-read form. The run's removal walk takes the default sorted order
-        (``storage.dir_entries.scandir_entries``). Raises the ``OSError`` the listing meets;
-        the disk answers with one ``os.scandir`` of ``directory``."""
+        writes inside it. Raises the ``OSError`` the listing meets; the disk answers with one
+        ``os.scandir`` of ``directory``."""
         ...
 
     def entries_strict(self, directory: pathlib.Path) -> list[tuple[str, int]]:
-        """``entries`` with each entry's type-read error raised, as the artifact hash requires.
-        The lenient listing is for walks that deliberately skip an unreadable entry's type."""
+        """``entries`` with each entry's type-read error raised, as ``os.DirEntry`` raises it,
+        naming that entry as the disk's listing of ``directory`` names it: for a hash, whose
+        member an entry of unread type would drop."""
+        ...
+
+    def entries_unsorted(self, directory: pathlib.Path) -> list[tuple[str, int]]:
+        """``entries`` in the filesystem's own order, not sorted: of a directory on the disk, its
+        entries as one ``os.scandir`` lists them; of a directory a restore writes, its listing's
+        order; then the names the writes inside it add. For a reader that must keep the order
+        ``os.walk`` meets entries in."""
         ...
 
     def open_regular(self, path: str | os.PathLike[str]) -> int:
@@ -749,8 +754,9 @@ class View(typing.Protocol):
     def within(self, directory: pathlib.Path) -> "View":
         """The view that reads what lies at or below ``directory``, through no symlink below it,
         as this one does, with no lookup in the writes' record per entry: the disk itself
-        (``storage.workspace.DISK``) where ``directory``, as given and as this view resolves it,
-        meets nothing the writes leave on its way and holds no write at or below it; else this
+        (``storage.disk.DISK``) where ``directory``, as given and as this view resolves it,
+        meets nothing the writes leave on its way, holds no write at or below it, and neither it
+        nor a directory below it has an owner write bit a chmod of the writes set; else this
         view. A walk asks it once for each directory it enters. The disk answers itself."""
         ...
 
@@ -1262,27 +1268,24 @@ def is_dir_lenient(view: View, path: pathlib.Path) -> bool:
 
 
 def is_dir_strict(view: View, path: pathlib.Path) -> bool:
-    """``Path.is_dir`` of ``path`` on Python 3.13, read through ``view``: False where its
-    ``stat`` meets no file (``NO_FILE_ERRNO``), an entry the run's earlier writes remove
-    included, or the path cannot be encoded, and any other error raised, such as the
-    ``EACCES`` of a directory on the way this user cannot search, which ``is_dir_lenient`` hides."""
-    try:
-        return stat.S_ISDIR(view.stat(path).st_mode)
-    except OSError as error:
-        if error.errno not in NO_FILE_ERRNO:
-            raise
-        return False
-    except ValueError:
-        return False
+    """``Path.is_dir`` of ``path`` on Python 3.13, read through ``view`` (``_is_kind_strict``),
+    where ``is_dir_lenient`` hides each error."""
+    return _is_kind_strict(view, path, stat.S_ISDIR)
 
 
 def is_file_strict(view: View, path: pathlib.Path) -> bool:
-    """``Path.is_file`` of ``path`` on Python 3.13, read through ``view``: False where its
-    ``stat`` meets no file (``NO_FILE_ERRNO``), an entry the run's earlier writes remove
-    included, or the path cannot be encoded, and any other error raised, such as the
-    ``EACCES`` of a directory on the way this user cannot search, which ``is_file_lenient`` hides."""
+    """``Path.is_file`` of ``path`` on Python 3.13, read through ``view`` (``_is_kind_strict``),
+    where ``is_file_lenient`` hides each error."""
+    return _is_kind_strict(view, path, stat.S_ISREG)
+
+
+def _is_kind_strict(view: View, path: pathlib.Path, is_kind: Callable[[int], bool]) -> bool:
+    """Whether ``is_kind`` holds of the mode ``stat`` of ``path`` reads through ``view``: False
+    where that ``stat`` meets no file (``NO_FILE_ERRNO``), an entry the run's earlier writes
+    remove included, or the path cannot be encoded, and any other error raised, such as the
+    ``EACCES`` of a directory on the way this user cannot search."""
     try:
-        return stat.S_ISREG(view.stat(path).st_mode)
+        return is_kind(view.stat(path).st_mode)
     except OSError as error:
         if error.errno not in NO_FILE_ERRNO:
             raise

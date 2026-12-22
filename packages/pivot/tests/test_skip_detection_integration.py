@@ -483,28 +483,21 @@ def test_hash_skip_restores_modified_output(
 # =============================================================================
 
 
-_CHAIN_STAGES = """\
-from __future__ import annotations
-
-
 def _helper_shout(text: str) -> str:
     return text.upper()
 
 
 def _helper_quote(shouted: str) -> str:
     return f"Result: {shouted}"
-"""
 
 
-def _helper_register_chain(pipeline: PipelineLike, monkeypatch: pytest.MonkeyPatch) -> None:
-    """test/producer upper-cases input.txt ("abc"); test/consumer quotes what it wrote. Their
-    functions come from a project file, so a run can cache them (``helpers.stage_module``)."""
+def _helper_register_chain(pipeline: PipelineLike) -> None:
+    """test/producer upper-cases input.txt ("abc"); test/consumer quotes what it wrote."""
     (pipeline.root / "input.txt").write_text("abc")
-    stages = helpers.stage_module(pipeline.root, monkeypatch, _CHAIN_STAGES, "chain_stages")
     produced = helpers.register_test_stage(
-        stages._helper_shout, name="producer", deps={"text": "input.txt"}
+        _helper_shout, name="producer", deps={"text": "input.txt"}
     )
-    helpers.register_test_stage(stages._helper_quote, name="consumer", deps={"shouted": produced})
+    helpers.register_test_stage(_helper_quote, name="consumer", deps={"shouted": produced})
 
 
 # The state prefixes an older pivot filed generation counters under: each output's count (`gen:`)
@@ -526,14 +519,14 @@ def _helper_state_records(root: pathlib.Path) -> dict[bytes, bytes]:
     ],
 )
 def test_a_repro_writes_no_generation_and_reads_an_older_lock_that_holds_one(
-    mock_discovery: PipelineLike, monkeypatch: pytest.MonkeyPatch, generations: str
+    mock_discovery: PipelineLike, generations: str
 ) -> None:
     """A run of a producer and its consumer, and a second run after only the producer's input
     changed, where a generation counter would move, file no generation record and write no
     `dep_generations` into a lock, and the second run reruns the consumer because its input
     changed. A lock an older pivot wrote with `dep_generations`, empty or counting the
     generations of the consumer's own dependency, still reads, and its stage is skipped."""
-    _helper_register_chain(mock_discovery, monkeypatch)
+    _helper_register_chain(mock_discovery)
     stages_dir = lock.get_stages_dir(mock_discovery.root / ".pivot")
 
     for text, reason in (("abc", "No previous run"), ("abd", "Input dependencies changed")):
@@ -568,12 +561,12 @@ def test_a_repro_writes_no_generation_and_reads_an_older_lock_that_holds_one(
 
 
 def test_a_producer_rerun_that_keeps_its_output_size_reruns_its_consumer(
-    mock_discovery: PipelineLike, monkeypatch: pytest.MonkeyPatch
+    mock_discovery: PipelineLike,
 ) -> None:
     """The producer's input changes, and its rerun writes an output of the same size with other
     bytes. The consumer reruns on them: the producer's output is a new file with its own stat, so
     the consumer's lock comparison sees the change, with no generation counter."""
-    _helper_register_chain(mock_discovery, monkeypatch)
+    _helper_register_chain(mock_discovery)
     assert {result["status"] for result in executor.run(pipeline=mock_discovery).values()} == {
         "ran"
     }

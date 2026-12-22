@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, TypedDict, final
 import pivot.types as types
 from pivot import config, exceptions
 from pivot import state_dir as state_dir_mod
-from pivot.storage import workspace
+from pivot.storage import disk
 
 if TYPE_CHECKING:
     import threading
@@ -36,6 +36,8 @@ StatusCallback = Callable[[str, LockMode, float], None]
 # flock() fails this way on a filesystem that refuses it: Lustre mounted without `flock`
 # (ENOSYS), NFS when its lock manager does not answer (ENOLCK), some FUSE filesystems.
 NO_FLOCK_ERRNO = frozenset({errno.ENOLCK, errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP})
+# What a lock tried without waiting meets where another holder keeps it: the filesystem locks.
+HELD_ERRNO = frozenset({errno.EWOULDBLOCK, errno.EAGAIN})
 
 
 class LockRequest(TypedDict):
@@ -101,7 +103,7 @@ def acquire_problem(
     lands, resolved through ``view``: a lock file that is a symlink to nothing is made at its
     target, so that directory's filesystem tells), the first refusal ending it. The run's
     ``LocalFlockLockService.acquire_many`` raises the first where its make or one of its opens
-    fails (reading the disk, ``workspace.DISK``), and the refusal of the first lock that meets one,
+    fails (reading the disk, ``disk.DISK``), and the refusal of the first lock that meets one,
     after taking those before it; a prediction, which takes no lock, raises it where its run would
     take them, reading the workspace as the run's writes before leave it, so both end with the
     same error from this one check, the run keeping an orphan with its warning or failing the
@@ -182,22 +184,18 @@ def flock_refused(path: pathlib.Path, view: state_dir_mod.View) -> OSError | Non
     return error if error is not None and error.errno in NO_FLOCK_ERRNO else None
 
 
-def exclusive_refused(path: pathlib.Path, view: state_dir_mod.View) -> OSError | None:
-    """The refusal of an exclusive ``flock()`` on the file opening ``path`` lands on through
-    ``view``, opened as a lock is (to read and write where this user may, else read-only), tried
-    without waiting and let go at once, else None: NFS refuses an exclusive lock on a file open
-    read-only. A lock another process holds (``EWOULDBLOCK``) is no refusal: the filesystem
-    locks. The probe opens only an entry the view finds still standing on the disk; a removed or
-    restored entry gives no observation of a refusal (None). Raises the error the open meets."""
-    landing = view.resolve(path)
-    if not view.standing(landing):
-        return None
+def exclusive_try(landing: pathlib.Path) -> OSError | None:
+    """The error of an exclusive ``flock()`` on the file at ``landing``, opened as a lock is (to
+    read and write where this user may, else read-only, a FIFO without waiting for a writer),
+    tried without waiting and let go at once, else None: ``HELD_ERRNO`` where another holder
+    keeps it, and NFS refuses one on a file open read-only. ``landing`` is an entry on the disk
+    itself, where the caller's view found the inode an open of the lock reaches
+    (``View.landing``). Raises the error the open meets."""
     try:
         fd = os.open(landing, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
     except PermissionError:
         fd = os.open(landing, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
-    error = try_flock(fd, fcntl.LOCK_EX)
-    return None if error is None or error.errno in (errno.EWOULDBLOCK, errno.EAGAIN) else error
+    return try_flock(fd, fcntl.LOCK_EX)
 
 
 def try_flock(fd: int, operation: int) -> OSError | None:
@@ -362,7 +360,7 @@ class LocalFlockLockService:
             for fd, _key in fds:
                 os.close(fd)
             problem = (
-                _opens_problem(pathlib.Path(self._lock_dir), requests, workspace.DISK)
+                _opens_problem(pathlib.Path(self._lock_dir), requests, disk.DISK)
                 if isinstance(error, OSError)
                 else None
             )

@@ -81,7 +81,7 @@ import sys
 
 from pivot import decision_inputs, explain, fingerprint, project, skip
 from pivot.config import io
-from pivot.storage import cache, lock, state, store, workspace
+from pivot.storage import cache, disk, lock, state, store
 from pivot.types import LockData
 
 root = pathlib.Path(sys.argv[1])
@@ -128,7 +128,7 @@ with state.StateDB(state_dir, readonly=True) as db:
             project_root=root,
             tracked=explain.UNTRACKED,
             published=cache.Published(state_dir / 'cache'),
-            view=workspace.DISK,
+            view=disk.DISK,
         ),
         force=False,
     ).explanation

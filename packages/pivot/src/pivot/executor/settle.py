@@ -22,7 +22,17 @@ from pivot import (
 from pivot import state_dir as state_dir_mod
 from pivot.executor import worker
 from pivot.remote import protocol, run_cache
-from pivot.storage import artifact_lock, cache, listing, lock, naming, ownership, stage_files, state
+from pivot.storage import (
+    artifact_lock,
+    cache,
+    disk,
+    listing,
+    lock,
+    naming,
+    ownership,
+    stage_files,
+    state,
+)
 from pivot.storage import store as store_mod
 from pivot.storage import workspace as workspace_mod
 from pivot.types import (
@@ -331,7 +341,7 @@ class StepWrites:
     meets it, as far as the run's restore goes, and reads what the walk's earlier foreseen
     restores leave (``foresight``, ``Foresight.restores``, ``cache.restore_problem``) and the
     workspace as the run's writes before it leave it (``view``, ``Foresight.workspace``; the
-    run's step reads the disk, ``workspace.DISK``); the run's step and ``pivot commit``'s, which
+    run's step reads the disk, ``disk.DISK``); the run's step and ``pivot commit``'s, which
     foresees no restore, have no ``foresight``. Every decision of the step reads its dependencies
     and outputs through ``view`` too. A membership record fails no stage, and a record of the
     ``*.pvt`` members a restore writes fails one only where the write itself fails: the database
@@ -357,7 +367,7 @@ class StepWrites:
         writes before the stage (a prediction's ``Foresight.workspace``: a stage's own state
         directory, missing before its first run, is made in a directory an earlier restore of the
         run may have made writable), else the disk."""
-        return workspace_mod.DISK if self.foresight is None else self.foresight.workspace
+        return disk.DISK if self.foresight is None else self.foresight.workspace
 
     def lock_stores(self) -> lock.ForeseenStores | None:
         """How the step's reads of its lock keep the listings a lock an older pivot wrote holds
@@ -466,7 +476,7 @@ class StepWrites:
                 stop=run.stop,
             ),
             published=self.published,
-            through=workspace_mod.DISK,
+            through=disk.DISK,
             stop=run.stop,
         )
 
@@ -501,7 +511,7 @@ class StepWrites:
                 state_dir=self.run.project_state_dir,
                 claims=claims,
                 published=self.published,
-                through=workspace_mod.DISK,
+                through=disk.DISK,
                 stop=self.run.stop,
             )
         assert self.foresight is not None, "a step that foresees a restore has the walk's"

@@ -32,7 +32,7 @@ import yaml
 from pivot import loaders, types
 from pivot.engine import agent_rpc
 from pivot.remote import keys
-from pivot.storage import cache, listing, naming, state, workspace
+from pivot.storage import cache, disk, listing, naming, state
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -70,7 +70,7 @@ def _helper_output_listing(
     (out,) = [entry for entry in lock_data["records"]["outs"] if entry["key"] == key]
     record = types.DirHash(hash=out["listing"], size=out["size"], nfiles=out["nfiles"])
     return listing.read(
-        stages / f"{stage}={key or ''}.listing", record, None, view=workspace.DISK, published=None
+        stages / f"{stage}={key or ''}.listing", record, None, view=disk.DISK, published=None
     )
 
 
@@ -79,7 +79,7 @@ def _helper_tracked_listing(root: pathlib.Path, rel_path: str) -> listing.DirLis
     pvt = yaml.safe_load((root / f"{rel_path}.pvt").read_text())
     record = types.DirHash(hash=pvt["hash"], size=pvt["size"], nfiles=pvt["nfiles"])
     return listing.read(
-        root / f"{rel_path}.pvt.listing", record, None, view=workspace.DISK, published=None
+        root / f"{rel_path}.pvt.listing", record, None, view=disk.DISK, published=None
     )
 
 

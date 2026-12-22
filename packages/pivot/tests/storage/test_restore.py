@@ -19,7 +19,7 @@ from pivot.cli import _checkout_restore
 from pivot.remote import sync as transfer
 from pivot.show import common as show_common
 from pivot.show import selection
-from pivot.storage import cache, listing, lock, ownership, restore, state, track, workspace
+from pivot.storage import cache, disk, listing, lock, ownership, restore, state, track
 from pivot.types import DirHash, DirManifestEntry, FileHash, TransferResult
 from tests import deep_input_support, recursion_gc_cases, recursion_gc_support
 
@@ -108,7 +108,7 @@ def _own_restore(
         restored=output_hash,
         claims=None,
         published=cache.Published(objects),
-        view=workspace.DISK,
+        view=disk.DISK,
     )
 
 
@@ -872,9 +872,9 @@ def test_restore_stage_directory_output_from_listing_beside_lock(
     assert messages == [f"Restored: {output_path} (from cache)"]
     assert _tree(output_path) == ["a.txt", "empty", "sub", "sub/b.txt"]
     assert (output_path / "sub" / "b.txt").read_bytes() == b"file 2 content"
-    assert (
-        cache.hash_directory(output_path, view=workspace.DISK, published=None)["record"] == record
-    ), "The restored directory should hash to the record its lock holds"
+    assert cache.hash_directory(output_path, view=disk.DISK, published=None)["record"] == record, (
+        "The restored directory should hash to the record its lock holds"
+    )
 
 
 @pytest.mark.parametrize(
@@ -1348,7 +1348,7 @@ def test_restore_directory_from_committed_listing(
     assert _tree(output_path) == ["a.txt", "empty", "sub", "sub/b.txt"]
     assert (output_path / "a.txt").read_bytes() == b"file 1 content"
     assert (
-        cache.hash_directory(output_path, view=workspace.DISK, published=None)["record"]
+        cache.hash_directory(output_path, view=disk.DISK, published=None)["record"]
         == hashed["record"]
     ), "The restored directory should hash to the record its .pvt holds"
 
@@ -1373,7 +1373,7 @@ def test_restore_directory_from_cache_listing_object(
     assert messages == [f"Restored: {output_path} (from cache)"]
     assert _tree(output_path) == ["a.txt", "empty", "sub", "sub/b.txt"]
     assert (
-        cache.hash_directory(output_path, view=workspace.DISK, published=None)["record"]
+        cache.hash_directory(output_path, view=disk.DISK, published=None)["record"]
         == hashed["record"]
     ), "The restored directory should hash to the record its .pvt holds"
 
@@ -1407,7 +1407,7 @@ def test_restore_directory_from_older_inline_pvt(
     assert success, f"Expected success, got messages: {messages}"
     assert messages == [f"Restored: {output_path} (from cache)"]
     assert (
-        cache.hash_directory(output_path, view=workspace.DISK, published=None)["record"]
+        cache.hash_directory(output_path, view=disk.DISK, published=None)["record"]
         == hashed["record"]
     ), "The restored directory should hold exactly what the inline list records"
     assert pvt_path.read_bytes() == old_bytes, "A restore never rewrites an older .pvt"
@@ -1605,7 +1605,7 @@ def test_restore_directory_force_replaces_existing_directory_with_listed_members
     assert success, f"Expected success, got messages: {messages}"
     assert _tree(output_path) == ["a.txt", "empty", "sub", "sub/b.txt"]
     assert (
-        cache.hash_directory(output_path, view=workspace.DISK, published=None)["record"]
+        cache.hash_directory(output_path, view=disk.DISK, published=None)["record"]
         == hashed["record"]
     ), "The restored directory should hold exactly what its listing records"
     assert sorted(path.name for path in repo_path.iterdir()) == siblings, (
@@ -1643,10 +1643,10 @@ def test_restore_file_records_pvt_members_before_writing_them(
             recorder=record,
             cache_dir=None,
             published=cache.Published(None),
-            view=workspace.DISK,
+            view=disk.DISK,
         ),
         published=cache.Published(cache_dir / "files"),
-        view=workspace.DISK,
+        view=disk.DISK,
     )
 
     result = restore.restore_file(
@@ -1710,14 +1710,14 @@ def test_swap_refusal_judges_the_moved_entry_and_names_files_under_the_target(
         recorder=None,
         cache_dir=files,
         published=cache.Published(files),
-        view=workspace.DISK,
+        view=disk.DISK,
     )
     target = ownership.ForcedRestore(
         replacement=ownership.stage_output(output, "b/tree"),
         restored=locked,
         claims=lambda: claims,
         published=cache.Published(files),
-        view=workspace.DISK,
+        view=disk.DISK,
     )
     assert ownership.forced_restore_refusal(tmp_path, [target]) is None
     moved = output.parent / f"{cache._BACKUP_TEMP_PREFIX}test"

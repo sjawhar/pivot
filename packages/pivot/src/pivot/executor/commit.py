@@ -31,7 +31,7 @@ from pivot import (
 from pivot import fingerprint as fingerprint_mod
 from pivot import state_dir as state_dir_mod
 from pivot.executor import settle
-from pivot.storage import artifact_lock, cache, listing, lock, naming, stage_files, workspace
+from pivot.storage import artifact_lock, cache, disk, listing, lock, naming, stage_files
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import ArtifactTag, DeferredWrites, HashInfo, LockData
@@ -225,7 +225,7 @@ def _commit_stages(
                 project_root,
                 stage_lock=production_lock,
                 published=cache.Published(store.cache_dir),
-                view=workspace.DISK,
+                view=disk.DISK,
             )
 
             # 5. Hash and publish every output before the naming unit, so a large output's
@@ -630,7 +630,7 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
         ),
         None,
         published=published,
-        view=workspace.DISK,
+        view=disk.DISK,
     )
     params = opened.params
     if isinstance(params, skip.Decision):
@@ -643,7 +643,7 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
         stage_db,
         hashed_dirs=hashed_dirs,
         published=published,
-        view=workspace.DISK,
+        view=disk.DISK,
     )
     run_record = stage_db.get_no_commit_record(step.name)
     if stale_only:

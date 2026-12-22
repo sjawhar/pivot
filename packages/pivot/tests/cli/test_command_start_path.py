@@ -44,7 +44,7 @@ import yaml
 import pivot
 import pivot_tui.run
 from conftest import isolated_pivot_dir
-from pivot import cli, compose, exceptions, project, state_dir
+from pivot import cli, compose, exceptions, installed_distributions, project, state_dir
 from pivot.cli import _run_common, repro, run
 from pivot.cli import helpers as cli_helpers
 from pivot.engine import agent_rpc, engine, snapshot, start
@@ -191,6 +191,14 @@ _SNAPSHOT_CHECKS = (_SNAPSHOT, _PARAMS_CHECK)
 # What the run passes that a prediction cannot: its writes, its replay callback and its engine's
 # fingerprint lock
 _PLAN_IGNORED = frozenset({"writes", "on_inputs_met", "fingerprinting"})
+
+
+def _helper_as_a_new_process() -> None:
+    """Forget what an earlier command of this process found, as a new process starts: its
+    project root and what it read of the installed distributions, whose answers outlive a
+    command, so a second command would skip the reads the first one made."""
+    project._project_root_cache = None
+    installed_distributions.reset()
 
 
 def _layers(command: click.Command) -> list[types.CodeType]:
@@ -533,8 +541,7 @@ def _trace(runner: CliRunner, argv: list[str], tables: _MountTables) -> _Trace:
             steps.append((len(calls) - 1, _Step(name, _arguments(frame)), frame))
         return None
 
-    # Each command finds its project root as a new process does
-    project._project_root_cache = None
+    _helper_as_a_new_process()
     tool = next(tool for tool in range(6) if monitoring.get_tool(tool) is None)
     monitoring.use_tool_id(tool, "command start path")
     monitoring.register_callback(tool, monitoring.events.PY_START, started)
@@ -598,7 +605,7 @@ def _outcome(
         return bool(entry) and not reached and _on_the_way(sys._getframe(1), entry[0])
 
     recorder.on_the_way = on_the_way
-    project._project_root_cache = None
+    _helper_as_a_new_process()
     tool = next(tool for tool in range(6) if monitoring.get_tool(tool) is None)
     monitoring.use_tool_id(tool, "command start path")
     monitoring.register_callback(tool, monitoring.events.PY_START, started)
@@ -694,7 +701,7 @@ def _snapshots(runner: CliRunner, argv: list[str]) -> list[str]:
         checked.append(_snapshot_check(code, sys._getframe(1)))
         return None
 
-    project._project_root_cache = None
+    _helper_as_a_new_process()
     tool = next(tool for tool in range(6) if monitoring.get_tool(tool) is None)
     monitoring.use_tool_id(tool, "snapshot")
     monitoring.register_callback(tool, monitoring.events.PY_START, started)
@@ -1102,7 +1109,7 @@ def _starts(runner: CliRunner, argv: list[str]) -> list[tuple[str, list[str]]]:
             taken[-1][1].append(steps[code])
         return None
 
-    project._project_root_cache = None
+    _helper_as_a_new_process()
     tool = next(tool for tool in range(6) if monitoring.get_tool(tool) is None)
     monitoring.use_tool_id(tool, "start steps")
     monitoring.register_callback(tool, monitoring.events.PY_START, started)

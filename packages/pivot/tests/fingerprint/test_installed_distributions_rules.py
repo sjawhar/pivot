@@ -125,6 +125,11 @@ def _helper_mismatches(
     ]
 
 
+def _helper_reads(root: pathlib.Path) -> installed_distribution_io.Reads:
+    """Reads of the disk for a project root at `root`, keeping no answer of an earlier call."""
+    return installed_distribution_io.Stores().reads((), root, None)
+
+
 def _helper_record_path(site: pathlib.Path, length: int, top: str = "fixlib") -> str:
     """A RECORD path under `top/` whose path in `site` is `length` bytes long: directories of
     one letter, then a file name of one or two letters."""
@@ -519,11 +524,7 @@ def test_the_key_and_the_walk_keep_a_sourceless_packages_pyc_files_but_pycache(
 
     files = installed_distributions.hashed_files(_SOURCELESS_PACKAGE, "pkg-0.1.dist-info")
     walked = sorted(
-        installed_distributions._files_under(
-            str(tmp_path / "pkg"),
-            dict[str, str](),
-            reads=installed_distribution_io.Reads(None, tmp_path, {}),
-        )
+        installed_distributions._files_under(str(tmp_path / "pkg"), reads=_helper_reads(tmp_path))
     )
 
     kept = ["pkg/__init__.pyc", "pkg/mod.pyc"]
@@ -999,14 +1000,10 @@ def test_a_record_path_resolves_to_what_realpath_gives(tmp_path: pathlib.Path) -
         for count in (1, 2, 3)
         for parts in itertools.product(names, repeat=count)
     ]
-    real_dirs = dict[str, str]()
-
-    reads = installed_distribution_io.Reads(None, tmp_path, {})
-    fresh = [
-        installed_distributions._real_path(path, dict[str, str](), reads=reads) for path in paths
-    ]
-    first = [installed_distributions._real_path(path, real_dirs, reads=reads) for path in paths]
-    again = [installed_distributions._real_path(path, real_dirs, reads=reads) for path in paths]
+    reads = _helper_reads(tmp_path)
+    fresh = [_helper_reads(tmp_path).realpath(path) for path in paths]
+    first = [reads.realpath(path) for path in paths]
+    again = [reads.realpath(path) for path in paths]
 
     expected = [os.path.realpath(path) for path in paths]
     assert expected[1:3] == [str(target.resolve())] * 2, f"the links must resolve: {expected[:3]}"
@@ -1035,12 +1032,11 @@ def test_resolved_leaves_out_each_record_path_that_names_no_file_and_resolves_a_
     each out. It resolves to what `realpath` gives the installed `fixlib/__init__.py`, a path one
     byte shorter than PATH_MAX in its site directory, one PATH_MAX bytes long through `linked`, a
     link to `fixlib`, which `os.lstat` refuses as too long but which can name a file (a long name
-    in a shorter directory), and one twice that long; the memo it fills holds no directory of
-    PATH_MAX bytes or more. The name is a lone surrogate, which the filesystem encoding cannot
-    encode under any locale (its error handler, surrogateescape, encodes only U+DC80 to U+DCFF);
-    in use it is a non-ASCII name under an ASCII locale. `_file_digest`, which reads a keyed
-    distribution's RECORD paths as they are, gives each left-out path, and the one PATH_MAX bytes
-    long, no digest."""
+    in a shorter directory), and one twice that long. The name is a lone surrogate, which the
+    filesystem encoding cannot encode under any locale (its error handler, surrogateescape,
+    encodes only U+DC80 to U+DCFF); in use it is a non-ASCII name under an ASCII locale.
+    `Reads.digest`, which reads a keyed distribution's RECORD paths as they are, gives each
+    left-out path, and the one PATH_MAX bytes long, no digest."""
     site = tmp_path.resolve() / "site"
     (site / "fixlib").mkdir(parents=True)
     (site / "fixlib" / "__init__.py").write_text("")
@@ -1056,17 +1052,11 @@ def test_resolved_leaves_out_each_record_path_that_names_no_file_and_resolves_a_
     )
     left_out = ["fixlib/\0.py", "fixlib/\ud800.py"]
     kept = ["fixlib/__init__.py", too_long, longest, twice]
-    real_dirs = dict[str, str]()
-
-    reads = installed_distribution_io.Reads(None, tmp_path, {})
-    found = list(
-        installed_distributions._resolved(installed, [*left_out, *kept], real_dirs, reads=reads)
-    )
+    reads = _helper_reads(tmp_path)
+    found = list(installed_distributions._resolved(installed, [*left_out, *kept], reads=reads))
     digests = [reads.digest(f"{site}/{path}") for path in [*left_out, too_long]]
 
     through_link = f"{site}/fixlib/{too_long.removeprefix('linked/')}"
     assert os.path.realpath(f"{site}/{too_long}") == through_link, "realpath must follow linked"
     assert found == [os.path.realpath(f"{site}/{path}") for path in kept], found
-    memoised = max(len(os.fsencode(directory)) for directory in real_dirs)
-    assert memoised < path_max, f"the memo must hold no directory of PATH_MAX bytes: {memoised}"
     assert digests == [None, None, None], digests

@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, cast
 import pytest
 
 from pivot import config, exceptions, loaders, types
-from pivot.storage import cache, naming, ownership, store, track, workspace
+from pivot.storage import cache, disk, naming, ownership, store, track, workspace
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -121,7 +121,7 @@ def test_cache_contains_a_directory_whose_listing_only_a_download_publishes(
     (source / "sub").mkdir(parents=True)
     (source / "a.txt").write_text("a")
     (source / "sub" / "b.txt").write_text("b")
-    hashed = cache.hash_directory(source, view=workspace.DISK, published=None)
+    hashed = cache.hash_directory(source, view=disk.DISK, published=None)
     cache_dir = tmp_path / "cache" / "files"
     cache_dir.mkdir(parents=True)
     workspace_store = store.WorkspaceStore(
@@ -738,7 +738,7 @@ def test_workspace_store_restore_records_pvt_members_before_writing_them(
         recorder=record,
         cache_dir=None,
         published=cache.Published(None),
-        view=workspace.DISK,
+        view=disk.DISK,
     )
     assert (
         workspace_store.restore_from_cache(
@@ -1016,8 +1016,8 @@ def test_metadata_layout_controls_are_built_once_for_the_same_layout(
     monkeypatch.setattr(naming, "control_paths", counted)
     replacement = ownership.stage_output(tmp_path / "out", "p/out")
 
-    assert ownership.control_path_refusal(tmp_path, [replacement], workspace.DISK) is None
-    assert ownership.control_path_refusal(tmp_path, [replacement], workspace.DISK) is None
+    assert ownership.control_path_refusal(tmp_path, [replacement], disk.DISK) is None
+    assert ownership.control_path_refusal(tmp_path, [replacement], disk.DISK) is None
 
     assert len(reads) == 1, "the same metadata layout was resolved again"
 
@@ -1033,7 +1033,7 @@ def test_preflighted_stage_swap_reuses_metadata_but_rechecks_user_files(
         restored=None,
         claims=None,
         published=cache.Published(tmp_path / ".pivot" / "cache" / "files"),
-        view=workspace.DISK,
+        view=disk.DISK,
     )
     assert ownership.forced_restore_refusal(tmp_path, [target]) is None
     if user_file_lands:
@@ -1355,7 +1355,7 @@ def test_an_instance_removal_is_foreseen_under_the_restore_lock_its_stage_s_stat
         recorder=None,
         cache_dir=cache_dir,
         published=cache.Published(cache_dir),
-        view=workspace.DISK,
+        view=disk.DISK,
     )
     foreseen = cache.ForeseenRestores({}, workspace.Foreseen.empty(), project_state_dir)
 
@@ -1459,7 +1459,7 @@ def test_metadata_overlap_does_not_enumerate_target_path_parents(
 
     monkeypatch.setattr(pathlib.Path, "is_relative_to", reject_target_parent_walk)
 
-    assert ownership.control_path_refusal(tmp_path, [replacement], workspace.DISK) is None
+    assert ownership.control_path_refusal(tmp_path, [replacement], disk.DISK) is None
 
 
 @pytest.mark.parametrize(
@@ -1479,6 +1479,6 @@ def test_metadata_string_boundaries_preserve_components(
 ) -> None:
     replacement = ownership.stage_output(tmp_path / relative, "p/out")
 
-    refusal = ownership.control_path_refusal(tmp_path, [replacement], workspace.DISK)
+    refusal = ownership.control_path_refusal(tmp_path, [replacement], disk.DISK)
 
     assert (refusal is not None) == refused

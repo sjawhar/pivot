@@ -57,6 +57,7 @@ from pivot import (
 from pivot.executor import tracked_restore
 from pivot.storage import (
     cache,
+    disk,
     listing,
     lock,
     removal,
@@ -1540,7 +1541,7 @@ def test_a_stage_output_restore_lets_the_runs_next_lookup_find_the_module(
             state_db,
             report_changes=True,
             published=cache.Published(store.cache_dir),
-            through=workspace.DISK,
+            through=disk.DISK,
         )
         found = loaded_source.worker_spec(package.name).origin
 
@@ -1581,7 +1582,7 @@ def test_a_single_file_restore_lets_the_runs_next_lookup_find_what_it_made(
             state_db,
             report_changes=True,
             published=cache.Published(store.cache_dir),
-            through=workspace.DISK,
+            through=disk.DISK,
         )
         found = loaded_source.worker_spec(package.name).origin
 

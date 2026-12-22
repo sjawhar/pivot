@@ -306,7 +306,7 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
     for a run-cache row's records, a lock's or a ``.pvt``'s words by default. Reads through
     ``listing_lock`` keep a lock's words. ``through`` says how the check reads the workspace: a
     view, for a check that foresees no restore (a prediction's decision's, as the run's writes
-    before the stage leave it, or the disk, ``workspace.DISK``, the run's), or a prediction's
+    before the stage leave it, or the disk, ``disk.DISK``, the run's), or a prediction's
     foreseen restores (what its earlier restores leave, which gains what these leave), read
     through their ``workspace``, with which, with ``restore`` off, it raises what the restore of
     each output it would restore meets before it writes, as reads tell
@@ -391,7 +391,7 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
                 if register is not None:
                     register()
                     register = None
-                with run_writes.noting():
+                with run_writes.noting([store.resolve_display_path(ref)]):
                     written = store.restore_from_cache(
                         ref,
                         expected_hash,
@@ -470,7 +470,8 @@ def hash_output(
     file).
 
     ``cache_dir`` is the cache object root whose symlinks count as directory content.
-    ``pending`` receives the file-hash entry of each file read, as ``cache.hash_file`` says.
+    ``pending`` receives the file-hash entry of each file read, as ``cache.hash_file_through``
+    says.
     The output is hashed as the run's downloads leave it (``published``; the run's is empty), a
     directory with the listing ``listed`` reads for the size of an object a link names
     (``cache.hash_directory``, ``cache.hash_file_record``), as the run's earlier writes inside it

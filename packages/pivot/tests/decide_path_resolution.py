@@ -21,7 +21,7 @@ An expression is a view when it is:
   or a variable annotated with a view type (``view_classes``: a protocol a read goes through,
   ``state_dir.View`` or the shared import overlay's backend ``restored_load.Backend``, or a class
   of the modules scanned that defines each method one of them declares, ``workspace.Foreseen``,
-  ``workspace.Disk``, ``view_finder.ViewBackend``, ``restored_records.RecordsBackend``; under any
+  ``disk.Disk``, ``view_finder.ViewBackend``, ``restored_records.RecordsBackend``; under any
   module prefix, also in a union with None), the first parameter of a method of a view type
   (``self`` in ``workspace.Foreseen``, ``restored_records.RecordsBackend``), or a variable
   assigned a view (each branch of a conditional a view or None);
@@ -63,9 +63,6 @@ if TYPE_CHECKING:
 SOURCE = pathlib.Path(pivot.__file__).parent
 """Pivot's source, which each module is parsed from."""
 
-VIEW_MODULE = "storage/workspace.py"
-"""The view's own module, where ``DISK`` is the view in every function."""
-
 VIEW_PROTOCOLS: tuple[tuple[str, str], ...] = (
     ("state_dir.py", "View"),
     ("restored_load.py", "Backend"),
@@ -74,6 +71,39 @@ VIEW_PROTOCOLS: tuple[tuple[str, str], ...] = (
 shared import overlay's backend (``restored_load.Backend``), which the overlay reads through. A
 view type is one of them, or a class that defines each method one of them declares
 (``view_classes``)."""
+
+
+def view_modules(sources: Mapping[str, ast.Module]) -> frozenset[str]:
+    """The view's own modules among ``sources``, where ``DISK`` is the view in every function:
+    each that defines a class with every method the view's protocol (``state_dir.View``)
+    declares, the run's view's (``disk.Disk``) and the prediction's (``workspace.Foreseen``)."""
+    module, name = VIEW_PROTOCOLS[0]
+    protocol = next(
+        node
+        for node in (sources.get(module) or parse(module)).body
+        if isinstance(node, ast.ClassDef) and node.name == name
+    )
+    declared = _method_names(protocol)
+    return frozenset(
+        place
+        for place, tree in sources.items()
+        if any(
+            isinstance(node, ast.ClassDef)
+            and (place, node.name) not in VIEW_PROTOCOLS
+            and declared <= _method_names(node)
+            for node in tree.body
+        )
+    )
+
+
+def _method_names(node: ast.ClassDef) -> frozenset[str]:
+    """The names of the methods ``node`` defines in its body."""
+    return frozenset(
+        method.name
+        for method in node.body
+        if isinstance(method, ast.FunctionDef | ast.AsyncFunctionDef)
+    )
+
 
 FORESIGHT_TYPES = frozenset({"Foreseen", "ForeseenRestores", "ForeseenStores", "Foresight"})
 """The types of a foresight, which a caller that makes the writes gives as None: the walk's view,
@@ -165,8 +195,8 @@ class Call(NamedTuple):
     @property
     def key(self) -> str:
         """What the guard's outside list keys this read by: the call as written with its
-        arguments, a use of the disk with where it stands (``workspace.DISK in
-        listing.read(path, view=workspace.DISK)``, ``view=workspace.DISK``), or, for a reader
+        arguments, a use of the disk with where it stands (``disk.DISK in
+        listing.read(path, view=disk.DISK)``, ``view=disk.DISK``), or, for a reader
         named as a value or a default that names a read, the expression itself."""
         return self.call if self.written is None else self.written
 
@@ -339,9 +369,9 @@ def is_disk(node: ast.AST, imports: Imports | None = None) -> bool:
         case ast.Call(func=ast.Name(id="Disk") | ast.Attribute(attr="Disk")):
             return True
         case ast.Name(id=name) if imports is not None:
-            return imports.names.get(name) == (VIEW_MODULE, "DISK")
+            return imports.names.get(name, ("", ""))[1] == "DISK"
         case ast.Call(func=ast.Name(id=name)) if imports is not None:
-            return imports.names.get(name) == (VIEW_MODULE, "Disk")
+            return imports.names.get(name, ("", ""))[1] == "Disk"
         case _:
             return False
 
@@ -778,7 +808,7 @@ def _methods(node: ast.ClassDef) -> Iterator[str]:
 
 def view_classes(known: Mapping[Key, Definition]) -> frozenset[Key]:
     """Each view type among the classes of ``known``: a protocol of ``VIEW_PROTOCOLS``, or a class
-    that defines each method one of them declares (``workspace.Foreseen`` and ``workspace.Disk``
+    that defines each method one of them declares (``workspace.Foreseen`` and ``disk.Disk``
     of ``state_dir.View``, ``view_finder.ViewBackend`` and ``restored_records.RecordsBackend`` of
     ``restored_load.Backend``)."""
     protocols = _protocol_methods()

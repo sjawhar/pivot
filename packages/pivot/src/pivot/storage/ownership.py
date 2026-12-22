@@ -38,6 +38,7 @@ from pivot import state_dir as state_dir_mod
 from pivot.config import io as config_io
 from pivot.storage import (
     cache,
+    disk,
     listing,
     lock,
     naming,
@@ -92,7 +93,7 @@ class StageClaims(TypedDict):
     """The cache view at these ownership reads; downloads are recorded only by the row reader."""
     view: state_dir_mod.View
     """How the claims read the workspace: a prediction's walk's view, as the run's writes before
-    each read leave it; the disk (``workspace.DISK``) for the run and every command outside a
+    each read leave it; the disk (``disk.DISK``) for the run and every command outside a
     decision."""
 
 
@@ -163,7 +164,7 @@ class ForcedRestore(TypedDict):
     never through ``claims``."""
     view: state_dir_mod.View
     """How the restore's checks read the workspace: a prediction's restore's, as the run's
-    writes before it leave it; the disk (``workspace.DISK``) for every other restore."""
+    writes before it leave it; the disk (``disk.DISK``) for every other restore."""
     written: NotRequired[StageMembers]
     """The ``*.pvt`` members a stage is about to write there."""
     metadata_checked: NotRequired[tuple[pathlib.Path, pathlib.Path]]
@@ -210,7 +211,7 @@ def _cached_listing(
     and each is refused as the user's."""
     try:
         files_dir = cache_dir if cache_dir is not None else config.locate_cache_dir() / "files"
-        return listing.read(None, output_hash, files_dir, view=workspace.DISK, published=published)
+        return listing.read(None, output_hash, files_dir, view=disk.DISK, published=published)
     except (
         exceptions.ListingMissingError,
         exceptions.CorruptListingError,
@@ -504,7 +505,7 @@ def read_stage_claims(
         recorder=recorder,
         listing_readers=listing_readers,
         published=cache.Published(cache_dir),
-        view=workspace.DISK,
+        view=disk.DISK,
     )
 
 
@@ -1026,8 +1027,9 @@ def _metadata_controls(
 ) -> tuple[_Protected, ...]:
     """Resolve controls once per logical/physical root, readable state directories, cache
     location and store layout: each control path and where it resolves, named by that control
-    path, then each other entry its resolution walks through on the disk
-    (``resolution.walked_entries``), named by the first control path whose walk meets it.
+    path, then each other entry its resolution walks through on the disk, each directory and
+    symlink on the way and its own entry, named where it stands (``resolution.resolution`` given
+    ``walked``), named by the first control path whose walk meets it.
     Replacing such an entry, or a directory holding it, cuts the control path off as replacing
     the control path does: a symlink on the way, or a directory the walk leaves again by ``..``.
     The refusal keeps every write of the run from removing one of them, so the disk shows them as
@@ -1063,7 +1065,9 @@ def _metadata_controls(
             located.setdefault(location, control)
     walked = dict[pathlib.Path, pathlib.Path]()
     for control in controls:
-        for entry in resolution.walked_entries(control):
+        met = list[pathlib.Path]()
+        resolution.resolution(control, None, whole=True, walked=met)
+        for entry in met:
             walked.setdefault(entry, control)
     return (
         *(

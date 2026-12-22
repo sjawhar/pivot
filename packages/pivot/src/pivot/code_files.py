@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from pivot import display, exceptions, fingerprint, loaded_source, project, skip
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, workspace
+from pivot.storage import cache, disk
 
 if TYPE_CHECKING:
     import os
@@ -88,7 +88,7 @@ def code_file_errors(
 ) -> list[str]:
     """Why each file of ``code_files`` that lies outside ``root`` is refused, one message each.
     Compose collects them where the stage is declared, so one load names them all."""
-    return _placed_code_files(func, code_deps, root, stage_name, workspace.DISK)[1]
+    return _placed_code_files(func, code_deps, root, stage_name, disk.DISK)[1]
 
 
 def declared_files(info: RegistryStageInfo, root: pathlib.Path) -> tuple[str, ...]:

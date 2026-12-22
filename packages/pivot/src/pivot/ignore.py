@@ -1,6 +1,6 @@
 """The project's ``.pivotignore``, read and matched as git reads and matches a root
-``.gitignore``: a port of git's own code (``dir.c`` here, ``wildmatch.c`` in ``wildmatch``, git
-2.52).
+``.gitignore``: a port of git's own code (``dir.c``'s file reading here, its
+``match_basename`` and ``match_pathname`` with ``wildmatch.c`` in ``wildmatch``, git 2.52).
 
 - The file is bytes, a UTF-8 byte order mark at its start dropped. Lines split on ``\\n``; a
   ``\\r`` before it is dropped, and a line ends at a NUL, as a C string does. An empty line or
@@ -54,7 +54,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, NamedTuple, override
 
 from pivot import read_warnings, wildmatch
-from pivot.storage import workspace
+from pivot.storage import disk, workspace
 
 if TYPE_CHECKING:
     from pivot import state_dir
@@ -254,7 +254,7 @@ class IgnoreFilter:
             return False
         if is_dir is None:
             is_dir = self._detect_is_dir(path)
-        return _ignored_at(self._snapshot(workspace.DISK, None), path_str, is_dir) is not None
+        return _ignored_at(self._snapshot(disk.DISK, None), path_str, is_dir) is not None
 
     def check_ignore(self, path: str | pathlib.Path) -> CheckIgnoreResult:
         """Check if path is ignored and return detailed match info.
@@ -269,7 +269,7 @@ class IgnoreFilter:
         path_str = self._normalize_path(path)
         if self._is_protected(path_str):
             return CheckIgnoreResult(path=path_str, ignored=False, pattern=None, source=None)
-        patterns = self._snapshot(workspace.DISK, None)
+        patterns = self._snapshot(disk.DISK, None)
         excluding = _ignored_at(patterns, path_str, self._detect_is_dir(path))
         if excluding is None:
             return CheckIgnoreResult(path=path_str, ignored=False, pattern=None, source=None)
@@ -291,7 +291,7 @@ class IgnoreFilter:
         ``directory`` itself or a directory above it. Such a directory is hashed whole, with a
         warning, since leaving out every file in it would hide every change to it.
         """
-        return self._member_filter(directory, self._snapshot(workspace.DISK, None))
+        return self._member_filter(directory, self._snapshot(disk.DISK, None))
 
     def member_filter_through(
         self,

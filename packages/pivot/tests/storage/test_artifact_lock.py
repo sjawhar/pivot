@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 import pytest
 
 from pivot import config, exceptions, loaders, types
-from pivot.storage import restore_record, workspace
+from pivot.storage import disk, restore_record, workspace
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -434,7 +434,7 @@ def test_flock_meets_the_check_its_predictions_make_before_any_lock(tmp_path: pa
         raised = exc
     finally:
         holder.release()
-    predicted = _flock_mod.acquire_problem(lock_dir, requests, workspace.DISK)
+    predicted = _flock_mod.acquire_problem(lock_dir, requests, disk.DISK)
 
     assert isinstance(predicted, IsADirectoryError), predicted
     assert (type(raised), str(raised)) == (type(predicted), str(predicted)), raised
@@ -456,7 +456,7 @@ def test_flock_names_a_lock_directory_it_cannot_make_as_its_predictions_do(
     try:
         with pytest.raises(OSError) as raised:
             _FlockLockService(lock_dir).acquire_many(requests)
-        predicted = _flock_mod.acquire_problem(lock_dir, requests, workspace.DISK)
+        predicted = _flock_mod.acquire_problem(lock_dir, requests, disk.DISK)
     finally:
         locked.chmod(0o755)
 
@@ -567,7 +567,7 @@ def test_flock_refused_tries_a_shared_lock_on_a_standing_file_and_writes_nothing
         fcntl, "flock", functools.partial(_helper_recorded_flock, fcntl.flock, calls)
     )
 
-    refused = _flock_mod.flock_refused(_flock_mod.lock_path(lock_dir, "first"), workspace.DISK)
+    refused = _flock_mod.flock_refused(_flock_mod.lock_path(lock_dir, "first"), disk.DISK)
 
     monkeypatch.undo()
     inode = probed.stat().st_ino
@@ -590,7 +590,7 @@ def test_a_flock_probe_with_no_regular_file_observes_no_refusal_and_creates_noth
         fcntl, "flock", functools.partial(_helper_recorded_flock, fcntl.flock, calls)
     )
 
-    refused = _flock_mod.flock_refused(_flock_mod.lock_path(lock_dir, "first"), workspace.DISK)
+    refused = _flock_mod.flock_refused(_flock_mod.lock_path(lock_dir, "first"), disk.DISK)
 
     assert refused is None
     assert calls == []
@@ -625,35 +625,6 @@ def test_a_flock_probe_never_opens_a_fallback_file_the_view_replaces(
 
 
 @pytest.mark.parametrize(
-    ("effect", "flocked"), [("removed", False), ("restored", False), ("untouched", True)]
-)
-def test_an_exclusive_probe_opens_only_a_file_the_view_leaves_to_the_disk(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, effect: str, flocked: bool
-) -> None:
-    """A regular file stands at ``path`` on the disk. Where the run's writes before the probe
-    remove it or restore another entry there, the inode the run's open would reach is not this
-    one, so the exclusive probe (``exclusive_refused``) locks nothing and observes no refusal;
-    where they leave it untouched, it tries the run's exclusive lock on it."""
-    path = tmp_path / "lock"
-    path.write_text("")
-    view = workspace.Foreseen.empty()
-    if effect == "removed":
-        view.remove([path])
-    elif effect == "restored":
-        view.restore(
-            path, restore_record.Restored(types.FileHash(hash="0" * 16, isexec=False), None)
-        )
-    calls = list[tuple[int, int]]()
-    monkeypatch.setattr(
-        fcntl, "flock", functools.partial(_helper_recorded_flock, fcntl.flock, calls)
-    )
-
-    refused = _flock_mod.exclusive_refused(path, view)
-
-    assert (refused, bool(calls)) == (None, flocked)
-
-
-@pytest.mark.parametrize(
     ("number", "refused"),
     [
         pytest.param(errno.ENOLCK, errno.ENOLCK, id="ENOLCK"),
@@ -671,7 +642,7 @@ def test_flock_refused_names_only_a_refusal_of_flock(
     lock_file = _helper_the_lock_file(tmp_path / "locks")
     monkeypatch.setattr(fcntl, "flock", functools.partial(_helper_refusing, number))
 
-    assert _helper_errno(_flock_mod.flock_refused(lock_file, workspace.DISK)) == refused
+    assert _helper_errno(_flock_mod.flock_refused(lock_file, disk.DISK)) == refused
 
 
 def test_flock_refused_finds_none_where_another_holder_keeps_the_lock(
@@ -684,7 +655,7 @@ def test_flock_refused_finds_none_where_another_holder_keeps_the_lock(
     with _FlockLockService(lock_dir).acquire_many(
         [_helper_make_request("first", _FlockLockMode.WRITE)]
     ):
-        refused = _flock_mod.flock_refused(_flock_mod.lock_path(lock_dir, "first"), workspace.DISK)
+        refused = _flock_mod.flock_refused(_flock_mod.lock_path(lock_dir, "first"), disk.DISK)
         held = not _helper_free_at_once(lock_dir, "first")
 
     assert (refused, held) == (None, True)
@@ -725,7 +696,7 @@ def test_flock_refusal_is_foreseen_as_the_run_meets_it(
     ]
     monkeypatch.setattr(fcntl, "flock", functools.partial(_helper_refusing, number))
 
-    predicted = _flock_mod.acquire_problem(lock_dir, requests, workspace.DISK)
+    predicted = _flock_mod.acquire_problem(lock_dir, requests, disk.DISK)
     with pytest.raises(OSError) as raised:
         _FlockLockService(lock_dir).acquire_many(requests)
 
@@ -763,7 +734,7 @@ def test_flock_refusal_is_foreseen_where_a_lock_link_to_nothing_lands(
         fcntl, "flock", functools.partial(_helper_refusing_in, elsewhere, fcntl.flock)
     )
 
-    predicted = _flock_mod.acquire_problem(lock_dir, requests, workspace.DISK)
+    predicted = _flock_mod.acquire_problem(lock_dir, requests, disk.DISK)
     made_by_the_prediction = (elsewhere / "w.lock").exists()
     with pytest.raises(OSError) as raised:
         _FlockLockService(lock_dir).acquire_many(requests)
@@ -957,7 +928,7 @@ def test_each_artifact_locks_refusal_is_foreseen_in_the_runs_key_order(
         fcntl, "flock", functools.partial(_helper_refusing_files, refused, fcntl.flock)
     )
 
-    predicted = _flock_mod.acquire_problem(lock_dir, requests, workspace.DISK)
+    predicted = _flock_mod.acquire_problem(lock_dir, requests, disk.DISK)
     with pytest.raises(OSError) as raised:
         _FlockLockService(lock_dir).acquire_many(requests)
 
@@ -1046,7 +1017,7 @@ def test_flock_takes_a_lock_whose_filesystem_gives_no_statfs(
     )
 
     try:
-        predicted = _flock_mod.acquire_problem(lock_dir, requests, workspace.DISK)
+        predicted = _flock_mod.acquire_problem(lock_dir, requests, disk.DISK)
     except OSError as raised:
         predicted = raised
     assert predicted is None, f"the prediction refused: {predicted}"
@@ -1078,7 +1049,7 @@ def test_flock_takes_its_locks_when_another_settle_makes_their_directory_meanwhi
         functools.partial(_helper_lexists_after_mkdir, os.path.lexists, lock_dir),
     )
 
-    assert _flock_mod.acquire_problem(lock_dir, requests, workspace.DISK) is None
+    assert _flock_mod.acquire_problem(lock_dir, requests, disk.DISK) is None
     with _FlockLockService(lock_dir).acquire_many(requests):
         assert not _helper_free_at_once(lock_dir, "first"), "the run took no lock"
 
@@ -1098,7 +1069,7 @@ def test_flock_opens_a_fifo_at_a_lock_name_on_a_read_only_mount_as_its_predictio
     requests = [_helper_make_request("first", _FlockLockMode.WRITE)]
     helpers.mount_read_only(monkeypatch, lock_dir)
 
-    predicted = _flock_mod.acquire_problem(lock_dir, requests, workspace.DISK)
+    predicted = _flock_mod.acquire_problem(lock_dir, requests, disk.DISK)
 
     assert predicted is None, f"the prediction refused: {predicted}"
     with _FlockLockService(lock_dir).acquire_many(requests):
@@ -1178,7 +1149,7 @@ def test_flock_foresees_the_open_of_a_lock_link_written_by_name(
     link = _flock_mod.lock_path(lock_dir, "first")
     link.symlink_to(body.format(name=link.name))
 
-    predicted = _flock_mod.open_problem(link, workspace.DISK)
+    predicted = _flock_mod.open_problem(link, disk.DISK)
     opened = _helper_opened(link)
 
     assert (_helper_errno(predicted), opened) == (expected, expected)

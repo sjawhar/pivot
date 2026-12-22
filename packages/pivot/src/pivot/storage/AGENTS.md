@@ -43,8 +43,9 @@ Test: `uv run pytest packages/pivot/tests/storage -n auto`.
   the shallower first (`restore_record.written_listing`). Outputs, tracked data and restores
   otherwise hash every regular file and every link to a cache object (a file left out is lost on
   restore), and raise where an entry's type cannot be read; no restore reads an `=inputs` listing.
-- `ignore.py` is a port of git's matcher; keep it a port (a regex backtracks where `dowild`
-  aborts). `packages/pivot/tests/storage/test_input_ignore_matches_git.py` compares it with git.
+- `ignore.py` and `wildmatch.py` are a port of git's matcher; keep them a port (a regex backtracks
+  where `dowild` aborts). `packages/pivot/tests/storage/test_input_ignore_matches_git.py` compares
+  them with git.
 - `track.discover_pvt_files` finds every `.pvt` that `os.walk` finds: never prune it by directory
   name or stage output. Another stage's `*.pvt` members are decided from its recorded lock or its
   `--no-commit` record (`member_skip.own_member_skip`), never by importing its `pipeline.py`.

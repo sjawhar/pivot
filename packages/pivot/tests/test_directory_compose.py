@@ -18,8 +18,7 @@ import pivot
 from pivot import compose, exceptions, loaders, registry, types
 from pivot.engine import graph, watch
 from pivot.engine.types import StageExecutionState
-from pivot.storage import artifact_lock, store
-from pivot.storage import workspace as workspace_mod
+from pivot.storage import artifact_lock, disk, store
 
 
 @compose.stage
@@ -250,7 +249,7 @@ def test_one_file_consumer_has_an_edge_from_the_producer(tmp_path: pathlib.Path)
     stage_graph = graph.build_graph(stages)
 
     assert graph.get_upstream_stages(stage_graph, "p/_helper_count_one") == ["p/_helper_split"]
-    assert graph.validate_dependency_sources(stages, view=workspace_mod.DISK) == []
+    assert graph.validate_dependency_sources(stages, view=disk.DISK) == []
 
 
 def test_one_file_consumer_takes_the_lock_the_producer_writes_under(

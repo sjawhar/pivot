@@ -9,7 +9,7 @@ import yaml
 
 from pivot import loaders, types
 from pivot.executor import worker
-from pivot.storage import cache, listing, lock, workspace
+from pivot.storage import cache, disk, listing, lock
 from tests import helpers
 
 
@@ -312,7 +312,7 @@ def test_incremental_directory_restores_a_writable_copy_without_mutating_the_cac
     assert output_path.joinpath("nested", "existing.txt").read_text() == "nested seed updated"
     assert output_path.joinpath("nested", "next.txt").read_text() == "next"
     assert types.is_dir_hash(output_hash)
-    members = listing.read(None, output_hash, worker_env, view=workspace.DISK, published=None)
+    members = listing.read(None, output_hash, worker_env, view=disk.DISK, published=None)
     cache_files = {
         entry["relpath"]: cache.get_cache_path(worker_env, entry["hash"])
         for entry in members["files"]

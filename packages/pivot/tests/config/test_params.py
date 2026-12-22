@@ -35,7 +35,7 @@ from pivot import (
 )
 from pivot.compose import Pipeline, stage
 from pivot.executor import settle
-from pivot.storage import cache, lock, workspace
+from pivot.storage import cache, disk, lock
 from pivot.storage import store as store_mod
 
 if TYPE_CHECKING:
@@ -687,7 +687,7 @@ def test_load_params_yaml_leaves_a_variants_rejected_value_to_its_decision(
             project_root=tmp_path,
             tracked=explain.UNTRACKED,
             published=cache.Published(tmp_path / ".pivot" / "cache" / "files"),
-            view=workspace.DISK,
+            view=disk.DISK,
         ),
         force=force,
     )

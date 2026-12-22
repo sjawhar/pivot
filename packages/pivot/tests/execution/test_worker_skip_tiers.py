@@ -7,7 +7,7 @@ import pytest
 
 from pivot import decision_inputs, explain, run_history, skip, types
 from pivot.executor import worker
-from pivot.storage import cache, listing, lock, ownership, stage_files, state, workspace
+from pivot.storage import cache, disk, listing, lock, ownership, stage_files, state
 from pivot.storage import store as store_mod
 from pivot.types import DirHash, FileHash, LockData
 from tests import helpers
@@ -72,7 +72,7 @@ def _restore(
         state_db,
         report_changes=True,
         published=cache.Published(store.cache_dir),
-        through=workspace.DISK,
+        through=disk.DISK,
     )
 
 
@@ -110,9 +110,7 @@ def test_restore_verifies_directory_output(project: pathlib.Path, state_db: stat
     ref = helpers.artifact_ref(helpers.WORKER_STAGE, tag=types.ArtifactTag.DIRECTORY)
     directory = store.prepare_output(ref)
     (directory / "a.txt").write_text("a")
-    output_hash = cache.hash_directory(directory, None, view=workspace.DISK, published=None)[
-        "record"
-    ]
+    output_hash = cache.hash_directory(directory, None, view=disk.DISK, published=None)["record"]
 
     result = _restore(store, [ref], {ref.identity: output_hash}, state_db)
 
@@ -133,7 +131,7 @@ def test_restore_uses_committed_listing_when_its_cache_object_is_missing(
     directory = store.prepare_output(ref)
     member = directory / "a.txt"
     member.write_text("a")
-    hashed = cache.hash_directory(directory, view=workspace.DISK, published=None)
+    hashed = cache.hash_directory(directory, view=disk.DISK, published=None)
     record = hashed["record"]
     files_dir = project / ".pivot" / "cache" / "files"
     cache.copy_to_cache(
@@ -159,7 +157,7 @@ def test_restore_uses_committed_listing_when_its_cache_object_is_missing(
         state_db,
         listing_lock=stage_lock,
         published=cache.Published(store.cache_dir),
-        through=workspace.DISK,
+        through=disk.DISK,
         report_changes=True,
     )
 
@@ -293,7 +291,7 @@ def test_check_lists_every_unavailable_output_and_writes_nothing(
         restore=False,
         report_changes=True,
         published=cache.Published(store.cache_dir),
-        through=workspace.DISK,
+        through=disk.DISK,
     )
     restored = _restore(store, outs, hashes, state_db)
 
@@ -358,7 +356,7 @@ def _old_lock_tree(
     files_only = project / "files-only"
     files_only.mkdir()
     (files_only / "a.txt").write_text("a")
-    hashed = cache.hash_directory(files_only, None, view=workspace.DISK, published=None)
+    hashed = cache.hash_directory(files_only, None, view=disk.DISK, published=None)
     assert hashed["listing"]["empty_dirs"] == []
     listing.store_object(
         project / ".pivot" / "cache" / "files", hashed["record"]["hash"], hashed["data"]
@@ -389,7 +387,7 @@ def test_old_lock_without_empty_dirs_makes_the_stage_run_instead_of_stripping_th
         restore=restore,
         report_changes=True,
         published=cache.Published(store.cache_dir),
-        through=workspace.DISK,
+        through=disk.DISK,
     )
 
     assert result == stage_files.OutputRestoreResult(
@@ -458,7 +456,7 @@ def test_hash_dependencies_reports_unreadable_dependency(
             {"data": helpers.artifact_ref("raw", tag=types.ArtifactTag.INPUT)},
             store,
             state_db,
-            view=workspace.DISK,
+            view=disk.DISK,
             published=None,
         )
     finally:
@@ -486,7 +484,7 @@ def test_hash_dependencies_reports_a_dependency_that_is_not_a_regular_file_by_it
             {"data": helpers.artifact_ref("raw", tag=types.ArtifactTag.INPUT)},
             store,
             state_db,
-            view=workspace.DISK,
+            view=disk.DISK,
             published=None,
         ),
         lambda: helpers.free_fifo(raw),
@@ -515,7 +513,7 @@ def test_hash_dependencies_records_stat_write_backs_for_each_file_it_read(
             },
             store,
             readonly_db,
-            view=workspace.DISK,
+            view=disk.DISK,
             published=None,
         )
 
@@ -568,7 +566,7 @@ def test_run_cache_key_marks_metric_outputs_uncacheable(
             known={info["deps"]["data"].identity: FileHash(hash="0123456789abcdef", isexec=False)},
             tracked=explain.UNTRACKED,
             published=cache.Published(project / ".pivot" / "cache" / "files"),
-            view=workspace.DISK,
+            view=disk.DISK,
         ),
         force=False,
     )
@@ -594,7 +592,7 @@ def test_a_marked_lock_never_restores_from_the_run_cache(
     output_hash = helpers.commit_output(store, out, path)
     path.unlink()
     (project / "raw.txt").write_text("input")
-    dep_hash = store.hash_artifact(dep, state_db, view=workspace.DISK, published=None)
+    dep_hash = store.hash_artifact(dep, state_db, view=disk.DISK, published=None)
     key = run_history.stage_input_hash(
         dict(helpers.WORKER_FINGERPRINT), {}, [dep], {dep.identity: dep_hash}, [out]
     )
@@ -641,7 +639,7 @@ def test_a_marked_lock_never_restores_from_the_run_cache(
             project_root=project,
             tracked=explain.UNTRACKED,
             published=cache.Published(store.cache_dir),
-            view=workspace.DISK,
+            view=disk.DISK,
         ),
         force=False,
     )
@@ -712,7 +710,7 @@ def test_output_check_hands_back_the_files_it_read(project: pathlib.Path) -> Non
             report_changes=True,
             file_hash_entries=entries,
             published=cache.Published(store.cache_dir),
-            through=workspace.DISK,
+            through=disk.DISK,
         )
 
     assert restoration.available

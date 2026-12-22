@@ -26,7 +26,7 @@ import lmdb
 
 from pivot import config, exceptions, expansion, path_policy, read_warnings, registry, types
 from pivot import state_dir as state_dir_mod
-from pivot.storage import artifact_lock, cache, lock, ownership, path_forms, workspace
+from pivot.storage import artifact_lock, cache, disk, lock, ownership, path_forms
 from pivot.storage import removal as removal_mod
 from pivot.storage import state as state_mod
 
@@ -67,7 +67,7 @@ def current_keys(
         default_state_dir=default_state_dir,
         cache_dir=cache_dir,
         published=cache.Published(cache_dir),
-        view=workspace.DISK,
+        view=disk.DISK,
     )
 
 
@@ -427,7 +427,7 @@ class RemovalWrites:
     def view(self) -> state_dir_mod.View:
         """How the removal's checks read the workspace: the walk's view, a prediction's, else the
         disk."""
-        return workspace.DISK if self._foreseen is None else self._foreseen.workspace
+        return disk.DISK if self._foreseen is None else self._foreseen.workspace
 
     def lock_stores(self) -> lock.ForeseenStores | None:
         """How the removal's lock reads keep the listings a lock an older pivot wrote holds

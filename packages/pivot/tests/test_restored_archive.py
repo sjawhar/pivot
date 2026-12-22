@@ -70,20 +70,19 @@ def _helper_import(
         if key == top or key.startswith(top + "."):
             monkeypatch.delitem(sys.modules, key)
     overlay: restored_load.Overlay | None = None
-    if form == "disk":
-        archive.write_bytes(data)
-    else:
+    records = dict[str, str]()
+    if form == "restored":
         digest = xxhash.xxh64(data).hexdigest()
         held = root / "objects" / digest
         held.parent.mkdir(parents=True, exist_ok=True)
         held.write_bytes(data)
         payload = restored_records.file_payload(digest, str(held))
+        records[str(archive)] = restored_records.record(0o100444, payload)
+    else:
+        archive.write_bytes(data)
+    if form != "disk":
         overlay = restored_load.Overlay(
-            restored_records.RecordsBackend(
-                {str(archive): restored_records.record(0o100444, payload)}, path_walk
-            ),
-            path_walk,
-            restored_archive,
+            restored_records.RecordsBackend(records, path_walk), path_walk, restored_archive
         )
     try:
         if overlay is not None:
@@ -244,6 +243,117 @@ def test_an_invalid_archive_member_fails_the_import_as_zipimport_does(
     assert (tmp_path / "lib.zip").exists() is (form == "disk")
 
 
+# A package that finds its templates as `jinja2.PackageLoader` does: only a zipimporter's package
+# lists them in the loader's file table and reads them through its `get_data`.
+_TEMPLATES_INIT = b"""\
+import os
+import zipimport
+
+loader = __spec__.loader
+if not isinstance(loader, zipimport.zipimporter):
+    raise ValueError("no templates directory for " + __name__)
+root = os.path.join(__spec__.submodule_search_locations[0], "templates")
+prefix = root[len(loader.archive) :].lstrip(os.sep) + os.sep
+NAMES = sorted(name for name in loader._get_files() if name.startswith(prefix))
+PAGE = loader.get_data(os.path.join(root, "page.txt"))
+"""
+
+
+@pytest.mark.parametrize("form", ["disk", "untouched", "restored"])
+def test_a_package_reading_templates_through_its_zipimporter_reads_the_archive_it_loads_from(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, form: str
+) -> None:
+    """`ra_tpl`'s import finds its loader a zipimporter, lists its templates in the loader's file
+    table and reads one through `get_data`: from the archive on disk where the run reads it
+    (`disk`) or the overlay leaves it untouched, and from the bytes the run's writes restore
+    where the disk does not hold it yet (`restored`)."""
+    data = _helper_archive(
+        {
+            "ra_tpl/__init__.py": (_TEMPLATES_INIT, zipfile.ZIP_STORED),
+            "ra_tpl/templates/page.txt": (b"held\n", zipfile.ZIP_DEFLATED),
+        }
+    )
+
+    module = _helper_import(tmp_path, data, "ra_tpl", form, monkeypatch)
+
+    assert module.NAMES == ["ra_tpl/templates/page.txt"]
+    assert module.PAGE == b"held\n"
+    assert (tmp_path / "lib.zip").exists() is (form != "restored")
+
+
+# A package that asks its own loader for other modules of its archive, as code holding a
+# zipimporter can: one module's spec (`find_spec`) and the module made from it, and another
+# loaded through the deprecated `load_module`.
+_SIBLINGS_INIT = b"""\
+import importlib.util
+import warnings
+
+loader = __spec__.loader
+found = loader.find_spec("ra_sib_found")
+SAME = found.loader is loader
+found_origin = found.origin
+sibling = importlib.util.module_from_spec(found)
+found.loader.exec_module(sibling)
+FOUND = sibling.VALUE
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore", DeprecationWarning)
+    loaded = loader.load_module("ra_sib_loaded")
+loaded_from = (loaded.VALUE, loaded.__file__, loaded.__loader__ is loader)
+"""
+
+
+@pytest.mark.parametrize("form", ["disk", "untouched", "restored"])
+def test_a_packages_loader_finds_and_loads_the_other_modules_of_the_archive_it_loads_from(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, form: str
+) -> None:
+    """`ra_sib`'s loader, asked for a spec of another module of its archive, gives one with
+    itself as the loader, whose module runs; and it loads a third module through `load_module`:
+    each from the archive on disk where the run reads it, and from the bytes the run's writes
+    restore where the disk does not hold it yet."""
+    data = _helper_archive(
+        {
+            "ra_sib/__init__.py": (_SIBLINGS_INIT, zipfile.ZIP_STORED),
+            "ra_sib_found.py": (b"VALUE = 'found'\n", zipfile.ZIP_DEFLATED),
+            "ra_sib_loaded.py": (b"VALUE = 'loaded'\n", zipfile.ZIP_STORED),
+        }
+    )
+    archive = tmp_path / "lib.zip"
+    monkeypatch.delitem(sys.modules, "ra_sib_loaded", raising=False)
+    try:
+        module = _helper_import(tmp_path, data, "ra_sib", form, monkeypatch)
+    finally:
+        sys.modules.pop("ra_sib_loaded", None)
+
+    assert module.SAME is True
+    assert module.found_origin == str(archive / "ra_sib_found.py")
+    assert module.FOUND == "found"
+    assert module.loaded_from == ("loaded", str(archive / "ra_sib_loaded.py"), True)
+
+
+@pytest.mark.parametrize("form", ["disk", "restored"])
+def test_invalidating_a_restored_archives_loader_leaves_zipimports_directories_as_they_are(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, form: str
+) -> None:
+    """`ra_inv`'s import invalidates its loader's caches. zipimport's own loader drops the
+    process-wide directory it read of the archive's path, read again from that file (`disk`).
+    The bytes a restore leaves are what the run's disk holds there, so a restored archive's
+    loader leaves that directory as it stands, here one of other bytes (`restored`)."""
+    data = _helper_archive(
+        {"ra_inv/__init__.py": (b"__spec__.loader.invalidate_caches()\n", zipfile.ZIP_STORED)}
+    )
+    monkeypatch.setattr(
+        zipimport, "_zip_directory_cache", dict(vars(zipimport)["_zip_directory_cache"])
+    )
+    directories = cast("dict[str, object]", vars(zipimport)["_zip_directory_cache"])
+    stale = dict[str, object]()
+    if form == "restored":
+        directories[str(tmp_path / "lib.zip")] = stale
+
+    _helper_import(tmp_path, data, "ra_inv", form, monkeypatch)
+
+    assert directories.get(str(tmp_path / "lib.zip")) is (None if form == "disk" else stale)
+
+
 def test_source_inspection_uses_zipimports_sibling_source_when_bytecode_runs(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -308,7 +418,7 @@ def test_get_code_and_execution_keep_the_selected_bytecode_but_source_matches_zi
     assert found.loader.get_source("ra_selected") == expected_source == _SOURCE.decode()
     assert expected_code is not None and code.co_code == expected_code.co_code
     assert not (tmp_path / "lib.zip").exists()
-    with pytest.raises(ImportError, match="cannot handle other_name"):
+    with pytest.raises(zipimport.ZipImportError, match="can't find module 'other_name'"):
         found.loader.get_code("other_name")
 
 
@@ -431,7 +541,7 @@ def test_an_archives_table_and_member_reads_are_zipimports(
     archive.write_bytes(data)
     native = zipimport.zipimporter(str(archive / inside))
     files = cast("dict[str, tuple[object, ...]]", vars(type(native))["_get_files"](native))
-    members = restored_archive.table(data)
+    members = restored_archive.table(restored_archive.reads_of(data), len(data))
     found = restored_archive.spec(data, str(archive), inside, "observed")
 
     assert members is not None
@@ -439,6 +549,9 @@ def test_an_archives_table_and_member_reads_are_zipimports(
         name: entry[1:] for name, entry in files.items()
     }
     assert found is not None and isinstance(found.loader, restored_archive.Loader)
+    assert isinstance(found.loader, zipimport.zipimporter)
+    assert (found.loader.archive, found.loader.prefix) == (native.archive, native.prefix)
+    assert vars(type(found.loader))["_get_files"](found.loader) == files
     for name in files:
         assert found.loader.get_data(f"{archive}/{name}") == native.get_data(name)
 

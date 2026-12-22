@@ -1,3 +1,9 @@
+"""Distribution names as PEP 503 normalises them and PEP 508 spells them, for the configuration's
+`core.keyed_index_distributions` and for the installed distributions alike.
+
+A leaf: it imports nothing from pivot, so `config.models` can validate a name without importing
+`installed_distributions`, which imports `pivot.storage`, which imports the configuration."""
+
 import re
 
 REQUIREMENT_NAME = re.compile(r"[A-Z0-9](?:[A-Z0-9._-]*[A-Z0-9])?", re.IGNORECASE)

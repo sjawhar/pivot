@@ -53,7 +53,7 @@ from gcloud.aio import storage as gcloud_storage
 
 from pivot import run_history, skip, types
 from pivot.remote import keys
-from pivot.storage import cache, listing, lock, state, workspace
+from pivot.storage import cache, disk, listing, lock, state
 from tests import buckets, deep_input_support, helpers
 from tests.cli import keep_going_agreement, map_removal_project
 
@@ -3524,7 +3524,7 @@ def _listed_files(clone: pathlib.Path, stage: str) -> set[str]:
     (record,) = _lock_data(clone, stage)["output_hashes"].values()
     assert types.is_dir_hash(record), record
     listed = listing.read(
-        None, record, clone / ".pivot" / "cache" / "files", view=workspace.DISK, published=None
+        None, record, clone / ".pivot" / "cache" / "files", view=disk.DISK, published=None
     )
     return {member["hash"] for member in listed["files"]}
 
@@ -3714,9 +3714,9 @@ def _shared_unstored_listing(made: _Clones, bucket: buckets.S3Bucket) -> _Existi
     cached.unlink()
     _lose(bucket, (listed,))
     committed = listing.output_listing_path(lock.get_stages_dir(made.a / ".pivot"), identity)
-    assert listing.read(committed, record, files_dir, view=workspace.DISK, published=None)[
-        "files"
-    ], "the committed listing stays readable"
+    assert listing.read(committed, record, files_dir, view=disk.DISK, published=None)["files"], (
+        "the committed listing stays readable"
+    )
     assert not cached.exists(), "the listing is absent from the local cache before either push"
     assert keys.hash_to_key(_PREFIX, listed) not in _bucket_keys(bucket, f"{_PREFIX}files/"), (
         "the listing is absent from the remote before either push"
@@ -4086,9 +4086,7 @@ def _listing_from_another_stage(
     a_files = made.a / ".pivot" / "cache" / "files"
     written = {
         member["relpath"]: cache.get_cache_path(a_files, member["hash"]).read_bytes().decode()
-        for member in listing.read(None, record, a_files, view=workspace.DISK, published=None)[
-            "files"
-        ]
+        for member in listing.read(None, record, a_files, view=disk.DISK, published=None)["files"]
     }
     (made.b / "data" / "raw" / "files.json").write_text(json.dumps(written))
     ran = helpers.run_pivot(made.b, made.home, "repro", "--jsonl", extra_env=bucket.remote.env)
@@ -4105,7 +4103,7 @@ def _listing_from_another_stage(
     cache.get_cache_path(b_files, listed).unlink()
     _lose(bucket, (listed,))
     committed = listing.output_listing_path(lock.get_stages_dir(made.b / ".pivot"), identity)
-    assert listing.read(committed, tree, b_files, view=workspace.DISK, published=None)["files"], (
+    assert listing.read(committed, tree, b_files, view=disk.DISK, published=None)["files"], (
         "p/tree's listing stays readable"
     )
     lost = keys.hash_to_key(_PREFIX, listed)

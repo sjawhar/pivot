@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 from pivot import cli, config, project, types
 from pivot.cli import _checkout_restore
 from pivot.remote import storage as remote_storage
-from pivot.storage import cache, listing, ownership, state, track, workspace
+from pivot.storage import cache, disk, listing, ownership, state, track
 
 if TYPE_CHECKING:
     import click.testing
@@ -51,7 +51,7 @@ def _helper_write_tracked_directory(data_dir: pathlib.Path, record: types.HashIn
     """Write data_dir's .pvt and committed .pvt.listing for a cached directory (as `pivot track`)."""
     assert types.is_dir_hash(record)
     pvt_path = track.get_pvt_path(data_dir)
-    data = listing.read_bytes(None, record, config.get_cache_dir() / "files", view=workspace.DISK)
+    data = listing.read_bytes(None, record, config.get_cache_dir() / "files", view=disk.DISK)
     listing.write(listing.tracked_listing_path(pvt_path), data)
     track.write_pvt_file(
         pvt_path,
@@ -270,7 +270,7 @@ def _helper_restore_only_missing(root: pathlib.Path, v2_hash: types.DirHash) -> 
         _checkout_restore.Expected(
             v2_hash,
             functools.partial(
-                listing.read, None, v2_hash, cache_dir, view=workspace.DISK, published=None
+                listing.read, None, v2_hash, cache_dir, view=disk.DISK, published=None
             ),
         ),
         cache_dir,
@@ -282,7 +282,7 @@ def _helper_restore_only_missing(root: pathlib.Path, v2_hash: types.DirHash) -> 
             restored=v2_hash,
             claims=None,
             published=cache.Published(cache_dir),
-            view=workspace.DISK,
+            view=disk.DISK,
         ),
     )
     return outcome.result
@@ -392,7 +392,7 @@ def test_checkout_only_missing_takes_unchanged_hashes_from_state_db(
     """Copied files whose StateDB entry still matches (as after `pivot status`) are not read."""
     data_dir = _helper_track_directory(project.get_project_root())
     with state.StateDB(config.get_state_dir()) as db:
-        _ = cache.hash_directory(data_dir, db, view=workspace.DISK, published=None)
+        _ = cache.hash_directory(data_dir, db, view=disk.DISK, published=None)
     opened = mocker.patch.object(cache, "open", create=True, side_effect=open)
 
     result = runner.invoke(cli.cli, ["checkout", "--only-missing", "data/ext"])

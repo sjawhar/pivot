@@ -29,7 +29,7 @@ import yaml
 from pivot import display, exceptions, gc_guard, run_history, skip, types, yaml_config
 from pivot.remote import batch, blobs, keys
 from pivot.remote import config as remote_config
-from pivot.storage import cache, listing, lock, state, workspace
+from pivot.storage import cache, disk, listing, lock, state, workspace
 
 if TYPE_CHECKING:
     import threading
@@ -385,7 +385,7 @@ def _members(record: types.DirHash, published: cache.Published) -> listing.DirLi
             None,
             record,
             published.cache_dir,
-            view=workspace.DISK,
+            view=disk.DISK,
             recorded_by=listing.RUN_CACHE_ROW_RECORDS,
             published=published,
         )
@@ -959,7 +959,7 @@ def stage_row(
     if lock_data is None:
         why = _unreadable_lock(
             lock.resolve_stage_lock_path(
-                stage_lock.stages_dir, stage_name, workspace.DISK, published=None
+                stage_lock.stages_dir, stage_name, disk.DISK, published=None
             )
         )
         return None if why is None else RowPush("failed", 0, why)
@@ -988,7 +988,7 @@ def stage_row(
             )
     except RecursionError:
         lock_path = lock.resolve_stage_lock_path(
-            stage_lock.stages_dir, stage_name, workspace.DISK, published=None
+            stage_lock.stages_dir, stage_name, disk.DISK, published=None
         )
         return RowPush(
             "failed",

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from pivot import exceptions, explain, loaders, types
-from pivot.storage import cache, listing, lock, stage_files, workspace
+from pivot.storage import cache, disk, listing, lock, stage_files
 from tests import buckets, helpers
 from tests import test_status_run_cache_walk as walk
 from tests.cli import test_shared_run_cache as shared
@@ -104,7 +104,7 @@ def test_a_read_past_a_refused_committed_listing_takes_a_downloaded_one_as_the_r
             run_root / "p=out.listing",
             record,
             run_root / "files",
-            view=workspace.DISK,
+            view=disk.DISK,
             published=None,
         )
         run_warnings = [r.getMessage().replace(str(run_root), "<root>") for r in caplog.records]
@@ -114,7 +114,7 @@ def test_a_read_past_a_refused_committed_listing_takes_a_downloaded_one_as_the_r
                 predicted_root / "p=out.listing",
                 record,
                 predicted_root / "files",
-                view=workspace.DISK,
+                view=disk.DISK,
                 published=published,
             )
             for _ in range(2)
@@ -147,7 +147,7 @@ def test_a_read_with_no_committed_listing_takes_a_downloaded_one_without_a_word(
             tmp_path / "p=out.listing",
             record,
             tmp_path / "files",
-            view=workspace.DISK,
+            view=disk.DISK,
             published=published,
         )
 
@@ -169,9 +169,7 @@ def test_a_read_past_a_refused_committed_listing_takes_no_listing_downloaded_at_
     published.add_row(set[str](), {other["hash"]: _OTHER_MEMBERS})
 
     with pytest.raises(exceptions.ListingUnavailableError, match=r"p=out\.listing"):
-        listing.read(
-            committed, record, tmp_path / "files", view=workspace.DISK, published=published
-        )
+        listing.read(committed, record, tmp_path / "files", view=disk.DISK, published=published)
 
 
 _RECORD = listing.record_of(_MEMBERS, listing.encode(_MEMBERS))
@@ -218,7 +216,7 @@ def test_a_downloaded_listing_that_does_not_fit_its_record_is_refused_in_the_run
             None,
             record,
             run_files,
-            view=workspace.DISK,
+            view=disk.DISK,
             recorded_by=listing.RUN_CACHE_ROW_RECORDS,
             published=None,
         )
@@ -248,7 +246,7 @@ def test_a_downloaded_listing_that_does_not_fit_its_record_is_refused_in_the_run
         unreadable,
         resolved=lambda _directory, _hash: explain.WalkListing(downloaded),
         published=cache.Published(files),
-        view=workspace.DISK,
+        view=disk.DISK,
     )
     with caplog.at_level(logging.WARNING, logger="pivot.storage.stage_files"):
         checked = stage_files.restore_outputs_to_hashes(
@@ -260,7 +258,7 @@ def test_a_downloaded_listing_that_does_not_fit_its_record_is_refused_in_the_run
             report_changes=True,
             recorded_by=listing.RUN_CACHE_ROW_RECORDS,
             published=published,
-            through=workspace.DISK,
+            through=disk.DISK,
         )
 
     place = named.format(path=cache.get_cache_path(files, record["hash"]), hash=record["hash"])
@@ -306,7 +304,7 @@ def test_an_empty_file_object_downloaded_at_an_empty_listings_hash_reads_as_no_f
         None,
         record,
         files,
-        view=workspace.DISK,
+        view=disk.DISK,
         recorded_by=listing.RUN_CACHE_ROW_RECORDS,
         published=published,
     )
@@ -315,7 +313,7 @@ def test_an_empty_file_object_downloaded_at_an_empty_listings_hash_reads_as_no_f
         None,
         record,
         files,
-        view=workspace.DISK,
+        view=disk.DISK,
         recorded_by=listing.RUN_CACHE_ROW_RECORDS,
         published=None,
     )
@@ -339,7 +337,7 @@ def test_an_undecodable_object_downloaded_at_a_listings_hash_is_refused_in_the_r
             None,
             record,
             files,
-            view=workspace.DISK,
+            view=disk.DISK,
             recorded_by=listing.RUN_CACHE_ROW_RECORDS,
             published=published,
         )
@@ -349,7 +347,7 @@ def test_an_undecodable_object_downloaded_at_a_listings_hash_is_refused_in_the_r
             None,
             record,
             files,
-            view=workspace.DISK,
+            view=disk.DISK,
             recorded_by=listing.RUN_CACHE_ROW_RECORDS,
             published=None,
         )

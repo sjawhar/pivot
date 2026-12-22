@@ -220,7 +220,7 @@ def clear_path(path: pathlib.Path) -> None:
     if not stat.S_ISDIR(mode):
         unlink(path)
         return
-    with run_writes.noting():
+    with run_writes.noting([path]):
         _rmtree(path)
 
 
@@ -230,7 +230,7 @@ def unlink(path: pathlib.Path) -> None:
     the disk again, also after an unlink that fails, whose chmod may have written
     (``run_writes.noting``). Never chmod the file: it may be a hardlink to the read-only cache.
     A directory at ``path`` is never removed: unlink fails on it."""
-    with run_writes.noting():
+    with run_writes.noting([path]):
         try:
             path.unlink()
         except PermissionError as perm_err:
@@ -277,19 +277,31 @@ def clear_problem(
         found = view.lstat(path)
     except OSError as error:
         return None if error.errno in state_dir_mod.NO_FILE_ERRNO else error
-    removal = _Removal(state_dir_mod.entry_on_read_only(view, path), view, removed)
     if stat.S_ISDIR(found.st_mode):
-        return _rmtree_problem(path, removal)
-    return _unlink_problem(path, removal)
+        return _rmtree_problem(
+            path, _Removal(state_dir_mod.entry_on_read_only(view, path), view, removed)
+        )
+    return unlink_problem(path, view, removed)
+
+
+def unlink_problem(
+    path: pathlib.Path, view: workspace.Foreseen, removed: list[pathlib.Path] | None = None
+) -> OSError | None:
+    """The error ``unlink(path)`` of the file or symlink at ``path`` raises, as reads through
+    ``view`` tell, or None (``_unlink_problem``), with ``clear_problem``'s reads and its
+    ``removed``."""
+    return _unlink_problem(
+        path, _Removal(state_dir_mod.entry_on_read_only(view, path), view, removed)
+    )
 
 
 def rename_problem(path: pathlib.Path, view: workspace.Foreseen) -> OSError | None:
     """The error a rename of the entry at ``path`` to another name in its directory meets, as
     reads tell, after ``make_parent_writable``'s retry (``cache._remove_checked``'s rename aside):
-    the checks of the unlink's (``_unlink_problem``), since both write the directory holding the
+    the checks of the unlink's (``unlink_problem``), since both write the directory holding the
     entry, with each chmod they foresee kept in ``view``. What a rename alone meets (a mount
     point, a filesystem that cannot rename the entry) is the run's alone."""
-    return _unlink_problem(path, _Removal(state_dir_mod.entry_on_read_only(view, path), view, None))
+    return unlink_problem(path, view)
 
 
 def plain_unlink_problem(path: pathlib.Path, view: workspace.Foreseen) -> OSError | None:

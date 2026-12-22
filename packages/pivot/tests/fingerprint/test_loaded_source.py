@@ -35,7 +35,7 @@ from tests.fingerprint import source_races
 from pivot import discovery, exceptions, fingerprint, loaded_source, skip
 from pivot.executor import core as executor_core
 from pivot.executor import worker
-from pivot.storage import workspace
+from pivot.storage import disk
 
 pytestmark = pytest.mark.usefixtures("isolated_record")
 
@@ -1588,7 +1588,7 @@ def test_a_forward_clock_step_after_an_edit_cannot_show_the_edit_came_before_the
     loaded_source.record_unseen_modules()
 
     assert module.value() == "v1"
-    assert _reason(module.__name__) == _unseen("its file changed after this process started")
+    assert _reason(module.__name__) == _unseen(loaded_source._CHANGED_BEFORE_START)
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads the boot clock")
@@ -2182,7 +2182,7 @@ def test_source_ownership_follows_the_loaded_module_object(
         loaded_source.record_unseen_modules()
         assert name not in loaded_source.digests()
     path.write_bytes(source_races.EDITED)
-    assert loaded_source.changed_files(old_snapshot, workspace.DISK) == [str(path)]
+    assert loaded_source.changed_files(old_snapshot, disk.DISK) == [str(path)]
     assert loaded_source.check_stage({}, (), {name}, "", None) == ([], [])
     assert loaded_source.token() == loaded_source._token_of(loaded_source.digests())
 
@@ -2198,7 +2198,7 @@ def test_a_snapshot_file_with_no_record_that_became_a_fifo_is_changed_without_wa
     assert loaded_source.digest(str(path)) is None
 
     changed = helpers.call_without_waiting(
-        lambda: loaded_source.changed_files(frozenset({(str(path), "0" * 16)}), workspace.DISK),
+        lambda: loaded_source.changed_files(frozenset({(str(path), "0" * 16)}), disk.DISK),
         lambda: helpers.free_fifo(path),
         timeout=10,
     )

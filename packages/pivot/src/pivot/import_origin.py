@@ -12,16 +12,25 @@ Pivot cannot measure (`report_worker_origins`).
 
 from __future__ import annotations
 
-import builtins
 import importlib.machinery
-import importlib.util
+import marshal
 import os
 import sys
 import types
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Sequence
+    from typing import Any
+
+    # What a forked copy answers for one package's names (`report_worker_origins`): their
+    # origins, the facts and conflicting facts its imports read, and the platform limits met.
+    type Apart = tuple[
+        dict[str, tuple[Origin | None, bool]],
+        tuple[tuple[tuple[str, str], object], ...],
+        tuple[tuple[str, str], ...],
+        tuple[str, ...],
+    ]
 
     type PathFinder = Callable[[str, list[str]], importlib.machinery.ModuleSpec | None]
     type MetaFinder = Callable[
@@ -260,8 +269,12 @@ def report_worker_origins(
     the origin of the spec an import would find (`find_spec`), or None when nothing would; and
     whether startup imported it, which no file the worker's `sys.path` reaches can then shadow.
     The module itself is not imported, but the package holding it is, as a worker's import of
-    the module imports it first (`_ImportNotes.package`): its `__init__` can extend its `__path__`
+    the module imports it first, and each module whose load `LazyLoader` deferred is then run
+    (`restored_load.Overlay.run_deferred`): its `__init__` can extend its `__path__`
     (`pkgutil.extend_path`), and the module is searched in the path it left (`loaded_path`).
+    Each package is imported from the state startup left, so no name's answer depends on the
+    other names asked: in a forked copy of this interpreter for every package but the last, or,
+    where another thread runs here, in a new interpreter started as this one was.
     The paths the run's writes before the stage change, which this interpreter cannot see on
     the disk, are read by its imports as those writes leave them (`restored_load.Overlay`,
     through `restored`, over the records of `records`, with the walk of `walk` and the archive
@@ -270,12 +283,11 @@ def report_worker_origins(
     `importlib.resources` too, from the archive's bytes they leave). Any other file the code it
     runs reads itself, outside the import system (an `__init__` that opens a data file), is read
     as the disk stands before those writes: the accepted file-read case
-    (`docs/concepts/caching.md`). A name whose package's imports reach a loader the overlay
-    cannot measure (`restored_load.Overlay.unmodelled`) has the origin `("unmodelled", <why>)`.
-    Import edges include requests answered from `sys.modules`, so asking another name first
-    does not hide that loader. The same overlay serves the hidden-dependency probe. An error
-    an import raises is reported as a finder's is. The report has its own descriptor because
-    startup code may write to stdout.
+    (`docs/concepts/caching.md`). A name whose package's import looks up or loads a module
+    through a loader the overlay cannot measure (`restored_load.Overlay.unmodelled`) has the
+    origin `("unmodelled", <why>)`. The same overlay serves the hidden-dependency probe. An
+    error an import raises is reported as a finder's is. The report has its own descriptor
+    because startup code may write to stdout.
 
     Input: NUL-separated fields, encoded with `os.fsencode`: the number of names, the names,
     the changed entries (`restored_records.fields`), then the worker's search-path entries.
@@ -286,52 +298,104 @@ def report_worker_origins(
     are observed too, so a cached confirmation is checked against the exact facts its
     interpreter read.
     """
-    fields = iter(os.fsdecode(sys.stdin.buffer.read()).split("\0"))
-    names = [next(fields) for _ in range(int(next(fields)))]
-    changes = records.RecordsBackend.read(fields, walk)
-    path = list(fields)
+    fields = os.fsdecode(sys.stdin.buffer.read()).split("\0")
+    count = int(fields[0])
+    names = fields[1 : count + 1]
+    section = iter(fields[count + 1 :])
+    changes = records.RecordsBackend.read(section, walk)
+    path = list(section)
+    given = fields[count + 1 : len(fields) - len(path)]
     sys.path = path
     started = dict(sys.modules)
     observed = dict[tuple[str, str], object]()
     conflicts = set[tuple[str, str]]()
 
-    def observe(op: str, found: str, answer: object) -> None:
-        if isinstance(answer, bytes):
-            answer = restored.read_answer(answer)
-        key = op, found
+    def keep(key: tuple[str, str], answer: object) -> None:
         if key not in observed:
             observed[key] = answer
         elif observed[key] != answer:
             conflicts.add(key)
 
+    def observe(op: str, found: str, answer: object) -> None:
+        keep((op, found), restored.read_answer(answer) if isinstance(answer, bytes) else answer)
+
     changed = restored.Overlay(changes, walk, archive, observe=observe)
-    changed.install(importlib.machinery.PathFinder)
-    results = dict[str, tuple[Origin | None, bool]]()
-    notes = _ImportNotes(changed)
-    notes.install()
-    try:
-        for name in names:
-            module = started.get(name)
-            if isinstance(module, types.ModuleType):
-                results[name] = (of_module(module), True)
-                continue
-            found: Origin | None
+
+    def origins_of(package: str, group: list[str]) -> dict[str, tuple[Origin | None, bool]]:
+        start = len(changed.unmodelled)
+        failed: Origin | None = None
+        if package:
             try:
-                notes.package(name)
-                spec = find_spec(
-                    name, path, path_finder=changed.path_spec, package_path=loaded_path
-                )
-            except Exception as exc:  # noqa: BLE001 - a finder's error is reported, not raised
-                found = ("unknown", f"{type(exc).__name__}: {exc}")
-            else:
-                found = None if spec is None else of_spec(spec, realpath=changed.realpath)
-            results[name] = (found, False)
+                importlib.import_module(package)
+            except Exception as exc:  # noqa: BLE001 - an import's error is reported, not raised
+                failed = ("unknown", f"{type(exc).__name__}: {exc}")
+            changed.run_deferred()
+        notes = [why for _held, why in changed.unmodelled[start:]]
+        found = dict[str, tuple[Origin | None, bool]]()
+        for name in group:
+            origin = failed
+            if failed is None:
+                try:
+                    spec = find_spec(
+                        name, path, path_finder=changed.path_spec, package_path=loaded_path
+                    )
+                except Exception as exc:  # noqa: BLE001 - a finder's error is reported
+                    origin = ("unknown", f"{type(exc).__name__}: {exc}")
+                else:
+                    origin = None if spec is None else of_spec(spec, realpath=changed.realpath)
+            found[name] = (("unmodelled", min(notes)) if notes else origin, False)
+        return found
+
+    def origins_apart(package: str, group: list[str]) -> Apart:
+        limits = len(restored.PLATFORM_LIMITS)
+        return (
+            origins_of(package, group),
+            tuple(observed.items()),
+            tuple(conflicts),
+            tuple(restored.PLATFORM_LIMITS[limits:]),
+        )
+
+    results = dict[str, tuple[Origin | None, bool]]()
+    packages = dict[str, list[str]]()
+    for name in names:
+        module = started.get(name)
+        if isinstance(module, types.ModuleType):
+            results[name] = (of_module(module), True)
+        else:
+            packages.setdefault(name.rpartition(".")[0], []).append(name)
+    top = packages.pop("", [])
+    groups = list(packages.items())
+    reported = list[str]()
+    changed.install(importlib.machinery.PathFinder)
+    try:
+        for package, group in groups[:-1]:
+            if _threads() > 1:
+                # A fork copies a lock another thread holds as held, which its copy never frees.
+                asked = os.fsencode("\0".join([str(len(group)), *group, *given, *path]))
+                reported.append(_new_interpreter_report(report_fd, asked))
+                continue
+            found, seen, met, limits = cast("Apart", _forked(origins_apart, package, group))
+            results.update(found)
+            for key, seen_answer in seen:
+                keep(key, seen_answer)
+            conflicts.update(met)
+            restored.PLATFORM_LIMITS.extend(limits)
+        results.update(origins_of("", top))
+        for package, group in groups[-1:]:
+            results.update(origins_of(package, group))
     finally:
-        notes.close()
         changed.close()
-    for name, (_found, at_start) in results.items():
-        if not at_start and (why := notes.reason(name)) is not None:
-            results[name] = (("unmodelled", why), False)
+    if reported:
+        # Imported once every name is answered, so no import the names ran found it loaded.
+        import ast
+
+        for text in reported:
+            values = cast("dict[str, Any]", ast.literal_eval(text))
+            results.update(values["origins"])
+            for op, found, seen_answer in values["observed"]:
+                keep((op, found), seen_answer)
+            conflicts.update(values["conflicts"])
+            restored.PLATFORM_LIMITS.extend(values["platform_limits"])
     with os.fdopen(report_fd, "w", encoding="utf-8") as report:
         report.write(
             repr(
@@ -347,111 +411,80 @@ def report_worker_origins(
         )
 
 
-class _ImportNotes:
-    """Imports reached by each package, including requests answered from `sys.modules`, and
-    the loader notes they reach. Python skips the finder and loader for such a request, so
-    loader notes alone depend on which package was imported first."""
+def _threads() -> int:
+    """The threads this process runs: as the kernel lists them where it does, as CPython's own
+    warning on a fork counts them, else its Python threads."""
+    try:
+        return len(os.listdir("/proc/self/task"))
+    except OSError:
+        return len(sys._current_frames())  # pyright: ignore[reportPrivateUsage] - each thread's frame, with no import of threading
 
-    def __init__(self, overlay: Any) -> None:
-        self._overlay: Any = overlay
-        self._edges: dict[str, set[str]] = {}
-        self._notes: dict[str, str] = {}
-        self._import: Callable[..., types.ModuleType] = builtins.__import__
-        self._module: Callable[..., types.ModuleType] = importlib.import_module
-        self._spec: Callable[..., importlib.machinery.ModuleSpec | None] = importlib.util.find_spec
 
-    def install(self) -> None:
-        builtins.__import__ = self.imported
-        importlib.import_module = self.module
-        importlib.util.find_spec = self.spec
+def _new_interpreter_report(report_fd: int, asked: bytes) -> str:
+    """The report a new interpreter, started as this one was (`sys.orig_argv`) but writing to a
+    pipe of this one in place of `report_fd`, writes once asked `asked` on its standard input,
+    its standard output discarded and its errors written where this one's go. Where it fails,
+    this process exits as it did."""
+    reports, report = os.pipe()
+    inputs, given = os.pipe()
+    os.set_inheritable(report, True)
+    start = len(sys.orig_argv) - len(sys.argv) + 1
+    command = [*sys.orig_argv[:start], *sys.argv[1:]]
+    command[start - 1 + sys.argv.index(str(report_fd))] = str(report)
+    try:
+        pid = os.posix_spawn(
+            sys.executable,
+            command,
+            os.environ,
+            file_actions=[
+                (os.POSIX_SPAWN_DUP2, inputs, 0),
+                (os.POSIX_SPAWN_OPEN, 1, os.devnull, os.O_WRONLY, 0),
+            ],
+        )
+    finally:
+        os.close(inputs)
+        os.close(report)
+    with os.fdopen(given, "wb") as stdin:
+        stdin.write(asked)
+    with os.fdopen(reports, "rb") as read:
+        text = read.read().decode()
+    code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    if code > 0:
+        raise SystemExit(code)
+    if code < 0:
+        raise SystemExit(f"Pivot's new interpreter ended by signal {-code}")
+    return text
 
-    def close(self) -> None:
-        builtins.__import__ = self._import
-        importlib.import_module = self._module
-        importlib.util.find_spec = self._spec
 
-    def _edge(self, owner: str, name: str) -> None:
-        edges = self._edges.setdefault(owner, set())
-        while name:
-            edges.add(name)
-            name = name.rpartition(".")[0]
-
-    def _keep(self, owner: str, start: int) -> None:
-        for index in range(start, len(self._overlay.unmodelled)):
-            held, why = self._overlay.unmodelled[index]
-            self._notes[held] = min(why, self._notes.get(held, why))
-            self._edge(owner, held)
-
-    def package(self, name: str) -> None:
-        package = name.rpartition(".")[0]
-        if package:
-            start = len(self._overlay.unmodelled)
-            try:
-                self._module(package)
-            finally:
-                self._keep(package, start)
-
-    def imported(
-        self,
-        name: str,
-        globals: Mapping[str, object] | None = None,
-        locals: Mapping[str, object] | None = None,
-        fromlist: Sequence[str] | None = (),
-        level: int = 0,
-    ) -> types.ModuleType:
-        namespace: Mapping[str, object] = {} if globals is None else globals
-        owner = str(namespace.get("__name__", ""))
-        absolute = name
-        if level:
-            package = namespace.get("__package__")
-            if isinstance(package, str):
-                absolute = importlib.util.resolve_name("." * level + name, package)
-        self._edge(owner, absolute)
-        for member in fromlist or ():
-            if member != "*":
-                self._edge(owner, absolute + "." + member)
-        start = len(self._overlay.unmodelled)
+def _forked[**P](work: Callable[P, object], *args: P.args, **kwargs: P.kwargs) -> object:
+    """What `work(*args, **kwargs)` returns in a forked copy of this process, so nothing it
+    imports or changes reaches this one, given back marshalled through a pipe. Where `work`
+    raises, the copy prints the error and this process exits as the copy did."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    read, write = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(read)
+        code = 0
         try:
-            return self._import(name, globals, locals, fromlist, level)
+            with os.fdopen(write, "wb") as given:
+                result = work(*args, **kwargs)
+                given.write(marshal.dumps(result))  # pyright: ignore[reportArgumentType] - a report holds only the literals marshal writes
+        except BaseException as error:  # noqa: BLE001 - the copy ends here whatever ended its work
+            sys.excepthook(type(error), error, error.__traceback__)
+            code = 1
         finally:
-            self._keep(owner, start)
-
-    def module(self, name: str, package: str | None = None) -> types.ModuleType:
-        caller = sys._getframe(1)  # pyright: ignore[reportPrivateUsage] - the importing module
-        owner = str(caller.f_globals.get("__name__", ""))
-        absolute = importlib.util.resolve_name(name, package) if name.startswith(".") else name
-        self._edge(owner, absolute)
-        start = len(self._overlay.unmodelled)
-        try:
-            return self._module(name, package)
-        finally:
-            self._keep(owner, start)
-
-    def spec(self, name: str, package: str | None = None) -> importlib.machinery.ModuleSpec | None:
-        caller = sys._getframe(1)  # pyright: ignore[reportPrivateUsage] - the asking module
-        owner = str(caller.f_globals.get("__name__", ""))
-        absolute = importlib.util.resolve_name(name, package) if name.startswith(".") else name
-        self._edge(owner, absolute)
-        start = len(self._overlay.unmodelled)
-        try:
-            return self._spec(name, package)
-        finally:
-            self._keep(owner, start)
-
-    def reason(self, name: str) -> str | None:
-        package = name.rpartition(".")[0]
-        pending = list[str]()
-        while package:
-            pending.append(package)
-            package = package.rpartition(".")[0]
-        reached = set[str]()
-        reasons = list[str]()
-        while pending:
-            module = pending.pop()
-            if not module or module in reached:
-                continue
-            reached.add(module)
-            if module in self._notes:
-                reasons.append(self._notes[module])
-            pending.extend(self._edges.get(module, ()))
-        return min(reasons) if reasons else None
+            sys.stdout.flush()
+            sys.stderr.flush()
+            # Neither this process's exit handlers nor the frames of its caller run in the copy.
+            os._exit(code)
+    os.close(write)
+    with os.fdopen(read, "rb") as given:
+        data = given.read()
+    code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    if code > 0:
+        raise SystemExit(code)
+    if code < 0:
+        raise SystemExit(f"Pivot's copy of this interpreter ended by signal {-code}")
+    return marshal.loads(data)

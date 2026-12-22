@@ -300,6 +300,38 @@ def test_archive_byte_checks_reuse_a_digest_without_retaining_the_archive_bytes(
     assert retained < 2**20, retained
 
 
+def test_later_lookups_through_a_view_read_only_the_members_of_a_search_path_archive(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first lookup through a prediction's view reads a search path archive whole, for the
+    digest its bytes fact answers; each later lookup through that view keeps that digest and the
+    archive's table, and reads only the members it selects: a 16 MiB archive peaks below 1 MiB
+    in each."""
+    root = tmp_path.resolve()
+    archive = root / "lib.zip"
+    with zipfile.ZipFile(archive, "w") as written:
+        written.writestr("vr_za.py", "A = 1\n")
+        written.writestr("large.bin", b"x" * 2**24)
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    sys.path_importer_cache.pop(str(archive), None)
+    stores = lock.ForeseenStores(cache.Published(root / "cache"), workspace.Foreseen.empty())
+    first = view_finder.find_spec("vr_za", [str(archive)], stores)
+    assert first is not None and first.origin == str(archive / "vr_za.py")
+    del first
+
+    tracemalloc.start()
+    try:
+        for _ in range(3):
+            found = view_finder.find_spec("vr_za", [str(archive)], stores)
+            assert found is not None and found.origin == str(archive / "vr_za.py")
+            del found
+        _retained, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 2**20, peak
+
+
 def _helper_directory(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib.Path:
     """The project root `root`, holding `vr_ff.py`, as a search path entry."""
     del monkeypatch

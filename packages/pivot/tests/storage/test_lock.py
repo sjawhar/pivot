@@ -15,7 +15,7 @@ import yaml
 
 from pivot import decision_inputs, exceptions, explain, project, skip, yaml_config
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, listing, lock, store, workspace
+from pivot.storage import cache, disk, listing, lock, store, workspace
 from pivot.types import (
     ArtifactIdentity,
     DepEntry,
@@ -638,7 +638,7 @@ def test_old_schema_lock_is_read_as_it_is_with_one_warning_naming_it(
         _id("p/stage", "o"): FileHash(hash="fedcba9876543210", isexec=None),
     }
     assert first["dep_hashes"] == {_id("p/a"): FileHash(hash="0123456789abcdef", isexec=None)}
-    assert listing.read(None, record, cache_dir, view=workspace.DISK, published=None) == members
+    assert listing.read(None, record, cache_dir, view=disk.DISK, published=None) == members
     (warning,) = caplog.records
     assert str(stage_lock.path) in warning.getMessage()
     assert "was written by an older pivot; pivot reads it as it is" in warning.getMessage()
@@ -1180,11 +1180,11 @@ def test_lock_roundtrip_dir_record_with_identity_keys(tmp_path: Path) -> None:
     assert loaded is not None
     assert loaded["dep_hashes"][identity] == hashed["record"]
     assert (
-        listing.read(input_listing, hashed["record"], None, view=workspace.DISK, published=None)
+        listing.read(input_listing, hashed["record"], None, view=disk.DISK, published=None)
         == hashed["listing"]
     )
     assert (
-        listing.read(None, hashed["record"], files_dir, view=workspace.DISK, published=None)
+        listing.read(None, hashed["record"], files_dir, view=disk.DISK, published=None)
         == hashed["listing"]
     )
 
@@ -1220,11 +1220,11 @@ def test_lock_writes_listings_for_directory_deps_and_outs_before_the_lock(tmp_pa
     assert loaded["dep_hashes"][dep_identity] == hashed["record"]
     assert loaded["output_hashes"][out_identity] == hashed["record"]
     assert (
-        listing.read(output_listing, hashed["record"], None, view=workspace.DISK, published=None)
+        listing.read(output_listing, hashed["record"], None, view=disk.DISK, published=None)
         == hashed["listing"]
     )
     assert (
-        listing.read(input_listing, hashed["record"], None, view=workspace.DISK, published=None)
+        listing.read(input_listing, hashed["record"], None, view=disk.DISK, published=None)
         == hashed["listing"]
     )
 
@@ -1288,7 +1288,7 @@ def test_written_lock_records_directory_size_file_count_and_listing(tmp_path: Pa
         ],
     }
     assert (
-        listing.read(output_listing, hashed["record"], None, view=workspace.DISK, published=None)
+        listing.read(output_listing, hashed["record"], None, view=disk.DISK, published=None)
         == hashed["listing"]
     )
 
@@ -1354,7 +1354,7 @@ def test_lock_keeps_its_old_listing_when_lock_serialization_fails(
             stage_lock.output_listing_path(identity),
             previous["record"],
             None,
-            view=workspace.DISK,
+            view=disk.DISK,
             published=None,
         )
         == previous["listing"]
@@ -1411,17 +1411,17 @@ def test_entry_hash_info_uses_file_count_to_identify_a_directory(
 def test_find_orphaned_locks_empty_dir(tmp_path: Path) -> None:
     stages_dir = tmp_path / "stages"
     stages_dir.mkdir()
-    assert lock.find_orphaned_locks(stages_dir, {"train", "test"}, workspace.DISK) == []
+    assert lock.find_orphaned_locks(stages_dir, {"train", "test"}, disk.DISK) == []
 
 
 def test_find_orphaned_locks_nonexistent_dir(tmp_path: Path) -> None:
-    assert lock.find_orphaned_locks(tmp_path / "nope", {"train"}, workspace.DISK) == []
+    assert lock.find_orphaned_locks(tmp_path / "nope", {"train"}, disk.DISK) == []
 
 
 @pytest.mark.parametrize(
     "view",
     [
-        pytest.param(workspace.DISK, id="the-run"),
+        pytest.param(disk.DISK, id="the-run"),
         pytest.param(workspace.Foreseen.empty(), id="a-prediction"),
     ],
 )
@@ -1441,7 +1441,7 @@ def test_find_orphaned_locks_all_registered(tmp_path: Path) -> None:
     stages_dir.mkdir()
     (stages_dir / "train.lock").touch()
     (stages_dir / "test.lock").touch()
-    assert lock.find_orphaned_locks(stages_dir, {"train", "test"}, workspace.DISK) == []
+    assert lock.find_orphaned_locks(stages_dir, {"train", "test"}, disk.DISK) == []
 
 
 def test_find_orphaned_locks_detects_orphans(tmp_path: Path) -> None:
@@ -1451,7 +1451,7 @@ def test_find_orphaned_locks_detects_orphans(tmp_path: Path) -> None:
     (stages_dir / "old_stage.lock").touch()
     (stages_dir / "renamed@legacy.lock").touch()
 
-    orphans = lock.find_orphaned_locks(stages_dir, {"train"}, workspace.DISK)
+    orphans = lock.find_orphaned_locks(stages_dir, {"train"}, disk.DISK)
     assert orphans == ["old_stage", "renamed@legacy"]
 
 
@@ -1462,9 +1462,7 @@ def test_find_orphaned_locks_nested_directories(tmp_path: Path) -> None:
     (stages_dir / "base" / "base_test.lock").touch()
     (stages_dir / "old_root_stage.lock").touch()
 
-    orphans = lock.find_orphaned_locks(
-        stages_dir, {"base/base_train", "base/base_test"}, workspace.DISK
-    )
+    orphans = lock.find_orphaned_locks(stages_dir, {"base/base_train", "base/base_test"}, disk.DISK)
     assert orphans == ["old_root_stage"]
 
 
@@ -1491,10 +1489,10 @@ def test_find_orphaned_locks_reads_a_link_into_a_removed_output_as_absent(
     view = workspace.Foreseen.empty()
     view.remove([removed])
 
-    before = lock.find_orphaned_locks(stages_dir, set[str](), workspace.DISK)
+    before = lock.find_orphaned_locks(stages_dir, set[str](), disk.DISK)
     foreseen = lock.find_orphaned_locks(stages_dir, set[str](), view)
     shutil.rmtree(removed)
-    after = lock.find_orphaned_locks(stages_dir, set[str](), workspace.DISK)
+    after = lock.find_orphaned_locks(stages_dir, set[str](), disk.DISK)
 
     assert before == [reported]
     assert foreseen == after == []
@@ -1514,10 +1512,10 @@ def test_instance_files_read_a_lock_link_into_a_removed_output_as_absent(tmp_pat
     view = workspace.Foreseen.empty()
     view.remove([removed])
 
-    before = lock.instance_files([stages_dir], {"T"}, workspace.DISK)
+    before = lock.instance_files([stages_dir], {"T"}, disk.DISK)
     foreseen = lock.instance_files([stages_dir], {"T"}, view)
     shutil.rmtree(removed)
-    after = lock.instance_files([stages_dir], {"T"}, workspace.DISK)
+    after = lock.instance_files([stages_dir], {"T"}, disk.DISK)
 
     assert before == {"T@x": [link]}
     assert foreseen == after == {}
@@ -1578,7 +1576,7 @@ def test_a_decision_reads_its_lock_link_into_a_removed_output_as_absent(tmp_path
 
     foreseen = _helper_decided(tmp_path, tmp_path / ".pivot", view)
     shutil.rmtree(removed)
-    ran = _helper_decided(tmp_path, tmp_path / ".pivot", workspace.DISK)
+    ran = _helper_decided(tmp_path, tmp_path / ".pivot", disk.DISK)
 
     assert foreseen == ran == ("run", "No previous run", stages_dir / "p" / "b.lock")
 
@@ -1604,7 +1602,7 @@ def test_a_decision_takes_the_other_lock_where_its_current_lock_links_into_a_rem
 
     foreseen = _helper_decided(root, root / ".state", view)
     shutil.rmtree(removed)
-    ran = _helper_decided(root, root / ".state", workspace.DISK)
+    ran = _helper_decided(root, root / ".state", disk.DISK)
 
     assert foreseen == ran
     assert ran[0] == "run"
@@ -1627,7 +1625,7 @@ def test_a_lock_read_through_without_a_word_gives_no_legacy_state_directory_noti
     try:
         with caplog.at_level(logging.WARNING):
             read = lock.StageLock("p/b", root / ".state" / "stages").read_through(
-                workspace.DISK, published=None, warn=warn
+                disk.DISK, published=None, warn=warn
             )
     finally:
         state_dir_mod.end_invocation(token)
@@ -1708,7 +1706,7 @@ def _helper_read_ending(
 def test_a_lock_read_on_the_disk_ends_as_its_read_through_an_empty_view(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, place: Callable[[Path], None]
 ) -> None:
-    """The run's read of a lock on the disk (``workspace.DISK``, which reads the file itself) and
+    """The run's read of a lock on the disk (``disk.DISK``, which reads the file itself) and
     a read of the same bytes through a view that records no write of the run (an empty
     ``workspace.Foreseen``, which reads them through ``workspace.read_bytes``) end alike: the
     same data, the same warning word for word, or the same error with its number and file."""
@@ -1719,7 +1717,7 @@ def test_a_lock_read_on_the_disk_ends_as_its_read_through_an_empty_view(
     place(on_disk.path)
     place(through_view.path)
 
-    assert _helper_read_ending(on_disk, workspace.DISK, caplog) == _helper_read_ending(
+    assert _helper_read_ending(on_disk, disk.DISK, caplog) == _helper_read_ending(
         through_view, workspace.Foreseen.empty(), caplog
     )
 
@@ -2035,7 +2033,7 @@ def test_stage_lock_load_and_committed_deep_yaml_under_safeloader(
     else:
         info = stage_lock.path.stat()
         identity = (info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns)
-        assert lock._LockFile(stage_lock.path, identity, workspace.DISK, None).committed() is None
+        assert lock._LockFile(stage_lock.path, identity, disk.DISK, None).committed() is None
     deep_input_support.assert_no_generic_report(caplog.text)
     assert stage_lock.path.read_bytes() == content
 
@@ -2173,7 +2171,7 @@ def test_stage_lock_stack_allowed_yaml_reads_nested_params(
     assert data is not None and data["params"] == params, f"Depth {depth} lock must read"
     info = stage_lock.path.stat()
     identity = (info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns)
-    committed = lock._LockFile(stage_lock.path, identity, workspace.DISK, None).committed()
+    committed = lock._LockFile(stage_lock.path, identity, disk.DISK, None).committed()
     assert committed is not None and committed.data["params"] == params, (
         f"Depth {depth} lock must decode"
     )
@@ -2207,7 +2205,7 @@ def test_write_problem_foresees_a_symlink_to_nothing_on_the_way_as_the_write_mee
     (state_dir / dangling).symlink_to(tmp_path / "nowhere")
     stage_lock = lock.StageLock("p/stage", state_dir / "stages")
 
-    foreseen = stage_lock.write_problem(workspace.DISK)
+    foreseen = stage_lock.write_problem(disk.DISK)
     with pytest.raises(OSError) as met:
         stage_lock.write(LockData(code_manifest={}, params={}, dep_hashes={}, output_hashes={}))
 
@@ -2235,7 +2233,7 @@ def test_write_problem_checks_a_symlinked_lock_where_its_replace_lands(
     stage_lock.path.symlink_to(target)
     helpers.mount_read_only(monkeypatch, mounted)
 
-    foreseen = stage_lock.write_problem(workspace.DISK)
+    foreseen = stage_lock.write_problem(disk.DISK)
     stage_lock.write(LockData(code_manifest={}, params={}, dep_hashes={}, output_hashes={}))
 
     assert foreseen is None

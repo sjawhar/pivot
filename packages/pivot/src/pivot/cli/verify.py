@@ -16,7 +16,7 @@ from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
 from pivot.remote import config as remote_config
 from pivot.remote import sync as transfer
-from pivot.storage import cache, listing, lock, ownership, track, workspace
+from pivot.storage import cache, disk, listing, lock, ownership, track, workspace
 from pivot.types import HashInfo, LockData, PipelineStatus, PipelineStatusInfo, is_dir_hash
 
 if TYPE_CHECKING:
@@ -41,14 +41,14 @@ def _project_tracked_files(skip: track.PvtSkip | None) -> TrackedFiles:
             project.get_project_root(),
             skip=skip,
             unreadable=unreadable,
-            view=workspace.DISK,
+            view=disk.DISK,
             published=None,
         )
         track.refuse_unreadable_pvt_files(
             unreadable,
             tracked,
             config.locate_cache_dir() / "files",
-            view=workspace.DISK,
+            view=disk.DISK,
             published=cache.Published(config.locate_cache_dir() / "files"),
         )
         return tracked

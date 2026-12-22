@@ -59,7 +59,7 @@ from pivot.remote import run_cache
 from pivot.show import common as show_common
 from pivot.show import data, metrics
 from pivot.show import params as show_params
-from pivot.storage import cache, gc, lock, naming, restore, state, track, workspace
+from pivot.storage import cache, disk, gc, lock, naming, restore, state, track
 from pivot.types import (
     ChangeType,
     DataDiffResult,
@@ -945,9 +945,7 @@ def _helper_with_safeloader(call: _Call) -> object:
 
 def _helper_run_w17(root: pathlib.Path) -> None:
     with _helper_storage_directory(root, 1200):
-        cache.walk_artifact_members(
-            str(root), "", None, [], [], [], view=workspace.DISK, published=None
-        )
+        cache.walk_artifact_members(str(root), "", None, [], [], [], view=disk.DISK, published=None)
 
 
 def _helper_prepare_w17(path: pathlib.Path) -> _Call:
@@ -969,7 +967,7 @@ def _helper_error_w17(path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
             [],
             [],
             [],
-            view=workspace.DISK,
+            view=disk.DISK,
             published=None,
         ),
         _helper_check_file_not_found,
@@ -1111,7 +1109,7 @@ def _helper_prepare_w28a(path: pathlib.Path) -> _Call:
     return functools.partial(
         _helper_with_safeloader,
         functools.partial(
-            stage_lock._load, warn=True, notices=True, view=workspace.DISK, published=None
+            stage_lock._load, warn=True, notices=True, view=disk.DISK, published=None
         ),
     )
 
@@ -1125,7 +1123,7 @@ def _helper_error_w28a(path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase
         functools.partial(
             _helper_with_safeloader,
             functools.partial(
-                stage_lock._load, warn=True, notices=True, view=workspace.DISK, published=None
+                stage_lock._load, warn=True, notices=True, view=disk.DISK, published=None
             ),
         ),
         (None, None, ""),
@@ -1136,7 +1134,7 @@ def _helper_run_w28b(lock_path: pathlib.Path) -> object:
     info = lock_path.stat()
     identity = (info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns)
     with _helper_safeloader():
-        return lock._LockFile(lock_path, identity, workspace.DISK, None).committed()
+        return lock._LockFile(lock_path, identity, disk.DISK, None).committed()
 
 
 def _helper_prepare_w28b(path: pathlib.Path) -> _Call:
@@ -1212,7 +1210,7 @@ def _helper_prepare_w30a(path: pathlib.Path) -> _Call:
     target.write_text(_helper_storage_yaml(550))
     return functools.partial(
         _helper_with_safeloader,
-        functools.partial(track._load_pvt, target, workspace.DISK, None),
+        functools.partial(track._load_pvt, target, disk.DISK, None),
     )
 
 
@@ -1222,7 +1220,7 @@ def _helper_error_w30a(path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase
     return _helper_error(
         functools.partial(
             _helper_with_safeloader,
-            functools.partial(track._load_pvt, target, workspace.DISK, None),
+            functools.partial(track._load_pvt, target, disk.DISK, None),
         ),
         (None, None, ""),
     )
@@ -1238,7 +1236,7 @@ def _helper_prepare_w30b(path: pathlib.Path) -> _Call:
             [(target, "YAML is nested too deep")],
             {},
             path.parent,
-            view=workspace.DISK,
+            view=disk.DISK,
             published=cache.Published(path.parent),
         ),
     )
@@ -1259,7 +1257,7 @@ def _helper_error_w30b(path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase
                 [(target, "invalid or unreadable tracking data")],
                 {},
                 path.parent,
-                view=workspace.DISK,
+                view=disk.DISK,
                 published=cache.Published(path.parent),
             ),
         ),

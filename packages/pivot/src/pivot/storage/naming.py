@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, NamedTuple, TypedDict, cast, final
 
 from pivot import config, display, exceptions, gc_guard
 from pivot import state_dir as state_dir_mod
-from pivot.storage import artifact_lock, cache, workspace
+from pivot.storage import artifact_lock, cache, disk
 from pivot.storage import mounts as mounts_mod
 
 if TYPE_CHECKING:
@@ -1384,7 +1384,7 @@ def register_refuses_links(
 def _creation_problem(directory: pathlib.Path) -> OSError | None:
     """The error a new entry in ``directory``, or below it, meets, as a read tells
     (``state_dir.creation_errno``), naming ``directory``."""
-    number = state_dir_mod.creation_errno(directory, workspace.DISK)
+    number = state_dir_mod.creation_errno(directory, disk.DISK)
     return None if number is None else state_dir_mod.os_error(number, directory)
 
 
@@ -1417,7 +1417,7 @@ def _opened_problem(path: pathlib.Path, *, follow: bool, needs: int) -> OSError 
         return state_dir_mod.os_error(errno.EISDIR, path)
     if stat.S_ISSOCK(mode):
         return state_dir_mod.os_error(errno.ENXIO, path)
-    if stat.S_ISREG(mode) and workspace.DISK.read_only(path):
+    if stat.S_ISREG(mode) and disk.DISK.read_only(path):
         return state_dir_mod.os_error(errno.EROFS, path)
     if state_dir_mod.effective_access(path, needs):
         return None
@@ -1479,7 +1479,7 @@ class _RegistrationWrites:
     def make_cache_dir(self, cache_dir: pathlib.Path) -> None:
         if self.made:
             config.make_dirs(cache_dir)
-        elif (error := state_dir_mod.made_dirs_problem(cache_dir, workspace.DISK)) is not None:
+        elif (error := state_dir_mod.made_dirs_problem(cache_dir, disk.DISK)) is not None:
             raise error
 
     def open_lock(self, path: pathlib.Path, *, made_in: pathlib.Path) -> None:
@@ -1490,7 +1490,7 @@ class _RegistrationWrites:
             self._locks[path] = config.again_in_made_dir(
                 made_in, functools.partial(cache.open_cache_lock, path)
             )
-        elif workspace.DISK.read_only(path.parent):
+        elif disk.DISK.read_only(path.parent):
             raise state_dir_mod.os_error(errno.EROFS, path)
         elif (error := _opened_problem(path, follow=True, needs=os.R_OK)) is not None:
             raise error
@@ -1529,7 +1529,7 @@ class _RegistrationWrites:
             directory.mkdir(parents=parents, exist_ok=True)
             return
         error = (
-            state_dir_mod.made_dirs_problem(directory, workspace.DISK)
+            state_dir_mod.made_dirs_problem(directory, disk.DISK)
             if parents
             else _made_problem(directory)
         )

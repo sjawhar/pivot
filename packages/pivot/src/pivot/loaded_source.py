@@ -1399,7 +1399,8 @@ def check_stage(
             reason = own.reason if own is not None and own.digest is None else None
             if not reason and expected is not None and name in expected:
                 reason = _record_fields(expected[name])[2]
-            _warn_unreadable(name, reason or source_provenance.UNKNOWN_SOURCE)
+            if name not in _warned:
+                _warn_unreadable(name, reason or _unrecorded_reason(name))
             continue
         if expected is None:
             if own is not None and own.digest is None:
@@ -1513,13 +1514,13 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
     problems = list[str]()
     unmodelled = False
     for name, held in suspects.items():
-        unconfirmed = ""
+        note: str | None = None
         if failure is not None:
             worker = worker_origin(name)
         else:
             worker, _at_start = confirmed[name]
             if worker is not None and worker[0] == "unmodelled":
-                unconfirmed = f" (Pivot could not confirm this: {worker[1]})"
+                note = worker[1]
                 worker = worker_origin(name)
             elif worker is not None and worker[0] == "unknown":
                 continue
@@ -1527,9 +1528,10 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
             continue
         problems.append(
             f"module '{name}' is {import_origin.describe(held)} in this process, but a worker "
-            + f"would import {import_origin.describe(worker)}{unconfirmed}"
+            + f"would import {import_origin.describe(worker)}"
+            + ("" if note is None else f" (Pivot could not confirm this: {note})")
         )
-        unmodelled |= bool(unconfirmed)
+        unmodelled = unmodelled or note is not None
     if not problems:
         return
     checked = (
@@ -1835,6 +1837,18 @@ def _warn_unreadable(name: str, reason: str | None) -> None:
         name,
         reason,
     )
+
+
+def _unrecorded_reason(name: str) -> str:
+    """Why Pivot cannot trust the code of module `name` when no record holds it: why its file
+    cannot be shown to hold the code it runs (`_verified_source`), as for a module no recorder saw
+    compile, else that nothing recorded it."""
+    module = sys.modules.get(name)
+    if not source_provenance.is_real_module(module):
+        return source_provenance.UNKNOWN_SOURCE
+    filename = _module_file(module)
+    why = None if filename is None else _verified_source(module, filename, _process_start_ns())[2]
+    return source_provenance.UNKNOWN_SOURCE if why is None else _unseen_reason(why)
 
 
 def manifest_modules(
@@ -2937,6 +2951,11 @@ def _verified_source(
 
 
 _DOES_NOT_COMPILE = "its file does not compile"
+_CHANGED_BEFORE_START = (
+    f"its file changed less than {_CHANGE_TIME_SLACK_NS // 1_000_000_000} s before this process "
+    + "started, so pivot cannot tell that change from one made while it runs; run again once the "
+    + "file has stayed unchanged that long"
+)
 
 
 def _verified_file(
@@ -2957,8 +2976,11 @@ def _verified_file(
         link = os.lstat(filename)
     except OSError as error:
         return None, None, f"its file cannot be read ({error.strerror})"
-    if max(source.st_ctime_ns, link.st_ctime_ns) >= since or len(data) != source.st_size:
+    changed = max(source.st_ctime_ns, link.st_ctime_ns)
+    if changed >= started or len(data) != source.st_size:
         return None, None, "its file changed after this process started"
+    if changed >= since:
+        return None, None, _CHANGED_BEFORE_START
     if not bytecode:
         return data, None, None
     compiled = functools.cache(functools.partial(_compiled_source, data, filename))

@@ -11,6 +11,10 @@ if typing.TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _project_root_cache: pathlib.Path | None = None
+# The working directory a lookup last found no project above (`project_root_if_any`), which
+# `get_project_root` keeps no record of: a library caller with no project would look again on
+# every read of the installed distributions.
+_no_project_from: str | None = None
 
 
 def find_project_root() -> pathlib.Path:
@@ -42,6 +46,27 @@ def get_project_root() -> pathlib.Path:
     if _project_root_cache is None:
         _project_root_cache = find_project_root()
     return _project_root_cache
+
+
+def project_root_if_any() -> pathlib.Path | None:
+    """``get_project_root()``, or None where no project lies above the working directory, which
+    is looked for again only from another working directory."""
+    from pivot import exceptions
+
+    global _no_project_from
+    if _project_root_cache is not None:
+        return _project_root_cache
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = None
+    if cwd is not None and cwd == _no_project_from:
+        return None
+    try:
+        return get_project_root()
+    except exceptions.ProjectNotInitializedError:
+        _no_project_from = cwd
+        return None
 
 
 @contextlib.contextmanager

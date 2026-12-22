@@ -9,8 +9,8 @@ from pivot import loaders
 from pivot.engine import graph as engine_graph
 from pivot.exceptions import CyclicGraphError
 from pivot.registry import RegistryStageInfo
+from pivot.storage import disk, workspace
 from pivot.storage import store as store_mod
-from pivot.storage import workspace
 from pivot.types import ArtifactIdentity, ArtifactRef, ArtifactTag
 
 
@@ -243,7 +243,7 @@ def test_missing_dependency_raises_error(tmp_path: Path) -> None:
         ),
     }
 
-    errors = engine_graph.validate_dependency_sources(stages, view=workspace.DISK)
+    errors = engine_graph.validate_dependency_sources(stages, view=disk.DISK)
     assert len(errors) == 1
     assert "producer:missing.csv" in str(errors[0])
     assert "not produced by any stage and does not exist on disk" in str(errors[0])
@@ -352,7 +352,7 @@ def test_validate_dependency_sources_no_store_skips_external() -> None:
         ),
     }
 
-    assert not engine_graph.validate_dependency_sources(stages, store=None, view=workspace.DISK)
+    assert not engine_graph.validate_dependency_sources(stages, store=None, view=disk.DISK)
 
     stages = {
         "producer": RegistryStageInfo(
@@ -395,7 +395,7 @@ def test_validate_dependency_sources_no_store_skips_external() -> None:
         ),
     }
 
-    errors = engine_graph.validate_dependency_sources(stages, store=None, view=workspace.DISK)
+    errors = engine_graph.validate_dependency_sources(stages, store=None, view=disk.DISK)
     assert len(errors) == 1
 
 

@@ -27,7 +27,7 @@ from pivot import (
     stage_code,
     state_dir,
 )
-from pivot.storage import cache, state, workspace
+from pivot.storage import cache, disk, state
 from pivot.storage import store as store_mod
 from pivot.types import ArtifactIdentity, ArtifactRef, ArtifactTag
 
@@ -135,7 +135,7 @@ def _make_stage_info(
             tuple(
                 str(code_file.spelled.absolute())
                 for code_file in code_files.code_files(
-                    func, code_deps, project.get_project_root(), func.__name__, workspace.DISK
+                    func, code_deps, project.get_project_root(), func.__name__, disk.DISK
                 )
             )
             if no_fingerprint
@@ -168,7 +168,7 @@ def _file_entries(
     """The ``file:`` entries a fingerprint computed on the disk gives a ``@no_fingerprint``
     stage's code files (``code_files.file_entries``)."""
     return code_files.file_entries(
-        func, code_deps, project.get_project_root(), stage_name, workspace.DISK, None
+        func, code_deps, project.get_project_root(), stage_name, disk.DISK, None
     ).entries
 
 

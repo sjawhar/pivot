@@ -45,7 +45,7 @@ from pivot.executor import settle
 from pivot.remote import batch, keys, protocol, run_cache
 from pivot.remote import config as remote_config
 from pivot.remote import sync as transfer
-from pivot.storage import cache, listing, lock, naming, path_forms, track
+from pivot.storage import cache, disk, listing, lock, naming, path_forms, track
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.storage import workspace as workspace_mod
@@ -185,20 +185,19 @@ class WalkResult(NamedTuple):
     foresees, before any stage and at each expansion (``_Walk._removal``), in the run's order.
     ``pivot verify`` reads each stage's outputs through it, so an output the stage's own restore
     brings back is missing there."""
-    pool_start: workspace_mod.Foreseen | None
-    """The walk's view of the workspace once the settle of the first stage it sends to a worker
-    (``skip.runs_in_a_worker``) ran, where the run starts its worker pool, which checks what its
-    workers import (``cli.helpers.refuse_as_the_pool_start``): the start's, each removal before
-    any stage and the writes of each settle and expansion up to that one, in the run's order.
-    None where the walk sends no stage to a worker."""
     pool_start_state: WalkResult | None
-    """What a run whose pool refuses to start there (``cli.helpers.refuse_as_the_pool_start``)
-    leaves, as this walk's state at that point (``pool_start``): each stage settled before it
-    that the run takes as current, with the lock its restore wrote or its step read, each
-    mapped stage expanded before it with its instances, the removals made before it, and the
-    view and a copy of the model of the cache there. The pool-start stage, which the run does
-    not run, and every stage after it are left out, so a reader judges each of their locks as
-    it stands. None where the walk sends no stage to a worker."""
+    """The walk's state where the run starts its worker pool, once the settle of the first stage
+    it sends to a worker (``skip.runs_in_a_worker``) ran: what a run whose pool refuses to start
+    there (``cli.helpers.refuse_as_the_pool_start``) leaves. Its explanations are those of the
+    stages decided by then that the run takes as current, the pool-start stage's left out, as
+    the run does not run it; its locks, restored locks, listings and errors are every one the
+    walk holds then, that stage's lock and error among them; its mapped stages are those
+    expanded or left unexpanded by then, and its removals those made by then. Its stores are the
+    walk's view there (the start's writes, each removal before any stage and the writes of each
+    settle and expansion up to that stage, in the run's order) beside a copy of its model of the
+    cache, which the downloads of later rows do not join. A reader judges each stage it holds no
+    explanation of by its lock as it stands there. None where the walk sends no stage to a
+    worker, and for a walk whose caller does not ask for it (``walk_plan``'s ``pool_start``)."""
 
     @property
     def workspace(self) -> workspace_mod.Foreseen:
@@ -304,7 +303,6 @@ class WalkResult(NamedTuple):
             self.stores,
             set[str](),
             self.unrestored,
-            self.pool_start,
             self.pool_start_state,
         )
 
@@ -328,7 +326,6 @@ def no_walk() -> WalkResult:
         lock.ForeseenStores.empty(None),
         set[str](),
         workspace_mod.Foreseen.empty(),
-        None,
         None,
     )
 
@@ -395,7 +392,7 @@ def _row_listings(
                     None,
                     record,
                     published.cache_dir,
-                    view=workspace_mod.DISK,
+                    view=disk.DISK,
                     recorded_by=listing.RUN_CACHE_ROW_RECORDS,
                     published=published,
                 )
@@ -897,9 +894,10 @@ class _Walk:
     # The stages and mapped stages left to decide, in the run's order: the plan's, then each
     # expansion's instances behind every one already in it (``expand``)
     pending: collections.deque[str]
-    # ``WalkResult.pool_start`` and ``WalkResult.pool_start_state``, taken once the first stage
-    # the walk sends to a worker settled; None before
-    pool_start: workspace_mod.Foreseen | None
+    # Whether the walk keeps ``WalkResult.pool_start_state`` (``walk_plan``'s ``pool_start``)
+    keeps_pool_start: bool
+    # ``WalkResult.pool_start_state``, taken once the first stage the walk sends to a worker
+    # settled; None before
     pool_start_state: WalkResult | None
     # Each source directory's keys, read once so chained mapped stages expand over the same keys
     keys_by_source: dict[ArtifactIdentity, list[tuple[str, str]]] = dataclasses.field(
@@ -970,21 +968,21 @@ class _Walk:
             self.entries.append((state_dir, step.file_hash_entries))
             self.result.explanations[stage_name] = explanation
         assert "outcome" in explanation, "the walk reuses only stage decisions"
-        if self.pool_start is None and skip.runs_in_a_worker(explanation["outcome"]):
-            self.pool_start = self.foresight.workspace.copy()
-            self.pool_start_state = self._state_at_pool_start(stage_name, self.pool_start)
+        if (
+            self.keeps_pool_start
+            and self.pool_start_state is None
+            and skip.runs_in_a_worker(explanation["outcome"])
+        ):
+            self.pool_start_state = self._state_at_pool_start(stage_name)
         current = self._current(stage_name)
         self._keep(stage_name, current=current)
         if not current:
             self.not_current.add(stage_name)
 
-    def _state_at_pool_start(self, stage_name: str, view: workspace_mod.Foreseen) -> WalkResult:
+    def _state_at_pool_start(self, stage_name: str) -> WalkResult:
         """``WalkResult.pool_start_state`` once ``stage_name``, the first stage the walk sends to
-        a worker, settled, ``view`` being the walk's view there: each stage settled before
-        ``stage_name`` that the run takes as current (``_current``), with every lock the walk kept
-        and every listing it read, each mapped stage expanded before it with its listed
-        instances, each removal made before it, and a copy of the model of the cache, which rows
-        read after that point add to."""
+        a worker, settled. The view and the model of the cache are copies, since the walk's later
+        settles and row reads change both."""
         result = self.result
         reached = result.mapped
         mapped = expansion.Expansion(
@@ -1008,8 +1006,9 @@ class _Walk:
             held_back=set(result.held_back),
             mapped=mapped,
             removed=dict(result.removed),
-            stores=lock.ForeseenStores(self.foresight.published.copy(), view),
-            pool_start=view,
+            stores=lock.ForeseenStores(
+                self.foresight.published.copy(), self.foresight.workspace.copy()
+            ),
         )
 
     def _failed(
@@ -1481,11 +1480,13 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
     targets: Collection[str] | None,
     pull_current: bool,
     writes: bool,
+    pool_start: bool,
     fingerprinting: threading.Lock | None = None,
     shown: Callable[[str], bool] | None = None,
 ) -> WalkResult:
     """Walk ``order`` (``walk_plan``, ``walk_run_cache``); ``foresee_downloads`` gives
-    ``_WalkRows`` the walk's view as its ``prediction``, and ``shown`` is ``_Walk.shown``."""
+    ``_WalkRows`` the walk's view as its ``prediction``, ``pool_start`` is
+    ``_Walk.keeps_pool_start`` and ``shown`` is ``_Walk.shown``."""
     with state_dir_mod.entry_invocation(pipeline.resolved_state_dirs):
         if inputs.refusal is None:
             store = _make_workspace_store(pipeline)
@@ -1544,7 +1545,6 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
                 lock.ForeseenStores.empty(None),
                 set[str](),
                 workspace_mod.Foreseen.empty(),
-                None,
                 None,
             )
         )
@@ -1619,7 +1619,7 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
             carried={} if known is None else dict(known.effects),
             shown=shown,
             pending=collections.deque(order),
-            pool_start=None,
+            keeps_pool_start=pool_start,
             pool_start_state=None,
         )
         try:
@@ -1645,7 +1645,6 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
             ),
             stores=walk.foresight.lock_stores(),
             unrestored=walk.unrestored,
-            pool_start=walk.pool_start,
             pool_start_state=walk.pool_start_state,
         )
 
@@ -1663,6 +1662,7 @@ def walk_plan(  # noqa: PLR0913 - the plan beside the run's options
     pull_current: bool = False,
     fingerprinting: threading.Lock | None = None,
     shown: Callable[[str], bool] | None = None,
+    pool_start: bool = False,
 ) -> WalkResult:
     """Decide what a run of ``plan`` does to each stage of its execution order, in that order,
     without running or restoring anything: ``start.plan``'s, which each prediction of the run
@@ -1704,7 +1704,9 @@ def walk_plan(  # noqa: PLR0913 - the plan beside the run's options
     ``fingerprinting``, where given, is held around each stage's fingerprint alone
     (``engine.Engine.fingerprinting``). ``shown``, where given, says of each stage and mapped
     stage whether the walk gives the warnings logged while it decides that one, holding back
-    the others' (``_Walk.shown``)."""
+    the others' (``_Walk.shown``). ``pool_start`` keeps the walk's state where the run starts
+    its worker pool (``WalkResult.pool_start_state``), for a caller that checks that start
+    (``cli.helpers.refuse_as_the_pool_start``)."""
     _t = metrics.start()
     try:
         with fingerprint.fingerprint_pass():
@@ -1740,6 +1742,7 @@ def walk_plan(  # noqa: PLR0913 - the plan beside the run's options
                 targets=targets,
                 pull_current=pull_current,
                 writes=writes,
+                pool_start=pool_start,
                 fingerprinting=fingerprinting,
                 shown=shown,
             )
@@ -1812,6 +1815,7 @@ def walk_run_cache(  # noqa: PLR0913 - the walk's options
                 targets=None,
                 pull_current=False,
                 writes=writes,
+                pool_start=False,
             )
     finally:
         metrics.end("status.walk_run_cache", _t)
@@ -2020,12 +2024,13 @@ def walk_decisions(  # noqa: PLR0913 - the targets beside the plan's and the wal
     fingerprinting: threading.Lock | None = None,
     options: start.PredictedRunOptions = start.STATUS_OPTIONS,
     shown: Callable[[str], bool] | None = None,
+    pool_start: bool = False,
 ) -> tuple[start.Start, WalkResult]:
     """The plan that refuses nothing (``start.decision_plan``) of ``resolved``, ``targets`` as
     ``decision_targets`` resolves them, and its walk (``walk_plan``), for the surfaces that
     start no run: ``pivot status``, ``stage_decisions``, the RPC ``explain``, ``pivot verify``
     and the expansion of ``pivot commit``. The walk saves the file hashes it read, as these
-    commands do; ``shown`` is ``walk_plan``'s. ``fingerprinting``, where
+    commands do; ``shown`` and ``pool_start`` are ``walk_plan``'s. ``fingerprinting``, where
     given, is held around the fingerprints alone (``engine.Engine.fingerprinting``). ``options``
     are those of the run the RPC ``explain`` predicts (a one-shot run's alone, for leave-out mode
     and the restore; a session's, which is never a run given targets), and ``pivot commit``'s,
@@ -2061,6 +2066,7 @@ def walk_decisions(  # noqa: PLR0913 - the targets beside the plan's and the wal
         pull_current=pull_current,
         fingerprinting=fingerprinting,
         shown=shown,
+        pool_start=pool_start,
     )
     if options.refuses_unknown and targets is not None and resolved is not None and walked.unknown:
         unknown = [

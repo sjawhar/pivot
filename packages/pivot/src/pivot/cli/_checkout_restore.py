@@ -14,7 +14,7 @@ import lmdb
 
 from pivot import config, display, exceptions, project, registry, types
 from pivot.cli import helpers as cli_helpers
-from pivot.storage import cache, ownership, state, workspace
+from pivot.storage import cache, disk, ownership, state
 from pivot.types import HashInfo, is_dir_hash
 
 if TYPE_CHECKING:
@@ -127,14 +127,14 @@ def _on_disk_difference(
             state_db,
             cache_dir=cache_dir,
             pending=pending,
-            view=workspace.DISK,
+            view=disk.DISK,
             published=None,
         )
         return None if actual["record"]["hash"] == expected_hash["hash"] else _DIFFERENT_CONTENT
     if not path.is_file():
         return _DIFFERENT_CONTENT
     actual_file = cache.hash_file_record(
-        path, state_db, pending=pending, view=workspace.DISK, published=None
+        path, state_db, pending=pending, view=disk.DISK, published=None
     )
     if actual_file["hash"] != expected_hash["hash"]:
         return _DIFFERENT_CONTENT
@@ -233,7 +233,7 @@ def _restore_targets(
             restored=expected.output_hash,
             claims=claims.get(path) if path in stage_output_paths else None,
             published=published,
-            view=workspace.DISK,
+            view=disk.DISK,
         )
         if expected.read_members is not None:
             target["read_restored_members"] = expected.read_members
@@ -242,9 +242,7 @@ def _restore_targets(
     replacements.extend(
         ownership.tracked_restore(pathlib.Path(path)) for path in failed if path not in targets
     )
-    refusal = ownership.control_path_refusal(
-        project.get_project_root(), replacements, workspace.DISK
-    )
+    refusal = ownership.control_path_refusal(project.get_project_root(), replacements, disk.DISK)
     if refusal is not None:
         raise click.ClickException(display.text_of(refusal))
     return {path: target for path, target in targets.items() if path not in failed}

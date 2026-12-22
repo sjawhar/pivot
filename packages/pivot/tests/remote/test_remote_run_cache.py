@@ -65,7 +65,7 @@ from pivot.engine import sources
 from pivot.engine.types import EngineState
 from pivot.executor import settle, worker
 from pivot.remote import batch, blobs, gcs, keys, protocol, run_cache, storage
-from pivot.storage import artifact_lock, cache, listing, lock, naming, state, workspace
+from pivot.storage import artifact_lock, cache, disk, listing, lock, naming, state, workspace
 from tests import conftest, helpers, test_reads
 from tests.cli import test_shared_run_cache as shared
 from tests.remote import test_gcs_remote
@@ -623,7 +623,7 @@ def _objects(entry: run_history.RunCacheEntry, clone: _Clone) -> list[str]:
         named.add(output["hash"])
         record = run_history.entry_to_output_hash(output)
         if record is not None and types.is_dir_hash(record):
-            members = listing.read(None, record, clone.files, view=workspace.DISK, published=None)
+            members = listing.read(None, record, clone.files, view=disk.DISK, published=None)
             named.update(member["hash"] for member in members["files"])
     return sorted(named)
 
@@ -1099,9 +1099,7 @@ def test_a_lookup_without_a_usable_temporary_directory_reads_its_listing_into_me
     assert isinstance(found, run_cache.RowHit), found
     assert found.objects == first.objects
     assert listings == {
-        record["hash"]: listing.read(
-            None, record, clone_a.files, view=workspace.DISK, published=None
-        )
+        record["hash"]: listing.read(None, record, clone_a.files, view=disk.DISK, published=None)
     }
     assert cached_after_lookup == set()
     assert fetched == found

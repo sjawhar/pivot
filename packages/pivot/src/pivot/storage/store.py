@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, NamedTuple, TypedDict
 
 from pivot import config, ignore, loaders, types
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, listing, ownership, restore_record, run_writes, workspace
+from pivot.storage import cache, disk, listing, ownership, restore_record, run_writes, workspace
 from pivot.storage import state as state_mod
 
 if TYPE_CHECKING:
@@ -182,7 +182,7 @@ class WorkspaceStore:
             replacements,
             lambda path: ownership.stage_members(path, claims, returned=written.get(path)),
             published=cache.Published(self._cache_dir),
-            view=workspace.DISK,
+            view=disk.DISK,
         )
 
     def _write_target(
@@ -201,7 +201,7 @@ class WorkspaceStore:
             claims,
             returned,
             cache.Published(self._cache_dir),
-            workspace.DISK,
+            disk.DISK,
         )
 
     def _output_target(
@@ -290,9 +290,7 @@ class WorkspaceStore:
         Its caller refuses first, before any removal, where one would remove a user's file
         (``orphans.orphan_removal``). The cache keeps every object."""
         for path in paths:
-            target = self._output_target(
-                path, stage, claims, None, claims["published"], workspace.DISK
-            )
+            target = self._output_target(path, stage, claims, None, claims["published"], disk.DISK)
             self._remove_checked(target, path, state_dir)
 
     def remove_outputs_problem(
@@ -371,11 +369,11 @@ class WorkspaceStore:
                 None,
                 cache_dir=self._cache_dir,
                 warn_left_out_symlinks=warn_left_out_symlinks,
-                view=workspace.DISK,
+                view=disk.DISK,
                 published=None,
             )
         else:
-            hashed = cache.hash_file_record(path, None, view=workspace.DISK, published=None)
+            hashed = cache.hash_file_record(path, None, view=disk.DISK, published=None)
         if self._cache_dir is not None and ref.tag is not types.ArtifactTag.METRIC:
             # Linking to the cache replaces each workspace file (symlink mode: the directory)
             self.refuse_output_replacements(
@@ -417,7 +415,7 @@ class WorkspaceStore:
             target = self._write_target(ref, claims, written)
             # A checkout can replace only part of an output before it fails. A removal's
             # earlier note does not cover the links made after that removal.
-            with run_writes.noting():
+            with run_writes.noting([path]):
                 cache.store_hashed_output(
                     path,
                     hashed,
@@ -562,7 +560,7 @@ class WorkspaceStore:
             members = self.cached_listing(output_hash, published=published)
             if members is None:
                 return None
-        view = workspace.DISK if foreseen is None else foreseen.workspace
+        view = disk.DISK if foreseen is None else foreseen.workspace
         output_path = self._resolve_output_path(ref)
         target = self._output_target(
             output_path, ref.identity.producer, claims, None, published, view
@@ -610,7 +608,7 @@ class WorkspaceStore:
         A directory input leaves out the files ``.pivotignore`` names, read through ``view``
         (``_input_member_filter``), and a directory is hashed as the run's earlier writes inside
         it leave it, in their order (``cache.hash_directory`` through
-        ``state_dir.View.writes_inside``: a prediction's; the disk, ``workspace.DISK``, records
+        ``state_dir.View.writes_inside``: a prediction's; the disk, ``disk.DISK``, records
         none), each entry they remove left out unread.
         A file input that is a FIFO, a socket or a device raises ``exceptions.NotAFileError``
         without being opened (``cache.hash_file_through``, by the rule

@@ -6,7 +6,7 @@ import shutil
 from typing import TYPE_CHECKING, Annotated
 
 from pivot import compose, config, status
-from pivot.storage import cache, lock, workspace
+from pivot.storage import cache, disk, lock, workspace
 from pivot.types import ArtifactIdentity, LockData
 from tests import helpers
 
@@ -31,7 +31,7 @@ def _hashed_tree(root: pathlib.Path) -> HashedDirectory:
     """A real one-file directory, hashed as a stage hashes a directory output or input."""
     root.mkdir(parents=True)
     (root / "part.csv").write_text("a,b\n")
-    return cache.hash_directory(root, view=workspace.DISK, published=None)
+    return cache.hash_directory(root, view=disk.DISK, published=None)
 
 
 def _write_lock(

@@ -29,7 +29,7 @@ from pivot import (
 )
 from pivot import code_files as pivot_code_files
 from pivot.executor import core, worker
-from pivot.storage import cache, state, workspace
+from pivot.storage import cache, disk, state
 from pivot.storage import store as store_mod
 
 if TYPE_CHECKING:
@@ -108,7 +108,7 @@ def _helper_lifetime_assert(
 ) -> dict[str, dict[str, str]]:
     info = pipeline.get_stage("row23/stage")
     files = pivot_code_files.code_files(
-        info["func"], info["code_deps"], root, info["name"], workspace.DISK
+        info["func"], info["code_deps"], root, info["name"], disk.DISK
     )
     dependency = next(item for item in files if item.declared == info["code_deps"][0])
     manifests = _helper_lifetime_manifests(pipeline)
@@ -688,7 +688,7 @@ def _helper_lifetime_worker_tiers(
                     tracked=explain.UNTRACKED,
                     remote=reads.read_remote,
                     published=cache.Published(store.cache_dir),
-                    view=workspace.DISK,
+                    view=disk.DISK,
                 ),
                 force=False,
             ),

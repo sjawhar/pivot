@@ -14,7 +14,7 @@ from conftest import isolated_pivot_dir
 from pivot import cli, types
 from pivot.cli import _checkout_restore
 from pivot.cli import update as update_mod
-from pivot.storage import cache, ownership, track, workspace
+from pivot.storage import cache, disk, ownership, track
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -234,7 +234,7 @@ def test_stage_member_listing_failure_reports_undecided_sidecar(
         directory = _helper_member_project(runner)
         other = _helper_plain_missing(runner)
         pathlib.Path("data/p/plain.txt").unlink()
-        record = cache.hash_directory(directory, view=workspace.DISK, published=None)["record"]
+        record = cache.hash_directory(directory, view=disk.DISK, published=None)["record"]
         _helper_listing_fault(monkeypatch, record)
 
         result = runner.invoke(cli.cli, ["checkout"])
@@ -280,7 +280,7 @@ def _helper_reader_project(runner: click.testing.CliRunner, scenario: str) -> ty
     match scenario:
         case "stage-member":
             return cache.hash_directory(
-                _helper_member_project(runner), view=workspace.DISK, published=None
+                _helper_member_project(runner), view=disk.DISK, published=None
             )["record"]
         case "damaged-member":
             directory = _helper_directory(runner)
@@ -290,9 +290,9 @@ def _helper_reader_project(runner: click.testing.CliRunner, scenario: str) -> ty
             return _helper_record(directory)
         case "mapped" | "mapped-later":
             _helper_mapped_project(runner, include_later=scenario == "mapped-later")
-            return cache.hash_directory(
-                pathlib.Path("data/p/bad"), view=workspace.DISK, published=None
-            )["record"]
+            return cache.hash_directory(pathlib.Path("data/p/bad"), view=disk.DISK, published=None)[
+                "record"
+            ]
         case _:
             raise AssertionError(scenario)
 
@@ -668,9 +668,9 @@ def test_failed_mapped_source_keeps_later_healthy_instances(
     with isolated_pivot_dir(runner, tmp_path):
         files = _helper_mapped_project(runner)
         other = _helper_plain_missing(runner)
-        record = cache.hash_directory(
-            pathlib.Path("data/p/bad"), view=workspace.DISK, published=None
-        )["record"]
+        record = cache.hash_directory(pathlib.Path("data/p/bad"), view=disk.DISK, published=None)[
+            "record"
+        ]
         if remove_producer:
             shutil.rmtree("data/p/bad")
         for path in ("data/p/cut@a.txt", "data/p/later@b.txt", "data/p/plain.txt"):
@@ -841,7 +841,7 @@ def test_selected_mapped_listing_failure_finishes_healthy_selected_targets(
         files = _helper_mapped_project(runner)
         other = _helper_plain_missing(runner)
         directory = pathlib.Path("data/p/bad")
-        record = cache.hash_directory(directory, view=workspace.DISK, published=None)["record"]
+        record = cache.hash_directory(directory, view=disk.DISK, published=None)["record"]
         cut = pathlib.Path("data/p/cut@a.txt")
         later = pathlib.Path("data/p/later@b.txt")
         plain = pathlib.Path("data/p/plain.txt")
@@ -880,7 +880,7 @@ def test_unselected_member_listing_failure_does_not_fail_selected_restore(
         member = directory / "member.pvt"
         member_bytes = member.read_bytes()
         other = _helper_plain_missing(runner)
-        record = cache.hash_directory(directory, view=workspace.DISK, published=None)["record"]
+        record = cache.hash_directory(directory, view=disk.DISK, published=None)["record"]
         _helper_listing_fault(monkeypatch, record)
 
         result = runner.invoke(cli.cli, ["checkout", *flags, str(other)])
@@ -904,7 +904,7 @@ def test_only_failed_mapped_target_does_not_restore_unselected_targets(
         files = _helper_mapped_project(runner)
         other = _helper_plain_missing(runner)
         directory = pathlib.Path("data/p/bad")
-        record = cache.hash_directory(directory, view=workspace.DISK, published=None)["record"]
+        record = cache.hash_directory(directory, view=disk.DISK, published=None)["record"]
         cut = pathlib.Path("data/p/cut@a.txt")
         later = pathlib.Path("data/p/later@b.txt")
         plain = pathlib.Path("data/p/plain.txt")
@@ -934,7 +934,7 @@ def test_unselected_mapped_listing_failure_does_not_fail_selected_restores(
         files = _helper_mapped_project(runner)
         other = _helper_plain_missing(runner)
         directory = pathlib.Path("data/p/bad")
-        record = cache.hash_directory(directory, view=workspace.DISK, published=None)["record"]
+        record = cache.hash_directory(directory, view=disk.DISK, published=None)["record"]
         cut = pathlib.Path("data/p/cut@a.txt")
         later = pathlib.Path("data/p/later@b.txt")
         plain = pathlib.Path("data/p/plain.txt")
@@ -968,7 +968,7 @@ def test_selected_undecided_sidecar_listing_failure_finishes_healthy_target(
         member = directory / "member.pvt"
         member_bytes = member.read_bytes()
         other = _helper_plain_missing(runner)
-        record = cache.hash_directory(directory, view=workspace.DISK, published=None)["record"]
+        record = cache.hash_directory(directory, view=disk.DISK, published=None)["record"]
         _helper_listing_fault(monkeypatch, record)
 
         result = runner.invoke(cli.cli, ["checkout", *flags, str(member), str(other)])
@@ -996,7 +996,7 @@ def test_unselected_member_listing_failure_keeps_selected_stage_restore_quiet(
         other = _helper_plain_missing(runner)
         plain = pathlib.Path("data/p/plain.txt")
         plain.unlink()
-        record = cache.hash_directory(directory, view=workspace.DISK, published=None)["record"]
+        record = cache.hash_directory(directory, view=disk.DISK, published=None)["record"]
         _helper_listing_fault(monkeypatch, record)
 
         result = runner.invoke(cli.cli, ["checkout", *flags, "p/plain", str(other)])

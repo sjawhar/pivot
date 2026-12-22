@@ -88,7 +88,7 @@ from pivot import api, cli, compose, config
 from pivot import state_dir as state_dir_mod
 from pivot.engine import start
 from pivot.executor import tracked_restore
-from pivot.storage import cache, naming, resolution, track, workspace
+from pivot.storage import cache, disk, naming, resolution, track, workspace
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import OnError
@@ -1031,7 +1031,7 @@ def _recording(recorder: _Recorder) -> Generator[None]:
             "restore_tracked",
             functools.partial(recorder.restore, tracked_restore.restore_tracked),
         )
-        for view in (workspace.Disk, workspace.Foreseen):
+        for view in (disk.Disk, workspace.Foreseen):
             for name in _VIEW_READS:
                 patch.setattr(
                     view,
@@ -1134,7 +1134,7 @@ def _helper_run(  # noqa: PLR0913 - the case: project, copy, mode, flags, writes
     entries = _helper_entries(where)
     # A restore's lock is named by a hash of the absolute path it restores, so each copy names
     # the lock of each tracked path differently
-    for tracked in track.discover_pvt_files(where, view=workspace.DISK, published=None):
+    for tracked in track.discover_pvt_files(where, view=disk.DISK, published=None):
         relative = os.path.relpath(tracked, where)
         entries[cache._restore_target_token(pathlib.Path(tracked))] = f"<lock of {relative}>"
     if flags.checkout_missing:

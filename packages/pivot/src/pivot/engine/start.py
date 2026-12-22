@@ -21,7 +21,7 @@ from pivot import state_dir as state_dir_mod
 from pivot.engine import graph as engine_graph
 from pivot.engine import snapshot
 from pivot.executor import core as executor_core
-from pivot.storage import cache, lock, member_skip, naming, ownership, track, workspace
+from pivot.storage import cache, disk, lock, member_skip, naming, ownership, track, workspace
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import OnError
@@ -589,7 +589,7 @@ def _loaded_state(planning: _Planning) -> None:
             raise StartInvalid(exceptions.describe_error(refusal)) from refusal
         # A prediction's view before its stores exist: making them here would locate the state
         # directory, a config read the run's step 1 does not make
-        view = workspace.DISK if planning.writes else workspace.Foreseen.empty()
+        view = disk.DISK if planning.writes else workspace.Foreseen.empty()
         discovery.require_current_source_files(pipeline, view, **remedy)
         discovery.refuse_cache_overlaps(pipeline, planning.project_root)
     except exceptions.PipelineConfigError as exc:

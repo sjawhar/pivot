@@ -26,7 +26,7 @@ from pivot import cli, config, exceptions
 from pivot import state_dir as state_dir_mod
 from pivot.cli import helpers as cli_helpers
 from pivot.engine import start
-from pivot.storage import artifact_lock, ownership, workspace
+from pivot.storage import artifact_lock, disk, ownership
 from pivot.types import OnError
 from tests import conftest, helpers
 from tests.cli import map_removal_project
@@ -370,7 +370,7 @@ def test_the_controls_follow_a_move_of_the_other_state_directory_in_one_process(
             monkeypatch.setattr(
                 state_dir_mod, "readable_state_dirs", functools.partial(_helper_dirs, readable)
             )
-            refusal = ownership.control_path_refusal(root, replaced, workspace.DISK)
+            refusal = ownership.control_path_refusal(root, replaced, disk.DISK)
             found.append(None if refusal is None else exceptions.describe_error(refusal))
 
     assert found == [

@@ -17,7 +17,7 @@ import pytest
 import xxhash
 
 from pivot import exceptions, types
-from pivot.storage import cache, listing, lock, workspace
+from pivot.storage import cache, disk, listing, lock, workspace
 from tests import xxh64_forge
 
 if TYPE_CHECKING:
@@ -173,7 +173,7 @@ def test_a_directory_hash_is_the_hash_of_its_listing(tmp_path: pathlib.Path) -> 
     (root / "bin" / "run.sh").write_bytes(b"#!/bin/sh\n")
     (root / "bin" / "run.sh").chmod(0o755)
 
-    hashed = cache.hash_directory(root, view=workspace.DISK, published=None)
+    hashed = cache.hash_directory(root, view=disk.DISK, published=None)
 
     expected = f"{_A} 1 - a.txt\n{_RUN} 10 x bin/run.sh\n- - - empty/\n".encode()
     assert hashed["data"] == expected
@@ -195,12 +195,12 @@ def test_read_takes_the_committed_file_and_refuses_one_that_does_not_hash_to_the
     committed.write_bytes(data)
 
     assert listing.read(
-        committed, record, tmp_path / "cache", view=workspace.DISK, published=None
+        committed, record, tmp_path / "cache", view=disk.DISK, published=None
     ) == listing.decode(data)
 
     committed.write_bytes(data.replace(b" 1 - ", b" 2 - "))
     with pytest.raises(exceptions.CorruptListingError, match=r"s=k\.listing") as info:
-        listing.read(committed, record, tmp_path / "cache", view=workspace.DISK, published=None)
+        listing.read(committed, record, tmp_path / "cache", view=disk.DISK, published=None)
     assert record["hash"] in str(info.value)
 
 
@@ -252,11 +252,11 @@ def test_read_falls_back_to_the_cache_object_at_the_directory_hash(
 
     absent = tmp_path / "absent.listing"
     assert listing.read(
-        absent, record, cache_dir, view=workspace.DISK, published=None
+        absent, record, cache_dir, view=disk.DISK, published=None
     ) == listing.decode(data)
-    assert listing.read(
-        None, record, cache_dir, view=workspace.DISK, published=None
-    ) == listing.decode(data)
+    assert listing.read(None, record, cache_dir, view=disk.DISK, published=None) == listing.decode(
+        data
+    )
 
 
 def test_a_listing_that_does_not_match_its_record_falls_back_to_the_cache_object_unless_strict(
@@ -275,21 +275,21 @@ def test_a_listing_that_does_not_match_its_record_falls_back_to_the_cache_object
     os.utime(committed, ns=(1_000_000_000, 1_000_000_000))
 
     with pytest.raises(exceptions.CorruptListingError, match=r"data\.listing"):
-        listing.read(committed, record, cache_dir, view=workspace.DISK, published=None)
+        listing.read(committed, record, cache_dir, view=disk.DISK, published=None)
 
     listing.store_object(cache_dir, record["hash"], old_data)
     with caplog.at_level(logging.WARNING):
-        first = listing.read(committed, record, cache_dir, view=workspace.DISK, published=None)
-        second = listing.read(committed, record, cache_dir, view=workspace.DISK, published=None)
+        first = listing.read(committed, record, cache_dir, view=disk.DISK, published=None)
+        second = listing.read(committed, record, cache_dir, view=disk.DISK, published=None)
         once = [r.getMessage() for r in caplog.records if "data.listing" in r.getMessage()]
         os.utime(committed, ns=(2_000_000_000, 2_000_000_000))
-        listing.read(committed, record, cache_dir, view=workspace.DISK, published=None)
+        listing.read(committed, record, cache_dir, view=disk.DISK, published=None)
     with pytest.raises(exceptions.CorruptListingError, match=r"data\.listing"):
         listing.read(
             committed,
             record,
             cache_dir,
-            view=workspace.DISK,
+            view=disk.DISK,
             on_stale=listing.OnStale.REFUSE,
             published=None,
         )
@@ -321,9 +321,7 @@ def test_a_committed_listing_that_cannot_be_read_again_after_a_clean_read_is_nam
                 committed.symlink_to(committed.name)
             else:
                 committed.write_bytes(data)
-            read.append(
-                listing.read(committed, record, cache_dir, view=workspace.DISK, published=None)
-            )
+            read.append(listing.read(committed, record, cache_dir, view=disk.DISK, published=None))
 
     assert read == [listing.decode(data)] * 4
     warnings = [r.getMessage() for r in caplog.records if "data.listing" in r.getMessage()]
@@ -366,7 +364,7 @@ def test_read_refuses_forged_listing_bytes_that_collide_with_the_cache(
     monkeypatch.setattr(listing, "digest", forged_digest)
 
     with pytest.raises(exceptions.CorruptListingError, match=r"canonical cache listing"):
-        listing.read(committed, record, cache_dir, view=workspace.DISK, published=None)
+        listing.read(committed, record, cache_dir, view=disk.DISK, published=None)
 
 
 def test_read_names_both_places_when_neither_holds_the_listing(tmp_path: pathlib.Path) -> None:
@@ -380,7 +378,7 @@ def test_read_names_both_places_when_neither_holds_the_listing(tmp_path: pathlib
             tmp_path / "absent.listing",
             record,
             tmp_path / "files",
-            view=workspace.DISK,
+            view=disk.DISK,
             published=None,
         )
 
@@ -391,7 +389,7 @@ def test_read_without_a_cache_says_the_listing_file_does_not_exist(
     record = _helper_record(b"", size=0, nfiles=0)
 
     with pytest.raises(exceptions.ListingMissingError, match=r"absent\.listing does not exist$"):
-        listing.read(tmp_path / "absent.listing", record, None, view=workspace.DISK, published=None)
+        listing.read(tmp_path / "absent.listing", record, None, view=disk.DISK, published=None)
 
 
 def test_a_listing_read_with_no_cache_refuses_bytes_that_do_not_hash_as_they_are(
@@ -1107,7 +1105,7 @@ _READ_PARAMS = [
 
 
 def _helper_read(
-    layout: _Layout, on_stale: listing.OnStale, view: workspace.Disk | workspace.Foreseen
+    layout: _Layout, on_stale: listing.OnStale, view: disk.Disk | workspace.Foreseen
 ) -> _Outcome:
     """What ``listing.read`` gives for ``layout`` under ``on_stale``, read through ``view``."""
     try:
@@ -1158,7 +1156,7 @@ def test_read_names_what_is_at_the_listing_path(
     layout = build(tmp_path, mocker)
     fields = _helper_fields(tmp_path, layout)
 
-    outcome = _helper_read(layout, on_stale, workspace.DISK)
+    outcome = _helper_read(layout, on_stale, disk.DISK)
 
     assert outcome == expected.outcome._replace(message=expected.outcome.message.format(**fields))
     warned = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
@@ -1191,7 +1189,7 @@ def test_read_bytes_if_matching_passes_over_an_entry_it_cannot_read(
     layout = build(tmp_path, mocker)
 
     found = listing.read_bytes_if_matching(
-        _helper_listing_path(tmp_path), _RECORD, layout.cache_dir, view=workspace.DISK
+        _helper_listing_path(tmp_path), _RECORD, layout.cache_dir, view=disk.DISK
     )
 
     assert found is None
@@ -1316,9 +1314,9 @@ def test_a_read_through_a_view_that_removes_what_the_listing_path_reaches_reads_
         layout.committed, _RECORD, layout.cache_dir, view=view
     )
     shutil.rmtree(gone)
-    ran = _helper_read(layout, listing.OnStale.WARN, workspace.DISK)
+    ran = _helper_read(layout, listing.OnStale.WARN, disk.DISK)
     ran_bytes = listing.read_bytes_if_matching(
-        layout.committed, _RECORD, layout.cache_dir, view=workspace.DISK
+        layout.committed, _RECORD, layout.cache_dir, view=disk.DISK
     )
 
     fields = _helper_fields(tmp_path, layout)

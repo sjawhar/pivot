@@ -155,7 +155,8 @@ def own_member_skip(
     Each lock of a stage of ``stages``, and the members it claims, are read with ``foresee``
     (``ownership.locked_output``, ``ownership.members_reader``): a prediction's start writes
     nothing and reads the workspace through its view; the run's start and commands that act
-    on files pass None. ``pivot status`` discovers through the run's planned start state.
+    on files pass None. ``pivot status`` passes the stores before any write
+    (``lock.ForeseenStores.empty``), as it reports the tracked files as the disk holds them.
     Other stages' recorded outputs are read on the disk, as the start's discovery finds them.
     """
     outputs = ownership.registry_outputs(

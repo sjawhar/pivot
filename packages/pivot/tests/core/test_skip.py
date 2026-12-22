@@ -13,8 +13,7 @@ import yaml
 from pivot import decision_inputs, exceptions, loaders, parameters, run_history, skip, stage_def
 from pivot import explain as explain_mod
 from pivot.remote import run_cache
-from pivot.storage import cache, lock, stage_files, state
-from pivot.storage import workspace as workspace_mod
+from pivot.storage import cache, disk, lock, stage_files, state
 from pivot.types import (
     ArtifactIdentity,
     ArtifactRef,
@@ -1556,7 +1555,7 @@ def test_decide_reads_the_remote_row_only_when_no_local_row_is_filed(
         file_row(
             db,
             run_history.local_run_cache_key(key),
-            workspace.hash_artifact(_OUT_REF, db, view=workspace_mod.DISK, published=None),
+            workspace.hash_artifact(_OUT_REF, db, view=disk.DISK, published=None),
         )
         observer = decision_inputs.Observer(
             workspace,
@@ -1565,7 +1564,7 @@ def test_decide_reads_the_remote_row_only_when_no_local_row_is_filed(
             project_root=tmp_path,
             tracked=explain_mod.UNTRACKED,
             published=cache.Published(workspace.cache_dir),
-            view=workspace_mod.DISK,
+            view=disk.DISK,
             remote=functools.partial(_helper_read_remote, asked),
         )
 
@@ -1688,7 +1687,7 @@ def test_decide_declines_an_owner_bit_change_of_a_dependency(
     path.write_text("produced")
     path.chmod(0o644)
     with state.StateDB(tmp_path / ".pivot") as db:
-        hashed = workspace.hash_artifact(dep, db, view=workspace_mod.DISK, published=None)
+        hashed = workspace.hash_artifact(dep, db, view=disk.DISK, published=None)
         locked = _helper_last_lock(dep_hashes={dep.identity: hashed})
         locked["output_hashes"] = {}
         path.chmod(mode)
@@ -1703,7 +1702,7 @@ def test_decide_declines_an_owner_bit_change_of_a_dependency(
                 project_root=tmp_path,
                 tracked=explain_mod.UNTRACKED,
                 published=cache.Published(workspace.cache_dir),
-                view=workspace_mod.DISK,
+                view=disk.DISK,
             ),
             force=False,
         )

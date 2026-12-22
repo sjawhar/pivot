@@ -21,7 +21,7 @@ from pivot.config import io as config_io
 from pivot.engine import start
 from pivot.executor import core as executor_core
 from pivot.executor import tracked_restore
-from pivot.storage import cache, ownership, track, workspace
+from pivot.storage import cache, disk, ownership, track, workspace
 from pivot.types import OnError
 from tests import helpers
 
@@ -65,7 +65,7 @@ def _predicted(
         tolerate_failed_restore=tolerate_failed_restore,
         links_refused=helpers.links_refused(root),
         published=cache.Published(config.locate_cache_dir() / "files"),
-        view=workspace.DISK,
+        view=disk.DISK,
     )
 
 
@@ -82,7 +82,7 @@ def _restored(
         outputs=outputs or {},
         links_refused=helpers.links_refused(root),
         published=cache.Published(config.locate_cache_dir() / "files"),
-        view=workspace.DISK,
+        view=disk.DISK,
     ).missing
 
 
@@ -95,7 +95,7 @@ def _refused(root: pathlib.Path) -> executor_core.MissingTrackedFiles:
         checkout_missing=True,
         links_refused=helpers.links_refused(root),
         published=cache.Published(config.locate_cache_dir() / "files"),
-        view=workspace.DISK,
+        view=disk.DISK,
     )
 
 
@@ -310,7 +310,7 @@ def test_a_failed_restore_over_an_output_is_named_as_failed_not_as_absent_from_t
     finally:
         locked.chmod(0o755)
     dry_run_refusal = ownership.tracked_output_refusal(
-        found.missing, outputs, pipeline_dir, view=workspace.DISK
+        found.missing, outputs, pipeline_dir, view=disk.DISK
     )
 
     overlap = "it is inside output 'locked' of stage 'test/locked'"
@@ -582,7 +582,7 @@ def test_a_restore_that_cannot_read_its_cache_object_leaves_its_path_missing_in_
         record["hash"]
         if kind == "file"
         else track.tracked_members(
-            data_path, record, cache_dir, published=cache.Published(cache_dir), view=workspace.DISK
+            data_path, record, cache_dir, published=cache.Published(cache_dir), view=disk.DISK
         )["files"][0]["hash"]
     )
     cache_object = cache.get_cache_path(cache_dir, object_hash)
@@ -647,7 +647,7 @@ def test_a_link_only_restore_refuses_an_unreadable_object_before_opening_it(
         record["hash"]
         if kind == "file"
         else track.tracked_members(
-            data_path, record, cache_dir, published=cache.Published(cache_dir), view=workspace.DISK
+            data_path, record, cache_dir, published=cache.Published(cache_dir), view=disk.DISK
         )["files"][0]["hash"]
     )
     cache_object = cache.get_cache_path(cache_dir, object_hash)
@@ -961,7 +961,7 @@ def test_an_invalid_tree_meets_the_restore_lock_before_its_missing_member(
     state_dir = pipeline_dir / ".pivot"
     cache_dir = state_dir / "cache" / "files"
     members = track.tracked_members(
-        images, record, cache_dir, published=cache.Published(cache_dir), view=workspace.DISK
+        images, record, cache_dir, published=cache.Published(cache_dir), view=disk.DISK
     )
     tree = cache.tree_path(cache_dir, record["hash"])
     tree.mkdir(parents=True)
@@ -1065,7 +1065,7 @@ def test_a_tree_link_a_read_only_directory_refuses_falls_back_to_an_absent_membe
     assert stored["hash"] == record["hash"]
     cache.remove_output(scratch)
     members = track.tracked_members(
-        images, record, cache_dir, published=cache.Published(cache_dir), view=workspace.DISK
+        images, record, cache_dir, published=cache.Published(cache_dir), view=disk.DISK
     )
     cache.get_cache_path(cache_dir, members["files"][0]["hash"]).unlink()
 

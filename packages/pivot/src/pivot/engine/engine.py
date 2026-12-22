@@ -77,7 +77,7 @@ from pivot.engine.types import (
 from pivot.executor import core as executor_core
 from pivot.executor import settle, worker
 from pivot.remote import protocol, run_cache
-from pivot.storage import artifact_lock, cache, lock, run_writes, workspace
+from pivot.storage import artifact_lock, cache, disk, lock, run_writes
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import (
@@ -187,7 +187,7 @@ class _RerunScope(NamedTuple):
             runnable = engine_graph.get_runnable_stages(
                 self.all_stages,
                 self.store(),
-                view=workspace.DISK,
+                view=disk.DISK,
                 all_pipelines=True,
                 on_error=OnError.KEEP_GOING,
             )
@@ -759,7 +759,7 @@ def _read_map_keys(
             published=cache.Published(files_dir),
             resolved=None,
             workspace=map_run.store if map_run.no_commit else None,
-            view=workspace.DISK,
+            view=disk.DISK,
         )
     if isinstance(found.keys, exceptions.PivotError):
         raise found.keys
@@ -3651,8 +3651,11 @@ class Engine:
         try:
             # Workers write in another process, including partial outputs on failure; their
             # notes cannot invalidate this coordinator's fingerprint memo before dependents
-            # settle.
-            with run_writes.noting():
+            # settle. A worker's writes are its stage's outputs, as a prediction models them.
+            outputs = self._get_stage(stage_name)["outs"]
+            with run_writes.noting(
+                scope.project_root / store_mod.relative_output_path(out) for out in outputs
+            ):
                 result = future.result()
         except Exception as e:
             # A service manager can SIGTERM the worker cgroup at the same time it stops pivot.

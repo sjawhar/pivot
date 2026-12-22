@@ -487,11 +487,11 @@ _STORAGE_LAYOUT_CASES: tuple[LayoutCase, ...] = (
     ),
     _layout(
         "storage.ownership.control_path_refusal",
-        "from pivot.storage import ownership, workspace\n"
+        "from pivot.storage import disk, ownership\n"
         + "root = pathlib.Path.cwd()\n"
         + "pathlib.Path(field, '.git').mkdir(parents=True)\n"
         + "replacement = ownership.destination(root / field)\n",
-        "ownership.control_path_refusal(root, [replacement], workspace.DISK).args[0]",
+        "ownership.control_path_refusal(root, [replacement], disk.DISK).args[0]",
         "Refusing to restore Git or Pivot control paths, even with --force:\n"
         + "  - '{field}' overlaps control path '{field}/.git'\n"
         + "Choose a data path outside metadata; correct its .pvt sidecar or stage output declaration.",
@@ -499,10 +499,10 @@ _STORAGE_LAYOUT_CASES: tuple[LayoutCase, ...] = (
     _layout(
         "code_files.code_files",
         "from pivot import code_files\n"
-        + "from pivot.storage import workspace\n"
+        + "from pivot.storage import disk\n"
         + "def local():\n    return None\n",
         "catch(lambda: code_files.code_files(local, ['../' + field, '../other'], "
-        + "pathlib.Path.cwd(), 'p/s', workspace.DISK))",
+        + "pathlib.Path.cwd(), 'p/s', disk.DISK))",
         "Stage 'p/s': the code_deps entry '../{field}'"
         + _CODE_REMEDY
         + "\nStage 'p/s': the code_deps entry '../other'"
@@ -540,11 +540,11 @@ _EXTRA_LAYOUT_CASES: tuple[LayoutCase, ...] = (
         _VALIDATOR_SETUP
         + "from pivot import decision_inputs, explain, skip, types\n"
         + "from pivot.storage import cache, store\n"
-        + "from pivot.storage import workspace as workspace_mod\n"
+        + "from pivot.storage import disk\n"
         + "instance = Model.model_construct(x='old', y='old')\n"
         + "workspace = store.WorkspaceStore(pathlib.Path.cwd(), 'p', {})\n"
         + "record = types.LockData(code_manifest={}, params={}, dep_hashes={}, output_hashes={})\n",
-        "skip.decide(skip.DecisionStage(name='p/s', fingerprint={}, deps={}, outs=[], params_instance=instance, overrides=parameters.ParamsOverrides({'p/s': {'x': 'value', 'y': 'value'}}), incremental=False, unsafe_fingerprint=False, instance_of=None), record, decision_inputs.Observer(workspace, None, state_dir=pathlib.Path('.pivot'), project_root=pathlib.Path.cwd(), tracked=explain.UNTRACKED, published=cache.Published(workspace.cache_dir), view=workspace_mod.DISK), force=False).explanation['reason']",
+        "skip.decide(skip.DecisionStage(name='p/s', fingerprint={}, deps={}, outs=[], params_instance=instance, overrides=parameters.ParamsOverrides({'p/s': {'x': 'value', 'y': 'value'}}), incremental=False, unsafe_fingerprint=False, instance_of=None), record, decision_inputs.Observer(workspace, None, state_dir=pathlib.Path('.pivot'), project_root=pathlib.Path.cwd(), tracked=explain.UNTRACKED, published=cache.Published(workspace.cache_dir), view=disk.DISK), force=False).explanation['reason']",
         "Invalid params.yaml:\n" + _VALIDATION_LINES,
     ),
     _layout(

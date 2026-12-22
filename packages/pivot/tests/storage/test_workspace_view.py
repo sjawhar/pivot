@@ -17,9 +17,11 @@ from pivot.executor import tracked_restore
 from pivot.storage import (
     artifact_lock,
     cache,
+    disk,
     listing,
     lock,
     ownership,
+    regular_file,
     removal,
     resolution,
     restore_record,
@@ -103,7 +105,7 @@ def test_a_link_whose_resolution_meets_a_removed_entry_reads_as_the_run_leaves_i
     link, gone = layout(tmp_path)
     view = _foreseen(gone)
 
-    reached = workspace.DISK.stat(link)
+    reached = disk.DISK.stat(link)
     with pytest.raises(FileNotFoundError):
         view.stat(link)
     foreseen = (view.lexists(link), view.removed(link), view.access(link, os.R_OK))
@@ -129,14 +131,14 @@ def test_an_entry_inside_a_removed_directory_reads_as_absent(tmp_path: pathlib.P
     entry.write_text("x")
     view = _foreseen(tree)
 
-    before = _reads(workspace.DISK, entry)
+    before = _reads(disk.DISK, entry)
     foreseen = _reads(view, entry)
     with pytest.raises(FileNotFoundError):
         view.lstat(entry)
     removal.clear_path(tree)
 
     assert before == (True, True, True)
-    assert foreseen == _reads(workspace.DISK, entry) == (False, False, False)
+    assert foreseen == _reads(disk.DISK, entry) == (False, False, False)
 
 
 @pytest.mark.parametrize(
@@ -168,7 +170,7 @@ def test_an_entry_below_an_alias_of_a_removed_link_reads_as_absent(
     entry = tmp_path / read
     view = _foreseen(link)
 
-    before = workspace.DISK.lexists(entry)
+    before = disk.DISK.lexists(entry)
     foreseen = view.lexists(entry)
     with pytest.raises(FileNotFoundError):
         view.lstat(entry)
@@ -448,7 +450,7 @@ def test_a_path_resolves_through_the_view_as_on_the_disk_once_the_run_removed_en
     gone = [tmp_path / name for name in removed]
     view = _foreseen(*gone)
 
-    on_disk = _through(workspace.DISK, path)
+    on_disk = _through(disk.DISK, path)
     foreseen = _through(view, path)
     for entry in gone:
         removal.clear_path(entry)
@@ -495,7 +497,7 @@ def test_with_nothing_recorded_a_link_resolves_as_realpath_and_the_kernels_open_
     view = workspace.Foreseen.empty()
 
     foreseen = _through(view, link)
-    on_disk = _through(workspace.DISK, link)
+    on_disk = _through(disk.DISK, link)
     looked = _looked_up(link)
     kernel = _kernel(link)
 
@@ -531,17 +533,18 @@ def test_with_nothing_recorded_a_link_resolves_as_realpath_and_the_kernels_open_
 def test_the_disks_resolution_walks_each_entry_on_the_way_once(
     tmp_path: pathlib.Path, links: list[tuple[str, str]], read: str, walked: list[str]
 ) -> None:
-    """``resolution.walked_entries`` names each entry the disk's resolution of ``read`` finds
-    standing, once, in the order the walk first meets it, each where it stands: each directory
-    above root, root, then each directory and symlink below it, also a directory the walk leaves
-    again by ``..``, and none past a missing entry."""
+    """``resolution.resolution`` with ``walked`` gives each entry the disk's resolution of
+    ``read`` finds standing, in the order the walk first meets it, each where it stands: each
+    directory above root, root, then each directory and symlink below it, also a directory the
+    walk leaves again by ``..``, and none past a missing entry."""
     root = _resolved(tmp_path)
     _helper_lay_out(root, links)
     above = [parent for parent in reversed(root.parents) if parent != parent.parent]
+    met = list[pathlib.Path]()
 
-    entries = resolution.walked_entries(root / read)
+    resolution.resolution(root / read, None, whole=True, walked=met)
 
-    assert entries == (*above, root, *(root / name for name in walked))
+    assert tuple(dict.fromkeys(met)) == (*above, root, *(root / name for name in walked))
 
 
 _SKIP_AS_ROOT = pytest.mark.skipif(os.geteuid() == 0, reason="root searches any directory")
@@ -633,9 +636,9 @@ def test_a_directory_whose_only_member_is_removed_hashes_as_the_empty_directory_
     view = _foreseen(root / gone)
 
     foreseen = cache.hash_directory(root, view=view, published=None)
-    whole = cache.hash_directory(root, view=workspace.DISK, published=None)
+    whole = cache.hash_directory(root, view=disk.DISK, published=None)
     (root / gone).unlink()
-    left = cache.hash_directory(root, view=workspace.DISK, published=None)
+    left = cache.hash_directory(root, view=disk.DISK, published=None)
 
     assert foreseen == left
     assert left["listing"]["empty_dirs"] == empty_dirs
@@ -647,14 +650,14 @@ def _helper_tree_restored(source: pathlib.Path, files: dict[str, str]) -> restor
     for relpath, text in files.items():
         (source / relpath).parent.mkdir(parents=True, exist_ok=True)
         (source / relpath).write_text(text)
-    hashed = cache.hash_directory(source, view=workspace.DISK, published=None)
+    hashed = cache.hash_directory(source, view=disk.DISK, published=None)
     return restore_record.Restored(hashed["record"], hashed["listing"])
 
 
 def _helper_file_restored(source: pathlib.Path, text: str) -> restore_record.Restored:
     """The restore of a file holding ``text``."""
     source.write_text(text)
-    record = cache.hash_file_record(source, view=workspace.DISK, published=None)
+    record = cache.hash_file_record(source, view=disk.DISK, published=None)
     return restore_record.Restored(record, None, size=len(text))
 
 
@@ -873,7 +876,7 @@ def test_a_directory_hash_through_the_view_is_the_runs(
     removal.clear_path(root)
     write(root)
 
-    assert foreseen == hashed(root, workspace.DISK)
+    assert foreseen == hashed(root, disk.DISK)
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-000 file")
@@ -893,10 +896,10 @@ def test_a_removed_directory_is_left_out_of_the_hash_whole_unread(tmp_path: path
 
     foreseen = cache.hash_directory(root, view=view, published=None)
     with pytest.raises(PermissionError):
-        cache.hash_directory(root, view=workspace.DISK, published=None)
+        cache.hash_directory(root, view=disk.DISK, published=None)
     removal.clear_path(gone)
 
-    assert foreseen == cache.hash_directory(root, view=workspace.DISK, published=None)
+    assert foreseen == cache.hash_directory(root, view=disk.DISK, published=None)
     assert [entry["relpath"] for entry in foreseen["listing"]["files"]] == ["kept.txt"]
 
 
@@ -995,7 +998,7 @@ def test_a_directory_whose_write_bit_the_run_sets_reads_with_that_bit(
 
     assert (
         foreseen
-        == _helper_mode_reads(workspace.DISK, paths)
+        == _helper_mode_reads(disk.DISK, paths)
         == [(0o755, 0o755, True), (0o777, 0o755, True), (0o555, 0o555, False)]
     )
 
@@ -1019,8 +1022,8 @@ def test_an_entry_made_in_a_directory_a_chmod_made_writable_is_foreseen_made(
         state_dir.made_dirs_problem(made, view),
     )
     on_disk = (
-        state_dir.creation_errno(directory, workspace.DISK),
-        state_dir.made_dirs_problem(made, workspace.DISK),
+        state_dir.creation_errno(directory, disk.DISK),
+        state_dir.made_dirs_problem(made, disk.DISK),
     )
     directory.chmod(0o755)
     made.mkdir(parents=True)
@@ -1028,6 +1031,31 @@ def test_an_entry_made_in_a_directory_a_chmod_made_writable_is_foreseen_made(
     assert foreseen == (None, None)
     assert on_disk[0] == errno.EACCES
     assert isinstance(on_disk[1], OSError) and on_disk[1].errno == errno.EACCES
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes in a directory whatever its mode")
+def test_a_walk_below_a_directory_whose_write_bit_the_run_sets_reads_with_that_bit(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A chmod of the run set the owner write bit of top/d (mode 0o555), and the record holds no
+    other write. The view a walk of top reads below it (``View.within``) reads d with that bit, in
+    its status, this user's access and ``writable``, as the disk does once the chmod ran; below
+    the directory other, which holds no such bit, the walk reads the disk itself."""
+    top = tmp_path / "top"
+    directory = top / "d"
+    directory.mkdir(parents=True)
+    other = tmp_path / "other"
+    other.mkdir()
+    directory.chmod(0o555)
+    view = workspace.Foreseen.empty()
+    view.keep_write_bit(directory)
+
+    below = view.within(top)
+    foreseen = _helper_mode_reads(below, [directory]), below.writable(directory)
+    directory.chmod(0o755)
+
+    assert foreseen == (_helper_mode_reads(disk.DISK, [directory]), True)
+    assert view.within(other) is disk.DISK
 
 
 # =============================================================================
@@ -1073,7 +1101,7 @@ def test_a_read_of_a_spelling_pathlib_would_change_meets_what_its_raw_open_meets
     run's writes ran, and no restored entry answers for the spelling, though one answers for
     x.py itself in the touched view."""
     path = tmp_path / "x.py"
-    view: state_dir.View = workspace.DISK
+    view: state_dir.View = disk.DISK
     if kind == "touched":
         path.mkdir()
         foreseen = workspace.Foreseen.empty()
@@ -1089,14 +1117,107 @@ def test_a_read_of_a_spelling_pathlib_would_change_meets_what_its_raw_open_meets
 
     opened = _helper_open_answer(lambda: view.open_regular(text))
     read = _helper_open_answer(lambda: workspace.read_bytes(view, text, None))
+    stated = _helper_open_answer(lambda: view.stat(text))
     restored = (view.restored(text), view.restored(os.fspath(path)) is not None)
     if kind == "touched":
         removal.clear_path(path)
         path.write_text("x")
     ran = _helper_open_answer(lambda: os.open(text, os.O_RDONLY))
+    ran_stat = _helper_open_answer(lambda: os.stat(text))
 
     assert ran != "read"
-    assert (opened, read, restored) == (ran, ran, (None, kind == "touched"))
+    assert ran_stat != "read"
+    assert (opened, read, stated, restored) == (ran, ran, ran_stat, (None, kind == "touched"))
+
+
+def test_a_trailing_slash_on_a_directory_a_restore_writes_stays_in_the_errors_name(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The run's restore replaces the file d with a directory. An open and a byte read of ``d/``
+    meet d's ``EISDIR`` naming ``d/``, as the kernel's open spells it, through the view as on the
+    disk once the restore ran."""
+    path = tmp_path / "d"
+    path.write_text("old")
+    view = workspace.Foreseen.empty()
+    view.restore(path, _DIRECTORY)
+    text = f"{path}/"
+
+    foreseen = (
+        _helper_open_answer(lambda: view.open_regular(text)),
+        _helper_open_answer(lambda: workspace.read_bytes(view, text, None)),
+    )
+    _helper_restore_on_disk(path, _DIRECTORY)
+
+    assert (
+        foreseen
+        == (
+            _helper_open_answer(lambda: regular_file.open_regular_file(text)),
+            _helper_open_answer(lambda: workspace.read_bytes(disk.DISK, text, None)),
+        )
+        == ((IsADirectoryError, errno.EISDIR, text),) * 2
+    )
+
+
+def _helper_status_answer(
+    call: Callable[[], os.stat_result],
+) -> tuple[type[OSError], int | None, object] | int:
+    """The error ``call`` raises, by type, errno and name, or the file type of the status it
+    gives."""
+    try:
+        found = call()
+    except OSError as error:
+        return type(error), error.errno, error.filename
+    return stat.S_IFMT(found.st_mode)
+
+
+@pytest.mark.parametrize("spelling", ["link-to-a-directory", "file", "empty"])
+@pytest.mark.parametrize("kind", ["disk", "untouched", "touched"])
+def test_a_status_read_of_a_spelling_pathlib_would_change_meets_the_raw_reads(
+    tmp_path: pathlib.Path, spelling: str, kind: str
+) -> None:
+    """``pathlib.Path`` drops the ``/`` of ``link/`` and ``f/`` and reads ``""`` as ``.``, but
+    the kernel follows the symlink link to the directory it names for ``link/``, in ``lstat``
+    too, refuses ``f/`` where f is a file (ENOTDIR) and finds nothing at ``""`` (ENOENT). Each
+    view's ``lstat``, ``stat`` and ``realpath`` of the spelling answer what the raw calls answer
+    once the run's writes ran: on the disk, through a record that touches neither, and through
+    one whose restores write the directory link names, in place of a file, and the file f, in
+    place of a directory."""
+    target = tmp_path / "real"
+    link = tmp_path / "link"
+    link.symlink_to("real")
+    file = tmp_path / "f"
+    view: state_dir.View = disk.DISK
+    if kind == "touched":
+        target.write_text("old")
+        file.mkdir()
+        foreseen = workspace.Foreseen.empty()
+        foreseen.restore(target, _DIRECTORY)
+        foreseen.restore(file, _helper_file_restored(tmp_path / "source", "x"))
+        view = foreseen
+    else:
+        target.mkdir()
+        file.write_text("x")
+        if kind == "untouched":
+            foreseen = workspace.Foreseen.empty()
+            foreseen.remove([tmp_path / "other"])
+            view = foreseen
+    text = {"link-to-a-directory": f"{link}/", "file": f"{file}/", "empty": ""}[spelling]
+
+    predicted = (
+        _helper_status_answer(lambda: view.lstat(text)),
+        _helper_status_answer(lambda: view.stat(text)),
+        view.realpath(text),
+    )
+    if kind == "touched":
+        _helper_restore_on_disk(target, _DIRECTORY)
+        removal.clear_path(file)
+        file.write_text("x")
+
+    assert predicted == (
+        _helper_status_answer(lambda: os.lstat(text)),
+        _helper_status_answer(lambda: os.stat(text)),
+        os.path.realpath(text),
+    )
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root searches a directory whatever its mode")
@@ -1180,7 +1301,7 @@ def test_directories_made_where_a_removed_entry_stood_meet_the_directory_above_i
     view = _foreseen(gone)
 
     foreseen = state_dir.made_dirs_problem(tmp_path / made, view)
-    on_disk = state_dir.made_dirs_problem(tmp_path / made, workspace.DISK)
+    on_disk = state_dir.made_dirs_problem(tmp_path / made, disk.DISK)
     removal.clear_path(gone)
     (tmp_path / made).mkdir(parents=True)
 
@@ -1200,7 +1321,7 @@ def test_an_entry_made_below_a_removed_directory_meets_the_directory_above_it(
     view = _foreseen(gone)
 
     foreseen = state_dir.creation_errno(gone / "new", view)
-    on_disk = state_dir.creation_errno(gone / "new", workspace.DISK)
+    on_disk = state_dir.creation_errno(gone / "new", disk.DISK)
     removal.clear_path(gone)
     (gone / "new").mkdir(parents=True)
 
@@ -1415,7 +1536,7 @@ def test_a_trial_records_its_restores_in_the_view_and_the_stage_it_was_made_from
 
 def test_the_disk_answers_no_restore() -> None:
     """The run reads its own restores on the disk: its view records none."""
-    assert workspace.DISK.restored(pathlib.Path("/any/path")) is None
+    assert disk.DISK.restored(pathlib.Path("/any/path")) is None
 
 
 def test_a_restore_recreates_the_directories_above_its_path(tmp_path: pathlib.Path) -> None:
@@ -1514,7 +1635,7 @@ def test_a_listing_through_a_view_with_records_goes_through_its_records(
     assert [
         (name, stat.S_IFMT(view.lstat(directory / name).st_mode)) for name, _ in listed
     ] == listed
-    assert workspace.DISK.entries(directory) == [("kept.txt", stat.S_IFREG)]
+    assert disk.DISK.entries(directory) == [("kept.txt", stat.S_IFREG)]
 
 
 def test_a_links_text_through_a_view_is_the_one_the_runs_writes_leave(
@@ -1551,7 +1672,7 @@ def test_a_links_text_through_a_view_is_the_one_the_runs_writes_leave(
         errno.ENOENT,
         "old-kept",
     ]
-    assert workspace.DISK.readlink(directory / "linked") == "old-linked"
+    assert disk.DISK.readlink(directory / "linked") == "old-linked"
 
 
 def _helper_link_text(view: state_dir.View, path: pathlib.Path) -> str | int | None:
@@ -1598,7 +1719,7 @@ def test_a_restored_links_text_through_a_users_link_to_its_directory_is_the_rest
 
     assert (
         foreseen
-        == [_helper_link_text(workspace.DISK, path) for path in paths]
+        == [_helper_link_text(disk.DISK, path) for path in paths]
         == [os.fspath(target), os.fspath(target), errno.EINVAL]
     )
 
@@ -1628,7 +1749,7 @@ def test_a_walk_through_the_view_meets_what_the_runs_writes_leave(tmp_path: path
     removal.clear_path(top / "gone")
     _helper_restore_on_disk(top / "new", restored)
     ran_met = list[str]()
-    ran = list(workspace.DISK.walk(top, lambda error: ran_met.append(str(error.filename))))
+    ran = list(disk.DISK.walk(top, lambda error: ran_met.append(str(error.filename))))
 
     assert (
         foreseen
@@ -1647,21 +1768,34 @@ def test_a_walk_through_the_view_meets_what_the_runs_writes_leave(tmp_path: path
     assert met == ran_met == [str(top / "locked")]
 
 
-@pytest.mark.parametrize("prediction", [False, True], ids=["disk", "empty-prediction"])
+@pytest.mark.parametrize("record", ["disk", "empty-prediction", "prediction-writing-inside"])
 def test_an_unsorted_view_listing_keeps_the_filesystems_sequence(
-    tmp_path: pathlib.Path, prediction: bool
+    tmp_path: pathlib.Path, record: str
 ) -> None:
-    """An untouched directory's metadata precedence is its native listing order, not names."""
+    """An unsorted listing (``View.entries_unsorted``) gives a directory's entries in its native
+    listing order, not by name; through a record that removes one entry and restores another,
+    the removed one is left out and the restored one comes after the rest."""
     directory = tmp_path / "metadata"
     directory.mkdir()
     for name in ("version-z.dist-info", "version-a.dist-info", "version-m.egg-info"):
         (directory / name).mkdir()
     with os.scandir(directory) as entries:
         native = [(entry.name, stat.S_IFDIR) for entry in entries]
-    view = workspace.Foreseen.empty() if prediction else workspace.DISK
+    view: state_dir.View = disk.DISK
+    expected = native
+    if record != "disk":
+        foreseen = workspace.Foreseen.empty()
+        if record == "prediction-writing-inside":
+            foreseen.remove([directory / "version-a.dist-info"])
+            foreseen.restore(directory / "added.txt", _FILE)
+            expected = [
+                *(entry for entry in native if entry[0] != "version-a.dist-info"),
+                ("added.txt", stat.S_IFREG),
+            ]
+        view = foreseen
 
-    assert view.entries(directory, sort=False) == native
-    assert view.entries(directory) == sorted(native)
+    assert view.entries_unsorted(directory) == expected
+    assert view.entries(directory) == sorted(expected)
 
 
 def test_the_disks_listing_is_one_scandir_of_the_directory_as_given(
@@ -1689,7 +1823,7 @@ def test_the_disks_listing_is_one_scandir_of_the_directory_as_given(
     monkeypatch.setattr(os, "lstat", lstat)
     monkeypatch.setattr(os, "scandir", scandir)
 
-    names = workspace.DISK.listdir(directory)
+    names = disk.DISK.listdir(directory)
 
     assert (names, looked, scanned) == (["a.txt"], [], [str(directory)])
 
@@ -1721,7 +1855,7 @@ def test_the_disks_resolution_of_a_spelled_path_is_that_of_a_path_object_made_of
     (tmp_path / "loop2").symlink_to("loop1")
     monkeypatch.chdir(tmp_path)
 
-    assert workspace.DISK.realpath(spelled) == str(workspace.DISK.resolve(pathlib.Path(spelled)))
+    assert disk.DISK.realpath(spelled) == str(disk.DISK.resolve(pathlib.Path(spelled)))
 
 
 def _helper_q_layout(root: pathlib.Path, linked: bool) -> pathlib.Path:
@@ -1786,7 +1920,7 @@ def test_a_removal_below_a_directory_restored_over_a_link_deletes_what_the_resto
     _helper_restore_on_disk(q, restored)
     removal.clear_path(q / "T@x")
 
-    assert foreseen == _helper_q_reads(workspace.DISK, tmp_path) == (True, False, True)
+    assert foreseen == _helper_q_reads(disk.DISK, tmp_path) == (True, False, True)
 
 
 @pytest.mark.parametrize(
@@ -1813,7 +1947,7 @@ def test_a_restore_over_a_link_keeps_a_removal_made_through_that_link(
     removal.clear_path(q / "T@x")
     _helper_restore_on_disk(q, restored)
 
-    assert foreseen == _helper_q_reads(workspace.DISK, tmp_path) == expected
+    assert foreseen == _helper_q_reads(disk.DISK, tmp_path) == expected
 
 
 _D_LISTED = ("x/y.py", "z.py")
@@ -1938,7 +2072,7 @@ def test_a_restored_directory_reads_alike_in_the_view_the_child_and_the_run(
     foreseen = _helper_d_reads(view, d)
     child = _helper_d_child_reads(view, d)
     write(d)
-    ran = _helper_d_reads(workspace.DISK, d)
+    ran = _helper_d_reads(disk.DISK, d)
 
     assert (foreseen, child, ran) == (reads, reads, reads)
 
@@ -2082,8 +2216,8 @@ def test_a_directory_a_restore_makes_on_its_way_reads_as_the_run_leaves_it(  # n
     foreseen = (_helper_listed_or_refused(view, d / read), state_dir.is_dir_lenient(view, d / read))
     write(d)
     ran = (
-        _helper_listed_or_refused(workspace.DISK, d / read),
-        state_dir.is_dir_lenient(workspace.DISK, d / read),
+        _helper_listed_or_refused(disk.DISK, d / read),
+        state_dir.is_dir_lenient(disk.DISK, d / read),
     )
 
     assert (foreseen, ran) == (reads, reads)
@@ -2264,7 +2398,7 @@ def test_a_restored_symlink_resolves_like_the_checkout_it_foresees(
         checkout_mode=cache.CheckoutMode.SYMLINK if form == "tree" else cache.CheckoutMode.COPY,
     )
     members = (
-        listing.read(None, record, cache_dir, view=workspace.DISK, published=None)
+        listing.read(None, record, cache_dir, view=disk.DISK, published=None)
         if types.is_dir_hash(record)
         else None
     )
@@ -2446,7 +2580,7 @@ def test_a_read_the_record_is_not_involved_in_makes_the_runs_own_call(
     view = workspace.Foreseen.empty()
     view.restore(restored, _FILE)
     expected = {
-        path: _helper_outcome(getattr(workspace.DISK, name), path) for path in (missing, present)
+        path: _helper_outcome(getattr(disk.DISK, name), path) for path in (missing, present)
     }
     calls = list[tuple[str, str]]()
     originals = {"stat": os.stat, "lstat": os.lstat, "lexists": os.path.lexists}
@@ -2589,7 +2723,7 @@ def test_a_restored_file_reads_with_the_size_its_checkout_leaves(
     record = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
     removal.clear_path(source)
     members = (
-        listing.read(None, record, cache_dir, view=workspace.DISK, published=None)
+        listing.read(None, record, cache_dir, view=disk.DISK, published=None)
         if types.is_dir_hash(record)
         else None
     )
@@ -2682,7 +2816,7 @@ def test_a_predicted_sweep_leaves_the_lock_fresh_as_the_runs_does(tmp_path: path
 def _helper_written(path: pathlib.Path, content: bytes) -> types.DirManifestEntry:
     """Write ``content`` at ``path``, giving its listing entry, named by its file name."""
     path.write_bytes(content)
-    record = cache.hash_file_record(path, view=workspace.DISK, published=None)
+    record = cache.hash_file_record(path, view=disk.DISK, published=None)
     return types.DirManifestEntry(
         relpath=path.name, hash=record["hash"], size=len(content), isexec=False
     )
@@ -2780,7 +2914,7 @@ def test_a_directory_hash_lists_the_restores_inside_it_as_the_run_finds_them(
 
     assert (
         cache.hash_directory(predicted, view=view, published=None)["listing"]
-        == cache.hash_directory(ran, view=workspace.DISK, published=None)["listing"]
+        == cache.hash_directory(ran, view=disk.DISK, published=None)["listing"]
     )
 
 
@@ -2798,7 +2932,7 @@ def test_a_directory_linked_as_the_whole_tree_reads_with_the_trees_mode(
     (source / "member.txt").write_text("member\n")
     record = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.SYMLINK)
     assert types.is_dir_hash(record)
-    members = listing.read(None, record, cache_dir, view=workspace.DISK, published=None)
+    members = listing.read(None, record, cache_dir, view=disk.DISK, published=None)
     directory = tmp_path / "data" / "d"
     directory.parent.mkdir()
     lock = tmp_path / ".pivot" / "locks" / "x.lock"
@@ -2849,7 +2983,7 @@ def test_removing_one_of_two_restores_that_link_the_same_objects_takes_time_line
         (source / f"f{index}.txt").write_text(f"{index}\n")
     record = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
     assert types.is_dir_hash(record)
-    members = listing.read(None, record, cache_dir, view=workspace.DISK, published=None)
+    members = listing.read(None, record, cache_dir, view=disk.DISK, published=None)
     (tmp_path / "data").mkdir()
     view = workspace.Foreseen.empty()
     for name in ("one", "two"):

@@ -47,7 +47,7 @@ from botocore import exceptions as botocore_exc
 from pivot import api, cli, discovery, exceptions, loaders, project, skip, status, types
 from pivot.engine import graph as engine_graph
 from pivot.remote import batch, keys, run_cache, storage
-from pivot.storage import cache, listing, lock, state, workspace
+from pivot.storage import cache, disk, listing, lock, state, workspace
 from tests import buckets, conftest, helpers, xxh64_forge
 from tests import test_orphan_removal as orphan_removal
 from tests.cli import map_removal_project
@@ -1280,7 +1280,7 @@ def test_walk_a_file_of_a_remote_directory_gets_its_hash_from_the_remote_listing
         None,
         record,
         clone_a.root / ".pivot" / "cache" / "files",
-        view=workspace.DISK,
+        view=disk.DISK,
         published=None,
     )
     bucket.client.put_object(
@@ -1559,7 +1559,7 @@ def test_pull_decides_again_a_producer_its_first_walk_left_stale_for_a_missing_l
     (record,) = shared._lock_data(clone_a.root, "p/plan")["output_hashes"].values()
     assert types.is_dir_hash(record)
     files_a = clone_a.root / ".pivot" / "cache" / "files"
-    members = listing.read(None, record, files_a, view=workspace.DISK, published=None)
+    members = listing.read(None, record, files_a, view=disk.DISK, published=None)
     instances = ["p/cut@a", "p/cut@b"]
     with _clone(runner, tmp_path, url, _TREE_PIPELINE, _TREE_FILES) as root:
         _plan_lock_alone(clone_a.root, root)
@@ -1877,7 +1877,7 @@ def test_repro_runs_after_a_remote_row_with_an_inline_directory(
     ((identity, record),) = shared._lock_data(pushed, "p/plan")["output_hashes"].items()
     assert types.is_dir_hash(record)
     members = listing.read(
-        None, record, pushed / ".pivot" / "cache" / "files", view=workspace.DISK, published=None
+        None, record, pushed / ".pivot" / "cache" / "files", view=disk.DISK, published=None
     )
     path = types.identity_key(identity)
     key = _pushed_keys(bucket)["p/plan"]
@@ -2453,7 +2453,7 @@ def test_a_prediction_hashes_a_directory_output_as_the_run_finds_it_after_its_do
         listing_object = cache.get_cache_path(files, record["hash"])
         listing_bytes = listing_object.read_bytes()
         _helper_restored_file_by_file(
-            root, listing.read(None, record, files, view=workspace.DISK, published=None)
+            root, listing.read(None, record, files, view=disk.DISK, published=None)
         )
         (root / "data" / "p" / "plan" / "added").mkdir()
         shutil.rmtree(files)
@@ -2507,7 +2507,7 @@ def test_a_prediction_sizes_a_published_file_object_from_the_listing_its_check_r
         (record,) = shared._lock_data(root, "p/plan")["output_hashes"].values()
         assert types.is_dir_hash(record)
         files = root / ".pivot" / "cache" / "files"
-        members = listing.read(None, record, files, view=workspace.DISK, published=None)
+        members = listing.read(None, record, files, view=disk.DISK, published=None)
         assert [entry["hash"] for entry in members["files"]] == sorted(
             shared._output_hashes(root, "p/first")
         )
@@ -3476,7 +3476,7 @@ def test_a_link_to_an_object_the_legacy_cache_holds_is_not_counted_as_downloaded
         (record,) = shared._lock_data(root, "p/plan")["output_hashes"].values()
         assert types.is_dir_hash(record)
         members = listing.read(
-            None, record, root / ".pivot" / "cache" / "files", view=workspace.DISK, published=None
+            None, record, root / ".pivot" / "cache" / "files", view=disk.DISK, published=None
         )
         shared._stage_lock_path(root, "p/first").unlink()
         (root / "data" / "p" / "first.txt").unlink()

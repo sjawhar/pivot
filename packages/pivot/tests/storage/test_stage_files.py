@@ -11,7 +11,7 @@ import pytest
 
 from pivot import config, decision_inputs, exceptions, run_history, types
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, listing, lock, run_writes, stage_files, workspace
+from pivot.storage import cache, disk, listing, lock, run_writes, stage_files, workspace
 from pivot.storage import store as store_mod
 from pivot.types import FileHash, LockData
 from tests import helpers
@@ -58,7 +58,7 @@ def _helper_listed_output(
     ref = helpers.artifact_ref(helpers.WORKER_STAGE, tag=types.ArtifactTag.DIRECTORY)
     directory = store.prepare_output(ref)
     (directory / "a.txt").write_text("a")
-    hashed = cache.hash_directory(directory, view=workspace.DISK, published=None)
+    hashed = cache.hash_directory(directory, view=disk.DISK, published=None)
     record = hashed["record"]
     stage_lock = lock.StageLock(helpers.WORKER_STAGE, root / ".pivot" / "stages")
     stage_lock.write(
@@ -88,7 +88,7 @@ def _helper_check(
         restore=False,
         report_changes=True,
         published=cache.Published(store.cache_dir),
-        through=workspace.DISK,
+        through=disk.DISK,
     )
 
 
@@ -196,7 +196,7 @@ def test_a_foreseen_restore_takes_a_downloaded_listing_and_refuses_unrecorded_em
         stage_lock.output_listing_path(ref.identity),
         record,
         None,
-        view=workspace.DISK,
+        view=disk.DISK,
         published=None,
     )
     directory = store.prepare_output(ref)
@@ -244,7 +244,7 @@ def test_a_foreseen_row_restore_checks_a_downloaded_listing_against_the_row_that
         stage_lock.output_listing_path(ref.identity),
         record,
         None,
-        view=workspace.DISK,
+        view=disk.DISK,
         published=None,
     )
     row = types.DirHash(hash=record["hash"], size=size, nfiles=nfiles)
@@ -273,7 +273,7 @@ def test_a_foreseen_row_restore_checks_a_downloaded_listing_against_the_row_that
             report_changes=True,
             recorded_by=listing.RUN_CACHE_ROW_RECORDS,
             published=cache.Published(store.cache_dir),
-            through=workspace.DISK,
+            through=disk.DISK,
         )
 
     messages = [r.getMessage() for r in caplog.records if r.name == "pivot.storage.stage_files"]
@@ -370,7 +370,7 @@ def test_foreseen_restores_keep_the_directory_an_earlier_restore_makes_writable(
         hashes,
         None,
         published=cache.Published(store.cache_dir),
-        through=workspace.DISK,
+        through=disk.DISK,
     )
 
     assert kept.to_restore == [replaced, added]
@@ -394,7 +394,7 @@ def test_a_foreseen_restore_stops_at_the_output_the_restore_stops_at(
         stage_lock.output_listing_path(directory_ref.identity),
         record,
         None,
-        view=workspace.DISK,
+        view=disk.DISK,
         published=None,
     )
     directory = store.prepare_output(directory_ref)
@@ -519,7 +519,7 @@ def test_a_replace_in_a_directory_this_user_cannot_make_writable_meets_eacces(
             hashes,
             None,
             published=cache.Published(store.cache_dir),
-            through=workspace.DISK,
+            through=disk.DISK,
         )
 
     assert [(error.value.errno, error.value.filename) for error in (foreseen, restored)] == [
@@ -587,7 +587,7 @@ def test_a_foreseen_restore_meets_the_link_refusal_the_run_meets(
             hashes,
             None,
             published=cache.Published(store.cache_dir),
-            through=workspace.DISK,
+            through=disk.DISK,
         )
 
     assert str(foreseen.value) == str(restored.value)
@@ -659,7 +659,7 @@ def test_a_foreseen_directory_restore_meets_an_edit_made_through_its_object(
             hashes,
             None,
             published=cache.Published(store.cache_dir),
-            through=workspace.DISK,
+            through=disk.DISK,
         )
     )
 
@@ -747,7 +747,7 @@ def test_cross_output_restore_uses_an_earlier_checks_changed_inode(
             {second.identity: second_hash},
             None,
             published=cache.Published(files),
-            through=workspace.DISK,
+            through=disk.DISK,
         )
     )
 
@@ -797,7 +797,7 @@ def test_a_failed_restore_keeps_its_own_error_where_its_note_is_refused(
                 None,
                 state_dir=state_dir,
                 published=cache.Published(store.cache_dir),
-                through=workspace.DISK,
+                through=disk.DISK,
             )
 
     assert raised.value.filename == str(state_dir / "locks")
@@ -892,10 +892,10 @@ def test_a_check_reads_an_output_as_the_removals_before_it_leave_it(
     removed = workspace.Foreseen.empty()
     removed.remove([gone])
 
-    before = _helper_removals_check(store, ref, hashes, workspace.DISK)
+    before = _helper_removals_check(store, ref, hashes, disk.DISK)
     foreseen = _helper_removals_check(store, ref, hashes, removed)
     _helper_delete(gone)
-    ran = _helper_removals_check(store, ref, hashes, workspace.DISK)
+    ran = _helper_removals_check(store, ref, hashes, disk.DISK)
 
     assert before.to_restore == []
     assert foreseen == ran

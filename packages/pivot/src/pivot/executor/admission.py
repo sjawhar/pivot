@@ -116,9 +116,11 @@ def refuse_hidden_dependencies(
     decision"). Loaders in Python's `FileFinder` tables are checked by
     `restored_load.Overlay`: class overrides of `get_data` or `path_stats` are noted at lookup,
     even when they call `super()`; an own `get_code` is judged by whether its load reads the
-    module's own file through the patched `get_data`. Python's `LazyLoader` is checked through
-    its inner loader. A note ends the probe and refuses every suspect, with the module and
-    loader named, even if user code catches the first refusal."""
+    module's own file, or the bytecode Python's source loader cached of it, through the patched
+    `get_data`. Python's `LazyLoader` is checked through its inner loader, and each module it
+    defers is run before the probe's imports end, its load judged then. A note ends the probe
+    and refuses every suspect, with the module and loader named, even if user code catches the
+    first refusal."""
     view = lock.view_of(foresee)
     if getattr(multiprocessing.process.current_process(), "_inheriting", False):
         raise RuntimeError(
@@ -509,8 +511,9 @@ for _ in range(10):
 ) = sections
 
 def refuse_unmodelled(why):
-    # Stop before an unmeasurable loader runs; the held note is also checked after imports
-    # because user code can catch SystemExit.
+    # A class note stops the probe before its loader runs; a note on a loader's own get_code
+    # comes once that load ran (`restored_load.Overlay.run_deferred` runs a deferred one). The
+    # held note is checked again after the imports because user code can catch SystemExit.
     raise SystemExit(why)
 
 # The run supplies no changes; predictions supply records of its earlier writes.
@@ -1093,6 +1096,11 @@ for name in optional_modules:
         pass
 for name in loader_modules:
     __import__(name)
+# A module `LazyLoader` defers runs at its first read: run each one, and those their bodies
+# import, while the overlay serves their reads and their imports are measured, then take the
+# report's modules before the overlay closes.
+overlay.run_deferred()
+imported = names()
 if tool is not None:
     # Measurement ends here: nothing that runs while the report is written or at exit is a
     # child's import.
@@ -1113,7 +1121,7 @@ reported = {
     "other": {},
     "platform_limits": list(restored_load.PLATFORM_LIMITS),
 }
-for name, (module, spec, winner) in names().items():
+for name, (module, spec, winner) in imported.items():
     previous = after_start.get(name)
     if name in held or (
         previous is not None and previous[0] is module and previous[1] is spec

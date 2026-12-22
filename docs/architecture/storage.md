@@ -155,14 +155,15 @@ docstring says its order of forms and questions.
 ## The prediction's workspace view
 
 `storage/workspace.py` keeps the workspace a check reads (`state_dir.View`): the disk for the run
-(`workspace.DISK`), and for a prediction the disk as the run's earlier writes leave it
-(`workspace.Foreseen`). That view records each removal, restore and time set of the run
-(`workspace.Write`; a stage's share is `workspace.Effects.writes`) in the run's order, and a
-later walk replays a stage's writes where they landed (`Foreseen.apply`). Its restores are a
-record of their own, `storage/restore_record.py` (`restore_record.Restores`), with the restored
-entries (`restore_record.Restored`) and the listing rule. `storage/view_permissions.py` keeps
-disk permission reads separate: the owner write bits earlier chmods set, their status and
-access answers, and read-only mount checks.
+(`disk.DISK`, in `storage/disk.py`, which the restore record reads the disk through as well), and
+for a prediction the disk as the run's earlier writes leave it (`workspace.Foreseen`). That view
+records each removal, restore and time set of the run (`workspace.Write`; a stage's share is
+`workspace.Effects.writes`) in the run's order, and a later walk replays a stage's writes where
+they landed (`Foreseen.apply`). Its restores are a record of their own,
+`storage/restore_record.py` (`restore_record.Restores`), with the restored entries
+(`restore_record.Restored`) and the listing rule. `storage/view_permissions.py` keeps disk
+permission reads separate: the owner write bits earlier chmods set, their status and access
+answers, and read-only mount checks.
 
 - A read whose resolution meets nothing the record holds makes the run's own call on the disk
   (`os.stat`, `os.lstat`, `os.access`, `os.path.realpath`) for the path as given. Any other read
@@ -185,15 +186,18 @@ access answers, and read-only mount checks.
   0o755), with the time it keeps; its size comes from its record (`Restored.size`, or its
   listing entry), a symlink's is the length of the path it holds.
 - One query lists a directory as the run's writes leave it, `View.entries`: its names in sorted
-  name order by default, or disk order with new writes appended when `sort=False`, each with its
-  type, from a restore's listing with the later restores inside it, less
+  name order, each with its type, from a restore's listing with the later restores inside it, less
   each entry a later removal deletes, or from the disk less the entries the writes remove, with
   those the restores inside it write; a directory a later restore below a removal, or below a
   restore whose listing lacks it, makes again on its way counts. The removal model, the ownership
   walk (`View.walk`), the lock listing and a child's records take their listings from it, and the
-  run's removal walk lists in the same order (`dir_entries.scandir_entries`). Artifact hashes
-  use the strict type-read form (`View.entries_strict`): an unreadable entry must fail the hash,
-  not disappear from it; other walks retain their deliberate leniency.
+  run's removal walk lists in the same order (`dir_entries.scandir_entries`). An entry whose type
+  the listing cannot read gives type 0 there, and those walks leave it out. The artifact hash
+  lists through `View.entries_strict` instead, which raises that type read's error, naming the
+  entry, so the hash fails rather than leave out a member. `View.entries_unsorted` gives the
+  entries `View.entries` gives in the filesystem's own order (a directory a restore writes, in its
+  listing's order), then the names the writes inside it add, for a reader that keeps the order
+  `os.walk` meets entries in.
   `restore_record.written_listing` applies the writes inside a directory (`View.writes_inside`),
   the shallower first, to its listing before them (a restore's or the disk walk's) for the hash
   of a directory (`cache.hash_directory`, whose walk reads no entry a write replaces).
@@ -313,13 +317,13 @@ user-facing rules and their limits are under [`pivot track`](../cli/index.md#piv
 - Every file object is published by `cache.publish_cache_object` and every temporary entry made
   by `cache.staged_cache_file` or `cache._staging_in`; the sweep of `.pivot_tmp_*` entries runs at
   most once per `_CACHE_SWEEP_INTERVAL` per prefix directory, and sets the prefix lock's time to
-  now. A prediction of a staging (`cache.staging_problem`) decides the sweep on the whole walk of
-  the lock's open: where it meets nothing the run's writes leave (`Foreseen.untouched`) it tries
-  the lock as the run does (`cache._sweep_lock_free`); where it lands on an inode on the disk
-  through those writes (`Foreseen.landing`: a hard link's object, the cache entry a restored
-  symlink names) it tries an exclusive lock on that inode opened as the run opens it
-  (`artifact_lock.exclusive_refused`: NFS refuses one on a file open read-only; a lock another
-  process holds is no refusal); else it reads only the filesystem's `flock()` refusal
+  now. A prediction of a staging (`cache.staging_problem`) tries the run's own exclusive lock
+  (`artifact_lock.exclusive_try`, through `cache._sweep_lock_free`) on the inode the lock's open
+  lands on (`Foreseen.landing`: the lock itself where the run's writes leave its way untouched, a
+  hard link's object, the cache entry a restored symlink names). A refusal skips the sweep, as NFS
+  refuses one on a file open read-only, and so does another process's lock where the writes leave
+  the lock untouched (`Foreseen.untouched`). Where no lock stands, or the open ends at an entry
+  only the record holds, it reads only the filesystem's `flock()` refusal
   (`artifact_lock.flock_refused`). It records the sweep's removals and the time it sets on the
   lock, where this user owns the lock's inode or may write it: on what the lock's open reached
   before the sweep (`Foreseen.time_set`, then `Foreseen.set_times`), as the run's `os.utime` of

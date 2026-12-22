@@ -27,7 +27,7 @@ from pivot import (
     stage_code,
 )
 from pivot.executor import core, worker
-from pivot.storage import cache, workspace
+from pivot.storage import cache, disk
 from pivot.storage import store as store_mod
 
 if TYPE_CHECKING:
@@ -587,7 +587,7 @@ def test_file_hash_keeps_unreadable_for_live_wrapped_untrusted_loader_after_prun
             worker_info["declared_code_files"],
             clean_manifest,
             root,
-            workspace.DISK,
+            disk.DISK,
         )
         assert source_races.native_unreadable(checked_manifest) == {helper.name}, checked_manifest
         effective = worker.effective_source_fingerprint(worker_info, clean_manifest)

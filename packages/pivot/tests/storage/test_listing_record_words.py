@@ -23,7 +23,7 @@ from pivot import (
 from pivot import state_dir as state_dir_mod
 from pivot.config import io as config_io
 from pivot.remote import sync
-from pivot.storage import cache, listing, lock, workspace
+from pivot.storage import cache, disk, listing, lock
 
 if TYPE_CHECKING:
     import pathlib
@@ -130,7 +130,7 @@ def test_a_walked_row_names_the_run_cache_row(
         walked,
         resolved=_helper_walked_from_cache,
         published=cache.Published(files_dir),
-        view=workspace.DISK,
+        view=disk.DISK,
     )
     refusals = expansion.expand_current(
         pipeline,
@@ -151,7 +151,7 @@ def test_a_walked_row_names_the_run_cache_row(
         lock_first,
         read=read,
         published=cache.Published(files_dir),
-        view=workspace.DISK,
+        view=disk.DISK,
     )
     walked_after_lock = dict[types.ArtifactIdentity, str]()
     explain.listed_file_hashes(
@@ -164,7 +164,7 @@ def test_a_walked_row_names_the_run_cache_row(
         resolved=_helper_walked_from_cache,
         read=read,
         published=cache.Published(files_dir),
-        view=workspace.DISK,
+        view=disk.DISK,
     )
 
     refusal = (

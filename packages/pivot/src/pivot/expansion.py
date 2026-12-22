@@ -33,8 +33,7 @@ from pivot import (
     registry,
     types,
 )
-from pivot.storage import cache, listing, lock, ownership
-from pivot.storage import workspace as workspace_mod
+from pivot.storage import cache, disk, listing, lock, ownership
 
 if TYPE_CHECKING:
     import pathlib
@@ -632,7 +631,7 @@ def expand_current(
                         published=cache.Published(cache_dir),
                         resolved=resolved,
                         workspace=None,
-                        view=workspace_mod.DISK,
+                        view=disk.DISK,
                     ),
                     fetched,
                     cache_dir,

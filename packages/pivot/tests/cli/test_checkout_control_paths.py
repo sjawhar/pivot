@@ -8,7 +8,7 @@ from conftest import isolated_pivot_dir
 from pivot import cli, config, project, types
 from pivot.config import io as config_io
 from pivot.remote import storage as remote_storage
-from pivot.storage import cache, ownership, track, workspace
+from pivot.storage import cache, disk, ownership, track
 
 if TYPE_CHECKING:
     import pathlib
@@ -409,7 +409,7 @@ def test_a_stage_still_cannot_replace_actual_project_control_paths(
             restored=None,
             claims=None,
             published=cache.Published(root / ".pivot" / "cache" / "files"),
-            view=workspace.DISK,
+            view=disk.DISK,
         )
 
         refusal = ownership.swap_refusal(root, target, root / control)
@@ -430,7 +430,7 @@ def test_a_project_root_alias_still_protects_its_nested_repository(
         alias.symlink_to(root, target_is_directory=True)
 
         refusal = ownership.control_path_refusal(
-            alias, [ownership.tracked_restore(alias / "hop" / ".git")], workspace.DISK
+            alias, [ownership.tracked_restore(alias / "hop" / ".git")], disk.DISK
         )
 
         assert refusal is not None
@@ -445,12 +445,12 @@ def test_metadata_controls_follow_a_changed_cache_configuration(
         configuration = root / ".pivot" / "config.yaml"
         configuration.write_text("cache:\n  dir: first\n")
         replacement = ownership.stage_output(root / "second" / "projects", "p/out")
-        assert ownership.control_path_refusal(root, [replacement], workspace.DISK) is None
+        assert ownership.control_path_refusal(root, [replacement], disk.DISK) is None
 
         configuration.write_text("cache:\n  dir: second\n")
         config_io.clear_config_cache()
 
-        refusal = ownership.control_path_refusal(root, [replacement], workspace.DISK)
+        refusal = ownership.control_path_refusal(root, [replacement], disk.DISK)
         assert refusal is not None
         assert "second/projects" in str(refusal)
 
@@ -469,12 +469,12 @@ def test_metadata_controls_follow_a_repointed_object_store(
         files.symlink_to(first, target_is_directory=True)
         (root / ".pivot" / "config.yaml").write_text("cache:\n  dir: logical\n")
         replacement = ownership.stage_output(second.parent / "projects", "p/out")
-        assert ownership.control_path_refusal(root, [replacement], workspace.DISK) is None
+        assert ownership.control_path_refusal(root, [replacement], disk.DISK) is None
 
         files.unlink()
         files.symlink_to(second, target_is_directory=True)
 
-        refusal = ownership.control_path_refusal(root, [replacement], workspace.DISK)
+        refusal = ownership.control_path_refusal(root, [replacement], disk.DISK)
         assert refusal is not None
         assert "second/projects" in str(refusal)
 
@@ -488,7 +488,7 @@ def test_metadata_preflight_does_not_apply_after_its_target_path_changes(
             restored=None,
             claims=None,
             published=cache.Published(root / ".pivot" / "cache" / "files"),
-            view=workspace.DISK,
+            view=disk.DISK,
         )
         assert ownership.forced_restore_refusal(root, [target]) is None
         target["replacement"] = ownership.stage_output(root / ".git", "p/out")
@@ -523,8 +523,6 @@ def test_directory_name_refusal_does_not_extend_outside_the_project(
         outside = tmp_path / "outside" / ".git"
         outside.mkdir(parents=True)
 
-        refusal = ownership.control_path_refusal(
-            root, [ownership.destination(outside)], workspace.DISK
-        )
+        refusal = ownership.control_path_refusal(root, [ownership.destination(outside)], disk.DISK)
 
         assert refusal is None

@@ -1,6 +1,7 @@
-"""The workspace as a check reads it (``state_dir.View``): the disk itself, for the run (``DISK``),
-or the disk as the run's earlier writes leave it, for a prediction of the run, which makes none of
-them (``Foreseen``): the entries its removals delete and those its restores write, in its order."""
+"""The workspace as a check reads it (``state_dir.View``): the disk itself, for the run
+(``disk.DISK``), or the disk as the run's earlier writes leave it, for a prediction of the run,
+which makes none of them (``Foreseen``): the entries its removals delete and those its restores
+write, in its order."""
 
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ from pivot import config
 from pivot import state_dir as state_dir_mod
 from pivot.storage import (
     dir_entries,
+    disk,
     path_forms,
     regular_file,
     resolution,
@@ -29,96 +31,6 @@ if TYPE_CHECKING:
     import pygtrie
 
     from pivot.storage import cache
-
-
-def _no_bit(directory: pathlib.Path) -> bool:
-    """The run's own record of write bits a chmod set before a check: none."""
-    del directory
-    return False
-
-
-@final
-class Disk:
-    """The run's view (``state_dir.View``): each read is the disk's own."""
-
-    def removed(self, path: pathlib.Path) -> bool:
-        del path
-        return False
-
-    def lexists(self, path: pathlib.Path) -> bool:
-        return os.path.lexists(path)
-
-    def lstat(self, path: str | os.PathLike[str]) -> os.stat_result:
-        return os.lstat(path)
-
-    def readlink(self, path: pathlib.Path) -> str:
-        return os.readlink(path)
-
-    def stat(self, path: str | os.PathLike[str]) -> os.stat_result:
-        return os.stat(path)
-
-    def access(self, path: pathlib.Path, mode: int) -> bool:
-        return state_dir_mod.effective_access(path, mode)
-
-    def writable(self, directory: pathlib.Path) -> bool:
-        return state_dir_mod.writable(directory, _no_bit)
-
-    def resolve(self, path: pathlib.Path) -> pathlib.Path:
-        return pathlib.Path(self.realpath(path))
-
-    def realpath(self, path: str | os.PathLike[str]) -> str:
-        return os.path.realpath(path)
-
-    def resolve_problem(self, path: pathlib.Path) -> OSError | None:
-        return resolution.resolution(path, None, whole=False).made
-
-    def restored(self, path: str | os.PathLike[str]) -> restore_record.RestoredAt | None:
-        del path
-        return None
-
-    def writes_inside(self, directory: pathlib.Path) -> restore_record.Written:
-        del directory
-        return ()
-
-    def listdir(self, directory: str | os.PathLike[str]) -> list[str]:
-        with os.scandir(directory) as entries:
-            return sorted(entry.name for entry in entries)
-
-    def entries(self, directory: pathlib.Path, *, sort: bool = True) -> list[tuple[str, int]]:
-        return (
-            dir_entries.scandir_entries(directory)
-            if sort
-            else dir_entries.scandir_listed(directory)
-        )
-
-    def entries_strict(self, directory: pathlib.Path) -> list[tuple[str, int]]:
-        return dir_entries.scandir_entries_strict(directory)
-
-    def open_regular(self, path: str | os.PathLike[str]) -> int:
-        return regular_file.open_regular_file(path)
-
-    def walk(
-        self, directory: pathlib.Path, on_error: Callable[[OSError], None] | None = None
-    ) -> Iterator[tuple[str, int]]:
-        return dir_entries.walk_entries(self, directory, on_error)
-
-    def read_only(self, path: pathlib.Path) -> bool:
-        while (found := view_permissions.mount_read_only(path)) is None:
-            if path.parent == path:
-                raise state_dir_mod.os_error(errno.ENOENT, path)
-            path = path.parent
-        return found
-
-    def standing(self, path: pathlib.Path) -> bool:
-        return os.path.lexists(path)
-
-    def within(self, directory: pathlib.Path) -> Disk:
-        del directory
-        return self
-
-
-DISK = Disk()
-"""The disk, as the run reads it."""
 
 
 class TimesSet(NamedTuple):
@@ -193,9 +105,9 @@ class Foreseen:
     access and ``writable``, under the name of the directory the chmod reached
     (``keep_write_bit``). An entry the run sets a time on (``set_times``) reads with that time:
     an inode on the disk under each of its names, an entry only the record holds until a later
-    removal or restore replaces it. With nothing recorded, each read is ``DISK``'s, and resolves
-    no path that ``DISK``'s does not. Beside the writes it keeps what the walk's output checks
-    read of each file they found unlike its record (``changed_hash``)."""
+    removal or restore replaces it. With nothing recorded, each read is ``disk.DISK``'s, and
+    resolves no path that ``disk.DISK``'s does not. Beside the writes it keeps what the walk's
+    output checks read of each file they found unlike its record (``changed_hash``)."""
 
     __slots__ = (
         "_answers",
@@ -222,6 +134,7 @@ class Foreseen:
             "empty",
             "entries",
             "entries_strict",
+            "entries_unsorted",
             "import_entry",
             "import_link",
             "import_searchable",
@@ -377,8 +290,8 @@ class Foreseen:
 
     def keep_write_bit(self, directory: pathlib.Path) -> None:
         """Record that a chmod of the run set the owner write bit of ``directory``: under the
-        name the chmod reached (``view_permissions.reached``), so every path reaching that
-        directory sees the bit."""
+        real path the chmod reached (``view_permissions.reached``), so each path that resolves
+        to it sees the bit, and a bind-mount alias of it, which keeps a name of its own, does not."""
         self._add_bit(view_permissions.reached(directory))
 
     def bit_kept(self, directory: pathlib.Path) -> bool:
@@ -554,9 +467,14 @@ class Foreseen:
         return os.path.lexists(path) if found is None else True
 
     def lstat(self, path: str | os.PathLike[str]) -> os.stat_result:
-        if not isinstance(path, pathlib.Path):
-            path = pathlib.Path(path)
-        return self._timed(*self._lstat(path))
+        if isinstance(path, pathlib.Path):
+            return self._timed(*self._lstat(path))
+        text = os.fspath(path)
+        if not text or text.endswith(("/", "/.")):
+            # The kernel resolves a name written as a directory to its end, a final symlink
+            # included, so its lstat is the stat of that spelling
+            return self.stat(text)
+        return self._timed(*self._lstat(pathlib.Path(text)))
 
     def readlink(self, path: pathlib.Path) -> str:
         if not self._entries and not self._restores:
@@ -574,28 +492,32 @@ class Foreseen:
             found = self._recorded_lstat(path)
             if found is not None:
                 return found
-        return view_permissions.with_kept_bit(os.lstat(path), path, self._bits), None
+        return view_permissions.with_kept_bit(os.lstat(path), path, self.bit_kept), None
 
     def stat(self, path: str | os.PathLike[str]) -> os.stat_result:
-        if not isinstance(path, pathlib.Path):
-            path = pathlib.Path(path)
-        return self._timed(*self._stat(path))
+        if isinstance(path, pathlib.Path):
+            return self._timed(*self._stat(path))
+        text = os.fspath(path)
+        problem = _spelling_problem(self, text)
+        if problem is not None:
+            raise problem
+        return self._timed(*self._stat(pathlib.Path(text)))
 
     def _stat(self, path: pathlib.Path) -> tuple[os.stat_result, pathlib.Path | None]:
         """``stat`` of ``path`` and the key of a time set on the entry only the record holds
         there, None for an entry on the disk (``_timed``)."""
         if not self._entries and not self._restores:
-            return view_permissions.with_kept_bit(os.stat(path), path, self._bits), None
+            return view_permissions.with_kept_bit(os.stat(path), path, self.bit_kept), None
         resolved = self._walk(path, whole=False)
         if not resolved.touched:
-            return view_permissions.with_kept_bit(os.stat(path), path, self._bits), None
+            return view_permissions.with_kept_bit(os.stat(path), path, self.bit_kept), None
         if not resolved.reached:
             raise resolved.made or state_dir_mod.os_error(errno.ENOENT, path)
         projected = self._restores.mode(resolved.path, self._entries)
         if projected is not None:
             return projected.status(path, resolved.path)
         return (
-            view_permissions.with_kept_bit(os.stat(resolved.path), resolved.path, self._bits),
+            view_permissions.with_kept_bit(os.stat(resolved.path), resolved.path, self.bit_kept),
             None,
         )
 
@@ -615,10 +537,10 @@ class Foreseen:
 
     def access(self, path: pathlib.Path, mode: int) -> bool:
         if not self._entries and not self._restores:
-            return view_permissions.access_with_kept_bit(path, mode, self._bits)
+            return view_permissions.access_with_kept_bit(path, mode, self.bit_kept)
         resolved = self._walk(path, whole=True)
         if not resolved.touched:
-            return view_permissions.access_with_kept_bit(path, mode, self._bits)
+            return view_permissions.access_with_kept_bit(path, mode, self.bit_kept)
         if not resolved.reached:
             return False
         projected = self._restores.mode(resolved.path, self._entries)
@@ -636,7 +558,7 @@ class Foreseen:
                 or (mode & os.X_OK and not projected.mode & stat.S_IXUSR)
             )
         return not self.removed(path) and view_permissions.access_with_kept_bit(
-            resolved.path, mode, self._bits
+            resolved.path, mode, self.bit_kept
         )
 
     def writable(self, directory: pathlib.Path) -> bool:
@@ -681,7 +603,7 @@ class Foreseen:
         # on the way made again no longer answers: only one where the entry stands does
         if path_forms.enclosing(self._at, at) is not None:
             raise state_dir_mod.os_error(errno.ENOENT, path)
-        return view_permissions.with_kept_bit(os.lstat(at), at, self._bits), None
+        return view_permissions.with_kept_bit(os.lstat(at), at, self.bit_kept), None
 
     def untouched(self, path: pathlib.Path) -> bool:
         """Whether an open of ``path``, each symlink on the way followed, meets nothing the
@@ -698,12 +620,12 @@ class Foreseen:
         ends at an entry only the record holds (a copy or a directory a restore makes, an object
         a download publishes) or at nothing."""
         if not self._entries and not self._restores:
-            return DISK.resolve(path)
+            return disk.DISK.resolve(path)
         resolved = self._walk(path, whole=False)
         if not resolved.reached:
             return None
         if not resolved.touched:
-            return DISK.resolve(path)
+            return disk.DISK.resolve(path)
         projected = self._restores.mode(resolved.path, self._entries)
         if projected is None:
             return resolved.path
@@ -711,7 +633,7 @@ class Foreseen:
 
     def read_only(self, path: pathlib.Path) -> bool:
         if not self._entries and not self._restores:
-            return DISK.read_only(path)
+            return disk.DISK.read_only(path)
         while True:
             resolved = self._walk(path, whole=False)
             if not resolved.touched:
@@ -741,26 +663,26 @@ class Foreseen:
 
     def resolve(self, path: pathlib.Path) -> pathlib.Path:
         if not self._entries and not self._restores:
-            return DISK.resolve(path)
+            return disk.DISK.resolve(path)
         resolved = self._walk(path, whole=True)
-        return resolved.path if resolved.touched else DISK.resolve(path)
+        return resolved.path if resolved.touched else disk.DISK.resolve(path)
 
     def realpath(self, path: str) -> str:
         if not self._entries and not self._restores:
-            return DISK.realpath(path)
+            return disk.DISK.realpath(path)
         return str(self.resolve(pathlib.Path(path)))
 
     def _form(self, path: pathlib.Path) -> pathlib.Path:
         """``path`` resolved through the record, for a lookup in it (``restored``,
-        ``writes_inside``): ``DISK``'s counterparts of those read nothing, so where the resolution
-        meets no record this makes no call of the run's, as ``resolve`` does."""
+        ``writes_inside``): ``disk.DISK``'s counterparts of those read nothing, so where the
+        resolution meets no record this makes no call of the run's, as ``resolve`` does."""
         return self._walk(path, whole=True).path
 
     def resolve_problem(self, path: pathlib.Path) -> OSError | None:
         if not self._entries and not self._restores:
-            return DISK.resolve_problem(path)
+            return disk.DISK.resolve_problem(path)
         resolved = self._walk(path, whole=False)
-        return resolved.made if resolved.touched else DISK.resolve_problem(path)
+        return resolved.made if resolved.touched else disk.DISK.resolve_problem(path)
 
     def restored(self, path: str | os.PathLike[str]) -> restore_record.RestoredAt | None:
         if not self._restores:
@@ -818,22 +740,24 @@ class Foreseen:
     def listdir(self, directory: pathlib.Path) -> list[str]:
         return [name for name, _ in self.entries(directory)]
 
-    def entries(self, directory: pathlib.Path, *, sort: bool = True) -> list[tuple[str, int]]:
-        return self._listed(directory, strict=False, sort=sort)
+    def entries(self, directory: pathlib.Path) -> list[tuple[str, int]]:
+        return self._listed(directory, dir_entries.scandir_entries, sorted)
 
     def entries_strict(self, directory: pathlib.Path) -> list[tuple[str, int]]:
-        return self._listed(directory, strict=True, sort=True)
+        return self._listed(directory, dir_entries.scandir_entries_strict, sorted)
+
+    def entries_unsorted(self, directory: pathlib.Path) -> list[tuple[str, int]]:
+        return self._listed(directory, dir_entries.scandir_listed, list)
 
     def _listed(
-        self, directory: pathlib.Path, *, strict: bool, sort: bool
+        self,
+        directory: pathlib.Path,
+        scan: Callable[[pathlib.Path], list[tuple[str, int]]],
+        ordered: Callable[[Iterable[tuple[str, int]]], list[tuple[str, int]]],
     ) -> list[tuple[str, int]]:
-        scan = (
-            dir_entries.scandir_entries_strict
-            if strict
-            else dir_entries.scandir_entries
-            if sort
-            else dir_entries.scandir_listed
-        )
+        """The entries of ``directory`` once the writes ran, with the disk's listing ``scan``
+        (lenient or strict about an entry's type, in name or the filesystem's order), in the
+        order ``ordered`` gives the listing's entries, then the names the writes add."""
         if not self._entries and not self._restores:
             return scan(directory)
         walked = self._walk(directory, whole=True)
@@ -849,11 +773,11 @@ class Foreseen:
         else:
             if self.removed(directory):
                 raise state_dir_mod.os_error(errno.ENOENT, directory)
+            scanned = form if walked.touched else directory
             try:
-                kinds = dict(scan(form if walked.touched else directory))
+                kinds = dict(scan(scanned))
             except OSError as error:
-                # Named as the caller names it, as the disk's own listing of it names it
-                error.filename = os.fspath(directory)
+                error.filename = _named_as_listed(error.filename, scanned, directory)
                 raise
         for relpath, entry in self._writes_inside(form):
             name, below, _ = relpath.partition("/")
@@ -861,7 +785,7 @@ class Foreseen:
                 kinds[name] = stat.S_IFDIR if below else dir_entries.restored_kind(entry)
             elif not below:
                 kinds.pop(name, None)
-        return sorted(kinds.items()) if sort else list(kinds.items())
+        return ordered(kinds.items())
 
     def open_regular(self, path: str | os.PathLike[str]) -> int:
         if not self._entries and not self._restores:
@@ -875,7 +799,7 @@ class Foreseen:
             raise problem
         restored = self.restored(form)
         if restored is not None:
-            record = restored.opened_file(form)
+            record = restored.opened_file(path)
             held = None if record is None else restored.cache_object()
             if held is None:
                 raise state_dir_mod.os_error(errno.ENOENT, path)
@@ -927,15 +851,23 @@ class Foreseen:
         return parent.reached and os.path.lexists(at)
 
     def within(self, directory: pathlib.Path) -> state_dir_mod.View:
+        if self._bits and self._bit_at_or_below(directory):
+            return self
         if not self._entries and not self._restores:
-            return DISK
+            return disk.DISK
         resolved = self._walk(directory, whole=True)
         if resolved.touched:
             return self
         for form in (directory, resolved.path):
             if self._at.has_subtrie(form.parts) or self._restores.below(form):
                 return self
-        return DISK
+        return disk.DISK
+
+    def _bit_at_or_below(self, directory: pathlib.Path) -> bool:
+        """Whether the record keeps a write bit (``keep_write_bit``) of the directory that
+        ``directory`` reaches or of one below it, which a read through ``disk.DISK`` would miss."""
+        reached = view_permissions.reached(directory)
+        return any(bit == reached or bit.is_relative_to(reached) for bit in self._bits)
 
     def _forget_removals(self, path: pathlib.Path, at: pathlib.Path) -> None:
         """Drop what a later restore of ``path``, whose entry stands at ``at``, writes again: each
@@ -980,11 +912,26 @@ class Foreseen:
         self._changes[0] += 1
 
 
+def _named_as_listed(filename: object, scanned: pathlib.Path, directory: pathlib.Path) -> object:
+    """``filename``, the name a listing's error of ``scanned`` gives, as the disk's own listing of
+    ``directory``, which the record resolves to ``scanned``, names it: ``directory`` for the
+    listing's own error, ``directory``/<name> for an error reading the type of the entry <name>,
+    and any other name as it is."""
+    if not isinstance(filename, str):
+        return filename
+    listed = os.fspath(scanned)
+    if filename == listed:
+        return os.fspath(directory)
+    parent, name = os.path.split(filename)
+    return os.path.join(os.fspath(directory), name) if parent == listed else filename
+
+
 def _spelling_problem(view: state_dir_mod.View, text: str) -> OSError | None:
-    """The error an open of ``text`` meets from its spelling alone, which ``pathlib.Path(text)``
-    hides, as reads through ``view`` tell: ``ENOENT`` for the empty name, which ``Path`` reads
-    as ``.``; for a name ending in ``/`` or ``/.``, which ``Path`` drops, the error the ``stat``
-    of its entry meets, else ``ENOTDIR`` where that entry is no directory. Each names ``text``."""
+    """The error an open or a ``stat`` of ``text`` meets from its spelling alone, which
+    ``pathlib.Path(text)`` hides, as reads through ``view`` tell: ``ENOENT`` for the empty name,
+    which ``Path`` reads as ``.``; for a name ending in ``/`` or ``/.``, which ``Path`` drops, the
+    error the ``stat`` of its entry meets, else ``ENOTDIR`` where that entry is no directory. Each
+    names ``text``."""
     if not text:
         return state_dir_mod.os_error(errno.ENOENT, text)
     if not text.endswith(("/", "/.")):
@@ -1027,7 +974,7 @@ def read_bytes(
         # refuses on a file (ENOTDIR)
         with open(path, "rb", buffering=0) as opened:
             return opened.read()
-    record = restored.opened_file(form)
+    record = restored.opened_file(path)
     if record is not None and published is not None:
         return published.file_bytes(record["hash"])
     held = None if record is None else restored.cache_object()

@@ -7,7 +7,7 @@ import pytest
 
 from pivot import compose, exceptions
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, listing, lock, ownership, removal, restore_record, workspace
+from pivot.storage import cache, disk, listing, lock, ownership, removal, restore_record, workspace
 from pivot.storage import store as store_mod
 from pivot.types import DirHash, DirManifestEntry, FileHash, is_dir_hash
 
@@ -146,11 +146,11 @@ def test_a_prediction_checks_an_output_as_the_removals_before_it_leave_it(
     removed = workspace.Foreseen.empty()
     removed.remove([gone])
 
-    before = check(tmp_path, output, workspace.DISK)
+    before = check(tmp_path, output, disk.DISK)
     foreseen = check(tmp_path, output, removed)
     # Moved out of every path the checks read, as the removal deletes it
     gone.rename(tmp_path / "removed")
-    ran = check(tmp_path, output, workspace.DISK)
+    ran = check(tmp_path, output, disk.DISK)
 
     assert before is not None, "the check refuses what the removal deletes"
     assert foreseen is None, foreseen
@@ -174,10 +174,10 @@ def test_a_pvt_link_to_a_removed_directory_is_a_sidecar_the_replacement_counts(
     view = workspace.Foreseen.empty()
     view.remove([gone])
 
-    before = _helper_overlap_paths(tmp_path, output, workspace.DISK)
+    before = _helper_overlap_paths(tmp_path, output, disk.DISK)
     foreseen = _helper_overlap_paths(tmp_path, output, view)
     gone.rmdir()
-    ran = _helper_overlap_paths(tmp_path, output, workspace.DISK)
+    ran = _helper_overlap_paths(tmp_path, output, disk.DISK)
 
     assert before == []
     assert foreseen == ran == [ownership.normalized(output) / "x.pvt"]
@@ -230,7 +230,7 @@ def test_a_pvt_restored_again_below_a_removal_inside_a_restored_output_is_refuse
     cache_dir = tmp_path / ".pivot" / "cache" / "files"
     record = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
     assert is_dir_hash(record)
-    members = listing.read(None, record, cache_dir, view=workspace.DISK, published=None)
+    members = listing.read(None, record, cache_dir, view=disk.DISK, published=None)
     (y,) = (entry for entry in members["files"] if entry["relpath"] == "x/y.pvt")
     out = tmp_path / "out"
     view = workspace.Foreseen.empty()
@@ -244,7 +244,7 @@ def test_a_pvt_restored_again_below_a_removal_inside_a_restored_output_is_refuse
     (out / "z.txt").write_text("z\n")
     removal.clear_path(out / "x")
     written(out)
-    ran = _helper_replacement_check(tmp_path, out, workspace.DISK)
+    ran = _helper_replacement_check(tmp_path, out, disk.DISK)
 
     assert str(foreseen) == str(ran)
     assert (ran is not None) is refused
@@ -283,10 +283,10 @@ def test_a_missing_tracked_path_through_a_removed_link_overlaps_no_output(
     view = workspace.Foreseen.empty()
     view.remove([link])
 
-    before = ownership.tracked_output_refusal(missing, outputs, tmp_path, view=workspace.DISK)
+    before = ownership.tracked_output_refusal(missing, outputs, tmp_path, view=disk.DISK)
     foreseen = ownership.tracked_output_refusal(missing, outputs, tmp_path, view=view)
     link.unlink()
-    ran = ownership.tracked_output_refusal(missing, outputs, tmp_path, view=workspace.DISK)
+    ran = ownership.tracked_output_refusal(missing, outputs, tmp_path, view=disk.DISK)
 
     assert isinstance(before, exceptions.TrackedFileMissingError)
     assert (foreseen, ran) == (None, None)
@@ -346,7 +346,7 @@ def _helper_tracked_restore_check(
                 replacement=ownership.tracked_restore(root / "data" / "T"),
                 restored=restored,
                 restored_members=listing.read(
-                    None, restored, cache_dir, view=workspace.DISK, published=None
+                    None, restored, cache_dir, view=disk.DISK, published=None
                 ),
                 claims=None,
                 published=cache.Published(cache_dir),
@@ -388,11 +388,11 @@ def test_a_tracked_restore_reads_its_sidecar_as_the_removals_before_it_leave_it(
     view = workspace.Foreseen.empty()
     view.remove([gone])
 
-    before = _helper_tracked_restore_check(tmp_path, restored, workspace.DISK)
+    before = _helper_tracked_restore_check(tmp_path, restored, disk.DISK)
     foreseen = _helper_tracked_restore_check(tmp_path, restored, view)
     # Moved out of every path the check reads, as the removal deletes it
     gone.rename(tmp_path / "removed")
-    ran = _helper_tracked_restore_check(tmp_path, restored, workspace.DISK)
+    ran = _helper_tracked_restore_check(tmp_path, restored, disk.DISK)
 
     assert before is None, before
     assert [str(foreseen), str(ran)] == [_TRACKED_REFUSED, _TRACKED_REFUSED]
@@ -525,7 +525,7 @@ def test_a_replacement_on_the_way_to_the_state_directory_is_refused(
     assert (tmp_path / ".pivot").resolve() == (tmp_path / "keep" / "state").resolve()
 
     refusal = ownership.control_path_refusal(
-        tmp_path, [ownership.stage_output(tmp_path / replaced, "p/T@x")], workspace.DISK
+        tmp_path, [ownership.stage_output(tmp_path / replaced, "p/T@x")], disk.DISK
     )
 
     assert (None if refusal is None else str(refusal)) == refused
@@ -581,7 +581,7 @@ def _helper_git_removed(root: pathlib.Path) -> state_dir_mod.View:
 def _helper_git_on_the_disk(root: pathlib.Path) -> state_dir_mod.View:
     """data/inner/.git stands on the disk, which the run reads."""
     (root / "data" / "inner" / ".git").mkdir(parents=True)
-    return workspace.DISK
+    return disk.DISK
 
 
 @pytest.mark.parametrize(
@@ -632,13 +632,13 @@ def _helper_link_to_a_restored_directory(root: pathlib.Path) -> state_dir_mod.Vi
 def _helper_link_to_a_directory_on_the_disk(root: pathlib.Path) -> state_dir_mod.View:
     """data/d is a directory on the disk, which the run reads."""
     (root / "data" / "d").mkdir()
-    return workspace.DISK
+    return disk.DISK
 
 
 def _helper_link_to_nothing(root: pathlib.Path) -> state_dir_mod.View:
     """data/d is missing on the disk, which the run reads."""
     del root
-    return workspace.DISK
+    return disk.DISK
 
 
 @pytest.mark.parametrize(
@@ -685,7 +685,7 @@ def test_a_tracked_path_in_an_unsearchable_directory_meets_the_runs_permission_e
     search for control paths, through the disk and through a prediction's view alike."""
     (tmp_path / "locked" / "data").mkdir(parents=True)
     (tmp_path / "locked").chmod(0o600)
-    view = workspace.Foreseen.empty() if foreseen else workspace.DISK
+    view = workspace.Foreseen.empty() if foreseen else disk.DISK
 
     with pytest.raises(PermissionError):
         ownership.control_path_refusal(

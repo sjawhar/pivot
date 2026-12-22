@@ -19,7 +19,7 @@ import lmdb
 
 from pivot import exceptions, run_history
 from pivot import state_dir as state_dir_mod
-from pivot.storage import artifact_lock, cache, mounts, workspace
+from pivot.storage import artifact_lock, cache, disk, mounts
 from pivot.types import FileHashEntry
 
 logger = logging.getLogger(__name__)
@@ -212,7 +212,7 @@ def _open_env(lmdb_path: pathlib.Path) -> lmdb.Environment:
     except lmdb.Error:
         if not (lmdb_path / "data.mdb").is_file():
             raise
-        refusal = _write_refusal(lmdb_path, workspace.DISK)
+        refusal = _write_refusal(lmdb_path, disk.DISK)
         if refusal is None:
             raise
         if isinstance(refusal, PermissionError):
@@ -1611,7 +1611,7 @@ def database_refusal(state_dir: pathlib.Path) -> OSError | None:
     run's start, each prediction that takes the start's refusals, ``pivot commit``
     (``open_state_database``) and a watch or serve session's start, which waits for an edit."""
     return state_dir_mod.database_write_problem(state_dir) or write_lock_refused(
-        _lmdb_path(state_dir) / _WRITE_LOCK, workspace.DISK, named=True
+        _lmdb_path(state_dir) / _WRITE_LOCK, disk.DISK, named=True
     )
 
 

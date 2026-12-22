@@ -50,13 +50,13 @@ from pivot import state_dir as state_dir_mod
 from pivot.storage import (
     artifact_lock,
     cache,
+    disk,
     listing,
     lock,
     member_skip,
     naming,
     state,
     track,
-    workspace,
 )
 from pivot.storage import mounts as mounts_mod
 from pivot.types import is_dir_hash
@@ -1314,7 +1314,7 @@ def _pvt_keys(
             listing.tracked_listing_path(path),
             record,
             object_root,
-            view=workspace.DISK,
+            view=disk.DISK,
             published=None,
         )
     except OSError as e:
@@ -1788,7 +1788,7 @@ def _link_target(
     listing and each member object that listing names here (``collect_roots``; the tree itself
     is that root's to collect).
     """
-    outside = project.real_location_outside(path, resolved_root, view=workspace.DISK)
+    outside = project.real_location_outside(path, resolved_root, view=disk.DISK)
     real = path.resolve() if outside is None else outside
     if real.is_relative_to(resolved_objects):
         return _LinkTarget("cache", None)
@@ -1899,7 +1899,7 @@ def collect_roots(
                 foresee=None,
             )
             for pvt_path in walked.pvt_paths:
-                if track.data_path_for(pvt_path, view=workspace.DISK) == pvt_path:
+                if track.data_path_for(pvt_path, view=disk.DISK) == pvt_path:
                     continue
                 roots["counts"]["pvt_files"] += 1
                 with _listing_refusal(scope, "pvt"):

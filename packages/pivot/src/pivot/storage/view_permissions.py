@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, cast
 from pivot import state_dir as state_dir_mod
 
 if TYPE_CHECKING:
-    from collections.abc import Set
+    from collections.abc import Callable
 
 
 def reached(directory: pathlib.Path) -> pathlib.Path:
@@ -20,16 +20,11 @@ def reached(directory: pathlib.Path) -> pathlib.Path:
 
 
 def with_kept_bit(
-    found: os.stat_result, path: pathlib.Path, bits: Set[pathlib.Path]
+    found: os.stat_result, path: pathlib.Path, bit_kept: Callable[[pathlib.Path], bool]
 ) -> os.stat_result:
-    """The disk's status with the owner write bit its recorded chmod set on this directory.
-    Other fields, including nanosecond timestamps, stay unchanged."""
-    if (
-        not bits
-        or found.st_mode & stat.S_IWUSR
-        or not stat.S_ISDIR(found.st_mode)
-        or reached(path) not in bits
-    ):
+    """The disk's status of ``path`` with the owner write bit a recorded chmod set on that
+    directory (``bit_kept``). Other fields, including nanosecond timestamps, stay unchanged."""
+    if found.st_mode & stat.S_IWUSR or not stat.S_ISDIR(found.st_mode) or not bit_kept(path):
         return found
     fields, extra = cast(
         "tuple[object, tuple[tuple[int, ...], dict[str, float]]]", found.__reduce__()
@@ -37,15 +32,16 @@ def with_kept_bit(
     return os.stat_result((found.st_mode | stat.S_IWUSR, *fields[1:]), extra)
 
 
-def access_with_kept_bit(path: pathlib.Path, mode: int, bits: Set[pathlib.Path]) -> bool:
-    """Effective access after the run's chmod. Only a successful owner-write chmod is recorded,
-    so it grants write access without granting read or search permission."""
+def access_with_kept_bit(
+    path: pathlib.Path, mode: int, bit_kept: Callable[[pathlib.Path], bool]
+) -> bool:
+    """Effective access after the run's chmod (``bit_kept``). Only a successful owner-write chmod
+    is recorded, so it grants write access without granting read or search permission."""
     if state_dir_mod.effective_access(path, mode):
         return True
     return (
         bool(mode & os.W_OK)
-        and bool(bits)
-        and reached(path) in bits
+        and bit_kept(path)
         and state_dir_mod.effective_access(path, mode & ~os.W_OK)
     )
 

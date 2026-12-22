@@ -366,24 +366,24 @@ def refuse_as_the_pool_start(pipeline: PipelineLike, walked: WalkResult) -> None
     (``skip.runs_in_a_worker``) ran, the run's pool checks what its workers would import before
     it starts them, and the run raises that check's refusal
     (``engine.worker_pool.refuse_hidden_dependencies``). The prediction's check reads through
-    the walk's view at that point (``WalkResult.pool_start``): the start's writes, each removal
-    before any stage, and the writes of each settle ahead of that stage and its own; and a
-    restored file's bytes from the walk's model of the cache (``WalkResult.stores``). A run
-    whose every stage is cached starts no worker and makes no such check. A watch session's run
+    the stores of the walk's state at that point (``WalkResult.pool_start_state``, which the
+    walk keeps where ``status.walk_plan`` is asked for it): its view, holding the start's
+    writes, each removal before any stage, and the writes of each settle ahead of that stage
+    and its own; and its model of the cache there, for a restored file's bytes. A run whose
+    every stage is cached starts no worker and makes no such check. A watch session's run
     fails each such stage with that refusal instead, which a prediction does not show. A
     working directory the run's writes delete refuses nothing: the run fails each stage it
     sends to a worker when `os.getcwd()` fails, and a prediction shows that stage's decision."""
-    if walked.pool_start is None:
+    at_pool_start = walked.pool_start_state
+    if at_pool_start is None:
         return
     from pivot import registry
     from pivot.engine import worker_pool
     from pivot.executor import admission
-    from pivot.storage import lock
 
     try:
         worker_pool.refuse_hidden_dependencies(
-            registry.loader_modules(pipeline),
-            lock.ForeseenStores(walked.stores.published, walked.pool_start),
+            registry.loader_modules(pipeline), at_pool_start.stores
         )
     except admission.DeletedWorkingDirectoryError:
         return

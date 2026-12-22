@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from pivot import cli, compose, exceptions, executor, project
-from pivot.storage import cache, listing, lock, track, workspace
+from pivot.storage import cache, disk, listing, lock, track
 from tests import helpers
 from tests.cli import map_removal_project
 
@@ -604,7 +604,7 @@ def test_verify_allow_missing_uses_pvt_hash_for_nested_dep(
     assert run_result.exit_code == 0, f"Run failed: {run_result.output}"
 
     # Track the directory with a compact record and committed member listing.
-    hashed = cache.hash_directory(data_dir, view=workspace.DISK, published=None)
+    hashed = cache.hash_directory(data_dir, view=disk.DISK, published=None)
     record = hashed["record"]
     pvt_path = data_dir.parent / "raw.pvt"
     pvt_data = track.PvtData(

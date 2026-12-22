@@ -36,7 +36,7 @@ import yaml
 
 from pivot import display, exceptions, gc_guard, path_policy, read_warnings, yaml_config
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, listing, workspace
+from pivot.storage import cache, disk, listing, workspace
 from pivot.types import (
     ArtifactIdentity,
     ArtifactRef,
@@ -651,12 +651,12 @@ def _find_stale_locks(
                     continue
                 primary_path = stages_dir / f"{stage_name}{_LOCK_SUFFIX}"
                 other_path = other_stages_dir / f"{stage_name}{_LOCK_SUFFIX}"
-                primary_identity = _lock_identity(primary_path, workspace.DISK)
-                other_identity = _lock_identity(other_path, workspace.DISK)
+                primary_identity = _lock_identity(primary_path, disk.DISK)
+                other_identity = _lock_identity(other_path, disk.DISK)
                 if primary_identity is None or other_identity is None:
                     continue
-                primary = _LockFile(primary_path, primary_identity, workspace.DISK, None)
-                other = _LockFile(other_path, other_identity, workspace.DISK, None)
+                primary = _LockFile(primary_path, primary_identity, disk.DISK, None)
+                other = _LockFile(other_path, other_identity, disk.DISK, None)
                 if not _order_with(
                     stage_name, primary, other, databases, view, state_dir, other_state_dir
                 ):
@@ -1328,17 +1328,15 @@ def _hashed_directory(
         return hashed["data"], hashed["listing"]
     for path in (source, target) if source != target else (target,):
         data = listing.read_bytes_if_matching(
-            path, record, cache_dir, view=workspace.DISK, recorded_by=recorded_by
+            path, record, cache_dir, view=disk.DISK, recorded_by=recorded_by
         )
         if data is not None:
             return data, listing.parse(data, record, path, recorded_by=recorded_by)
     try:
-        data = listing.read_bytes(
-            None, record, cache_dir, view=workspace.DISK, recorded_by=recorded_by
-        )
+        data = listing.read_bytes(None, record, cache_dir, view=disk.DISK, recorded_by=recorded_by)
     except exceptions.ListingMissingError:
         data = listing.read_bytes(
-            target, record, cache_dir, view=workspace.DISK, recorded_by=recorded_by
+            target, record, cache_dir, view=disk.DISK, recorded_by=recorded_by
         )
     return data, listing.parse(data, record, target, recorded_by=recorded_by)
 
@@ -1407,7 +1405,7 @@ class ForeseenStores(NamedTuple):
 def view_of(foresee: ForeseenStores | None) -> state_dir_mod.View:
     """How a read given ``foresee`` reads the workspace: through its view
     (``ForeseenStores.view``), a prediction's; through the disk where it is None, the run's."""
-    return workspace.DISK if foresee is None else foresee.view
+    return disk.DISK if foresee is None else foresee.view
 
 
 # The listings each foreseen store records for the stage whose settle reads the lock, by
@@ -1720,7 +1718,7 @@ class StageLock:
         directory meets (``state_dir.made_dirs_problem``, as ``cache.atomic_write_file``'s
         ``config.make_dirs`` meets it); a directory there this user cannot write in and search
         (``View.writable``), named by the lock. A write's files are staged under random names,
-        so ``write`` checks this first, reading the disk (``workspace.DISK``), and a prediction
+        so ``write`` checks this first, reading the disk (``disk.DISK``), and a prediction
         of the write, which writes nothing, ends with the same error, reading the workspace as
         the run's writes before it leave it."""
         if state_dir_mod.entry_on_read_only(view, self.path):
@@ -1793,7 +1791,7 @@ class StageLock:
             for record in (*output_dirs.values(), *input_dirs.values())
         ):
             source_dir = current_stages_dir(
-                self.stages_dir, self.stage_name, workspace.DISK, published=None
+                self.stages_dir, self.stage_name, disk.DISK, published=None
             )
         to_write = list[_ListingWrite]()
         for identity, hash_info in output_dirs.items():
@@ -1893,7 +1891,7 @@ class StageLock:
             _to_document(storage_data), Dumper=yaml_config.Dumper, sort_keys=False
         )
 
-        problem = self.write_problem(workspace.DISK)
+        problem = self.write_problem(disk.DISK)
         if problem is not None:
             raise problem
         written = list[pathlib.Path]()
@@ -1949,10 +1947,10 @@ class StageLock:
         if other is None:
             return
         path = other / f"{self.stage_name}{_LOCK_SUFFIX}"
-        identity = _lock_identity(path, workspace.DISK)
+        identity = _lock_identity(path, disk.DISK)
         if identity is None:
             return
-        committed = _LockFile(path, identity, workspace.DISK, None).committed()
+        committed = _LockFile(path, identity, disk.DISK, None).committed()
         if committed is not None and "instance_of" in committed.data:
             self._write_instance_of(path, committed.data, None)
 
@@ -2245,7 +2243,7 @@ class RecordedDirectory(NamedTuple):
             listing.output_listing_path(self.stages_dir, self.record.identity),
             self.record.output_hash,
             cache_dir,
-            view=workspace.DISK,
+            view=disk.DISK,
             on_stale=listing.OnStale.QUIET,
             published=None,
         )
@@ -2260,7 +2258,7 @@ def recorded_directories(
 
     This reads what runs left behind, for stages the command does not run, so it says nothing
     and never fails: the stage's current lock is chosen as ``StageLock`` chooses it, without its
-    notices (``_choose_stage_lock``), reading the disk (``workspace.DISK``), since a run reads
+    notices (``_choose_stage_lock``), reading the disk (``disk.DISK``), since a run reads
     this at its start, before it writes anything, and decoded as ``parse_committed`` decodes a
     lock, writing nothing; a lock that cannot be read or decoded (unreadable, damaged, a newer
     pivot's, a scalar the safe loader cannot build) records nothing here. Within one
@@ -2274,14 +2272,14 @@ def recorded_directories(
     registry cannot place.
     """
     other_dir = state_dir_mod.other_stages_dir_for(stages_dir)
-    listed = [stage_lock_files(stages_dir, workspace.DISK)]
+    listed = [stage_lock_files(stages_dir, disk.DISK)]
     if other_dir is not None:
-        listed.append(stage_lock_files(other_dir, workspace.DISK))
+        listed.append(stage_lock_files(other_dir, disk.DISK))
     kept = state_dir_mod.recorded_locks()
     found = dict[str, RecordedDirectory]()
     for stage_name in sorted({name for files in listed for name in files} - set(exclude)):
         try:
-            choice = _choose_stage_lock(stages_dir, stage_name, other_dir, workspace.DISK, None)
+            choice = _choose_stage_lock(stages_dir, stage_name, other_dir, disk.DISK, None)
             lock_files = tuple(files[stage_name] for files in listed if stage_name in files)
             records = _directory_records(stage_name, choice, kept)
         except (OSError, UnicodeError, ValueError, exceptions.PivotError):
@@ -2301,18 +2299,14 @@ def _directory_records(
     """The directory outputs the chosen lock file records at a path; decoded again only when
     the file's identity changed since ``kept`` recorded it."""
     lock_file = choice.ordered
-    identity = (
-        _lock_identity(choice.path, workspace.DISK) if lock_file is None else lock_file.identity
-    )
+    identity = _lock_identity(choice.path, disk.DISK) if lock_file is None else lock_file.identity
     if identity is None:
         return ()
     key = os.fspath(choice.path)
     if kept is not None and key in kept and kept[key][0] == identity:
         return kept[key][1]
     try:
-        committed = (
-            lock_file or _LockFile(choice.path, identity, workspace.DISK, None)
-        ).committed()
+        committed = (lock_file or _LockFile(choice.path, identity, disk.DISK, None)).committed()
         records = _decoded_directories(stage_name, committed)
     except (ValueError, exceptions.PivotError) as e:
         logger.debug("Reading no recorded directory from %s: %s", choice.path, e)

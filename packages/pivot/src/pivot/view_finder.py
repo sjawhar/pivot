@@ -18,6 +18,8 @@ import threading
 import zipimport
 from typing import TYPE_CHECKING, NamedTuple, cast, override
 
+import xxhash
+
 from pivot import (
     config,
     import_origin,
@@ -27,7 +29,7 @@ from pivot import (
     restored_records,
 )
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, lock, resolution, restore_record, run_writes, workspace
+from pivot.storage import cache, disk, lock, resolution, restore_record, run_writes, workspace
 
 if TYPE_CHECKING:
     import types
@@ -36,6 +38,8 @@ if TYPE_CHECKING:
     Observer = Callable[[str, str, object], None]
 
 logger = logging.getLogger(__name__)
+
+_DIGEST_CHUNK = 2**20
 
 
 class ViewBackend:
@@ -69,7 +73,7 @@ class ViewBackend:
 
     def listdir(self, path: str) -> list[str]:
         if self.foresee is None:
-            return workspace.DISK.listdir(path)
+            return disk.DISK.listdir(path)
         return self.view.listdir(pathlib.Path(path))
 
     def _restored(self, path: str) -> restore_record.RestoredAt | None:
@@ -112,6 +116,81 @@ class ViewBackend:
                 raise
         with open(path, "rb") as file:
             return file.read()
+
+    def archive(
+        self,
+        path: str,
+        table: Callable[[restored_load.Read, int], restored_load.Members | None],
+    ) -> tuple[object, restored_load.Read, int, restored_load.Members | None]:
+        """The archive at `path`: the answer of its bytes fact, its reads, its size and its
+        directory as `table` reads it (`restored_load.Backend`). Through a prediction's view the
+        answer (a digest) and the directory are kept while the view stands as it is
+        (`kept_answers`), as zipimport keeps an archive's directory, so a later lookup reads only
+        the members it selects, through the view (`View.open_regular`): the disk's file, or the
+        object a restore leaves there."""
+        if self.foresee is None:
+            data = self.read_bytes(path)
+            read = restored_archive.reads_of(data)
+            return data, read, len(data), table(read, len(data))
+        restored = self._restored(path)
+        kept = kept_answers(self.foresee)
+        held = kept.get(("archive", path))
+        if restored is None:
+            read = self._reads(path)
+            if not isinstance(held, tuple):
+                digest, size = self._digest_and_size(path)
+                held = kept[("archive", path)] = (digest, size, table(read, size))
+        else:
+            record = restored.file()
+            if record is None:
+                raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
+            try:
+                read, size = self._object_reads(path, record["hash"])
+            except OSError:
+                # The bytes of a recorded digest the cache cannot give: no fact of the lookup.
+                if self._facts is not None:
+                    self._facts.observe("unmodelled", "restored bytes", True)
+                raise
+            if not isinstance(held, tuple) or held[0] != record["hash"]:
+                held = kept[("archive", path)] = (record["hash"], size, table(read, size))
+        answer, size, members = cast("tuple[str, int, restored_load.Members | None]", held)
+        return answer, read, size, members
+
+    def _reads(self, path: str) -> restored_load.Read:
+        """The reads by offset and size of the file a read of `path` reaches through the view,
+        each opening it again, as zipimport reads an archive's members."""
+        view = self.view
+
+        def read(offset: int, size: int) -> bytes:
+            with open(view.open_regular(path), "rb") as file:
+                file.seek(offset)
+                return file.read(size)
+
+        return read
+
+    def _digest_and_size(self, path: str) -> tuple[str, int]:
+        """The digest an import fact gives the bytes of the file a read of `path` reaches
+        through the view (`fingerprint.import_answer`), and their size, read a chunk at a
+        time."""
+        digest = xxhash.xxh64()
+        size = 0
+        with open(self.view.open_regular(path), "rb") as file:
+            while chunk := file.read(_DIGEST_CHUNK):
+                digest.update(chunk)
+                size += len(chunk)
+        return digest.hexdigest(), size
+
+    def _object_reads(self, path: str, key: str) -> tuple[restored_load.Read, int]:
+        """The reads and size of the object `key` a restore leaves at `path`, as
+        `cache.Published.file_bytes` gives its bytes: those a download publishes, else the
+        cache's own object, which the view opens there."""
+        assert self.foresee is not None
+        held = self.foresee.published.object_bytes(key)
+        if held is not None:
+            return restored_archive.reads_of(held), len(held)
+        with open(self.view.open_regular(path), "rb") as file:
+            size = file.seek(0, os.SEEK_END)
+        return self._reads(path), size
 
     def extension(self, path: str) -> str | None:
         """None: the parent's lookup runs no module it finds, so it makes no copy to run one."""

@@ -6,7 +6,7 @@ import pathlib
 from typing import TYPE_CHECKING
 
 from pivot import cli, compose, config, types
-from pivot.storage import cache, lock, track, workspace
+from pivot.storage import cache, disk, lock, track
 
 if TYPE_CHECKING:
     import click.testing
@@ -177,7 +177,7 @@ def test_verify_allow_missing_scans_the_project_for_pvt_files_once(
                 params={},
                 dep_hashes={
                     types.ArtifactIdentity(name, None): cache.hash_directory(
-                        root / "data" / "raw" / name, view=workspace.DISK, published=None
+                        root / "data" / "raw" / name, view=disk.DISK, published=None
                     )["record"]
                 },
                 output_hashes={types.ArtifactIdentity(stage_name, None): out_hash},

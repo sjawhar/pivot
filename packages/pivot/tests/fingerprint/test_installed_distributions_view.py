@@ -1,26 +1,32 @@
 """Installed-distribution reads at or below the project root follow the stage's workspace state:
 a prediction's restores and removals (`workspace.Foreseen`, with the bytes `cache.Published`
-gives), or the disk at the run's current write generation. Reads wholly outside the root keep
-their process-wide reuse. Every test lays out its distributions by hand and starts no process."""
+gives), or the disk as the run's writes leave it, each answer read again only once a write
+reaches a path it read. Reads wholly outside the root keep their process-wide reuse. Every test
+lays out its distributions by hand and starts no process."""
 
 import functools
+import gc
 import json
 import os
 import pathlib
 import shutil
 import sys
+import weakref
+from collections.abc import Callable, Mapping
 
 import pytest
 import xxhash
 from tests import installed_dists
 
 from pivot import api, config, fingerprint, installed_distributions, project, types
-from pivot.storage import cache, listing, lock, restore_record, run_writes, workspace
+from pivot.storage import cache, listing, lock, removal, restore_record, run_writes, workspace
 
-# Version names created out of name order, so whatever order a filesystem lists them in, two of
-# them are listed out of name order: creation order, reverse creation order and hash order alike.
-_VERSIONS = ("5", "2", "8", "1", "9", "3", "7", "4", "6")
+# The versions of two installs of one name, made out of name order.
+_FIRST_VERSION = "5"
+_SECOND_VERSION = "2"
 _EDITABLE_URL = b'{"url":"file:///checkout","dir_info":{"editable":true}}'
+# How many linked library modules the lstat-count test classifies.
+_MODULES = 40
 
 
 def _helper_project(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib.Path:
@@ -29,6 +35,50 @@ def _helper_project(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> 
     root.mkdir()
     monkeypatch.setattr(project, "_project_root_cache", root)
     return root
+
+
+def _helper_counted_lstats(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The path of each `os.lstat` this process makes from now on, in order."""
+    counted = list[str]()
+    real = os.lstat
+
+    def counting(path: str | os.PathLike[str], *, dir_fd: int | None = None) -> os.stat_result:
+        counted.append(os.fspath(path))
+        return real(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "lstat", counting)
+    return counted
+
+
+def _helper_counting(
+    counted: list[str], name: str, real: Callable[..., object], *args: object, **kwargs: object
+) -> object:
+    named = args[1] if name == "read_bytes" else args[0] if args else ""
+    counted.append(f"{name} {named}")
+    return real(*args, **kwargs)
+
+
+def _helper_counted_reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Each read of a path this process makes from now on, in order, as `<call> <path>`: the
+    status, listing, link and open calls of `os`, and each file's bytes read through a view
+    (`workspace.read_bytes`)."""
+    counted = list[str]()
+    for name in ("lstat", "stat", "scandir", "readlink", "open"):
+        real = getattr(os, name)
+        monkeypatch.setattr(os, name, functools.partial(_helper_counting, counted, name, real))
+    monkeypatch.setattr(
+        workspace,
+        "read_bytes",
+        functools.partial(_helper_counting, counted, "read_bytes", workspace.read_bytes),
+    )
+    return counted
+
+
+def _helper_venv_site(root: pathlib.Path) -> pathlib.Path:
+    """The site directory of a venv in `root`, as uv makes `.venv` in a project root."""
+    site = root / ".venv" / "lib" / "python3.13" / "site-packages"
+    site.mkdir(parents=True)
+    return site
 
 
 def _helper_stores(root: pathlib.Path) -> tuple[lock.ForeseenStores, dict[str, bytes]]:
@@ -51,11 +101,19 @@ def _helper_restore(
     )
 
 
-def _helper_key(files: dict[str, bytes]) -> str:
-    """The value of the `dist:` key of one reached install whose hashed files hold `files`."""
-    entries = [[name, xxhash.xxh64(data).hexdigest()] for name, data in sorted(files.items())]
-    digest = xxhash.xxh64(json.dumps(entries, separators=(",", ":")).encode()).hexdigest()
-    return xxhash.xxh64(json.dumps([digest], separators=(",", ":")).encode()).hexdigest()
+def _helper_key(*installs: Mapping[str, bytes | None]) -> str:
+    """The value of a `dist:` key whose reached installs' hashed files hold `installs`, each by
+    its name in the hash, None for a file that is missing."""
+    digests = list[str]()
+    for files in installs:
+        entries = [
+            [name, None if data is None else xxhash.xxh64(data).hexdigest()]
+            for name, data in sorted(files.items())
+        ]
+        digests.append(
+            xxhash.xxh64(json.dumps(entries, separators=(",", ":")).encode()).hexdigest()
+        )
+    return xxhash.xxh64(json.dumps(sorted(digests), separators=(",", ":")).encode()).hexdigest()
 
 
 def _helper_module(path: pathlib.Path) -> installed_distributions.ReachedModule:
@@ -78,20 +136,37 @@ def _helper_local(site: pathlib.Path, name: str) -> pathlib.Path:
     return metadata
 
 
-def _helper_unsorted_pair(root: pathlib.Path) -> tuple[str, str]:
-    """Two `duplicate-<version>.dist-info` directories in `root` that `os.scandir` lists out of
-    name order, the one listed first first; every other one made is removed."""
-    for version in _VERSIONS:
-        (root / f"duplicate-{version}.dist-info").mkdir()
-    with os.scandir(root) as entries:
-        listed = [entry.name for entry in entries if entry.name.startswith("duplicate-")]
-    pairs = [(a, b) for index, a in enumerate(listed) for b in listed[index + 1 :] if a > b]
-    assert pairs, f"the filesystem must list some pair out of name order: {listed}"
-    first, second = pairs[0]
-    for name in listed:
-        if name not in (first, second):
-            (root / name).rmdir()
-    return first, second
+def _helper_counted_project_lookups(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Each `.pivot` directory this process looks for from now on (`Path.is_dir`), in order."""
+    counted = list[str]()
+    real = pathlib.Path.is_dir
+
+    def counting(path: pathlib.Path, *, follow_symlinks: bool = True) -> bool:
+        if path.name == ".pivot":
+            counted.append(str(path))
+        return real(path, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(pathlib.Path, "is_dir", counting)
+    return counted
+
+
+def _helper_asked_of_the_venv(
+    site: pathlib.Path,
+) -> tuple[installed_distributions.DistributionKeys, bool, bool]:
+    """What the run asks of the venv whose site directory is `site`, on the worker's path with
+    pivot's own directories, as `fingerprint` asks: the keys of a stage that reaches `local`,
+    whether an editable install's RECORD lists `linked.py`, and whether that file is library
+    code."""
+    pivot_dirs = fingerprint._pivot_dir_names()
+    return (
+        installed_distributions.distribution_keys(
+            {"local": _helper_module(site / "local.py")}, [str(site)], pivot_dirs, foresee=None
+        ),
+        installed_distributions.listed_by_editable(
+            str(site / "linked.py"), [str(site)], pivot_dirs, foresee=None
+        ),
+        fingerprint.is_library_file(str(site / "linked.py")),
+    )
 
 
 @pytest.mark.parametrize("entry", ["", ".", "absolute", "alias"])
@@ -349,23 +424,31 @@ def test_a_metadata_file_a_restore_makes_a_directory_is_refused_as_unreadable(
     assert "its direct_url.json cannot be read ([Errno 21]" in found.refusals[0], found
 
 
-def test_duplicate_metadata_precedence_matches_the_disk_after_a_restore_and_a_removal(
+def test_a_second_install_of_one_name_gives_one_key_in_the_run_and_a_prediction(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Two installs of `duplicate` at the root, listed out of name order; `wrapper` requires it
-    and reaches the one listed first. A restore of the other's RECORD keeps that precedence, and
-    a removal of the first hands it to the other, through the prediction as on the disk after the
-    same writes."""
+    """`wrapper` requires `duplicate`, installed once at the root: its key covers that install
+    alone, in the run and a prediction. The run's writes add a second `.dist-info` of
+    `duplicate` beside it, made out of name order, which a filesystem may list before or after
+    the first: the key then covers both, in the run and in the prediction that restores the same
+    files, and a change to a file of either install changes it in both."""
     root = _helper_project(tmp_path, monkeypatch)
     wrapper = _helper_local(root, "wrapper")
     (wrapper / "METADATA").write_bytes(_helper_metadata("wrapper", "duplicate"))
-    first, second = _helper_unsorted_pair(root)
-    for name, module in ((first, "first"), (second, "second")):
-        (root / name / "direct_url.json").write_bytes(installed_dists.UV_DIRECTORY_URL)
-        (root / name / "METADATA").write_bytes(_helper_metadata("duplicate"))
-        (root / name / "RECORD").write_text(f"{module}.py,,\n")
-        (root / f"{module}.py").write_text(f"{module.upper()} = 1\n")
-    (root / "third.py").write_bytes(b"THIRD = 3\n")
+    first = root / f"duplicate-{_FIRST_VERSION}.dist-info"
+    first.mkdir()
+    (first / "direct_url.json").write_bytes(installed_dists.UV_DIRECTORY_URL)
+    (first / "METADATA").write_bytes(_helper_metadata("duplicate"))
+    (first / "RECORD").write_bytes(b"first.py,,\n")
+    (root / "first.py").write_bytes(b"FIRST = 1\n")
+    second = root / f"duplicate-{_SECOND_VERSION}.dist-info"
+    added = {
+        second / "direct_url.json": installed_dists.UV_DIRECTORY_URL,
+        second / "METADATA": _helper_metadata("duplicate"),
+        second / "RECORD": b"second.py,,\n",
+        root / "second.py": b"SECOND = 1\n",
+    }
+    changes = {root / "first.py": b"FIRST = 2\n", root / "second.py": b"SECOND = 2\n"}
     stores, objects = _helper_stores(tmp_path)
     keys = functools.partial(
         installed_distributions.distribution_keys,
@@ -374,28 +457,33 @@ def test_duplicate_metadata_precedence_matches_the_disk_after_a_restore_and_a_re
         (),
     )
 
-    _helper_restore(stores, objects, root / second / "RECORD", b"third.py,,\n")
-    foreseen_restore = keys(foresee=stores)
-    (root / second / "RECORD").write_bytes(b"third.py,,\n")
-    run_writes.disk_written()
-    disk_restore = keys(foresee=None)
-    stores.view.remove([root / first])
-    foreseen_removal = keys(foresee=stores)
-    shutil.rmtree(root / first)
-    run_writes.disk_written()
-    disk_removal = keys(foresee=None)
+    found = [(keys(foresee=None), keys(foresee=stores))]
+    for path, data in added.items():
+        _helper_restore(stores, objects, path, data)
+    second.mkdir()
+    for path, data in added.items():
+        path.write_bytes(data)
+    run_writes.disk_written([second, root / "second.py"])
+    found.append((keys(foresee=None), keys(foresee=stores)))
+    for path, data in changes.items():
+        _helper_restore(stores, objects, path, data)
+        path.write_bytes(data)
+        run_writes.disk_written([path])
+        found.append((keys(foresee=None), keys(foresee=stores)))
 
     wrapper_key = _helper_key({"wrapper.py": b"VALUE = 1\n"})
-    kept = installed_distributions.DistributionKeys(
-        {"dist:duplicate": _helper_key({"first.py": b"FIRST = 1\n"}), "dist:wrapper": wrapper_key},
-        [],
-    )
-    handed = installed_distributions.DistributionKeys(
-        {"dist:duplicate": _helper_key({"third.py": b"THIRD = 3\n"}), "dist:wrapper": wrapper_key},
-        [],
-    )
-    assert [foreseen_restore, disk_restore] == [kept, kept]
-    assert [foreseen_removal, disk_removal] == [handed, handed]
+    expected = [
+        installed_distributions.DistributionKeys(
+            {"dist:duplicate": _helper_key(*installs), "dist:wrapper": wrapper_key}, []
+        )
+        for installs in (
+            [{"first.py": b"FIRST = 1\n"}],
+            [{"first.py": b"FIRST = 1\n"}, {"second.py": b"SECOND = 1\n"}],
+            [{"first.py": b"FIRST = 2\n"}, {"second.py": b"SECOND = 1\n"}],
+            [{"first.py": b"FIRST = 2\n"}, {"second.py": b"SECOND = 2\n"}],
+        )
+    ]
+    assert found == [(value, value) for value in expected]
 
 
 def test_disk_reads_at_the_root_are_read_again_after_a_run_write(
@@ -416,7 +504,7 @@ def test_disk_reads_at_the_root_are_read_again_after_a_run_write(
 
     before = (keys(), api.distribution_key_values("local"))
     (root / "local.py").write_bytes(b"VALUE = 2\n")
-    run_writes.disk_written()
+    run_writes.disk_written([root / "local.py"])
     after = (keys(), api.distribution_key_values("local"))
 
     first = _helper_key({"local.py": b"VALUE = 1\n"})
@@ -447,7 +535,7 @@ def test_reads_outside_the_root_keep_their_process_wide_reuse(
     before = keys()
     (site / "outside.py").write_bytes(b"VALUE = 2\n")
     _helper_restore(stores, objects, root / "unrelated.txt", b"changed\n")
-    run_writes.disk_written()
+    run_writes.disk_written([root / "unrelated.txt"])
     after = keys()
     installed_distributions.reset()
     after_reset = keys()
@@ -510,13 +598,13 @@ def test_warm_library_classification_follows_editable_metadata_and_disk_writes(
     with fingerprint.stage_fingerprint_scope("p/second", stores):
         editable = fingerprint.is_library_file(file)
     (metadata / "direct_url.json").write_bytes(_EDITABLE_URL)
-    run_writes.disk_written()
+    run_writes.disk_written([metadata / "direct_url.json"])
     disk_editable = fingerprint.is_library_file(file)
     stores.view.remove([metadata])
     with fingerprint.stage_fingerprint_scope("p/third", stores):
         removed = fingerprint.is_library_file(file)
     shutil.rmtree(metadata)
-    run_writes.disk_written()
+    run_writes.disk_written([metadata])
     disk_removed = fingerprint.is_library_file(file)
 
     assert [initial, editable, disk_editable, removed, disk_removed] == [
@@ -526,3 +614,557 @@ def test_warm_library_classification_follows_editable_metadata_and_disk_writes(
         True,
         True,
     ]
+
+
+def test_classifying_linked_library_modules_costs_one_walk_per_link_and_no_metadata_walk(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`_MODULES` installs outside the project root, each module file a link into a cache as uv's
+    symlink link mode leaves it, are each classified on the disk with one resolution of the
+    link's directory and one of its target's directory, and the metadata the editable check scans
+    is read with no resolution of its own: a walk of every path a component at a time through
+    another reader, or a resolution of each metadata file, costs several times as many lstats."""
+    _helper_project(tmp_path, monkeypatch)
+    site = tmp_path.resolve() / "venv" / "site-packages"
+    cache_dir = tmp_path.resolve() / "cache"
+    names = [f"countlib{index}" for index in range(_MODULES)]
+    for name in names:
+        installed_dists.index_install_by_hand(
+            site, name, {f"{name}.py": "VALUE = 1\n"}, cache=cache_dir
+        )
+    monkeypatch.setattr(sys, "path", [str(site)])
+    lstats = _helper_counted_lstats(monkeypatch)
+    found = [fingerprint.is_library_file(str(site / f"{name}.py")) for name in names]
+
+    per_module = (len(site.parts) - 1) + (len((cache_dir / names[0]).parts) - 1)
+    assert found == [True] * _MODULES, found
+    assert len(lstats) <= _MODULES * (per_module + 2) + 2 * len(site.parts), len(lstats)
+
+
+def test_an_unrelated_write_reads_nothing_again_with_the_venv_inside_the_root(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the venv inside the project root, as uv makes `.venv`, a stage's keys, the editable
+    check of a linked module and that module's classification read the venv once: after a write
+    of the run outside it (a stage's output), asked again, they read nothing and answer alike."""
+    root = _helper_project(tmp_path, monkeypatch)
+    site = _helper_venv_site(root)
+    _helper_local(site, "local")
+    for name in ("first", "second", "third"):
+        installed_dists.index_install_by_hand(site, name, {f"{name}.py": "VALUE = 1\n"}, cache=None)
+    (root / "checkout.py").write_text("VALUE = 1\n")
+    (site / "linked.py").symlink_to(root / "checkout.py")
+    output = root / "data" / "out.txt"
+    output.parent.mkdir()
+    monkeypatch.setattr(sys, "path", [str(site)])
+
+    before = _helper_asked_of_the_venv(site)
+    output.write_text("out\n")
+    run_writes.disk_written([output])
+    reads = _helper_counted_reads(monkeypatch)
+    after = _helper_asked_of_the_venv(site)
+
+    keyed = installed_distributions.DistributionKeys(
+        {"dist:local": _helper_key({"local.py": b"VALUE = 1\n"})}, []
+    )
+    assert before == (keyed, False, True), before
+    assert reads == [], reads
+    assert after == before
+
+
+def test_a_restore_and_a_removal_inside_the_venv_change_the_key_in_the_run(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the venv inside the project root, a restore of an installed module from the cache,
+    then its removal, each noted as the run notes its writes, change the key the next call in
+    the same process gives, as the same restore and removal do in a prediction."""
+    root = _helper_project(tmp_path, monkeypatch)
+    site = _helper_venv_site(root)
+    _helper_local(site, "local")
+    module = site / "local.py"
+    cache_dir = tmp_path / "cache" / "files"
+    scratch = tmp_path / "scratch.py"
+    scratch.write_bytes(b"VALUE = 2\n")
+    record = cache.save_to_cache(scratch, cache_dir, checkout_mode=config.CheckoutMode.COPY)
+    stores, objects = _helper_stores(tmp_path)
+    keys = functools.partial(
+        installed_distributions.distribution_keys,
+        {"local": _helper_module(module)},
+        [str(site)],
+        (),
+    )
+
+    found = [keys(foresee=None)]
+    _helper_restore(stores, objects, module, b"VALUE = 2\n")
+    foreseen = [keys(foresee=stores)]
+    stores.view.remove([module])
+    foreseen.append(keys(foresee=stores))
+    with run_writes.noting([module]):
+        restored = cache.restore_from_cache(
+            module,
+            record,
+            cache_dir,
+            checkout_modes=[config.CheckoutMode.COPY],
+            state_dir=root / ".pivot",
+        )
+    found.append(keys(foresee=None))
+    removal.unlink(module)
+    found.append(keys(foresee=None))
+
+    expected = [
+        installed_distributions.DistributionKeys(
+            {"dist:local": _helper_key({"local.py": data})}, []
+        )
+        for data in (b"VALUE = 1\n", b"VALUE = 2\n", None)
+    ]
+    assert restored, "the cache must restore the module"
+    assert found == expected
+    assert foreseen == expected[1:]
+
+
+def test_an_answer_older_than_the_log_of_the_run_s_writes_is_read_again(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An answer read in the venv inside the root is kept across a write of the run that reaches
+    none of its paths. Past the most batches the log of the run's writes keeps, it can no longer
+    be checked against them, so the next call reads it again: here the module's bytes changed
+    with no note, then a stage wrote its output outside the venv once more than the log keeps."""
+    root = _helper_project(tmp_path, monkeypatch)
+    site = _helper_venv_site(root)
+    _helper_local(site, "local")
+    output = root / "data" / "out.txt"
+    output.parent.mkdir()
+    output.write_text("out\n")
+    keys = functools.partial(
+        installed_distributions.distribution_keys,
+        {"local": _helper_module(site / "local.py")},
+        [str(site)],
+        (),
+        foresee=None,
+    )
+
+    before = keys()
+    (site / "local.py").write_bytes(b"VALUE = 2\n")
+    run_writes.disk_written([output])
+    within = keys()
+    for _ in range(run_writes._LOG_BATCHES + 1):
+        run_writes.disk_written([output])
+    past = keys()
+
+    first, second = (
+        installed_distributions.DistributionKeys(
+            {"dist:local": _helper_key({"local.py": data})}, []
+        )
+        for data in (b"VALUE = 1\n", b"VALUE = 2\n")
+    )
+    assert [before, within, past] == [first, first, second]
+
+
+def test_a_run_write_with_no_paths_reads_every_root_answer_again(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A batch of the run's writes noted without its paths (`run_writes.disk_written()`) may
+    have written anywhere, so the next call reads an answer kept in the venv inside the root
+    again, where a batch that names a path elsewhere keeps it: here the module's bytes changed
+    with no note before both batches."""
+    root = _helper_project(tmp_path, monkeypatch)
+    site = _helper_venv_site(root)
+    _helper_local(site, "local")
+    output = root / "data" / "out.txt"
+    output.parent.mkdir()
+    output.write_text("out\n")
+    keys = functools.partial(
+        installed_distributions.distribution_keys,
+        {"local": _helper_module(site / "local.py")},
+        [str(site)],
+        (),
+        foresee=None,
+    )
+
+    before = keys()
+    (site / "local.py").write_bytes(b"VALUE = 2\n")
+    run_writes.disk_written([output])
+    named = keys()
+    run_writes.disk_written()
+    unnamed = keys()
+
+    first, second = (
+        installed_distributions.DistributionKeys(
+            {"dist:local": _helper_key({"local.py": data})}, []
+        )
+        for data in (b"VALUE = 1\n", b"VALUE = 2\n")
+    )
+    assert [before, named, unnamed] == [first, first, second]
+
+
+def test_a_run_write_in_a_linked_metadata_directory_reads_the_install_form_again(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A root install whose `.dist-info` directory is a link to a directory elsewhere under the
+    root: its `direct_url.json` is read where the link leads, so a run write there, noted at its
+    real path, makes the install editable at the next call, with no key, as a fresh read does."""
+    root = _helper_project(tmp_path, monkeypatch)
+    site = root / "site-packages"
+    metadata = _helper_local(site, "local")
+    real = root / "meta" / metadata.name
+    real.parent.mkdir()
+    metadata.rename(real)
+    metadata.symlink_to(real, target_is_directory=True)
+    keys = functools.partial(
+        installed_distributions.distribution_keys,
+        {"local": _helper_module(site / "local.py")},
+        [str(site)],
+        (),
+        foresee=None,
+    )
+
+    before = keys()
+    (real / "direct_url.json").write_bytes(_EDITABLE_URL)
+    run_writes.disk_written([real / "direct_url.json"])
+    after = keys()
+    installed_distributions.reset()
+    fresh = keys()
+
+    keyed = installed_distributions.DistributionKeys(
+        {"dist:local": _helper_key({"local.py": b"VALUE = 1\n"})}, []
+    )
+    unkeyed = installed_distributions.DistributionKeys({}, [])
+    assert [before, after, fresh] == [keyed, unkeyed, unkeyed]
+
+
+def test_a_run_write_at_the_target_of_a_linked_metadata_file_reads_the_install_form_again(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A root install whose `direct_url.json` is a link to a file elsewhere under the root: the
+    file is read where the link leads, so a run write at that target, noted at its own path,
+    makes the install editable at the next call, with no key, as a fresh read does."""
+    root = _helper_project(tmp_path, monkeypatch)
+    site = root / "site-packages"
+    linked = _helper_local(site, "local") / "direct_url.json"
+    target = root / "meta" / "direct_url.json"
+    target.parent.mkdir()
+    linked.rename(target)
+    linked.symlink_to(target)
+    keys = functools.partial(
+        installed_distributions.distribution_keys,
+        {"local": _helper_module(site / "local.py")},
+        [str(site)],
+        (),
+        foresee=None,
+    )
+
+    before = keys()
+    target.write_bytes(_EDITABLE_URL)
+    run_writes.disk_written([target])
+    after = keys()
+    installed_distributions.reset()
+    fresh = keys()
+
+    keyed = installed_distributions.DistributionKeys(
+        {"dist:local": _helper_key({"local.py": b"VALUE = 1\n"})}, []
+    )
+    unkeyed = installed_distributions.DistributionKeys({}, [])
+    assert [before, after, fresh] == [keyed, unkeyed, unkeyed]
+
+
+def test_root_reads_outlive_a_change_of_the_worker_path(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read at or below the root answers by the disk alone, so a call on another worker path
+    (discovery puts the project root first on `sys.path`, a worker does not) reads no file of the
+    venv inside the root again, and gives the same keys; an install outside the root is read
+    again, once for each path, as before."""
+    root = _helper_project(tmp_path, monkeypatch)
+    site = _helper_venv_site(root)
+    _helper_local(site, "local")
+    outside = tmp_path / "outside" / "site-packages"
+    outside.mkdir(parents=True)
+    _helper_local(outside, "other")
+    modules = {
+        "local": _helper_module(site / "local.py"),
+        "other": _helper_module(outside / "other.py"),
+    }
+
+    first = installed_distributions.distribution_keys(
+        modules, [str(site), str(outside)], (), foresee=None
+    )
+    counted = _helper_counted_reads(monkeypatch)
+    second = installed_distributions.distribution_keys(
+        modules, [str(root), str(site), str(outside)], (), foresee=None
+    )
+
+    expected = installed_distributions.DistributionKeys(
+        {
+            "dist:local": _helper_key({"local.py": b"VALUE = 1\n"}),
+            "dist:other": _helper_key({"other.py": b"VALUE = 1\n"}),
+        },
+        [],
+    )
+    assert [first, second] == [expected, expected]
+    assert [read for read in counted if str(site) in read] == []
+    assert any(str(outside) in read for read in counted), counted
+
+
+def test_another_worker_path_inside_the_root_finds_its_own_installs(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What a worker path holds is worked out again for another path, though the reads at or
+    below the root are kept: `alpha`, keyed on a path that holds its site directory, gives no key
+    on one that holds only another site directory under the root."""
+    root = _helper_project(tmp_path, monkeypatch)
+    first_site, second_site = root / "first" / "site-packages", root / "second" / "site-packages"
+    for site, name in ((first_site, "alpha"), (second_site, "beta")):
+        site.mkdir(parents=True)
+        _helper_local(site, name)
+    keys = functools.partial(
+        installed_distributions.distribution_keys,
+        {"alpha": _helper_module(first_site / "alpha.py")},
+        pivot_dirs=(),
+        foresee=None,
+    )
+
+    both = keys([str(first_site), str(second_site)])
+    second_only = keys([str(second_site)])
+
+    assert [both, second_only] == [
+        installed_distributions.DistributionKeys(
+            {"dist:alpha": _helper_key({"alpha.py": b"VALUE = 1\n"})}, []
+        ),
+        installed_distributions.DistributionKeys({}, []),
+    ]
+
+
+def test_a_scan_of_the_venv_inside_the_root_resolves_no_metadata_directory_it_lists(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A venv inside the root holds hundreds of `.dist-info` directories, as uv's `.venv` does:
+    each its listing gives as a directory is no link, so none takes an `lstat`, and a file read
+    in one takes the one `lstat` that tells whether it is a link: of the 20 index installs, each
+    `direct_url.json` and METADATA once."""
+    root = _helper_project(tmp_path, monkeypatch)
+    site = _helper_venv_site(root)
+    for index in range(20):
+        installed_dists.index_install_by_hand(
+            site, f"idx{index}", {f"idx{index}.py": "VALUE = 1\n"}, cache=None
+        )
+    _helper_local(site, "local")
+    lstats = _helper_counted_lstats(monkeypatch)
+
+    found = installed_distributions.distribution_keys(
+        {"local": _helper_module(site / "local.py")}, [str(site)], (), foresee=None
+    )
+
+    assert found == installed_distributions.DistributionKeys(
+        {"dist:local": _helper_key({"local.py": b"VALUE = 1\n"})}, []
+    )
+    files = sorted(
+        str(site / f"idx{index}-0.1.dist-info" / name)
+        for index in range(20)
+        for name in ("METADATA", "direct_url.json")
+    )
+    assert [path for path in lstats if path.endswith(".dist-info")] == []
+    assert sorted(path for path in lstats if "/idx" in path) == files
+
+
+def test_a_parent_name_after_a_link_is_judged_where_the_kernel_opens_the_file(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`project/link/../m.py`, with `link` a link to `site-packages/lib/inner`, opens
+    `site-packages/lib/m.py`, a library file, where dropping `link/..` first names the project's
+    own `m.py`: the link is followed before the `..`, as the kernel follows it."""
+    root = _helper_project(tmp_path, monkeypatch)
+    site = tmp_path.resolve() / "site-packages"
+    (site / "lib" / "inner").mkdir(parents=True)
+    (site / "lib" / "m.py").write_text("VALUE = 1\n")
+    (root / "m.py").write_text("VALUE = 2\n")
+    (root / "link").symlink_to(site / "lib" / "inner", target_is_directory=True)
+    monkeypatch.setattr(sys, "path", [str(site)])
+    spelled = f"{root}/link/../m.py"
+
+    found = [
+        fingerprint.is_library_file(spelled),
+        fingerprint.judged_file(spelled),
+        fingerprint.is_library_file(str(root / "m.py")),
+    ]
+
+    assert found == [True, str(site / "lib" / "m.py"), False]
+
+
+def test_with_no_project_the_root_is_looked_for_once_per_working_directory(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no `.pivot` above the working directory, a library caller's reads of the installed
+    distributions look for a project once: the next call looks in no directory again."""
+    work = tmp_path.resolve() / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    monkeypatch.setattr(project, "_project_root_cache", None)
+    site = tmp_path / "site-packages"
+    _helper_local(site, "local")
+    keys = functools.partial(
+        installed_distributions.distribution_keys,
+        {"local": _helper_module(site / "local.py")},
+        [str(site)],
+        (),
+        foresee=None,
+    )
+
+    first = keys()
+    looked = _helper_counted_project_lookups(monkeypatch)
+    second = keys()
+
+    assert not any((parent / ".pivot").exists() for parent in (work, *work.parents)), (
+        "no directory above the working directory may hold a project"
+    )
+    assert first == second, [first, second]
+    assert looked == [], looked
+
+
+def test_one_prediction_state_scans_the_path_once_for_the_editable_check_and_the_origins(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In one prediction state, `needs_origins` with the project's keyed names, after
+    `listed_by_editable`, reads nothing that check read: one scan of the path serves both."""
+    root = _helper_project(tmp_path, monkeypatch)
+    site = root / "site-packages"
+    (_helper_local(site, "editable") / "direct_url.json").write_bytes(_EDITABLE_URL)
+    _helper_local(site, "local")
+    stores, _objects = _helper_stores(tmp_path)
+
+    counted = _helper_counted_reads(monkeypatch)
+    listed = installed_distributions.listed_by_editable(
+        str(site / "editable.py"), [str(site)], (), foresee=stores
+    )
+    checked = len(counted)
+    origins = installed_distributions.needs_origins(
+        [str(site)], (), foresee=stores, keyed_index_distributions=frozenset({"other"})
+    )
+    again = sorted(set(counted[checked:]) & set(counted[:checked]))
+
+    assert (listed, origins) == (True, True)
+    assert checked > 0, "the editable check must read the path"
+    assert again == [], again
+
+
+def test_an_unreadable_metadata_file_keeps_no_prediction_alive(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A `direct_url.json` outside the root that cannot be read (a directory) refuses its install
+    with the error's own words; the error the process keeps for that read holds none of the
+    read's frames, so the prediction's stores that read it are freed once dropped."""
+    _helper_project(tmp_path, monkeypatch)
+    site = tmp_path / "site-packages"
+    metadata = _helper_local(site, "local")
+    (metadata / "direct_url.json").unlink()
+    (metadata / "direct_url.json").mkdir()
+    reader = functools.partial(dict[str, bytes].get, dict[str, bytes]())
+    stores = lock.ForeseenStores(
+        cache.Published(tmp_path / "objects", read_object=reader), workspace.Foreseen.empty()
+    )
+
+    found = installed_distributions.distribution_keys(
+        {"local": _helper_module(site / "local.py")}, [str(site)], (), foresee=stores
+    )
+    held = weakref.ref(reader)
+    del stores, reader
+    gc.collect()
+
+    assert found.keys == {}, found
+    assert len(found.refusals) == 1, found
+    assert "its direct_url.json cannot be read ([Errno 21]" in found.refusals[0], found
+    assert held() is None, "a kept read error must not hold the prediction's stores"
+
+
+def test_distribution_key_values_reads_no_project(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`api.distribution_key_values`, which reads no project by its contract, leaves the
+    process's project root unread, also run inside a project."""
+    work = tmp_path.resolve() / "project"
+    (work / ".pivot").mkdir(parents=True)
+    monkeypatch.chdir(work)
+    monkeypatch.setattr(project, "_project_root_cache", None)
+    site = tmp_path / "site-packages"
+    _helper_local(site, "local")
+    monkeypatch.setattr(sys, "path", [str(site)])
+
+    found = api.distribution_key_values("local")
+
+    assert found == [_helper_key({"local.py": b"VALUE = 1\n"})], found
+    assert project._project_root_cache is None
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [config.CheckoutMode.SYMLINK, config.CheckoutMode.HARDLINK, config.CheckoutMode.COPY],
+    ids=["symlink", "hardlink", "copy"],
+)
+def test_a_distribution_restored_in_each_checkout_mode_keys_alike_in_the_run_and_a_prediction(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mode: config.CheckoutMode
+) -> None:
+    """A local install's `.dist-info` directory and module, restored from the cache with one
+    checkout mode into the venv inside the root, give one key: a prediction's, through the
+    restores it foresees, and the run's, after the restores it makes and notes, each of the
+    module as that state resolves its file (`fingerprint.reached_module_of`)."""
+    root = _helper_project(tmp_path, monkeypatch)
+    site = _helper_venv_site(root)
+    state_dir = root / ".pivot"
+    state_dir.mkdir()
+    cache_dir = tmp_path / "cache" / "files"
+    scratch = tmp_path / "scratch"
+    _helper_local(scratch, "local")
+    hashed = dict[str, listing.HashedDirectory]()
+    records = {
+        name: cache.save_to_cache(
+            scratch / name, cache_dir, checkout_mode=config.CheckoutMode.COPY, hashed_dirs=hashed
+        )
+        for name in ("local-0.1.dist-info", "local.py")
+    }
+    restores = [
+        (
+            site / name,
+            record,
+            hashed[record["hash"]]["listing"] if record["hash"] in hashed else None,
+        )
+        for name, record in records.items()
+    ]
+    stores = lock.ForeseenStores(cache.Published(cache_dir), workspace.Foreseen.empty())
+    module = site / "local.py"
+
+    for target, record, members in restores:
+        foreseen = cache.restore_problem(
+            target,
+            record,
+            cache_dir,
+            cache.ForeseenRestores({}, stores.view, state_dir),
+            published=stores.published,
+            members=members,
+            checkout_modes=[mode],
+        )
+        assert isinstance(foreseen, restore_record.Restored), foreseen
+        stores.view.restore(target, foreseen)
+    with fingerprint.stage_fingerprint_scope("p/predicted", stores):
+        reached = fingerprint.reached_module_of(
+            ("file", stores.view.realpath(str(module))), str(module)
+        )
+    predicted = installed_distributions.distribution_keys(
+        {"local": reached}, [str(site)], (), foresee=stores
+    )
+    for target, record, members in restores:
+        with run_writes.noting([target]):
+            assert cache.restore_from_cache(
+                target,
+                record,
+                cache_dir,
+                checkout_modes=[mode],
+                state_dir=state_dir,
+                members=members,
+            )
+    ran = installed_distributions.distribution_keys(
+        {"local": installed_dists.module_loaded_from(module)}, [str(site)], (), foresee=None
+    )
+
+    keyed = installed_distributions.DistributionKeys(
+        {"dist:local": _helper_key({"local.py": b"VALUE = 1\n"})}, []
+    )
+    assert [predicted, ran] == [keyed, keyed]

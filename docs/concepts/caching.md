@@ -600,13 +600,6 @@ under gVisor, `access(2)` refuses a write on a read-only mount for a FIFO or a
 device, which Linux allows as the open does, so a prediction there refuses a
 lock the run opens.
 
-So is the order of a directory's new entries, which the filesystem picks. Where
-the run's earlier writes add a second metadata directory (`.dist-info` or
-`.egg-info`) for a distribution name that a directory on `sys.path` already
-holds, a prediction places the added directory after the existing ones, while
-the run reads them in the filesystem's order, so which one gives the stage's
-`dist:` key can differ.
-
 The child interpreters a prediction starts load a restored extension module from
 an anonymous memory file on Linux, or a private temporary copy elsewhere, rather
 than from the workspace. A platform that forbids executing that scratch file
@@ -649,27 +642,30 @@ the same changes. Unchanged files and untouched ZIP archives keep their native
 loaders. A ZIP archive changed by the run's earlier writes runs the member
 Python's ZIP importer would select from the archive's bytes read through the
 view, and reads members (`pkgutil.get_data`, `importlib.resources`) from those
-bytes too. Loaders in Python's filesystem finder tables read changed files
-through the view when they use Python's own file loaders. Pivot reads
-`get_data` and `path_stats` from the loader's class, so an override counts even
-when it calls `super()`. A custom `get_code` counts only when its load reads the
-module's own file through the patched `get_data`; another file does not count.
-`LazyLoader` around a custom `get_code` is refused because it defers that read
-until after the watched load. Otherwise, Python's `importlib.util.LazyLoader` is
-checked through its inner loader. When Pivot cannot measure the loader's reads,
-the probe ends at its module and the pool refuses every suspected file, naming
-the module, loader class and reason. This also applies when user code catches
-the first refusal. A class
-read is checked at lookup, so `importlib.util.find_spec` for an optional module
-can refuse even if the module never loads. The confirming interpreter leaves a
-module whose package used such a loader at the place the check's own lookup
-gives. Custom finders keep the boundary
-described above, and a file that code in the probe interpreters reads itself
-keeps the boundary described below. The overlay in a probe interpreter shares
-that interpreter's one monitoring tool when import attribution needs it, and
-uses none when it records no observations. The prediction refuses
-with the run's error. A watch
-session's run fails each such stage instead, so its prediction does not refuse.
+bytes too. Code that opens the archive's file itself (`loader.archive`, as
+`pkg_resources` does) reads it as the disk stands before the run: the case of a
+file that code in the probe interpreters reads itself, described below. Loaders
+in Python's filesystem finder tables read changed files through the view when
+they use Python's own file loaders. Pivot reads `get_data` and `path_stats` from
+the loader's class, so it cannot measure a class that overrides either, even
+when the override calls `super()`. It measures a loader with a `get_code` of its
+own when that load reads the module's own file through the patched `get_data`,
+or the bytecode Python's source loader cached of that file; a load that reads
+only another file is not measured. Python's `importlib.util.LazyLoader` is
+checked through the loader it wraps: the probe runs each module it defers before
+its imports end, and judges that load then. When Pivot cannot measure the
+loader's reads, the probe ends at its module and the pool refuses every
+suspected file, naming the module, loader class and reason. This also applies
+when user code catches the first refusal. A class read is checked at lookup, so
+`importlib.util.find_spec` for an optional module can refuse even if the module
+never loads. The confirming interpreter leaves a module whose package used such
+a loader at the place the check's own lookup gives. Custom finders keep the
+boundary described above, and a file that code in the probe interpreters reads
+itself keeps the boundary described below. The overlay in a probe interpreter
+shares that interpreter's one monitoring tool when import attribution needs it,
+and uses none when it records no observations. The prediction refuses with the
+run's error. A watch session's run fails each such stage instead, so its
+prediction does not refuse.
 A watch session fingerprints every stage before its first run and waits, with
 its pipeline invalid, where one fails; its prediction refuses with the errors
 the session shows.

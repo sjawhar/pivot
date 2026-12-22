@@ -280,9 +280,11 @@ def distribution_key_values(
     classify, and one with no RECORD it can read. Empty when no such install is on the path.
     A stage that reaches two installs of one name records one value for both.
 
-    No project or configuration is read. The optional names use the same PEP 508 validation
-    and PEP 503 normalisation as ``core.keyed_index_distributions``. To match a project's
-    configured stages, pass its resolved names explicitly."""
+    No project or configuration is read, and nothing read is kept for a later call. A stage that
+    reaches one install reaches every install of that name in the same ``sys.path`` directory,
+    so the value given for each of them covers them all. The optional names use the same PEP 508
+    validation and PEP 503 normalisation as ``core.keyed_index_distributions``. To match a
+    project's configured stages, pass its resolved names explicitly."""
     names = config_models.validate_config_value(
         "core.keyed_index_distributions", keyed_index_distributions
     )

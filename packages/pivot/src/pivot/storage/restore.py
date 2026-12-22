@@ -23,7 +23,7 @@ from pivot import (
     yaml_config,
 )
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, listing, lock, naming, ownership, state, track, workspace
+from pivot.storage import cache, disk, listing, lock, naming, ownership, state, track
 from pivot.types import HashInfo, is_dir_hash
 
 if TYPE_CHECKING:
@@ -772,7 +772,7 @@ def _read_claims(
             paths,
             files_dir,
             published=cache.Published(files_dir),
-            view=workspace.DISK,
+            view=disk.DISK,
         ),
     )
 
@@ -819,7 +819,7 @@ def _restore_targets(
                     restored=restored,
                     claims=None,
                     published=published,
-                    view=workspace.DISK,
+                    view=disk.DISK,
                 )
             elif stage_target is not None:
                 restore = ownership.ForcedRestore(
@@ -827,7 +827,7 @@ def _restore_targets(
                     restored=restored,
                     claims=claims,
                     published=published,
-                    view=workspace.DISK,
+                    view=disk.DISK,
                 )
             else:
                 restore = ownership.ForcedRestore(
@@ -835,7 +835,7 @@ def _restore_targets(
                     restored=restored,
                     claims=None,
                     published=published,
-                    view=workspace.DISK,
+                    view=disk.DISK,
                 )
             # The listing at the revision names a restored directory's files
             members = target_info["members"].get(rel_path)
@@ -899,7 +899,7 @@ def restore_targets_from_revision(
         ownership.forced_restore_refusal(proj_root, restores.values())
         if force
         else ownership.control_path_refusal(
-            proj_root, (target["replacement"] for target in restores.values()), workspace.DISK
+            proj_root, (target["replacement"] for target in restores.values()), disk.DISK
         )
     )
     if refusal is not None:

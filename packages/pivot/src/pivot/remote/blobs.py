@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 from pivot import exceptions, types
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, listing, lock, workspace
+from pivot.storage import cache, disk, listing, lock
 
 if TYPE_CHECKING:
     import pathlib
@@ -105,11 +105,11 @@ def output_blobs(
             )
             if other_stages_dir is not None:
                 other = listing.output_listing_path(other_stages_dir, identity)
-                data = listing.read_bytes_if_matching(other, record, files_dir, view=workspace.DISK)
+                data = listing.read_bytes_if_matching(other, record, files_dir, view=disk.DISK)
                 if data is not None:
                     state_dir_mod.report_legacy_state_dir(stage_lock.stages_dir.parent)
                     return listing.parse(data, record, other)
-        return listing.read(committed, record, files_dir, view=workspace.DISK, published=None)
+        return listing.read(committed, record, files_dir, view=disk.DISK, published=None)
 
     return blob_hashes(
         hash_info,

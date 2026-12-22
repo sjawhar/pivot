@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from pivot.storage import cache, mounts, state, workspace
+from pivot.storage import cache, disk, mounts, state
 from pivot.types import DeferredWrites
 from tests import helpers
 
@@ -89,9 +89,9 @@ def test_a_hard_link_is_served_by_identity_without_reading_it(
 
     with state.StateDB(state_dir, readonly=True) as state_db:
         assert cache.hash_file(replica, state_db)[0] == live_hash
-        members = cache.hash_directory(
-            replica.parent, state_db, view=workspace.DISK, published=None
-        )["listing"]
+        members = cache.hash_directory(replica.parent, state_db, view=disk.DISK, published=None)[
+            "listing"
+        ]
 
     assert [entry["hash"] for entry in members["files"]] == [live_hash]
     assert reads.call_count == 0, "A hard link of a recorded file is not read"

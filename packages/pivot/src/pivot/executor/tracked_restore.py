@@ -20,7 +20,7 @@ import logging
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from pivot import config, exceptions, types
-from pivot.storage import cache, ownership, restore_record, run_writes, track, workspace
+from pivot.storage import cache, disk, ownership, restore_record, run_writes, track
 
 if TYPE_CHECKING:
     import os
@@ -135,14 +135,14 @@ def restore_tracked(
     0.10.4. Once the restore wrote, the run's later lookups of modules and memo of disk reads
     read the disk again (``run_writes.noting``).
     """
-    if tolerate_missing and _occupied(path, workspace.DISK):
+    if tolerate_missing and _occupied(path, disk.DISK):
         return Outcome.FAILED
     source = _source(
         path,
         track_data,
         cache_dir,
         tolerate_missing=tolerate_missing,
-        view=workspace.DISK,
+        view=disk.DISK,
         published=cache.Published(cache_dir),
     )
     if isinstance(source, Outcome):
@@ -152,7 +152,7 @@ def restore_tracked(
         restored=source.hash,
         claims=None,
         published=cache.Published(cache_dir),
-        view=workspace.DISK,
+        view=disk.DISK,
     )
     if source.members is not None:
         target["restored_members"] = source.members
@@ -162,7 +162,7 @@ def restore_tracked(
     # Outside the note, so the note re-raises the restore's own error over a refused cache drop;
     # a note's error after a completed restore is not the restore's.
     try:
-        with run_writes.noting():
+        with run_writes.noting([path]):
             restored = cache.restore_from_cache(
                 path,
                 source.hash,

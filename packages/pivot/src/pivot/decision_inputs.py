@@ -104,7 +104,7 @@ def try_skip_via_run_cache(  # noqa: PLR0913 - the row's restore beside how far 
     objects' check and the restore read the cache as they leave it (``reads.unavailable``,
     ``stage_files.restore_outputs_to_hashes``). The outputs' check reads the workspace through
     ``through``: a view (a prediction's decision's, as the run's writes before the stage leave
-    it; the disk, ``workspace.DISK``, for the run) or the foreseen restores' ``workspace``. Once
+    it; the disk, ``disk.DISK``, for the run) or the foreseen restores' ``workspace``. Once
     ``stop`` is set, a wait for an output's restore lock ends with ``exceptions.RunStopped``.
 
     No lock records the entry's outputs until one is written (never, under ``--no-commit``), so

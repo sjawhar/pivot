@@ -71,7 +71,7 @@ from pivot.engine.types import (
 from pivot.engine.worker_pool import WorkerPool
 from pivot.executor import admission, settle, worker
 from pivot.executor import core as executor_core
-from pivot.storage import artifact_lock, cache, listing, lock, stage_files, workspace
+from pivot.storage import artifact_lock, cache, disk, listing, lock, stage_files
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import LockData, OnError, StageStatus
@@ -479,84 +479,16 @@ async def test_cancellation_wins_over_a_recorded_wrapper_refusal(
         ] == [], "deliberate cancellation should not log a stage failure"
 
 
-# The stages of `_helper_watch_pipeline` and `_helper_settle_pipeline` for a test whose stages
-# must be cached, imported with `helpers.stage_module`, which says why.
-_RECORDED_STAGES = """\
-from __future__ import annotations
-
-from pivot.compose import stage
-
-
-@stage
-def _helper_watch_scale(raw: dict[str, int]) -> dict[str, int]:
-    return {key: value * 2 for key, value in raw.items()}
-
-
-@stage
-def _helper_watch_total(scaled: dict[str, int]) -> dict[str, int]:
-    return {"total": sum(scaled.values())}
-
-
-@stage
-def _helper_cancel_first() -> str:
-    return "first"
-
-
-@stage
-def _helper_cancel_second(value: str) -> str:
-    return f"{value} second"
-
-
-@stage
-def _helper_cancel_third(value: str) -> str:
-    return f"{value} third"
-
-
-@stage
-def _helper_cancel_other() -> str:
-    return "other"
-
-
-@stage
-def _helper_cancel_late() -> str:
-    return "late"
-
-
-@stage
-def _helper_ahead_spare() -> str:
-    return "spare"
-
-
-@stage
-def _helper_ahead_extra() -> str:
-    return "extra"
-
-
-@stage
-def _helper_ahead_reader(note: str) -> str:
-    return note
-"""
-
-
 def _helper_watch_pipeline(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    recorded: bool = False,
 ) -> Pipeline:
-    """Pipeline ``watch`` in a project at ``tmp_path``: scale reads the input raw.json and total
-    reads scale's output. With ``recorded``, its stages come from ``_RECORDED_STAGES``."""
     (tmp_path / ".pivot").mkdir()
     (tmp_path / ".git").mkdir()
     raw_path = tmp_path / "data" / "raw" / "raw.json"
     raw_path.parent.mkdir(parents=True)
     raw_path.write_text('{"a": 1, "b": 2}')
     monkeypatch.setattr(project, "_project_root_cache", tmp_path)
-    stages = (
-        helpers.stage_module(tmp_path, monkeypatch, _RECORDED_STAGES, "recorded_stages")
-        if recorded
-        else sys.modules[__name__]
-    )
 
     with Pipeline("watch", root=tmp_path) as pipeline:
         raw = pipeline.input(
@@ -564,8 +496,8 @@ def _helper_watch_pipeline(
             path="data/raw/raw.json",
             t=cast("type[dict[str, int]]", dict),
         )
-        scaled = stages._helper_watch_scale(raw)
-        stages._helper_watch_total(scaled)
+        scaled = _helper_watch_scale(raw)
+        _helper_watch_total(scaled)
 
     return pipeline
 
@@ -2724,7 +2656,7 @@ async def test_coordinator_skip_avoids_worker_dispatch(
 ) -> None:
     """A stage whose lock matches is settled in the coordinator and cached there, as unchanged,
     with no work submitted to the pool."""
-    pipeline = _helper_watch_pipeline(tmp_path, monkeypatch, recorded=True)
+    pipeline = _helper_watch_pipeline(tmp_path, monkeypatch)
     stage_name, stage_info = _helper_prepare_coordinator_skip(tmp_path, pipeline)
     cache_dir = tmp_path / ".pivot" / "cache"
     (cache_dir / "files").mkdir(parents=True)
@@ -2749,7 +2681,7 @@ async def test_all_cached_pipeline_skips_without_workers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A pipeline whose every stage is current completes without creating a worker pool."""
-    pipeline = _helper_watch_pipeline(tmp_path, monkeypatch, recorded=True)
+    pipeline = _helper_watch_pipeline(tmp_path, monkeypatch)
     stage_name, stage_info = _helper_prepare_coordinator_skip(tmp_path, pipeline)
     cache_dir = tmp_path / ".pivot" / "cache"
     (cache_dir / "files").mkdir(parents=True)
@@ -2773,7 +2705,7 @@ async def test_coordinator_skip_check_gives_up_its_save_after_2_s_of_a_held_writ
     process holds the state database's write lock, it gives up after 2 s with a debug log, saving
     nothing while that process still holds the lock, where a pivot write would wait 30 s; and the
     stage is still cached."""
-    pipeline = _helper_watch_pipeline(tmp_path, monkeypatch, recorded=True)
+    pipeline = _helper_watch_pipeline(tmp_path, monkeypatch)
     stage_name, stage_info = _helper_prepare_coordinator_skip(tmp_path, pipeline)
     raw = tmp_path / "data" / "raw" / "raw.json"
     # A copy of the input in its place: the same content, a new inode, so the check reads it.
@@ -2864,38 +2796,32 @@ def _helper_settle_pipeline(
     late: bool = False,
     spares: bool = False,
     reader: bool = False,
-    recorded: bool = False,
 ) -> Pipeline:
     """Pipeline ``settle`` in a project at ``tmp_path``, whose stages first and other read
     nothing. With ``chain``, second reads first's output and third reads second's; with
     ``consumers``, second reads first's output and third reads other's; with ``late``, a third
     stage that reads nothing, late, is beside them; with ``spares``, two more that read nothing,
     spare and extra, follow; with ``reader``, a stage that reads the pipeline input note.txt,
-    reader, is last. With ``recorded``, its stages come from ``_RECORDED_STAGES``."""
+    reader, is last."""
     (tmp_path / ".pivot").mkdir()
     (tmp_path / ".git").mkdir()
     monkeypatch.setattr(project, "_project_root_cache", tmp_path)
-    stages = (
-        helpers.stage_module(tmp_path, monkeypatch, _RECORDED_STAGES, "recorded_stages")
-        if recorded
-        else sys.modules[__name__]
-    )
     with Pipeline("settle", root=tmp_path) as pipeline:
-        first = stages._helper_cancel_first()
-        other = stages._helper_cancel_other()
+        first = _helper_cancel_first()
+        other = _helper_cancel_other()
         if chain:
-            stages._helper_cancel_third(stages._helper_cancel_second(first))
+            _helper_cancel_third(_helper_cancel_second(first))
         if consumers:
-            stages._helper_cancel_second(first)
-            stages._helper_cancel_third(other)
+            _helper_cancel_second(first)
+            _helper_cancel_third(other)
         if late:
-            stages._helper_cancel_late()
+            _helper_cancel_late()
         if spares:
-            stages._helper_ahead_spare()
-            stages._helper_ahead_extra()
+            _helper_ahead_spare()
+            _helper_ahead_extra()
         if reader:
             (tmp_path / "note.txt").write_text("note")
-            stages._helper_ahead_reader(pipeline.input("note", t=str, path="note.txt"))
+            _helper_ahead_reader(pipeline.input("note", t=str, path="note.txt"))
     return pipeline
 
 
@@ -2965,9 +2891,7 @@ def _helper_current_lock(tmp_path: pathlib.Path, pipeline: Pipeline, stage_name:
                     stage_info["params"], stage_name, parameters.ParamsOverrides()
                 ),
                 dep_hashes={
-                    dep.identity: store.hash_artifact(
-                        dep, state_db, published=None, view=workspace.DISK
-                    )
+                    dep.identity: store.hash_artifact(dep, state_db, published=None, view=disk.DISK)
                     for dep in stage_info["deps"].values()
                 },
                 output_hashes={
@@ -2975,7 +2899,7 @@ def _helper_current_lock(tmp_path: pathlib.Path, pipeline: Pipeline, stage_name:
                         output_path,
                         state_db,
                         published=cache.Published(store.cache_dir),
-                        view=workspace.DISK,
+                        view=disk.DISK,
                     )[0]
                 },
             )
@@ -3425,13 +3349,18 @@ class _HelperEvents:
         self.events = list[OutputEvent]()
         self._changed = anyio.Event()
 
-    async def capture(self) -> None:
+    async def capture(self, hold: Callable[[OutputEvent], Awaitable[None]] | None = None) -> None:
+        """Take each event the engine sends, and after each one await ``hold``, if given, before
+        taking the next: with an output stream that buffers nothing, the engine's next send waits
+        for it."""
         receive = self.engine._output_recv
         assert receive is not None, "the engine owns its output receiver"
         async for event in receive:
             self.events.append(event)
             changed, self._changed = self._changed, anyio.Event()
             changed.set()
+            if hold is not None:
+                await hold(event)
 
     async def close(self) -> None:
         send = self.engine._output_send
@@ -3532,7 +3461,7 @@ async def test_a_cached_chain_settles_every_stage_without_a_worker(
 ) -> None:
     """A chain whose every lock matches, each output on disk: each stage is settled in the
     coordinator once its producer is cached, and cached there; no worker pool is made."""
-    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, chain=True, recorded=True)
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, chain=True)
     names = [_HELPER_FIRST, _HELPER_OTHER, _HELPER_SECOND, _HELPER_THIRD]
     for stage_name in names:
         _helper_current_lock(tmp_path, pipeline, stage_name)
@@ -4398,7 +4327,7 @@ async def test_a_consumer_takes_its_producers_decided_lock_as_stage_decisions_do
     decision takes the output hash of first's decided result, its lock, as ``stage_decisions``
     took it before the run, not the edited bytes: the run skips second with the outcome and run
     key ``stage_decisions`` named, and no stage goes to a worker."""
-    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, consumers=True, recorded=True)
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, consumers=True)
     for name in (_HELPER_FIRST, _HELPER_OTHER, _HELPER_SECOND, _HELPER_THIRD):
         _helper_current_lock(tmp_path, pipeline, name)
     predicted = {
@@ -4440,7 +4369,7 @@ async def test_a_consumer_takes_the_output_hashes_its_producers_run_returned(
     the output second's lock records second read. The workspace holds other bytes at first's
     output (the stand-in worker writes nothing). second's decision takes the hash first's result
     names, as a run's consumer takes its producer's result, committed or not, so it skips."""
-    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, chain=True, recorded=True)
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, chain=True)
     for name in (_HELPER_FIRST, _HELPER_OTHER, _HELPER_SECOND, _HELPER_THIRD):
         _helper_current_lock(tmp_path, pipeline, name)
     first_lock = lock.StageLock(_HELPER_FIRST, lock.get_stages_dir(tmp_path / ".pivot"))
@@ -4564,7 +4493,7 @@ async def test_cached_settles_carry_the_run_with_their_notifications_alone(
     loop's wait for settle progress has no deadline, so only a settle task's notification moves
     the run on: every stage is cached once, each output keeps its bytes, no worker pool is made,
     and the run ends."""
-    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, chain=True, recorded=True)
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, chain=True)
     names = [_HELPER_FIRST, _HELPER_OTHER, _HELPER_SECOND, _HELPER_THIRD]
     for stage_name in names:
         _helper_current_lock(tmp_path, pipeline, stage_name)
@@ -4671,7 +4600,7 @@ async def test_a_stage_that_runs_after_a_settle_is_collected_and_its_output_drai
     """Real settles send first (no lock) to the pool and cache other (matching lock and output).
     The pool must start only after the run decision. Its modeled result and sentinel output
     prove collection and draining, not real worker execution."""
-    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, recorded=True)
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
     _helper_current_lock(tmp_path, pipeline, _HELPER_OTHER)
     settles = mocker.spy(settle, "settle_stage")
     settled_at_start = list[dict[str, types.DecisionOutcome]]()
@@ -7844,9 +7773,11 @@ async def test_a_settle_that_fails_ahead_fails_its_stage_as_one_in_its_turn_does
 async def test_a_stages_output_summary_is_read_beside_its_completion_once_its_writes_are_applied(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """One worker. first runs, and its worker's result files a run-cache row. Its completion's
-    lock read sees that row and stays under way while first reaches COMPLETED. The completion
-    event waits for the read and carries the lock's output hash."""
+    """One worker. first runs, and its worker's result files a run-cache row. The engine's output
+    stream buffers nothing, and its reader takes no event after first's `stage_started` until
+    first's lock read for its completion event is under way, so the COMPLETED state change cannot
+    be sent before that read starts. The read sees the row, stays under way while first reaches
+    COMPLETED, and the completion event waits for it and carries the lock's output hash."""
     pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
     _helper_current_lock(tmp_path, pipeline, _HELPER_FIRST)
     monkeypatch.setattr(
@@ -7866,6 +7797,7 @@ async def test_a_stages_output_summary_is_read_beside_its_completion_once_its_wr
     read_started, release_read = threading.Event(), threading.Event()
     read_after_writes = list[bool]()
     completed_while_reading = list[bool]()
+    read_before_completed = list[bool]()
     read = lock.StageLock.read
 
     def _read(stage_lock: lock.StageLock, **kwargs: Any) -> LockData | None:
@@ -7877,15 +7809,17 @@ async def test_a_stages_output_summary_is_read_beside_its_completion_once_its_wr
         return data
 
     monkeypatch.setattr(lock.StageLock, "read", _read)
+    monkeypatch.setattr(engine_mod, "_OUTPUT_BUFFER_SIZE", 0)
+
+    async def _hold(event: OutputEvent) -> None:
+        if event["type"] == "stage_started" and event["stage"] == _HELPER_FIRST:
+            read_before_completed.append(await anyio.to_thread.run_sync(read_started.wait, 10))
 
     async with Engine(pipeline=pipeline) as engine:
         events = _HelperEvents(engine)
 
         async def _step() -> None:
             try:
-                assert await anyio.to_thread.run_sync(read_started.wait, 10), (
-                    "first's output-summary read started"
-                )
                 await events.wait_for(
                     lambda: events.entered(_HELPER_FIRST, StageExecutionState.COMPLETED)
                 )
@@ -7898,7 +7832,7 @@ async def test_a_stages_output_summary_is_read_beside_its_completion_once_its_wr
         results = dict[str, executor_core.ExecutionSummary]()
         with anyio.fail_after(30):
             async with anyio.create_task_group() as tg:
-                tg.start_soon(events.capture)
+                tg.start_soon(events.capture, _hold)
                 tg.start_soon(_step)
                 results = await _helper_orchestrate(engine, tmp_path, max_workers=1)
                 await events.close()
@@ -7910,6 +7844,7 @@ async def test_a_stages_output_summary_is_read_beside_its_completion_once_its_wr
     assert lock_data is not None
     assert read_after_writes == [True], "first's lock was read for its event before its writes"
     assert completed_while_reading == [False], "first's completion did not wait for its lock read"
+    assert read_before_completed == [True], "first's lock read started after its COMPLETED change"
     assert _helper_lifecycle(events, _HELPER_FIRST)[-2:] == [
         ("stage_state_changed", StageExecutionState.COMPLETED, StageExecutionState.RUNNING),
         ("stage_completed", StageStatus.RAN, "worker completed"),

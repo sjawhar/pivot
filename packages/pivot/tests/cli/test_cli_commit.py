@@ -21,7 +21,7 @@ from conftest import isolated_pivot_dir
 from pivot import api, cli, compose, discovery, executor, types
 from pivot.engine import agent_rpc
 from pivot.engine import engine as engine_mod
-from pivot.storage import artifact_lock, cache, lock, state, workspace
+from pivot.storage import artifact_lock, cache, disk, lock, state
 from pivot.storage import store as store_mod
 from tests import helpers
 
@@ -1307,7 +1307,7 @@ def _helper_inputs_key(
     under the stage's name, restorable from the run cache unless ``cached`` is false."""
     function = stage.rpartition("/")[2]
     raw = cache.hash_file_record(
-        root / "data" / "raw" / f"{function}.txt", view=workspace.DISK, published=None
+        root / "data" / "raw" / f"{function}.txt", view=disk.DISK, published=None
     )
     record = {
         "code_manifest": pipeline.ensure_fingerprint(stage),
@@ -1493,10 +1493,11 @@ def test_commit_decides_each_stage_of_a_chain_alone_from_the_workspace_bytes(
     a_text: str,
     edited_text: str,
 ) -> None:
-    """Commit judges each stage against the workspace without applying its producer's restore.
-    An edited cached output is restored, so commit leaves it while committing its consumer's
-    changed inputs. An edited non-cached terminal metric must be committed even when its code,
-    params, dependency hashes and output identities match the lock.
+    """Commit judges each stage against the workspace bytes without applying its producer's
+    restore. A cached output edited by hand is decided `restore`: commit neither commits its stage
+    nor restores the output, which keeps the edited bytes, and it commits the consumer whose input
+    those bytes changed. An edited terminal metric, which is not cached, is committed even when its
+    code, params, dependency hashes and output identities match the lock.
     """
     with isolated_pivot_dir(runner, tmp_path) as root:
         (root / "pipeline.py").write_text(pipeline_code)

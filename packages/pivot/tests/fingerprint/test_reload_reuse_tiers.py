@@ -17,7 +17,7 @@ from pivot import api, discovery, fingerprint, loaded_source, project, skip
 from pivot import code_files as pivot_code_files
 from pivot import types as pivot_types
 from pivot.executor import worker
-from pivot.storage import state, workspace
+from pivot.storage import disk, state
 from pivot.types import LockData, OutputMessage, StageResult, StageStatus
 
 if TYPE_CHECKING:
@@ -370,7 +370,7 @@ def test_no_fingerprint_loader_source_trust_precedes_every_reuse_tier(
     info["declared_code_files"] = tuple(
         str(code_file.spelled.absolute())
         for code_file in pivot_code_files.code_files(
-            stage, definition["code_deps"], tmp_path, definition["name"], workspace.DISK
+            stage, definition["code_deps"], tmp_path, definition["name"], disk.DISK
         )
     )
     definition["deps"] = info["deps"]

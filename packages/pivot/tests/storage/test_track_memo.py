@@ -24,7 +24,7 @@ import pytest
 from pivot import config, exceptions, project
 from pivot.config import io as config_io
 from pivot.executor import core as executor_core
-from pivot.storage import cache, mounts, state, track, workspace
+from pivot.storage import cache, disk, mounts, state, track
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -151,8 +151,8 @@ def _helper_relative_directories(root: pathlib.Path) -> set[str]:
 
 
 def _helper_discover(root: pathlib.Path) -> dict[str, track.PvtData]:
-    """The read-only walk on the disk itself (``workspace.DISK``), which reads the memo."""
-    return track.discover_pvt_files(root, view=workspace.DISK, published=None)
+    """The read-only walk on the disk itself (``disk.DISK``), which reads the memo."""
+    return track.discover_pvt_files(root, view=disk.DISK, published=None)
 
 
 def _helper_preflight(root: pathlib.Path) -> dict[str, track.PvtData]:
@@ -517,7 +517,7 @@ def test_preflight_with_no_tracked_file_creates_no_state_database(
         new_project,
         writes=True,
         links_refused={},
-        view=workspace.DISK,
+        view=disk.DISK,
         published=cache.Published(config.locate_cache_dir() / "files"),
     )
 
@@ -541,7 +541,7 @@ def test_preflight_with_no_tracked_file_and_a_read_only_database_succeeds(
             memo_project,
             writes=True,
             links_refused={},
-            view=workspace.DISK,
+            view=disk.DISK,
             published=cache.Published(config.locate_cache_dir() / "files"),
         )
     finally:
@@ -564,7 +564,7 @@ def test_preflight_with_no_tracked_file_records_into_an_existing_database(
         memo_project,
         writes=True,
         links_refused={},
-        view=workspace.DISK,
+        view=disk.DISK,
         published=cache.Published(config.locate_cache_dir() / "files"),
     )
     listed = mocker.spy(os, "scandir")
@@ -572,7 +572,7 @@ def test_preflight_with_no_tracked_file_records_into_an_existing_database(
         memo_project,
         writes=True,
         links_refused={},
-        view=workspace.DISK,
+        view=disk.DISK,
         published=cache.Published(config.locate_cache_dir() / "files"),
     )
     listings = listed.call_count

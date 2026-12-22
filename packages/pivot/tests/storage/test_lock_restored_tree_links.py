@@ -10,7 +10,7 @@ import pytest
 import xxhash
 
 from pivot import config, exceptions
-from pivot.storage import cache, listing, lock, removal, restore_record, workspace
+from pivot.storage import cache, disk, listing, lock, removal, restore_record, workspace
 from pivot.types import ArtifactIdentity, DirHash, DirManifestEntry, FileHash, LockData
 
 if TYPE_CHECKING:
@@ -137,9 +137,9 @@ def test_a_lock_the_ordering_reads_through_a_link_into_a_restored_tree_decodes_a
         path, foreseen_identity, view, cache.Published(tmp_path / "cache")
     ).committed()
     _helper_restore_on_disk(data_a, files)
-    run_identity = lock._lock_identity(path, workspace.DISK)
+    run_identity = lock._lock_identity(path, disk.DISK)
     assert run_identity is not None
-    run = lock._LockFile(path, run_identity, workspace.DISK, None).committed()
+    run = lock._LockFile(path, run_identity, disk.DISK, None).committed()
 
     assert run is not None
     assert foreseen == run
@@ -162,7 +162,7 @@ def test_an_instance_directory_linked_into_a_restored_tree_lists_its_restored_lo
 
     foreseen = lock.instance_files([stages_dir], {"grp/T"}, view)
     _helper_restore_on_disk(data_a, files)
-    run = lock.instance_files([stages_dir], {"grp/T"}, workspace.DISK)
+    run = lock.instance_files([stages_dir], {"grp/T"}, disk.DISK)
 
     assert foreseen == run == {"grp/T@x": [stages_dir / "grp" / "T@x.lock"]}
 
@@ -184,7 +184,7 @@ def test_a_stages_directory_linked_into_a_restored_tree_lists_its_restored_locks
 
     foreseen = lock.stage_lock_files(stages_dir, view)
     _helper_restore_on_disk(data_a, files)
-    run = lock.stage_lock_files(stages_dir, workspace.DISK)
+    run = lock.stage_lock_files(stages_dir, disk.DISK)
 
     assert foreseen == run == {"b": stages_dir / "b.lock"}
 
@@ -207,7 +207,7 @@ def test_a_stages_directory_linked_into_a_restored_tree_lists_its_orphaned_files
 
     foreseen = lock.find_orphaned_locks(stages_dir, {"b"}, view)
     _helper_restore_on_disk(data_a, files)
-    run = lock.find_orphaned_locks(stages_dir, {"b"}, workspace.DISK)
+    run = lock.find_orphaned_locks(stages_dir, {"b"}, disk.DISK)
 
     assert foreseen == run == ["old.incremental", "old=x.listing"]
 
@@ -240,7 +240,7 @@ def test_a_listing_linked_into_a_restored_tree_is_taken_when_it_matches(
 
     foreseen = listing.read_bytes_if_matching(committed, record, tmp_path / "cache", view=view)
     _helper_restore_on_disk(data_a, files)
-    run = listing.read_bytes_if_matching(committed, record, tmp_path / "cache", view=workspace.DISK)
+    run = listing.read_bytes_if_matching(committed, record, tmp_path / "cache", view=disk.DISK)
 
     assert foreseen == run == data
 
@@ -249,7 +249,7 @@ def _helper_refusal(
     committed: pathlib.Path,
     record: DirHash,
     cache_dir: pathlib.Path,
-    view: workspace.Disk | workspace.Foreseen,
+    view: disk.Disk | workspace.Foreseen,
 ) -> tuple[str, str]:
     """The class and message of the error a refusing read of the listing raises."""
     with pytest.raises(exceptions.CacheError) as raised:
@@ -284,7 +284,7 @@ def test_a_stale_listing_linked_into_a_restored_tree_is_refused_by_its_bytes(
 
     foreseen = _helper_refusal(committed, record, tmp_path / "cache", view)
     _helper_restore_on_disk(data_a, files)
-    run = _helper_refusal(committed, record, tmp_path / "cache", workspace.DISK)
+    run = _helper_refusal(committed, record, tmp_path / "cache", disk.DISK)
 
     assert foreseen == run
     assert run[0] == "CorruptListingError"

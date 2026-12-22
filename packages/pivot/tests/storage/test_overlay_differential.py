@@ -50,6 +50,7 @@ from pivot import config, exceptions, path_walk, restored_records, types, view_f
 from pivot import state_dir as state_dir_mod
 from pivot.storage import (
     cache,
+    disk,
     listing,
     lock,
     ownership,
@@ -403,8 +404,27 @@ def _features(case: _Case) -> set[str]:
     }
     if any(step.kind == "restore" and step.relpath in sources for step in case.steps):
         found.add("restore:beside-stale-bytecode")
-    if any(entry.relpath.startswith("ordering") for entry in case.layout):
-        found.update(("order:restore-then-remove-below", "order:remove-then-restore-below"))
+    found.update(_write_orders(case.steps))
+    return found
+
+
+def _write_orders(steps: tuple[_Step, ...]) -> set[str]:
+    """Each order of a write and a later one of the other kind inside its path, where no step
+    after them writes at, above or below the inner path, so the hash of the outer one still
+    shows both: a restore, then a removal below it; a removal, then a restore below it."""
+    found = set[str]()
+    for index, outer in enumerate(steps):
+        later = steps[index + 1 :]
+        for position, inner in enumerate(later):
+            if inner.kind == outer.kind or not _below(inner.relpath, outer.relpath):
+                continue
+            if any(_conflicts(step.relpath, (inner.relpath,)) for step in later[position + 1 :]):
+                continue
+            found.add(
+                "order:restore-then-remove-below"
+                if outer.kind == "restore"
+                else "order:remove-then-restore-below"
+            )
     return found
 
 
@@ -697,9 +717,7 @@ class _DiskReads:
         return state_dir_mod.effective_access(path, os.W_OK | os.X_OK)
 
     def hash(self, path: pathlib.Path) -> listing.HashedDirectory:
-        return cache.hash_directory(
-            path, view=workspace.DISK, cache_dir=self.cache_dir, published=None
-        )
+        return cache.hash_directory(path, view=disk.DISK, cache_dir=self.cache_dir, published=None)
 
 
 type _Answers = dict[tuple[str, str], object]
@@ -1020,8 +1038,10 @@ def _helper_foresee(case: _Case, scratch: _Scratch) -> _Prediction:
 
 def _helper_run(case: _Case, scratch: _Scratch, taken: list[bool]) -> _Answers:
     """The run's writes of the steps the prediction took, and what it meets at each: a restore
-    makes its checks on the disk before it writes, as a stage's restore does
-    (``store.WorkspaceStore.restore_from_cache``)."""
+    makes the checks a stage's restore makes on the disk before its call
+    (``cache.restore_preflight_problem``), then the call (``cache.restore_from_cache``), with
+    the swap check of the ownership check, which is compared on its own, finding nothing
+    (``_helper_checks_nothing``)."""
     found: _Answers = {}
     for index, step in enumerate(case.steps):
         if not taken[index]:
@@ -1110,19 +1130,19 @@ def _is_directory(status: object) -> bool:
 def _disk_answers(paths: list[pathlib.Path], scratch: _Scratch) -> _Answers:
     """The disk's answer of each check of ``paths`` after the run's writes."""
     base = scratch.base
-    disk = _helper_reads(_DiskReads(scratch.cache_dir), paths, base)
+    on_disk = _helper_reads(_DiskReads(scratch.cache_dir), paths, base)
     found: _Answers = {}
     for source in ("view", "parent", "child"):
         found.update(
-            ((f"{source}.{check}", shown), value) for (check, shown), value in disk.items()
+            ((f"{source}.{check}", shown), value) for (check, shown), value in on_disk.items()
         )
     published = cache.Published(scratch.cache_dir)
-    found.update(_lock_listing(scratch.state_dir / "stages", workspace.DISK, base))
+    found.update(_lock_listing(scratch.state_dir / "stages", disk.DISK, base))
     for path in paths:
         shown = _shown(path, base)
-        if not _is_directory(disk["lstat", shown]):
+        if not _is_directory(on_disk["lstat", shown]):
             continue
-        found["ownership", shown] = _overlaps(scratch.root, path, published, workspace.DISK, base)
+        found["ownership", shown] = _overlaps(scratch.root, path, published, disk.DISK, base)
         found["removal", shown] = _removed(path, scratch)
     return found
 
@@ -1442,21 +1462,27 @@ _ERROR_KINDS = ("stat", "lstat", "scandir", "open", "entry-type")
 _ERROR_FIXED = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
 
 
-def _error_case(seed: int) -> tuple[str, int, str]:
-    """A failed call kind with seeded errno and entry; consecutive seeds cover every kind."""
+def _error_case(seed: int) -> tuple[str, int, str, str]:
+    """A failed call kind with a seeded errno, in the user's project the case of ``seed`` lays
+    out (``_case``): the relpath of a directory of that layout, and of the entry whose read
+    fails, one in that directory, or the directory itself for its listing. Consecutive seeds
+    cover every kind."""
     rng = random.Random(seed)
-    return (
-        _ERROR_KINDS[seed % len(_ERROR_KINDS)],
-        rng.choice((errno.EACCES, errno.EIO)),
-        f"f{rng.randrange(3)}",
-    )
+    kind = _ERROR_KINDS[seed % len(_ERROR_KINDS)]
+    number = rng.choice((errno.EACCES, errno.EIO))
+    layout = _case(seed).layout
+    directories = {"", *(entry.relpath for entry in layout if entry.kind == "dir")}
+    held = [entry.relpath for entry in layout if entry.relpath.rpartition("/")[0] in directories]
+    failing = rng.choice(held)
+    directory = failing.rpartition("/")[0]
+    return kind, number, directory, directory if kind == "scandir" else failing
 
 
 def _error_answer(read: Callable[[], object]) -> object:
     try:
         return read()
     except OSError as error:
-        return type(error).__name__, error.errno
+        return type(error).__name__, error.errno, error.filename
 
 
 def _opened_bytes(open_file: Callable[[pathlib.Path], int], path: pathlib.Path) -> bytes:
@@ -1506,17 +1532,21 @@ class _UntypedEntry:
 
 
 @pytest.mark.parametrize("seed", helpers.seeded_cases(_FULL, _ERROR_FIXED))
-def test_disk_views_keep_the_raw_reads_error_or_lenient_answer(
+def test_views_keep_the_raw_reads_error_or_lenient_answer(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, seed: int
 ) -> None:
-    """One chosen entry fails stat, lstat, scandir, open or a listing's type read. Both disk
-    views raise the raw read's class and errno; lenient type checks retain its False answer."""
-    kind, number, name = _error_case(seed)
-    directory = tmp_path / "entries"
-    directory.mkdir()
-    for index in range(3):
-        (directory / f"f{index}").write_bytes(b"content")
-    target = directory if kind == "scandir" else directory / name
+    """In the user's project a case lays out, one entry fails stat, lstat, open or its type read
+    in a listing, or one directory fails its listing. The disk's view, and a prediction's whose
+    record holds a write in that directory, so that it reads the directory through its record,
+    raise the raw read's class and errno, naming the path the raw read names; lenient type
+    checks retain its False answer."""
+    kind, number, listed, failing = _error_case(seed)
+    scratch = _helper_build(tmp_path / "scratch", _case(seed))
+    directory = scratch.root / listed
+    target = scratch.root / failing
+    foreseen = workspace.Foreseen.empty()
+    foreseen.remove([directory / "absent-entry"])
+    assert foreseen.within(directory) is foreseen
     real_stat, real_lstat, real_open, real_scandir = os.stat, os.lstat, os.open, os.scandir
 
     def failing_stat(
@@ -1526,8 +1556,8 @@ def test_disk_views_keep_the_raw_reads_error_or_lenient_answer(
         follow_symlinks: bool = True,
     ) -> os.stat_result:
         # Python 3.13's `Path.lstat` is `os.stat(..., follow_symlinks=False)`, not `os.lstat`.
-        failing = kind == "stat" or not follow_symlinks
-        if failing and not isinstance(path, int) and os.fspath(path) == os.fspath(target):
+        faulted = kind == "stat" or not follow_symlinks
+        if faulted and not isinstance(path, int) and os.fspath(path) == os.fspath(target):
             raise OSError(number, os.strerror(number), os.fspath(path))
         return real_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
 
@@ -1545,8 +1575,8 @@ def test_disk_views_keep_the_raw_reads_error_or_lenient_answer(
 
     @contextlib.contextmanager
     def faulted_listing(path: int | str | os.PathLike[str]) -> Iterator[Iterator[os.DirEntry[str]]]:
-        if kind == "scandir" and path == directory:
-            raise OSError(number, os.strerror(number), os.fspath(directory))
+        if kind == "scandir" and not isinstance(path, int) and os.fspath(path) == str(directory):
+            raise OSError(number, os.strerror(number), os.fspath(path))
         with real_scandir(path) as entries:
             if kind == "entry-type":
                 untyped = (cast("object", _UntypedEntry(entry)) for entry in entries)
@@ -1554,38 +1584,43 @@ def test_disk_views_keep_the_raw_reads_error_or_lenient_answer(
             else:
                 yield iter(entries)
 
-    if kind in ("stat", "lstat"):
-        monkeypatch.setattr(os, "stat", failing_stat)
-    if kind in ("lstat", "entry-type"):
-        monkeypatch.setattr(os, "lstat", failing_lstat)
-    if kind == "open":
-        monkeypatch.setattr(os, "open", failing_open)
-    if kind in ("scandir", "entry-type"):
-        monkeypatch.setattr(os, "scandir", faulted_listing)
+    with monkeypatch.context() as faults:
+        if kind in ("stat", "lstat"):
+            faults.setattr(os, "stat", failing_stat)
+        if kind in ("lstat", "entry-type"):
+            faults.setattr(os, "lstat", failing_lstat)
+        if kind == "open":
+            faults.setattr(os, "open", failing_open)
+        if kind in ("scandir", "entry-type"):
+            faults.setattr(os, "scandir", faulted_listing)
 
-    for view in (workspace.DISK, workspace.Foreseen.empty()):
-        if kind == "stat":
-            raw = _error_answer(lambda: target.stat())
-            actual = _error_answer(lambda view=view: view.stat(target))
-            assert state_dir_mod.is_file_lenient(view, target) == os.path.isfile(target)
-            assert state_dir_mod.is_dir_lenient(view, target) == os.path.isdir(target)
-            assert _error_answer(
-                lambda view=view: state_dir_mod.is_file_strict(view, target)
-            ) == _error_answer(target.is_file)
-            assert _error_answer(
-                lambda view=view: state_dir_mod.is_dir_strict(view, target)
-            ) == _error_answer(target.is_dir)
-        elif kind == "lstat":
-            raw = _error_answer(lambda: target.lstat())
-            actual = _error_answer(lambda view=view: view.lstat(target))
-        elif kind == "open":
-            raw = _error_answer(lambda: _opened_bytes(regular_file.open_regular_file, target))
-            actual = _error_answer(lambda view=view: _opened_bytes(view.open_regular, target))
-        else:
-            raw = _error_answer(lambda: _raw_members(directory))
-            actual = _error_answer(lambda view=view: _view_members(view, directory))
-        assert raw == (type(OSError(number, "")).__name__, number), (seed, kind, raw)
-        assert actual == raw, (seed, kind, name, actual, raw)
+        for view in (disk.DISK, foreseen):
+            if kind == "stat":
+                raw = _error_answer(lambda: target.stat())
+                actual = _error_answer(lambda view=view: view.stat(target))
+                assert state_dir_mod.is_file_lenient(view, target) == os.path.isfile(target)
+                assert state_dir_mod.is_dir_lenient(view, target) == os.path.isdir(target)
+                assert _error_answer(
+                    lambda view=view: state_dir_mod.is_file_strict(view, target)
+                ) == _error_answer(target.is_file)
+                assert _error_answer(
+                    lambda view=view: state_dir_mod.is_dir_strict(view, target)
+                ) == _error_answer(target.is_dir)
+            elif kind == "lstat":
+                raw = _error_answer(lambda: target.lstat())
+                actual = _error_answer(lambda view=view: view.lstat(target))
+            elif kind == "open":
+                raw = _error_answer(lambda: _opened_bytes(regular_file.open_regular_file, target))
+                actual = _error_answer(lambda view=view: _opened_bytes(view.open_regular, target))
+            else:
+                raw = _error_answer(lambda: _raw_members(directory))
+                actual = _error_answer(lambda view=view: _view_members(view, directory))
+            assert raw == (type(OSError(number, "")).__name__, number, os.fspath(target)), (
+                seed,
+                kind,
+                raw,
+            )
+            assert actual == raw, (seed, kind, failing, actual, raw)
 
 
 def test_error_seeds_cover_each_failed_call_kind() -> None:

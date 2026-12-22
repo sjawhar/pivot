@@ -19,7 +19,7 @@ import pytest
 
 from pivot import loaders, types
 from pivot.executor import worker
-from pivot.storage import listing, stage_files, store, workspace
+from pivot.storage import disk, listing, stage_files, store
 from pivot.types import OutputMessage
 
 if TYPE_CHECKING:
@@ -152,7 +152,7 @@ def test_hash_dependencies_directory_preserves_its_listing(tmp_path: pathlib.Pat
         {"data": ref},
         store.WorkspaceStore(tmp_path, "p", {}),
         hashed_dirs=hashed_dirs,
-        view=workspace.DISK,
+        view=disk.DISK,
         published=None,
     )
 

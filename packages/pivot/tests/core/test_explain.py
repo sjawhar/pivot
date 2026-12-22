@@ -31,9 +31,8 @@ from pivot import (
 )
 from pivot.engine import start
 from pivot.executor import settle
-from pivot.storage import cache, listing, lock, stage_files, state, track
+from pivot.storage import cache, disk, listing, lock, stage_files, state, track
 from pivot.storage import store as store_mod
-from pivot.storage import workspace as workspace_mod
 from pivot.types import (
     ArtifactIdentity,
     ArtifactRef,
@@ -518,7 +517,7 @@ def _settled_with_outputs(
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("value: 1\n")
         output_hashes[ref.identity] = stage_files.hash_output(
-            path, published=_NO_DOWNLOADS, view=workspace_mod.DISK
+            path, published=_NO_DOWNLOADS, view=disk.DISK
         )[0]
     manifest = {"self:summarize": "abc123"}
     lock_data = LockData(
@@ -968,7 +967,7 @@ def _discover_corpus(root: pathlib.Path) -> _TrackedCorpus:
     (``engine.start.decision_plan``). These tests register no stage, so no ``*.pvt`` there is a
     stage's own member."""
     tracked_files = track.discover_pvt_files(
-        project.get_project_root(), view=workspace_mod.DISK, published=None
+        project.get_project_root(), view=disk.DISK, published=None
     )
     tracked_trie = status._tracked_trie(tracked_files)
     return _TrackedCorpus(
@@ -999,9 +998,7 @@ def _track_corpus(
 def _tracked_bundle(
     files: dict[str, track.PvtData], trie: pygtrie.Trie[str]
 ) -> explain.TrackedFiles:
-    return explain.TrackedFiles(
-        allow_missing=False, files=files, trie=trie, start=workspace_mod.DISK
-    )
+    return explain.TrackedFiles(allow_missing=False, files=files, trie=trie, start=disk.DISK)
 
 
 def test_find_tracked_hash_exact_match() -> None:
@@ -1363,7 +1360,7 @@ def test_workspace_observer_waits_for_a_producer_without_reading_its_missing_out
         lock_known={dep.identity: known},
         tracked=explain.UNTRACKED,
         published=cache.Published(tmp_path / ".pivot" / "cache"),
-        view=workspace_mod.DISK,
+        view=disk.DISK,
     )
 
     decision = skip.decide(stage, None, observer, force=False, waits_on=["test/producer"])
@@ -1403,7 +1400,7 @@ def test_workspace_observer_still_refuses_a_missing_external_input_while_waiting
         lock_known={produced.identity: None},
         tracked=explain.UNTRACKED,
         published=cache.Published(tmp_path / ".pivot" / "cache"),
-        view=workspace_mod.DISK,
+        view=disk.DISK,
     )
 
     decision = skip.decide(stage, None, observer, force=False, waits_on=["test/producer"])
@@ -1424,7 +1421,7 @@ def test_workspace_observer_local_row_keeps_the_restored_lock_and_file_hash_entr
     path = workspace.resolve_display_path(output)
     path.parent.mkdir(parents=True)
     path.write_text("value: 1\n")
-    record = stage_files.hash_output(path, published=_NO_DOWNLOADS, view=workspace_mod.DISK)[0]
+    record = stage_files.hash_output(path, published=_NO_DOWNLOADS, view=disk.DISK)[0]
     stage = skip.DecisionStage(
         name="test/s",
         fingerprint={"self:s": "abc123"},
@@ -1463,7 +1460,7 @@ def test_workspace_observer_local_row_keeps_the_restored_lock_and_file_hash_entr
             file_hash_entries=entries,
             tracked=explain.UNTRACKED,
             published=cache.Published(workspace.cache_dir),
-            view=workspace_mod.DISK,
+            view=disk.DISK,
         )
 
         decision = skip.decide(stage, None, observer, force=False)

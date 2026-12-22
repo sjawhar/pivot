@@ -1146,7 +1146,7 @@ def _loader_startup(monkeypatch: pytest.MonkeyPatch, directory: pathlib.Path, lo
     is never taken."""
     library = directory / "library"
     library.mkdir()
-    (library / "gen_ext.py").write_text("import srcmod\n_ = srcmod.VALUE\n")
+    (library / "gen_ext.py").write_text("import srcmod\n")
     held = os.environ.get("PYTHONPATH")
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join([held, "src"]) if held else "src")
     startup = directory / "startup"
@@ -1175,7 +1175,8 @@ def test_each_prediction_refuses_through_a_loader_of_src_as_its_run_does(
     file, ends the probe and refuses every suspect, naming the module and loader. A custom
     `get_code` that reads the module's own file through `get_data`, a `source_to_code` override,
     and `LazyLoader` around Python's source loader run the restored bytes and refuse colorsys.py
-    alone. Reading `srcmod.VALUE` also executes a lazy module before the probe ends."""
+    alone; a module `LazyLoader` defers, imported by a plain import alone, runs before the
+    probe's imports end."""
     loader, bypassed = _LOADER_CASES[name]
     _loader_startup(monkeypatch, tmp_path, loader)
     case = _Case(
@@ -1312,10 +1313,13 @@ def test_a_working_directory_the_run_deletes_refuses_no_prediction(
     monkeypatch.setenv("PYTHONHASHSEED", "0")
     view = workspace.Foreseen.empty()
     view.remove([sub])
+    at_pool_start = status.no_walk()._replace(
+        stores=lock.ForeseenStores(cache.Published(None), view)
+    )
 
     assert (
         cli_helpers.refuse_as_the_pool_start(
-            compose.Pipeline("p"), status.no_walk()._replace(pool_start=view)
+            compose.Pipeline("p"), status.no_walk()._replace(pool_start_state=at_pool_start)
         )
         is None
     )
@@ -1355,7 +1359,9 @@ def test_an_extension_preparation_error_is_not_a_successful_prediction(
     mocker.patch.object(tempfile, "TemporaryDirectory", autospec=True, side_effect=error)
     if hasattr(os, "memfd_create"):
         mocker.patch.object(os, "memfd_create", autospec=True, side_effect=error)
-    walked = status.no_walk()._replace(pool_start=view, stores=lock.ForeseenStores(published, view))
+    walked = status.no_walk()._replace(
+        pool_start_state=status.no_walk()._replace(stores=lock.ForeseenStores(published, view))
+    )
 
     with pytest.raises(OSError) as caught:
         cli_helpers.refuse_as_the_pool_start(compose.Pipeline("p"), walked)

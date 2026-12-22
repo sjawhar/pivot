@@ -35,7 +35,7 @@ import xxhash
 
 from pivot import display, exceptions, read_warnings
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, workspace
+from pivot.storage import cache, disk, workspace
 from pivot.types import ArtifactIdentity, DirHash, DirManifestEntry
 
 if TYPE_CHECKING:
@@ -538,14 +538,12 @@ def _read_cached(
     if cached is None:
         return None
     try:
-        data = workspace.read_bytes(workspace.DISK, cached, None)
+        data = workspace.read_bytes(disk.DISK, cached, None)
     except FileNotFoundError:
         # Removed since it was found
         return None
     except OSError as e:
-        raise exceptions.ListingUnavailableError(
-            _unreadable_reason(cached, e, workspace.DISK)
-        ) from e
+        raise exceptions.ListingUnavailableError(_unreadable_reason(cached, e, disk.DISK)) from e
     return _check_cached(data, record, cached, recorded_by=recorded_by)
 
 
@@ -675,7 +673,7 @@ def _read_located(
     published: cache.Published | None,
 ) -> tuple[CheckedBytes, pathlib.Path | str]:
     """``_resolve`` for the listing file at ``committed`` in the workspace, read through ``view``
-    (the run's, ``workspace.DISK``, or a prediction's walk's) with ``published``
+    (the run's, ``disk.DISK``, or a prediction's walk's) with ``published``
     (``workspace.read_bytes``: one a restore of the run's earlier writes leaves reads as its
     cache object once the run's downloads ran). An entry there that cannot give its bytes (a
     directory or a symlink to one, a file this user cannot read, a symlink loop) is treated as a
@@ -817,7 +815,7 @@ def read(
     published: cache.Published | None,
 ) -> DirListing:
     """The listing ``record`` names, by the workspace file at ``committed`` read through ``view``
-    (``_read_located``: the run's, ``workspace.DISK``, or a prediction's walk's, where what the
+    (``_read_located``: the run's, ``disk.DISK``, or a prediction's walk's, where what the
     run's writes before the read remove is absent) or the cache as the run's downloads leave it
     (``published``, ``_resolve``; None answers as an empty one, the run's), parsed. Each refusal
     of its hash, count or size names ``recorded_by``, who records the directory:
@@ -891,7 +889,7 @@ def write(path: pathlib.Path, data: bytes) -> None:
             path.rmdir()
         except OSError as removal:
             raise exceptions.CorruptListingError(
-                _unreadable_reason(path, e, workspace.DISK, removal=removal)
+                _unreadable_reason(path, e, disk.DISK, removal=removal)
             ) from removal
     except OSError:
         pass
@@ -954,7 +952,7 @@ def _holds(existing_path: pathlib.Path, directory_hash: str, data: bytes) -> boo
     ``CachedListingHashError``, and one of other bytes at the same hash ``ListingCollisionError``,
     each naming the object."""
     try:
-        existing = workspace.read_bytes(workspace.DISK, existing_path, None)
+        existing = workspace.read_bytes(disk.DISK, existing_path, None)
     except FileNotFoundError:
         return False
     if existing == data:

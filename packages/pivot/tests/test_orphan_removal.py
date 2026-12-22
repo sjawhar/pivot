@@ -16,7 +16,7 @@ from conftest import isolated_pivot_dir
 from pivot import cli, config, discovery, exceptions, orphans, status, types
 from pivot import state_dir as state_dir_mod
 from pivot.executor import settle
-from pivot.storage import artifact_lock, cache, lock, ownership, state, workspace
+from pivot.storage import artifact_lock, cache, disk, lock, ownership, state, workspace
 from pivot.storage import store as store_mod
 from tests.cli import map_removal_project
 
@@ -312,7 +312,7 @@ def test_an_orphans_later_output_remakes_the_restore_lock_directory_an_earlier_o
         recorder=None,
         cache_dir=None,
         published=published,
-        view=workspace.DISK,
+        view=disk.DISK,
     )
     plan = orphans.OrphanRemoval([first, second], claims, [], [], state_dir)
     store = store_mod.WorkspaceStore(tmp_path, "pipe", {})
@@ -818,14 +818,14 @@ def test_unlinks_before_a_refused_one_leave_the_lock_file_report_as_the_run_leav
         store, foresight=settle.Foresight(cache.Published(None), restores)
     )
 
-    before = lock.find_orphaned_locks(stages, set[str](), workspace.DISK)
+    before = lock.find_orphaned_locks(stages, set[str](), disk.DISK)
     with pytest.raises(PermissionError) as foreseen:
         writes.remove_files(files)
     reported = lock.find_orphaned_locks(stages, set[str](), restores.workspace)
     seen = [restores.workspace.lexists(path) for path in files]
     with pytest.raises(PermissionError) as ran:
         orphans.RemovalWrites(store, foresight=None).remove_files(files)
-    after = lock.find_orphaned_locks(stages, set[str](), workspace.DISK)
+    after = lock.find_orphaned_locks(stages, set[str](), disk.DISK)
 
     assert before == ["p/cut@x", "p/cut@x.incremental", "p/cut@x=.listing"]
     assert reported == after == []
@@ -862,7 +862,7 @@ def test_a_refused_output_removal_leaves_the_backup_it_removed_first_gone_in_the
         recorder=None,
         cache_dir=cache_dir,
         published=cache.Published(cache_dir),
-        view=workspace.DISK,
+        view=disk.DISK,
     )
     removal = orphans.OrphanRemoval([output], claims, [], [], state_dir)
     restores = cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir)

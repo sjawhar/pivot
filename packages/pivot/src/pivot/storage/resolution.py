@@ -41,18 +41,6 @@ class Resolution(NamedTuple):
     writes, a directory it makes on the way or a symlink it makes."""
 
 
-def walked_entries(path: pathlib.Path) -> tuple[pathlib.Path, ...]:
-    """Each entry the disk's resolution of ``path`` looks up and finds standing, once each, in
-    the order the walk first meets it (``resolution``, which resolves ``path`` as
-    ``os.path.realpath`` does): each directory and each symlink on the way, ``path``'s own entry
-    included, each named where it stands (its directory resolved, then its name). The kernel's
-    resolution of ``path`` that reaches its end passes each of them where it stands, also a
-    directory the walk leaves again by ``..``."""
-    walked = list[pathlib.Path]()
-    resolution(path, None, whole=True, walked=walked)
-    return tuple(dict.fromkeys(walked))
-
-
 def restored_resolution(
     path: pathlib.Path,
     entries: pygtrie.Trie[Write],
@@ -117,7 +105,12 @@ def resolution(
     walked: list[pathlib.Path] | None = None,
     restores: restore_record.Restores | None = None,
 ) -> Resolution:
-    """The shared realpath walk, with the view's component and permission projections."""
+    """The shared realpath walk, with the view's component and permission projections. With
+    ``walked``, each entry the walk looks up and finds standing is appended, in the order the walk
+    meets it: each directory and each symlink on the way, ``path``'s own entry included, each
+    named where it stands (its directory resolved, then its name). The kernel's resolution of
+    ``path`` that reaches its end passes each of them, also a directory the walk leaves again by
+    ``..``."""
 
     def entry(candidate: str) -> tuple[int | None, bool, bool]:
         if entries is None and restores is None:

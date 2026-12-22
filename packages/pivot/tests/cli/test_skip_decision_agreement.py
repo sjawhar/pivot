@@ -46,7 +46,7 @@ import pivot
 from pivot import api, compose, discovery, parameters, run_history, skip, stage_def, types
 from pivot.engine import agent_rpc, engine, sinks, sources
 from pivot.remote import keys
-from pivot.storage import cache, listing, lock, state, workspace
+from pivot.storage import cache, disk, listing, lock, state
 from tests import buckets, editable_finders, helpers
 from tests.cli import keep_going_agreement
 from tests.cli import test_cli_params as params_tests
@@ -3106,7 +3106,7 @@ def _helper_plan_restore_fails(root: pathlib.Path) -> None:
     assert types.is_dir_hash(record)
     (entry,) = [
         entry
-        for entry in listing.read(None, record, files, view=workspace.DISK, published=None)["files"]
+        for entry in listing.read(None, record, files, view=disk.DISK, published=None)["files"]
         if entry["relpath"] == "x.txt"
     ]
     cache.get_cache_path(files, entry["hash"]).chmod(0)

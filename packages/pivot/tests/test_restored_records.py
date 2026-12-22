@@ -31,7 +31,7 @@ from pivot import (
     view_finder,
 )
 from pivot import types as pivot_types
-from pivot.storage import cache, lock, restore_record, workspace
+from pivot.storage import cache, lock, removal, restore_record, workspace
 
 
 def _helper_objects(root: pathlib.Path, objects: dict[str, bytes]) -> view_finder.ObjectBytes:
@@ -345,3 +345,164 @@ def test_a_restore_beside_bytecode_it_cannot_remove_is_refused_alike_in_the_run_
     assert (foreseen.errno, foreseen.filename) == (errno.EACCES, str(stale.cached))
     assert (raised.value.errno, raised.value.filename) == (errno.EACCES, str(stale.cached))
     assert predicted == stale.source.read_bytes() == _NEW
+
+
+def _helper_object(root: pathlib.Path) -> None:
+    """The cache under `root` holding `_NEW` as the object `_RESTORED` names."""
+    target = cache.get_cache_path(root / "cache", _RESTORED["hash"])
+    target.parent.mkdir(parents=True)
+    target.write_bytes(_NEW)
+
+
+def _helper_foresee(
+    root: pathlib.Path,
+    source: pathlib.Path,
+    view: workspace.Foreseen,
+    mode: config.CheckoutMode,
+) -> object:
+    """A prediction's `cache.restore_problem` of `_RESTORED` at `source`, recorded in `view`."""
+    return cache.restore_problem(
+        source,
+        _RESTORED,
+        root / "cache",
+        cache.ForeseenRestores({}, view, root / ".pivot"),
+        published=cache.Published(root / "cache"),
+        checkout_modes=[mode],
+    )
+
+
+@pytest.mark.parametrize(
+    "length", [236, 240, 252], ids=["opt2-name-fits", "opt2-name-too-long", "every-name-too-long"]
+)
+def test_a_long_module_source_restores_beside_bytecode_in_the_run_and_a_prediction(
+    tmp_path: pathlib.Path, length: int
+) -> None:
+    """A module source whose name is `length` bytes, restored beside an existing `__pycache__`.
+    From 237 bytes its `.opt-1` and `.opt-2` bytecode names pass NAME_MAX, and from 243 every
+    bytecode name does, so the kernel refuses their lookup (`ENAMETOOLONG`): no import can load
+    bytecode there, so the restore and its prediction pass over those names and write the source."""
+    root = tmp_path.resolve()
+    search = root / "search"
+    (search / "__pycache__").mkdir(parents=True)
+    source = search / ("m" * (length - 3) + ".py")
+    _helper_object(root)
+
+    foreseen = _helper_foresee(root, source, workspace.Foreseen.empty(), config.CheckoutMode.COPY)
+    ran = cache.restore_from_cache(
+        source, _RESTORED, root / "cache", checkout_mode=config.CheckoutMode.COPY
+    )
+
+    assert isinstance(foreseen, restore_record.Restored), foreseen
+    assert (ran, source.read_bytes()) == (True, _NEW)
+
+
+def test_a_restore_keeps_a_directory_standing_at_its_bytecode_path_in_the_run_and_a_prediction(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A directory holding `kept.txt` stands where an import caches `vr_dir.py`'s bytecode. It
+    is no bytecode an import loads, so the restore of the source leaves it and what it holds, and
+    so does a prediction of that restore."""
+    root = tmp_path.resolve()
+    search = root / "search"
+    search.mkdir()
+    source = search / "vr_dir.py"
+    cached = pathlib.Path(importlib.util.cache_from_source(str(source)))
+    cached.mkdir(parents=True)
+    (cached / "kept.txt").write_text("kept")
+    _helper_object(root)
+    view = workspace.Foreseen.empty()
+
+    foreseen = _helper_foresee(root, source, view, config.CheckoutMode.COPY)
+    predicted = view.lexists(cached / "kept.txt")
+    ran = cache.restore_from_cache(
+        source, _RESTORED, root / "cache", checkout_mode=config.CheckoutMode.COPY
+    )
+
+    assert isinstance(foreseen, restore_record.Restored), foreseen
+    assert (ran, predicted, (cached / "kept.txt").read_text()) == (True, True, "kept")
+
+
+@pytest.mark.parametrize(
+    "mode", [config.CheckoutMode.COPY, config.CheckoutMode.HARDLINK, config.CheckoutMode.SYMLINK]
+)
+def test_a_prediction_reads_the_bytecode_a_restore_removes_as_the_run_leaves_it(
+    tmp_path: pathlib.Path, mode: config.CheckoutMode
+) -> None:
+    """The restore of `vr_pyc.py` removes its bytecode at each optimization level and leaves the
+    bytecode of `vr_other.py` beside it. A prediction of that restore leaves its view reading
+    each of them as the run leaves it."""
+    root = tmp_path.resolve()
+    stale = _helper_stale(root, restored=False)
+    compiled = [
+        pathlib.Path(importlib.util.cache_from_source(str(stale.source), optimization=level))
+        for level in ("", 1, 2)
+    ]
+    for path in compiled[1:]:
+        path.write_bytes(stale.cached.read_bytes())
+    other = pathlib.Path(importlib.util.cache_from_source(str(stale.search / "vr_other.py")))
+    other.write_bytes(b"other")
+    view = stale.stores.view
+
+    foreseen = cache.restore_problem(
+        stale.source,
+        _RESTORED,
+        root / "cache",
+        cache.ForeseenRestores({}, view, root / ".pivot"),
+        published=stale.stores.published,
+        checkout_modes=[mode],
+    )
+    predicted = [view.lexists(path) for path in (*compiled, other)]
+    assert cache.restore_from_cache(stale.source, _RESTORED, root / "cache", checkout_mode=mode)
+
+    assert isinstance(foreseen, restore_record.Restored), foreseen
+    assert predicted == [os.path.lexists(path) for path in (*compiled, other)]
+    assert predicted == [False, False, False, True]
+
+
+@pytest.mark.parametrize("mode", [config.CheckoutMode.COPY, config.CheckoutMode.SYMLINK])
+def test_a_directory_restore_removes_its_members_bytecode_under_a_bytecode_prefix(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mode: config.CheckoutMode
+) -> None:
+    """With a bytecode prefix (`sys.pycache_prefix`), an import caches the bytecode of the
+    directory output's member `pkg/mod.py` outside the directory, where the directory's restore
+    would leave it. The restore removes it at each optimization level and leaves the bytecode of
+    `pkg/gone.py`, which the listing does not hold; a prediction of that restore leaves its view
+    reading each as the run leaves it."""
+    root = tmp_path.resolve()
+    monkeypatch.setattr(sys, "pycache_prefix", str(root / "prefix"))
+    out = root / "out"
+    (out / "pkg").mkdir(parents=True)
+    (out / "pkg" / "mod.py").write_bytes(_NEW)
+    files = root / "cache" / "files"
+    stored = cache.save_to_cache(out, files, checkout_mode=config.CheckoutMode.COPY)
+    assert "nfiles" in stored
+    members = cache.cached_listing(files, stored, published=None)
+    assert members is not None
+    removal.clear_path(out)
+    compiled = [
+        pathlib.Path(
+            importlib.util.cache_from_source(str(out / "pkg" / "mod.py"), optimization=level)
+        )
+        for level in ("", 1, 2)
+    ]
+    gone = pathlib.Path(importlib.util.cache_from_source(str(out / "pkg" / "gone.py")))
+    for path in (*compiled, gone):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"stale")
+    view = workspace.Foreseen.empty()
+
+    foreseen = cache.restore_problem(
+        out,
+        stored,
+        files,
+        cache.ForeseenRestores({}, view, root / ".pivot"),
+        published=cache.Published(files),
+        members=members,
+        checkout_modes=[mode],
+    )
+    predicted = [view.lexists(path) for path in (*compiled, gone)]
+    assert cache.restore_from_cache(out, stored, files, checkout_mode=mode)
+
+    assert isinstance(foreseen, restore_record.Restored), foreseen
+    assert predicted == [os.path.lexists(path) for path in (*compiled, gone)]
+    assert predicted == [False, False, False, True]

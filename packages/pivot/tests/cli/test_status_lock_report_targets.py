@@ -21,11 +21,12 @@ import shutil
 from typing import TYPE_CHECKING
 
 import pytest
+import yaml
 
 from conftest import isolated_pivot_dir
-from pivot import cli, discovery, orphans
+from pivot import cli, discovery, orphans, types
 from pivot.engine import worker_pool
-from pivot.storage import lock
+from pivot.storage import listing, lock
 from tests import helpers
 from tests import test_orphan_removal as orphan_removal
 from tests.cli import map_removal_project
@@ -248,11 +249,38 @@ with Pipeline("p") as pipeline:
 )
 
 
-def _helper_part_project(root: pathlib.Path, home: pathlib.Path, row: tuple[str, ...]) -> None:
-    """``_PART_BESIDE_OTHER`` with p/plan committed over ``row``, which leaves the local run-cache
-    row of that input, then p/plan, p/part and p/other committed over y and z; p/part@z's lock
-    is then a copy of p/part@y's, which names p/part@y's output, so a run refuses to remove it."""
-    (root / "pipeline.py").write_text(_PART_BESIDE_OTHER)
+# ``_PART_BESIDE_OTHER`` with p/other registered between p/plan and p/part, so the run settles
+# p/other after p/plan and before it reaches p/part
+_OTHER_BEFORE_PART = (
+    _PLAN
+    + """
+
+@stage
+def part(entry: dict[str, int]) -> dict[str, int]:
+    return {"part": entry["value"]}
+
+
+@stage
+def other(text: str) -> str:
+    return text
+
+
+with Pipeline("p") as pipeline:
+    planned = plan(pipeline.input("plan.yaml", t=dict[str, int]))
+    other(pipeline.input("other.txt", t=str))
+    part(pipeline.map(planned))
+"""
+)
+
+
+def _helper_part_project(
+    root: pathlib.Path, home: pathlib.Path, row: tuple[str, ...], pipeline: str
+) -> None:
+    """``pipeline``, ``_PART_BESIDE_OTHER`` or ``_OTHER_BEFORE_PART``, with p/plan committed over
+    ``row``, which leaves the local run-cache row of that input, then p/plan, p/part and p/other
+    committed over y and z; p/part@z's lock is then a copy of p/part@y's, which names p/part@y's
+    output, so a run refuses to remove it."""
+    (root / "pipeline.py").write_text(pipeline)
     (root / "data" / "raw").mkdir(parents=True)
     (root / "data" / "raw" / "other.txt").write_text("other\n")
     (root / "data" / "p").mkdir(parents=True)
@@ -289,12 +317,18 @@ def _helper_no_producer_lock(root: pathlib.Path) -> None:
 
 def _helper_row_y(root: pathlib.Path, home: pathlib.Path) -> None:
     """``_helper_part_project`` over the run-cache row of p/plan's input y alone."""
-    _helper_part_project(root, home, ("y",))
+    _helper_part_project(root, home, ("y",), _PART_BESIDE_OTHER)
 
 
 def _helper_row_yz(root: pathlib.Path, home: pathlib.Path) -> None:
     """``_helper_part_project`` over the run-cache row of p/plan's input y and z."""
-    _helper_part_project(root, home, ("y", "z"))
+    _helper_part_project(root, home, ("y", "z"), _PART_BESIDE_OTHER)
+
+
+def _helper_other_first_row_y(root: pathlib.Path, home: pathlib.Path) -> None:
+    """``_helper_part_project`` of ``_OTHER_BEFORE_PART`` over the run-cache row of p/plan's
+    input y alone."""
+    _helper_part_project(root, home, ("y",), _OTHER_BEFORE_PART)
 
 
 def _helper_y_alone(root: pathlib.Path, home: pathlib.Path) -> None:
@@ -362,6 +396,25 @@ def _helper_part_runs_json_hidden(root: pathlib.Path) -> None:
     workers import: the run's pool refuses to start when p/part@y goes to a worker, after the run
     restored p/plan and expanded p/part."""
     _helper_part_runs(root)
+    (root / "json.py").write_text("")
+
+
+def _helper_part_runs_json_hidden_unnamed(root: pathlib.Path) -> None:
+    """``_helper_part_runs_json_hidden`` with p/part@z's lock naming no mapped stage, as a lock
+    written before locks recorded ``instance_of``: no instance (``orphans``), so the run's
+    expansion of p/part before its pool start keeps it."""
+    _helper_part_runs_json_hidden(root)
+    path = lock.StageLock("p/part@z", lock.get_stages_dir(root / ".pivot")).path
+    lines = path.read_text().splitlines(keepends=True)
+    path.write_text("".join(line for line in lines if not line.startswith("instance_of:")))
+
+
+def _helper_other_runs_json_hidden(root: pathlib.Path) -> None:
+    """``_helper_input_of_the_row`` with p/other's input edited and `json.py` in the project
+    root: the run restores p/plan from the row, which lists y alone, then its pool refuses to
+    start when p/other goes to a worker, before the run reaches p/part."""
+    _helper_input_of_the_row(root)
+    (root / "data" / "raw" / "other.txt").write_text("other edited\n")
     (root / "json.py").write_text("")
 
 
@@ -485,6 +538,86 @@ def _helper_plan_listing_lost(root: pathlib.Path) -> None:
     (lock.get_stages_dir(root / ".pivot") / "p" / "plan=.listing").unlink()
 
 
+# p/part mapped over p/plan's files, and p/mirror, after p/part in the run's order, writing a
+# directory like p/plan's from an input of its own
+_PART_BESIDE_MIRROR = (
+    _PLAN
+    + """
+
+@stage
+def part(entry: dict[str, int]) -> dict[str, int]:
+    return {"part": entry["value"]}
+
+
+@stage
+def mirror(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+with Pipeline("p") as pipeline:
+    part(pipeline.map(plan(pipeline.input("plan.yaml", t=dict[str, int]))))
+    mirror(pipeline.input("mirror.yaml", t=dict[str, int]))
+"""
+)
+
+
+def _helper_mirror_project(root: pathlib.Path, home: pathlib.Path) -> None:
+    """``_PART_BESIDE_MIRROR`` with p/plan and p/part committed over y and z, then p/plan and
+    p/mirror over y alone: their locks record one listing, of y, and p/part@z keeps its lock,
+    which names p/part."""
+    (root / "pipeline.py").write_text(_PART_BESIDE_MIRROR)
+    orphan_removal._plan_files(root, ("y", "z"))
+    for key in ("y", "z"):
+        (root / "data" / "p" / f"part@{key}.yaml").write_text("part: 1\n")
+    _helper_commit(root, home, "p/plan", "p/part")
+    orphan_removal._plan_files(root, ("y",))
+    (root / "data" / "raw" / "mirror.yaml").write_text("y: 1\n")
+    (root / "data" / "p" / "mirror").mkdir()
+    (root / "data" / "p" / "mirror" / "y.yaml").write_text("value: 1\n")
+    _helper_commit(root, home, "p/plan", "p/mirror")
+    stages = lock.get_stages_dir(root / ".pivot")
+    assert map_removal_project.recorded_listing(
+        stages / "p" / "mirror.lock"
+    ) == map_removal_project.recorded_listing(stages / "p" / "plan.lock")
+
+
+def _helper_older_lock(root: pathlib.Path, stage: str) -> None:
+    """``stage``'s lock as an older pivot wrote it: each directory output's listing inline, and
+    no listing committed beside it, so only a read of that lock puts the listing in the cache."""
+    stages = lock.get_stages_dir(root / ".pivot")
+    path = lock.StageLock(stage, stages).path
+    document = yaml.safe_load(path.read_text())
+    document.update(document.pop("records"))
+    document["schema_version"] = 2
+    for entry in document["outs"]:
+        if "listing" not in entry:
+            continue
+        beside = listing.output_listing_path(
+            stages, types.ArtifactIdentity(stage, entry.get("key"))
+        )
+        members = listing.decode(beside.read_bytes())
+        for key in ("listing", "nfiles", "size"):
+            del entry[key]
+        entry["hash"] = "0123456789abcdef"
+        entry["manifest"] = [dict(member) for member in members["files"]]
+        entry["empty_dirs"] = list(members["empty_dirs"])
+        beside.unlink()
+    path.write_text(yaml.safe_dump(document, sort_keys=False))
+
+
+def _helper_plan_runs_listing_held_later(root: pathlib.Path) -> None:
+    """``_helper_plan_runs_json_hidden`` with p/plan's listing gone from beside its lock and from
+    the cache, and p/mirror's lock as an older pivot wrote it (``_helper_older_lock``), holding
+    that listing inline: the run reads that lock only after its pool start, where it refuses at
+    p/plan."""
+    _helper_plan_runs_json_hidden(root)
+    map_removal_project.drop_cached_listing(root)
+    (lock.get_stages_dir(root / ".pivot") / "p" / "plan=.listing").unlink()
+    _helper_older_lock(root, "p/mirror")
+
+
 _FIXED_BEFORE_THE_RUN = [
     pytest.param(
         _helper_made,
@@ -531,6 +664,18 @@ _FIXED_BEFORE_THE_RUN = [
         [map_removal_project.removed_stage_report(1)],
         id="a-pool-start-refused-at-the-producer",
     ),
+    pytest.param(
+        _helper_other_first_row_y,
+        _helper_other_runs_json_hidden,
+        [map_removal_project.removed_stage_report(1)],
+        id="a-pool-start-refused-after-the-producers-restore-before-its-mapped-stage",
+    ),
+    pytest.param(
+        _helper_row_y,
+        _helper_part_runs_json_hidden_unnamed,
+        [map_removal_project.removed_stage_report(1)],
+        id="a-pool-start-refused-after-an-expansion-keeping-a-lock-of-no-instance",
+    ),
 ]
 """Each project, change and lock-file report of a run that leaves p/plan's lock as it stands
 before the run, or as its restore from a row writes it, so the report before the run gives what
@@ -563,6 +708,18 @@ before the run, ``test_a_run_leaves_the_lock_files_status_counts_before_it`` aft
             [map_removal_project.removed_stage_report(1)],
             id="a-refused-run-whose-walk-registers-an-instance-the-lock-lacks",
         ),
+        pytest.param(
+            _helper_mirror_project,
+            _helper_plan_runs_listing_held_later,
+            [],
+            id="a-pool-start-refused-before-a-later-lock-holds-the-producers-listing",
+        ),
+        pytest.param(
+            _helper_mirror_project,
+            _helper_plan_runs_json_hidden,
+            [map_removal_project.removed_stage_report(1)],
+            id="a-pool-start-refused-at-the-producer-of-the-mirror-project-control",
+        ),
     ],
 )
 def test_status_judges_an_instance_by_the_producers_lock_a_run_leaves(  # noqa: PLR0913 - the case beside the fixtures
@@ -589,7 +746,17 @@ def test_status_judges_an_instance_by_the_producers_lock_a_run_leaves(  # noqa: 
     whose key that lock lacks, though the walk registered p/part@w from the row. Where the run
     runs p/plan, its new listing is not known before the run, so p/part@z is kept; so it is
     where p/plan's lock or its listing cannot be read, beside the blocked producer whose lock
-    lists y, the control of both."""
+    lists y, the control of both.
+
+    The state at the pool start holds what the run settled by then: where the pool refuses at
+    p/other, after the run restored p/plan from a row listing y alone but before it reaches
+    p/part, p/part@z is counted by the restored lock (``WalkResult.restored_locks``); where the
+    run expanded p/part before its pool start, a lock of p/part@z that names no mapped stage is
+    no instance, which the expansion keeps and the report counts (``WalkResult.mapped``); and
+    where p/plan's listing is lost and only p/mirror's older lock, which the run reads after its
+    pool start, holds it inline, nothing proves p/plan's keys there, so p/part@z is kept, while
+    with that listing in the cache, the control, it is counted (the copy of the model of the
+    cache, ``cache.Published.copy``)."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         projects.isolated_project(build.__name__, build, root)
         arrange(root)

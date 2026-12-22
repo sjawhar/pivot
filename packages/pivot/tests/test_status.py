@@ -18,7 +18,7 @@ from pivot.engine import start
 from pivot.executor import core as executor_core
 from pivot.remote import config as remote_config
 from pivot.remote import sync as transfer
-from pivot.storage import cache, listing, lock, track, workspace
+from pivot.storage import cache, disk, listing, lock, track, workspace
 from pivot.storage import state as state_mod
 from pivot.types import (
     OnError,
@@ -65,7 +65,7 @@ def _helper_register_two_stages() -> None:
 def _helper_write_tracked_directory(project_root: pathlib.Path, name: str) -> None:
     """Record a directory as `pivot track` does: its `.pvt` holds the directory's record, and
     the `.pvt.listing` beside it holds the directory's members."""
-    hashed = cache.hash_directory(project_root / name, view=workspace.DISK, published=None)
+    hashed = cache.hash_directory(project_root / name, view=disk.DISK, published=None)
     record = hashed["record"]
     pvt_path = project_root / f"{name}.pvt"
     listing.write(listing.tracked_listing_path(pvt_path), hashed["data"])
@@ -373,7 +373,7 @@ def test_tracked_files_clean(set_project_root: pathlib.Path) -> None:
     pvt_data = track.PvtData(path="data.txt", hash=file_hash, size=7)
     track.write_pvt_file(set_project_root / "data.txt.pvt", pvt_data)
 
-    results = status.get_tracked_files_status(set_project_root, view=workspace.DISK, published=None)
+    results = status.get_tracked_files_status(set_project_root, view=disk.DISK, published=None)
 
     assert len(results) == 1
     assert results[0]["path"] == "data.txt"
@@ -394,7 +394,7 @@ def test_tracked_files_status_creates_its_resolved_state_database(
     state_dir = config.locate_state_dir()
     assert not (state_dir / "state.lmdb").exists()
 
-    _ = status.get_tracked_files_status(set_project_root, view=workspace.DISK, published=None)
+    _ = status.get_tracked_files_status(set_project_root, view=disk.DISK, published=None)
 
     assert (state_dir / "state.lmdb").is_dir()
 
@@ -417,9 +417,9 @@ def test_tracked_files_status_saves_the_hashes_it_read(
     (data_dir / "b.txt").write_text("b")
     _helper_write_tracked_directory(set_project_root, "data")
 
-    first = status.get_tracked_files_status(set_project_root, view=workspace.DISK, published=None)
+    first = status.get_tracked_files_status(set_project_root, view=disk.DISK, published=None)
     reads = mocker.spy(cache, "_hash_contents")
-    second = status.get_tracked_files_status(set_project_root, view=workspace.DISK, published=None)
+    second = status.get_tracked_files_status(set_project_root, view=disk.DISK, published=None)
 
     assert [entry["status"] for entry in first] == ["clean", "clean"]
     assert second == first
@@ -447,7 +447,7 @@ def test_tracked_files_status_fails_on_a_damaged_state_database(
         f.write(b"\0" * 8192)
 
     with pytest.raises(lmdb.Error):
-        status.get_tracked_files_status(set_project_root, view=workspace.DISK, published=None)
+        status.get_tracked_files_status(set_project_root, view=disk.DISK, published=None)
 
 
 def test_tracked_files_modified(set_project_root: pathlib.Path) -> None:
@@ -463,7 +463,7 @@ def test_tracked_files_modified(set_project_root: pathlib.Path) -> None:
 
     data_file.write_text("modified content")
 
-    results = status.get_tracked_files_status(set_project_root, view=workspace.DISK, published=None)
+    results = status.get_tracked_files_status(set_project_root, view=disk.DISK, published=None)
 
     assert len(results) == 1
     assert results[0]["path"] == "data.txt"
@@ -492,9 +492,7 @@ def test_tracked_files_modified_by_mode_alone(
     assert tracking.exit_code == 0, tracking.output
     data_file.chmod(changed_mode)
 
-    results = status.get_tracked_files_status(
-        mock_discovery.root, view=workspace.DISK, published=None
-    )
+    results = status.get_tracked_files_status(mock_discovery.root, view=disk.DISK, published=None)
 
     assert results == [TrackedFileInfo(path="data.txt", status=TrackedFileStatus.MODIFIED, size=7)]
 
@@ -506,7 +504,7 @@ def test_tracked_files_missing(set_project_root: pathlib.Path) -> None:
     pvt_data = track.PvtData(path="data.txt", hash="abc123", size=100)
     track.write_pvt_file(set_project_root / "data.txt.pvt", pvt_data)
 
-    results = status.get_tracked_files_status(set_project_root, view=workspace.DISK, published=None)
+    results = status.get_tracked_files_status(set_project_root, view=disk.DISK, published=None)
 
     assert len(results) == 1
     assert results[0]["path"] == "data.txt"
@@ -548,12 +546,10 @@ def test_tracked_files_status_lists_an_unreadable_path_and_refuses_it_only_when_
     target.chmod(0)
 
     with caplog.at_level("WARNING"):
-        results = status.get_tracked_files_status(
-            set_project_root, view=workspace.DISK, published=None
-        )
+        results = status.get_tracked_files_status(set_project_root, view=disk.DISK, published=None)
     with pytest.raises(PermissionError):
         status.get_tracked_files_status(
-            set_project_root, refuse_unreadable=True, view=workspace.DISK, published=None
+            set_project_root, refuse_unreadable=True, view=disk.DISK, published=None
         )
 
     assert {entry["path"]: entry["status"] for entry in results} == {
@@ -568,7 +564,7 @@ def test_tracked_files_empty(set_project_root: pathlib.Path) -> None:
     """Should return empty list when no tracked files."""
     (set_project_root / ".git").mkdir(exist_ok=True)
 
-    results = status.get_tracked_files_status(set_project_root, view=workspace.DISK, published=None)
+    results = status.get_tracked_files_status(set_project_root, view=disk.DISK, published=None)
 
     assert results == []
 
@@ -584,7 +580,7 @@ def test_tracked_directory_clean(set_project_root: pathlib.Path) -> None:
 
     _helper_write_tracked_directory(set_project_root, "data")
 
-    results = status.get_tracked_files_status(set_project_root, view=workspace.DISK, published=None)
+    results = status.get_tracked_files_status(set_project_root, view=disk.DISK, published=None)
 
     assert len(results) == 1, "The .pvt.listing beside data.pvt is not a tracked file"
     assert results[0]["path"] == "data"
@@ -604,7 +600,7 @@ def test_tracked_directory_modified(set_project_root: pathlib.Path) -> None:
 
     (data_dir / "file1.txt").write_text("modified content")
 
-    results = status.get_tracked_files_status(set_project_root, view=workspace.DISK, published=None)
+    results = status.get_tracked_files_status(set_project_root, view=disk.DISK, published=None)
 
     assert len(results) == 1
     assert results[0]["path"] == "data"
@@ -634,7 +630,7 @@ def test_tracked_files_progress_callback(set_project_root: pathlib.Path) -> None
         progress_calls.append((completed, total))
 
     results = status.get_tracked_files_status(
-        set_project_root, on_progress, view=workspace.DISK, published=None
+        set_project_root, on_progress, view=disk.DISK, published=None
     )
 
     assert len(results) == 2
@@ -956,7 +952,7 @@ def test_dry_run_keep_going_explains_each_read_of_a_restorable_path_as_after_the
         outputs={},
         links_refused=helpers.links_refused(mock_discovery.root),
         published=cache.Published(config.locate_cache_dir() / "files"),
-        view=workspace.DISK,
+        view=disk.DISK,
     )
     assert found.missing.paths == []
     assert list(found.restorable) == [
@@ -1009,7 +1005,7 @@ def test_dry_run_keep_going_explains_each_read_of_a_restorable_path_as_after_the
         checkout_missing=True,
         links_refused=helpers.links_refused(mock_discovery.root),
         published=cache.Published(config.locate_cache_dir() / "files"),
-        view=workspace.DISK,
+        view=disk.DISK,
     )
     assert [path for path in found.restorable if not os.path.lexists(path)] == []
     restored = _helper_decisions(mock_discovery)
@@ -1314,9 +1310,9 @@ def test_expand_current_reads_params_yaml_as_the_checkouts_restores_leave_it(
         assert pipeline is not None, "the project defines a pipeline"
         restorable = cli_helpers.restorable_tracked_files(
             config.locate_cache_dir() / "files",
-            track.discover_pvt_files(root, view=workspace.DISK, published=None),
+            track.discover_pvt_files(root, view=disk.DISK, published=None),
             checkout_modes=config.get_checkout_mode_order(),
-            view=workspace.DISK,
+            view=disk.DISK,
         )
 
         result, _ = status.expand_current(pipeline, restorable=restorable, writes=False)
@@ -1384,7 +1380,7 @@ def test_a_plan_walk_shares_its_disk_module_lookups_across_stages(
     assert set(walked.explanations) == {"p/a", "p/b"}
     reads = {
         read: sum(
-            call.args[0] == read and lock.view_of(call.args[1]) is workspace.DISK
+            call.args[0] == read and lock.view_of(call.args[1]) is disk.DISK
             for call in answered.call_args_list
         )
         for read in (("user", "vr_missing_status_library"), ("digest", str(source)))

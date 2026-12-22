@@ -16,10 +16,10 @@ private copy, a tree marked for another listing, the commands that delete a proj
 commit refused, values that fail the test when they are turned into text, values whose text
 holds a line feed or whose conversion raises, a YAML alias chain that doubles at each level, the
 characters that reorder or break a line, a module imported before Pivot's import recorder is
-installed, stages in a project file Pivot imports itself, venvs that CI-only tests install with
-uv, a stage's registry entry with one JSON dependency, what the coordinator sends a worker to run
-a stage on raw.txt and that run with its deferred writes applied, an edit a file watcher sees as
-one change, and the cases of a test's full grid that ``PIVOT_DIFFERENTIAL_SEEDS`` names."""
+installed, venvs that CI-only tests install with uv, a stage's registry entry with one JSON
+dependency, what the coordinator sends a worker to run a stage on raw.txt and that run with its
+deferred writes applied, an edit a file watcher sees as one change, and the cases of a test's
+full grid that ``PIVOT_DIFFERENTIAL_SEEDS`` names."""
 
 # pyright: reportMissingImports=false, reportImplicitRelativeImport=false
 
@@ -55,9 +55,7 @@ import uuid
 from typing import TYPE_CHECKING, Any, NoReturn, Self, override
 
 import anyio
-import cloudpickle
 import pytest
-from cloudpickle import cloudpickle as cloudpickle_module
 
 from pivot import (
     cli,
@@ -76,9 +74,8 @@ from pivot import (
 from pivot import names as stage_names
 from pivot.executor import core as executor_core
 from pivot.executor import settle, tracked_restore, worker
-from pivot.storage import cache, listing, lock, naming, state, store, track
+from pivot.storage import cache, disk, listing, lock, naming, state, store, track
 from pivot.storage import mounts as mounts_module
-from pivot.storage import workspace as workspace_mod
 from tests import owner_access, shell_isolation
 
 if TYPE_CHECKING:
@@ -219,7 +216,7 @@ def cache_whole_tree(root: pathlib.Path, tracked: pathlib.Path) -> listing.DirLi
     record = track.read_pvt_file(track.get_pvt_path(tracked))
     assert record is not None
     members = track.tracked_members(
-        tracked, record, files, published=cache.Published(files), view=workspace_mod.DISK
+        tracked, record, files, published=cache.Published(files), view=disk.DISK
     )
     twin = root / "twin"
     twin.mkdir()
@@ -1970,28 +1967,6 @@ def project_module(root: pathlib.Path, text: str, name: str = "stages") -> stdli
     with pytest.MonkeyPatch.context() as patch:
         patch.setitem(sys.modules, name, module)
         spec.loader.exec_module(module)
-    return module
-
-
-def stage_module(
-    root: pathlib.Path, monkeypatch: pytest.MonkeyPatch, text: str, name: str
-) -> stdlib_types.ModuleType:
-    """``text`` as the project file ``root/<name>.py``, imported by Pivot's loader as discovery
-    imports a pipeline module (``project_module``), held in ``sys.modules`` and registered to
-    pickle by value for the test, as discovery registers the project's modules
-    (``discovery._track_root_modules``), so a worker receives its stages without importing it.
-
-    Pivot reuses a stage's result only where it can show the bytes the stage's code compiled
-    from. It records them as it imports a project file, but a stage defined in a test module,
-    which pytest imports, has none in a pytest run of one process, so it is never cached there.
-    A test that needs a stage cached defines the stage here."""
-    module = project_module(root, text, name)
-    monkeypatch.setitem(sys.modules, name, module)
-    # The test's own copy of cloudpickle's registry, so the registration ends with the test
-    monkeypatch.setattr(
-        cloudpickle_module, "_PICKLE_BY_VALUE_MODULES", cloudpickle.list_registry_pickle_by_value()
-    )
-    cloudpickle.register_pickle_by_value(module)
     return module
 
 

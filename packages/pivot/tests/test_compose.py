@@ -40,7 +40,7 @@ from pivot.executor import core as executor_core
 from pivot.executor import worker
 from pivot.executor.worker import _reconstruct_list_kwargs
 from pivot.registry import RegistryStageInfo, compute_fingerprint
-from pivot.storage import cache, listing, lock, workspace
+from pivot.storage import cache, disk, listing, lock
 from pivot.storage import store as store_mod
 from tests import deep_input_support, helpers
 from tests import recursion_gc_support as recursion_support
@@ -2259,7 +2259,7 @@ def test_stage_returning_path_takes_ownership_of_file_and_directory(
         stage_lock.output_listing_path(dir_identity),
         dir_hash,
         None,
-        view=workspace.DISK,
+        view=disk.DISK,
         published=None,
     )
     assert sorted(entry["relpath"] for entry in members["files"]) == ["a.txt", "sub/b.txt"]

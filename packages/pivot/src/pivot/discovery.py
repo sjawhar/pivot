@@ -36,7 +36,7 @@ from pivot import (
 )
 from pivot import state_dir as state_dir_mod
 from pivot.registry import PipelineLike, RegistryStageInfo
-from pivot.storage import ownership, workspace
+from pivot.storage import disk, ownership
 from pivot.storage import store as store_mod
 
 if TYPE_CHECKING:
@@ -908,7 +908,7 @@ def require_decided_sources_on_disk(
             files.update(evidence.read_files())
     # The files as they stand before the run, as the run's start reads them before any write
     # of its own (`require_current_source_files`)
-    if changed := loaded_source.changed_on_disk(files, workspace.DISK):
+    if changed := loaded_source.changed_on_disk(files, disk.DISK):
         raise exceptions.PipelineConfigError(
             f"Pipeline '{pipeline.name}' holds code from an older load of {', '.join(changed)}. "
             + "Deciding its stages would use a fingerprint of different code. "

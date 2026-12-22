@@ -1,6 +1,6 @@
 import pathlib
 
-from pivot.storage import track, workspace
+from pivot.storage import disk, track
 
 
 def test_pvt_import_source_roundtrip(tmp_path: pathlib.Path) -> None:
@@ -101,7 +101,7 @@ def test_discover_import_pvt_files(tmp_path: pathlib.Path) -> None:
         },
     )
 
-    result = track.discover_import_pvt_files(tmp_path, view=workspace.DISK, published=None)
+    result = track.discover_import_pvt_files(tmp_path, view=disk.DISK, published=None)
 
     assert len(result) == 1, "Should find only import files"
     imported_path = str(tmp_path / "imported.csv")

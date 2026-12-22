@@ -557,9 +557,21 @@ deferred_exception = None
 # `_helper_assert_callback_stage_stopped` shows: a crash, or a main thread that a stop leaves
 # stuck past 5 s, writes every thread's stack there.
 worker_faults = None
+# The worker's own timeline (worker-signals-<pid>.txt in the gate), which that failure message
+# also shows: each signal the observers receive and each exception it raises, and each step of the
+# hold's finally, with the wall-clock time. A second signal inside the finally shows as a second
+# signal line before the handlers are put back, and one that raises after that as "raised in the
+# finally"; a worker killed early shows neither, no later step and, within 5 s of the stop, no dump.
+signal_log = None
+
+def _helper_note(what: str) -> None:
+    if signal_log is not None:
+        signal_log.write(f"{{time.time():.6f}} {{what}}\\n")
+        signal_log.flush()
 
 def _helper_observe_stop(signum: int, frame: object) -> None:
     global stop_delivered, raised_exception, deferred_exception
+    _helper_note(f"signal {{signal.Signals(signum).name}}")
     if not stop_delivered:
         stop_delivered = True
         (gate / "stop-delivered").write_text(signal.Signals(signum).name)
@@ -568,6 +580,7 @@ def _helper_observe_stop(signum: int, frame: object) -> None:
     try:
         stop_handlers[signum](signum, frame)
     except BaseException as exc:
+        _helper_note(f"raised {{type(exc).__name__}}")
         raised_exception = exc
         if not (gate / "raised-id").exists():
             (gate / "raised-id").write_text(str(id(exc)))
@@ -602,16 +615,25 @@ def _helper_hold_callback() -> None:
         if deferred_exception is not None:
             raise deferred_exception
     finally:
-        for signum, handler in stop_handlers.items():
-            if signal.getsignal(signum) is _helper_observe_stop:
-                signal.signal(signum, handler)
-        (gate / "callback-complete").write_text("complete")
-        faulthandler.cancel_dump_traceback_later()
+        _helper_note("finally")
+        try:
+            for signum, handler in stop_handlers.items():
+                if signal.getsignal(signum) is _helper_observe_stop:
+                    signal.signal(signum, handler)
+            _helper_note("handlers restored")
+            (gate / "callback-complete").write_text("complete")
+            _helper_note("complete")
+            faulthandler.cancel_dump_traceback_later()
+        except BaseException as exc:
+            # A signal the restored handlers raise for, which the observers no longer see
+            _helper_note(f"raised in the finally {{type(exc).__name__}}")
+            raise
 
 
 if "loky.backend.popen_loky_posix" in sys.orig_argv:
     worker_faults = (gate / f"worker-faults-{{os.getpid()}}.txt").open("w")
     faulthandler.enable(file=worker_faults)
+    signal_log = (gate / f"worker-signals-{{os.getpid()}}.txt").open("w")
 {callback_hook}
 """
 

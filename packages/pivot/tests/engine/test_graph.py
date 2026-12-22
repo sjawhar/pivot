@@ -17,7 +17,7 @@ from pivot import config, exceptions, loaders
 from pivot.engine import graph, types
 from pivot.executor import core as executor_core
 from pivot.registry import RegistryStageInfo
-from pivot.storage import cache, listing, restore_record, workspace
+from pivot.storage import cache, disk, listing, restore_record, workspace
 from pivot.storage import store as store_mod
 from pivot.types import (
     ArtifactIdentity,
@@ -421,7 +421,7 @@ def test_build_graph_raises_on_missing_dependency(tmp_path: Path) -> None:
         "stage_b": _create_stage("stage_b", [], [ArtifactIdentity("stage_b", "other.csv")]),
     }
 
-    errors = graph.validate_dependency_sources(stages, view=workspace.DISK)
+    errors = graph.validate_dependency_sources(stages, view=disk.DISK)
     assert len(errors) == 1
 
 
@@ -443,7 +443,7 @@ def test_validate_dependency_sources_reports_missing_pipeline_input_path(
         input_bindings={"extra.csv": "missing/extra.csv"},
     )
 
-    errors = graph.validate_dependency_sources(stages, store, view=workspace.DISK)
+    errors = graph.validate_dependency_sources(stages, store, view=disk.DISK)
 
     assert len(errors) == 1
     assert str(errors[0]) == (
@@ -484,7 +484,7 @@ def test_get_runnable_stages_leaves_out_stages_downstream_of_a_missing_dependenc
     )
 
     found = graph.get_runnable_stages(
-        stages, store, view=workspace.DISK, all_pipelines=all_pipelines, on_error=on_error
+        stages, store, view=disk.DISK, all_pipelines=all_pipelines, on_error=on_error
     )
 
     assert (None if found.stages is None else set(found.stages)) == runnable
@@ -555,7 +555,7 @@ def _helper_missing_tracked(root: Path, *paths: str) -> list[str]:
         outputs={},
         links_refused={},
         published=cache.Published(config.locate_cache_dir() / "files"),
-        view=workspace.DISK,
+        view=disk.DISK,
     ).missing.paths
 
 
@@ -563,7 +563,7 @@ def _helper_runnable(
     stages: dict[str, RegistryStageInfo],
     store: store_mod.WorkspaceStore,
     missing_tracked: list[str],
-    view: state_dir.View = workspace.DISK,
+    view: state_dir.View = disk.DISK,
 ) -> graph.RunnableStages:
     """``get_runnable_stages`` of a keep-going run across all pipelines, reading through
     ``view``."""
@@ -941,7 +941,7 @@ def test_get_runnable_stages_reports_a_missing_tracked_file_a_fifo_stands_in_onc
             outputs={},
             links_refused={},
             published=cache.Published(config.locate_cache_dir() / "files"),
-            view=workspace.DISK,
+            view=disk.DISK,
         ).missing.paths,
         lambda: helpers.free_fifo(fifo),
     )

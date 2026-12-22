@@ -66,7 +66,7 @@ from pivot import (
 )
 from pivot import state_dir as state_dir_mod
 from pivot.config import io as config_io
-from pivot.storage import lock, run_writes, workspace
+from pivot.storage import disk, lock, run_writes, workspace
 
 if TYPE_CHECKING:
     import pydantic.json_schema
@@ -3584,7 +3584,7 @@ def _cached_stage_manifest(stage_name: str, func: Callable[..., Any]) -> dict[st
                 if _unsafe_capture_warning.get()
                 or refused
                 or _active_evidence_invalid()
-                or scope_view() is not workspace.DISK
+                or scope_view() is not disk.DISK
                 else _producing_state_dir()
             )
             if state_dir is not None:
@@ -10562,8 +10562,8 @@ def is_library_file(filename: str) -> bool:
        file's site directory lists it (``installed_distributions.listed_by_editable``, on the
        worker's ``sys.path``). Then the resolved path decides, as in pivot 0.10.4: user code.
     3. Else user code: the chain meets a file that is no library path and no link before one that
-       is a library path, or reaches no library path within the links
-       ``installed_distributions.link_chain`` follows.
+       is a library path, or reaches no library path within the links its walk follows
+       (``installed_distribution_io.Reads.links``).
 
     So a file that uv's ``UV_LINK_MODE=symlink`` links into its cache from a real directory of
     ``site-packages``, a library package linked into the project root, a ``sys.path`` entry that
@@ -10577,45 +10577,45 @@ def is_library_file(filename: str) -> bool:
     rule 2, also through a project file linked to it; it links a package's directory too, whose
     files are judged in the checkout, where that directory resolves: user code by rule 3.
 
-    A file whose classification reads nothing at or below the project root is decided once per
-    process and recorded as no read, as no write of the run's lies there: a verdict kept on it
+    The file is read through the stage's stores, its answer kept by the paths it read
+    (``installed_distributions.workspace_reads``). An answer that read nothing at or below the
+    project root is the process's, recorded as no read: a verdict kept on it
     (`_is_user_code_cache`) is taken again with no path built, also where building a path imports
-    a module the worker's import hooks record. Any other file is read through the stage's stores,
-    its classification recorded for fingerprint reuse (`located`)."""
-    held = _outside_library_files.get((installed_distribution_io.project_root(), filename))
-    if held is not None:
-        return held
-    foresee = scope_foresee()
-    if _library_paths(filename, foresee=foresee)[2]:
-        return _is_library_file(filename, foresee=foresee)
-    return located(("library-file", filename))
-
-
-# `is_library_file`'s answer for each absolute file name whose classification read nothing at or
-# below the project root, by root: no view or run write changes it. A lock guards eviction.
-_outside_library_files = dict[tuple[pathlib.Path | None, str], bool]()
-_outside_library_files_lock = threading.Lock()
+    a module the worker's import hooks record. Any other answer is recorded for fingerprint reuse
+    (`located`)."""
+    answer, outside = _classified(filename, scope_foresee())
+    return answer if outside else located(("library-file", filename))
 
 
 def _is_library_file(filename: str, *, foresee: lock.ForeseenStores | None) -> bool:
     """`is_library_file` of `filename` through `foresee`."""
-    resolved, places, outside = _library_paths(filename, foresee=foresee)
+    return _classified(filename, foresee)[0]
+
+
+def _classified(filename: str, foresee: lock.ForeseenStores | None) -> tuple[bool, bool]:
+    """`is_library_file` of `filename` through `foresee`, and whether that answer read nothing at
+    or below the project root."""
+    reads = _library_reads(foresee)
+    key = ("library file", _absolute_file(filename))
+    answer = reads.held(key, functools.partial(_library_answer, key[1], foresee, reads=reads))
+    return answer, reads.outside(key)
+
+
+def _library_answer(
+    absolute: str,
+    foresee: lock.ForeseenStores | None,
+    *,
+    reads: installed_distribution_io.Reads,
+) -> bool:
+    resolved, chain = reads.links(absolute)
     if is_library_path(pathlib.Path(resolved)):
-        answer = True
-    elif not is_library_path(pathlib.Path(places[0])):
-        answer = False
-    else:
-        # The editable RECORDs that decide it lie in the site directory that holds `places[0]`:
-        # outside the project wherever the resolution of `places[0]` read nothing there.
-        answer = not installed_distributions.listed_by_editable(
-            places[0], loaded_source.worker_path(), _pivot_dir_names(), foresee=foresee
-        )
-    if outside and os.path.isabs(filename):
-        with _outside_library_files_lock:
-            if len(_outside_library_files) >= 4096:
-                _outside_library_files.pop(next(iter(_outside_library_files)))
-            _outside_library_files[(installed_distribution_io.project_root(), filename)] = answer
-    return answer
+        return True
+    judged = next(
+        (hop for hop in chain if hop != resolved and is_library_path(pathlib.Path(hop))), None
+    )
+    return judged is not None and not installed_distributions.listed_by_editable(
+        judged, loaded_source.worker_path(), _pivot_dir_names(), foresee=foresee
+    )
 
 
 def judged_file(filename: str) -> str:
@@ -10625,10 +10625,10 @@ def judged_file(filename: str) -> str:
     ``site-packages`` is judged there both where that file is a copy and where it is a link into
     uv's cache. The file as the import found it (its directory resolved) when no file of the chain
     is a library path: the chain meets a file that is no library path and no link Pivot can read,
-    or reaches no library path within the links ``installed_distributions.link_chain`` follows (a
-    loop of links among them). For a file whose own path with its directory resolved is a library
-    path already (every file of a venv, copied or linked into uv's cache), that is the file as
-    the import found it."""
+    or reaches no library path within the links its walk follows
+    (``installed_distribution_io.Reads.links``, a loop of links among them). For a file whose own
+    path with its directory resolved is a library path already (every file of a venv, copied or
+    linked into uv's cache), that is the file as the import found it."""
     return _places(filename)[0]
 
 
@@ -10636,79 +10636,31 @@ def _places(filename: str) -> tuple[str, ...]:
     """The places the file ``filename`` lies in, which ``reached_module_of`` gives
     ``installed_distributions`` (``ReachedModule.places``): the chain of symbolic links from the
     file as the import found it, its directory resolved, from its first file that is a library
-    path (``judged_file``) to its
-    end, every later file included, library path or not, so the check of a file that no RECORD
-    lists sees the path entry of each of them: ``A/site-packages/m.py``, a link made by hand to
-    ``B/site-packages/m.py`` or to ``P/libs/m.py`` (a ``--target`` directory), lies in both,
-    whether that file is a copy or a link into uv's cache. The file as the import found it alone
-    when no file of the chain is a library path."""
-    return _library_paths(filename, foresee=scope_foresee())[1]
-
-
-# The paths `_library_paths` found, and whether their resolution read nothing in the project:
-# process-wide for such a file, else, on the disk, for the run's write generation it was read at.
-# They are no record of reads: a hit's facts may be older than the attempt's own reads, so
-# `is_library_file`'s answer alone is recorded (`located`). A lock guards eviction across threads.
-_library_path_reads = dict[
-    tuple[pathlib.Path | None, str, int | None], tuple[str, tuple[str, ...], bool]
-]()
-_library_path_reads_lock = threading.Lock()
-
-
-def _library_paths(
-    filename: str, *, foresee: lock.ForeseenStores | None
-) -> tuple[str, tuple[str, ...], bool]:
-    """The resolved path of `filename`, its places (`_places`), read through `foresee`, and
-    whether that read nothing at or below the project root."""
-    absolute = os.path.abspath(filename)
-    root = installed_distribution_io.project_root()
-    outside = (root, absolute, None)
-    disk = None if foresee is not None else (root, absolute, run_writes.disk_writes())
-    with _library_path_reads_lock:
-        held = _library_path_reads.get(outside)
-        if held is None and disk is not None:
-            held = _library_path_reads.get(disk)
-    if held is not None:
-        return held
-    kept = None if foresee is None else view_finder.kept_answers(foresee)
-    if kept is not None and isinstance(paths := kept.get(("library paths", absolute)), tuple):
-        return cast("tuple[str, tuple[str, ...], bool]", paths)
-    read = list[str]()
-
-    def seen(op: str, path: str, answer: object) -> None:
-        del op, answer
-        read.append(path)
-
-    overlay = view_finder.overlay(foresee, seen)
-    resolved = overlay.realpath(absolute)
-    chain = [os.path.join(overlay.realpath(os.path.dirname(absolute)), os.path.basename(absolute))]
-    while len(chain) <= installed_distribution_io.MAX_LINK_HOPS:
-        target = overlay.fact("link", chain[-1])
-        read.append(chain[-1])
-        if not isinstance(target, str):
-            break
-        joined = os.path.join(os.path.dirname(chain[-1]), target)
-        chain.append(
-            os.path.join(overlay.realpath(os.path.dirname(joined)), os.path.basename(joined))
-        )
-    places = tuple(chain[:1])
+    path (``judged_file``) to its end, every later file included, library path or not, so the
+    check of a file that no RECORD lists sees the path entry of each of them:
+    ``A/site-packages/m.py``, a link made by hand to ``B/site-packages/m.py`` or to
+    ``P/libs/m.py`` (a ``--target`` directory), lies in both, whether that file is a copy or a
+    link into uv's cache. The file as the import found it alone when no file of the chain is a
+    library path."""
+    chain = _library_reads(scope_foresee()).links(_absolute_file(filename))[1]
     for index, hop in enumerate(chain):
         if is_library_path(pathlib.Path(hop)):
-            places = tuple(chain[index:])
-            break
-    if root is None or not any(pathlib.Path(path).is_relative_to(root) for path in read):
-        key, found = outside, (resolved, places, True)
-    elif disk is not None:
-        key, found = disk, (resolved, places, False)
-    else:
-        assert kept is not None, "a read in the project is read through a view or on the disk"
-        found = kept[("library paths", absolute)] = (resolved, places, False)
-        return found
-    with _library_path_reads_lock:
-        if len(_library_path_reads) >= 4096:
-            _library_path_reads.pop(next(iter(_library_path_reads)))
-        _library_path_reads[key] = found
-    return found
+            return chain[index:]
+    return chain[:1]
+
+
+def _library_reads(foresee: lock.ForeseenStores | None) -> installed_distribution_io.Reads:
+    """The reads of the workspace state `foresee` on the worker's path, which keep the answers of
+    the editable check (`installed_distributions.listed_by_editable`) too."""
+    return installed_distributions.workspace_reads(
+        loaded_source.worker_path(), _pivot_dir_names(), foresee=foresee
+    )
+
+
+def _absolute_file(filename: str) -> str:
+    """`filename` joined to the working directory as it is spelled, not normalised: a `..` after
+    a link leaves the link's target, as the kernel opens the file."""
+    return filename if os.path.isabs(filename) else os.path.join(os.getcwd(), filename)
 
 
 def _pivot_dir_names() -> list[str]:

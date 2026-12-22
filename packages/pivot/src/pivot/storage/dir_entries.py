@@ -30,9 +30,9 @@ def scandir_entries(directory: int | str | os.PathLike[str]) -> list[tuple[str, 
 
 
 def scandir_listed(directory: int | str | os.PathLike[str]) -> list[tuple[str, int]]:
-    """``scandir_entries`` in the listing's own order, unsorted: for a walk that keeps
-    ``os.walk``'s order (``track._walk``). Raises the ``OSError`` the listing meets, naming
-    ``directory`` as text."""
+    """``scandir_entries`` in the listing's own order, unsorted: for a reader that keeps
+    ``os.walk``'s order (``View.entries_unsorted``). Raises the ``OSError`` the listing meets,
+    naming ``directory`` as text."""
     with os.scandir(directory if isinstance(directory, int) else os.fspath(directory)) as listed:
         return [(entry.name, entry_kind(entry)) for entry in listed]
 

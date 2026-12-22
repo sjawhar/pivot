@@ -18,7 +18,7 @@ import lmdb
 import pytest
 
 from pivot import run_history
-from pivot.storage import cache, state, workspace
+from pivot.storage import cache, disk, state
 from pivot.types import DeferredWrites, NoCommitRun
 from tests import recursion_gc_support
 
@@ -772,7 +772,7 @@ def test_a_write_open_and_its_prediction_refuse_a_database_with_one_error(
     for name in read_only:
         (lmdb_path / name).chmod(0o444)
 
-    predicted = state.StateDB.write_problem(tmp_path, workspace.DISK)
+    predicted = state.StateDB.write_problem(tmp_path, disk.DISK)
     with pytest.raises(refusal) as opened:
         state.StateDB(tmp_path)
 
@@ -806,7 +806,7 @@ def test_a_write_and_its_prediction_meet_one_refusal_of_flock(
         pass
     monkeypatch.setattr(fcntl, "flock", functools.partial(_helper_refusing_flock, number))
 
-    predicted = state.StateDB.write_problem(tmp_path, workspace.DISK)
+    predicted = state.StateDB.write_problem(tmp_path, disk.DISK)
     with state.StateDB(tmp_path) as state_db, pytest.raises(OSError) as raised:
         state_db.apply_deferred_writes("p/s@a", DeferredWrites(clear_no_commit_record=True))
 

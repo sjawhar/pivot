@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import pytest
 
 from pivot import cli, exceptions
-from pivot.storage import cache, listing, lock, track, workspace
+from pivot.storage import cache, disk, listing, lock, track
 from pivot.types import is_dir_hash
 from tests import conftest, helpers
 from tests.cli import keep_going_agreement, test_verify
@@ -164,7 +164,7 @@ def test_verify_reads_an_imported_directorys_sidecar_as_the_starts_removal_leave
                 files_dir,
                 on_stale=listing.OnStale.REFUSE,
                 published=cache.Published(files_dir),
-                view=workspace.DISK,
+                view=disk.DISK,
             )
 
         both = runner.invoke(cli.cli, ["verify", "q/T", "q/note", "--json"])

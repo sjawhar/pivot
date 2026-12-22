@@ -1155,7 +1155,9 @@ Limits of the comparison:
   not answer fails, and the parent ends its answers once the interpreter ends, also where a
   process the interpreter started still holds a copy of the pipe (`restored_records.end`). In
   the interpreter each finder keeps its own spec and loader, except zipimport's for an archive
-  the writes change. That archive's modules load and read resources from the recorded bytes;
+  the writes change, whose loader is a `zipimporter` subclass (`restored_archive.Loader`) that
+  reads the recorded bytes, so code that tests for a zipimporter takes the branch it takes in
+  the run. That archive's modules load and read resources from those bytes;
   `pkgutil.get_data` and `importlib.resources` use those bytes too. File loaders
   (`FileLoader.get_data`, `SourceFileLoader.path_stats`, `ExtensionFileLoader.create_module`)
   read changed files through the overlay and take no cached bytecode of them.
@@ -1163,10 +1165,15 @@ Limits of the comparison:
   that supplies `get_data` and `path_stats`; an override is unmodelled even when it calls
   `super()` and reaches the overlay. For a custom `get_code`, Pivot checks whether the patched
   `get_data` read the module's own file during its load, from any calling frame. Reading
-  another file does not satisfy that check. Python's `importlib.util.LazyLoader` is checked
-  through its inner loader; other wrappers keep their own class.
+  another file does not satisfy that check; reading the bytecode Python's source loader cached
+  of the module's own file does. Python's `importlib.util.LazyLoader` is checked through its
+  inner loader, and the pool probe and the confirming interpreter run each module it defers
+  before their imports end, judging that load then; other wrappers keep their own class.
   A name whose package ran an unmodelled loader has origin `("unmodelled", <why>)`. The
-  worker-import check places that module by this process's lookup, in both the run and every
+  confirming interpreter imports each asked name's package apart, from the state its startup
+  left: in a forked copy for every package but the last, or in a new interpreter where another
+  thread runs, so a name's origin and note do not depend on the other names it is asked with.
+  The worker-import check places that module by this process's lookup, in both the run and every
   prediction. The pool probe refuses every suspect and names the module, loader and reason,
   even if user code catches the first refusal. A class-read note is made at lookup, so an
   `importlib.util.find_spec` for an optional module can refuse without loading that module.
@@ -1203,9 +1210,11 @@ Limits of the comparison:
   know that reads the disk itself reads it as it stands before the run's writes. Of the path
   entries, one the run's writes remove has no finder, and a zip archive a restore of them leaves
   is read as zipimport reads it, from the cache object the restore checks it out of, its modules
-  named under the archive's own path. Where only a download of the run publishes that object,
-  its bytes are read from the remote and looked up in memory by the shared `restored_archive.spec`
-  implementation of zipimport's reads, not `zipfile`'s, and no file is written: no
+  named under the archive's own path. A prediction keeps an archive's digest and directory for
+  its view and reads only the members a lookup selects. Where only a download of the run
+  publishes that object, its bytes are read from the remote and looked up in memory by the
+  shared `restored_archive.spec` implementation of zipimport's reads, not `zipfile`'s, and no
+  file is written: no
   member's CRC is checked, a member of any compression method is inflated as deflate (so bzip2
   and lzma raise `zlib.error`), a member with no local header gives the module no file, and
   every other error zipimport raises is raised. Of the path entry finders, only one whose
@@ -1458,7 +1467,7 @@ where Pivot judged it (`fingerprint.judged_file`: as the import located it, its 
 resolved, or, for a link outside every library path, the first file of its chain of links that
 is a library path) and in every later file of that chain, library path or not; a file under a
 package lies where the walk lists it in the package's directory and, for a symbolic link, in
-every later file of its chain (`installed_distributions.link_chain`, which follows at most 40
+every later file of its chain (`installed_distribution_io.Reads.links`, which follows at most 40
 links). So a module's own file linked from one entry into another that holds such a distribution
 is refused, naming the file in that entry, also where that file is itself a link into uv's cache
 or the entry is no library path (a `--target` directory), and a module or package file linked

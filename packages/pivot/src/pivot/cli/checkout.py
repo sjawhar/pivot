@@ -14,7 +14,7 @@ from pivot.cli import _checkout_restore, completion
 from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
 from pivot.cli import targets as cli_targets
-from pivot.storage import cache, listing, lock, ownership, state, track, workspace
+from pivot.storage import cache, disk, listing, lock, ownership, state, track, workspace
 from pivot.types import is_dir_hash
 
 if TYPE_CHECKING:
@@ -67,7 +67,7 @@ def _get_stage_output_info(
                             ),
                             out_hash,
                             cache_dir,
-                            view=workspace.DISK,
+                            view=disk.DISK,
                             published=None,
                         )
                     )
@@ -95,7 +95,7 @@ def _tracked_expected(
                 pvt_data,
                 cache_dir,
                 published=cache.Published(cache_dir),
-                view=workspace.DISK,
+                view=disk.DISK,
             )
         )
     import_sidecar = None
@@ -127,7 +127,7 @@ def _dedupe_targets(targets: tuple[str, ...], failed: Collection[pathlib.Path] =
             normalized = project.normalize_path(target_path)
             if (
                 normalized not in failed
-                and (data_path := track.data_path_for(normalized, view=workspace.DISK)) is not None
+                and (data_path := track.data_path_for(normalized, view=disk.DISK)) is not None
                 and data_path != normalized
             ):
                 target = str(target_path.with_name(data_path.name))
@@ -329,7 +329,7 @@ async def _checkout_main_async(
             tracked_files,
             cache_dir,
             listing_errors=errors,
-            view=workspace.DISK,
+            view=disk.DISK,
             published=cache.Published(cache_dir),
         )
         groups = [_checkout_restore.without_failed(group, errors) for group in groups]
@@ -482,13 +482,13 @@ def checkout(
             listing_errors[path] = error.error
             return True
         if not own and data is not None and "source" in data:
-            target, _ = track.restore_target(path, data["path"], project_root, view=workspace.DISK)
+            target, _ = track.restore_target(path, data["path"], project_root, view=disk.DISK)
             if target is not None:
                 import_sidecars[str(project.normalize_path(target))] = path
         return own
 
     tracked_files = track.discover_pvt_files(
-        project_root, skip=skip, unreadable=unreadable, view=workspace.DISK, published=None
+        project_root, skip=skip, unreadable=unreadable, view=disk.DISK, published=None
     )
 
     # A checkout with no targets restores the tracked files with the stage outputs, so what those

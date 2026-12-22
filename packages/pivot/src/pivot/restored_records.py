@@ -23,6 +23,9 @@ _DIGEST = "h"
 _PAYLOADS = (_FILE, _EXTENSION, _DIGEST)
 # The most a read of a pipe takes at once: what a pipe holds by default.
 _CHUNK = 65536
+# An object's xxhash64 digest in hex (`storage.cache.XXHASH64_HEX_LENGTH`), which this module
+# cannot import: the whole of an ask a child makes, so a longer line is no ask.
+_DIGEST_LENGTH = 16
 
 
 def record(mode: int, payload: str = "", link: str = "", alias: bool = False) -> str:
@@ -81,7 +84,7 @@ def serve(asked: int, answer: int, bytes_of: "Callable[[str], bytes | None]") ->
     try:
         while True:
             try:
-                line = asks.line(limit=16)
+                line = asks.line(limit=_DIGEST_LENGTH)
             except ValueError:
                 data = None
             else:
@@ -311,6 +314,20 @@ class RecordsBackend:
             with open(held, "rb") as opened:
                 return opened.read()
         return self._asked(digest, path)
+
+    def archive(
+        self,
+        path: str,
+        table: "Callable[[restored_load.Read, int], restored_load.Members | None]",
+    ) -> "tuple[object, restored_load.Read, int, restored_load.Members | None]":
+        """The archive at `path` read whole (`read_bytes`): its bytes, the answer of its bytes
+        fact, are the ones its reads take, and `table` reads its directory from them."""
+        data = self.read_bytes(path)
+
+        def read(offset: int, size: int) -> bytes:
+            return data[offset : offset + size]
+
+        return data, read, len(data), table(read, len(data))
 
     def _asked(self, digest: str, path: str) -> bytes:
         """The bytes of object `digest`, of the restored file at `path`, the parent answers this

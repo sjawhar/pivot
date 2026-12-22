@@ -11,7 +11,7 @@ import click
 from pivot import config, discovery, display, git, project
 from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
-from pivot.storage import cache, listing, member_skip, naming, ownership, state, workspace
+from pivot.storage import cache, disk, listing, member_skip, naming, ownership, state
 from pivot.storage import track as track_mod
 
 if TYPE_CHECKING:
@@ -158,9 +158,7 @@ def _track_single_path(
     # it, where no command finds it again: refuse before anything is cached or written.
     warnings = list[str]()
     if project.contains_symlink_in_path(path, project_root):
-        outside = project.real_location_outside(
-            path.parent, project_root.resolve(), view=workspace.DISK
-        )
+        outside = project.real_location_outside(path.parent, project_root.resolve(), view=disk.DISK)
         if outside is not None:
             raise click.ClickException(
                 f"Cannot track '{path_str}': its .pvt would be written outside the project, "
@@ -212,7 +210,7 @@ def _track_single_path(
             cache_dir=cache_dir,
             warn_left_out_symlinks=warn_left_out_symlinks,
             pending=read,
-            view=workspace.DISK,
+            view=disk.DISK,
             published=None,
         )
         objects = [
@@ -326,7 +324,7 @@ def track(ctx: click.Context, paths: tuple[str, ...], force: bool) -> None:
             refuse_unreadable_lock=True,
             foresee=None,
         ),
-        view=workspace.DISK,
+        view=disk.DISK,
         published=None,
     )
 

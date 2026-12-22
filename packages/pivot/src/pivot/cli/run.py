@@ -465,6 +465,7 @@ def run(
             single_stage=True,
             targets=started.targets,
             writes=False,
+            pool_start=True,
         )
         cli_helpers.refuse_as_the_pool_start(pipeline, walked)
         _run_common.output_prediction(

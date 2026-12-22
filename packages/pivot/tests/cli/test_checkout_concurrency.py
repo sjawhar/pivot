@@ -12,7 +12,7 @@ import pytest
 
 from pivot import project
 from pivot.cli import _checkout_restore
-from pivot.storage import cache, listing, ownership, workspace
+from pivot.storage import cache, disk, listing, ownership
 from pivot.types import FileHash, HashInfo, is_dir_hash
 
 if TYPE_CHECKING:
@@ -37,7 +37,7 @@ def _helper_expected(output_hash: HashInfo, cache_dir: pathlib.Path) -> _checkou
     return _checkout_restore.Expected(
         output_hash,
         functools.partial(
-            listing.read, None, output_hash, cache_dir, view=workspace.DISK, published=None
+            listing.read, None, output_hash, cache_dir, view=disk.DISK, published=None
         ),
     )
 
@@ -77,7 +77,7 @@ def _helper_own_restore(
         restored=output_hash,
         claims=None,
         published=cache.Published(cache_dir),
-        view=workspace.DISK,
+        view=disk.DISK,
     )
 
 

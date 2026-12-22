@@ -24,7 +24,7 @@ import pytest
 import yaml
 
 from pivot import stage_code
-from pivot.storage import cache, listing, removal, workspace
+from pivot.storage import cache, disk, listing, removal, workspace
 from tests import helpers
 from tests.cli import test_skip_decision_agreement as agreement
 
@@ -616,10 +616,10 @@ def test_a_stage_module_linked_through_an_instance_the_start_removes_is_the_proj
     foreseen = workspace.Foreseen.empty()
     foreseen.remove([instance])
 
-    on_disk = stage_code.used_modules(module.work, False, (), {}, root, workspace.DISK)
+    on_disk = stage_code.used_modules(module.work, False, (), {}, root, disk.DISK)
     predicted = stage_code.used_modules(module.work, False, (), {}, root, foreseen)
     instance.unlink()
-    ran = stage_code.used_modules(module.work, False, (), {}, root, workspace.DISK)
+    ran = stage_code.used_modules(module.work, False, (), {}, root, disk.DISK)
 
     assert (on_disk[1], predicted[1], ran[1]) == (
         set(),

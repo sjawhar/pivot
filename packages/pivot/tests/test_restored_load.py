@@ -897,13 +897,16 @@ def test_a_restored_module_runs_under_the_loader_its_finder_makes(
 # install with `open`; beartype.claw's form, whose `get_code` calls `super()` and whose
 # `source_to_code` changes the source; one whose `source_to_code` calls `super()`, as typeguard's
 # import hook does; one whose `get_code` compiles what `get_data` reads of the module's own file,
-# and one that compiles another file read so; `importlib.util.LazyLoader` around Python's source
-# loader and around one with a `get_data` of its own; and Python's own file loaders.
+# given its name as a string or as a `pathlib.Path`, and one that compiles another file read so;
+# `importlib.util.LazyLoader` around Python's source loader, around one with a `get_data` of its
+# own, around one whose `get_code` compiles what `get_data` reads of the module's own file and
+# around one whose `get_code` reads that file with `open`; and Python's own file loaders.
 _LOADERS = """\
 import importlib.abc
 import importlib.machinery
 import importlib.util
 import os
+import pathlib
 import sys
 
 SourceFileLoader = importlib.machinery.SourceFileLoader
@@ -967,6 +970,11 @@ class DirectData(SourceFileLoader):
         return compile(self.get_data(self.path), self.path, "exec")
 
 
+class PathData(SourceFileLoader):
+    def get_code(self, fullname):
+        return compile(self.get_data(pathlib.Path(self.path)), self.path, "exec")
+
+
 class OtherPath(SourceFileLoader):
     def get_code(self, fullname):
         original = self.path
@@ -980,6 +988,7 @@ class OtherPath(SourceFileLoader):
 LazySource = importlib.util.LazyLoader.factory(SourceFileLoader)
 LazyOwnData = importlib.util.LazyLoader.factory(OwnData)
 LazyDirectData = importlib.util.LazyLoader.factory(DirectData)
+LazyOwnCode = importlib.util.LazyLoader.factory(OwnCode)
 """
 
 
@@ -1218,6 +1227,38 @@ def _helper_load(name: str) -> str:
             False,
             id="lazy-source-loader-over-old-bytes-that-do-not-compile",
         ),
+        pytest.param(
+            "PathData",
+            "restored",
+            _BROKEN,
+            "'restored'",
+            False,
+            id="get-code-compiling-its-own-file-read-through-get-data-by-a-path-restored",
+        ),
+        pytest.param(
+            "PathData",
+            "disk",
+            None,
+            "'restored'",
+            False,
+            id="get-code-compiling-its-own-file-read-through-get-data-by-a-path-disk",
+        ),
+        pytest.param(
+            "LazyDirectData",
+            "restored",
+            _BROKEN,
+            "'restored'",
+            False,
+            id="lazy-get-code-compiling-its-own-file-read-through-get-data-later",
+        ),
+        pytest.param(
+            "LazyOwnCode",
+            "disk",
+            None,
+            "'restored'",
+            True,
+            id="lazy-get-code-compiling-its-file-read-with-open-later",
+        ),
     ],
 )
 def test_a_child_notes_a_module_whose_get_code_reads_its_file_itself_at_its_load(
@@ -1231,14 +1272,15 @@ def test_a_child_notes_a_module_whose_get_code_reads_its_file_itself_at_its_load
 ) -> None:
     """A path hook's table loads `vr_rt` with a loader whose class has a `get_code` of its own:
     beartype.claw's form, which calls `super()`, one that compiles the file read with `open`,
-    one that compiles what `get_data` reads of the module's own file, or one that compiles
-    another file read so; or Python's source loader inside `importlib.util.LazyLoader`. The child
-    notes the module where its load read the module's own file through no `get_data` of
-    Python's own file loaders, whatever the load gave: the restored module whose file the disk
-    lacks, the module on the disk, the restored module over old bytes that do not compile, and
-    the module compiled from another file alike. The others load the restored bytes and are not
-    noted, and a read of the module's file on the disk is recorded as Python's own loaders'
-    is."""
+    one that compiles what `get_data` reads of the module's own file, by its name as a string or
+    as a `pathlib.Path`, or one that compiles another file read so; or one of those inside
+    `importlib.util.LazyLoader`, whose load runs when the module is first read, and the child
+    judges after it ran (`run_deferred`). The child notes the module where its load read the
+    module's own file through no `get_data` of Python's own file loaders, whatever the load gave:
+    the restored module whose file the disk lacks, the module on the disk, the restored module
+    over old bytes that do not compile, and the module compiled from another file alike. The
+    others load the restored bytes and are not noted, and a read of the module's file on the disk
+    is recorded as Python's own loaders' is."""
     root = tmp_path.resolve()
     entry = root / "entry"
     entry.mkdir()
@@ -1262,12 +1304,13 @@ def test_a_child_notes_a_module_whose_get_code_reads_its_file_itself_at_its_load
 
     with _helper_installed(child):
         outcome = _helper_load("vr_rt")
+        child.run_deferred()
 
     assert outcome == loaded
     if noted:
         ((name, why),) = child.unmodelled
         assert name == "vr_rt"
-        assert _helper_named("vr_rt", loader, "get_code") in why, why
+        assert _helper_named("vr_rt", loader.removeprefix("Lazy"), "get_code") in why, why
     else:
         assert child.unmodelled == []
     assert (("unmodelled", "loader") in facts) is noted, facts
@@ -1275,16 +1318,77 @@ def test_a_child_notes_a_module_whose_get_code_reads_its_file_itself_at_its_load
         assert (("bytes", str(placed)) in facts) is not noted, facts
 
 
+# The source an earlier import compiled the bytecode beside `vr_rt.py` from, where the run's
+# earlier writes then restore that file to `_RESTORED`.
+_OLD_SOURCE = b"VALUE = 'old'\n"
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [py_compile.PycInvalidationMode.TIMESTAMP, py_compile.PycInvalidationMode.UNCHECKED_HASH],
+    ids=["timestamp-bytecode", "unchecked-hash-bytecode"],
+)
+@pytest.mark.parametrize(
+    ("form", "on_disk"),
+    [
+        pytest.param("disk", _RESTORED, id="run"),
+        pytest.param("restored", _OLD_SOURCE, id="prediction"),
+    ],
+)
+def test_beartype_claws_form_over_the_bytecode_an_import_cached_is_not_noted(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: py_compile.PycInvalidationMode,
+    form: str,
+    on_disk: bytes,
+) -> None:
+    """beartype.claw's form (a `get_code` that calls `super()`) loads `vr_rt` beside the bytecode
+    an earlier import cached of the file the disk holds, valid by its timestamp or an unchecked
+    hash. Python's source loader then loads that bytecode and reads no source: its read of the
+    module's own bytecode through the patched `get_data` is the load's own, so the module is not
+    noted. In the run the disk holds the restored source; in a prediction the run's writes
+    restore it over older bytes, the bytecode is not taken, and the restored source is read."""
+    root = tmp_path.resolve()
+    entry = root / "entry"
+    entry.mkdir()
+    placed = entry / "vr_rt.py"
+    placed.write_bytes(on_disk)
+    py_compile.compile(
+        str(placed),
+        cfile=importlib.util.cache_from_source(str(placed)),
+        invalidation_mode=mode,
+        doraise=True,
+    )
+    records = {} if form == "disk" else {str(placed): _helper_file(root / "objects", _RESTORED)}
+    hook = importlib.machinery.FileFinder.path_hook((_helper_loader("Beartype"), [".py"]))
+    monkeypatch.setattr(sys, "path_hooks", [hook, *sys.path_hooks])
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    monkeypatch.syspath_prepend(str(entry))
+    child = _helper_overlay(records, _Facts())
+
+    with _helper_installed(child):
+        outcome = _helper_load("vr_rt")
+
+    assert outcome == "'restored'"
+    assert child.unmodelled == []
+
+
 # The rows of the children's agreement tests, one for each rule the in-process rows above hold
 # loader by loader: the loader of `.py` files, the read of the loader's own the children note, if
 # any, and the bytes the disk holds at the module's file before the run, if any. A class that
 # takes `get_data` from elsewhere, also inside `LazyLoader`; a `get_code` of its own that reads
 # the file itself, judged at the load, over old bytes that do not compile; one that compiles
-# what `get_data` reads of the module's own file; and one whose `source_to_code` calls `super()`.
+# what `get_data` reads of the module's own file, also inside `LazyLoader`, which runs it later;
+# and one whose `source_to_code` calls `super()`.
 _AGREEMENT_ROWS = [
     pytest.param("OwnData", "get_data", None, id="own-get-data"),
     pytest.param("LazyOwnData", "get_data", None, id="lazy-own-get-data"),
-    pytest.param("LazyDirectData", "get_code", None, id="lazy-get-code-own-file-read-deferred"),
+    pytest.param(
+        "LazyDirectData",
+        None,
+        _BROKEN,
+        id="lazy-get-code-compiling-its-own-file-read-through-get-data",
+    ),
     pytest.param(
         "OwnCode", "get_code", _BROKEN, id="own-get-code-over-old-bytes-that-do-not-compile"
     ),
@@ -1292,6 +1396,21 @@ _AGREEMENT_ROWS = [
         "DirectData", None, _BROKEN, id="get-code-compiling-its-own-file-read-through-get-data"
     ),
     pytest.param("Transforming", None, None, id="source-to-code-super"),
+]
+
+# The probes' rows beside those: a `get_code` that reads the file with `open` inside `LazyLoader`,
+# judged once its load ran; and Python's source loader inside `LazyLoader`, the module imported
+# by a plain import alone, whose body runs before the probe's imports end, over old bytes that
+# do not compile or where the disk holds no file.
+_PROBE_ROWS = [
+    *_AGREEMENT_ROWS,
+    pytest.param(
+        "LazyOwnCode", "get_code", _BROKEN, id="lazy-get-code-compiling-its-file-read-with-open"
+    ),
+    pytest.param(
+        "LazySource", None, _BROKEN, id="lazy-source-loader-over-old-bytes-that-do-not-compile"
+    ),
+    pytest.param("LazySource", None, None, id="lazy-source-loader-where-the-disk-holds-no-file"),
 ]
 
 
@@ -1322,7 +1441,7 @@ def _helper_probe_project(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatc
     return root
 
 
-@pytest.mark.parametrize(("loader", "bypassed", "old"), _AGREEMENT_ROWS)
+@pytest.mark.parametrize(("loader", "bypassed", "old"), _PROBE_ROWS)
 def test_a_probe_refuses_through_a_loader_that_takes_its_reads_from_elsewhere_as_its_run_does(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1335,10 +1454,12 @@ def test_a_probe_refuses_through_a_loader_that_takes_its_reads_from_elsewhere_as
     earlier writes restore, which imports `copy`. The pool's check of a prediction refuses as the
     run's does, once the restore wrote the file: where the loader's class takes `get_data` from
     elsewhere, each probe ends at the first module it locates, and where its `get_code` reads the
-    file itself, at the end of that module's load, even where the prediction's old bytes do not
-    compile; either names the module, the loader and why, so every suspect is refused. Where
-    `get_code` compiles what `get_data` reads of the module's own file, or `source_to_code` calls
-    `super()`, the probes run the restored bytes and refuse copy.py alone."""
+    file itself, at the end of that module's load (inside `LazyLoader`, once the probe ran it),
+    even where the prediction's old bytes do not compile; either names the module, the loader
+    and why, so every suspect is refused. Where `get_code` compiles what `get_data` reads of the
+    module's own file, or `source_to_code` calls `super()`, the probes run the restored bytes and
+    refuse copy.py alone. A module `LazyLoader` defers runs before the probe's imports end, so
+    its body's import of `copy` is the probe's, and it runs the restored bytes in a prediction."""
     root = _helper_probe_project(tmp_path, monkeypatch)
     _helper_loader_startup(monkeypatch, tmp_path, loader)
     placed = tmp_path.resolve() / "library" / "vr_user.py"

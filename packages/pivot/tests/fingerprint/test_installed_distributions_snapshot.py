@@ -44,6 +44,7 @@ from pivot import (
     exceptions,
     fingerprint,
     import_origin,
+    installed_distribution_io,
     installed_distributions,
     loaded_source,
 )
@@ -742,7 +743,7 @@ def test_a_reached_package_is_walked_once_and_only_until_each_recordless_entry_h
     top_files = sorted(child.name for child in vendored.iterdir() if child.is_file())
     assert top_files == [".lock"], f"uv must leave .lock alone at the top of {vendored}"
     files_under = mocker.spy(installed_distributions, "_files_under")
-    real_path = mocker.spy(installed_distributions, "_real_path")
+    realpath = mocker.spy(installed_distribution_io.Reads, "realpath")
     nsco = os.path.realpath(site / "nsco")
     modules = {
         "company": installed_dists.module_loaded_from(site / "company" / "__init__.py"),
@@ -771,9 +772,7 @@ def test_a_reached_package_is_walked_once_and_only_until_each_recordless_entry_h
     walked = [call.args[0] for call in files_under.call_args_list]
     assert walked == walked_first, f"a second call must walk nothing: {walked}"
     under_nsco = [
-        call.args[0]
-        for call in real_path.call_args_list
-        if pathlib.Path(call.args[0]).is_relative_to(nsco)
+        call.args[1] for call in realpath.call_args_list if call.args[1].startswith(f"{nsco}/")
     ]
     assert under_nsco == [f"{nsco}/stray.py"], f"the walk must stop at stray.py: {under_nsco}"
 

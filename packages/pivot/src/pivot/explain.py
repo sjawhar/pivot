@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, NamedTuple
 from pivot import exceptions, project, registry, types
 from pivot.storage import (
     cache,
+    disk,
     listing,
     lock,
     path_forms,
@@ -15,7 +16,6 @@ from pivot.storage import (
     stage_files,
     state,
     track,
-    workspace,
 )
 from pivot.storage import store as store_mod
 from pivot.types import ArtifactIdentity, FileHashEntry, HashInfo, LockData, identity_from_key
@@ -256,7 +256,7 @@ class TrackedFiles(NamedTuple):
     start: state_dir_mod.View
 
 
-UNTRACKED = TrackedFiles(allow_missing=False, files=None, trie=None, start=workspace.DISK)
+UNTRACKED = TrackedFiles(allow_missing=False, files=None, trie=None, start=disk.DISK)
 """What the run's settle and ``pivot commit`` decide with: the disk alone."""
 
 

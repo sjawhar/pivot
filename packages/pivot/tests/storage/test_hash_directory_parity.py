@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 import pytest
 import xxhash
 
-from pivot.storage import cache, regular_file, state, workspace
+from pivot.storage import cache, disk, regular_file, state
 from pivot.types import DirHash
 
 # The listing bytes and their xxh64 values for `_helper_write_parity_tree`. A directory's
@@ -176,7 +176,7 @@ def test_hash_directory_record_matches_listing_bytes(
     root, cache_dir = _helper_parity_tree(tmp_path)
 
     result = cache.hash_directory(
-        root, cache_dir=cache_dir if with_cache else None, view=workspace.DISK, published=None
+        root, cache_dir=cache_dir if with_cache else None, view=disk.DISK, published=None
     )
 
     assert result["data"] == expected_listing
@@ -194,18 +194,14 @@ def test_hash_directory_gives_the_same_digest_through_the_state_db(tmp_path: pat
     """Hashing through a StateDB, on its first pass and from its cached hashes, and through a
     read-only one, gives the digest hashing without one gives."""
     root, cache_dir = _helper_parity_tree(tmp_path)
-    expected = cache.hash_directory(root, cache_dir=cache_dir, view=workspace.DISK, published=None)
+    expected = cache.hash_directory(root, cache_dir=cache_dir, view=disk.DISK, published=None)
 
     with state.StateDB(tmp_path / "state") as db:
-        first = cache.hash_directory(
-            root, db, cache_dir=cache_dir, view=workspace.DISK, published=None
-        )
-        second = cache.hash_directory(
-            root, db, cache_dir=cache_dir, view=workspace.DISK, published=None
-        )
+        first = cache.hash_directory(root, db, cache_dir=cache_dir, view=disk.DISK, published=None)
+        second = cache.hash_directory(root, db, cache_dir=cache_dir, view=disk.DISK, published=None)
     with state.StateDB(tmp_path / "state", readonly=True) as readonly_db:
         readonly = cache.hash_directory(
-            root, readonly_db, cache_dir=cache_dir, view=workspace.DISK, published=None
+            root, readonly_db, cache_dir=cache_dir, view=disk.DISK, published=None
         )
 
     assert first == expected
@@ -223,10 +219,10 @@ def test_hash_directory_skips_hash_caching_for_a_path_too_long_for_the_state_db(
         nested = nested / (f"level{level}" + "d" * 50)
     nested.mkdir(parents=True)
     (nested / "leaf.txt").write_text("leaf")
-    expected = cache.hash_directory(root, view=workspace.DISK, published=None)
+    expected = cache.hash_directory(root, view=disk.DISK, published=None)
 
     with state.StateDB(tmp_path / "state") as db:
-        result = cache.hash_directory(root, db, view=workspace.DISK, published=None)
+        result = cache.hash_directory(root, db, view=disk.DISK, published=None)
 
     assert result == expected
 
@@ -253,7 +249,7 @@ def _helper_floor_cpu_ns(files: list[pathlib.Path]) -> int:
 
 def _helper_hash_directory_cpu_ns(root: pathlib.Path) -> int:
     start = time.process_time_ns()
-    cache.hash_directory(root, view=workspace.DISK, published=None)
+    cache.hash_directory(root, view=disk.DISK, published=None)
     return time.process_time_ns() - start
 
 
@@ -299,7 +295,7 @@ def test_hash_directory_costs_little_more_than_reading_its_files(
     with monkeypatch.context() as patch:
         patch.setattr(regular_file, "open_regular_file", counted_open)
         patch.setattr(cache, "_hash_contents", counted_hash)
-        cache.hash_directory(root, view=workspace.DISK, published=None)
+        cache.hash_directory(root, view=disk.DISK, published=None)
     each_once = {os.fspath(path): 1 for path in files}
     assert (opened, hashed) == (each_once, each_once)
 
@@ -308,7 +304,7 @@ def test_hash_directory_costs_little_more_than_reading_its_files(
         pytest.skip(f"process CPU time steps by {tick / 1e6:.0f} ms here")
     small_root = tmp_path / "small"
     small = _helper_write_files(small_root, 1024)
-    cache.hash_directory(small_root, view=workspace.DISK, published=None)
+    cache.hash_directory(small_root, view=disk.DISK, published=None)
     _helper_floor_cpu_ns(small)
     ratios = list[float]()
     for _ in range(10):
@@ -330,10 +326,10 @@ def test_hash_directory_hashes_a_name_that_is_not_utf8_through_the_state_db(
     root = tmp_path / "corpus"
     root.mkdir()
     (root / os.fsdecode(b"\xff.bin")).write_bytes(b"x")
-    expected = cache.hash_directory(root, view=workspace.DISK, published=None)
+    expected = cache.hash_directory(root, view=disk.DISK, published=None)
 
     with state.StateDB(tmp_path / "state") as db:
-        result = cache.hash_directory(root, db, view=workspace.DISK, published=None)
+        result = cache.hash_directory(root, db, view=disk.DISK, published=None)
 
     assert result == expected
 
@@ -354,7 +350,7 @@ def test_hash_directory_reads_nothing_through_a_symlink(
     (root / "sub" / "kept.txt").write_text("kept")
     cache_dir = tmp_path / "cache" / "files"
     cache_dir.mkdir(parents=True)
-    expected = cache.hash_directory(root, cache_dir=cache_dir, view=workspace.DISK, published=None)
+    expected = cache.hash_directory(root, cache_dir=cache_dir, view=disk.DISK, published=None)
     (root / "sub" / "escape").symlink_to(outside, target_is_directory=True)
     (root / "sub" / "secret-link.txt").symlink_to(outside / "secret.txt")
     base_link = tmp_path / "base-link"
@@ -370,10 +366,10 @@ def test_hash_directory_reads_nothing_through_a_symlink(
 
     with state.StateDB(tmp_path / "state") as db:
         through_root = cache.hash_directory(
-            root, db, cache_dir=cache_dir, view=workspace.DISK, published=None
+            root, db, cache_dir=cache_dir, view=disk.DISK, published=None
         )
         through_link = cache.hash_directory(
-            base_link, db, cache_dir=cache_dir, view=workspace.DISK, published=None
+            base_link, db, cache_dir=cache_dir, view=disk.DISK, published=None
         )
 
     assert through_root == expected, "A symlink to anything outside adds nothing to the manifest"
@@ -397,20 +393,20 @@ def test_hash_directory_lists_each_name_of_a_hard_link(tmp_path: pathlib.Path) -
     (with_copy / "sub" / "twin.txt").write_text("top")
 
     with state.StateDB(tmp_path / "state") as db:
-        result = cache.hash_directory(root, db, view=workspace.DISK, published=None)
+        result = cache.hash_directory(root, db, view=disk.DISK, published=None)
 
-    assert result == cache.hash_directory(with_copy, view=workspace.DISK, published=None)
+    assert result == cache.hash_directory(with_copy, view=disk.DISK, published=None)
 
 
 def test_hash_directory_leaves_out_a_fifo(tmp_path: pathlib.Path) -> None:
     """A FIFO is neither a file nor a directory of the artifact: never opened, never listed."""
     root = tmp_path / "tree"
     _helper_plain_tree(root)
-    expected = cache.hash_directory(root, view=workspace.DISK, published=None)
+    expected = cache.hash_directory(root, view=disk.DISK, published=None)
     os.mkfifo(root / "sub" / "pipe")
 
     with state.StateDB(tmp_path / "state") as db:
-        result = cache.hash_directory(root, db, view=workspace.DISK, published=None)
+        result = cache.hash_directory(root, db, view=disk.DISK, published=None)
 
     assert result == expected
 
@@ -421,14 +417,12 @@ def test_hash_directory_leaves_out_a_dangling_cache_object_link(tmp_path: pathli
     _helper_plain_tree(root)
     cache_dir = tmp_path / "cache" / "files"
     cache_dir.mkdir(parents=True)
-    expected = cache.hash_directory(root, cache_dir=cache_dir, view=workspace.DISK, published=None)
+    expected = cache.hash_directory(root, cache_dir=cache_dir, view=disk.DISK, published=None)
     gone = cache.get_cache_path(cache_dir, xxhash.xxh64(b"gone").hexdigest())
     (root / "sub" / "gone.txt").symlink_to(gone)
 
     with state.StateDB(tmp_path / "state") as db:
-        result = cache.hash_directory(
-            root, db, cache_dir=cache_dir, view=workspace.DISK, published=None
-        )
+        result = cache.hash_directory(root, db, cache_dir=cache_dir, view=disk.DISK, published=None)
 
     assert result == expected
 
@@ -439,7 +433,7 @@ def test_hash_directory_skips_a_file_removed_after_the_walk_lists_it(
     """A file deleted between the walk and its stat is left out, with no error."""
     root = tmp_path / "tree"
     _helper_plain_tree(root)
-    expected = cache.hash_directory(root, view=workspace.DISK, published=None)
+    expected = cache.hash_directory(root, view=disk.DISK, published=None)
     (root / "sub" / "doomed.txt").write_text("doomed")
     real_scandir = os.scandir
 
@@ -455,7 +449,7 @@ def test_hash_directory_skips_a_file_removed_after_the_walk_lists_it(
     monkeypatch.setattr(os, "scandir", scandir_then_remove)
 
     with state.StateDB(tmp_path / "state") as db:
-        result = cache.hash_directory(root, db, view=workspace.DISK, published=None)
+        result = cache.hash_directory(root, db, view=disk.DISK, published=None)
 
     assert result == expected
     assert not (root / "sub" / "doomed.txt").exists()

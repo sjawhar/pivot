@@ -73,7 +73,7 @@ from pivot import (
 )
 from pivot import state_dir as state_dir_mod
 from pivot.executor import admission, tracked_restore, worker
-from pivot.storage import cache, naming, ownership, track, workspace
+from pivot.storage import cache, disk, naming, ownership, track, workspace
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import OnError, OutputMessage, StageResult, StageStatus
@@ -4318,7 +4318,7 @@ def verify_tracked_files(  # noqa: PLR0913 - the run's options for its pre-fligh
         view: How a prediction's discovery of the tracked files, the control-path check of the
             restores and the hashes of every pass read the workspace: the start's view
             (``lock.view_of`` of its foresight), which holds nothing before this pass;
-            ``workspace.DISK`` in the run.
+            ``disk.DISK`` in the run.
 
     Returns:
         The tracked files still missing (the absolute normalized paths discovery gives),
@@ -4423,7 +4423,7 @@ def verify_tracked_files(  # noqa: PLR0913 - the run's options for its pre-fligh
     # The run's check reads the disk once its restores ran; a prediction's, the workspace as the
     # plan's restores and the removals they make leave it
     if writes:
-        left: state_dir_mod.View = workspace.DISK
+        left: state_dir_mod.View = disk.DISK
     else:
         left = workspace.Foreseen.empty()
         left.apply(found.effects)

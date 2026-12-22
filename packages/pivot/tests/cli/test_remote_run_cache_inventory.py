@@ -65,7 +65,7 @@ import yaml
 from pivot import cli, run_history, types
 from pivot.cli import _run_common
 from pivot.remote import keys, storage
-from pivot.storage import listing, lock, state, workspace
+from pivot.storage import disk, listing, lock, state
 from tests import buckets, conftest, helpers
 from tests.cli import test_shared_run_cache as shared
 
@@ -189,7 +189,7 @@ def test_a_v0_11_3_lock_reads_the_same(tmp_path: pathlib.Path) -> None:
         plan_lock.output_listing_path(_PLAN),
         _PLAN_RECORD,
         None,
-        view=workspace.DISK,
+        view=disk.DISK,
         published=None,
     )
 

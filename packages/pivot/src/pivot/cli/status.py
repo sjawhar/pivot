@@ -134,15 +134,16 @@ def _left_by_the_run(
     pipeline: PipelineLike, targets: list[str] | None, walked: status_mod.WalkResult
 ) -> status_mod.WalkResult | None:
     """What a ``pivot repro`` of ``targets`` leaves, as the command's walk of that run
-    (``walked``) and the run's own checks before and while it starts decide it, each asked
-    read-only, as its dry run asks it, holding back their warnings: the run's start, walking
-    nothing (``cli_helpers.predicted_start``, on a copy of the pipeline, as a start resets the
-    expansions the walk registered), where it refuses before any stage, a file it cannot read
-    (``OSError``) among the refusals, leaves every file as it stands, so None; where the run's
-    pool refuses to start (``cli_helpers.refuse_as_the_pool_start``), the state of the walk at
-    that point (``WalkResult.pool_start_state``); else the walk. As the run, it takes only the
-    pool check's refusal (``exceptions.HiddenDependencyError``) as one, and raises any other
-    error of that check."""
+    (``walked``, which keeps its state at the pool start) and the run's own checks before and
+    while it starts decide it, each asked read-only, as its dry run asks it, holding back their
+    warnings: the run's start, walking nothing (``cli_helpers.predicted_start``, on a copy of
+    the pipeline, as a start resets the expansions the walk registered), where it refuses before
+    any stage, a file it cannot read (``OSError``) among the refusals, leaves every file as it
+    stands, so None; where the run's pool refuses to start
+    (``cli_helpers.refuse_as_the_pool_start``), the state of the walk at that point
+    (``WalkResult.pool_start_state``); else the walk. As the run, it takes only the pool check's
+    refusal (``exceptions.HiddenDependencyError``) as one, and raises any other error of that
+    check."""
     try:
         with _warnings_held_back():
             cli_helpers.predicted_start(
@@ -160,14 +161,12 @@ def _left_by_the_run(
             )
     except (exceptions.PivotError, OSError):
         return None
-    at_pool_start = walked.pool_start_state
-    if at_pool_start is None:
-        return walked
     try:
         with _warnings_held_back():
-            cli_helpers.refuse_as_the_pool_start(pipeline, at_pool_start)
+            cli_helpers.refuse_as_the_pool_start(pipeline, walked)
     except exceptions.HiddenDependencyError:
-        return at_pool_start
+        assert walked.pool_start_state is not None, "the pool refuses only where it starts"
+        return walked.pool_start_state
     return walked
 
 
@@ -245,7 +244,13 @@ def explained(  # noqa: PLR0913 - the run's options beside its start
     """
     pipeline = cli_helpers.get_pipeline()
     walked = status_mod.walk_plan(
-        pipeline, started, remote, force=force, allow_missing=allow_missing, writes=False
+        pipeline,
+        started,
+        remote,
+        force=force,
+        allow_missing=allow_missing,
+        writes=False,
+        pool_start=not watching,
     )
     if not watching:
         cli_helpers.refuse_as_the_pool_start(pipeline, walked)
@@ -359,6 +364,7 @@ def status(  # noqa: PLR0913 - one value per option
                 run_cache_remote,
                 single_stage=False,
                 force=False,
+                pool_start=True,
             )
     expansion_result = walked.mapped
 
