@@ -1,162 +1,62 @@
 name: Benchmark
-# A dispatch's request_id, which `legion gh` sends once cybermonklabs/legion#9592 lands, and
-# finds this run by after a lost answer; a run of any other start keeps GitHub's own title.
-run-name: ${{ inputs.request_id && format('{0} · {1}', github.workflow, inputs.request_id) || '' }}
+# Scratch-branch measurement, not a gate: profile cold `pivot repro` runs of two builds,
+# interleaved, on the benchmark's runner class (benchmarks/prof_driver.py).
+run-name: ${{ format('profile · {0}', inputs.request_id || github.run_id) }}
 
-# A pull request runs the benchmark only when it carries the `benchmark` label (AGENTS.md says
-# when one gets it): eight jobs, about 130 job-minutes, on the hosted-job cap that every repository
-# of the sjawhar account shares. It runs every project except the 1,000-stage ones, so each job
-# stays well under an hour. The weekly schedule and manual runs add the 1,000-stage projects; a
-# manual run measures only the projects its `projects` input names, when it names any. A red
-# weekly run opens an issue with its comparisons (the `report` job).
 on:
-  pull_request:
-    # ready_for_review: a draft runs no job of this workflow (every job below carries the draft
-    # condition), so marking a pull request that carries `benchmark` ready is what runs them on its
-    # head. Set the repository variable CI_RUN_DRAFT_PRS to `true` to run drafts again (the same
-    # switch in pr-and-main.yaml).
-    # labeled: adding `benchmark` to a ready pull request runs the jobs on its head; adding any
-    # other label skips them. No `unlabeled`: removing `benchmark` starts no run, so a running
-    # benchmark finishes, and the pull request's later pushes skip every job.
-    types: [opened, synchronize, reopened, ready_for_review, labeled]
-  schedule:
-    - cron: "0 6 * * 1"
   workflow_dispatch:
     inputs:
-      base:
-        description: Ref measured as the base (for an A/A run, the same as head)
-        default: main
-      head:
-        description: Ref measured as the head
-        default: main
       projects:
-        description: Projects to measure, as a JSON list such as ["chain-100"]; empty measures all
-        default: ""
-      report:
-        description: Open an issue when the run is red, as the weekly run does
-        type: boolean
-        default: false
+        description: Projects to profile, as a JSON list
+        default: '["diamond-10", "fan-100"]'
+      reps:
+        description: Cold runs per build
+        default: "8"
+      a:
+        default: f10785ec527d5a7ef5fa8fdcec644997c4ddfa85
+      b:
+        default: dd10477075a7ea9c86aada22ac044ccfda93f801
       request_id:
-        description: The id `legion gh` gives a dispatch, which this run's title carries; leave it empty
         type: string
         required: false
         default: ""
 
 env:
   UV_VERSION: 0.9.18
-  # 48 keeps multi below the per-PR limit; thresholds use 3x the largest absolute A/A change of the median per-rep ratio, with a 2% floor.
-  BENCH_REPS: 48
 
-# As in pr-and-main.yaml: the runs of one pull request cancel each other, so a push frees the
-# runners of the run it replaced. The weekly run, a workflow_dispatch run (an A/A calibration
-# sample among them) and a run that will skip every job each take a group of their own, the run
-# id, so nothing cancels them and they cancel nothing. A pull-request run skips every job when the
-# pull request is a draft, when it does not carry `benchmark`, or when the event adds another
-# label, so adding an unrelated label never cancels a running benchmark. This condition and the
-# `if` of the unit and bench jobs are the same; change all three together. A test in
-# benchmarks/test_workflow.py evaluates all three for each kind of event and fails when they
-# disagree. The report job runs only after a weekly or manual run.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && (github.event.pull_request.draft != true || vars.CI_RUN_DRAFT_PRS == 'true') && contains(github.event.pull_request.labels.*.name, 'benchmark') && (github.event.action != 'labeled' || github.event.label.name == 'benchmark') && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-# The jobs only read the repository, and no step after a checkout needs its git credentials. The
-# report job alone also writes issues.
 permissions:
   contents: read
 
 jobs:
-  unit:
-    if: >-
-      github.event_name != 'pull_request' || (
-      (github.event.pull_request.draft != true || vars.CI_RUN_DRAFT_PRS == 'true') &&
-      contains(github.event.pull_request.labels.*.name, 'benchmark') &&
-      (github.event.action != 'labeled' || github.event.label.name == 'benchmark'))
+  profile:
     runs-on: ubuntu-24.04
-
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          persist-credentials: false
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@85856786d1ce8acfbcc2f13a5f3fbd6b938f9f41 # v7.1.2
-        with:
-          version: "${{ env.UV_VERSION }}"
-          enable-cache: true
-          cache-dependency-glob: uv.lock
-
-      - name: Set up Python
-        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
-        with:
-          python-version-file: pyproject.toml
-
-      - name: Install dependencies
-        run: uv sync --all-extras --all-groups --locked
-
-      - name: Test the harness
-        run: uv run pytest benchmarks -p no:randomly
-
-  bench:
-    if: >-
-      github.event_name != 'pull_request' || (
-      (github.event.pull_request.draft != true || vars.CI_RUN_DRAFT_PRS == 'true') &&
-      contains(github.event.pull_request.labels.*.name, 'benchmark') &&
-      (github.event.action != 'labeled' || github.event.label.name == 'benchmark'))
-    runs-on: ubuntu-24.04
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 60 || 240 }}
-    name: bench (${{ matrix.project }})
+    timeout-minutes: 120
+    name: profile (${{ matrix.project }})
     strategy:
       fail-fast: false
       matrix:
-        project: >-
-          ${{ fromJSON(github.event_name == 'pull_request'
-          && '["multi","chain-10","chain-100","fan-10","fan-100","diamond-10","diamond-100"]'
-          || inputs.projects
-          || '["multi","chain-10","chain-100","chain-1000","fan-10","fan-100","fan-1000","diamond-10","diamond-100","diamond-1000"]') }}
+        project: ${{ fromJSON(inputs.projects) }}
 
     steps:
-      # A pull request is measured as GitHub merges it: the head is the merge commit, whose
-      # workflow file and harness are the ones running, and the base is its first parent.
-      - name: Check out the head
+      - name: Check out the harness
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          ref: ${{ github.event_name == 'pull_request' && github.sha || inputs.head || 'main' }}
-          path: head
-          fetch-depth: 0
+          path: harness
           persist-credentials: false
 
-      - name: Choose the base
-        id: base
-        working-directory: head
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          MERGE_SHA: ${{ github.sha }}
-          INPUT_BASE: ${{ inputs.base }}
-        run: |-
-          if [ "$EVENT_NAME" = pull_request ]; then
-            git rev-parse --verify "$MERGE_SHA^1"
-            echo "ref=$(git rev-parse "$MERGE_SHA^1")" >> "$GITHUB_OUTPUT"
-          elif [ -n "$INPUT_BASE" ]; then
-            echo "ref=$INPUT_BASE" >> "$GITHUB_OUTPUT"
-          else
-            # The weekly run compares main with main as it was a week earlier.
-            echo "ref=$(git rev-list -1 --before='7 days ago' origin/main)" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Check out the base
+      - name: Check out A
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          ref: ${{ steps.base.outputs.ref }}
-          path: base
+          ref: ${{ inputs.a }}
+          path: a
           persist-credentials: false
 
-      # The report job names each project from this file: the only artifact a run uploads is
-      # downloaded without the directory that carries its name.
-      - name: Record the project
-        env:
-          PROJECT: ${{ matrix.project }}
-        run: mkdir -p results && echo "$PROJECT" > results/project
+      - name: Check out B
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ inputs.b }}
+          path: b
+          persist-credentials: false
 
       - name: Install uv
         uses: astral-sh/setup-uv@85856786d1ce8acfbcc2f13a5f3fbd6b938f9f41 # v7.1.2
@@ -168,101 +68,30 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
         with:
-          python-version-file: head/pyproject.toml
+          python-version-file: harness/pyproject.toml
 
-      - name: Build the base and the head in two venvs
+      - name: Build the two venvs
         run: |-
-          (cd base && uv sync --locked --no-dev --package pivot --compile-bytecode)
-          (cd head && uv sync --locked --no-dev --package pivot --compile-bytecode)
+          for v in a b; do
+            (cd "$v" && uv sync --locked --no-dev --package pivot --compile-bytecode)
+          done
 
-      # status, verify and `repro --dry-run` read the mount table, so their cost can grow with the
-      # number of mount points; the log records how many this runner has.
-      - name: Count the mount points
-        run: wc -l < /proc/self/mountinfo
-
-      - name: Run base and head interleaved
+      - name: Profile cold runs, interleaved
+        env:
+          REPS: ${{ inputs.reps }}
         run: >-
-          python head/benchmarks/run.py --project ${{ matrix.project }}
-          --variant "base=$GITHUB_WORKSPACE/base/.venv/bin/pivot"
-          --variant "head=$GITHUB_WORKSPACE/head/.venv/bin/pivot"
-          --reps "$BENCH_REPS" --work "$RUNNER_TEMP/bench" --out-dir results
+          python harness/benchmarks/prof_driver.py --project ${{ matrix.project }}
+          --variant "a=$GITHUB_WORKSPACE/a/.venv/bin/python"
+          --variant "b=$GITHUB_WORKSPACE/b/.venv/bin/python"
+          --reps "$REPS" --work "$RUNNER_TEMP/prof" --out "$GITHUB_WORKSPACE/prof-out"
 
-      # The comparison also goes to results/comparison.txt, which the upload below keeps for the
-      # report job.
-      - name: Compare head with base
-        run: |-
-          echo "base $(git -C base rev-parse HEAD) head $(git -C head rev-parse HEAD)" > results/comparison.txt
-          status=0
-          python head/benchmarks/compare.py results/base.jsonl results/head.jsonl \
-            --threshold-file head/benchmarks/threshold.json >> results/comparison.txt 2>&1 || status=$?
-          cat results/comparison.txt
-          exit "$status"
-
-      - name: Thresholds this run would set (an A/A run's when base and head build the same pivot)
+      - name: Compare A with B
         if: always()
-        run: python head/benchmarks/compare.py results/base.jsonl results/head.jsonl --derive-threshold
+        run: python harness/benchmarks/prof_compare.py prof-out a b 30
 
-      - name: Upload the result files and the comparison
+      - name: Upload the profiles
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: benchmark-${{ matrix.project }}
-          path: results/
-
-  # A red weekly run, or a manual run with `report` set, opens one issue that holds each
-  # project's comparison, so that a regression on main reaches a person. The condition reads the
-  # jobs' results instead of `failure()`: a job GitHub stops at `timeout-minutes` ends
-  # `cancelled`, and `failure()` is false then, so the regression large enough to run a bench job
-  # out of its 240 minutes would be the one nobody hears about.
-  report:
-    needs: [unit, bench]
-    if: >-
-      always() && (github.event_name == 'schedule' || inputs.report) &&
-      (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
-    runs-on: ubuntu-24.04
-    permissions:
-      issues: write
-
-    steps:
-      - name: Download the comparisons
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: benchmark-*
-          path: artifacts
-
-      - name: Open an issue
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          EVENT_NAME: ${{ github.event_name }}
-          RUN_ID: ${{ github.run_id }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          UNIT_RESULT: ${{ needs.unit.result }}
-          BENCH_RESULT: ${{ needs.bench.result }}
-        run: |-
-          shopt -s nullglob
-          {
-            echo "The $EVENT_NAME run of Benchmark is red: $RUN_URL"
-            echo
-            echo "Harness tests: $UNIT_RESULT. Benchmark jobs: $BENCH_RESULT."
-            echo
-            echo "Each project's comparison follows. A project without one stopped before it compared; its job log says why."
-            # One artifact downloads into artifacts/ itself, several into a directory each.
-            for project in artifacts/project artifacts/*/project; do
-              # `nullglob` drops only the glob that matches nothing; the first word is a plain
-              # path, and a run with several artifacts has no file there.
-              [ -f "$project" ] || continue
-              dir=$(dirname "$project")
-              echo
-              echo "## $(cat "$project")"
-              echo
-              if [ -f "$dir/comparison.txt" ]; then
-                echo '```'
-                cat "$dir/comparison.txt"
-                echo '```'
-              else
-                echo "No comparison."
-              fi
-            done
-          } > issue.md
-          gh issue create --title "Benchmark: the $EVENT_NAME run $RUN_ID is red" --body-file issue.md
+          name: profile-${{ matrix.project }}
+          path: prof-out/
