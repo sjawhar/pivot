@@ -649,11 +649,13 @@ in Python's filesystem finder tables read changed files through the view when
 they use Python's own file loaders. Pivot reads `get_data` and `path_stats` from
 the loader's class, so it cannot measure a class that overrides either, even
 when the override calls `super()`. It measures a loader with a `get_code` of its
-own when that load reads the module's own file through the patched `get_data`,
-or the bytecode Python's source loader cached of that file; a load that reads
-only another file is not measured. Python's `importlib.util.LazyLoader` is
-checked through the loader it wraps: the probe runs each module it defers before
-its imports end, and judges that load then. When Pivot cannot measure the
+own only when that load reads the module's own file through the patched
+`get_data`, or the bytecode Python's source loader cached of that file; a load
+that reads only another file, or reads the module's file with `open()`, is not
+measured. Python's `importlib.util.LazyLoader` is checked through the loader it
+wraps: the probe runs each module it defers before its imports end, and judges
+that load then, so a wrapped `get_code` that reads its file with `open()` is
+refused too. When Pivot cannot measure the
 loader's reads, the probe ends at its module and the pool refuses every
 suspected file, naming the module, loader class and reason. This also applies
 when user code catches the first refusal. A class read is checked at lookup, so

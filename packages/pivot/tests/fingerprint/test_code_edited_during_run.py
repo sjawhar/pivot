@@ -1251,7 +1251,7 @@ def test_helper_imported_before_discovery_and_edited_before_it_is_never_reused(
 
     assert "Pivot cannot trust the code of user module 'helpers'" in first, first
     assert "pivot did not see it compile" in first, first
-    assert "because its file changed after this process started" in first, first
+    assert f"because {loaded_source._CHANGED_AT_START}" in first, first
     assert "unreadable-source:helpers" in _lock(project, "use_plain")
     assert second["p/use_plain"][0] == "ran", second
 

@@ -150,7 +150,7 @@ def test_each_in_process_invocation_reads_an_edited_state_dir(
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.delenv("PIVOT_CACHE_DIR", raising=False)
     monkeypatch.chdir(root)
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
     located_cache = mocker.spy(config, "locate_cache_dir")
 
     cli.cli.main(["status"], standalone_mode=False)
@@ -190,7 +190,7 @@ def test_init_force_preserves_external_state_dir_gitignore(
         configured_state_dir = str(external_state_dir)
     (root / ".pivot" / "config.yaml").write_text(f"core:\n  state_dir: {configured_state_dir}\n")
     monkeypatch.chdir(root)
-    project._project_root_cache = None
+    project.forget_root()
     config_io.clear_config_cache()
 
     result = runner.invoke(cli.cli, ["init", "--force"])
@@ -210,7 +210,7 @@ def test_init_force_preserves_project_root_gitignore(
     (root / ".pivot").mkdir()
     (root / ".pivot" / "config.yaml").write_text("core:\n  state_dir: .\n")
     monkeypatch.chdir(root)
-    project._project_root_cache = None
+    project.forget_root()
     config_io.clear_config_cache()
 
     result = runner.invoke(cli.cli, ["init", "--force"])
@@ -233,7 +233,7 @@ def test_init_force_preserves_symlinked_internal_state_gitignore(
     (root / ".pivot").mkdir()
     (root / ".pivot" / "config.yaml").write_text("core:\n  state_dir: state\n")
     monkeypatch.chdir(root)
-    project._project_root_cache = None
+    project.forget_root()
     config_io.clear_config_cache()
 
     result = runner.invoke(cli.cli, ["init", "--force"])
@@ -273,7 +273,7 @@ def test_init_force_preserves_existing_configured_state_ignore(
     (root / ".pivot").mkdir()
     (root / ".pivot" / "config.yaml").write_text(f"core:\n  state_dir: {configured_state_dir}\n")
     monkeypatch.chdir(root)
-    project._project_root_cache = None
+    project.forget_root()
     config_io.clear_config_cache()
 
     result = runner.invoke(cli.cli, ["init", "--force"])
@@ -310,7 +310,7 @@ def test_init_writes_gitignore_to_the_configured_state_dir(
     with runner.isolated_filesystem(temp_dir=tmp_path):
         root = pathlib.Path.cwd()
         _configure_state_dir(root)
-        project._project_root_cache = None
+        project.forget_root()
 
         result = runner.invoke(cli.cli, ["init", "--force"])
 

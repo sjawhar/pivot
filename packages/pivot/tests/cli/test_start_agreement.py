@@ -265,7 +265,7 @@ def _invoke(
 ) -> click.testing.Result:
     """`pivot <argv>` in project ``root``, in this process, with ``case``'s causes."""
     with contextlib.chdir(root), _around(case, root) if case else contextlib.nullcontext():
-        project._project_root_cache = None
+        project.forget_root()
         return click.testing.CliRunner().invoke(cli.cli, list(argv))
 
 
@@ -1284,7 +1284,7 @@ def _decided(
     the pipeline loaded as a command loads it, the ``after_load`` hook called on it; or the error
     the load or the call raises."""
     with contextlib.chdir(root), _around(case, root) as after_load, api.project_scope(root):
-        project._project_root_cache = None
+        project.forget_root()
         try:
             pipeline = discovery.discover_pipeline(project_root=root)
             assert pipeline is not None

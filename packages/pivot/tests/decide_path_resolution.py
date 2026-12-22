@@ -73,10 +73,17 @@ view type is one of them, or a class that defines each method one of them declar
 (``view_classes``)."""
 
 
+VIEW_MODULES = frozenset({"storage/disk.py", "storage/workspace.py"})
+"""The view's own modules, where ``DISK`` is the view in every function: the run's view's
+(``disk.Disk``) and the prediction's (``workspace.Foreseen``). Named, not derived, so that a class
+of another module that defines every method of the view's protocol does not exempt that module;
+the guard holds this to ``view_modules`` of its modules."""
+
+
 def view_modules(sources: Mapping[str, ast.Module]) -> frozenset[str]:
-    """The view's own modules among ``sources``, where ``DISK`` is the view in every function:
-    each that defines a class with every method the view's protocol (``state_dir.View``)
-    declares, the run's view's (``disk.Disk``) and the prediction's (``workspace.Foreseen``)."""
+    """The modules among ``sources`` that define a class with every method the view's protocol
+    (``state_dir.View``) declares: the view's own modules (``VIEW_MODULES``), where no other
+    module defines such a class."""
     module, name = VIEW_PROTOCOLS[0]
     protocol = next(
         node

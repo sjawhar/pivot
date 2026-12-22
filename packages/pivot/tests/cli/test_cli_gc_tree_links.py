@@ -268,7 +268,7 @@ def test_pg7_one_run_removes_objects_before_trees_whatever_their_paths(
     (cache_dir / naming.OBJECTS_DIR).symlink_to(store, target_is_directory=True)
     space = gc_project.workspace(root, cache_dir)
     monkeypatch.chdir(root)
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
     tree = gc_project.publish_tree(space, "own-root-output")
     assert gc_project.trees(space) == {tree["record"]["hash"]}, "the tree is under the own root"
     assert os.path.realpath(

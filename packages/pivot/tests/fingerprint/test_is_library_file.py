@@ -133,7 +133,7 @@ def test_is_library_file_leaves_flits_editable_link_user_code_through_a_linked_p
     libs = tmp_path / "libs"
     libs.symlink_to(site, target_is_directory=True)
     monkeypatch.setattr(sys, "path", [str(libs)])
-    asked_editable = mocker.spy(installed_distributions, "listed_by_editable")
+    asked_editable = mocker.spy(installed_distributions, "editable_record_lists")
 
     found = [fingerprint.is_library_file(str(entry / source)) for entry in (site, libs)]
 
@@ -189,8 +189,8 @@ def test_is_library_file_judges_a_project_file_linked_into_site_packages_as_in_a
     symlink` leaves one. `fingerprint.is_library_file` takes the project file as library code in
     both: where `mod.py` is a copy, the project file's resolved path lies in `site-packages`;
     where it is a link, the project file's resolved path lies in the cache, and Pivot follows the
-    project file's link to `site-packages/mod.py` (`fingerprint.judged_file`), a link under a
-    library path that no editable install's RECORD lists, and decides there."""
+    project file's link to `site-packages/mod.py` (the first of `fingerprint._places`), a link
+    under a library path that no editable install's RECORD lists, and decides there."""
     site = _helper_site(tmp_path)
     if layout == "copied":
         (site / "mod.py").write_text("MOD = 1\n")
@@ -224,7 +224,7 @@ def test_is_library_file_leaves_a_project_file_linked_to_an_editable_installs_li
     installed_dists.flit_symlink_install(site, checkout, "flitlib.py")
     linked = _helper_project_link(tmp_path, "flitlib.py", site / "flitlib.py")
     monkeypatch.setattr(sys, "path", [str(linked.parent), str(site)])
-    asked_editable = mocker.spy(installed_distributions, "listed_by_editable")
+    asked_editable = mocker.spy(installed_distributions, "editable_record_lists")
 
     found = [fingerprint.is_library_file(str(file)) for file in (linked, site / "flitlib.py")]
 
@@ -245,7 +245,7 @@ def test_is_library_file_takes_a_project_file_linked_outside_every_library_path_
     (shared / "helpers.py").write_text("HELP = 1\n")
     linked = _helper_project_link(tmp_path, "helpers.py", shared / "helpers.py")
     monkeypatch.setattr(sys, "path", [str(linked.parent), str(shared)])
-    asked_editable = mocker.spy(installed_distributions, "listed_by_editable")
+    asked_editable = mocker.spy(installed_distributions, "editable_record_lists")
 
     found = fingerprint.is_library_file(str(linked))
 

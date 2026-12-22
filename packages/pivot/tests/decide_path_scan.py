@@ -29,13 +29,16 @@ weak reference ``fingerprint._ExpectedDefaults`` holds). A read is also:
   stands: the call that takes it (``disk.DISK in listing.read(path, view=disk.DISK)``),
   else its statement, or the expression of a compound one (``disk.DISK in view is
   disk.DISK``), or a default with its parameter (``view=disk.DISK``);
-- an empty or absent walk state made in place, except in the view's own module or a named
+- an empty or absent walk state made in place, except in the view's own modules or a named
   factory (``STATE_FACTORIES``) that delegates its initial state to its callers: a foresight's
-  ``empty`` or ``with_bits`` (``lock.ForeseenStores.empty(cache_dir)``,
-  ``workspace.Foreseen.with_bits(bits)``), and what the run's downloads publish made anew
-  (``cache.Published(cache_dir)``). Other state methods, including ``copy`` and ``lock_stores``,
-  retain their callers' state and get no exemption. Each fresh state is keyed where it stands,
-  as a use of the disk is: the guard's outside list names each allowed place;
+  ``empty`` or ``with_bits``, called through its class, an instance of it, its ``type()`` or
+  ``__class__`` (``lock.ForeseenStores.empty(cache_dir)``, ``self.empty(cache_dir)``,
+  ``type(self).empty(cache_dir)``, ``workspace.Foreseen.with_bits(bits)``), or through a view or
+  its ``type()`` (``self.view.empty()``: only the prediction's view has one), or named as a value
+  (``functools.partial(ForeseenStores.empty, cache_dir)``); and what the run's downloads publish
+  made anew (``cache.Published(cache_dir)``). Other state methods, including ``copy`` and
+  ``lock_stores``, retain their callers' state and get no exemption. Each fresh state is keyed
+  where it stands, as a use of the disk is: the guard's outside list names each allowed place;
 - a call that gives None, or a name each binding of which can be None, for a foresight parameter
   (below), or one of what the run's downloads publish (``decide_path_resolution.STATE_TYPES``),
   of the function it calls, with a default or without, which then takes the run's branch and
@@ -55,12 +58,19 @@ weak reference ``fingerprint._ExpectedDefaults`` holds). A read is also:
   field's default, is counted where it is made (``status._WalkInputs(..., foresight=None)``);
 - a call of a function of the standard library that reads files by a name the guard's ``NAMES``
   cannot hold on any receiver (``MODULE_READS``: ``inspect.getsourcefile``,
-  ``importlib.metadata.distribution``), and any call of ``subprocess``, whose process reads the
-  disk itself (``loaded_source._confirm``'s interpreter);
-- a call of a name a function binds to ``getattr(finder, "find_spec")`` (by ``=`` or ``:=``), a
-  read of that name, and of a path hook, a name a function binds to an element of
-  ``sys.path_hooks`` (``hook(entry)``), which makes a search path entry's finder as the disk
-  stands;
+  ``importlib.metadata.distribution``), and any call of ``subprocess``, or of a function of ``os``
+  that starts a process (``os.posix_spawn``, ``os.fork``, ``os.execv``, ``os.spawnv``), whose
+  process reads the disk itself (``loaded_source._confirm``'s interpreter, a copy of it);
+- a read taken by its name as text, called or held as a value: an item of a namespace's mapping
+  (``vars(os)['lstat']``, ``os.__dict__['lstat']``), an attribute taken by its name
+  (``getattr(os, 'lstat')``, ``os.__getattribute__('lstat')``, ``object.__getattribute__(os,
+  'lstat')``, ``operator.attrgetter('lstat')(os)``), and a caller of a method made of its name
+  (``operator.methodcaller('is_file')``), but one bound to a name, each call of which is the read
+  (below), or compared, which calls nothing;
+- a call of a name a function binds to a read taken by its name (``getattr(finder,
+  "find_spec")``, by ``=`` or ``:=``), a read of that name, and of a path hook, a name a function
+  binds to an element of ``sys.path_hooks`` (``hook(entry)``), which makes a search path entry's
+  finder as the disk stands;
 - a read held as a value, at the expression that names it (``filter(os.path.isfile, paths)``,
   ``sorted(paths, key=os.path.getmtime)``), but a view's own method and a method or field of a
   class of pivot the scan can tell; and a call of a name a function, or its module at its top,
@@ -99,8 +109,9 @@ capture, an ``except`` clause's name, an import), an attribute its receiver's cl
 declares with such a foresight alone (``self.foresight`` of ``status._Walk``), or such a
 foresight made in place (``lock.ForeseenStores(published, view)``; one made empty, or with
 nothing published, is also a read where it is made, as above), and gives no None for a required
-foresight parameter. ``DISK``, or a ``Disk()`` made, is the view only in the view's own modules
-(``decide_path_resolution.view_modules``: ``storage/disk.py``, ``storage/workspace.py``).
+foresight parameter. ``DISK``, or a ``Disk()`` made, is the view only in the view's own modules,
+which the guard names (``decide_path_resolution.VIEW_MODULES``: ``storage/disk.py``,
+``storage/workspace.py``), not every module that defines a class with the view's methods.
 
 A read in the run's branch of a write switch (below), or in a function no prediction calls
 (``ReadContext.run_alone``), is the run's, which reads the disk itself: the scan holds none
@@ -214,6 +225,37 @@ _MATCHING = frozenset({"match", "fullmatch", "search"})
 _SYNTAX_MODULES = frozenset({"ast"})
 """The modules whose functions named as a read read no path (``ast.walk``)."""
 
+_PROCESS_STARTS = frozenset(
+    {
+        "execl",
+        "execle",
+        "execlp",
+        "execlpe",
+        "execv",
+        "execve",
+        "execvp",
+        "execvpe",
+        "fork",
+        "forkpty",
+        "popen",
+        "posix_spawn",
+        "posix_spawnp",
+        "spawnl",
+        "spawnle",
+        "spawnlp",
+        "spawnlpe",
+        "spawnv",
+        "spawnve",
+        "spawnvp",
+        "spawnvpe",
+        "system",
+    }
+)
+"""The functions of ``os`` that start a process, or make this one another program's: a copy of
+this process (``fork``), a new one (``posix_spawn``, ``spawnv``, ``system``, ``popen``), or this
+one replaced (``execv``). A program it starts reads the disk itself, as one ``subprocess``
+starts does."""
+
 MODULE_READS: Mapping[str, frozenset[str] | None] = {
     "importlib.metadata": frozenset(
         {
@@ -229,13 +271,15 @@ MODULE_READS: Mapping[str, frozenset[str] | None] = {
     ),
     "inspect": frozenset({"findsource", "getsource", "getsourcefile", "getsourcelines"}),
     "linecache": frozenset({"checkcache", "getline", "getlines", "updatecache"}),
+    "os": _PROCESS_STARTS,
     "subprocess": None,
     "tokenize": frozenset({"open"}),
 }
 """Each module of the standard library, by the name a module imports it under, with its
 functions that read files under a name the guard's ``NAMES`` cannot hold on any receiver
-(``inspect.getsource``, where ``loaded_source.getsource`` reads a record); None for every
-function (``subprocess``, whose process reads the disk itself)."""
+(``inspect.getsource``, where ``loaded_source.getsource`` reads a record), or start a process
+that reads the disk itself (``os``'s ``_PROCESS_STARTS``); None for every function
+(``subprocess``, each of whose processes reads the disk itself)."""
 
 
 def _defined(tree: ast.Module, name: str) -> ast.ClassDef | ast.FunctionDef:
@@ -316,7 +360,8 @@ class ReadContext(NamedTuple):
     """Each reader; None for the scan that finds them, where each call of a function the scan
     can tell is kept."""
     disk: bool
-    """Whether ``DISK`` is the view in every function: the view's own module."""
+    """Whether ``DISK`` is the view in every function: one of the view's own modules
+    (``decide_path_resolution.VIEW_MODULES``)."""
     run_alone: frozenset[str]
     """The functions, by qualified name, that no prediction calls, whose reads are the run's."""
     names: frozenset[str]
@@ -388,12 +433,11 @@ def _disk_names(tree: ast.Module, imports: Imports) -> frozenset[str]:
 
 def disk_constants(sources: Mapping[str, ast.Module]) -> frozenset[Key]:
     """Each name a module of ``sources`` binds at its top to an expression that holds the disk,
-    by module, but in the view's own modules (``decide_path_resolution.view_modules``)."""
-    view = decide_path_resolution.view_modules(sources)
+    by module, but in the view's own modules (``decide_path_resolution.VIEW_MODULES``)."""
     return frozenset(
         (module, name)
         for module, tree in sources.items()
-        if module not in view
+        if module not in decide_path_resolution.VIEW_MODULES
         for name in _disk_names(tree, decide_path_resolution.imported(tree))
     )
 
@@ -629,40 +673,44 @@ write bits it is given. Pinned against pivot's source
 def _makes_empty_state(node: ast.AST, scope: Scope, resolution: Resolution) -> bool:
     """Whether ``node`` makes in place an empty or absent walk state, the cache and the workspace
     as they stand before the run: a foresight's factory (``STATE_FACTORIES``:
-    ``lock.ForeseenStores.empty(cache_dir)``, ``workspace.Foreseen.with_bits(bits)``), called
-    through its class, an instance of it or its ``type()`` (``self.empty(cache_dir)``,
-    ``type(self).empty(cache_dir)``), or on a view (``self.view.empty()``: only the prediction's
-    view has one), or what the run's downloads publish made anew (``cache.Published(cache_dir)``)."""
+    ``lock.ForeseenStores.empty(cache_dir)``, ``workspace.Foreseen.with_bits(bits)``) of a state
+    ``_names_state`` tells, called, or named as a value where no call calls it
+    (``functools.partial(ForeseenStores.empty, cache_dir)``), or what the run's downloads publish
+    made anew (``cache.Published(cache_dir)``)."""
     match node:
-        case ast.Call(func=ast.Attribute(value=receiver, attr=factory)) if (
-            factory in STATE_FACTORIES
-        ):
-            return _state_class(
-                receiver, scope, resolution
-            ) in decide_path_resolution.FORESIGHT_TYPES or decide_path_resolution.is_view(
-                receiver, scope, resolution, disk=False
-            )
+        case (
+            ast.Call(func=ast.Attribute(value=receiver, attr=factory))
+            | ast.Attribute(value=receiver, attr=factory, ctx=ast.Load())
+        ) if factory in STATE_FACTORIES:
+            return _names_state(receiver, scope, resolution)
         case ast.Call(func=ast.Name(id=name) | ast.Attribute(attr=name)):
             return name in decide_path_resolution.DOWNLOADS_TYPES
         case _:
             return False
 
 
-def _state_class(receiver: ast.expr, scope: Scope, resolution: Resolution) -> str | None:
-    """The name of the class ``receiver`` names (``lock.ForeseenStores``), or of the instance it
-    is, or whose ``type()`` it takes, where the scan can tell (``decide_path_resolution
-    .class_of``)."""
+def _names_state(receiver: ast.expr, scope: Scope, resolution: Resolution) -> bool:
+    """Whether ``receiver`` names a foresight's class (``lock.ForeseenStores``), or is an
+    instance of one or a view (``self.view``: only the prediction's view has a factory), or the
+    ``type()`` or ``__class__`` of either (``type(self)``, ``self.__class__``,
+    ``type(self.view)``), where the scan can tell (``decide_path_resolution.class_of``,
+    ``is_view``)."""
     match receiver:
         case ast.Name(id=name) | ast.Attribute(attr=name) if (
             name in decide_path_resolution.FORESIGHT_TYPES
         ):
-            return name
-        case ast.Call(func=ast.Name(id="type"), args=[held]):
+            return True
+        case (
+            ast.Call(func=ast.Name(id="type"), args=[held])
+            | ast.Attribute(value=held, attr="__class__")
+        ):
             pass
         case _:
             held = receiver
     found = decide_path_resolution.class_of(held, scope, resolution)
-    return None if found is None else found[1].rpartition(".")[2]
+    return (
+        found is not None and found[1].rpartition(".")[2] in decide_path_resolution.FORESIGHT_TYPES
+    ) or decide_path_resolution.is_view(held, scope, resolution, disk=False)
 
 
 def _in_state_code(scope: Scope) -> bool:
@@ -705,30 +753,45 @@ def _returned_nones(function: Function, nodes: Sequence[ast.AST]) -> dict[int, a
     return found
 
 
-def _read_by_text(node: ast.Call, names: frozenset[str]) -> bool:
-    """Whether ``node`` reaches a read of ``names`` by the read's name as text: an item of a
-    namespace's mapping called (``vars(os)['lstat'](path)``, ``os.__dict__['lstat'](path)``), an
-    attribute taken by its name and called (``getattr(os, 'lstat')(path)``,
-    ``getattr(path, 'is_file')()``, ``os.__getattribute__('lstat')(path)``), or a caller of a
-    method made of its name (``operator.methodcaller('is_file')``, whose call on a path is that
-    read)."""
+def _taken_name(node: ast.expr) -> str | None:
+    """The name of the attribute ``node`` takes by its name as text, where it takes one: an item
+    of a namespace's mapping (``vars(os)['lstat']``, ``os.__dict__['lstat']``), or an attribute
+    taken by its name (``getattr(os, 'lstat')``, ``getattr(path, 'is_file')``,
+    ``os.__getattribute__('lstat')``, ``object.__getattribute__(os, 'lstat')``,
+    ``operator.attrgetter('lstat')(os)``, the last part of a dotted one:
+    ``operator.attrgetter('path.isfile')(os)``)."""
     match node:
-        case ast.Call(func=ast.Subscript(value=mapping, slice=ast.Constant(value=str(name)))):
-            return name in names and (
-                (
-                    isinstance(mapping, ast.Call)
-                    and isinstance(mapping.func, ast.Name)
-                    and mapping.func.id == "vars"
-                )
-                or (isinstance(mapping, ast.Attribute) and mapping.attr == "__dict__")
-            )
-        case ast.Call(
-            func=ast.Call(func=ast.Name(id="getattr"), args=[_, ast.Constant(value=str(name)), *_])
-            | ast.Call(
-                func=ast.Attribute(attr="__getattribute__"), args=[ast.Constant(value=str(name))]
-            )
+        case ast.Subscript(
+            value=ast.Call(func=ast.Name(id="vars")) | ast.Attribute(attr="__dict__"),
+            slice=ast.Constant(value=str(name)),
+            ctx=ast.Load(),
         ):
-            return name in names
+            return name
+        case ast.Call(func=ast.Name(id="getattr"), args=[_, ast.Constant(value=str(name)), *_]):
+            return name
+        case ast.Call(
+            func=ast.Attribute(attr="__getattribute__"),
+            args=[ast.Constant(value=str(name))] | [_, ast.Constant(value=str(name))],
+        ):
+            return name
+        case ast.Call(
+            func=ast.Call(
+                func=ast.Attribute(value=ast.Name(id="operator"), attr="attrgetter")
+                | ast.Name(id="attrgetter"),
+                args=[ast.Constant(value=str(dotted))],
+            ),
+            args=[_],
+        ):
+            return dotted.rpartition(".")[2]
+        case _:
+            return None
+
+
+def _read_by_text(node: ast.Call, names: frozenset[str]) -> bool:
+    """Whether ``node`` calls a read of ``names`` taken by its name as text (``_taken_name``:
+    ``getattr(os, 'lstat')(path)``, ``vars(os)['lstat'](path)``), or makes a caller of a method
+    of its name (``operator.methodcaller('is_file')``, whose call on a path is that read)."""
+    match node:
         case ast.Call(
             func=ast.Attribute(value=ast.Name(id="operator"), attr="methodcaller")
             | ast.Name(id="methodcaller"),
@@ -736,7 +799,7 @@ def _read_by_text(node: ast.Call, names: frozenset[str]) -> bool:
         ):
             return name in names
         case _:
-            return False
+            return _taken_name(node.func) in names
 
 
 def _names_a_read(node: ast.expr, names: frozenset[str]) -> bool:
@@ -751,26 +814,18 @@ def _names_a_read(node: ast.expr, names: frozenset[str]) -> bool:
             return False
 
 
-def _read_aliases(nodes: Sequence[ast.AST], names: frozenset[str]) -> frozenset[str]:
-    """The names a function whose own nodes are ``nodes`` binds, by ``=`` or ``:=``, to an
-    attribute of a name of ``names`` that ``getattr`` takes (``find = getattr(finder,
-    "find_spec", None)``), each call of which is that read or write."""
+def _read_aliases(nodes: Iterable[ast.AST], names: frozenset[str]) -> frozenset[str]:
+    """The names ``nodes`` (a function's own nodes, or a module's top) bind, by ``=`` or ``:=``,
+    to a read or write of ``names`` taken by its name as text (``_taken_name``: ``find =
+    getattr(finder, "find_spec", None)``), each call of which is that read or write."""
     found = set[str]()
     for node in nodes:
         match node:
-            case ast.Assign(
-                targets=targets,
-                value=ast.Call(
-                    func=ast.Name(id="getattr"), args=[_, ast.Constant(value=str(name)), *_]
-                ),
-            ) if name in names:
+            case ast.Assign(targets=targets, value=value) if _taken_name(value) in names:
                 found.update(target.id for target in targets if isinstance(target, ast.Name))
-            case ast.NamedExpr(
-                target=ast.Name(id=target),
-                value=ast.Call(
-                    func=ast.Name(id="getattr"), args=[_, ast.Constant(value=str(name)), *_]
-                ),
-            ) if name in names:
+            case ast.NamedExpr(target=ast.Name(id=target), value=value) if (
+                _taken_name(value) in names
+            ):
                 found.add(target)
             case _:
                 pass
@@ -1072,11 +1127,12 @@ class _ReadScan:
     reads: Reads
     resolution: Resolution
     aliases: dict[str, frozenset[str]]
-    """The names each function binds to a read (``_read_aliases``, ``_path_hooks``, ``named``),
-    by qualified name, each call of which is that read."""
+    """The names each function binds to a read (``_path_hooks``, ``named``), by qualified name,
+    each call of which is that read."""
     named: dict[str, frozenset[str]]
     """The names each function, or its module at its top (under ``""``), binds to a read held as
-    a value (``raw_aliases``), each of which, named as a value itself, is that read held."""
+    a value (``raw_aliases``) or taken by its name (``_read_aliases``), each of which, named as a
+    value itself, is that read held."""
     parents: dict[int, ast.AST]
     """Each node of the module, by identity, with the node around it: where a use of the disk
     stands (``_stands_in``)."""
@@ -1129,12 +1185,12 @@ class _ReadScan:
             parameter.arg for parameter in decide_path_resolution.parameters(function)
         )
         bound = _bound_names(nodes)
-        self.named[qualname] = self.raw_aliases(nodes, inner) | (
-            self.named.get("", frozenset()) - taken - bound.keys()
+        self.named[qualname] = (
+            self.raw_aliases(nodes, inner)
+            | _read_aliases(nodes, self.context.names)
+            | (self.named.get("", frozenset()) - taken - bound.keys())
         )
-        self.aliases[qualname] = (
-            _read_aliases(nodes, self.context.names) | _path_hooks(nodes) | self.named[qualname]
-        )
+        self.aliases[qualname] = _path_hooks(nodes) | self.named[qualname]
         self.returned.update(_returned_nones(function, nodes))
         named = [
             decide_path_resolution.Call(default.lineno, ast.unparse(default))
@@ -1201,9 +1257,12 @@ class _ReadScan:
                 )
             return True
         if (
-            isinstance(node, ast.Call)
-            and not scope.run
+            not scope.run
             and not context.disk
+            and (
+                isinstance(node, ast.Call)
+                or (isinstance(node, ast.Attribute) and id(node) not in self.callees)
+            )
             and _makes_empty_state(node, scope, self.resolution)
             and not _in_state_code(scope)
         ):
@@ -1217,6 +1276,10 @@ class _ReadScan:
                 decide_path_resolution.Call(
                     node.lineno, ast.unparse(node.func), written=ast.unparse(node)
                 )
+            )
+        if isinstance(node, ast.expr) and not scope.run and self._taken_as_value(node):
+            self.reads.raw.setdefault(scope.qualname or "<module>", []).append(
+                decide_path_resolution.Call(node.lineno, ast.unparse(node))
             )
         if not scope.run:
             self._check(node, scope)
@@ -1313,6 +1376,23 @@ class _ReadScan:
         return node.id in self.named.get(scope.qualname, frozenset()) and (
             node.id not in scope.parameters
         )
+
+    def _taken_as_value(self, node: ast.expr) -> bool:
+        """Whether ``node`` takes a read by its name as text (``_taken_name``) and holds it as a
+        value (``map(getattr(os, 'lstat'), paths)``): neither the callee of a call, which
+        ``_read_by_text`` holds, nor bound to a name, each call of which is the read
+        (``_read_aliases``), nor an operand of a comparison, which calls nothing."""
+        if _taken_name(node) not in self.context.names:
+            return False
+        match self.parents.get(id(node)):
+            case ast.Call(func=func) if func is node:
+                return False
+            case ast.Compare() | ast.NamedExpr(target=ast.Name()):
+                return False
+            case ast.Assign(targets=targets):
+                return not all(isinstance(target, ast.Name) for target in targets)
+            case _:
+                return True
 
     def _raw_attribute(self, node: ast.Attribute, scope: Scope) -> bool:
         """Whether ``node`` names a read on a receiver that is no module of ``ast``, no view, no
@@ -1533,7 +1613,10 @@ def module_reads(context: ReadContext, tree: ast.Module) -> Reads:
         disk_names=frozenset() if context.disk else _disk_names(tree, imports),
     )
     scan = _ReadScan(context, reads, tree)
-    scan.aliases[""] = scan.named[""] = scan.raw_aliases(_top_statements(tree), scope)
+    top = _top_statements(tree)
+    scan.aliases[""] = scan.named[""] = scan.raw_aliases(top, scope) | _read_aliases(
+        top, context.names
+    )
     decide_path_resolution.walk_block(tree.body, scope, scan)
     return reads
 
@@ -1626,12 +1709,11 @@ def read_contexts(  # noqa: PLR0913 - the guard's lists beside the sources
     )
     foresights = foresight_methods(next(iter(resolved.values())).definitions)
     held = disk_constants(sources)
-    view = decide_path_resolution.view_modules(sources)
     contexts = {
         module: ReadContext(
             resolution,
             None,
-            module in view,
+            module in decide_path_resolution.VIEW_MODULES,
             run_alone.get(module, frozenset()),
             names,
             foresights,
@@ -1657,9 +1739,11 @@ def _keyword(call: ast.Call, name: str) -> ast.expr | None:
     return next((keyword.value for keyword in call.keywords if keyword.arg == name), None)
 
 
-def _flag_names(flags: ast.expr | None, constants: Mapping[str, ast.expr]) -> set[str]:
-    """Each name and attribute name in ``flags``, where a name its module binds at its top
-    (``constants``) stands for the names of the expression it binds."""
+def open_flags(call: ast.Call, constants: Mapping[str, ast.expr]) -> set[str]:
+    """Each name and attribute name in the flags ``call``, an ``os.open``, gives (its second
+    argument, or ``flags=``), where a name its module binds at its top (``constants``) stands for
+    the names of the expression it binds (``regular_file._READ_FLAGS``)."""
+    flags = call.args[1] if len(call.args) > 1 else _keyword(call, "flags")
     named = set[str]()
     pending = list[ast.expr]() if flags is None else [flags]
     expanded = set[str]()
@@ -1697,8 +1781,7 @@ def _writes_path(
     if name != "open":
         return False
     if module == "os":
-        flags = call.args[1] if len(call.args) > 1 else _keyword(call, "flags")
-        named = _flag_names(flags, constants)
+        named = open_flags(call, constants)
         return bool(named & _OPEN_WRITE_FLAGS) or not any(flag.startswith("O_") for flag in named)
     position = 1 if receiver is None or module == "io" else 0
     mode = call.args[position] if len(call.args) > position else _keyword(call, "mode")

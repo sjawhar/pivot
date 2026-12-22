@@ -123,7 +123,7 @@ def test_verify_no_stages(
         "from pivot.compose import Pipeline\n\nwith Pipeline('test') as pipeline:\n    pass\n"
     )
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
 
     result = runner.invoke(cli.cli, ["verify"])
 

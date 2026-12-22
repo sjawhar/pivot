@@ -75,7 +75,7 @@ def release_project() -> None:
     session = discovery._import_session
     if session is not None:
         discovery._close_import_session(session)
-    project._project_root_cache = None
+    project.forget_root()
     config_io.clear_config_cache()
 
 

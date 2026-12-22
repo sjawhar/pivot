@@ -264,7 +264,7 @@ def reset_pivot_state(_default_project_root: pathlib.Path) -> Generator[None]:
     should use set_project_root, mock_discovery, or pipeline_dir fixtures.
 
     Tests using isolated_filesystem() that create their own .pivot should
-    reset the cache: project._project_root_cache = None
+    reset the cache: project.forget_root()
     """
     # Direct assignment (not mocker.patch) so tests can override by setting to None
     project._project_root_cache = _default_project_root
@@ -274,18 +274,22 @@ def reset_pivot_state(_default_project_root: pathlib.Path) -> Generator[None]:
     for name in _PIVOT_LOGGERS:
         logging.getLogger(name).handlers.clear()
     yield
-    project._project_root_cache = None
+    project.forget_root()
 
 
 @functools.cache
-def _assertion_source(filename: str) -> bytes | None:
+def _assertion_source(filename: str) -> bytes | str:
     # Rewriting changes code, not source ownership. Bootstrap only files unchanged since this
     # process started. pytest's rewriter compiles the source itself and writes its own cache into
     # `__pycache__` after start, so CPython's bytecode check does not apply to these modules.
     # The code passed with these bytes is the rewritten code pytest ran (`_assertion_code`).
-    return loaded_source._verified_file(
+    data, _code, why = loaded_source._verified_file(
         filename, loaded_source._process_start_ns(), bytecode=False
-    )[0]
+    )
+    if data is not None:
+        return data
+    assert why is not None, "a refused file names why"
+    return why
 
 
 @functools.cache
@@ -295,32 +299,40 @@ def _assertion_code(filename: str, config: pytest.Config) -> types.CodeType:
     return code
 
 
+def declare_rewritten_source(module: types.ModuleType, config: pytest.Config) -> None:
+    """Declare the source of ``module`` when it is a rewritten test or conftest module of this
+    package, not a test project: its file's bytes when unchanged since before this process
+    started, else why not (a file saved just before the run), which the warning of a check of a
+    stage it defines then names, as does the record a worker is sent."""
+    namespace = vars(module)
+    # Source-state regressions install their own empty authority. Bootstrap would make their
+    # unknown-code and callback controls depend on fixture ordering.
+    if namespace.get("_PIVOT_SOURCE_ISOLATION"):
+        return
+    if not isinstance(namespace.get("__loader__"), pytest_rewrite.AssertionRewritingHook):
+        return
+    filename = namespace.get("__file__")
+    if not isinstance(filename, str) or not (
+        pathlib.Path(filename).resolve().is_relative_to(_tests_dir.resolve())
+    ):
+        return
+    source = _assertion_source(filename)
+    if isinstance(source, str):
+        loaded_source.record_refused_source(module, filename, source)
+    else:
+        loaded_source._record_initial_source(
+            module, filename, source, _assertion_code(filename, config)
+        )
+
+
 @pytest.fixture(autouse=True)
 def _record_assertion_rewritten_test_source(request: pytest.FixtureRequest) -> None:
-    """Declare this package's rewritten test and conftest modules, not test projects."""
+    """Declare this package's rewritten test and conftest modules (``declare_rewritten_source``)."""
     if os.getpid() != _assertion_source_pid:
         return
-    modules = [getattr(request, "module", None), *request.config.pluginmanager.get_plugins()]
-    root = _tests_dir.resolve()
-    for module in modules:
-        if not isinstance(module, types.ModuleType):
-            continue
-        namespace = vars(module)
-        # Source-state regressions install their own empty authority. Bootstrap would make
-        # their unknown-code and callback controls depend on fixture ordering.
-        if namespace.get("_PIVOT_SOURCE_ISOLATION"):
-            continue
-        if not isinstance(namespace.get("__loader__"), pytest_rewrite.AssertionRewritingHook):
-            continue
-        filename = namespace.get("__file__")
-        if (
-            isinstance(filename, str)
-            and pathlib.Path(filename).resolve().is_relative_to(root)
-            and (data := _assertion_source(filename)) is not None
-        ):
-            loaded_source._record_initial_source(
-                module, filename, data, _assertion_code(filename, request.config)
-            )
+    for module in [getattr(request, "module", None), *request.config.pluginmanager.get_plugins()]:
+        if isinstance(module, types.ModuleType):
+            declare_rewritten_source(module, request.config)
 
 
 @pytest.fixture(autouse=True)
@@ -704,7 +716,7 @@ def pipeline_dir(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pat
     """
     (tmp_path / ".pivot").mkdir()
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
     return tmp_path
 
 
@@ -744,7 +756,7 @@ def isolated_pivot_dir(
         cwd = pathlib.Path.cwd()
         (cwd / ".pivot").mkdir()
         (cwd / ".git").mkdir()
-        project._project_root_cache = None
+        project.forget_root()
         yield cwd
 
 

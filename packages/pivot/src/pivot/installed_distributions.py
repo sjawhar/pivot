@@ -164,7 +164,7 @@ class ReachedModule(NamedTuple):
     it: a file's path resolved), and the places its file lies in (`places`,
     `fingerprint.reached_module_of` of its spec's origin or `__file__`), which a `("file", ...)`
     origin requires, none when it has no file. The first place is the file Pivot judged the
-    module's file by (`fingerprint.judged_file`): the file as the import located it, made
+    module's file by (the first of `fingerprint._places`): the file as the import located it, made
     absolute, its directory resolved and its last name kept, or, where that is outside every
     library path and a link, the first file of its chain of links that is a library path
     (`installed_distribution_io.Reads.links`), in a venv whose files are copies as in one uv
@@ -573,8 +573,8 @@ def needs_origins(
     keyed_index_distributions: frozenset[str] = _NO_KEYED_INDEX_DISTRIBUTIONS,
 ) -> bool:
     """Whether the worker path holds an install that can give a key or refusal for these names."""
-    reads, path_key, dirs_key = _reads_on(path, pivot_dirs, foresee)
-    return _index(path_key, dirs_key, keyed_index_distributions, reads=reads) is not None
+    reads = _reads_on(path, pivot_dirs, foresee)
+    return _index(keyed_index_distributions, reads=reads) is not None
 
 
 def distribution_keys(
@@ -593,8 +593,8 @@ def distribution_keys(
     the project root, else until a write reaches what it read."""
     if not modules:
         return DistributionKeys({}, [])
-    reads, path_key, dirs_key = _reads_on(path, pivot_dirs, foresee)
-    return _keys_for(modules, path_key, dirs_key, keyed_index_distributions, reads=reads)
+    reads = _reads_on(path, pivot_dirs, foresee)
+    return _keys_for(modules, keyed_index_distributions, reads=reads)
 
 
 def install_key_values(
@@ -614,8 +614,10 @@ def install_key_values(
     does not key, or no RECORD it can read. Read through `foresee` at each call, with no answer
     kept and no project read."""
     name = distribution_names.normalize(name)
-    reads = installed_distribution_io.Stores().reads((), None, foresee)
-    installed = _scan(_absolute_path(path), reads=reads).installed
+    reads = installed_distribution_io.Stores().reads(
+        _absolute_path(path), frozenset(pivot_dirs), None, foresee
+    )
+    installed = _scan(reads=reads).installed
     digests = {
         entry.dist_info: _own_digest(entry, pivot_dirs, keyed_index_distributions, reads=reads)
         for entry in installed
@@ -676,20 +678,22 @@ def listed_by_editable(
     through `foresee`, and reads the RECORD of each editable distribution of the file's site
     directory, and no other RECORD; it reads no requirement and builds no index of the
     candidates, which a worker never needs."""
-    reads, path_key, _ = _reads_on(path, pivot_dirs, foresee)
-    site_dir = _site_dir(file, path_key, reads=reads)
+    return editable_record_lists(file, reads=_reads_on(path, pivot_dirs, foresee))
+
+
+def editable_record_lists(file: str, *, reads: installed_distribution_io.Reads) -> bool:
+    """`listed_by_editable` of `file` through `reads`, which carry the worker path and pivot's
+    directories."""
+    site_dir = _site_dir(file, reads=reads)
     if site_dir is None:
         return False
-    return os.path.relpath(file, site_dir) in _editable_listing(path_key, site_dir, reads=reads)
+    return os.path.relpath(file, site_dir) in _editable_listing(site_dir, reads=reads)
 
 
 # The answers of every read of the installed distributions, for one worker path, set of pivot's
-# directories and project root at a time (`installed_distribution_io.Stores`), but for the answers
-# that depend on the files alone: one path entry's scan, and a distribution's RECORD,
-# requirements and digest.
-_STORES = installed_distribution_io.Stores(
-    unscoped=frozenset({"install digest", "record", "requirements", "scan"})
-)
+# directories and project root at a time, but for those whose lifetime outlives a change of
+# scope (`installed_distribution_io.Stores`).
+_STORES = installed_distribution_io.Stores()
 
 
 def reset() -> None:
@@ -697,23 +701,52 @@ def reset() -> None:
     _STORES.forget()
 
 
+class Scope(NamedTuple):
+    """The worker path, made absolute, and pivot's own resolved package directories as a set:
+    what the answers of this module depend on beside the reads (`scope`)."""
+
+    path: tuple[str, ...]
+    pivot_dirs: frozenset[str]
+
+
+def scope(path: Sequence[str], pivot_dirs: Collection[str]) -> Scope:
+    """The scope of the worker path `path` and pivot's directories `pivot_dirs`: each relative
+    entry of the path joined to the working directory a new worker inherits."""
+    given, dirs = tuple(path), tuple(pivot_dirs)
+    found = _absolute_scope(given, dirs)
+    return Scope(_absolute_path(given), frozenset(dirs)) if found is None else found
+
+
 def workspace_reads(
-    path: Sequence[str], pivot_dirs: Collection[str], *, foresee: lock.ForeseenStores | None
+    found: Scope, *, foresee: lock.ForeseenStores | None
 ) -> installed_distribution_io.Reads:
-    """The reads of the workspace state `foresee` (None: the disk) for the worker path `path`
-    and pivot's own resolved package directories `pivot_dirs`, whose answers every function of
-    this module keeps (`installed_distribution_io.Stores`)."""
-    return _reads_on(path, pivot_dirs, foresee)[0]
+    """The reads of the workspace state `foresee` (None: the disk) in the scope `found`, whose
+    answers every function of this module keeps (`installed_distribution_io.Stores`)."""
+    return _STORES.reads(found.path, found.pivot_dirs, project.project_root_if_any(), foresee)
+
+
+def kept_outside(key: tuple[object, ...], found: Scope) -> tuple[bool, object]:
+    """Whether the answer for `key` in the scope `found`, which read nothing at or below the
+    project root, is kept, and that answer, with no reads built
+    (`installed_distribution_io.Stores.kept_outside`)."""
+    return _STORES.kept_outside(found.path, found.pivot_dirs, project.project_root_if_any(), key)
 
 
 def _reads_on(
     path: Sequence[str], pivot_dirs: Collection[str], foresee: lock.ForeseenStores | None
-) -> tuple[installed_distribution_io.Reads, tuple[str, ...], frozenset[str]]:
-    """`workspace_reads`, with the path made absolute (`_absolute_path`) and pivot's directories
-    as a set, which its answers depend on."""
-    path_key, dirs_key = _absolute_path(path), frozenset(pivot_dirs)
-    reads = _STORES.reads((path_key, dirs_key), project.project_root_if_any(), foresee)
-    return reads, path_key, dirs_key
+) -> installed_distribution_io.Reads:
+    """`workspace_reads` in the scope of `path` and `pivot_dirs` (`scope`)."""
+    return workspace_reads(scope(path, pivot_dirs), foresee=foresee)
+
+
+@functools.lru_cache(maxsize=8)
+def _absolute_scope(path: tuple[str, ...], pivot_dirs: tuple[str, ...]) -> Scope | None:
+    """`scope` of a path whose every entry is absolute, None for one with a relative entry,
+    whose scope depends on the working directory. Kept: nearly every call gives the worker path
+    from the same `sys.path`, and the checks are a cost on each classification of a file."""
+    if not all(os.path.isabs(entry) for entry in path):
+        return None
+    return Scope(path, frozenset(pivot_dirs))
 
 
 def _absolute_path(path: Sequence[str]) -> tuple[str, ...]:
@@ -753,36 +786,35 @@ class _Scan(NamedTuple):
     site_dirs: frozenset[str]  # each entry of the path that could be listed, resolved
 
 
-def _installed(path: tuple[str, ...], *, reads: installed_distribution_io.Reads) -> _Scan:
-    """The scan of the worker path `path` (`_scan`)."""
-    return reads.held(("installed",), functools.partial(_scan, path, reads=reads))
+def _installed(*, reads: installed_distribution_io.Reads) -> _Scan:
+    """The scan of the worker path (`_scan`)."""
+    return reads.held(
+        ("installed",),
+        functools.partial(_scan, reads=reads),
+        installed_distribution_io.Lifetime.SCOPE,
+    )
 
 
 def _index(
-    path: tuple[str, ...],
-    pivot_dirs: frozenset[str],
-    keyed_index_distributions: frozenset[str],
-    *,
-    reads: installed_distribution_io.Reads,
+    keyed_index_distributions: frozenset[str], *, reads: installed_distribution_io.Reads
 ) -> _Index | None:
     """The index of the candidates (`_build_index`), built when first asked for, by
     `needs_origins` or `distribution_keys`: None when no distribution on the path can give a key
     or refusal, and then no requirement is read."""
     return reads.held(
         ("index", keyed_index_distributions),
-        functools.partial(_build_index, path, pivot_dirs, keyed_index_distributions, reads=reads),
+        functools.partial(_build_index, keyed_index_distributions, reads=reads),
+        installed_distribution_io.Lifetime.SCOPE,
     )
 
 
 def _keys_for(
     modules: Mapping[str, ReachedModule],
-    path: tuple[str, ...],
-    pivot_dirs: frozenset[str],
     keyed_index_distributions: frozenset[str],
     *,
     reads: installed_distribution_io.Reads,
 ) -> DistributionKeys:
-    index = _index(path, pivot_dirs, keyed_index_distributions, reads=reads)
+    index = _index(keyed_index_distributions, reads=reads)
     if index is None:
         return DistributionKeys({}, [])
     refusals = set[str]()
@@ -793,9 +825,7 @@ def _keys_for(
         for distribution in sorted(found):
             reached.update(dict.fromkeys(index.siblings[distribution]))
         if index.recordless:
-            refusals.update(
-                _unlisted(name, module, path, keyed_index_distributions, index, reads=reads)
-            )
+            refusals.update(_unlisted(name, module, keyed_index_distributions, index, reads=reads))
     digests = dict[str, list[str]]()
     for distribution in reach(reached, index.requires, index.pivot_own):
         installed = index.installed[distribution]
@@ -820,6 +850,7 @@ def _digest(installed: Installed, *, reads: installed_distribution_io.Reads) -> 
     return reads.held(
         ("install digest", installed.dist_info),
         functools.partial(_keyed_digest, installed, reads=reads),
+        installed_distribution_io.Lifetime.FILES,
     )
 
 
@@ -832,7 +863,6 @@ def _keyed_digest(installed: Installed, *, reads: installed_distribution_io.Read
 def _unlisted(
     name: str,
     module: ReachedModule,
-    path: tuple[str, ...],
     keyed_index_distributions: frozenset[str],
     index: _Index,
     *,
@@ -866,23 +896,19 @@ def _unlisted(
     not checked there."""
     return reads.held(
         ("unlisted", keyed_index_distributions, name, module),
-        functools.partial(_unlisted_refusals, name, module, path, index, reads=reads),
+        functools.partial(_unlisted_refusals, name, module, index, reads=reads),
+        installed_distribution_io.Lifetime.SCOPE,
     )
 
 
 def _unlisted_refusals(
-    name: str,
-    module: ReachedModule,
-    path: tuple[str, ...],
-    index: _Index,
-    *,
-    reads: installed_distribution_io.Reads,
+    name: str, module: ReachedModule, index: _Index, *, reads: installed_distribution_io.Reads
 ) -> tuple[str, ...]:
     files, directories = _reached_paths(module.origin, module.places)
     first = dict[str, str]()  # site directory -> its first file that no RECORD lists
-    _find_unlisted(files, set(index.recordless), first, path, reads=reads)
+    _find_unlisted(files, set(index.recordless), first, reads=reads)
     for directory in directories:
-        above = _site_dir(directory, path, reads=reads)
+        above = _site_dir(directory, reads=reads)
         pending = {
             site_dir
             for site_dir in index.recordless
@@ -897,7 +923,6 @@ def _unlisted_refusals(
                 ),
                 pending,
                 first,
-                path,
                 reads=reads,
             )
     return tuple(
@@ -916,7 +941,6 @@ def _find_unlisted(
     files: Iterable[tuple[tuple[str, ...], str]],
     pending: set[str],
     first: dict[str, str],
-    path: tuple[str, ...],
     *,
     reads: installed_distribution_io.Reads,
 ) -> None:
@@ -933,12 +957,12 @@ def _find_unlisted(
         # site directory two of them lie in: the refusal names the file where Pivot judged it or
         # the walk listed it, else the first file of its chain that lies there.
         for place in (resolved, *reversed(places)):
-            site_dir = _site_dir(place, path, reads=reads)
+            site_dir = _site_dir(place, reads=reads)
             if site_dir is not None:
                 lies_in[site_dir] = place
         unlisted = [site_dir for site_dir in lies_in if site_dir in pending]
         if not unlisted or any(
-            resolved in _listed_in(path, site_dir, reads=reads) for site_dir in lies_in
+            resolved in _listed_in(site_dir, reads=reads) for site_dir in lies_in
         ):
             continue
         for site_dir in unlisted:
@@ -948,53 +972,46 @@ def _find_unlisted(
             return
 
 
-def _site_dir(
-    file: str, path: tuple[str, ...], *, reads: installed_distribution_io.Reads
-) -> str | None:
+def _site_dir(file: str, *, reads: installed_distribution_io.Reads) -> str | None:
     """The deepest entry of the path that the scan listed and that holds `file`, a path whose
     directory is resolved, or None when none holds it: the entry an import of the file's module
     searches."""
-    site_dirs = _installed(path, reads=reads).site_dirs
+    site_dirs = _installed(reads=reads).site_dirs
     return next((up for up in _ancestors(file) if up in site_dirs), None)
 
 
-def _listed_in(
-    path: tuple[str, ...], site_dir: str, *, reads: installed_distribution_io.Reads
-) -> frozenset[str]:
+def _listed_in(site_dir: str, *, reads: installed_distribution_io.Reads) -> frozenset[str]:
     """Every resolved file that a RECORD of a distribution in `site_dir` lists (`_record`)."""
     return reads.held(
-        ("listed", site_dir), functools.partial(_listed_files, path, site_dir, reads=reads)
+        ("listed", site_dir),
+        functools.partial(_listed_files, site_dir, reads=reads),
+        installed_distribution_io.Lifetime.SCOPE,
     )
 
 
-def _listed_files(
-    path: tuple[str, ...], site_dir: str, *, reads: installed_distribution_io.Reads
-) -> frozenset[str]:
+def _listed_files(site_dir: str, *, reads: installed_distribution_io.Reads) -> frozenset[str]:
     listed = set[str]()
-    for installed in _installed(path, reads=reads).installed:
+    for installed in _installed(reads=reads).installed:
         if installed.site_dir == site_dir:
             paths = _record(installed, reads=reads).paths or ()
             listed.update(_resolved(installed, paths, reads=reads))
     return frozenset(listed)
 
 
-def _editable_listing(
-    path: tuple[str, ...], site_dir: str, *, reads: installed_distribution_io.Reads
-) -> frozenset[str]:
+def _editable_listing(site_dir: str, *, reads: installed_distribution_io.Reads) -> frozenset[str]:
     """Each path that the RECORD (`_record`) of an editable distribution in `site_dir` lists
     inside it, normalised (`_inside`) and not resolved; no other distribution's RECORD is read.
     An editable distribution with no RECORD Pivot can read lists none."""
     return reads.held(
         ("editable listing", site_dir),
-        functools.partial(_editable_paths, path, site_dir, reads=reads),
+        functools.partial(_editable_paths, site_dir, reads=reads),
+        installed_distribution_io.Lifetime.SCOPE,
     )
 
 
-def _editable_paths(
-    path: tuple[str, ...], site_dir: str, *, reads: installed_distribution_io.Reads
-) -> frozenset[str]:
+def _editable_paths(site_dir: str, *, reads: installed_distribution_io.Reads) -> frozenset[str]:
     listed = set[str]()
-    for installed in _installed(path, reads=reads).installed:
+    for installed in _installed(reads=reads).installed:
         if installed.site_dir == site_dir and installed.classification.form is InstallForm.EDITABLE:
             for recorded in _record(installed, reads=reads).paths or ():
                 normal = _inside(recorded)
@@ -1009,7 +1026,9 @@ def _record(installed: Installed, *, reads: installed_distribution_io.Reads) -> 
     refusal (`_keys_for`, `_digest`, `_unlisted`), the refusal of a file that no RECORD lists
     (`_listed_in`) or the question about a linked file (`_editable_listing`)."""
     return reads.held(
-        ("record", installed.dist_info), functools.partial(_read_record, installed, reads=reads)
+        ("record", installed.dist_info),
+        functools.partial(_read_record, installed, reads=reads),
+        installed_distribution_io.Lifetime.FILES,
     )
 
 
@@ -1018,15 +1037,12 @@ def _requirements(installed: Installed, *, reads: installed_distribution_io.Read
     return reads.held(
         ("requirements", installed.dist_info),
         functools.partial(_read_requirements, installed, reads=reads),
+        installed_distribution_io.Lifetime.FILES,
     )
 
 
 def _build_index(
-    path: tuple[str, ...],
-    pivot_dirs: frozenset[str],
-    keyed_index_distributions: frozenset[str],
-    *,
-    reads: installed_distribution_io.Reads,
+    keyed_index_distributions: frozenset[str], *, reads: installed_distribution_io.Reads
 ) -> _Index | None:
     """The candidates and their ownership, or None when no install is keyed (`_is_keyed`) or
     unclassified: then no stage gets a key or a refusal, and no requirement or RECORD is read.
@@ -1037,7 +1053,7 @@ def _build_index(
     file or above a path its RECORD lists inside its site directory, named as the RECORD names
     it (`_listed_directories`). A candidate with no RECORD owns no file, and goes in `recordless`
     under its site directory when it is no project's own metadata (`_projects_own`)."""
-    installed = _installed(path, reads=reads).installed
+    installed = _installed(reads=reads).installed
     seeds_by_form = [
         entry.dist_info
         for entry in installed
@@ -1086,7 +1102,7 @@ def _build_index(
         directories = _owned_directories(entry.site_dir, paths, files)
         for directory in directories:
             directory_owners.setdefault(directory, set()).add(dist_info)
-        if not pivot_dirs.isdisjoint(directories):
+        if not reads.pivot_dirs.isdisjoint(directories):
             pivot_own.add(dist_info)
     return _Index(
         installed=by_dist_info,
@@ -1123,18 +1139,22 @@ def _projects_own(installed: Installed) -> bool:
     )
 
 
-def _scan(path: Sequence[str], *, reads: installed_distribution_io.Reads) -> _Scan:
-    """Every distribution on `path`: each directory on it in order, and in each its
-    `*.dist-info` and `*.egg-info` directories in name order, in the run and in every prediction
-    alike, named from the directory's name as `importlib.metadata` names them; and each entry it
-    listed. An entry that Pivot cannot list as a directory (a zip archive, a missing or
-    unreadable directory, a path with a NUL character) adds none: pip and uv install a
-    distribution into a directory."""
+def _scan(*, reads: installed_distribution_io.Reads) -> _Scan:
+    """Every distribution on the worker path of `reads`: each directory on it in order, and in
+    each its `*.dist-info` and `*.egg-info` directories in name order, in the run and in every
+    prediction alike, named from the directory's name as `importlib.metadata` names them; and
+    each entry it listed. An entry that Pivot cannot list as a directory (a zip archive, a
+    missing or unreadable directory, a path with a NUL character) adds none: pip and uv install
+    a distribution into a directory."""
     seen = set[str]()
     found = list[Installed]()
     site_dirs = set[str]()
-    for entry in path:
-        scanned = reads.held(("scan", entry), functools.partial(_scan_entry, entry, reads=reads))
+    for entry in reads.path:
+        scanned = reads.held(
+            ("scan", entry),
+            functools.partial(_scan_entry, entry, reads=reads),
+            installed_distribution_io.Lifetime.FILES,
+        )
         if scanned is None:
             continue
         site_dirs.update(scanned.site_dirs)

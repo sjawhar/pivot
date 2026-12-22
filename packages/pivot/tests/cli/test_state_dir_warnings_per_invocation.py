@@ -35,7 +35,7 @@ def project_with_global_state_dir(
     (root / ".pivot").mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.chdir(root)
-    project._project_root_cache = None
+    project.forget_root()
     return root
 
 

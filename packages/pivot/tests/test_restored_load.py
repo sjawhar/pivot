@@ -1318,6 +1318,80 @@ def test_a_child_notes_a_module_whose_get_code_reads_its_file_itself_at_its_load
         assert (("bytes", str(placed)) in facts) is not noted, facts
 
 
+def _helper_lazy_entry(
+    root: pathlib.Path, monkeypatch: pytest.MonkeyPatch, loader: str, files: dict[str, str]
+) -> None:
+    """`files`, by path below `root/entry`, on `sys.path` before every other entry, whose `.py`
+    files load through `vr_loaders.<loader>`."""
+    entry = root / "entry"
+    for relative, text in files.items():
+        (entry / relative).parent.mkdir(parents=True, exist_ok=True)
+        (entry / relative).write_text(text)
+    hook = importlib.machinery.FileFinder.path_hook((_helper_loader(loader), [".py"]))
+    monkeypatch.setattr(sys, "path_hooks", [hook, *sys.path_hooks])
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    monkeypatch.syspath_prepend(str(entry))
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+
+
+def test_a_deferred_run_that_raises_is_returned_with_its_error(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`vr_rd` loads through `LazyLoader` around Python's source loader, and its `__init__`
+    raises once it extended its `__path__`. `run_deferred` runs it and returns it, by name, with
+    its error: CPython leaves the module half run and readable, its `__path__` extended, where a
+    worker's first read of it raises that error."""
+    _helper_lazy_entry(
+        tmp_path.resolve(),
+        monkeypatch,
+        "LazySource",
+        {"vr_rd/__init__.py": "__path__.append('elsewhere')\nraise RuntimeError('init fails')\n"},
+    )
+    child = _helper_overlay({})
+    try:
+        with _helper_installed(child):
+            module = importlib.import_module("vr_rd")
+            raised = child.run_deferred()
+            path = list(module.__path__)
+    finally:
+        sys.modules.pop("vr_rd", None)
+
+    assert {name: repr(error) for name, error in raised.items()} == {
+        "vr_rd": "RuntimeError('init fails')"
+    }
+    assert path[-1] == "elsewhere"
+    assert child.unmodelled == []
+
+
+def test_a_deferred_load_the_program_dropped_unread_is_noted_only_once_it_runs(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`vr_ld` loads through `LazyLoader` around a loader whose `get_code` reads its file with
+    `open`, which the overlay notes once that load runs. The program drops the module from
+    `sys.modules` before any read: `run_deferred` runs nothing and notes nothing. Once the
+    program reads the module it holds, the load runs, and the next `run_deferred` notes it."""
+    _helper_lazy_entry(
+        tmp_path.resolve(), monkeypatch, "LazyOwnCode", {"vr_ld.py": "VALUE = 'held'\n"}
+    )
+    child = _helper_overlay({})
+    try:
+        with _helper_installed(child):
+            module = importlib.import_module("vr_ld")
+            del sys.modules["vr_ld"]
+            child.run_deferred()
+            unread = list(child.unmodelled)
+            value = module.VALUE
+            child.run_deferred()
+    finally:
+        sys.modules.pop("vr_ld", None)
+
+    assert unread == []
+    assert value == "held"
+    ((name, why),) = child.unmodelled
+    assert name == "vr_ld"
+    assert _helper_named("vr_ld", "OwnCode", "get_code") in why, why
+
+
 # The source an earlier import compiled the bytecode beside `vr_rt.py` from, where the run's
 # earlier writes then restore that file to `_RESTORED`.
 _OLD_SOURCE = b"VALUE = 'old'\n"
@@ -1994,7 +2068,8 @@ def test_the_confirming_interpreter_reports_the_platform_limit_its_imports_meet(
     message: str,
     limited: bool,
 ) -> None:
-    """`import_origin.report_worker_origins`, made in this process, for `vr_px.sub`: it imports
+    """`import_origin.report_worker_origins`, made in this process and importing there
+    (`import_origin.HERE`), for `vr_px.sub`: it imports
     `vr_px`, whose `__init__` imports the restored extension `vr_px._native`, created from its
     private copy. Where the platform refuses that copy, the report names the limit whatever the
     origin it reports, so the parent names it whatever the interpreter's exit status
@@ -2012,7 +2087,16 @@ def test_the_confirming_interpreter_reports_the_platform_limit_its_imports_meet(
     }
     mocker.patch("_imp.create_dynamic", autospec=True, side_effect=ImportError(message))
     monkeypatch.setattr(restored_load, "PLATFORM_LIMITS", list[str]())
-    stdin = "\0".join(["1", "vr_px.sub", *restored_records.fields(records, None), str(root / "a")])
+    stdin = "\0".join(
+        [
+            import_origin.HERE,
+            "1",
+            "vr_px.sub",
+            *import_origin.environment_fields({}),
+            *restored_records.fields(records, None),
+            str(root / "a"),
+        ]
+    )
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(os.fsencode(stdin))))
     monkeypatch.setattr(sys, "path", list(sys.path))
     monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
@@ -2045,7 +2129,8 @@ def test_the_confirming_interpreter_reports_the_platform_limit_its_imports_meet(
 def test_the_confirming_interpreter_reports_a_disk_read_by_its_hash_the_parent_reads_again(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`import_origin.report_worker_origins`, made in this process, imports `vr_hashed`, whose
+    """`import_origin.report_worker_origins`, made in this process and importing there
+    (`import_origin.HERE`), imports `vr_hashed`, whose
     `__init__` stands on the disk, to report `vr_hashed.sub`. Its report gives the bytes that load
     read by their hash, not the bytes; the parent takes the bytes it reads there again where they
     hash alike, and where the file changed since, counts the read as one its facts cannot vouch
@@ -2056,7 +2141,16 @@ def test_the_confirming_interpreter_reports_a_disk_read_by_its_hash_the_parent_r
     init = package / "__init__.py"
     init.write_bytes(b"VALUE = 1\n" * 64)
     (package / "sub.py").write_text("")
-    stdin = "\0".join(["1", "vr_hashed.sub", *restored_records.fields({}, None), str(root / "a")])
+    stdin = "\0".join(
+        [
+            import_origin.HERE,
+            "1",
+            "vr_hashed.sub",
+            *import_origin.environment_fields({}),
+            *restored_records.fields({}, None),
+            str(root / "a"),
+        ]
+    )
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(os.fsencode(stdin))))
     monkeypatch.setattr(sys, "dont_write_bytecode", True)
     monkeypatch.setattr(sys, "path", list(sys.path))
@@ -2092,7 +2186,8 @@ def test_the_confirming_interpreter_reports_a_disk_read_by_its_hash_the_parent_r
 def test_the_confirming_interpreter_reads_an_archive_once_for_every_module_it_loads_from_it(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
 ) -> None:
-    """`import_origin.report_worker_origins`, made in this process, imports package `vr_zp` from
+    """`import_origin.report_worker_origins`, made in this process and importing there
+    (`import_origin.HERE`), imports package `vr_zp` from
     `lib.zip` on its path and looks up two of its modules. It reads the archive once, through
     its records, and reports that read as the one fact of the archive's content, which the
     parent reads again once (`loaded_source._disk_bytes`), not once for each member."""
@@ -2101,7 +2196,15 @@ def test_the_confirming_interpreter_reads_an_archive_once_for_every_module_it_lo
         for name in ("vr_zp/__init__.py", "vr_zp/one.py", "vr_zp/two.py"):
             opened.writestr(name, b"VALUE = 1\n")
     stdin = "\0".join(
-        ["2", "vr_zp.one", "vr_zp.two", *restored_records.fields({}, None), str(archive)]
+        [
+            import_origin.HERE,
+            "2",
+            "vr_zp.one",
+            "vr_zp.two",
+            *import_origin.environment_fields({}),
+            *restored_records.fields({}, None),
+            str(archive),
+        ]
     )
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(os.fsencode(stdin))))
     monkeypatch.setattr(sys, "path", list(sys.path))

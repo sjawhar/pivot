@@ -154,7 +154,7 @@ def test_get_project_root_caches_result(tmp_path: Path, monkeypatch: pytest.Monk
     (tmp_path / ".pivot").mkdir()
 
     with contextlib.chdir(tmp_path):
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         root1 = project.get_project_root()
         assert root1 == tmp_path
@@ -174,7 +174,7 @@ def test_get_project_root_respects_cached_value(
     subdir.mkdir()
 
     with contextlib.chdir(tmp_path):
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
         root1 = project.get_project_root()
 
     with contextlib.chdir(subdir):
@@ -207,7 +207,7 @@ def test_resolve_relative_paths(
     subdir.mkdir(parents=True)
 
     with contextlib.chdir(subdir):
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         resolved = project.resolve_path(input_path)
         expected = (tmp_path / expected_relative).resolve()
@@ -219,7 +219,7 @@ def test_resolve_absolute_path_unchanged(tmp_path: Path, monkeypatch: pytest.Mon
     (tmp_path / ".pivot").mkdir()
 
     with contextlib.chdir(tmp_path):
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         absolute_path = "/tmp/output.csv"
         resolved = project.resolve_path(absolute_path)
@@ -244,7 +244,7 @@ def test_normalize_path_preserves_symlinks(tmp_path: Path, monkeypatch: pytest.M
     data_file.write_text("test")
 
     with contextlib.chdir(tmp_path):
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         # normalize_path should preserve the symlink
         normalized = project.normalize_path("data/input.csv")
@@ -270,7 +270,7 @@ def test_normalize_path_allows_outside_project(
     symlink.symlink_to(outside_dir)
 
     with contextlib.chdir(tmp_path):
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         # Should not raise - returns normalized path preserving symlink
         normalized = project.normalize_path("link_to_outside/file.csv")
@@ -290,7 +290,7 @@ def test_normalize_path_handles_absolute_paths(
     symlink_dir.symlink_to(real_dir)
 
     with contextlib.chdir(tmp_path):
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         # Absolute path with symlink should be preserved
         abs_path = str(tmp_path / "data" / "file.csv")
@@ -313,7 +313,7 @@ def test_normalize_path_from_subdirectory(tmp_path: Path, monkeypatch: pytest.Mo
     subdir.mkdir()
 
     with contextlib.chdir(subdir):
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         # Should resolve from project root (tmp_path), preserving symlink
         normalized = project.normalize_path("data/file.csv")
@@ -413,7 +413,7 @@ def test_resolve_path_for_comparison_existing_file(
     test_file.write_text("test")
 
     with contextlib.chdir(tmp_path):
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
         result = project.resolve_path_for_comparison("data.csv", "dependency")
         assert result == test_file.resolve()
 
@@ -425,7 +425,7 @@ def test_resolve_path_for_comparison_missing_file(
     (tmp_path / ".pivot").mkdir()
 
     with contextlib.chdir(tmp_path):
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
         # Missing file - still resolves (Path.resolve() doesn't raise for missing files)
         result = project.resolve_path_for_comparison("missing.csv", "dependency")
         # Returns resolved path even though file doesn't exist

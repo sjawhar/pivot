@@ -35,7 +35,7 @@ def test_push_no_files_to_push(
     with runner.isolated_filesystem(temp_dir=tmp_path):
         pathlib.Path(".pivot").mkdir()
         pathlib.Path(".git").mkdir()
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         # Mock transfer functions
         mocker.patch.object(config_mod, "get_cache_dir", return_value=tmp_path / ".pivot/cache")
@@ -63,7 +63,7 @@ def test_push_dry_run(
     with runner.isolated_filesystem(temp_dir=tmp_path):
         pathlib.Path(".pivot").mkdir()
         pathlib.Path(".git").mkdir()
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
         cache_dir = tmp_path / ".pivot" / "cache"
         for hash_ in ("abc123def4567890", "789abc456def0123"):
             cached = cache_dir / "files" / hash_[:2] / hash_[2:]
@@ -98,7 +98,7 @@ def test_push_dry_run_with_no_files_prints_the_release_line(
     with runner.isolated_filesystem(temp_dir=tmp_path):
         pathlib.Path(".pivot").mkdir()
         pathlib.Path(".git").mkdir()
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         mocker.patch.object(config_mod, "locate_cache_dir", return_value=tmp_path / ".pivot/cache")
         mocker.patch.object(
@@ -127,7 +127,7 @@ def test_push_success(
         pathlib.Path(".git").mkdir()
         cache_dir = tmp_path / ".pivot" / "cache"
         cache_dir.mkdir(parents=True)
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         mocker.patch.object(config_mod, "get_cache_dir", return_value=cache_dir)
         mocker.patch.object(
@@ -167,7 +167,7 @@ def test_push_with_errors(
         pathlib.Path(".git").mkdir()
         cache_dir = tmp_path / ".pivot" / "cache"
         cache_dir.mkdir(parents=True)
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         mocker.patch.object(config_mod, "get_cache_dir", return_value=cache_dir)
         mocker.patch.object(
@@ -209,7 +209,7 @@ def test_push_with_targets(
         cache_dir = tmp_path / ".pivot" / "cache"
         state_dir = tmp_path / ".pivot"
         cache_dir.mkdir(parents=True)
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         mock_pipeline = mocker.MagicMock()
         mocker.patch.object(cli_decorators, "get_pipeline_from_context", return_value=mock_pipeline)
@@ -257,7 +257,7 @@ def test_fetch_dry_run_with_targets(
     with runner.isolated_filesystem(temp_dir=tmp_path):
         pathlib.Path(".pivot").mkdir()
         pathlib.Path(".git").mkdir()
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         mock_pipeline = mocker.MagicMock()
         mocker.patch.object(cli_decorators, "get_pipeline_from_context", return_value=mock_pipeline)
@@ -311,7 +311,7 @@ def test_untargeted_dry_run_counts_referenced_objects(
     with runner.isolated_filesystem(temp_dir=tmp_path):
         pathlib.Path(".pivot").mkdir()
         pathlib.Path(".git").mkdir()
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
         cache_dir = tmp_path / ".pivot" / "cache"
         cached = cache_dir / "files" / cached_hash[:2] / cached_hash[2:]
         cached.parent.mkdir(parents=True)
@@ -359,7 +359,7 @@ def test_fetch_success(
         pathlib.Path(".git").mkdir()
         cache_dir = tmp_path / ".pivot" / "cache"
         cache_dir.mkdir(parents=True)
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         mocker.patch.object(config_mod, "get_cache_dir", return_value=cache_dir)
         mocker.patch.object(
@@ -396,7 +396,7 @@ def test_fetch_with_errors(
         pathlib.Path(".git").mkdir()
         cache_dir = tmp_path / ".pivot" / "cache"
         cache_dir.mkdir(parents=True)
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         mocker.patch.object(config_mod, "get_cache_dir", return_value=cache_dir)
         mocker.patch.object(
@@ -436,7 +436,7 @@ def test_fetch_exception_shows_click_error(
     with runner.isolated_filesystem(temp_dir=tmp_path):
         pathlib.Path(".pivot").mkdir()
         pathlib.Path(".git").mkdir()
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         mocker.patch.object(
             config_mod,
@@ -466,7 +466,7 @@ def test_pull_dry_run_with_targets(
     with runner.isolated_filesystem(temp_dir=tmp_path):
         pathlib.Path(".pivot").mkdir()
         pathlib.Path(".git").mkdir()
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         mock_pipeline = mocker.MagicMock()
         mocker.patch.object(cli_decorators, "get_pipeline_from_context", return_value=mock_pipeline)
@@ -504,7 +504,7 @@ def test_pull_success(
         pathlib.Path(".git").mkdir()
         cache_dir = tmp_path / ".pivot" / "cache"
         cache_dir.mkdir(parents=True)
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         mocker.patch.object(config_mod, "get_cache_dir", return_value=cache_dir)
         mocker.patch.object(
@@ -545,7 +545,7 @@ def test_pull_with_errors(
         pathlib.Path(".git").mkdir()
         cache_dir = tmp_path / ".pivot" / "cache"
         cache_dir.mkdir(parents=True)
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         mocker.patch.object(config_mod, "get_cache_dir", return_value=cache_dir)
         mocker.patch.object(
@@ -597,7 +597,7 @@ def test_pull_with_stages(
         cache_dir = tmp_path / ".pivot" / "cache"
         state_dir = tmp_path / ".pivot"
         cache_dir.mkdir(parents=True)
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         mock_pipeline = mocker.MagicMock()
         mocker.patch.object(cli_decorators, "get_pipeline_from_context", return_value=mock_pipeline)
@@ -646,7 +646,7 @@ def test_push_exception_shows_click_error(
     with runner.isolated_filesystem(temp_dir=tmp_path):
         pathlib.Path(".pivot").mkdir()
         pathlib.Path(".git").mkdir()
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         mocker.patch.object(
             config_mod,
@@ -671,7 +671,7 @@ def test_pull_exception_shows_click_error(
     with runner.isolated_filesystem(temp_dir=tmp_path):
         pathlib.Path(".pivot").mkdir()
         pathlib.Path(".git").mkdir()
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         mocker.patch.object(
             config_mod,
@@ -699,7 +699,7 @@ def test_remote_list_empty(
     with runner.isolated_filesystem(temp_dir=tmp_path):
         pathlib.Path(".pivot").mkdir()
         pathlib.Path(".git").mkdir()
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         result = runner.invoke(cli.cli, ["remote", "list"])
 
@@ -716,7 +716,7 @@ def test_remote_list_shows_remotes(
     with runner.isolated_filesystem(temp_dir=tmp_path):
         pathlib.Path(".pivot").mkdir()
         pathlib.Path(".git").mkdir()
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         # Use config set to add remotes (new CLI approach)
         runner.invoke(cli.cli, ["config", "set", "remotes.origin", "s3://bucket1/cache"])
@@ -740,7 +740,7 @@ def test_remote_list_shows_default(
     with runner.isolated_filesystem(temp_dir=tmp_path):
         pathlib.Path(".pivot").mkdir()
         pathlib.Path(".git").mkdir()
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         # Use config set to add remote and set default
         runner.invoke(cli.cli, ["config", "set", "remotes.origin", "s3://bucket/cache"])
@@ -769,7 +769,7 @@ def test_push_quiet_mode_no_output(
         pathlib.Path(".git").mkdir()
         cache_dir = tmp_path / ".pivot" / "cache"
         cache_dir.mkdir(parents=True)
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         mocker.patch.object(config_mod, "get_cache_dir", return_value=cache_dir)
         mocker.patch.object(
@@ -805,7 +805,7 @@ def test_fetch_quiet_mode_no_output(
         pathlib.Path(".git").mkdir()
         cache_dir = tmp_path / ".pivot" / "cache"
         cache_dir.mkdir(parents=True)
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         mocker.patch.object(config_mod, "get_cache_dir", return_value=cache_dir)
         mocker.patch.object(
@@ -847,7 +847,7 @@ def test_pull_no_pipeline_no_targets_fails_early(
     with runner.isolated_filesystem(temp_dir=tmp_path):
         pathlib.Path(".pivot").mkdir()
         pathlib.Path(".git").mkdir()
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         # Mock remote and transfer functions
         mocker.patch.object(
@@ -889,7 +889,7 @@ def test_pull_defaults_to_only_missing_for_checkout(
         pathlib.Path(".git").mkdir()
         cache_dir = tmp_path / ".pivot" / "cache"
         cache_dir.mkdir(parents=True)
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         mocker.patch.object(config_mod, "get_cache_dir", return_value=cache_dir)
         mocker.patch.object(
@@ -937,7 +937,7 @@ def test_pull_force_overrides_default_only_missing(
         pathlib.Path(".git").mkdir()
         cache_dir = tmp_path / ".pivot" / "cache"
         cache_dir.mkdir(parents=True)
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         mocker.patch.object(config_mod, "get_cache_dir", return_value=cache_dir)
         mocker.patch.object(

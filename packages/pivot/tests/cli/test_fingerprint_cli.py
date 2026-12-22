@@ -14,7 +14,7 @@ def test_fingerprint_reset_clears_statedb_entries(
 ) -> None:
     """pivot fingerprint reset clears AST hash entries from StateDB."""
     with runner.isolated_filesystem(temp_dir=tmp_path) as isolated_dir:
-        project._project_root_cache = None
+        project.forget_root()
 
         # Create .pivot in isolated dir
         pivot_dir = pathlib.Path(isolated_dir) / ".pivot"
@@ -47,7 +47,7 @@ def test_fingerprint_reset_clears_stage_manifest_cache(
 ) -> None:
     """pivot fingerprint reset also clears cached stage manifests."""
     with runner.isolated_filesystem(temp_dir=tmp_path) as isolated_dir:
-        project._project_root_cache = None
+        project.forget_root()
         pivot_dir = pathlib.Path(isolated_dir) / ".pivot"
         pivot_dir.mkdir()
         manifest_key = fingerprint._make_manifest_cache_key("demo/stage", fingerprint.is_user_code)
@@ -67,7 +67,7 @@ def test_fingerprint_reset_reports_zero_when_empty(
 ) -> None:
     """pivot fingerprint reset works when there are no entries to clear."""
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
 
         # Create .pivot but don't add any entries
         pivot_dir = pathlib.Path(".pivot")

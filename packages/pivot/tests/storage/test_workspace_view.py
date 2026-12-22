@@ -17,6 +17,7 @@ from pivot.executor import tracked_restore
 from pivot.storage import (
     artifact_lock,
     cache,
+    dir_entries,
     disk,
     listing,
     lock,
@@ -1170,18 +1171,19 @@ def _helper_status_answer(
     return stat.S_IFMT(found.st_mode)
 
 
-@pytest.mark.parametrize("spelling", ["link-to-a-directory", "file", "empty"])
+@pytest.mark.parametrize("spelling", ["link-to-a-directory", "file", "empty", "dot-part"])
 @pytest.mark.parametrize("kind", ["disk", "untouched", "touched"])
 def test_a_status_read_of_a_spelling_pathlib_would_change_meets_the_raw_reads(
     tmp_path: pathlib.Path, spelling: str, kind: str
 ) -> None:
-    """``pathlib.Path`` drops the ``/`` of ``link/`` and ``f/`` and reads ``""`` as ``.``, but
-    the kernel follows the symlink link to the directory it names for ``link/``, in ``lstat``
-    too, refuses ``f/`` where f is a file (ENOTDIR) and finds nothing at ``""`` (ENOENT). Each
-    view's ``lstat``, ``stat`` and ``realpath`` of the spelling answer what the raw calls answer
-    once the run's writes ran: on the disk, through a record that touches neither, and through
-    one whose restores write the directory link names, in place of a file, and the file f, in
-    place of a directory."""
+    """``pathlib.Path`` drops the ``/`` of ``link/`` and ``f/``, reads ``""`` as ``.`` and
+    ``real/./absent`` as ``real/absent``, but the kernel follows the symlink link to the
+    directory it names for ``link/``, in ``lstat`` too, refuses ``f/`` where f is a file
+    (ENOTDIR), finds nothing at ``""`` (ENOENT) and names ``real/./absent`` as spelled in its
+    error. Each view's ``lstat``, ``stat`` and ``realpath`` of the spelling answer what the raw
+    calls answer once the run's writes ran: on the disk, through a record that touches neither,
+    and through one whose restores write the directory link names, in place of a file, and the
+    file f, in place of a directory."""
     target = tmp_path / "real"
     link = tmp_path / "link"
     link.symlink_to("real")
@@ -1201,7 +1203,12 @@ def test_a_status_read_of_a_spelling_pathlib_would_change_meets_the_raw_reads(
             foreseen = workspace.Foreseen.empty()
             foreseen.remove([tmp_path / "other"])
             view = foreseen
-    text = {"link-to-a-directory": f"{link}/", "file": f"{file}/", "empty": ""}[spelling]
+    text = {
+        "link-to-a-directory": f"{link}/",
+        "file": f"{file}/",
+        "empty": "",
+        "dot-part": f"{target}/./absent",
+    }[spelling]
 
     predicted = (
         _helper_status_answer(lambda: view.lstat(text)),
@@ -1217,6 +1224,44 @@ def test_a_status_read_of_a_spelling_pathlib_would_change_meets_the_raw_reads(
         _helper_status_answer(lambda: os.lstat(text)),
         _helper_status_answer(lambda: os.stat(text)),
         os.path.realpath(text),
+    )
+
+
+def _helper_kind_failing_for(name: str) -> Callable[[os.DirEntry[str]], int]:
+    """``dir_entries.entry_kind_strict``, whose type read of the entry ``name`` fails with
+    ``EIO``, naming the entry as the listing gives its path."""
+    real = dir_entries.entry_kind_strict
+
+    def kind(entry: os.DirEntry[str]) -> int:
+        if entry.name == name:
+            raise OSError(errno.EIO, os.strerror(errno.EIO), entry.path)
+        return real(entry)
+
+    return kind
+
+
+def test_a_strict_listing_through_a_restored_directory_names_the_entry_as_spelled(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The run restores the directory root/r, and a strict listing of ``root/r/..`` reads the
+    type of each entry of root, where the read of x.txt fails. Through the view, which resolves
+    ``root/r/..`` through that restore and lists root, the listing raises that read's error
+    naming ``root/r/../x.txt``, as the run's listing of the path it was given names it."""
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "x.txt").write_text("x")
+    monkeypatch.setattr(dir_entries, "entry_kind_strict", _helper_kind_failing_for("x.txt"))
+    view = workspace.Foreseen.empty()
+    view.restore(root / "r", _DIRECTORY)
+    listed = root / "r" / ".."
+
+    predicted = _helper_open_answer(lambda: view.entries_strict(listed))
+    _helper_restore_on_disk(root / "r", _DIRECTORY)
+
+    assert (
+        predicted
+        == _helper_open_answer(lambda: disk.DISK.entries_strict(listed))
+        == (OSError, errno.EIO, os.path.join(os.fspath(listed), "x.txt"))
     )
 
 
@@ -1766,36 +1811,6 @@ def test_a_walk_through_the_view_meets_what_the_runs_writes_leave(tmp_path: path
         ]
     )
     assert met == ran_met == [str(top / "locked")]
-
-
-@pytest.mark.parametrize("record", ["disk", "empty-prediction", "prediction-writing-inside"])
-def test_an_unsorted_view_listing_keeps_the_filesystems_sequence(
-    tmp_path: pathlib.Path, record: str
-) -> None:
-    """An unsorted listing (``View.entries_unsorted``) gives a directory's entries in its native
-    listing order, not by name; through a record that removes one entry and restores another,
-    the removed one is left out and the restored one comes after the rest."""
-    directory = tmp_path / "metadata"
-    directory.mkdir()
-    for name in ("version-z.dist-info", "version-a.dist-info", "version-m.egg-info"):
-        (directory / name).mkdir()
-    with os.scandir(directory) as entries:
-        native = [(entry.name, stat.S_IFDIR) for entry in entries]
-    view: state_dir.View = disk.DISK
-    expected = native
-    if record != "disk":
-        foreseen = workspace.Foreseen.empty()
-        if record == "prediction-writing-inside":
-            foreseen.remove([directory / "version-a.dist-info"])
-            foreseen.restore(directory / "added.txt", _FILE)
-            expected = [
-                *(entry for entry in native if entry[0] != "version-a.dist-info"),
-                ("added.txt", stat.S_IFREG),
-            ]
-        view = foreseen
-
-    assert view.entries_unsorted(directory) == expected
-    assert view.entries(directory) == sorted(expected)
 
 
 def test_the_disks_listing_is_one_scandir_of_the_directory_as_given(

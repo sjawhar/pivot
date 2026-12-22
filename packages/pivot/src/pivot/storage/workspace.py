@@ -134,7 +134,6 @@ class Foreseen:
             "empty",
             "entries",
             "entries_strict",
-            "entries_unsorted",
             "import_entry",
             "import_link",
             "import_searchable",
@@ -474,7 +473,11 @@ class Foreseen:
             # The kernel resolves a name written as a directory to its end, a final symlink
             # included, so its lstat is the stat of that spelling
             return self.stat(text)
-        return self._timed(*self._lstat(pathlib.Path(text)))
+        try:
+            return self._timed(*self._lstat(pathlib.Path(text)))
+        except OSError as error:
+            error.filename = text
+            raise
 
     def readlink(self, path: pathlib.Path) -> str:
         if not self._entries and not self._restores:
@@ -501,7 +504,11 @@ class Foreseen:
         problem = _spelling_problem(self, text)
         if problem is not None:
             raise problem
-        return self._timed(*self._stat(pathlib.Path(text)))
+        try:
+            return self._timed(*self._stat(pathlib.Path(text)))
+        except OSError as error:
+            error.filename = text
+            raise
 
     def _stat(self, path: pathlib.Path) -> tuple[os.stat_result, pathlib.Path | None]:
         """``stat`` of ``path`` and the key of a time set on the entry only the record holds
@@ -741,23 +748,16 @@ class Foreseen:
         return [name for name, _ in self.entries(directory)]
 
     def entries(self, directory: pathlib.Path) -> list[tuple[str, int]]:
-        return self._listed(directory, dir_entries.scandir_entries, sorted)
+        return self._listed(directory, dir_entries.scandir_entries)
 
     def entries_strict(self, directory: pathlib.Path) -> list[tuple[str, int]]:
-        return self._listed(directory, dir_entries.scandir_entries_strict, sorted)
-
-    def entries_unsorted(self, directory: pathlib.Path) -> list[tuple[str, int]]:
-        return self._listed(directory, dir_entries.scandir_listed, list)
+        return self._listed(directory, dir_entries.scandir_entries_strict)
 
     def _listed(
-        self,
-        directory: pathlib.Path,
-        scan: Callable[[pathlib.Path], list[tuple[str, int]]],
-        ordered: Callable[[Iterable[tuple[str, int]]], list[tuple[str, int]]],
+        self, directory: pathlib.Path, scan: Callable[[pathlib.Path], list[tuple[str, int]]]
     ) -> list[tuple[str, int]]:
-        """The entries of ``directory`` once the writes ran, with the disk's listing ``scan``
-        (lenient or strict about an entry's type, in name or the filesystem's order), in the
-        order ``ordered`` gives the listing's entries, then the names the writes add."""
+        """The entries of ``directory`` once the writes ran, sorted by name, with the disk's
+        sorted listing ``scan``, lenient or strict about an entry's type."""
         if not self._entries and not self._restores:
             return scan(directory)
         walked = self._walk(directory, whole=True)
@@ -785,7 +785,7 @@ class Foreseen:
                 kinds[name] = stat.S_IFDIR if below else dir_entries.restored_kind(entry)
             elif not below:
                 kinds.pop(name, None)
-        return ordered(kinds.items())
+        return sorted(kinds.items())
 
     def open_regular(self, path: str | os.PathLike[str]) -> int:
         if not self._entries and not self._restores:
@@ -867,7 +867,7 @@ class Foreseen:
         """Whether the record keeps a write bit (``keep_write_bit``) of the directory that
         ``directory`` reaches or of one below it, which a read through ``disk.DISK`` would miss."""
         reached = view_permissions.reached(directory)
-        return any(bit == reached or bit.is_relative_to(reached) for bit in self._bits)
+        return any(bit.is_relative_to(reached) for bit in self._bits)
 
     def _forget_removals(self, path: pathlib.Path, at: pathlib.Path) -> None:
         """Drop what a later restore of ``path``, whose entry stands at ``at``, writes again: each

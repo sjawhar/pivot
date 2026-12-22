@@ -2084,7 +2084,8 @@ def test_the_confirming_interpreter_imports_the_package_as_a_worker_does(
     changed: dict[str, str],
     portions: tuple[str, ...],
 ) -> None:
-    """`import_origin.report_worker_origins`, made in this process: for `vr_pp.ns` it imports
+    """`import_origin.report_worker_origins`, made in this process and importing there
+    (`import_origin.HERE`): for `vr_pp.ns` it imports
     `vr_pp` first, as a worker's import does, so an `__init__` that extends its `__path__`
     (`pkgutil.extend_path`) has `vr_pp.ns` found in both portions, and a plain one in its own;
     an `__init__` the parent names changed runs from the bytes it gives, or is absent where it
@@ -2100,7 +2101,17 @@ def test_the_confirming_interpreter_imports_the_package_as_a_worker_does(
         for file, change in changed.items()
     }
     path = [str(root / "a"), str(root / "b")]
-    stdin = "\0".join(["2", "vr_pp.ns", "os", *restored_records.fields(records, None), *path])
+    stdin = "\0".join(
+        [
+            import_origin.HERE,
+            "2",
+            "vr_pp.ns",
+            "os",
+            *import_origin.environment_fields({}),
+            *restored_records.fields(records, None),
+            *path,
+        ]
+    )
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(os.fsencode(stdin))))
     monkeypatch.setattr(sys, "path", list(sys.path))
     monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))

@@ -103,7 +103,7 @@ def _helper_namespace(directory: pathlib.Path) -> installed_distributions.Reache
 
 def _helper_real(path: pathlib.Path) -> str:
     """`path` with its directory resolved and its last name kept: for a file in a site directory,
-    the file `fingerprint.judged_file` gives, in which form `fingerprint.is_library_file` asks
+    the first place `fingerprint._places` gives, in which form `fingerprint.is_library_file` asks
     `listed_by_editable` about it and `fingerprint.add_distribution_keys` gives the first place of
     a module's file."""
     return os.path.join(os.path.realpath(path.parent), path.name)
@@ -431,13 +431,13 @@ def test_a_pyc_file_outside_pycache_is_hashed_and_the_bytecode_pip_compiles_is_n
     assert found == [keyed[0], keyed[0], keyed[1]], found
 
 
-def test_distribution_keys_read_the_files_once_per_path_and_pivot_dirs_until_reset(
+def test_distribution_keys_read_the_files_once_per_process_until_reset(
     tmp_path: pathlib.Path,
 ) -> None:
-    """The installed files are read once per process for one path and one set of pivot's
-    directories: after an edit in place, a second call gives the value of the first. `reset`
-    forgets them, and so do another path and other pivot directories; a call with no module
-    reads nothing and keeps them."""
+    """The installed files are read once per process: after an edit in place, a second call
+    gives the value of the first, also on another path and with other pivot directories, since a
+    read of the files answers by them alone. `reset` forgets them; a call with no module reads
+    nothing and keeps them."""
     venv = installed_dists.make_venv(tmp_path / "venv")
     source = installed_dists.write_library(
         tmp_path / "src", "Fix_Lib", "fixlib", installed_dists.FIXLIB_ALONE
@@ -456,38 +456,34 @@ def test_distribution_keys_read_the_files_once_per_path_and_pivot_dirs_until_res
     values.append(_helper_value(site, files))
     installed_dists.replace_once(module, '"value-1"', '"value-2"')
     again = installed_distributions.distribution_keys(modules, path, _PIVOT_DIRS, foresee=None)
+    other_path = installed_distributions.distribution_keys(
+        modules, longer_path, _PIVOT_DIRS, foresee=None
+    )
+    other_pivot = installed_distributions.distribution_keys(
+        modules, longer_path, other_dirs, foresee=None
+    )
     installed_distributions.reset()
     after_reset = installed_distributions.distribution_keys(
         modules, path, _PIVOT_DIRS, foresee=None
     )
     values.append(_helper_value(site, files))
+    no_module = installed_distributions.distribution_keys({}, longer_path, other_dirs, foresee=None)
     installed_dists.replace_once(module, '"value-2"', '"value-3"')
-    other_path = installed_distributions.distribution_keys(
-        modules, longer_path, _PIVOT_DIRS, foresee=None
-    )
-    values.append(_helper_value(site, files))
-    installed_dists.replace_once(module, '"value-3"', '"value-4"')
-    other_pivot = installed_distributions.distribution_keys(
-        modules, longer_path, other_dirs, foresee=None
-    )
-    values.append(_helper_value(site, files))
-    no_module = installed_distributions.distribution_keys({}, path, _PIVOT_DIRS, foresee=None)
-    installed_dists.replace_once(module, '"value-4"', '"value-5"')
-    kept = installed_distributions.distribution_keys(modules, longer_path, other_dirs, foresee=None)
+    kept = installed_distributions.distribution_keys(modules, path, _PIVOT_DIRS, foresee=None)
 
-    assert len(set(values)) == 4, f"each edit must change the file's value: {values}"
+    assert len(set(values)) == 2, f"the edit must change the file's value: {values}"
     keyed = [
         installed_distributions.DistributionKeys({"dist:fix-lib": value}, []) for value in values
     ]
-    found = [first, again, after_reset, other_path, other_pivot, no_module, kept]
+    found = [first, again, other_path, other_pivot, after_reset, no_module, kept]
     assert found == [
         keyed[0],
         keyed[0],
+        keyed[0],
+        keyed[0],
         keyed[1],
-        keyed[2],
-        keyed[3],
         installed_distributions.DistributionKeys({}, []),
-        keyed[3],
+        keyed[1],
     ], found
 
 
@@ -1389,7 +1385,7 @@ def test_is_library_file_asks_the_records_only_about_a_file_linked_under_a_libra
         "stray": True,
     }, links
     monkeypatch.setattr(sys, "path", [str(site), str(target)])
-    asked_editable = mocker.spy(installed_distributions, "listed_by_editable")
+    asked_editable = mocker.spy(installed_distributions, "editable_record_lists")
 
     found = {name: fingerprint.is_library_file(str(file)) for name, file in files.items()}
     user_source = {
@@ -1558,13 +1554,14 @@ def test_a_project_file_linked_to_a_recordless_git_install_is_refused_as_in_a_co
     `myproj.egg-info`, with no RECORD, which requires `gitmod`. The stage reaches `gitmod`
     through the project file, as `fingerprint.reached_module_of` gives it. Both layouts refuse it
     with one refusal, naming the module's file in `site-packages`, where Pivot judges the project
-    file in both (`fingerprint.judged_file`: its link reaches `site-packages/gitmod.py`, a library
-    path); in the linked layout its resolved path lies in the cache, outside every entry of the
-    path. No refusal names `myproj`, since the project root is neither where Pivot judges the file
-    nor where it resolves, nor where its chain of links reaches a library file, and since
-    `myproj.egg-info` there is the project's own metadata, which refuses nothing in a path entry
-    outside every `site-packages` and `dist-packages` directory and the interpreter's prefix.
-    Judged as the import found it, in the project root, the linked layout would refuse nothing."""
+    file in both (the first of `fingerprint._places`: its link reaches `site-packages/gitmod.py`,
+    a library path); in the linked layout its resolved path lies in the cache, outside every
+    entry of the path. No refusal names `myproj`, since the project root is neither where Pivot
+    judges the file nor where it resolves, nor where its chain of links reaches a library file,
+    and since `myproj.egg-info` there is the project's own metadata, which refuses nothing in a
+    path entry outside every `site-packages` and `dist-packages` directory and the interpreter's
+    prefix. Judged as the import found it, in the project root, the linked layout would refuse
+    nothing."""
     found = dict[str, installed_distributions.DistributionKeys]()
     for layout in _LAYOUTS:
         root = tmp_path / layout
@@ -1734,11 +1731,12 @@ def test_a_project_file_linked_to_an_index_file_refuses_nothing_beside_recordles
     and `project/mod.py`, a link made by hand to `site-packages/mod.py`. The stage reaches `mod`
     through the project file, as `fingerprint.reached_module_of` gives it. Neither layout refuses
     it, and both give the same keys, none: `idxmod`'s RECORD in `site-packages` lists the file
-    Pivot judged the module by (`fingerprint.judged_file`), which lies in `site-packages` in
-    both, and the project root is neither where Pivot judged it nor where it resolves. With the
-    project file as the import found it in its place, the linked layout, whose resolved path lies
-    in the cache outside every entry of the path, would find the file only in the project root,
-    which no RECORD there lists, beside `projlib`, and would refuse the stage."""
+    Pivot judged the module by (the first of `fingerprint._places`), which lies in
+    `site-packages` in both, and the project root is neither where Pivot judged it nor where it
+    resolves. With the project file as the import found it in its place, the linked layout,
+    whose resolved path lies in the cache outside every entry of the path, would find the file
+    only in the project root, which no RECORD there lists, beside `projlib`, and would refuse
+    the stage."""
     found = dict[str, installed_distributions.DistributionKeys]()
     for layout in _LAYOUTS:
         root = tmp_path / layout
@@ -1771,12 +1769,12 @@ def test_a_project_file_linked_to_an_unlisted_file_refuses_nothing_beside_record
     from a local directory, which has lost its RECORD (`_helper_recordless_root_install`), and
     `project/orphan.py`, a link made by hand to `site-packages/orphan.py`. The stage reaches
     `orphan` through the project file. Neither layout refuses it, and both give the same keys,
-    none: Pivot judges the project file at `site-packages/orphan.py` in both
-    (`fingerprint.judged_file`), where no distribution lacks a RECORD, and its resolved path lies
-    in `site-packages` or in the cache, neither of which is the project root. Judged at the
-    project file, each layout would find the file in the project root, which no RECORD lists,
-    beside `projlib`, and would refuse the stage: the copied layout where the file is a copy,
-    whose resolved path lies in `site-packages`, too."""
+    none: Pivot judges the project file at `site-packages/orphan.py` in both (the first of
+    `fingerprint._places`), where no distribution lacks a RECORD, and its resolved path lies in
+    `site-packages` or in the cache, neither of which is the project root. Judged at the project
+    file, each layout would find the file in the project root, which no RECORD lists, beside
+    `projlib`, and would refuse the stage: the copied layout where the file is a copy, whose
+    resolved path lies in `site-packages`, too."""
     found = dict[str, installed_distributions.DistributionKeys]()
     for layout in _LAYOUTS:
         root = tmp_path / layout
@@ -1907,8 +1905,8 @@ def test_a_project_package_linked_file_by_file_gets_the_keys_of_each_install_in_
     directory whose two files are links made by hand to the files of `site-packages/pkg`, and the
     path is the project root, then `site-packages`. The stage reaches the package `pkg` through
     `project/pkg/__init__.py`. Both layouts give the keys of `pkg` and of `pkgplugin`, with one
-    value each: Pivot judges the `__init__` file at `site-packages/pkg/__init__.py` in both
-    (`fingerprint.judged_file`), so the package's directory is `site-packages/pkg`, where
+    value each: Pivot judges the `__init__` file at `site-packages/pkg/__init__.py` in both (the
+    first of `fingerprint._places`), so the package's directory is `site-packages/pkg`, where
     `pkgplugin` has a file. Judged at the project file where it is a copy, the copied layout
     alone would take `project/pkg` as the package's directory and give the key of `pkg` alone."""
     found = dict[str, installed_distributions.DistributionKeys]()

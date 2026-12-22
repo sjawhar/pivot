@@ -551,7 +551,7 @@ def _helper_invoke(
 ) -> click.testing.Result:
     """Run ``pivot <args>`` in this process in ``root``, so a test can patch the StateDB."""
     monkeypatch.chdir(root)
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
     return runner.invoke(cli.cli, list(args))
 
 
@@ -645,7 +645,7 @@ def test_the_tracked_file_check_runs_with_its_state_database_on_a_read_only_file
     root = tmp_path / "project"
     _helper_tracked_files(root, 3)
     monkeypatch.chdir(root)
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
     _helper_state_on_a_read_only_mount(monkeypatch, root)
 
     executor_core.verify_tracked_files(

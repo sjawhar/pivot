@@ -1609,7 +1609,7 @@ def _answer(
     view takes it even where those changed meanwhile."""
     if foresee is None or read[0] in _LOOKUP_FACTS:
         return _ask(read, foresee, observe)
-    kept = view_finder.kept_answers(foresee)
+    kept = lock.kept_answers(foresee)
     held = cast("tuple[object, tuple[tuple[str, str, object], ...]] | None", kept.get(read))
     if held is not None:
         answer, observed = held
@@ -1642,7 +1642,7 @@ def _ask(
         case "path":
             return _resolved_text(argument, lock.view_of(foresee))
         case "library-file":
-            return _is_library_file(argument, foresee=foresee)
+            return _classified(argument, foresee)[0]
         case "user":
             return _is_user_module_name(argument, foresee=foresee, observe=observe)
         case "worker":
@@ -4691,8 +4691,8 @@ def add_distribution_keys(manifest: dict[str, str]) -> None:
     a worker would import it from, predicted without importing it (`loaded_source.worker_spec`,
     which gives the origin and the file at once). Beside it go the places of the module's file
     (`_places` of the module's file as its import located it, else of the predicted spec's): the
-    file Pivot judges it by (`judged_file`) and every later file of its chain of links. In a venv
-    uv links into its cache the origin lies in the cache, and only those files name the site
+    file Pivot judges it by (the first of them) and every later file of its chain of links. In a
+    venv uv links into its cache the origin lies in the cache, and only those files name the site
     directories and the package's directory where the chain of links reaches a library path,
     where another distribution may put a file. No origin is found when the manifest has no
     `byname:` entry, or when no distribution on the worker's path can give a key or a refusal
@@ -4789,7 +4789,7 @@ def reached_module_of(
 ) -> installed_distributions.ReachedModule:
     """What `installed_distributions` takes of a module a stage reaches by name, whose origin is
     `origin` and whose file, as its import located it or would locate it, is `file`: that origin
-    and the places of `file` (`_places`: the file Pivot judges it by, `judged_file`, then every
+    and the places of `file` (`_places`: the file Pivot judges it by, the first, then every
     later file of its chain of links), none when it has no file. So the keys and the refusals
     name the site directories and the package directory where the chain of links reaches a
     library path. For a file whose path with its directory resolved is a library path already
@@ -10555,10 +10555,10 @@ def is_library_file(filename: str) -> bool:
 
     1. Its resolved path is a library path (``is_library_path``): library code. A file of a
        copied venv is decided here.
-    2. Else the file Pivot judges it by (``judged_file``: its path with its directory resolved
-       and its last name kept, or the first file of its chain of symbolic links that is a
-       library path) is a library path: library code, recorded by name, keyed and refused as the
-       same file copied there would be, unless the RECORD of an editable distribution in that
+    2. Else the file Pivot judges it by (the first of ``_places``: its path with its directory
+       resolved and its last name kept, or the first file of its chain of symbolic links that
+       is a library path) is a library path: library code, recorded by name, keyed and refused as
+       the same file copied there would be, unless the RECORD of an editable distribution in that
        file's site directory lists it (``installed_distributions.listed_by_editable``, on the
        worker's ``sys.path``). Then the resolved path decides, as in pivot 0.10.4: user code.
     3. Else user code: the chain meets a file that is no library path and no link before one that
@@ -10587,57 +10587,43 @@ def is_library_file(filename: str) -> bool:
     return answer if outside else located(("library-file", filename))
 
 
-def _is_library_file(filename: str, *, foresee: lock.ForeseenStores | None) -> bool:
-    """`is_library_file` of `filename` through `foresee`."""
-    return _classified(filename, foresee)[0]
-
-
 def _classified(filename: str, foresee: lock.ForeseenStores | None) -> tuple[bool, bool]:
     """`is_library_file` of `filename` through `foresee`, and whether that answer read nothing at
-    or below the project root."""
-    reads = _library_reads(foresee)
+    or below the project root. Such an answer, which serves every workspace state, is taken with
+    no reads built: a worker asks about each loaded module's file again and again."""
     key = ("library file", _absolute_file(filename))
-    answer = reads.held(key, functools.partial(_library_answer, key[1], foresee, reads=reads))
+    scope = _library_scope()
+    held, answer = installed_distributions.kept_outside(key, scope)
+    if held:
+        return cast("bool", answer), True
+    reads = installed_distributions.workspace_reads(scope, foresee=foresee)
+    answer = reads.held(
+        key,
+        functools.partial(_library_answer, key[1], reads=reads),
+        installed_distribution_io.Lifetime.SCOPE,
+    )
     return answer, reads.outside(key)
 
 
-def _library_answer(
-    absolute: str,
-    foresee: lock.ForeseenStores | None,
-    *,
-    reads: installed_distribution_io.Reads,
-) -> bool:
+def _library_answer(absolute: str, *, reads: installed_distribution_io.Reads) -> bool:
     resolved, chain = reads.links(absolute)
     if is_library_path(pathlib.Path(resolved)):
         return True
     judged = next(
         (hop for hop in chain if hop != resolved and is_library_path(pathlib.Path(hop))), None
     )
-    return judged is not None and not installed_distributions.listed_by_editable(
-        judged, loaded_source.worker_path(), _pivot_dir_names(), foresee=foresee
+    return judged is not None and not installed_distributions.editable_record_lists(
+        judged, reads=reads
     )
-
-
-def judged_file(filename: str) -> str:
-    """The file Pivot judges the file ``filename`` by (``is_library_file``): the first of its
-    places (``_places``), which is the first file of its chain of symbolic links that is a
-    library path, whatever the resolved path is, so a project file linked by hand to a file of
-    ``site-packages`` is judged there both where that file is a copy and where it is a link into
-    uv's cache. The file as the import found it (its directory resolved) when no file of the chain
-    is a library path: the chain meets a file that is no library path and no link Pivot can read,
-    or reaches no library path within the links its walk follows
-    (``installed_distribution_io.Reads.links``, a loop of links among them). For a file whose own
-    path with its directory resolved is a library path already (every file of a venv, copied or
-    linked into uv's cache), that is the file as the import found it."""
-    return _places(filename)[0]
 
 
 def _places(filename: str) -> tuple[str, ...]:
     """The places the file ``filename`` lies in, which ``reached_module_of`` gives
     ``installed_distributions`` (``ReachedModule.places``): the chain of symbolic links from the
     file as the import found it, its directory resolved, from its first file that is a library
-    path (``judged_file``) to its end, every later file included, library path or not, so the
-    check of a file that no RECORD lists sees the path entry of each of them:
+    path (the file ``is_library_file`` judges it by) to its end, every later file included,
+    library path or not, so the check of a file that no RECORD lists sees the path entry of each
+    of them:
     ``A/site-packages/m.py``, a link made by hand to ``B/site-packages/m.py`` or to
     ``P/libs/m.py`` (a ``--target`` directory), lies in both, whether that file is a copy or a
     link into uv's cache. The file as the import found it alone when no file of the chain is a
@@ -10652,9 +10638,38 @@ def _places(filename: str) -> tuple[str, ...]:
 def _library_reads(foresee: lock.ForeseenStores | None) -> installed_distribution_io.Reads:
     """The reads of the workspace state `foresee` on the worker's path, which keep the answers of
     the editable check (`installed_distributions.listed_by_editable`) too."""
-    return installed_distributions.workspace_reads(
-        loaded_source.worker_path(), _pivot_dir_names(), foresee=foresee
-    )
+    return installed_distributions.workspace_reads(_library_scope(), foresee=foresee)
+
+
+# The `sys.path` (a copy), pivot's directories and the worker-path function the worker's scope
+# was last worked out from, and that scope (`_library_scope`).
+_library_scope_memo: (
+    tuple[list[str], tuple[pathlib.Path, ...], object, installed_distributions.Scope] | None
+) = None
+
+
+def _library_scope() -> installed_distributions.Scope:
+    """The worker path and pivot's own directories as `installed_distributions` takes them
+    (`installed_distributions.scope` of `loaded_source.worker_path`), worked out again only once
+    `sys.path`, pivot's directories or the function that gives the worker path change: a worker
+    classifies each loaded module's file, and `sys.path` seldom changes between two. Not kept
+    where the worker path depends on more than `sys.path`: an empty entry (the directory the
+    process started in) or a relative one (the working directory)."""
+    global _library_scope_memo
+    memo = _library_scope_memo
+    give = loaded_source.worker_path
+    if (
+        memo is not None
+        and memo[1] is _PIVOT_PACKAGE_DIRS
+        and memo[2] is give
+        and memo[0] == sys.path
+    ):
+        return memo[3]
+    path = give()
+    found = installed_distributions.scope(path, _pivot_dir_names())
+    if "" not in sys.path and all(os.path.isabs(entry) for entry in path):
+        _library_scope_memo = (list(sys.path), _PIVOT_PACKAGE_DIRS, give, found)
+    return found
 
 
 def _absolute_file(filename: str) -> str:

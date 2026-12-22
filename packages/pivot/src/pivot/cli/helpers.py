@@ -366,21 +366,29 @@ def refuse_as_the_pool_start(pipeline: PipelineLike, walked: WalkResult) -> None
     (``skip.runs_in_a_worker``) ran, the run's pool checks what its workers would import before
     it starts them, and the run raises that check's refusal
     (``engine.worker_pool.refuse_hidden_dependencies``). The prediction's check reads through
-    the stores of the walk's state at that point (``WalkResult.pool_start_state``, which the
-    walk keeps where ``status.walk_plan`` is asked for it): its view, holding the start's
-    writes, each removal before any stage, and the writes of each settle ahead of that stage
-    and its own; and its model of the cache there, for a restored file's bytes. A run whose
-    every stage is cached starts no worker and makes no such check. A watch session's run
-    fails each such stage with that refusal instead, which a prediction does not show. A
-    working directory the run's writes delete refuses nothing: the run fails each stage it
-    sends to a worker when `os.getcwd()` fails, and a prediction shows that stage's decision."""
-    at_pool_start = walked.pool_start_state
-    if at_pool_start is None:
-        return
-    from pivot import registry
+    the stores of the walk's state at that point (``WalkResult.pool_start_state``): its view,
+    holding the start's writes, each removal before any stage, and the writes of each settle
+    ahead of that stage and its own; and its model of the cache there, for a restored file's
+    bytes. A run whose every stage is cached starts no worker and makes no such check. A watch
+    session's run fails each such stage with that refusal instead, which a prediction does not
+    show. A working directory the run's writes delete refuses nothing: the run fails each stage
+    it sends to a worker when `os.getcwd()` fails, and a prediction shows that stage's decision.
+
+    Raises:
+        ValueError: ``walked`` kept no state at the pool start (``status.PoolStart.NOT_KEPT``),
+            as its caller did not ask ``status.walk_plan`` for it (``pool_start``).
+    """
+    from pivot import registry, status
     from pivot.engine import worker_pool
     from pivot.executor import admission
 
+    at_pool_start = walked.pool_start_state
+    if at_pool_start is status.PoolStart.NOT_KEPT:
+        raise ValueError(
+            "the walk kept no state at the pool start: walk the plan with pool_start=True"
+        )
+    if at_pool_start is None:
+        return
     try:
         worker_pool.refuse_hidden_dependencies(
             registry.loader_modules(pipeline), at_pool_start.stores

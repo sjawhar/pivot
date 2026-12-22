@@ -1136,7 +1136,7 @@ def test_get_without_prior_run_discovers_pipeline(
     monkeypatch.chdir(repo_path)
     (repo_path / ".pivot" / "cache" / "files").mkdir(parents=True)
     # Reset cache so discovery finds this project root
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
     (repo_path / ".pivot" / "stages").mkdir(parents=True)
 
     (repo_path / "pipeline.py").write_text(
@@ -1403,7 +1403,7 @@ def _helper_seed_diff(
     suffix: str,
     old: str,
 ) -> tuple[pathlib.Path, pathlib.Path]:
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
     (root / ".pivot").mkdir(exist_ok=True)
     if suffix == "json":
         (root / "pipeline.py").write_text(

@@ -43,7 +43,7 @@ def shared(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> gc_projec
     space = gc_project.workspace(root, tmp_path / "shared-cache")
     monkeypatch.setenv("PIVOT_CACHE_DIR", str(space["cache_dir"]))
     monkeypatch.chdir(root)
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
     return space
 
 

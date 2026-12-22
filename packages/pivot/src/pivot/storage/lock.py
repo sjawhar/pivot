@@ -36,7 +36,7 @@ import yaml
 
 from pivot import display, exceptions, gc_guard, path_policy, read_warnings, yaml_config
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, disk, listing, workspace
+from pivot.storage import cache, disk, listing, run_writes, workspace
 from pivot.types import (
     ArtifactIdentity,
     ArtifactRef,
@@ -1406,6 +1406,14 @@ def view_of(foresee: ForeseenStores | None) -> state_dir_mod.View:
     """How a read given ``foresee`` reads the workspace: through its view
     (``ForeseenStores.view``), a prediction's; through the disk where it is None, the run's."""
     return disk.DISK if foresee is None else foresee.view
+
+
+def kept_answers(foresee: ForeseenStores) -> dict[object, object]:
+    """The answers a prediction's view keeps of reads through it (``workspace.Foreseen.answers``)
+    while the run's writes (``run_writes.disk_writes``) and the walk's cache model
+    (``cache.Published.changes``) stay as they were."""
+    published = foresee.published
+    return foresee.view.answers((run_writes.disk_writes(), published.serial, published.changes))
 
 
 # The listings each foreseen store records for the stage whose settle reads the lock, by

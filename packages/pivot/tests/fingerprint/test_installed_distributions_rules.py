@@ -127,7 +127,7 @@ def _helper_mismatches(
 
 def _helper_reads(root: pathlib.Path) -> installed_distribution_io.Reads:
     """Reads of the disk for a project root at `root`, keeping no answer of an earlier call."""
-    return installed_distribution_io.Stores().reads((), root, None)
+    return installed_distribution_io.Stores().reads((), frozenset(), root, None)
 
 
 def _helper_record_path(site: pathlib.Path, length: int, top: str = "fixlib") -> str:

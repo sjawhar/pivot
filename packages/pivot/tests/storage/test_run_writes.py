@@ -4,10 +4,14 @@ import importlib
 import sys
 import threading
 import time
+from typing import TYPE_CHECKING
 
 import pytest
 
 from pivot.storage import run_writes
+
+if TYPE_CHECKING:
+    import pathlib
 
 _THREADS = 16
 _NOTES = 200
@@ -122,3 +126,27 @@ def test_a_block_that_completes_is_noted_once() -> None:
 
     assert seen == [before]
     assert run_writes.disk_writes() == before + 1
+
+
+def test_each_batch_resolves_the_directories_it_wrote_in_as_they_stand(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A batch notes each path with its directory resolved, as it stands when noted, two paths
+    of one directory alike; a later batch resolves that directory again, here once it is a link
+    to another directory."""
+    base = tmp_path.resolve()
+    directory, other = base / "d", base / "other"
+    directory.mkdir()
+    other.mkdir()
+    before = run_writes.disk_writes()
+
+    run_writes.disk_written([directory / "a", directory / "b"])
+    directory.rmdir()
+    directory.symlink_to(other, target_is_directory=True)
+    run_writes.disk_written([directory / "a"])
+
+    assert run_writes.writes_since(before) == (
+        str(other / "a"),
+        str(directory / "a"),
+        str(directory / "b"),
+    )

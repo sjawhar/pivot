@@ -984,7 +984,7 @@ def test_a_module_whose_file_changed_since_the_process_started_is_unreadable(
     loaded_source.record_unseen_modules()
 
     assert loaded_source.digests()[name] == (
-        f"{path.resolve()}\0\0{_unseen('its file changed after this process started')}"
+        f"{path.resolve()}\0\0{_unseen(loaded_source._CHANGED_AT_START)}"
     )
     assert loaded_source.digest(str(path)) is None
     with caplog.at_level(logging.WARNING, logger="pivot.loaded_source"):
@@ -997,8 +997,9 @@ def test_a_module_whose_file_changed_since_the_process_started_is_unreadable(
     assert len(warnings) == 1, warnings
     assert f"Pivot cannot trust the code of user module '{name}'" in warnings[0]
     assert "pivot did not see it compile" in warnings[0]
-    assert "because its file changed after this process started" in warnings[0]
-    assert "Fix: import it from the pipeline or from a stage instead" in warnings[0]
+    assert f"because {loaded_source._CHANGED_AT_START}" in warnings[0]
+    assert "run again once the file has stayed unchanged for 2 s" in warnings[0]
+    assert "Fix: import it from the pipeline" not in warnings[0]
 
 
 def test_a_module_another_loader_loaded_before_the_recorder_is_unreadable(
@@ -1574,8 +1575,10 @@ def test_a_forward_clock_step_after_an_edit_cannot_show_the_edit_came_before_the
 ) -> None:
     """The module was imported when the process started and its file was edited 0.1 s later;
     then the wall clock stepped 1.9 s forward (an NTP step), which moves a start computed from the
-    wall clock 1.9 s later, past the edit. Inside the 2 s margin the file still counts as changed
-    since the start: the module holds v1, the file v2, and the record is not the file's bytes."""
+    wall clock 1.9 s later, past the edit. The edit's change time is then inside the 2 s margin
+    before that start, so the file is not trusted: the module holds v1, the file v2, the record is
+    not the file's bytes, and its reason says only what the change time shows, too close to the
+    start to tell whether the edit came before it or while the process ran."""
     path = tmp_path / "stepped.py"
     path.write_text('def value():\n    return "v1"\n')
     monkeypatch.setattr(sys, "dont_write_bytecode", True)
@@ -1678,7 +1681,7 @@ def test_a_worker_judges_the_modules_it_imported_before_its_initializer(
 
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip() == repr(
-        f"{path.resolve()}\0\0{_unseen('its file changed after this process started')}"
+        f"{path.resolve()}\0\0{_unseen(loaded_source._CHANGED_AT_START)}"
     )
 
 

@@ -8,6 +8,7 @@ import pathlib
 import sys
 import time
 import types
+import warnings
 import zipfile
 import zipimport
 import zlib
@@ -330,6 +331,46 @@ def test_a_packages_loader_finds_and_loads_the_other_modules_of_the_archive_it_l
     assert module.loaded_from == ("loaded", str(archive / "ra_sib_loaded.py"), True)
 
 
+# A package that loads another module of its archive through its loader's deprecated
+# `load_module`.
+_WARNED_INIT = b'LOADED = __spec__.loader.load_module("ra_warn_loaded").VALUE\n'
+
+
+@pytest.mark.parametrize("form", ["disk", "restored"])
+def test_load_modules_warning_meets_a_filter_on_zipimport_in_the_run_and_a_prediction(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, form: str
+) -> None:
+    """`ra_warn`'s import calls its loader's `load_module`, whose deprecation warning a filter
+    on module `zipimport` makes an error. zipimport's own loader, which the run uses where the
+    disk holds the archive, raises it (`disk`), and so does a prediction's loader of the bytes the
+    run's writes restore (`restored`): its warning is zipimport's own, given at zipimport's own
+    place."""
+    data = _helper_archive(
+        {
+            "ra_warn/__init__.py": (_WARNED_INIT, zipfile.ZIP_STORED),
+            "ra_warn_loaded.py": (b"VALUE = 'loaded'\n", zipfile.ZIP_STORED),
+        }
+    )
+    own = cast("types.FunctionType", vars(zipimport.zipimporter)["load_module"]).__code__
+    monkeypatch.delitem(sys.modules, "ra_warn_loaded", raising=False)
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            module = _helper_import(tmp_path, data, "ra_warn", form, monkeypatch)
+        sys.modules.pop("ra_warn_loaded", None)
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", category=DeprecationWarning, module="zipimport")
+            with pytest.raises(DeprecationWarning, match=r"load_module\(\) is deprecated"):
+                _helper_import(tmp_path, data, "ra_warn", form, monkeypatch)
+    finally:
+        sys.modules.pop("ra_warn_loaded", None)
+
+    assert module.LOADED == "loaded"
+    (warned,) = [entry for entry in caught if entry.category is DeprecationWarning]
+    assert warned.filename == own.co_filename
+    assert warned.lineno in {line for _start, _end, line in own.co_lines()}
+
+
 @pytest.mark.parametrize("form", ["disk", "restored"])
 def test_invalidating_a_restored_archives_loader_leaves_zipimports_directories_as_they_are(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, form: str
@@ -579,3 +620,46 @@ def test_a_loaders_resource_readers_read_the_archive_it_parsed_once(
 
     assert texts == [b"held\n", b"held\n"]
     assert parsed.call_count == 1
+
+
+def test_a_childs_lookup_in_an_untouched_archive_reads_no_directory_of_it(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """A child imports `ra_whole.one` from `lib.zip`, which the run's writes leave untouched,
+    through zipimport's own finder and loader, which read the archive's directory themselves:
+    the child records the answer of the archive's bytes, read once, and reads no directory."""
+    data = _helper_archive(
+        {
+            "ra_whole/__init__.py": (b"", zipfile.ZIP_STORED),
+            "ra_whole/one.py": (b"VALUE = 'one'\n", zipfile.ZIP_STORED),
+        }
+    )
+    archive = tmp_path / "lib.zip"
+    archive.write_bytes(data)
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    monkeypatch.syspath_prepend(str(archive))
+    for name in ("ra_whole", "ra_whole.one"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    tables = mocker.spy(restored_archive, "table")
+    reads = mocker.spy(restored_records.RecordsBackend, "read_bytes")
+    facts = dict[tuple[str, str], object]()
+
+    def observe(op: str, key: str, answer: object) -> None:
+        facts.setdefault((op, key), answer)
+
+    overlay = restored_load.Overlay(
+        restored_records.RecordsBackend({}, path_walk), path_walk, restored_archive, observe=observe
+    )
+    overlay.install(importlib.machinery.PathFinder)
+    try:
+        module = importlib.import_module("ra_whole.one")
+    finally:
+        overlay.close()
+        for name in ("ra_whole.one", "ra_whole"):
+            sys.modules.pop(name, None)
+
+    assert module.VALUE == "one"
+    assert module.__spec__ is not None and type(module.__spec__.loader) is zipimport.zipimporter
+    assert facts[("bytes", str(archive))] == data
+    assert [call.args[1] for call in reads.call_args_list] == [str(archive)]
+    assert tables.call_count == 0

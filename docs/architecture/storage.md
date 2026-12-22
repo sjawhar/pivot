@@ -192,12 +192,14 @@ answers, and read-only mount checks.
   restore whose listing lacks it, makes again on its way counts. The removal model, the ownership
   walk (`View.walk`), the lock listing and a child's records take their listings from it, and the
   run's removal walk lists in the same order (`dir_entries.scandir_entries`). An entry whose type
-  the listing cannot read gives type 0 there, and those walks leave it out. The artifact hash
-  lists through `View.entries_strict` instead, which raises that type read's error, naming the
-  entry, so the hash fails rather than leave out a member. `View.entries_unsorted` gives the
-  entries `View.entries` gives in the filesystem's own order (a directory a restore writes, in its
-  listing's order), then the names the writes inside it add, for a reader that keeps the order
-  `os.walk` meets entries in.
+  the listing cannot read gives type 0 there: the lock listing leaves it out (`lock._listed_file`),
+  the ownership walk takes it for a file (`ownership._walk_viewed`), the run's removal walk and
+  the removal model unlink it (`removal._rmtree`, `removal._rmtree_problem`), and a child's
+  records key it (`view_finder.overlay_records`). The artifact hash lists through
+  `View.entries_strict` instead, which raises that type read's error, naming the entry, so the
+  hash fails rather than leave out a member. The run's memo walk of tracked files
+  (`track._list_directory`) lists the disk in the filesystem's own order
+  (`disk.DISK.entries_unsorted`), the order `os.walk` meets entries in.
   `restore_record.written_listing` applies the writes inside a directory (`View.writes_inside`),
   the shallower first, to its listing before them (a restore's or the disk walk's) for the hash
   of a directory (`cache.hash_directory`, whose walk reads no entry a write replaces).

@@ -195,9 +195,10 @@ _PLAN_IGNORED = frozenset({"writes", "on_inputs_met", "fingerprinting"})
 
 def _helper_as_a_new_process() -> None:
     """Forget what an earlier command of this process found, as a new process starts: its
-    project root and what it read of the installed distributions, whose answers outlive a
-    command, so a second command would skip the reads the first one made."""
-    project._project_root_cache = None
+    project root, or the directory it found none above (`project.forget_root`), and what it read
+    of the installed distributions, whose answers outlive a command, so a second command would
+    skip the reads the first one made."""
+    project.forget_root()
     installed_distributions.reset()
 
 
@@ -227,7 +228,10 @@ _COMMAND_LAYERS = frozenset(code for command in (repro.repro, run.run) for code 
 # goes through (`lock.view_of`), which the start's steps call by name but which refuses nothing:
 # a module's first classification in this process (`fingerprint.is_user_code`, which each
 # discovery asks of every loaded module) reads the disk through it, so whether a command calls it
-# before its start depends on what the commands before it in this process imported
+# before its start depends on what the commands before it in this process imported: each traced
+# command forgets the project root and the installed-distribution reads first
+# (`_helper_as_a_new_process`), as a new process does, but the modules imported before it stay
+# loaded
 _EXEMPT = frozenset(
     {
         _run_common.planned_run.__code__,
@@ -1062,6 +1066,9 @@ def test_each_prediction_takes_its_runs_steps_to_the_start(
     nothing: a module's first classification in this process (`fingerprint.is_user_code`, which
     each discovery asks of every loaded module) reads the disk through it, so whether a command
     calls it before its start depends on what the commands before it in this process imported.
+    Each traced command forgets the project root and the installed-distribution reads first
+    (`_helper_as_a_new_process`), as a new process does, but the modules imported before it stay
+    loaded.
     Usage errors (exit 2) are excluded by their class, `--fail-fast` beside `--keep-going` among
     them: `pivot repro --explain` takes that pair (exit 0), as the way it leaves leave-out mode,
     where the run and `--dry-run` refuse it.

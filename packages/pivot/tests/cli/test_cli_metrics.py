@@ -435,7 +435,7 @@ def _helper_metric_snapshot(root: pathlib.Path) -> tuple[dict[str, bytes], list[
 
 def _helper_setup_metrics_project(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(root)
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
     (root / ".pivot").mkdir(exist_ok=True)
     (root / "pipeline.py").write_text('from pivot import Pipeline\npipeline = Pipeline("p")\n')
 

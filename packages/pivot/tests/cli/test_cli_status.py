@@ -2101,7 +2101,7 @@ def _helper_deep_status_lock(
     """Commit the stage, then nest its lock's param ``key`` ``depth`` lists deep. The commit
     files a local run-cache row at the current params' key, which restores the stage once its
     lock does not match; without ``local_row`` that row is deleted."""
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
     (root / ".pivot").mkdir(exist_ok=True)
     (root / "pipeline.py").write_text(_DEEP_LOCK_PIPELINE)
     output = root / "data" / "p" / "s.txt"

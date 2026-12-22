@@ -191,7 +191,7 @@ def test_check_project_root_returns_path_when_found(
     """_check_project_root returns OK with path when found."""
     (tmp_path / ".pivot").mkdir()
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
 
     event, root = doctor_module._check_project_root()
 

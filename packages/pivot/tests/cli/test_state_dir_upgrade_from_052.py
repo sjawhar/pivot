@@ -346,7 +346,7 @@ def test_push_dry_run_warns_for_a_legacy_cache(
         cached = root / ".pivot" / "cache" / "files" / _HASH[:2] / _HASH[2:]
         cached.parent.mkdir(parents=True)
         cached.write_text("cached\n")
-        mocker.patch.object(project, "_project_root_cache", None)
+        project.forget_root()
         remote = mocker.MagicMock()
         remote.bulk_exists = mocker.AsyncMock(return_value={_HASH: False})
         mocker.patch.object(transfer, "create_remote_from_name", return_value=(remote, "origin"))
@@ -369,7 +369,7 @@ def test_push_dry_run_stays_silent_for_a_current_cache(
         cached = root / "altstate" / "cache" / "files" / _HASH[:2] / _HASH[2:]
         cached.parent.mkdir(parents=True)
         cached.write_text("cached\n")
-        mocker.patch.object(project, "_project_root_cache", None)
+        project.forget_root()
         remote = mocker.MagicMock()
         remote.bulk_exists = mocker.AsyncMock(return_value={_HASH: False})
         mocker.patch.object(transfer, "create_remote_from_name", return_value=(remote, "origin"))

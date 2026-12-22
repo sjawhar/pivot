@@ -165,8 +165,9 @@ def _left_by_the_run(
         with _warnings_held_back():
             cli_helpers.refuse_as_the_pool_start(pipeline, walked)
     except exceptions.HiddenDependencyError:
-        assert walked.pool_start_state is not None, "the pool refuses only where it starts"
-        return walked.pool_start_state
+        at_pool_start = walked.pool_start_state
+        assert isinstance(at_pool_start, status_mod.WalkResult), "the pool refuses where it starts"
+        return at_pool_start
     return walked
 
 

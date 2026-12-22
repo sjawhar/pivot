@@ -3651,7 +3651,8 @@ class Engine:
         try:
             # Workers write in another process, including partial outputs on failure; their
             # notes cannot invalidate this coordinator's fingerprint memo before dependents
-            # settle. A worker's writes are its stage's outputs, as a prediction models them.
+            # settle. The run notes only the stage's outputs, as a prediction models the stage's
+            # writes, not the lock, cache objects or bytecode the worker also writes.
             outputs = self._get_stage(stage_name)["outs"]
             with run_writes.noting(
                 scope.project_root / store_mod.relative_output_path(out) for out in outputs

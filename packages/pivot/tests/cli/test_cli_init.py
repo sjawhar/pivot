@@ -16,7 +16,7 @@ def test_init_creates_pivot_directory(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         result = runner.invoke(cli.cli, ["init"])
 
         assert result.exit_code == 0
@@ -25,7 +25,7 @@ def test_init_creates_pivot_directory(
 
 def test_init_creates_gitignore(runner: click.testing.CliRunner, tmp_path: pathlib.Path) -> None:
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         result = runner.invoke(cli.cli, ["init"])
 
         assert result.exit_code == 0
@@ -60,7 +60,7 @@ def test_default_init_writes_the_pivot_052_ignore_bytes(tmp_path: pathlib.Path) 
     """Default init must preserve the released byte-for-byte ignore contract, and its mode."""
     runner = click.testing.CliRunner()
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         previous_umask = os.umask(0o002)
         try:
             result = runner.invoke(cli.cli, ["init"])
@@ -78,7 +78,7 @@ def test_default_config_set_keeps_the_released_config_lock_file(tmp_path: pathli
     """Default config writes preserve the files created by Pivot 0.5.2."""
     runner = click.testing.CliRunner()
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         initialized = runner.invoke(cli.cli, ["init"])
         before = {
             path.relative_to(".").as_posix()
@@ -102,7 +102,7 @@ def test_default_init_keeps_legacy_stages_directory(
 ) -> None:
     """The default state directory keeps init's established layout and output."""
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         result = runner.invoke(cli.cli, ["init"])
 
         assert result.exit_code == 0, result.output
@@ -125,7 +125,7 @@ def test_init_gitignore_contains_expected_entries(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path, expected_content: str
 ) -> None:
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         result = runner.invoke(cli.cli, ["init"])
 
         assert result.exit_code == 0
@@ -139,7 +139,7 @@ def test_init_gitignore_contains_expected_entries(
 def test_init_creates_pivotignore(runner: click.testing.CliRunner, tmp_path: pathlib.Path) -> None:
     """init creates .pivotignore file in project root."""
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         result = runner.invoke(cli.cli, ["init"])
 
         assert result.exit_code == 0
@@ -161,7 +161,7 @@ def test_init_pivotignore_contains_expected_patterns(
 ) -> None:
     """init creates .pivotignore with standard patterns."""
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         result = runner.invoke(cli.cli, ["init"])
 
         assert result.exit_code == 0
@@ -174,7 +174,7 @@ def test_init_pivotignore_uses_default_patterns(
 ) -> None:
     """init creates .pivotignore containing all default patterns from ignore module."""
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         result = runner.invoke(cli.cli, ["init"])
 
         assert result.exit_code == 0
@@ -191,7 +191,7 @@ def test_init_does_not_overwrite_existing_pivotignore(
 ) -> None:
     """init preserves existing .pivotignore file."""
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         pathlib.Path(".pivotignore").write_text("# Custom patterns\n*.custom\n")
 
         result = runner.invoke(cli.cli, ["init"])
@@ -207,7 +207,7 @@ def test_init_force_does_not_overwrite_pivotignore(
 ) -> None:
     """init --force still preserves existing .pivotignore."""
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         pathlib.Path(".pivot").mkdir()
         pathlib.Path(".pivotignore").write_text("# My patterns\n*.log\n")
 
@@ -224,7 +224,7 @@ def test_init_output_mentions_pivotignore(
 ) -> None:
     """init output lists .pivotignore as created file."""
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         result = runner.invoke(cli.cli, ["init"])
 
         assert result.exit_code == 0
@@ -238,7 +238,7 @@ def test_init_fails_with_suggestion_when_already_initialized(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         pathlib.Path(".pivot").mkdir()
 
         result = runner.invoke(cli.cli, ["init"])
@@ -255,7 +255,7 @@ def test_init_force_succeeds_when_already_initialized(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         pathlib.Path(".pivot").mkdir()
 
         result = runner.invoke(cli.cli, ["init", "--force"])
@@ -267,7 +267,7 @@ def test_init_force_overwrites_gitignore(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         pathlib.Path(".pivot").mkdir()
         pathlib.Path(".pivot/.gitignore").write_text("old content")
 
@@ -282,7 +282,7 @@ def test_init_force_preserves_other_files(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         pathlib.Path(".pivot").mkdir()
         pathlib.Path(".pivot/config.yaml").write_text("cache:\n  dir: /custom\n")
 
@@ -300,7 +300,7 @@ def test_init_output_contains_expected_elements(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         result = runner.invoke(cli.cli, ["init"])
 
         assert result.exit_code == 0
@@ -315,7 +315,7 @@ def test_init_next_steps_suggest_repro(
 ) -> None:
     """The suggested run command must work without arguments (`pivot run` needs stage names)."""
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         result = runner.invoke(cli.cli, ["init"])
 
         assert result.exit_code == 0
@@ -330,7 +330,7 @@ def test_init_fails_when_pivot_is_symlink_to_directory(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         target = pathlib.Path("real_dir")
         target.mkdir()
         pathlib.Path(".pivot").symlink_to(target)
@@ -345,7 +345,7 @@ def test_init_fails_when_pivot_is_symlink_to_file(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         target = pathlib.Path("some_file")
         target.write_text("content")
         pathlib.Path(".pivot").symlink_to(target)
@@ -360,7 +360,7 @@ def test_init_fails_when_pivot_is_dangling_symlink(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         pathlib.Path(".pivot").symlink_to("nonexistent")
 
         result = runner.invoke(cli.cli, ["init"])
@@ -373,7 +373,7 @@ def test_init_force_still_rejects_symlink(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         target = pathlib.Path("real_dir")
         target.mkdir()
         pathlib.Path(".pivot").symlink_to(target)
@@ -388,7 +388,7 @@ def test_init_fails_when_pivot_is_regular_file(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         pathlib.Path(".pivot").write_text("I am a file")
 
         result = runner.invoke(cli.cli, ["init"])
@@ -401,7 +401,7 @@ def test_init_force_still_rejects_file(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         pathlib.Path(".pivot").write_text("I am a file")
 
         result = runner.invoke(cli.cli, ["init", "--force"])
@@ -417,7 +417,7 @@ def test_init_fails_with_read_only_directory(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         cwd = pathlib.Path.cwd()
         cwd.chmod(0o555)  # read + execute only
         try:
@@ -446,7 +446,7 @@ def test_init_creates_valid_project_structure(
 ) -> None:
     """Integration test: init creates a valid project that other commands can use."""
     monkeypatch.chdir(tmp_path)
-    project._project_root_cache = None
+    project.forget_root()
 
     result = runner.invoke(cli.cli, ["init"])
 
@@ -458,7 +458,7 @@ def test_init_creates_valid_project_structure(
     assert (pivot_dir / ".gitignore").is_file()
 
     # Verify project root detection works after init
-    project._project_root_cache = None
+    project.forget_root()
     assert project.find_project_root() == tmp_path
 
     # Verify gitignore content
@@ -491,7 +491,7 @@ def test_init_quiet_produces_no_output(
 ) -> None:
     """pivot --quiet init produces no output."""
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         result = runner.invoke(cli.cli, ["--quiet", "init"])
 
         assert result.exit_code == 0
@@ -504,7 +504,7 @@ def test_init_quiet_still_creates_files(
 ) -> None:
     """pivot --quiet init still creates all expected files."""
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         result = runner.invoke(cli.cli, ["--quiet", "init"])
 
         assert result.exit_code == 0
@@ -520,7 +520,7 @@ def test_init_force_warns_when_overwriting_custom_gitignore(
 ) -> None:
     """pivot init --force warns when overwriting custom .gitignore."""
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         pathlib.Path(".pivot").mkdir()
         pathlib.Path(".pivot/.gitignore").write_text("# Custom gitignore\nmy_custom_entry/\n")
 
@@ -535,7 +535,7 @@ def test_init_force_no_warning_for_identical_gitignore(
 ) -> None:
     """pivot init --force doesn't warn when .gitignore is identical."""
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         pathlib.Path(".pivot").mkdir()
         # Write the exact same content that init would write
         pathlib.Path(".pivot/.gitignore").write_text(state_dir_mod.STATE_GITIGNORE_CONTENT)
@@ -551,7 +551,7 @@ def test_init_force_quiet_suppresses_warning(
 ) -> None:
     """pivot --quiet init --force suppresses overwrite warning."""
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         pathlib.Path(".pivot").mkdir()
         pathlib.Path(".pivot/.gitignore").write_text("# Custom content")
 
@@ -569,7 +569,7 @@ def test_repro_fails_without_pivot_init(
 ) -> None:
     """Running pivot repro without .pivot should error with helpful message."""
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         result = runner.invoke(cli.cli, ["repro"])
 
         assert result.exit_code == 1
@@ -582,7 +582,7 @@ def test_list_fails_without_pivot_init(
 ) -> None:
     """Running pivot list without .pivot should error with helpful message."""
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        project._project_root_cache = None
+        project.forget_root()
         result = runner.invoke(cli.cli, ["list"])
 
         assert result.exit_code == 1

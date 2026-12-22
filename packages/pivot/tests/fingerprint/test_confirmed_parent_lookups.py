@@ -718,8 +718,9 @@ def test_a_kept_confirmation_replays_the_archive_read_its_child_made(
 
 def _helper_report_here(args: list[str], **_options: object) -> subprocess.CompletedProcess[bytes]:
     """`subprocess.run` of the confirming interpreter, made in this process: the reporter it
-    runs (`import_origin.report_worker_origins`), given its stdin and report descriptor."""
-    stdin = cast("bytes", _options["input"])
+    runs (`import_origin.report_worker_origins`), given its stdin and report descriptor, asked to
+    import in this process (`import_origin.HERE`)."""
+    stdin = os.fsencode(import_origin.HERE + "\0") + cast("bytes", _options["input"])
     held_path, held_stdin = list(sys.path), sys.stdin
     sys.stdin = io.TextIOWrapper(io.BytesIO(stdin))
     try:

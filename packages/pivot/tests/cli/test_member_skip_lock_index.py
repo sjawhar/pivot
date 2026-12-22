@@ -318,7 +318,7 @@ def test_a_lock_is_decoded_once_per_record_and_again_when_it_changes(
     """
     root = _project(tmp_path, _NESTED_MEMBER_PIPELINE.replace("HASH_OF_2", "abcdef0000000002"))
     monkeypatch.chdir(root)
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
     b_lock = root / ".pivot" / "stages" / "b" / "tree.lock"
     decoded = list[bool]()  # one entry per decode: whether it was b/tree's lock
     parse_committed = lock.parse_committed

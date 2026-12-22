@@ -17,7 +17,7 @@ def project_root(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pat
     """Set up a project root with .pivot directory."""
     pivot_dir = tmp_path / ".pivot"
     pivot_dir.mkdir()
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
     monkeypatch.chdir(tmp_path)
     return tmp_path
 
@@ -391,7 +391,7 @@ def test_locate_cache_dir_uses_the_supplied_root_not_the_current_project(
         (current / ".pivot").mkdir()
         _write_config(current, "cache:\n  dir: current-cache\n")
     monkeypatch.chdir(current)
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
     if cwd_is_project:
         assert config.locate_cache_dir() == current / "current-cache"
 
@@ -407,7 +407,7 @@ def test_locate_cache_dir_resolves_an_environment_override_from_the_supplied_roo
     root = tmp_path / "project"
     (root / ".pivot").mkdir(parents=True)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
     monkeypatch.setenv("PIVOT_CACHE_DIR", "relative-cache")
 
     assert config.locate_cache_dir(root) == root / "relative-cache"

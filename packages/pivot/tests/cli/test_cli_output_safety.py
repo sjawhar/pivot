@@ -469,10 +469,10 @@ def _non_finite_project(directory: pathlib.Path) -> None:
             patch.chdir(directory)
             (directory / ".pivot").mkdir()
             (directory / ".git").mkdir()
-            project._project_root_cache = None
+            project.forget_root()
             _prepare_non_finite_params(click.testing.CliRunner(), directory, patch)
     finally:
-        project._project_root_cache = None
+        project.forget_root()
 
 
 @contextlib.contextmanager

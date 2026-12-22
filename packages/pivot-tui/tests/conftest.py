@@ -151,15 +151,15 @@ def reset_pivot_state(_default_project_root: pathlib.Path) -> Generator[None]:
     should use set_project_root, mock_discovery, or pipeline_dir fixtures.
 
     Tests using isolated_filesystem() that create their own .pivot should
-    reset the cache: project._project_root_cache = None
+    reset the cache: project.forget_root()
     """
-    # Direct assignment (not mocker.patch) so tests can override by setting to None
+    # Direct assignment (not mocker.patch) so tests can reset it with project.forget_root()
     project._project_root_cache = _default_project_root
     config_io.clear_config_cache()
     for name in _PIVOT_LOGGERS:
         logging.getLogger(name).handlers.clear()
     yield
-    project._project_root_cache = None
+    project.forget_root()
 
 
 @pytest.fixture
@@ -323,7 +323,7 @@ def pipeline_dir(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pat
     """
     (tmp_path / ".pivot").mkdir()
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
     return tmp_path
 
 
@@ -363,7 +363,7 @@ def isolated_pivot_dir(
         cwd = pathlib.Path.cwd()
         (cwd / ".pivot").mkdir()
         (cwd / ".git").mkdir()
-        project._project_root_cache = None
+        project.forget_root()
         yield cwd
 
 

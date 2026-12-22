@@ -58,7 +58,7 @@ def workspace(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> Worksp
     root.mkdir()
     space = _helper_workspace(root, root / ".pivot" / "cache")
     monkeypatch.chdir(root)
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
     return space
 
 
@@ -70,7 +70,7 @@ def shared(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> Workspace
     space = _helper_workspace(root, tmp_path / "shared-cache")
     monkeypatch.setenv("PIVOT_CACHE_DIR", str(space["cache_dir"]))
     monkeypatch.chdir(root)
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
     return space
 
 

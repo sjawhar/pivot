@@ -122,14 +122,14 @@ def _copy(base: pathlib.Path, tmp_path: pathlib.Path) -> pathlib.Path:
 def _invoke(root: pathlib.Path, argv: Sequence[str]) -> click.testing.Result:
     """`pivot <argv>` in project ``root``, in this process."""
     with contextlib.chdir(root):
-        project._project_root_cache = None
+        project.forget_root()
         return click.testing.CliRunner().invoke(cli.cli, list(argv))
 
 
 def _decided(root: pathlib.Path, targets: Sequence[str]) -> list[dict[str, Any]]:
     """``stage_decisions`` of ``targets`` of the pipeline loaded as a command loads it."""
     with contextlib.chdir(root), api.project_scope(root):
-        project._project_root_cache = None
+        project.forget_root()
         pipeline = discovery.discover_pipeline(project_root=root)
         assert pipeline is not None
         return [dict(row) for row in api.stage_decisions(pipeline, list(targets))]

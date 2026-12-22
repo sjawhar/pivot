@@ -410,6 +410,7 @@ def _features(case: _Case) -> set[str]:
 
 def _write_orders(steps: tuple[_Step, ...]) -> set[str]:
     """Each order of a write and a later one of the other kind inside its path, where no step
+    between them writes at or above the outer path, which replaces the outer write, and no step
     after them writes at, above or below the inner path, so the hash of the outer one still
     shows both: a restore, then a removal below it; a removal, then a restore below it."""
     found = set[str]()
@@ -417,6 +418,11 @@ def _write_orders(steps: tuple[_Step, ...]) -> set[str]:
         later = steps[index + 1 :]
         for position, inner in enumerate(later):
             if inner.kind == outer.kind or not _below(inner.relpath, outer.relpath):
+                continue
+            if any(
+                step.relpath == outer.relpath or _below(outer.relpath, step.relpath)
+                for step in later[:position]
+            ):
                 continue
             if any(_conflicts(step.relpath, (inner.relpath,)) for step in later[position + 1 :]):
                 continue
@@ -1456,6 +1462,35 @@ def test_overlay_differential_fixed_seeds_cover_every_step_kind() -> None:
     assert all(seed in _FULL for seed in _FIXED)
     covered = set[str]().union(*(_features(_case(seed)) for seed in _FIXED))
     assert covered >= _FEATURES, sorted(_FEATURES - covered)
+
+
+_RESTORE_A = _Step("restore", "w/a", 0, (_COPY,))
+_RESTORE_A_B = _Step("restore", "w/a/b", 0, (_COPY,))
+_REMOVE_A = _Step("remove", "w/a")
+_REMOVE_A_B = _Step("remove", "w/a/b")
+
+
+@pytest.mark.parametrize(
+    ("steps", "orders"),
+    [
+        pytest.param(
+            (_RESTORE_A, _REMOVE_A_B), {"order:restore-then-remove-below"}, id="restore-then-remove"
+        ),
+        pytest.param(
+            (_REMOVE_A, _RESTORE_A_B), {"order:remove-then-restore-below"}, id="remove-then-restore"
+        ),
+        pytest.param((_RESTORE_A, _REMOVE_A, _REMOVE_A_B), set[str](), id="a-removal-between"),
+        pytest.param((_REMOVE_A, _RESTORE_A, _RESTORE_A_B), set[str](), id="a-restore-between"),
+        pytest.param((_RESTORE_A, _REMOVE_A_B, _RESTORE_A_B), set[str](), id="a-restore-after"),
+    ],
+)
+def test_an_order_is_tagged_only_where_the_outer_writes_hash_shows_both_writes(
+    steps: tuple[_Step, ...], orders: set[str]
+) -> None:
+    """A restore of w/a then a removal of w/a/b, or a removal of w/a then a restore of w/a/b,
+    tag their order. A write of w/a between them replaces the outer write, and a write of w/a/b
+    after them the inner one, so neither tags it."""
+    assert _write_orders(steps) == orders
 
 
 _ERROR_KINDS = ("stat", "lstat", "scandir", "open", "entry-type")

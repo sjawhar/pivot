@@ -12,12 +12,21 @@ import sys
 import threading
 import tracemalloc
 import zipfile
+import zipimport
 from typing import TYPE_CHECKING
 
 import pytest
 import xxhash
 
-from pivot import config, fingerprint, path_walk, read_warnings, restored_records, view_finder
+from pivot import (
+    config,
+    fingerprint,
+    path_walk,
+    read_warnings,
+    restored_archive,
+    restored_records,
+    view_finder,
+)
 from pivot import types as pivot_types
 from pivot.storage import cache, lock, restore_record, workspace
 
@@ -330,6 +339,42 @@ def test_later_lookups_through_a_view_read_only_the_members_of_a_search_path_arc
         tracemalloc.stop()
 
     assert peak < 2**20, peak
+
+
+class _HeldArchiveFinder(zipimport.zipimporter):
+    """zipimport's finder, held for an archive where no hook of `sys.path_hooks` makes it."""
+
+
+def test_a_held_zipimporters_lookup_keeps_no_directory_a_later_lookup_lacks(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """A lookup through a prediction's view of `vr_zk` in `lib.zip`, which the run's writes leave
+    untouched, asks the zipimporter this process holds for it, which reads the archive's directory
+    itself: the lookup records the digest of the archive's bytes and reads no directory. A later
+    lookup through that view, with no finder held, reads the directory and finds the module."""
+    root = tmp_path.resolve()
+    archive = root / "lib.zip"
+    with zipfile.ZipFile(archive, "w") as written:
+        written.writestr("vr_zk.py", "VALUE = 1\n")
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    sys.path_importer_cache[str(archive)] = _HeldArchiveFinder(str(archive))
+    stores = lock.ForeseenStores(cache.Published(root / "cache"), workspace.Foreseen.empty())
+    tables = mocker.spy(restored_archive, "table")
+    facts = dict[tuple[str, str], object]()
+
+    def observe(op: str, key: str, answer: object) -> None:
+        facts.setdefault((op, key), answer)
+
+    held = view_finder.find_spec("vr_zk", [str(archive)], stores, observe=observe)
+    read_by_held = tables.call_count
+    del sys.path_importer_cache[str(archive)]
+    hooked = view_finder.find_spec("vr_zk", [str(archive)], stores)
+
+    assert held is not None and isinstance(held.loader, _HeldArchiveFinder)
+    assert facts[("bytes", str(archive))] == xxhash.xxh64(archive.read_bytes()).hexdigest()
+    assert read_by_held == 0
+    assert hooked is not None and hooked.origin == str(archive / "vr_zk.py")
+    assert tables.call_count == 1
 
 
 def _helper_directory(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib.Path:

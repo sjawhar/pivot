@@ -1,6 +1,10 @@
-"""A user module whose file changed less than 2 s before the process started. Pivot cannot tell
-that change from one made while it runs, so it cannot trust the module's code, and the reason it
-gives names that cause, not a change after the start."""
+"""A user module whose file's change time is less than 2 s before the process started. Pivot
+cannot tell that change from one made while it runs, so it cannot trust the module's code, and
+the reason it gives names that cause: for a module imported with no recorder, and for a test
+module pytest imported, which the test suite's conftest declares (``declare_rewritten_source``).
+A file written with no wait before the start has a change time at or after the start Pivot reads,
+which can be one clock tick early: its reason says it changed just before the start or while the
+process runs, with the fix of running again."""
 
 from __future__ import annotations
 
@@ -8,37 +12,71 @@ import logging
 import sys
 from typing import TYPE_CHECKING
 
-from tests import helpers
+import pytest
+from tests import conftest, helpers
 
 from pivot import fingerprint, loaded_source
 
 if TYPE_CHECKING:
     import pathlib
     import types
+    from collections.abc import Generator
 
-    import pytest
+pytestmark = pytest.mark.usefixtures("isolated_record")
 
-_SETTLING = "its file changed less than 2 s before this process started"
+_SETTLING = "its file's change time is less than 2 s before this process started"
+_AT_START = "its file changed just before this process started or while it runs"
+_RUN_AGAIN = "run again once the file has stayed unchanged for 2 s"
+_ELSEWHERE = "Fix: import it from the pipeline"
+
+
+def _helper_value() -> str:
+    return "v1"
 
 
 def _helper_saved_before_start(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, before_ns: int
 ) -> types.ModuleType:
-    """A module imported with no recorder from a file written 1 s before this process started,
-    as a file saved just before a run is."""
+    """A module imported with no recorder from a file written `before_ns` before the start this
+    process reads, as a file saved just before a run is; a negative `before_ns` puts the write
+    after that start, as a write with no wait before the process can be."""
     path = tmp_path / "saved.py"
     path.write_text('def value():\n    return "v1"\n')
     monkeypatch.setattr(sys, "dont_write_bytecode", True)
     module = helpers.import_before_recorder(path, monkeypatch)
     written = max(path.stat().st_ctime_ns, path.lstat().st_ctime_ns)
-    monkeypatch.setattr(loaded_source, "_process_start_ns", lambda: written + 1_000_000_000)
+    monkeypatch.setattr(loaded_source, "_process_start_ns", lambda: written + before_ns)
     return module
 
 
+_BEFORE = pytest.mark.parametrize(
+    "before_ns", [300_000_000, 1_000_000_000], ids=["0.3-s-before", "1-s-before"]
+)
+
+
+@pytest.fixture
+def saved_test_module(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> Generator[types.ModuleType]:
+    """This test module, which pytest imported, declared by the conftest as if its file had been
+    saved 1 s before this process started. The conftest's answer for the file is computed again
+    under that start, and once more after the test under the real one."""
+    module = sys.modules[__name__]
+    saved = max(request.path.stat().st_ctime_ns, request.path.lstat().st_ctime_ns)
+    monkeypatch.setattr(loaded_source, "_process_start_ns", lambda: saved + 1_000_000_000)
+    conftest._assertion_source.cache_clear()
+    try:
+        conftest.declare_rewritten_source(module, request.config)
+        yield module
+    finally:
+        conftest._assertion_source.cache_clear()
+
+
+@_BEFORE
 def test_an_unseen_module_saved_just_before_the_start_names_that_cause(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, before_ns: int
 ) -> None:
-    module = _helper_saved_before_start(tmp_path, monkeypatch)
+    module = _helper_saved_before_start(tmp_path, monkeypatch, before_ns)
 
     loaded_source.record_unseen_modules()
 
@@ -47,12 +85,16 @@ def test_an_unseen_module_saved_just_before_the_start_names_that_cause(
     assert "after this process started" not in reason, reason
 
 
+@_BEFORE
 def test_a_stage_from_a_module_saved_just_before_the_start_warns_with_that_cause(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    before_ns: int,
 ) -> None:
     """The module is fingerprinted in this process with no record of it, as a stage that a test
     or a script imports is; the warning of the stage's check names why its code is not trusted."""
-    module = _helper_saved_before_start(tmp_path, monkeypatch)
+    module = _helper_saved_before_start(tmp_path, monkeypatch, before_ns)
     name = module.__name__
 
     manifest = fingerprint.get_stage_fingerprint(module.value)
@@ -64,3 +106,62 @@ def test_a_stage_from_a_module_saved_just_before_the_start_warns_with_that_cause
     (warning,) = [r.getMessage() for r in caplog.records if r.name == "pivot.loaded_source"]
     assert f"Pivot cannot trust the code of user module '{name}'" in warning
     assert _SETTLING in warning, warning
+
+
+def test_a_module_written_with_no_wait_before_the_start_is_said_to_change_at_it(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The file is written with no wait before the process starts, so its change time is after
+    the start this process reads, which can be one clock tick early. Its record and the warning of
+    a stage that uses it say the file changed just before the start or while the process runs,
+    which pivot cannot tell apart, with the fix of running again, not of importing the module
+    from elsewhere."""
+    module = _helper_saved_before_start(tmp_path, monkeypatch, -1_000_000)
+    name = module.__name__
+
+    loaded_source.record_unseen_modules()
+    reason = loaded_source._record_fields(loaded_source.digests()[name])[2]
+    manifest = fingerprint.get_stage_fingerprint(module.value)
+    with caplog.at_level(logging.WARNING, logger="pivot.loaded_source"):
+        checked = loaded_source.check_stage(manifest, (), set(), "", None)
+
+    assert checked == ([], [name])
+    (warning,) = [r.getMessage() for r in caplog.records if r.name == "pivot.loaded_source"]
+    for text in (reason, warning):
+        assert _AT_START in text, text
+        assert _RUN_AGAIN in text, text
+        assert _ELSEWHERE not in text, text
+
+
+def test_a_stage_from_a_test_module_saved_just_before_the_start_warns_with_that_cause(
+    saved_test_module: types.ModuleType, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A developer saves a test and runs it at once: the check of a stage the test module defines
+    warns that the module's code is not trusted, and names the recent change as the cause."""
+    name = saved_test_module.__name__
+
+    manifest = fingerprint.get_stage_fingerprint(_helper_value)
+    with caplog.at_level(logging.WARNING, logger="pivot.loaded_source"):
+        checked = loaded_source.check_stage(manifest, (), set(), "", None)
+
+    assert f"unreadable-source:{name}" in manifest, manifest
+    assert checked == ([], [name])
+    (warning,) = [r.getMessage() for r in caplog.records if r.name == "pivot.loaded_source"]
+    assert f"Pivot cannot trust the code of user module '{name}'" in warning
+    assert _SETTLING in warning, warning
+
+
+def test_a_worker_is_sent_the_cause_for_a_test_module_saved_just_before_the_start(
+    saved_test_module: types.ModuleType,
+) -> None:
+    """The records a stage carries to its worker (``stage_records``), from which the worker warns,
+    name the recent change as why the test module's code is not trusted."""
+    name = saved_test_module.__name__
+
+    with fingerprint.source_evidence(merge=False) as evidence:
+        manifest = fingerprint.get_stage_fingerprint(_helper_value)
+    _token, records = loaded_source.stage_records(manifest, evidence.records)
+
+    assert records is not None
+    _path, digest, reason = loaded_source._record_fields(records[name])
+    assert (digest, _SETTLING in reason) == ("", True), reason

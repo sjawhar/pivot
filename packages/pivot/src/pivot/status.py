@@ -9,6 +9,7 @@ import asyncio
 import collections
 import contextlib
 import dataclasses
+import enum
 import functools
 import os
 import pathlib
@@ -119,6 +120,15 @@ def _make_workspace_store(pipeline: registry.PipelineLike) -> store_mod.Workspac
     )
 
 
+class PoolStart(enum.Enum):
+    """``WalkResult.pool_start_state`` of a walk whose caller does not ask for it (``walk_plan``'s
+    ``pool_start``), and of such a state itself. Unlike None, which says the walk sends no stage
+    to a worker, it says nothing of the pool start, so the pool's start check refuses to read it
+    (``cli.helpers.refuse_as_the_pool_start``)."""
+
+    NOT_KEPT = "not kept"
+
+
 class WalkResult(NamedTuple):
     """What a walk decided (``walk_plan``, ``walk_run_cache``), by stage."""
 
@@ -185,7 +195,7 @@ class WalkResult(NamedTuple):
     foresees, before any stage and at each expansion (``_Walk._removal``), in the run's order.
     ``pivot verify`` reads each stage's outputs through it, so an output the stage's own restore
     brings back is missing there."""
-    pool_start_state: WalkResult | None
+    pool_start_state: WalkResult | PoolStart | None
     """The walk's state where the run starts its worker pool, once the settle of the first stage
     it sends to a worker (``skip.runs_in_a_worker``) ran: what a run whose pool refuses to start
     there (``cli.helpers.refuse_as_the_pool_start``) leaves. Its explanations are those of the
@@ -197,7 +207,8 @@ class WalkResult(NamedTuple):
     settle and expansion up to that stage, in the run's order) beside a copy of its model of the
     cache, which the downloads of later rows do not join. A reader judges each stage it holds no
     explanation of by its lock as it stands there. None where the walk sends no stage to a
-    worker, and for a walk whose caller does not ask for it (``walk_plan``'s ``pool_start``)."""
+    worker; ``PoolStart.NOT_KEPT`` for a walk whose caller does not ask for it (``walk_plan``'s
+    ``pool_start``), and for that state's own."""
 
     @property
     def workspace(self) -> workspace_mod.Foreseen:
@@ -894,11 +905,9 @@ class _Walk:
     # The stages and mapped stages left to decide, in the run's order: the plan's, then each
     # expansion's instances behind every one already in it (``expand``)
     pending: collections.deque[str]
-    # Whether the walk keeps ``WalkResult.pool_start_state`` (``walk_plan``'s ``pool_start``)
-    keeps_pool_start: bool
-    # ``WalkResult.pool_start_state``, taken once the first stage the walk sends to a worker
-    # settled; None before
-    pool_start_state: WalkResult | None
+    # ``WalkResult.pool_start_state``: None until the first stage the walk sends to a worker
+    # settled, ``PoolStart.NOT_KEPT`` for a walk whose caller does not ask for it
+    pool_start_state: WalkResult | PoolStart | None
     # Each source directory's keys, read once so chained mapped stages expand over the same keys
     keys_by_source: dict[ArtifactIdentity, list[tuple[str, str]]] = dataclasses.field(
         default_factory=dict[ArtifactIdentity, list[tuple[str, str]]]
@@ -968,11 +977,7 @@ class _Walk:
             self.entries.append((state_dir, step.file_hash_entries))
             self.result.explanations[stage_name] = explanation
         assert "outcome" in explanation, "the walk reuses only stage decisions"
-        if (
-            self.keeps_pool_start
-            and self.pool_start_state is None
-            and skip.runs_in_a_worker(explanation["outcome"])
-        ):
+        if self.pool_start_state is None and skip.runs_in_a_worker(explanation["outcome"]):
             self.pool_start_state = self._state_at_pool_start(stage_name)
         current = self._current(stage_name)
         self._keep(stage_name, current=current)
@@ -1009,6 +1014,7 @@ class _Walk:
             stores=lock.ForeseenStores(
                 self.foresight.published.copy(), self.foresight.workspace.copy()
             ),
+            pool_start_state=PoolStart.NOT_KEPT,
         )
 
     def _failed(
@@ -1485,8 +1491,8 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
     shown: Callable[[str], bool] | None = None,
 ) -> WalkResult:
     """Walk ``order`` (``walk_plan``, ``walk_run_cache``); ``foresee_downloads`` gives
-    ``_WalkRows`` the walk's view as its ``prediction``, ``pool_start`` is
-    ``_Walk.keeps_pool_start`` and ``shown`` is ``_Walk.shown``."""
+    ``_WalkRows`` the walk's view as its ``prediction``, ``pool_start`` is ``walk_plan``'s and
+    ``shown`` is ``_Walk.shown``."""
     with state_dir_mod.entry_invocation(pipeline.resolved_state_dirs):
         if inputs.refusal is None:
             store = _make_workspace_store(pipeline)
@@ -1619,8 +1625,7 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
             carried={} if known is None else dict(known.effects),
             shown=shown,
             pending=collections.deque(order),
-            keeps_pool_start=pool_start,
-            pool_start_state=None,
+            pool_start_state=None if pool_start else PoolStart.NOT_KEPT,
         )
         try:
             walk.remove_old_instances(inputs.old_instances)
@@ -1706,7 +1711,8 @@ def walk_plan(  # noqa: PLR0913 - the plan beside the run's options
     stage whether the walk gives the warnings logged while it decides that one, holding back
     the others' (``_Walk.shown``). ``pool_start`` keeps the walk's state where the run starts
     its worker pool (``WalkResult.pool_start_state``), for a caller that checks that start
-    (``cli.helpers.refuse_as_the_pool_start``)."""
+    (``cli.helpers.refuse_as_the_pool_start``); without it, that state is
+    ``PoolStart.NOT_KEPT``."""
     _t = metrics.start()
     try:
         with fingerprint.fingerprint_pass():
