@@ -69,7 +69,9 @@ def test_a_change_time_in_whole_seconds_cannot_show_an_edit_came_before_the_star
     spec.loader.exec_module(module)
     path.write_text('def value():\n    return "v2"\n')
     edit_second = path.stat().st_ctime_ns // 1_000_000_000 * 1_000_000_000
-    monkeypatch.setattr(loaded_source, "_process_start_ns", lambda: edit_second + 200_000_000)
+    started = edit_second + 200_000_000
+    start = loaded_source._Start(started, started)
+    monkeypatch.setattr(loaded_source, "_process_start_ns", lambda: start)
     real_fstat, real_lstat = os.fstat, os.lstat
     inode = path.stat().st_ino
     monkeypatch.setattr(

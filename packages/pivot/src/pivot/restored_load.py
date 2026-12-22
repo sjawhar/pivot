@@ -665,20 +665,25 @@ class Overlay:
         self, entry: str, name: str, finder: "Any", target: object = None
     ) -> "importlib.machinery.ModuleSpec | None":
         """The spec the entry `entry`'s finder `finder` gives `name`: zipimport's own finder and
-        loader for an archive the writes leave untouched, which package readers identify by
-        class; for an archive the writes change, the answer of a held zipimport finder no path
-        hook makes for `entry` read through the backend (`_held_archive_spec`), and for no finder
-        or another zipimport finder, the finder a new worker's path hooks make, read through the
-        backend (`_hooked_spec`); Python's filesystem finder's lookup read through the backend;
-        and any other finder asked as it is."""
+        loader for an archive that stands and the writes leave untouched, which package readers
+        identify by class; for an archive the writes change or one that no longer stands, the
+        answer of a held zipimport finder no path hook makes for `entry` read through the backend
+        (`_held_archive_spec`), and for no finder or another zipimport finder, the finder a new
+        worker's path hooks make, read through the backend (`_hooked_spec`); Python's filesystem
+        finder's lookup read through the backend; and any other finder asked as it is."""
         if is_zipimporter(finder):
             archive = self._absolute(finder.archive)
             found = self.resolution(archive)
             if found.reached and not found.touched and self.backend.digest(found.path) is None:
                 self._as_it_is("zipimporter", finder, name)
                 if self.observe is not None:
-                    # zipimport's own loader reads the directory: this lookup reads none.
-                    self._archive_reads(found.path)
+                    # zipimport's own loader reads the directory: this lookup reads none. An
+                    # archive no read can take (a directory) is noted by its error, and zipimport's
+                    # finder then finds nothing in it.
+                    try:  # noqa: SIM105 - this module imports no contextlib (see its docstring)
+                        self._archive_reads(found.path)
+                    except OSError:
+                        pass
                 return finder.find_spec(name, target)
             if not hooks_make_archive_finder(finder, entry):
                 return self._held_archive_spec(finder, archive, name)
@@ -696,10 +701,11 @@ class Overlay:
         self, finder: "Any", archive: str, name: str
     ) -> "importlib.machinery.ModuleSpec | None":
         """What zipimport's finder `finder` of the archive at `archive`, held for a search path
-        entry no path hook makes it for, answers once the run's writes change that archive and
-        the run drops its directory (`importlib.invalidate_caches`): `name` below its prefix in
-        the archive the writes leave there, read through the backend; None where they leave
-        none, as zipimport finds nothing in an archive whose directory it cannot read."""
+        entry no path hook makes it for, answers once the run drops its directory
+        (`importlib.invalidate_caches`), where the run's writes change that archive or it no
+        longer stands: `name` below its prefix in the archive that stands there, read through the
+        backend; None where none does, as zipimport finds nothing in an archive whose directory
+        it cannot read."""
         try:
             mode, reached = self._status(archive)
         except (OSError, ValueError):
@@ -1032,11 +1038,7 @@ class Overlay:
                 (path_finder, "_path_importer_cache", vars(path_finder)["_path_importer_cache"])  # pyright: ignore[reportUnknownArgumentType]
             )
             path_finder._path_importer_cache = staticmethod(entry_finder)
-            for finder in sys.meta_path:
-                mapping = editable_mapping(finder)
-                if mapping is not None:
-                    self._patches.append((finder, "find_spec", vars(finder)["find_spec"]))
-                    finder.find_spec = staticmethod(_EditableFind(self, mapping))
+            self.patch_finders()
             patched: tuple[tuple[Any, str, object], ...] = (
                 (file_loader, "get_data", read_data),
                 (source_loader, "path_stats", stats),
@@ -1055,6 +1057,20 @@ class Overlay:
             except BaseException:
                 pass
             raise
+
+    def patch_finders(self) -> None:
+        """Have each setuptools editable finder `sys.meta_path` holds look through the backend,
+        one installed since this overlay was (by a `.pth` line, for one) included, undone by
+        `close`."""
+        for finder in sys.meta_path:
+            mapping = editable_mapping(finder)
+            if mapping is None:
+                continue
+            held = vars(finder).get("find_spec")
+            if held is None or isinstance(getattr(held, "__func__", None), _EditableFind):
+                continue
+            self._patches.append((finder, "find_spec", held))
+            finder.find_spec = staticmethod(_EditableFind(self, mapping))
 
     def _patch_pkgutil(self) -> None:
         held = sys.modules.get("pkgutil")
@@ -1178,6 +1194,130 @@ class _EditableFind:
         self, fullname: str, path: object = None, target: object = None
     ) -> "importlib.machinery.ModuleSpec | None":
         return self.overlay.editable_spec(self.mapping, fullname)
+
+
+def run_site(overlay: Overlay, path_finder: "Any", imports: "Sequence[str]" = ()) -> frozenset[str]:
+    """Run site's startup (`site.main()`), which an interpreter Pivot starts with `-S` skipped,
+    then import `imports`, through `overlay`, installed for them with `path_finder`: their
+    imports go through its lookup, each editable finder a `.pth` file installs is patched as it
+    is installed, and `site`'s own checks of each path, listing of each site directory and read
+    of each `.pth` file, which bypass the import system, go through its reads. Only the venv's
+    `pyvenv.cfg`, which `site` reads with the builtin `open`, is read from the disk (no write
+    reaches it but one whose output is Pivot's own venv). The modules site's startup imported.
+    A normal start imports `os`, `io` and `site` before its startup; so does this."""
+    import io
+    import os
+    import site
+
+    held = {name: getattr(site, name) for name in ("os", "io", "addpackage")}
+    adding = held["addpackage"]
+
+    def addpackage(*args: object) -> object:
+        try:
+            return adding(*args)
+        finally:
+            overlay.patch_finders()
+
+    overlay.install(path_finder)
+    try:
+        through = {"os": _SiteOs(overlay, os), "io": _SiteIo(overlay, io), "addpackage": addpackage}
+        for name, value in through.items():
+            setattr(site, name, value)
+        # A normal start runs site's startup before it puts the program's directory first on
+        # `sys.path`, so site, which makes each entry it holds absolute, leaves that one as given.
+        first = [] if sys.flags.safe_path else sys.path[:1]
+        del sys.path[: len(first)]
+        before = frozenset(sys.modules)
+        try:
+            site.main()
+        finally:
+            sys.path[:0] = first
+            for name, value in held.items():
+                setattr(site, name, value)
+        imported = frozenset(sys.modules) - before
+        for name in imports:
+            __import__(name)
+    finally:
+        # The caller installs the overlay again for its own imports, from what startup left.
+        overlay.close()
+    return imported
+
+
+class _SitePath:
+    """`os.path` as `site` reads it while its startup runs through the overlay (`run_site`):
+    whether a path stands, as the overlay finds it, False where it cannot be reached, as
+    `os.path`'s checks give."""
+
+    def __init__(self, overlay: Overlay, os_module: "types.ModuleType") -> None:
+        self._overlay: Overlay = overlay
+        self._os: types.ModuleType = os_module
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._os.path, name)
+
+    def exists(self, path: str) -> bool:
+        try:
+            return self._overlay.exists(self._os.fspath(path))
+        except (OSError, ValueError):
+            return False
+
+    def isdir(self, path: str) -> bool:
+        return self._overlay.is_dir(self._os.fspath(path))
+
+    def isfile(self, path: str) -> bool:
+        return self._overlay.is_file(self._os.fspath(path))
+
+
+class _SiteOs:
+    """`os` as `site` reads it while its startup runs through the overlay (`run_site`): each
+    directory listed, and each `.pth` file's entry, as the overlay finds them: the disk's own
+    stat result for an entry the disk holds, else one `site` can read on every platform."""
+
+    def __init__(self, overlay: Overlay, os_module: "types.ModuleType") -> None:
+        self._overlay: Overlay = overlay
+        self._os: types.ModuleType = os_module
+        self.path: _SitePath = _SitePath(overlay, os_module)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._os, name)
+
+    def listdir(self, path: str) -> list[str]:
+        return self._overlay.listdir(self._os.fspath(path))
+
+    def lstat(self, path: str) -> object:
+        os = self._os
+        text: str = os.fspath(path)
+        parent = self._overlay.resolution(os.path.dirname(text))
+        if not parent.reached:
+            looked = parent.looked or errno.ENOENT
+            raise OSError(looked, os.strerror(looked), text)
+        entry: str = os.path.join(parent.path, os.path.basename(text))
+        mode, _removed, decided = self._overlay.backend.entry(entry)
+        if mode is None:
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), text)
+        if not decided:
+            return os.lstat(entry)
+        # A field a ten-item result leaves out reads None, which `site` cannot test for a
+        # flag; the ones it reads are given where this platform's results carry them.
+        unset = {
+            name: 0 for name in ("st_flags", "st_file_attributes") if hasattr(os.stat_result, name)
+        }
+        return os.stat_result((mode, 0, 0, 1, 0, 0, 0, 0, 0, 0), unset)
+
+
+class _SiteIo:
+    """`io` as `site` reads it while its startup runs through the overlay (`run_site`): each
+    `.pth` file's bytes as the overlay reads them."""
+
+    def __init__(self, overlay: Overlay, io_module: "types.ModuleType") -> None:
+        self._overlay: Overlay = overlay
+        self._io: types.ModuleType = io_module
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._io, name)
+
+    def open_code(self, path: str) -> object:
+        return self._io.BytesIO(self._overlay.read_bytes(path))
 
 
 def named_limit(envelope: "Mapping[str, object] | None", stderr: bytes) -> str | None:

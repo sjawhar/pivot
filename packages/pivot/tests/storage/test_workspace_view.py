@@ -7,7 +7,7 @@ import os
 import pathlib
 import stat
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -1078,16 +1078,20 @@ def _helper_strict(
 
 def _helper_open_answer(
     call: Callable[[], object],
-) -> tuple[type[OSError], int | None, object] | str:
-    """The error ``call`` raises, by type, errno and name, or "read" where it succeeds (a
-    descriptor it returns is closed)."""
+) -> tuple[object, ...] | str:
+    """The error ``call`` raises, by type, errno and name; else "read" for a status it returns,
+    and "read" with what it returns for any other answer, a descriptor's bytes for a descriptor
+    (which is closed)."""
     try:
         found = call()
     except OSError as error:
         return type(error), error.errno, error.filename
-    if isinstance(found, int):
-        os.close(found)
-    return "read"
+    if isinstance(found, os.stat_result):
+        return "read"
+    if isinstance(found, int) and not isinstance(found, bool):
+        with open(found, "rb") as opened:
+            return "read", opened.read()
+    return "read", found
 
 
 @pytest.mark.parametrize("spelled", [True, False], ids=["trailing-slash", "empty"])
@@ -1368,28 +1372,153 @@ def _helper_dot_dot_after_a_made_directory(
     return root / "m" / "..", write
 
 
-_RAW_READS: dict[str, Callable[[pathlib.Path], object]] = {
-    "lstat": os.lstat,
-    "open_regular": disk.DISK.open_regular,
-    "readlink": os.readlink,
-    "stat": os.stat,
+def _helper_link_past_a_restored_directory(
+    root: pathlib.Path, view: workspace.Foreseen, below: str
+) -> tuple[pathlib.Path, Callable[[], None]]:
+    """The run restores the directory root/r; root/``below`` is a symlink to nothing. Returns
+    root/r/../``below`` and the run's write."""
+    (root / below).symlink_to(root / "nowhere")
+    return _helper_entry_past_a_restored_directory(root, view, below)
+
+
+def _helper_directory_restored_over(
+    root: pathlib.Path, view: workspace.Foreseen, below: str
+) -> tuple[pathlib.Path, Callable[[], None]]:
+    """The run restores the directory root/r, holding the file x, in place of whatever stands
+    there, a symlink replaced, its target untouched. Returns root/r/``below`` and the run's
+    write."""
+    source = root.parent / "source"
+    restored = _helper_tree_restored(source, {"x": "x"})
+    view.restore(
+        root / "r",
+        restored._replace(
+            checkouts={"x": restore_record.Checkout(config.CheckoutMode.COPY, source / "x")}
+        ),
+    )
+
+    def write() -> None:
+        removal.clear_path(root / "r")
+        (root / "r").mkdir()
+        (root / "r" / "x").write_text("x")
+
+    return root / "r" / below, write
+
+
+def _helper_directory_over_a_link_loop(
+    root: pathlib.Path, view: workspace.Foreseen, below: str
+) -> tuple[pathlib.Path, Callable[[], None]]:
+    """root/r is a symlink to itself (``_helper_directory_restored_over``)."""
+    (root / "r").symlink_to("r")
+    return _helper_directory_restored_over(root, view, below)
+
+
+def _helper_directory_over_a_link_into_a_locked_directory(
+    root: pathlib.Path, view: workspace.Foreseen, below: str
+) -> tuple[pathlib.Path, Callable[[], None]]:
+    """root/r is a symlink into root/locked, which this user cannot search
+    (``_helper_directory_restored_over``)."""
+    (root / "locked").mkdir(mode=0)
+    (root / "r").symlink_to(root / "locked" / "d")
+    return _helper_directory_restored_over(root, view, below)
+
+
+def _helper_slashed_link_to_a_restored_file(
+    root: pathlib.Path, view: workspace.Foreseen, below: str
+) -> tuple[pathlib.Path, Callable[[], None]]:
+    """root/``below`` is a symlink to ``raw/``, which does not stand; the run restores the file
+    raw. Returns root/``below`` and the run's write."""
+    (root / below).symlink_to("raw/")
+    view.restore(root / "raw", _helper_file_restored(root.parent / "source", "x"))
+
+    def write() -> None:
+        (root / "raw").write_text("x")
+
+    return root / below, write
+
+
+def _helper_slashed_link_to_a_removed_directory(
+    root: pathlib.Path, view: workspace.Foreseen, below: str
+) -> tuple[pathlib.Path, Callable[[], None]]:
+    """root/``below`` is a symlink to ``raw/``, a directory holding x; the run removes raw.
+    Returns root/``below`` and the run's write."""
+    (root / "raw").mkdir()
+    (root / "raw" / "x").write_text("x")
+    (root / below).symlink_to("raw/")
+    view.remove([root / "raw"])
+    return root / below, functools.partial(removal.clear_path, root / "raw")
+
+
+def _helper_entry_below_a_slashed_link(
+    root: pathlib.Path, view: workspace.Foreseen, below: str
+) -> tuple[pathlib.Path, Callable[[], None]]:
+    """root/data/``below``, through the symlink data to ``raw/``, where the run restores the file
+    raw (``_helper_slashed_link_to_a_restored_file``)."""
+    path, write = _helper_slashed_link_to_a_restored_file(root, view, "data")
+    return path / below, write
+
+
+def _helper_missing_past_a_file_in_a_restored_directory(
+    root: pathlib.Path, view: workspace.Foreseen, below: str
+) -> tuple[pathlib.Path, Callable[[], None]]:
+    """The run restores the directory root/r, holding the file f. Returns root/r/f/../``below``
+    and the run's write."""
+    view.restore(root / "r", _helper_tree_restored(root.parent / "source", {"f": "x"}))
+
+    def write() -> None:
+        (root / "r").mkdir()
+        (root / "r" / "f").write_text("x")
+
+    return root / "r" / "f" / ".." / below, write
+
+
+_READS: dict[str, Callable[[state_dir.View, Any], object]] = {
+    "entries": lambda view, path: view.entries(path),
+    "exists": state_dir.exists,
+    "is_file": state_dir.is_file_lenient,
+    "lstat": lambda view, path: view.lstat(path),
+    "open_regular": lambda view, path: view.open_regular(path),
+    "read_bytes": lambda view, path: workspace.read_bytes(view, path, None),
+    "readlink": lambda view, path: view.readlink(path),
+    "stat": lambda view, path: view.stat(path),
 }
-"""The run's read of each kind: the kernel's call, and for a file's bytes the run's own open of
-it, which refuses a directory as ``open`` does."""
+"""Each read through a view; the run's own is the same read through the disk (``disk.DISK``),
+the kernel's call, whose open of a file refuses a directory as ``open`` does."""
 
 # A path object alone, as the protocol takes it
-_PATH_ONLY_READS = frozenset({"readlink"})
+_PATH_ONLY_READS = frozenset({"entries", "exists", "is_file", "readlink"})
 
 
-@pytest.mark.parametrize("read", sorted(_RAW_READS))
+@pytest.mark.parametrize("read", sorted(_READS))
 @pytest.mark.parametrize(
     ("layout", "below"),
     [
         pytest.param(_helper_entry_under_a_restored_file, "x", id="below-a-restored-file"),
         pytest.param(_helper_dot_dot_after_a_restored_file, "plain", id="dot-dot-after-a-file"),
+        pytest.param(_helper_dot_dot_after_a_restored_file, "", id="dot-dot-after-a-file-itself"),
         pytest.param(_helper_entry_past_a_restored_directory, "missing", id="missing-past-a-dir"),
+        pytest.param(
+            _helper_entry_past_a_restored_directory, "missing/..", id="missing-dir-past-a-dir"
+        ),
         pytest.param(_helper_entry_past_a_restored_directory, "plain", id="file-past-a-dir"),
+        pytest.param(_helper_link_past_a_restored_directory, "dangling", id="link-past-a-dir"),
         pytest.param(_helper_dot_dot_after_a_made_directory, "made", id="dot-dot-after-a-made-dir"),
+        pytest.param(_helper_directory_over_a_link_loop, "x", id="below-a-dir-over-a-link-loop"),
+        pytest.param(
+            _helper_directory_over_a_link_into_a_locked_directory,
+            "x",
+            id="below-a-dir-over-a-link-into-a-locked-dir",
+            marks=_SKIP_AS_ROOT,
+        ),
+        pytest.param(_helper_slashed_link_to_a_restored_file, "data", id="slashed-link-to-a-file"),
+        pytest.param(
+            _helper_slashed_link_to_a_removed_directory, "data", id="slashed-link-to-a-removed-dir"
+        ),
+        pytest.param(_helper_entry_below_a_slashed_link, "x", id="below-a-slashed-link"),
+        pytest.param(
+            _helper_missing_past_a_file_in_a_restored_directory,
+            "missing",
+            id="missing-past-a-file-in-a-dir",
+        ),
     ],
 )
 def test_a_read_through_a_record_meets_what_the_runs_read_meets(
@@ -1401,26 +1530,63 @@ def test_a_read_through_a_record_meets_what_the_runs_read_meets(
     below: str,
 ) -> None:
     """root holds the file plain. Through a view whose record restores the file f, in place of
-    a directory, the directory r, or a file in m, a directory it makes on its way, a read of f/x
-    or f/../plain meets the ``ENOTDIR`` of the kernel's lookup past the file f, one of
-    r/../missing its ``ENOENT``, each naming the path as given, whether a path object or its
-    text; one of r/../plain reads plain, and one of m/.. reads root, a directory, which no
-    ``readlink`` reads as a symlink: as the run's read does once the writes ran."""
+    a directory, the directory r, or a file in m, a directory it makes on its way, a read of f/x,
+    f/.. or f/../plain meets the ``ENOTDIR`` of the kernel's lookup past the file f, and so does
+    one of r/f/../missing where the restored r holds the file f; one of r/../missing or
+    r/../missing/.. meets its ``ENOENT``, and one of r/../dangling, a symlink to nothing, the
+    ``ENOENT`` of its target, each naming the path as given, whether a path object or its text;
+    one of r/../plain reads plain; one of m/.. reaches root, a directory, which a listing lists,
+    an open of a file refuses and no ``readlink`` reads as a symlink. Where r is restored in place
+    of a symlink to itself or into a directory this user cannot search, one of r/x reads x.
+    Through the link data, whose target text ``raw/`` ends in a slash, a read of data or data/x
+    meets the kernel's lookup error, ``ENOTDIR`` where the run restores the file raw and
+    ``ENOENT`` where it removes raw, not the ``EISDIR`` an open that makes raw would meet. Each
+    answers as the run's read does once the writes ran."""
     root = tmp_path / "root"
     root.mkdir()
     (root / "plain").write_text("p")
     view = workspace.Foreseen.empty()
     path, write = layout(root, view, below)
-    viewed = getattr(view, read)
     spellings = (path,) if read in _PATH_ONLY_READS else (path, os.fspath(path))
 
     predicted = [
-        _helper_open_answer(lambda spelled=spelled: viewed(spelled)) for spelled in spellings
+        _helper_open_answer(lambda spelled=spelled: _READS[read](view, spelled))
+        for spelled in spellings
     ]
     write()
 
-    ran = _helper_open_answer(lambda: _RAW_READS[read](path))
+    ran = _helper_open_answer(lambda: _READS[read](disk.DISK, path))
     assert predicted == [ran] * len(spellings)
+
+
+@pytest.mark.parametrize("spelling", ["path", "text"])
+def test_a_stat_through_a_record_the_disk_fails_names_the_path_it_was_given(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, spelling: str
+) -> None:
+    """The run restores the directory root/r, and the kernel's ``stat`` of root/plain fails
+    (``EIO``). A ``stat`` of r/../plain through the view reads root/plain on the disk and meets
+    that error, naming r/../plain as given, a path object as its text, as the run's ``stat``
+    names it."""
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "plain").write_text("p")
+    view = workspace.Foreseen.empty()
+    path, write = _helper_entry_past_a_restored_directory(root, view, "plain")
+    failing = {os.fspath(root / "plain"), os.fspath(path)}
+    real_stat = os.stat
+
+    def faulted(target: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if isinstance(target, str | os.PathLike) and os.fspath(target) in failing:
+            raise OSError(errno.EIO, os.strerror(errno.EIO), os.fspath(target))
+        return real_stat(target, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", faulted)
+    spelled = path if spelling == "path" else os.fspath(path)
+    predicted = _helper_open_answer(lambda: view.stat(spelled))
+    write()
+
+    ran = _helper_open_answer(lambda: os.stat(path))
+    assert predicted == ran == (OSError, errno.EIO, os.fspath(path))
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root searches a directory whatever its mode")

@@ -415,7 +415,6 @@ _CHILD_PROBE_PROGRAM = """\
 import sys
 # Kept apart first: the coordinator's main, which the manager's probe runs, may change sys.argv.
 report_fd = int(sys.argv[1])
-start_path = list(sys.path)
 
 def run_file(name, file):
     module = type(sys)(name)
@@ -427,7 +426,6 @@ restored_load = run_file("_pivot_restored_load", sys.argv[2])
 restored_records = run_file("_pivot_restored_records", sys.argv[3])
 path_walk = run_file("_pivot_path_walk", sys.argv[4])
 restored_archive = run_file("_pivot_restored_archive", sys.argv[5])
-held = {name.split(".", 1)[0] for name in sys.modules}
 # Selection metadata belongs to the returned spec, not its name: a lookup alone loads nothing.
 # Retain the spec object so a discarded query's identity cannot be reused for a later load. Each
 # selection also keeps the loader and name it was selected for, which a loading entry must match.
@@ -496,7 +494,7 @@ fields = iter(
     .split("\\0")
 )
 sections = []
-for _ in range(10):
+for _ in range(11):
     sections.append([next(fields) for _ in range(int(next(fields)))])
 (
     path,
@@ -509,6 +507,7 @@ for _ in range(10):
     candidate_names,
     candidate_folders,
     candidate_kinds,
+    runs_site,
 ) = sections
 
 def refuse_unmodelled(why):
@@ -525,9 +524,15 @@ overlay = restored_load.Overlay(
     noted=refuse_unmodelled,
 )
 main = dict(zip(fields, fields))
-sys.path[:] = path
 external = sys.modules["_frozen_importlib_external"]
 path_finder = external.PathFinder
+# Started with `-S`, the child runs the site startup its launcher's start runs, through the run's
+# earlier writes, so the modules startup imports are the ones a child started after them holds.
+if runs_site:
+    restored_load.run_site(overlay, path_finder)
+start_path = list(sys.path)
+held = {name.split(".", 1)[0] for name in sys.modules}
+sys.path[:] = path
 # PathFinder's built-in filesystem module needs no helper imports that would affect measurement.
 path_os = external._os
 path_split = external._path_split
@@ -1178,6 +1183,8 @@ def _probe_child(
     context: _ProbeContext,
     environment: Mapping[str, str],
 ) -> tuple[ChildImports | None, str | None]:
+    flags = context.flags if child.launcher_flags else ()
+    runs_site = "-S" not in flags
     sections = (
         path,
         context.worker_path,
@@ -1189,12 +1196,16 @@ def _probe_child(
         tuple(module for module, _, _ in context.candidates),
         tuple(folder for _, folder, _ in context.candidates),
         tuple(kind.value for _, _, kind in context.candidates),
+        ("1",) if runs_site else (),
     )
-    # Exactly the flags the child's launcher gives it: main's run sees the child's own
-    # `sys.flags`. The program replaces `sys.path` before it imports any module.
+    # The flags the child's launcher gives it, and `-S`: the program runs the site startup the
+    # child's own start runs through the overlay (`restored_load.run_site`), so a prediction's
+    # startup reads the run's earlier writes as the run's does. The program replaces `sys.path`
+    # before it imports any module.
     command = [
         sys.executable,
-        *(context.flags if child.launcher_flags else ()),
+        *flags,
+        *(("-S",) if runs_site else ()),
         "-c",
         _CHILD_PROBE_PROGRAM,
     ]

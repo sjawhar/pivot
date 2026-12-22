@@ -730,9 +730,10 @@ def git_project_with_config(
 def copy_tree(source: pathlib.Path, target: pathlib.Path) -> None:
     """Copy ``source`` to ``target`` as the same tree: modes and times kept, each set of hard
     links inside it linked again inside ``target`` (a checked-out output shares its cache object's
-    inode), and each symlink copied as a link, pointing into ``target`` where it pointed into
-    ``source``. Each file of ``target`` is a new inode, never a link to one of ``source``, so a
-    write in place to the copy leaves ``source`` as it was. ``target`` may be an empty directory."""
+    inode), and each symlink copied as a link with its target's text, a trailing ``/`` included,
+    pointing into ``target`` where it pointed into ``source``. Each file of ``target`` is a new
+    inode, never a link to one of ``source``, so a write in place to the copy leaves ``source`` as
+    it was. ``target`` may be an empty directory."""
     linked = dict[tuple[int, int], pathlib.Path]()
     directories = list[tuple[pathlib.Path, pathlib.Path]]()
     for top, names, files in os.walk(source):
@@ -744,10 +745,11 @@ def copy_tree(source: pathlib.Path, target: pathlib.Path) -> None:
             entry = here / name
             info = entry.lstat()
             if stat.S_ISLNK(info.st_mode):
-                pointed = pathlib.Path(os.readlink(entry))
+                text = os.readlink(entry)
+                pointed = pathlib.Path(text)
                 if pointed.is_absolute() and pointed.is_relative_to(source):
-                    pointed = target / pointed.relative_to(source)
-                (there / name).symlink_to(pointed)
+                    text = str(target / pointed.relative_to(source)) + "/" * text.endswith("/")
+                (there / name).symlink_to(text)
             elif stat.S_ISREG(info.st_mode):
                 identity = (info.st_dev, info.st_ino)
                 if identity in linked:

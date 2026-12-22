@@ -1238,9 +1238,8 @@ def _execute_stage(
     project_state_dir = state_dir_mod.locate_state_dir(project_root)
     store = store_mod.store_from_spec(stage_info["store_spec"])
 
-    # Set project root cache explicitly - workers in reusable pool may have
-    # stale cache from previous execution in different project/test.
-    project._project_root_cache = project_root  # pyright: ignore[reportPrivateUsage]
+    # Workers in a reused pool may hold another project's root from an earlier stage.
+    project.set_root(project_root)
 
     # Ensure worker has correct cwd for this stage (workers in reusable pool
     # may have stale cwd from previous execution in different project).

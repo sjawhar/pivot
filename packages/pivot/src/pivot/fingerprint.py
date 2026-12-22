@@ -4775,9 +4775,7 @@ def _library_part(
     built-in, frozen, no file, unknown, None) is given whole."""
     match origin:
         case ("namespace", *directories):
-            library = tuple(
-                directory for directory in directories if is_library_path(pathlib.Path(directory))
-            )
+            library = tuple(directory for directory in directories if is_library_path(directory))
             return reached_module_of(("namespace", *library), file) if library else None
         case ("file", _) if file is not None and not is_library_file(file):
             return None

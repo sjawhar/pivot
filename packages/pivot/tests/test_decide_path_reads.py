@@ -82,6 +82,7 @@ MODULES = (
     "fingerprint.py",
     "loaded_source.py",
     "import_origin.py",
+    "origin_processes.py",
     "installed_distributions.py",
     "installed_distribution_io.py",
     "source_provenance.py",
@@ -362,12 +363,13 @@ VIEW_CALLABLE = (
     + "view."
 )
 PROBE_DISK = (
-    "It starts a child interpreter that imports through the shared overlay "
+    "It starts, or runs in, a child interpreter that imports through the shared overlay "
     + "(``restored_load.Overlay`` over ``RecordsBackend``) given every change the run's earlier "
     + "writes make, as those writes and the run's downloads leave each path "
     + "(``view_finder.overlay_records``): a probe of the pool's start check, or the interpreter "
     + "that confirms where a worker imports a module (``loaded_source._confirm``). Each import "
-    + "lookup there reads a changed path as they leave it, and the disk where no record covers "
+    + "lookup there, and the startup of ``site`` it runs itself (``restored_load.run_site``), "
+    + "reads a changed path as they leave it, and the disk where no record covers "
     + "the path, which is the view's answer there; a finder whose lookup Pivot does not model, "
     + "and a file that code a child runs reads itself, outside the import system, read the disk "
     + "as it stands before the run: a listed difference (``docs/concepts/caching.md``)."
@@ -375,13 +377,6 @@ PROBE_DISK = (
 INTERPRETER = (
     "It asks the interpreter for a built-in or frozen module by name (``BuiltinImporter``, "
     + "``FrozenImporter``), which no file holds: it reads no path."
-)
-PATCH_KEPT = (
-    "It keeps a finder's method it replaces while the shared import overlay is installed "
-    + "(setuptools' editable finder's ``find_spec``, which the overlay answers in its place, "
-    + "``restored_load._EditableFind``), only to set it back when the overlay closes "
-    + "(``Overlay._patches``, ``Overlay.close``): it calls it nowhere, so holding it reads "
-    + "nothing."
 )
 MANIFEST_ROW = (
     "It resolves each loaded project module's file for the row the manifest cache keeps of a "
@@ -424,10 +419,11 @@ WORKER_CONFIRM = (
     + "confirms where a worker would import a module (``loaded_source._confirm``), which imports "
     + "through the shared overlay given every change the run's earlier writes make, as they "
     + "leave each path (``view_finder.overlay_records``), and reads the disk where no record "
-    + "covers a path. Its startup, which it runs itself (``import_origin._site_through``), finds "
-    + "each module and lists each site directory and reads each ``.pth`` file through that "
-    + "overlay too, and a module startup imported keeps that origin, as in a worker. A kept "
-    + "report is reused only under the same changes and the place this process "
+    + "covers a path. Its startup, which it runs itself (``restored_load.run_site``), finds each "
+    + "module, checks each path, lists each site directory and reads each ``.pth`` file through "
+    + "that overlay too, but the venv's ``pyvenv.cfg``, which only a write to Pivot's own venv "
+    + "reaches; a module startup imported keeps that origin, as in a worker. A kept report is "
+    + "reused only under the same changes and the place this process "
     + "finds the module through the same foresight (``find_worker_spec(name, foresee)``), while "
     + "every read that interpreter observed answers the same (``fingerprint.import_read``) and at "
     + "the same generation of the run's writes (``run_writes.disk_writes``). A file that code it "
@@ -439,8 +435,8 @@ CONFIRM_PROCESS = (
     + "(``loaded_source._confirm``), once that interpreter's overlay of every change the run's "
     + "earlier writes make is installed, and starts there a process that imports one package "
     + "apart through it: a copy of that interpreter forked with the overlay "
-    + "(``import_origin._forked``), or a new interpreter started as it was and given the same "
-    + "changes and search path on its standard input (``import_origin._spawned``). Its claim is "
+    + "(``origin_processes.forked``), or a new interpreter started as it was and given the same "
+    + "changes and search path on its standard input (``origin_processes.spawned``). Its claim is "
     + "where it runs: called in any other process, a view given included, it starts a process "
     + "that reads the disk as it stands, so each caller answers for that place."
 )
@@ -525,7 +521,6 @@ REASONS: tuple[str, ...] = (
     VIEW_CALLABLE,
     PROBE_DISK,
     INTERPRETER,
-    PATCH_KEPT,
     MANIFEST_ROW,
     FINGERPRINT_SCOPE,
     DISK_FINGERPRINT,
@@ -1113,6 +1108,10 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         "Disk.resolve_problem": {"resolution.resolution(path, None, whole=False)": VIEW_HELPER},
         "Disk.stat": {"os.stat(path)": VIEW},
         "Disk.standing": {"os.path.lexists(path)": VIEW},
+        "Disk.unrestored_bytes": {
+            "open(path, 'rb', buffering=0)": VIEW,
+            "path.read_bytes()": VIEW,
+        },
         "Disk.writable": {"state_dir_mod.writable(directory, _no_bit)": VIEW_HELPER},
     },
     "storage/workspace.py": {
@@ -1127,12 +1126,12 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         },
         "Foreseen._copied_after": {"os.stat(checkout.target)": CACHE_OBJECTS},
         "Foreseen.lexists": {"os.path.lexists(path)": VIEW, "os.path.lexists(path) #2": VIEW},
-        "Foreseen.open_regular": {
+        "Foreseen.open_regular": {"regular_file.open_regular_file(path)": VIEW},
+        "Foreseen._open_touched": {
             "regular_file.open_regular_file(held)": CACHE_OBJECTS,
-            "regular_file.open_regular_file(path)": VIEW,
-            "regular_file.open_regular_file(path) #2": VIEW,
             "regular_file.open_regular_file(resolved.path)": VIEW,
         },
+        "Foreseen.unrestored_bytes": {"open(self._open_touched(path, *touched), 'rb')": VIEW},
         "Foreseen._lstat": {"os.lstat(path)": VIEW, "self.bit_kept": VIEW_HELPER},
         "Foreseen._stat": {
             "os.stat(path)": VIEW,
@@ -1175,11 +1174,6 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
             "state_dir_mod.writable(directory, self.bit_kept)": VIEW_HELPER,
             "state_dir_mod.writable(directory, self.bit_kept) #2": VIEW_HELPER,
             "state_dir_mod.writable(resolved.path, self.bit_kept)": VIEW_HELPER,
-        },
-        "read_bytes": {
-            "form.read_bytes()": PAST_VIEW,
-            "held.read_bytes()": CACHE_OBJECTS,
-            "open(path, 'rb', buffering=0)": PAST_VIEW,
         },
     },
     "storage/view_permissions.py": {
@@ -1425,15 +1419,15 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         },
         "report_worker_origins": {
             "_answered(changed, given.path, package, group)": WORKER_CONFIRM,
-            "_apart(given, records, facts, changed, package, group, report_fd, relay)": WORKER_CONFIRM,
+            "_apart(given, bounds, records, processes, facts, changed, package, group, report_fd, relay)": CONFIRM_PROCESS,
             "of_module(module, realpath=changed.realpath)": WORKER_CONFIRM,
             "changed.realpath": WORKER_CONFIRM,
         },
         "_answered": {"_origins_of(changed, path, package, group)": WORKER_CONFIRM},
         "_apart": {
             "_copied": WORKER_CONFIRM,
-            "_forked(deadline, given.changes, relay, _copied, facts, changed, given.path, package, group)": CONFIRM_PROCESS,
-            "_spawned(report_fd, given, records, group, deadline, relay)": CONFIRM_PROCESS,
+            "processes.forked(deadline, given.changes, relay, _copied, facts, changed, given.path, package, group)": CONFIRM_PROCESS,
+            "processes.spawned(deadline, given.changes, relay, report_fd, given.environ(), handed)": CONFIRM_PROCESS,
         },
         "_copied": {"_answered(changed, path, package, group)": WORKER_CONFIRM},
         "_origins_of": {
@@ -1441,10 +1435,12 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
             "of_spec(spec, realpath=changed.realpath)": WORKER_CONFIRM,
         },
         "ask_finder": {"find(fullname, search)": THIRD_PARTY_FINDER},
-        "_threads": {"os.listdir('/proc/self/task')": KERNEL},
-        "_forked": {"os.fork()": CONFIRM_PROCESS},
-        "_spawned": {
-            "os.posix_spawn(sys.executable, command, given.environ(), file_actions=[(os.POSIX_SPAWN_DUP2, inputs, 0), (os.POSIX_SPAWN_OPEN, 1, os.devnull, os.O_WRONLY, 0), (os.POSIX_SPAWN_DUP2, report, report_fd)], setpgroup=0)": CONFIRM_PROCESS
+    },
+    "origin_processes.py": {
+        "threads": {"os.listdir('/proc/self/task')": KERNEL},
+        "forked": {"os.fork()": CONFIRM_PROCESS},
+        "spawned": {
+            "os.posix_spawn(sys.executable, command, environ, file_actions=[(os.POSIX_SPAWN_DUP2, inputs, 0), (os.POSIX_SPAWN_OPEN, 1, os.devnull, os.O_WRONLY, 0), (os.POSIX_SPAWN_DUP2, report, report_fd)], setpgroup=0)": CONFIRM_PROCESS
         },
     },
     "installed_distributions.py": {
@@ -1546,7 +1542,7 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         },
         "Overlay.extend_path": {"finder.find_loader(final)": THIRD_PARTY_FINDER},
         "Overlay.finder_spec": {"finder.find_spec(name, search)": THIRD_PARTY_FINDER},
-        "Overlay.install": {"vars(finder)['find_spec']": PATCH_KEPT},
+        "_SiteOs.lstat": {"os.lstat(entry)": PROBE_DISK},
     },
     "restored_records.py": {
         "RecordsBackend._projection": {"_os.lstat(path)": VIEW, "_os.lstat(path) #2": VIEW},
@@ -1578,7 +1574,6 @@ NOT_CONTENT = frozenset(
         KERNEL,
         MEMORY_FILE,
         INTERPRETER,
-        PATCH_KEPT,
         FLOCK_SUPPORT,
         LOCK_PROBE,
         SAME_FILE,
@@ -1669,15 +1664,10 @@ EXCEPTIONS: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "ignore.py": {"IgnoreFilter._detect_is_dir": ("path_obj.lstat()",)},
     "import_origin.py": {
-        "_forked": ("os.fork()",),
         "_namespace": ("os.path.realpath",),
         "_origins_of": (
             "find_spec(name, path, path_finder=changed.path_spec, package_path=loaded_path)",
         ),
-        "_spawned": (
-            "os.posix_spawn(sys.executable, command, given.environ(), file_actions=[(os.POSIX_SPAWN_DUP2, inputs, 0), (os.POSIX_SPAWN_OPEN, 1, os.devnull, os.O_WRONLY, 0), (os.POSIX_SPAWN_DUP2, report, report_fd)], setpgroup=0)",
-        ),
-        "_threads": ("os.listdir('/proc/self/task')",),
         "ask_finder": ("find(fullname, search)",),
         "find_one": (
             "importlib.machinery.BuiltinImporter.find_spec(fullname)",
@@ -1686,6 +1676,13 @@ EXCEPTIONS: dict[str, dict[str, tuple[str, ...]]] = {
         "of_module": ("os.path.realpath",),
         "of_spec": ("os.path.realpath",),
         "report_worker_origins": ("changed.realpath",),
+    },
+    "origin_processes.py": {
+        "forked": ("os.fork()",),
+        "spawned": (
+            "os.posix_spawn(sys.executable, command, environ, file_actions=[(os.POSIX_SPAWN_DUP2, inputs, 0), (os.POSIX_SPAWN_OPEN, 1, os.devnull, os.O_WRONLY, 0), (os.POSIX_SPAWN_DUP2, report, report_fd)], setpgroup=0)",
+        ),
+        "threads": ("os.listdir('/proc/self/task')",),
     },
     "installed_distributions.py": {
         "<module>": ("pathlib.Path(prefix).resolve()",),
@@ -1728,7 +1725,7 @@ EXCEPTIONS: dict[str, dict[str, tuple[str, ...]]] = {
         ),
         "Overlay.extend_path": ("finder.find_loader(final)",),
         "Overlay.finder_spec": ("finder.find_spec(name, search)",),
-        "Overlay.install": ("vars(finder)['find_spec']",),
+        "_SiteOs.lstat": ("os.lstat(entry)",),
     },
     "source_provenance.py": {
         "code_witness": ("os.path.realpath(filename)",),
@@ -2163,6 +2160,8 @@ CHECKS: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "storage/resolution.py": {
         "resolution": (
+            "found.looked",
+            "found.looked",
             "found.made",
             "found.made",
             "found.path",
@@ -2180,32 +2179,22 @@ CHECKS: dict[str, dict[str, tuple[str, ...]]] = {
         "Foreseen.entries_strict": ("self._listed",),
         "Foreseen._lstat": ("self._recorded_lstat",),
         "Foreseen._deletes_entry": ("self._walk",),
-        "Foreseen._form": ("self._walk",),
-        "Foreseen._listed": (
-            "self._restored_at",
-            "self._walk",
-            "self._writes_inside",
-            "self.removed",
-        ),
+        "Foreseen._listed": ("self._restored_at", "self._walk", "self._writes_inside"),
         "Foreseen.removed": ("self._walk",),
         "Foreseen.resolve": ("disk.DISK.resolve", "disk.DISK.resolve", "self._walk"),
-        "Foreseen.restored": (
-            "_spelling_problem",
-            "self._form",
-            "self._form",
-            "self._restored_at",
-            "self._restored_at",
-        ),
+        "Foreseen.restored": ("_spelling_problem", "self._restored_at", "self._walk", "self._walk"),
         "Foreseen.untouched": ("self._walk",),
         "Foreseen._recorded_lstat": ("self._deletes_entry", "self._stat", "self._walk"),
         "Foreseen.keep_write_bit": ("self._add_bit",),
-        "Foreseen.open_regular": (
-            "_spelling_problem",
-            "self._restored_at",
-            "self._walk",
-            "self.removed",
-            "self.untouched",
+        "Foreseen.open_regular": ("self._open_touched", "self._touched_forms"),
+        "Foreseen._touched_forms": ("self.untouched",),
+        "Foreseen._open_touched": ("_spelling_problem", "self._restored_at", "self._walk"),
+        "Foreseen.unrestored_bytes": (
+            "disk.DISK.unrestored_bytes",
+            "self._open_touched",
+            "self._touched_forms",
         ),
+        "Foreseen.writes_inside": ("self._walk", "self._writes_inside"),
         "Foreseen.read_only": ("disk.DISK.read_only", "self._walk"),
         "Foreseen.writable": ("self._walk", "self.access", "self.removed"),
         "Foreseen._stat": ("self._walk",),
@@ -2215,13 +2204,7 @@ CHECKS: dict[str, dict[str, tuple[str, ...]]] = {
             "self._walk",
             "self.removed",
         ),
-        "read_bytes": (
-            "_spelling_problem",
-            "published.file_bytes",
-            "view.removed",
-            "view.restored",
-            "view.restored",
-        ),
+        "read_bytes": ("published.file_bytes", "view.restored", "view.unrestored_bytes"),
     },
     "view_finder.py": {
         "ViewBackend._restored": ("_left_to_disk", "self.view.restored"),
@@ -2559,7 +2542,6 @@ WRITES_OUTSIDE: dict[str, dict[str, str]] = {
     },
     "parameters.py": {
         "_create_secret_key": CONTROL_WRITES,
-        "_open_no_follow": CONTROL_WRITES,
     },
     "fingerprint.py": {
         "_save_manifest_snapshot": CONTROL_WRITES,
@@ -2698,6 +2680,7 @@ def _helper_write_context(tree: ast.Module) -> WriteContext:
         decide_path_resolution.constants(tree),
         decide_path_scan.os_names(tree.body),
         WRITE_NAMES,
+        decide_path_scan.openers({"m.py": tree}),
     )
 
 
@@ -3126,6 +3109,16 @@ def view_classes(resolutions: dict[str, Resolution]) -> frozenset[tuple[str, str
     return next(iter(resolutions.values())).classes.view_classes
 
 
+MODULE_PARAMETERS: dict[tuple[str, str], dict[str, str]] = {
+    ("import_origin.py", "report_worker_origins"): {"processes": "origin_processes.py"},
+    ("import_origin.py", "_apart"): {"processes": "origin_processes.py"},
+}
+"""Each parameter that holds a module of pivot every caller gives, by function: the confirming
+program is given ``origin_processes`` (``loaded_source._confirm``'s command, the child's
+``_CONFIRM_PROGRAM``) and hands it on, so its process starts are that module's
+(``decide_path_scan.ReadContext.module_parameters``)."""
+
+
 @pytest.fixture(scope="module")
 def read_contexts(
     sources: dict[str, ast.Module],
@@ -3141,6 +3134,7 @@ def read_contexts(
         _helper_checked(OUTSIDE, view_classes),
         _helper_unanswered(OUTSIDE, view_classes),
         resolutions,
+        module_parameters=MODULE_PARAMETERS,
     )
 
 
@@ -4014,11 +4008,11 @@ def _helper_making_opens(
 ) -> list[str]:
     """Each ``os.open`` ``outside`` lists for a probe of a lock (``LOCK_PROBE``, ``FLOCK_SUPPORT``)
     whose flags make or change a file (``_MAKING_FLAGS``), or hold bits the guard cannot read
-    (``decide_path_scan.unread_flags``, the write scan's rule: flags a caller gives), by module
-    and function: each call its entry names in the function's source (``trees``) that calls
-    ``open`` on a name the module or the function binds to ``os``, with the flags it gives, a
-    name its function or its module binds standing for those it binds (``_helper_bound_flags``,
-    ``decide_path_scan.open_flags``)."""
+    (``decide_path_scan.open_flags``' unread parts, the write scan's rule: flags a caller gives),
+    by module and function: each call its entry names in the function's source (``trees``) that
+    calls ``open`` on a name the module or the function binds to ``os``, with the flags it gives,
+    a name its function or its module binds standing for those it binds
+    (``_helper_bound_flags``)."""
     found = list[str]()
     for module, entries in outside.items():
         for function, given in entries.items():
@@ -4046,7 +4040,7 @@ def _helper_making_opens(
                 ):
                     continue
                 flags = decide_path_scan.open_flags(call, bound)
-                if flags & _MAKING_FLAGS or decide_path_scan.unread_flags(call, bound):
+                if flags.named & _MAKING_FLAGS or flags.unread:
                     found.append(f"{module}: {function}: {ast.unparse(call)}")
     return sorted(found)
 
@@ -6411,14 +6405,49 @@ def test_write_helpers_resolve_imports_inside_the_calling_function(
             id="write-flags-bound-at-the-top",
         ),
         pytest.param(
-            "def f(path, flags):\n    return os.open(path, flags)\n",
+            "def f(path, choose):\n    return os.open(path, choose())\n",
             {"f": ["os.open"]},
             id="flags-not-written-out",
         ),
         pytest.param(
-            "def f(path, extra):\n    return os.open(path, os.O_RDONLY | extra)\n",
+            "def f(path):\n    return os.open(path, os.O_RDONLY | EXTRA)\n",
             {"f": ["os.open"]},
+            id="a-read-flag-beside-bits-it-cannot-read",
+        ),
+        pytest.param(
+            "def f(path, extra):\n    return os.open(path, os.O_RDONLY | extra)\n\n\n"
+            + "def g(path, extra):\n    return f(path, os.O_RDONLY | extra)\n",
+            {"g": ["f"]},
             id="a-read-flag-beside-bits-its-caller-chooses",
+        ),
+        pytest.param(
+            "def f(path):\n    return os.open(path, os.O_RDONLY | 0)\n",
+            {},
+            id="a-read-flag-beside-no-bits",
+        ),
+        pytest.param(
+            "def _open(path, flags):\n    return os.open(path, flags | os.O_CLOEXEC)\n\n\n"
+            + "def reads(path):\n    return _open(path, os.O_RDONLY)\n\n\n"
+            + "def writes(path):\n    return _open(path, flags=os.O_WRONLY | os.O_CREAT)\n",
+            {"writes": ["_open"]},
+            id="flags-its-caller-gives-decided-at-each-call",
+        ),
+        pytest.param(
+            "def _open(path, flags):\n    return os.open(path, flags)\n\n\n"
+            + "def g(path, flags):\n    return _open(path, flags)\n",
+            {"g": ["_open"]},
+            id="flags-a-caller-passes-on-from-its-own-caller",
+        ),
+        pytest.param(
+            "def _open(path, flags):\n    flags |= os.O_CREAT\n    return os.open(path, flags)\n\n\n"
+            + "def reads(path):\n    return _open(path, os.O_RDONLY)\n",
+            {"_open": ["os.open"]},
+            id="flags-its-caller-gives-and-it-adds-to",
+        ),
+        pytest.param(
+            "class Files:\n    def open(self, path, flags):\n        return os.open(path, flags)\n",
+            {"Files.open": ["os.open"]},
+            id="flags-a-method-takes-from-its-caller",
         ),
         pytest.param(
             "def f(path):\n    return os.open(path, os.O_RDONLY | 64)\n",
@@ -6438,8 +6467,10 @@ def test_an_os_open_writes_by_the_flags_its_module_binds(
 ) -> None:
     """An ``os.open`` whose flags are a name its module binds at its top writes by the flags that
     name binds, and one whose flags hold bits the scan cannot read counts as writing
-    (``decide_path_scan.unread_flags``, the lock probe's rule too): flags a caller gives, alone or
-    beside a known flag, or a number; a conditional's test only chooses between flags."""
+    (``decide_path_scan.open_flags``' unread parts, the lock probe's rule too): a call's, a name
+    it cannot follow, a number other than 0; a conditional's test only chooses between flags.
+    Flags a function takes whole from its caller are that caller's: each call writes by the flags
+    it gives, its caller's own included, unless the function changes them or is a method."""
     tree = ast.parse(source)
     found = decide_path_scan.module_writes(_helper_write_context(tree), tree)
 
@@ -7453,23 +7484,34 @@ _STARTERS = (
     ("_posixsubprocess", "fork_exec"),
     ("asyncio", "create_subprocess_exec"),
     ("asyncio", "create_subprocess_shell"),
+    ("asyncio", "subprocess_exec"),
+    ("asyncio", "subprocess_shell"),
+    ("asyncio.subprocess", "create_subprocess_exec"),
+    ("asyncio.subprocess", "create_subprocess_shell"),
     ("concurrent.futures", "ProcessPoolExecutor"),
     ("concurrent.futures.process", "ProcessPoolExecutor"),
     ("loky", "ProcessPoolExecutor"),
     ("loky", "get_reusable_executor"),
     ("loky.backend.fork_exec", "fork_exec"),
-    ("loky.backend.resource_tracker", "ensure_running"),
+    *(
+        ("loky.backend.resource_tracker", name)
+        for name in ("ensure_running", "getfd", "maybe_unlink", "register", "unregister")
+    ),
     ("loky.process_executor", "ProcessPoolExecutor"),
     ("loky.reusable_executor", "get_reusable_executor"),
     ("multiprocessing", "Manager"),
     ("multiprocessing", "Pool"),
     ("multiprocessing", "Process"),
+    ("multiprocessing.forkserver", "connect_to_new_process"),
     ("multiprocessing.forkserver", "ensure_running"),
     ("multiprocessing.managers", "BaseManager"),
     ("multiprocessing.managers", "SharedMemoryManager"),
     ("multiprocessing.managers", "SyncManager"),
     ("multiprocessing.pool", "Pool"),
-    ("multiprocessing.resource_tracker", "ensure_running"),
+    *(
+        ("multiprocessing.resource_tracker", name)
+        for name in ("ensure_running", "getfd", "register", "unregister")
+    ),
     *(
         ("os", name)
         for name in (
@@ -7986,14 +8028,23 @@ which a mutation calls."""
                     "a-view-given-to-a-run-only-reader-through-a-partial",
                 ),
                 (
-                    "functools.partial(workspace.read_bytes, root)(output_path, published)",
+                    "functools.partial(cache._sweep_lock_free, output_path)(None)",
                     True,
-                    "a-reader-of-the-views-code-given-no-view-through-a-partial",
+                    "a-reader-given-no-view-through-a-partial",
                 ),
                 (
-                    "functools.partial(workspace.read_bytes, view)(output_path, published)",
+                    "from pivot import import_origin\n"
+                    + "    functools.partial(import_origin.of_module, None)()",
+                    True,
+                    "a-reader-given-no-view-through-a-partial-of-it",
+                ),
+                (
+                    "from pivot import import_origin\n"
+                    + "    functools.partial(\n"
+                    + "        import_origin.of_module, realpath=lambda path: view.realpath(path)\n"
+                    + "    )(None)",
                     False,
-                    "control-a-view-given-to-a-reader-of-the-views-code-through-a-partial",
+                    "control-a-view-given-to-a-reader-through-a-partial",
                 ),
                 ("getattr(os, 'lstat')(output_path)", True, "a-read-taken-by-getattr"),
                 ("getattr(output_path, 'is_file')()", True, "a-paths-read-taken-by-getattr"),
@@ -8169,6 +8220,110 @@ which a mutation calls."""
                     True,
                     "a-manager-process-started",
                 ),
+                (
+                    "importlib.__import__('os').fork()",
+                    True,
+                    "a-process-started-through-os-imported-by-importlib",
+                ),
+                (
+                    "builtins.__import__('os').fork()",
+                    True,
+                    "a-process-started-through-os-imported-by-builtins",
+                ),
+                (
+                    "globals()['os'].fork()",
+                    True,
+                    "a-process-started-through-os-from-the-modules-namespace",
+                ),
+                (
+                    "vars()['os'].fork()",
+                    True,
+                    "a-process-started-through-os-from-the-scopes-namespace",
+                ),
+                (
+                    "locals()['os'].fork()",
+                    True,
+                    "a-process-started-through-os-from-the-functions-namespace",
+                ),
+                (
+                    "o: object = os\n    o.fork()",
+                    True,
+                    "a-process-started-through-os-bound-by-an-annotated-assignment",
+                ),
+                ("(o := os)\n    o.fork()", True, "a-process-started-through-os-bound-by-a-walrus"),
+                ("(o := os).fork()", True, "a-process-started-through-os-bound-in-place"),
+                (
+                    "o = sys.modules['os']\n    p = o\n    p.fork()",
+                    True,
+                    "a-process-started-through-a-name-bound-to-a-name-bound-to-os",
+                ),
+                (
+                    "from multiprocessing import get_context\n"
+                    + "    get_context('spawn').Process(target=len).start()",
+                    True,
+                    "a-process-started-through-get-context-imported-by-name",
+                ),
+                (
+                    "loky.backend.context.get_context('loky').Process(target=len).start()",
+                    True,
+                    "a-process-started-through-the-loky-context-module",
+                ),
+                (
+                    "loky.backend.get_context('loky').Process(target=len).start()",
+                    True,
+                    "a-process-started-through-the-loky-backend",
+                ),
+                (
+                    "asyncio.get_running_loop().subprocess_exec(None, 'true')",
+                    True,
+                    "a-process-started-through-the-running-event-loop",
+                ),
+                (
+                    "asyncio.get_event_loop().subprocess_shell(None, 'true')",
+                    True,
+                    "a-process-started-through-the-event-loop",
+                ),
+                (
+                    "loop = asyncio.new_event_loop()\n    loop.subprocess_exec(None, 'true')",
+                    True,
+                    "a-process-started-through-a-new-event-loop",
+                ),
+                (
+                    "asyncio.get_running_loop().time()",
+                    False,
+                    "control-another-method-of-an-event-loop",
+                ),
+                (
+                    "multiprocessing.resource_tracker._resource_tracker.ensure_running()",
+                    True,
+                    "a-tracker-started-through-the-multiprocessing-tracker",
+                ),
+                (
+                    "loky.backend.resource_tracker._resource_tracker.getfd()",
+                    True,
+                    "a-tracker-started-through-the-loky-tracker",
+                ),
+                (
+                    "from multiprocessing.resource_tracker import _resource_tracker\n"
+                    + "    _resource_tracker.register('n', 'semaphore')",
+                    True,
+                    "a-tracker-started-through-the-tracker-imported-by-name",
+                ),
+                (
+                    "multiprocessing.resource_tracker.ResourceTracker().ensure_running()",
+                    True,
+                    "a-tracker-started-through-a-new-multiprocessing-tracker",
+                ),
+                (
+                    "loky.backend.resource_tracker.ResourceTracker().register('n', 'semaphore')",
+                    True,
+                    "a-tracker-started-through-a-new-loky-tracker",
+                ),
+                (
+                    "multiprocessing.resource_tracker.ResourceTracker()",
+                    False,
+                    "control-a-tracker-made-and-not-started",
+                ),
                 ("vars()['lstat'](output_path)", True, "a-read-taken-from-the-scopes-namespace"),
                 (
                     "globals()['lstat'](output_path)",
@@ -8224,6 +8379,11 @@ which a mutation calls."""
                     True,
                     "a-process-spawned-through-the-import-systems-os",
                 ),
+                (
+                    "o = _os\n    o.fork()",
+                    True,
+                    "a-process-started-through-the-import-systems-os-bound-again",
+                ),
                 ("_os.getpid()", False, "control-another-function-of-the-import-systems-os"),
             )
         ],
@@ -8237,24 +8397,30 @@ which a mutation calls."""
             )
             for call, reported, name in (
                 (
-                    "import_origin._forked(0.0, str)",
+                    "from pivot import origin_processes\n    origin_processes.forked(0.0, str)",
                     True,
                     "a-prediction-that-forks-as-the-confirming-interpreter-does",
                 ),
                 (
-                    "import_origin._spawned(b'', {}, 0.0)",
+                    "from pivot import origin_processes\n    origin_processes.spawned(b'', {}, 0.0)",
                     True,
                     "a-prediction-that-spawns-as-the-confirming-interpreter-does",
                 ),
                 (
-                    "import_origin._forked(0.0, str, foresee)",
+                    "from pivot import origin_processes\n    origin_processes.forked(0.0, str, foresee)",
                     True,
                     "a-prediction-that-forks-given-its-view-as-the-confirming-interpreter-does",
                 ),
                 (
-                    "import_origin._spawned(0, b'', {}, 0.0, foresee)",
+                    "from pivot import origin_processes\n"
+                    + "    origin_processes.spawned(0, b'', {}, 0.0, foresee)",
                     True,
                     "a-prediction-that-spawns-given-its-view-as-the-confirming-interpreter-does",
+                ),
+                (
+                    "import_origin.report_worker_origins(0, None, None, None, None, None, foresee)",
+                    True,
+                    "a-prediction-that-runs-the-confirming-program-given-its-view",
                 ),
                 (
                     "import_origin.describe(('file', ''))",
@@ -8314,11 +8480,14 @@ def test_a_changed_read_is_reported_and_its_control_is_not(
     checks, and a partial that gives a reader the view reads through it; native zipimport
     requires the archive's resolution and backend digest; reads held as values, or taken by their
     name as text, still count; a process started reads the disk itself, by each starter of
-    ``_STARTERS``, its module named as written, through a name an import or an assignment binds to
-    it, taken by its name as a literal (``sys.modules.get('os')``) or as a ``multiprocessing``
-    context, and a prediction that starts one as the confirming interpreter does answers for it,
-    a view given included. Each mutation fails the guard at its function, and each control fails
-    it nowhere."""
+    ``_STARTERS``, its module named as written, through a name an import, an assignment (an
+    annotated one, ``:=``, one of a name so bound, one in a function of a name its module binds)
+    or a namespace (``globals()['os']``) binds to it, taken by its name as a literal
+    (``sys.modules.get('os')``, ``importlib.__import__('os')``), or through an object whose
+    methods are its starters (a ``multiprocessing`` or loky context, an event loop, a resource
+    tracker); and a prediction that starts one as the confirming interpreter does, or runs that
+    interpreter's program, answers for it, a view given included. Each mutation fails the guard at
+    its function, and each control fails it nowhere."""
     found = decide_path_scan.module_reads(
         read_contexts[module], _helper_mutated(module, function, changes)
     )

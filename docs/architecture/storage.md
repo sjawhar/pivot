@@ -209,6 +209,11 @@ answers, and read-only mount checks.
   holds for each name of that inode, a hard link a later restore makes included, and for a copy
   a later restore makes of it; on an entry only the record holds, until a later removal or
   restore there.
+- A read that resolves through the record and does not reach its path raises the kernel's lookup
+  error (`Resolution.looked`: `ENOTDIR` past a file, `ENOENT` at a missing or removed entry), not
+  the error an open that makes the entry meets (`Resolution.made`, `View.resolve_problem`). A file
+  no restore leaves is read through the view (`View.unrestored_bytes`). An entry only the record
+  holds reports the device of the nearest directory above it that the disk can stat.
 
 ## Lock and listing files
 

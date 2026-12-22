@@ -2,14 +2,16 @@
 and what reading costs: a read at or below the project root is read again only once a run write
 reaches a path it read; a read wholly outside the root is kept for the process until `reset`; a
 read of the files outlives a change of the worker path, and an answer that depends on that path
-does not. The agreement of a prediction with the run is in `test_installed_distributions_view.py`.
-Every test lays out its distributions by hand and starts no process."""
+does not. The agreement of a prediction with the run is in `test_installed_distributions_view.py`,
+and the scope the answers depend on in `test_installed_distributions_scope.py`. Every test lays
+out its distributions by hand and starts no process."""
 
 import functools
 import gc
 import os
 import pathlib
 import sys
+import threading
 import types
 import weakref
 from collections.abc import Callable
@@ -502,39 +504,6 @@ def test_a_file_outside_the_root_is_judged_again_on_another_worker_path_from_its
     ]
 
 
-def test_a_relative_worker_path_entry_follows_the_working_directory(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A relative entry of the worker path names a directory under the working directory, as a
-    new worker inherits it, so the same path in another working directory holds other installs:
-    `alpha`, keyed from the directory whose `site-packages` holds it, gives no key from one whose
-    `site-packages` holds only `beta`."""
-    dist_reads.project_at(tmp_path, monkeypatch)
-    first, second = tmp_path / "first", tmp_path / "second"
-    for directory, name in ((first, "alpha"), (second, "beta")):
-        (directory / "site-packages").mkdir(parents=True)
-        dist_reads.local(directory / "site-packages", name)
-    keys = functools.partial(
-        installed_distributions.distribution_keys,
-        {"alpha": dist_reads.module(first / "site-packages" / "alpha.py")},
-        ["site-packages"],
-        (),
-        foresee=None,
-    )
-
-    monkeypatch.chdir(first)
-    from_first = keys()
-    monkeypatch.chdir(second)
-    from_second = keys()
-
-    assert [from_first, from_second] == [
-        installed_distributions.DistributionKeys(
-            {"dist:alpha": dist_reads.key({"alpha.py": b"VALUE = 1\n"})}, []
-        ),
-        installed_distributions.DistributionKeys({}, []),
-    ]
-
-
 def test_a_scan_of_the_venv_inside_the_root_resolves_no_metadata_directory_it_lists(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -836,7 +805,8 @@ def test_a_computation_under_way_when_the_root_changes_takes_no_answer_kept_for_
     `two`, is a link. While its read of `two/link` is under way (`Reads.held`), the store changes
     to the root `two` and keeps the disk's read of `two/link`, which records `two/link` and no
     path under `one`, so no write of the prediction reaches it. The prediction's own read then
-    gives the bytes it restores, not the disk's."""
+    gives the bytes it restores, not the disk's, and ends: the paths it keeps lie under `one`,
+    the root it read them under, which its walks up stop at."""
     one, two = tmp_path.resolve() / "one", tmp_path.resolve() / "two"
     one.mkdir()
     two.mkdir()
@@ -854,9 +824,17 @@ def test_a_computation_under_way_when_the_root_changes_takes_no_answer_kept_for_
         return reads_one.read(str(link))
 
     reads_one = stores.reads((), frozenset(), one, foresee)
-    found = reads_one.held(("outer",), on_one, installed_distribution_io.Lifetime.FILES)
+    found = list[object]()
 
-    assert [on_two, found] == [[b"disk"], b"restored"]
+    def outer() -> None:
+        found.append(reads_one.held(("outer",), on_one, installed_distribution_io.Lifetime.FILES))
+
+    # On a thread of its own, so a walk up that passes `/` fails the row instead of hanging it.
+    thread = threading.Thread(target=outer, daemon=True)
+    thread.start()
+    thread.join(timeout=60)
+
+    assert [on_two, found] == [[b"disk"], [b"restored"]]
 
 
 def test_a_scope_change_during_distribution_keys_gives_neither_path_the_other_s_answers(
@@ -907,79 +885,3 @@ def test_a_scope_change_during_distribution_keys_gives_neither_path_the_other_s_
         {"dist:beta": dist_reads.key({"beta.py": b"VALUE = 1\n"})}, []
     )
     assert [during, *inside, *after] == [expected_a, expected_b, expected_a, expected_b]
-
-
-def test_a_change_of_sys_path_while_the_worker_scope_is_worked_out_keeps_the_scope_of_its_copy(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """`sys.path` gains an entry while the worker's scope is worked out from it (another thread's
-    import puts a directory on it, here while pivot's directories are read): the scope is that of
-    the copy of `sys.path` it was worked out from, kept for that copy alone, so the next ask, with
-    `sys.path` unchanged since, gives the scope that holds the entry."""
-    first, added = str(tmp_path / "first"), str(tmp_path / "added")
-    monkeypatch.setattr(sys, "path", [first])
-    installed_distributions.reset()
-    real = fingerprint._pivot_dir_names
-
-    def adding() -> list[str]:
-        if added not in sys.path:
-            sys.path.append(added)
-        return real()
-
-    monkeypatch.setattr(fingerprint, "_pivot_dir_names", adding)
-    during = fingerprint._library_scope()
-    after = fingerprint._library_scope()
-
-    assert [during.path, after.path] == [(first,), (first, added)]
-
-
-def test_reset_forgets_the_worker_scope_kept_for_sys_path(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The worker scope kept for `sys.path` (`installed_distributions.sys_path_scope`) keeps
-    pivot's directories as they were when it was worked out, since only a test changes them,
-    until `installed_distributions.reset` forgets it: the next ask takes them again."""
-    added = tmp_path / "pivot"
-    monkeypatch.setattr(sys, "path", [str(tmp_path / "first")])
-    installed_distributions.reset()
-    first = fingerprint._library_scope()
-    monkeypatch.setattr(
-        fingerprint, "_PIVOT_PACKAGE_DIRS", (*fingerprint._PIVOT_PACKAGE_DIRS, added)
-    )
-    kept = fingerprint._library_scope()
-    installed_distributions.reset()
-    again = fingerprint._library_scope()
-
-    assert [str(added) in scope.pivot_dirs for scope in (first, kept, again)] == [
-        False,
-        False,
-        True,
-    ]
-
-
-def test_a_file_is_judged_again_after_each_change_of_sys_path_in_place(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """`site-packages/flitlib.py`, outside the root, links to a checkout's file, with an editable
-    install's RECORD that lists it (flit's `install --symlink`): library code on a worker path
-    without that `site-packages`, user code on one with it. `sys.path`, the same list throughout,
-    gains that entry and loses it again in place; each change gives the other answer."""
-    dist_reads.project_at(tmp_path, monkeypatch)
-    site = tmp_path / "outside" / "site-packages"
-    metadata = dist_reads.local(site, "flitlib")
-    (metadata / "direct_url.json").write_bytes(dist_reads.EDITABLE_URL)
-    checkout = tmp_path / "checkout" / "flitlib.py"
-    checkout.parent.mkdir()
-    (site / "flitlib.py").rename(checkout)
-    (site / "flitlib.py").symlink_to(checkout)
-    file = str(site / "flitlib.py")
-    path = [str(tmp_path / "other")]
-    monkeypatch.setattr(sys, "path", path)
-
-    found = [fingerprint.is_library_file(file)]
-    path.append(str(site))
-    found.append(fingerprint.is_library_file(file))
-    path.remove(str(site))
-    found.append(fingerprint.is_library_file(file))
-
-    assert found == [True, False, True]

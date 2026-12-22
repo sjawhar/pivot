@@ -27,7 +27,6 @@ from pivot.storage import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
-    from types import TracebackType
 
     import pygtrie
 
@@ -36,8 +35,8 @@ if TYPE_CHECKING:
 
 @final
 class _AsGiven:
-    """A block whose every ``OSError`` names ``path`` as its caller spelled it, as the kernel's
-    call on that spelling names it, whichever path inside the view met the error."""
+    """A block whose ``OSError`` names ``path`` as its caller spelled it, as the kernel's call on
+    that spelling does, whichever path inside the view met the error."""
 
     __slots__ = ("_text",)
 
@@ -45,14 +44,9 @@ class _AsGiven:
         self._text = os.fspath(path)
 
     def __enter__(self) -> None:
-        return None
+        pass
 
-    def __exit__(
-        self,
-        kind: type[BaseException] | None,
-        error: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> None:
+    def __exit__(self, kind: object, error: object, traceback: object) -> None:
         if isinstance(error, OSError):
             error.filename = self._text
 
@@ -181,6 +175,7 @@ class Foreseen:
             "stat",
             "time_set",
             "trial",
+            "unrestored_bytes",
             "untouched",
             "walk",
             "with_bits",
@@ -520,14 +515,14 @@ class Foreseen:
         return view_permissions.with_kept_bit(os.lstat(path), path, self.bit_kept), None
 
     def stat(self, path: str | os.PathLike[str]) -> os.stat_result:
-        if isinstance(path, pathlib.Path):
-            return self._timed(*self._stat(path))
         text = os.fspath(path)
-        problem = _spelling_problem(self, text)
-        if problem is not None:
-            raise problem
+        if not isinstance(path, pathlib.Path):
+            problem = _spelling_problem(self, text)
+            if problem is not None:
+                raise problem
+            path = pathlib.Path(text)
         with _AsGiven(text):
-            return self._timed(*self._stat(pathlib.Path(text)))
+            return self._timed(*self._stat(path))
 
     def _stat(self, path: pathlib.Path) -> tuple[os.stat_result, pathlib.Path | None]:
         """``stat`` of ``path`` and the key of a time set on the entry only the record holds
@@ -537,8 +532,8 @@ class Foreseen:
         resolved = self._walk(path, whole=False)
         if not resolved.touched:
             return view_permissions.with_kept_bit(os.stat(path), path, self.bit_kept), None
-        if not resolved.reached:
-            raise resolved.made or state_dir_mod.os_error(errno.ENOENT, path)
+        if resolved.looked is not None:
+            raise resolved.looked
         projected = self._restores.mode(resolved.path, self._entries)
         if projected is not None:
             return projected.status(path, resolved.path)
@@ -613,7 +608,7 @@ class Foreseen:
         """``lstat`` of ``path`` as the record leaves it, raising as it does, with the key of a
         time set on it (``_lstat``), where the resolution of its directory or its entry meets
         anything the record holds; None where it meets nothing, for the disk's own ``lstat`` of
-        ``path``."""
+        ``path``. A last name ``..`` reads as ``_stat`` reads it."""
         if path.name == "..":
             # It names the directory the lookup reaches, never a symlink, so it reads as stat
             return self._stat(path)
@@ -624,8 +619,8 @@ class Foreseen:
             if self._deletes_entry(path):
                 raise state_dir_mod.os_error(errno.ENOENT, path)
             return None
-        if not parent.reached:
-            raise parent.made or state_dir_mod.os_error(errno.ENOENT, path)
+        if parent.looked is not None:
+            raise parent.looked
         if projected is not None:
             return projected.status(path, at)
         # The record resolved the directory, so a removal by the path's own name a later restore
@@ -701,12 +696,6 @@ class Foreseen:
             return disk.DISK.realpath(path)
         return str(self.resolve(pathlib.Path(path)))
 
-    def _form(self, path: pathlib.Path) -> pathlib.Path:
-        """``path`` resolved through the record, for a lookup in it (``restored``,
-        ``writes_inside``): ``disk.DISK``'s counterparts of those read nothing, so where the
-        resolution meets no record this makes no call of the run's, as ``resolve`` does."""
-        return self._walk(path, whole=True).path
-
     def resolve_problem(self, path: pathlib.Path) -> OSError | None:
         if not self._entries and not self._restores:
             return disk.DISK.resolve_problem(path)
@@ -716,12 +705,17 @@ class Foreseen:
     def restored(self, path: str | os.PathLike[str]) -> restore_record.RestoredAt | None:
         if not self._restores:
             return None
-        if isinstance(path, pathlib.Path):
-            return self._restored_at(self._form(path))
-        text = os.fspath(path)
-        if _spelling_problem(self, text) is not None:
-            return None
-        return self._restored_at(self._form(pathlib.Path(text)))
+        if not isinstance(path, pathlib.Path):
+            text = os.fspath(path)
+            if _spelling_problem(self, text) is not None:
+                return None
+            path = pathlib.Path(text)
+        walked = self._walk(path, whole=True)
+        found = self._restored_at(walked.path)
+        if walked.reached or found is None:
+            return found
+        stop = self._walk(path, whole=False).path
+        return None if found.holds() or not walked.path.is_relative_to(stop) else found
 
     def _restored_at(self, form: pathlib.Path) -> restore_record.RestoredAt | None:
         """``restored`` of the path the record resolves to ``form``: the restore keyed there or
@@ -744,7 +738,7 @@ class Foreseen:
     def writes_inside(self, directory: pathlib.Path) -> restore_record.Written:
         if not self._entries and not self._restores:
             return ()
-        return self._writes_inside(self._form(directory))
+        return self._writes_inside(self._walk(directory, whole=True).path)
 
     def _writes_inside(self, form: pathlib.Path) -> restore_record.Written:
         """``writes_inside`` of the directory the record resolves to ``form``: each removal and
@@ -783,18 +777,16 @@ class Foreseen:
         if not self._entries and not self._restores:
             return scan(directory)
         walked = self._walk(directory, whole=True)
+        if walked.looked is not None:
+            raise walked.looked
         form = walked.path
         restored = self._restored_at(form) if self._restores else None
         if restored is not None:
-            if not restored.holds():
-                raise state_dir_mod.os_error(restored.missing_errno(), directory)
             members = restored.directory()
             if members is None:
                 raise state_dir_mod.os_error(errno.ENOTDIR, directory)
             kinds = dir_entries.listed_kinds(members, restored)
         else:
-            if self.removed(directory):
-                raise state_dir_mod.os_error(errno.ENOENT, directory)
             scanned = form if walked.touched else directory
             try:
                 kinds = dict(scan(scanned))
@@ -810,29 +802,40 @@ class Foreseen:
         return sorted(kinds.items())
 
     def open_regular(self, path: str | os.PathLike[str]) -> int:
-        if not self._entries and not self._restores:
+        if (touched := self._touched_forms(path)) is None:
             return regular_file.open_regular_file(path)
+        return self._open_touched(path, *touched)
+
+    def unrestored_bytes(self, path: str | os.PathLike[str]) -> bytes:
+        if (touched := self._touched_forms(path)) is None:
+            return disk.DISK.unrestored_bytes(path)
+        with open(self._open_touched(path, *touched), "rb") as opened:
+            return opened.read()
+
+    def _touched_forms(self, path: str | os.PathLike[str]) -> tuple[str, pathlib.Path] | None:
+        """``path``'s text and path object; None where its read is the disk's own (``untouched``)."""
+        if not self._entries and not self._restores:
+            return None
         text = os.fspath(path)
         form = path if isinstance(path, pathlib.Path) else pathlib.Path(text)
-        if text and self.untouched(form):
-            return regular_file.open_regular_file(path)
+        return None if text and self.untouched(form) else (text, form)
+
+    def _open_touched(self, path: str | os.PathLike[str], text: str, form: pathlib.Path) -> int:
+        """``open_regular`` of ``path``, spelled ``text``, read through the record (``form``)."""
         problem = _spelling_problem(self, text)
         if problem is not None:
             raise problem
         with _AsGiven(text):
             resolved = self._walk(form, whole=False)
-            if not resolved.reached:
-                raise resolved.made or state_dir_mod.os_error(errno.ENOENT, path)
+            if resolved.looked is not None:
+                raise resolved.looked
             restored = self._restored_at(resolved.path) if self._restores else None
-            if restored is not None:
-                record = restored.opened_file(path)
-                held = None if record is None else restored.cache_object()
-                if held is None:
-                    raise state_dir_mod.os_error(errno.ENOENT, path)
-                return regular_file.open_regular_file(held)
-            if self.removed(form):
+            if restored is None:
+                return regular_file.open_regular_file(resolved.path)
+            held = restored.cache_object() if restored.opened_file(path) is not None else None
+            if held is None:
                 raise state_dir_mod.os_error(errno.ENOENT, path)
-            return regular_file.open_regular_file(resolved.path)
+            return regular_file.open_regular_file(held)
 
     def walk(
         self, directory: pathlib.Path, on_error: Callable[[OSError], None] | None = None
@@ -977,33 +980,19 @@ def read_bytes(
     through ``view`` tell: of a file a restore of those writes leaves there (``View.restored``),
     its object's as the run's downloads leave the cache (``published``,
     ``cache.Published.file_bytes``; None reads the cache's own object it checks out,
-    ``RestoredAt.cache_object``); none where those writes remove what the read reaches; else the
-    disk's own, of ``path`` as spelled. Raises the ``OSError`` the read meets:
-    ``IsADirectoryError`` where a restore leaves a directory, ``FileNotFoundError`` where nothing
-    stands; for a string the kernel's spelling errors too (``_spelling_problem``), where a
-    restore leaves the entry its ``pathlib.Path`` form reaches."""
-    text = os.fspath(path)
-    if not text:
-        raise state_dir_mod.os_error(errno.ENOENT, text)
-    form = path if isinstance(path, pathlib.Path) else pathlib.Path(text)
+    ``RestoredAt.cache_object``); else the view's own read (``View.unrestored_bytes``). Raises
+    the ``OSError`` the read meets: ``IsADirectoryError`` where a restore leaves a directory,
+    the lookup's error where it leaves nothing on the way (``RestoredAt.missing_errno``), and
+    ``FileNotFoundError`` where it records no object for the file."""
     restored = view.restored(path)
     if restored is None:
-        if view.removed(form):
-            raise state_dir_mod.os_error(errno.ENOENT, path)
-        if form is not path and view.restored(form) is not None:
-            problem = _spelling_problem(view, text)
-            if problem is not None:
-                raise problem
-        if form is path:
-            return form.read_bytes()
-        # A string is read as spelled: its pathlib form drops a trailing "/", which the kernel
-        # refuses on a file (ENOTDIR)
-        with open(path, "rb", buffering=0) as opened:
-            return opened.read()
+        return view.unrestored_bytes(path)
     record = restored.opened_file(path)
-    if record is not None and published is not None:
+    if record is None:
+        raise state_dir_mod.os_error(restored.missing_errno(), path)
+    if published is not None:
         return published.file_bytes(record["hash"])
-    held = None if record is None else restored.cache_object()
+    held = restored.cache_object()
     if held is None:
         raise state_dir_mod.os_error(errno.ENOENT, path)
     return held.read_bytes()

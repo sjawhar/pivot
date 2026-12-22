@@ -633,7 +633,10 @@ refuses a project file that would hide a module its workers import. A prediction
 of a one-shot run makes the same check when a stage it decides would go to a
 worker, on the workspace as its view holds it at that point: after the start's
 writes and the settles of the stages before that one. Its probe interpreters
-read each changed entry from that view: restored modules run their cached bytes
+read each changed entry from that view: each starts as the confirming
+interpreter does, running site's startup through that view, so a module a `.pth`
+line or `sitecustomize` imports is the one a child started after those writes
+holds; restored modules run their cached bytes
 in the child, and removed names are absent. Python's filesystem finder uses
 each search entry's own suffixes, including entries added by a static `.pth`
 file or `PYTHONPATH`, and follows links inside regular packages and namespace
@@ -672,12 +675,15 @@ A watch session fingerprints every stage before its first run and waits, with
 its pipeline invalid, where one fails; its prediction refuses with the errors
 the session shows.
 
-A module that interpreter startup imports (a `.pth` import line or
-`sitecustomize`) is placed as a worker started after the run's earlier writes
-imports it. The interpreter that confirms where a worker imports a module starts
-without site's startup and runs it through those writes: its listing of each
-site directory and its read of each `.pth` file go through them too, in the run
-and every prediction alike. Where an earlier stage's output changes which file
+A module that interpreter startup imports (a `.pth` import line,
+`sitecustomize` or `usercustomize`) is placed as a worker started after the
+run's earlier writes imports it. The interpreter that confirms where a worker
+imports a module, and each probe interpreter of the worker pool's check, start
+without site's startup and run it through those writes: site's checks of each
+path, its listing of each site directory and its read of each `.pth` file go
+through them too, in the run and every prediction alike; only the venv's
+`pyvenv.cfg`, which site reads with Python's built-in `open`, is read from the
+disk. Where an earlier stage's output changes which file
 startup imports, so that the module Pivot holds differs from the one such a
 worker holds, the run and each prediction refuse the stage, naming the module,
 the file startup imports and that cause. They refuse whether or not the run's

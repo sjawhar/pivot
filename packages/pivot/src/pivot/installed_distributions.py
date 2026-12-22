@@ -52,7 +52,8 @@ if TYPE_CHECKING:
     from pivot.storage import lock
 
 # The names of the directories that installers put distributions in: a path with one of them as a
-# name lies in a site-packages directory (`in_site_packages`).
+# name lies in a site-packages directory (`in_site_packages`). Each ends in `-packages`, which
+# `in_site_packages` looks for in the whole path before it splits it.
 _SITE_PACKAGE_PATHS = ("site-packages", "dist-packages")
 
 # The interpreter's prefixes, `sys.prefix` and `sys.base_prefix`, each resolved (one of them when
@@ -690,11 +691,6 @@ def editable_record_lists(file: str, *, reads: installed_distribution_io.Reads) 
 _STORES = installed_distribution_io.Stores()
 
 
-# The scope worked out from one `sys.path` (`sys_path_scope`): a copy of that `sys.path`, and the
-# scope; None after `reset`.
-_sys_path_scope: tuple[list[object], Scope] | None = None
-
-
 def reset() -> None:
     """Forget what was read of the installed distributions, and the scope kept for `sys.path`
     (`sys_path_scope`), so the next stage reads them again."""
@@ -711,6 +707,19 @@ class Scope(NamedTuple):
     pivot_dirs: frozenset[str]
 
 
+class _KeptScope(NamedTuple):
+    """A scope `sys_path_scope` worked out, and what it worked that scope out from."""
+
+    entries: list[object]  # a copy of `sys.path`
+    worker_path: Callable[[Iterable[object]], Sequence[str]]
+    pivot_dirs: Callable[[], Collection[str]]
+    scope: Scope
+
+
+# The scope worked out from one `sys.path` (`sys_path_scope`); None after `reset`.
+_sys_path_scope: _KeptScope | None = None
+
+
 def scope(path: Sequence[str], pivot_dirs: Collection[str]) -> Scope:
     """The scope of the worker path `path` and pivot's directories `pivot_dirs`: each relative
     entry of the path joined to the working directory a new worker inherits."""
@@ -723,19 +732,24 @@ def sys_path_scope(
 ) -> Scope:
     """The scope of the worker path of one copy of this process's `sys.path` (`worker_path` of
     those entries, `loaded_source.worker_path_of`) and of pivot's directories `pivot_dirs()`,
-    kept for that copy until `sys.path` changes or `reset`: a worker classifies each loaded
-    module's file, and `sys.path` seldom changes between two. Not kept where an entry is empty
-    or relative, whose worker path depends on the directory the process started in or on the
-    working directory."""
+    kept for that copy and those two functions until `sys.path` changes or `reset`: a worker
+    classifies each loaded module's file, and `sys.path` seldom changes between two. Not kept
+    where an entry is empty or relative, whose worker path depends on the directory the process
+    started in or on the working directory."""
     global _sys_path_scope
     kept = _sys_path_scope
-    if kept is not None and kept[0] == sys.path:
-        return kept[1]
+    if (
+        kept is not None
+        and kept.entries == sys.path
+        and kept.worker_path == worker_path
+        and kept.pivot_dirs == pivot_dirs
+    ):
+        return kept.scope
     entries = list[object](sys.path)
     path = worker_path(entries)
     found = scope(path, pivot_dirs())
     if "" not in entries and all(os.path.isabs(entry) for entry in path):
-        _sys_path_scope = (entries, found)
+        _sys_path_scope = _KeptScope(entries, worker_path, pivot_dirs, found)
     return found
 
 

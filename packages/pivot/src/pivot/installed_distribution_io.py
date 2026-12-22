@@ -27,12 +27,11 @@ holds, where `W` lies in one of them (`_Written`), as `workspace.Foreseen.untouc
 from __future__ import annotations
 
 import enum
-import functools
 import os
 import pathlib
 import stat
 import threading
-from typing import TYPE_CHECKING, NamedTuple, cast, final
+from typing import TYPE_CHECKING, Any, NamedTuple, final
 
 import xxhash
 
@@ -374,12 +373,14 @@ class Reads:
         change of scope as `lifetime` says. It runs outside the store's lock, which only looks
         answers up and publishes them: where two threads compute one key at once, both give the
         answer published first. Where it raises, the paths it read go with the answer that catches
-        its error. An answer of the process's, which read no path to keep, is taken with no lock,
-        and with no callable built where `compute` is a method taking `arguments`."""
+        its error. An answer of the process's, which read no path to keep, is looked up first,
+        with no lock. This class's own callers pass the function and `self` among `arguments`:
+        `self.method` builds a bound method at every call, a hit's too."""
+        # `Any`, not `cast`, which is a call on every hit.
+        value: Any = self._library.get(key, _MISSING)
+        if value is not _MISSING:
+            return value
         stores = self._stores
-        found = self._library.get(key, _MISSING)
-        if found is not _MISSING:
-            return cast("T", found)
         with stores.lock:
             found = self._lookup(key, lifetime)
             publications = stores.publications
@@ -403,7 +404,7 @@ class Reads:
         value, kept, reached = found
         if kept is not None:
             self._merge(kept.read, kept.contents, kept.listed, reached)
-        return cast("T", value)
+        return value
 
     def outside(self, key: tuple[object, ...]) -> bool:
         """Whether the answer kept for `key` read nothing at or below the root."""
@@ -512,21 +513,23 @@ class Reads:
         more, the walk of the whole path (`_walked`). Only the path asked and its directory are
         kept, so the answers' bytes grow with the paths asked, not with the square of a path's
         depth."""
-        return self.held(("realpath", path), self._resolved, Lifetime.FILES, path, self._walked)
+        return self.held(
+            ("realpath", path), Reads._resolved, Lifetime.FILES, self, path, Reads._walked
+        )
 
-    def _resolved(self, path: str, whole: Callable[[str], str]) -> str:
+    def _resolved(self, path: str, whole: Callable[[Reads, str], str]) -> str:
         """`path` with its directory's real path (`_real_directory`) and its last name kept,
         where one `lstat` shows that name is no link (or nothing is there); else, and for a name
-        `realpath` reads specially or a path of PATH_MAX bytes or more, `whole(path)`."""
+        `realpath` reads specially or a path of PATH_MAX bytes or more, `whole(self, path)`."""
         directory, name = _split(path)
         if name in _SPECIAL_NAMES or len(path) >= _PATH_MAX:
-            return whole(path)
-        return self._step(self._real_directory(directory), name) or whole(path)
+            return whole(self, path)
+        return self._step(self._real_directory(directory), name) or whole(self, path)
 
     def _real_directory(self, directory: str) -> str:
         if directory == "/":
             return directory
-        return self.held(("realpath", directory), self._descended, Lifetime.FILES, directory)
+        return self.held(("realpath", directory), Reads._descended, Lifetime.FILES, self, directory)
 
     def _descended(self, directory: str) -> str:
         """The real path of `directory` from that of the nearest directory above it kept, a name
@@ -586,7 +589,7 @@ class Reads:
         and its last name kept. The chain ends at a file that is no symbolic link this state can
         read (not a link; missing; unreadable), or after `MAX_LINK_HOPS` links, the most a Linux
         path lookup follows, so a loop of links ends too."""
-        return self.held(("links", path), self._link_chain, Lifetime.FILES, path, _chain_of)
+        return self.held(("links", path), Reads._link_chain, Lifetime.FILES, self, path, _chain_of)
 
     def held_on_links[T](
         self,
@@ -598,7 +601,7 @@ class Reads:
         """`decide` of the real path of `path` and its chain of links (`links`), kept as one
         answer (`held`) by the paths both read: the chain is no answer of its own, since a worker
         classifies each loaded module's file once (`fingerprint.is_library_file`)."""
-        return self.held(key, self._link_chain, lifetime, path, decide)
+        return self.held(key, Reads._link_chain, lifetime, self, path, decide)
 
     def _link_chain[T](self, path: str, decide: Callable[[str, tuple[str, ...]], T]) -> T:
         directory, name = _split(path)
@@ -634,9 +637,7 @@ class Reads:
     def entries(self, path: str) -> list[tuple[str, int]]:
         """The entries of directory `path` and their types, in name order."""
         resolved = self.realpath(path)
-        return self.held(
-            ("entries", resolved), functools.partial(self._entries, resolved), Lifetime.FILES
-        )
+        return self.held(("entries", resolved), Reads._entries, Lifetime.FILES, self, resolved)
 
     def _entries(self, resolved: str) -> list[tuple[str, int]]:
         self._record(resolved, content=True)
@@ -648,9 +649,7 @@ class Reads:
         any other name changes none of them."""
         resolved = self.realpath(path)
         return self.held(
-            ("metadata entries", resolved),
-            functools.partial(self._metadata_entries, resolved),
-            Lifetime.FILES,
+            ("metadata entries", resolved), Reads._metadata_entries, Lifetime.FILES, self, resolved
         )
 
     def _metadata_entries(self, resolved: str) -> list[tuple[str, int]]:
@@ -666,9 +665,7 @@ class Reads:
             for name, kind in found:
                 if kind == stat.S_IFDIR:
                     child = path_walk.join(resolved, name)
-                    self.held(
-                        ("realpath", child), functools.partial(self._listed, child), Lifetime.FILES
-                    )
+                    self.held(("realpath", child), Reads._listed, Lifetime.FILES, self, child)
         return found
 
     def _listed(self, path: str) -> str:
@@ -677,7 +674,7 @@ class Reads:
 
     def isdir(self, path: str) -> bool:
         """`os.path.isdir` of `path`."""
-        return self.held(("isdir", path), functools.partial(self._isdir, path), Lifetime.FILES)
+        return self.held(("isdir", path), Reads._isdir, Lifetime.FILES, self, path)
 
     def _isdir(self, path: str) -> bool:
         try:
@@ -695,14 +692,14 @@ class Reads:
         if self._written is not None:
             path = self.realpath(path)
         else:
-            path = self._resolved(path, self.realpath)
+            path = self._resolved(path, Reads.realpath)
         self._record(path, content=True)
         return pathlib.Path(path)
 
     def read(self, path: str) -> bytes | OSError | None:
         """The bytes of the file at `path`; None when nothing is there; the error reading met,
         naming `path`, also where a restore leaves a file whose object no store gives."""
-        return self.held(("bytes", path), functools.partial(self._read, path), Lifetime.FILES)
+        return self.held(("bytes", path), Reads._read, Lifetime.FILES, self, path)
 
     def _read(self, path: str) -> bytes | OSError | None:
         at = self._located(path)
@@ -719,7 +716,7 @@ class Reads:
     def digest(self, path: str) -> str | None:
         """The xxh64 hex of the regular file at `path`; None for any path or read error, and
         for an entry that is no regular file (a FIFO is never opened)."""
-        return self.held(("digest", path), functools.partial(self._digest, path), Lifetime.FILES)
+        return self.held(("digest", path), Reads._digest, Lifetime.FILES, self, path)
 
     def _digest(self, path: str) -> str | None:
         try:

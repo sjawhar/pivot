@@ -15,6 +15,7 @@ import json
 import os
 import pathlib
 import pkgutil
+import site
 import stat
 import subprocess
 import sys
@@ -28,6 +29,7 @@ from pivot import (
     fingerprint,
     import_origin,
     loaded_source,
+    origin_processes,
     path_walk,
     restored_archive,
     restored_load,
@@ -35,6 +37,7 @@ from pivot import (
     view_finder,
 )
 from pivot.storage import cache
+from tests import editable_finders
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -392,7 +395,7 @@ def test_the_reporter_in_this_process_leaves_a_raising_packages_names_unknown(
     read_fd, write_fd = os.pipe()
     try:
         import_origin.report_worker_origins(
-            write_fd, restored_load, restored_records, path_walk, restored_archive
+            write_fd, restored_load, restored_records, path_walk, restored_archive, origin_processes
         )
     finally:
         for name in ("vr_re", "vr_re.m"):
@@ -499,109 +502,290 @@ def test_a_pth_file_the_runs_writes_add_is_read_by_startup_as_the_run_reads_it(
     assert prediction == run == {name: (("file", str(extra / f"{name}.py")), True)}
 
 
-# Ends the program of `test_site_startup_through_an_overlay_of_no_writes_leaves_what_a_normal_one_does`:
-# what the interpreter's startup left, as JSON on stdout, its startup's modules being `started`.
-_STARTUP_SHOWN = """
-import json
-import site
-
-print(json.dumps({
-    "path": sys.path,
-    "no_user_site": sys.flags.no_user_site,
-    "enable_user_site": site.ENABLE_USER_SITE,
-    "modules": sorted(
-        (name, getattr(sys.modules[name], "__file__", None)) for name in started
-        if isinstance(getattr(sys.modules[name], "__file__", None), str)
-    ),
-    "loaded": sorted(loaded),
-}))
-"""
-
-# A normal interpreter's startup.
-_NORMAL_STARTUP = "import sys\nstarted = set(sys.modules)\nloaded = set()\n"
-
-# The confirming interpreter's startup: where `-S` skipped site's startup, site's startup run
-# through an overlay of no writes, as `import_origin.report_worker_origins` runs it; `loaded`, the
-# modules loading Pivot's own files took before that.
-_CONFIRMING_STARTUP = """\
-import sys
-started = set(sys.modules)
-import importlib.util
-
-def load(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-origins = load("_pivot_import_origin", {origin!r})
-restored = load("_pivot_restored_load", {restored!r})
-records = load("_pivot_restored_records", {records!r})
-walk = load("_pivot_path_walk", {walk!r})
-archive = load("_pivot_restored_archive", {archive!r})
-loaded = set(sys.modules) - started
-if sys.flags.no_site:
-    origins._site_through(restored.Overlay(records.RecordsBackend({{}}, walk), walk, archive))
-    started |= set(sys.modules) - started - loaded
-"""
-
-
-@pytest.mark.parametrize(
-    "flags", [["-S"], []], ids=["without-site-then-through-the-overlay", "site-control"]
-)
-def test_site_startup_through_an_overlay_of_no_writes_leaves_what_a_normal_one_does(
-    tmp_path: pathlib.Path, flags: list[str]
+def test_a_module_startup_imports_through_an_editable_finder_startup_installs_is_placed_by_the_writes(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Startup reads a `sitecustomize` that adds the site directory `sites`, whose `.pth` file
-    adds the path entry `extra` and imports `vr_pp`, beside a `usercustomize` (which site runs
-    only where user site directories are on). With no write touching anything, the confirming
-    interpreter, started with `-S` and running site's startup through the overlay, holds what a
-    normal interpreter of this environment holds: the same `sys.path`, the same user site
-    settings, and the same modules startup imported, with their files. Started without `-S`, it
-    runs site's startup itself (the control)."""
+    """A `.pth` file of a site directory startup adds installs setuptools' editable finder of
+    `vr_ed`, which maps it to the package `mapped/vr_ed`, then startup imports `vr_ed`. The run's
+    earlier writes restore that package's `__init__.py`: a prediction's startup imports it
+    through that finder as those writes leave it, as the run's startup does, so `vr_ed` is
+    startup's in both."""
     root = tmp_path.resolve()
-    startup, sites, extra = root / "startup", root / "sites", root / "extra"
-    for directory in (startup, sites, extra):
-        directory.mkdir()
-    (startup / "sitecustomize.py").write_text(f"import site\n\nsite.addsitedir({str(sites)!r})\n")
-    (startup / "usercustomize.py").write_text("USER = True\n")
-    (sites / "zz_vr.pth").write_text(f"{extra}\nimport vr_pp\n")
-    (sites / "vr_pp.py").write_text("VALUE = 1\n")
-    env = {**os.environ, "PYTHONPATH": str(startup)}
-    confirming = _CONFIRMING_STARTUP.format(
-        origin=import_origin.__file__,
-        restored=restored_load.__file__,
-        records=restored_records.__file__,
-        walk=path_walk.__file__,
-        archive=restored_archive.__file__,
+    _helper_tree(root, {"mapped/vr_ed/__init__.py": "VALUE = 1\n"}, monkeypatch)
+    init = root / "mapped" / "vr_ed" / "__init__.py"
+    installed = editable_finders.setuptools_site(
+        root / "editable", "vr-ed", {"vr_ed": str(init.parent)}
+    )
+    with (root / "startup" / "sitecustomize.py").open("a") as startup:
+        startup.write(f"\n{installed}try:\n    import vr_ed\nexcept ImportError:\n    pass\n")
+    predicted = _helper_restored(root, {init: lambda: None})
+    init.unlink()
+
+    prediction, failure = loaded_source._confirm(["vr_ed"], predicted, None)
+    init.write_text("VALUE = 1\n")
+    loaded_source._confirmed.clear()
+    run, run_failure = loaded_source._confirm(
+        ["vr_ed"], view_finder.OverlayRecords({}, (), None), None
     )
 
-    shown = [
-        json.loads(
-            subprocess.run(
-                [sys.executable, *given, "-c", program + _STARTUP_SHOWN],
-                cwd=root,
-                env=env,
-                capture_output=True,
-                text=True,
-                check=True,
-            ).stdout
-        )
-        for given, program in (([], _NORMAL_STARTUP), (flags, confirming))
-    ]
+    assert (failure, run_failure) == (None, None)
+    assert prediction == run == {"vr_ed": (("file", str(init)), True)}
 
-    normal, through = shown
-    # Loading Pivot's files imports `importlib`, which names a file for the import system's
-    # frozen modules; startup's own imports of the modules it took are not told apart.
-    aside = {*through["loaded"], "_frozen_importlib", "_frozen_importlib_external"}
-    assert ["vr_pp", str(sites / "vr_pp.py")] in normal["modules"]
+
+def test_the_confirming_interpreter_writes_no_bytecode_where_startup_turned_writes_off(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Startup turns bytecode writes off (`sys.dont_write_bytecode`), so a worker's import of
+    `vr_bc.m` caches no bytecode beside `vr_bc`; neither does the confirming interpreter's
+    import of `vr_bc`."""
+    root = tmp_path.resolve()
+    _helper_tree(root, {"library/vr_bc/__init__.py": "", "library/vr_bc/m.py": ""}, monkeypatch)
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE")
+    with (root / "startup" / "sitecustomize.py").open("a") as startup:
+        startup.write("\nsys.dont_write_bytecode = True\n")
+
+    confirmed = _helper_confirmed(["vr_bc.m"])
+
+    assert confirmed == {"vr_bc.m": ("file", str(root / "library" / "vr_bc" / "m.py"))}
+    assert not (root / "library" / "vr_bc" / "__pycache__").exists()
+
+
+def test_a_python_child_a_package_starts_takes_sites_startup(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`vr_fl`'s `__init__` writes to `mark` the interpreter flags `multiprocessing` starts a
+    Python child with (`subprocess._args_from_interpreter_flags`). In the confirming interpreter,
+    which starts without site's startup (`-S`), they leave `-S` out, as a worker's do, so such a
+    child takes site's startup as a worker's child does."""
+    root = tmp_path.resolve()
+    mark = root / "mark"
+    flags_written = (
+        "import subprocess\n"
+        + f"with open({str(mark)!r}, 'w') as marked:\n"
+        + "    marked.write(repr(subprocess._args_from_interpreter_flags()))\n"
+    )
+    _helper_tree(
+        root, {"library/vr_fl/__init__.py": flags_written, "library/vr_fl/m.py": ""}, monkeypatch
+    )
+
+    confirmed = _helper_confirmed(["vr_fl.m"])
+
+    assert confirmed == {"vr_fl.m": ("file", str(root / "library" / "vr_fl" / "m.py"))}
+    assert "-S" not in ast.literal_eval(mark.read_text())
+
+
+def test_only_a_module_sites_startup_imported_is_marked_as_startups(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The confirming interpreter marks a module as one startup imported only where site's
+    startup imported it: `vr_sc`, which the `sitecustomize` imports. `argparse`, which a worker's
+    start imports after site's startup, and `importlib.util`, which loading Pivot's own files
+    imports, are not marked."""
+    root = tmp_path.resolve()
+    _helper_tree(root, {"startup/vr_sc.py": "VALUE = 1\n"}, monkeypatch)
+    with (root / "startup" / "sitecustomize.py").open("a") as startup:
+        startup.write("\nimport vr_sc\n")
+    names = ["argparse", "importlib.util", "vr_sc"]
+
+    reports, failure = loaded_source._confirm(names, view_finder.OverlayRecords({}, (), None), None)
+
+    assert failure is None
+    assert reports["vr_sc"] == (("file", str(root / "startup" / "vr_sc.py")), True)
+    assert {name: started for name, (_origin, started) in reports.items()} == {
+        "argparse": False,
+        "importlib.util": False,
+        "vr_sc": True,
+    }
+
+
+# The `usercustomize` of `test_site_startup_through_an_overlay_of_no_writes_leaves_what_a_normal_one_does`,
+# the last code site's startup runs: what that startup left, as JSON, in the file `VR_SHOWN` names.
+_STARTUP_SHOWN = """\
+import json
+import os
+import site
+import sys
+
+with open(os.environ["VR_SHOWN"], "w") as shown:
+    json.dump({
+        "path": sys.path,
+        "no_user_site": sys.flags.no_user_site,
+        "enable_user_site": site.ENABLE_USER_SITE,
+        "modules": {
+            name: module.__file__ for name, module in list(sys.modules.items())
+            if isinstance(getattr(module, "__file__", None), str)
+        },
+    }, shown)
+"""
+
+# The `.pth` lines and the search path entries before `startup` of each start the parity row
+# compares: `{extra}`, `{long}` (a name longer than the system takes) and `{locked}` (under a
+# directory this user cannot search) are filled in by the row.
+_PARITY_CASES: dict[str, tuple[list[str], list[str]]] = {
+    "plain": (["{extra}", "import vr_pp"], []),
+    "over-long-path-line": (["{long}", "{extra}", "import vr_pp"], []),
+    "unsearchable-path-line": (["{locked}", "{extra}", "import vr_pp"], []),
+    "addsitedir-beside-an-unsearchable-entry": (["{extra}", "import vr_pp"], ["{locked}"]),
+    "addsitedir-beside-an-over-long-entry": (["{extra}", "import vr_pp"], ["{long}"]),
+}
+
+
+@pytest.mark.parametrize("case", list(_PARITY_CASES))
+def test_site_startup_through_an_overlay_of_no_writes_leaves_what_a_normal_one_does(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Startup reads a `sitecustomize` that turns user site directories on, adds the site
+    directory `sites`, then imports `vr_sc`. The `.pth` file there adds the path entry `extra`
+    and imports `vr_pp`, after a path line that names no directory this user can reach (a name
+    longer than the system takes, or one under a directory it cannot search), or with such an
+    entry on the search path before `site.addsitedir` reads it: a normal start skips that line
+    or entry. Site then runs the `usercustomize` beside it, which writes what startup left. With
+    no write touching anything, the confirming interpreter `loaded_source._confirm` starts
+    (`-S`, then site's startup through the overlay) leaves what a normal interpreter of this
+    environment leaves: the same `sys.path` and user site settings, each module a normal
+    startup imports, from the same file, and no other module of this test's own; and it marks
+    `vr_sc` and `vr_pp` as startup's."""
+    root = tmp_path.resolve()
+    startup, sites, extra, locked = (
+        root / name for name in ("startup", "sites", "extra", "locked")
+    )
+    for directory in (startup, sites, extra, locked / "inner"):
+        directory.mkdir(parents=True)
+    lines, entries = _PARITY_CASES[case]
+    named = {"extra": extra, "long": root / ("x" * 300), "locked": locked / "inner"}
+    (startup / "sitecustomize.py").write_text(
+        "import site\n\nsite.ENABLE_USER_SITE = True\n"
+        + f"site.addsitedir({str(sites)!r})\nimport vr_sc\n"
+    )
+    (startup / "usercustomize.py").write_text(_STARTUP_SHOWN)
+    (startup / "vr_sc.py").write_text("VALUE = 1\n")
+    (sites / "zz_vr.pth").write_text("".join(line.format(**named) + "\n" for line in lines))
+    (sites / "vr_pp.py").write_text("VALUE = 1\n")
+    entries = [entry.format(**named) for entry in entries]
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([*entries, str(startup)]))
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    monkeypatch.setattr(loaded_source, "_confirmed", type(loaded_source._confirmed)())
+
+    locked.chmod(0)
+    try:
+        subprocess.run(
+            [sys.executable, "-c", "pass"],
+            env={**os.environ, "VR_SHOWN": str(root / "normal.json")},
+            check=True,
+        )
+        monkeypatch.setenv("VR_SHOWN", str(root / "confirming.json"))
+        reports, failure = loaded_source._confirm(
+            ["vr_sc", "vr_pp"], view_finder.OverlayRecords({}, (), None), None
+        )
+    finally:
+        locked.chmod(0o755)
+
+    assert failure is None
+    assert reports == {
+        "vr_sc": (("file", str(startup / "vr_sc.py")), True),
+        "vr_pp": (("file", str(sites / "vr_pp.py")), True),
+    }
+    normal, through = (
+        json.loads((root / name).read_text()) for name in ("normal.json", "confirming.json")
+    )
     assert str(extra) in normal["path"]
     assert {key: through[key] for key in ("path", "no_user_site", "enable_user_site")} == {
         key: normal[key] for key in ("path", "no_user_site", "enable_user_site")
     }
-    assert [module for module in through["modules"] if module[0] not in aside] == [
-        module for module in normal["modules"] if module[0] not in aside
-    ]
+    assert {name: through["modules"].get(name) for name in normal["modules"]} == normal["modules"]
+    assert {name for name, file in through["modules"].items() if file.startswith(str(root))} == {
+        name for name, file in normal["modules"].items() if file.startswith(str(root))
+    }
+
+
+def _helper_site_overlay(records: dict[str, str] | None = None) -> restored_load.Overlay:
+    """The overlay site's startup runs through in a confirming interpreter, of `records`."""
+    return restored_load.Overlay(
+        restored_records.RecordsBackend(records or {}, path_walk), path_walk, restored_archive
+    )
+
+
+@pytest.mark.parametrize("check", ["exists", "isdir", "isfile"])
+@pytest.mark.parametrize(
+    "place", ["unsearchable", "over-long", "missing", "directory", "file", "under-a-file"]
+)
+def test_sites_path_checks_through_the_overlay_answer_as_os_path_does(
+    tmp_path: pathlib.Path, check: str, place: str
+) -> None:
+    """Each check site's startup makes of a path (`os.path.exists`, `isdir`, `isfile`), made
+    through the overlay of no writes, answers as `os.path`'s does, False included where the
+    path cannot be reached: under a directory this user cannot search, or with a name longer
+    than the system takes."""
+    root = tmp_path.resolve()
+    (root / "locked" / "inner").mkdir(parents=True)
+    (root / "directory").mkdir()
+    (root / "file").write_text("")
+    path = {
+        "unsearchable": root / "locked" / "inner",
+        "over-long": root / ("x" * 300),
+        "missing": root / "missing",
+        "directory": root / "directory",
+        "file": root / "file",
+        "under-a-file": root / "file" / "inner",
+    }[place]
+    through = restored_load._SitePath(_helper_site_overlay(), os)
+
+    (root / "locked").chmod(0)
+    try:
+        answers = (getattr(through, check)(str(path)), getattr(os.path, check)(path))
+    finally:
+        (root / "locked").chmod(0o755)
+
+    assert answers[0] == answers[1]
+
+
+class _FlaggedStat(tuple[int, ...]):
+    """`os.stat_result` where it carries `st_flags` (macOS, BSD): a field the values given leave
+    out reads None, as a ten-item `os.stat_result` gives there."""
+
+    st_flags: int | None = None
+
+    def __new__(
+        cls, values: tuple[int, ...], given: dict[str, int] | None = None
+    ) -> "_FlaggedStat":
+        made = super().__new__(cls, values)
+        for name, value in (given or {}).items():
+            setattr(made, name, value)
+        return made
+
+
+@pytest.mark.parametrize("held", [False, True], ids=["only-the-records-hold-it", "on-the-disk"])
+def test_a_pth_file_read_through_the_overlay_is_taken_where_stat_results_carry_flags(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, held: bool
+) -> None:
+    """Where a stat result carries `st_flags` (macOS, BSD), `site.addpackage` reads them from
+    `os.lstat` of each `.pth` file to skip a hidden one. Run through the overlay, as the
+    confirming interpreter runs site's startup, it takes the path line of a `.pth` file the disk
+    holds, or one only the run's records hold: the overlay's stat result gives site flags it
+    can read."""
+    root = tmp_path.resolve()
+    sites, extra = root / "sites", root / "extra"
+    for directory in (sites, extra):
+        directory.mkdir()
+    pth = sites / "zz_vr.pth"
+    records = dict[str, str]()
+    if held:
+        pth.write_text(f"{extra}\n")
+    else:
+        (root / "object").write_text(f"{extra}\n")
+        records[str(pth)] = restored_records.record(
+            0o100444, restored_records.file_payload("0" * 16, str(root / "object"))
+        )
+    changed = _helper_site_overlay(records)
+    monkeypatch.setattr(os, "stat_result", _FlaggedStat)
+    monkeypatch.setattr(site, "os", restored_load._SiteOs(changed, os))
+    monkeypatch.setattr(site, "io", restored_load._SiteIo(changed, io))
+    monkeypatch.setattr(sys, "path", list(sys.path))
+
+    site.addpackage(str(sites), pth.name, set())
+
+    assert sys.path[-1] == str(extra)
 
 
 @pytest.mark.parametrize(

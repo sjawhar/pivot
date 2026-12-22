@@ -11,7 +11,9 @@ after the restore imports the output's at startup. The run refuses `p/s2`, and e
 after the restore (``pool-after-the-restore``) or before it, for `p/s0`, whose parameter changes
 while its output does not (``pool-before-the-restore``). Without the `.pth` line nothing imports
 `pthmod` at startup and no surface refuses (``no-pth``), nor does any where the output holds no
-`pthmod.py`, so the module startup imports is one no write touches
+`pthmod.py` and the program puts first on its search path a directory, `shadow`, holding
+another: Pivot holds startup's copy, which a worker's search path does not find, so each
+command asks a confirming interpreter, whose startup imports the copy Pivot holds
 (``startup-module-no-write-touches``)."""
 
 from __future__ import annotations
@@ -35,6 +37,10 @@ _PIPELINE = """\
 from typing import Annotated, TypedDict
 
 from pivot import Pipeline, StageParams, directory, stage
+
+import sys
+
+sys.path[:0] = SHADOW
 
 import pthmod
 
@@ -91,8 +97,12 @@ def _helper_env(root: pathlib.Path, startup: pathlib.Path) -> dict[str, str | No
     return {"PYTHONPATH": f"{root / 'data' / 'p' / 's1' / 'out'}{os.pathsep}{startup}"}
 
 
-def _helper_project(base: pathlib.Path, *, pth: bool, output_name: str) -> pathlib.Path:
-    """The project under `base`, beside the site directory and the `sitecustomize` it uses."""
+def _helper_project(
+    base: pathlib.Path, *, pth: bool, output_name: str, shadow: bool
+) -> pathlib.Path:
+    """The project under `base`, beside the site directory and the `sitecustomize` it uses, and
+    with `shadow`, a directory holding another `pthmod.py` that the program puts first on its
+    search path."""
     sites = base / "sites"
     sites.mkdir()
     (sites / "pthmod.py").write_text('VALUE = "site"\n')
@@ -101,11 +111,17 @@ def _helper_project(base: pathlib.Path, *, pth: bool, output_name: str) -> pathl
     startup = base / "startup"
     startup.mkdir()
     (startup / "sitecustomize.py").write_text(f"import site\n\nsite.addsitedir({str(sites)!r})\n")
+    shadowed = [str(base / "shadow")] if shadow else []
+    if shadow:
+        (base / "shadow").mkdir()
+        (base / "shadow" / "pthmod.py").write_text('VALUE = "shadow"\n')
     root = base / "project"
     root.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=root, check=True)
     helpers.ok(_helper_pivot(root, _helper_env(root, startup), "init"))
-    (root / "pipeline.py").write_text(_PIPELINE.replace("OUTPUT_NAME", repr(output_name)))
+    (root / "pipeline.py").write_text(
+        _PIPELINE.replace("OUTPUT_NAME", repr(output_name)).replace("SHADOW", repr(shadowed))
+    )
     return root
 
 
@@ -127,22 +143,24 @@ def _helper_decisions(root: pathlib.Path, env: dict[str, str | None]) -> dict[st
 
 def _helper_surfaces(
     root: pathlib.Path, env: dict[str, str | None]
-) -> tuple[dict[str, dict[str, tuple[str, str | None]]], dict[str, tuple[str, str | None]], str]:
-    """Each prediction's outcome and run key of each stage, by surface, then the run's (`pivot
-    repro`), and the run's events and errors as text."""
+) -> tuple[dict[str, dict[str, agreement.Seen]], dict[str, tuple[str, str | None]], str]:
+    """Each prediction's outcome, run key and the stages it waits on of each stage, by surface,
+    then the run's outcome and run key (`pivot repro`), and the run's events and errors as
+    text."""
     status = _helper_pivot(root, env, "status", "--json")
     helpers.ok(status)
     decided = _helper_decisions(root, env)
     dry = _helper_pivot(root, env, "repro", "--dry-run", "--json")
+    helpers.ok(dry)
     predicted = {
         "status": {
-            row["name"]: (row["outcome"], row["run_key"])
+            row["name"]: agreement._seen(row, row["upstream_stale"])
             for row in json.loads(status.stdout)["stages"]
+            if row["status"] != "orphaned"
         },
-        "api": {stage: (row[0], row[1]) for stage, row in decided.items()},
+        "api": {stage: agreement.Seen(row[0], row[1], row[3]) for stage, row in decided.items()},
         "dry_run": {
-            name: (row["outcome"], row["run_key"])
-            for name, row in json.loads(dry.stdout)["stages"].items()
+            name: agreement._seen(row) for name, row in json.loads(dry.stdout)["stages"].items()
         },
     }
     ran = agreement._Ran(_helper_pivot(root, env, "repro", "--json"))
@@ -162,13 +180,16 @@ def _helper_surfaces(
 def test_each_prediction_places_a_module_startup_imports_as_its_run_does(
     tmp_path: pathlib.Path, pth: bool, output_name: str, pool_first: bool, refused: bool
 ) -> None:
-    """Each surface gives each stage the run's outcome and run key, or says it waits where an
-    upstream stage runs first: `p/s2` is refused where startup's import of `pthmod` changes with
-    `p/s1`'s restore, naming startup's import, and decided where it does not; with the pool
-    started after the restore, no surface waits on `p/s2`. Where a surface waits, a second copy
-    of the project runs each stage `p/s2` waits on (`pivot repro`); then `api.stage_decisions`
-    gives `p/s2` the outcome and run key a run of that copy gives it."""
-    root = _helper_project(tmp_path, pth=pth, output_name=output_name)
+    """Each surface gives each stage the run's outcome and run key, but where the pool starts
+    before the restore, for `p/s0`, whose parameter changes: there each surface says `p/s1`
+    waits on `p/s0` and `p/s2` on `p/s1`. `p/s2` is refused where startup's import of `pthmod`
+    changes with `p/s1`'s restore, naming startup's import, and decided where it does not.
+    Where the surfaces wait, a second copy of the project runs each stage `p/s2` waits on
+    (`pivot repro`); then `api.stage_decisions` gives `p/s2` the outcome and run key a run of
+    that copy gives it."""
+    root = _helper_project(
+        tmp_path, pth=pth, output_name=output_name, shadow=output_name == "other.py"
+    )
     env = _helper_env(root, tmp_path / "startup")
     # With the `.pth` line the seed refuses `p/s2`, whose `pthmod` `p/s1` has just written; the
     # second run starts with that file and settles `p/s2`.
@@ -184,11 +205,18 @@ def test_each_prediction_places_a_module_startup_imports_as_its_run_does(
 
     predicted, ran, told = _helper_surfaces(root, env)
 
+    waiting = {"p/s1": ["p/s0"], "p/s2": ["p/s1"]} if pool_first else {}
     for surface, decided in predicted.items():
         assert set(decided) == set(ran), (surface, decided, ran)
         for stage, seen in decided.items():
-            assert seen[0] == "waits" or seen == ran[stage], (surface, stage, decided, ran)
-        assert pool_first or decided["p/s2"] == ran["p/s2"], (surface, decided, ran)
+            if stage in waiting:
+                assert (seen.outcome, seen.waits_on) == ("waits", waiting[stage]), (
+                    surface,
+                    stage,
+                    decided,
+                )
+            else:
+                assert (seen.outcome, seen.run_key) == ran[stage], (surface, stage, decided, ran)
     assert (ran["p/s2"][0] == "cannot_run") == refused, ran
     assert ("imports it at startup" in told) == refused, told[-2000:]
     if not pool_first:

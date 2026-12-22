@@ -63,6 +63,14 @@ class Disk:
         del path
         return None
 
+    def unrestored_bytes(self, path: str | os.PathLike[str]) -> bytes:
+        if isinstance(path, pathlib.Path):
+            return path.read_bytes()
+        # A string is read as spelled: its pathlib form drops a trailing "/", which the kernel
+        # refuses on a file (ENOTDIR)
+        with open(path, "rb", buffering=0) as opened:
+            return opened.read()
+
     def writes_inside(self, directory: pathlib.Path) -> restore_record.Written:
         del directory
         return ()

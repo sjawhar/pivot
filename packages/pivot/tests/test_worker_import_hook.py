@@ -1,15 +1,16 @@
 """The worker's import hooks' recording never runs inside itself, records what it imports, under
 the covered thread rule, after it, and leaves no queue behind when a stage is interrupted in it.
 
-On Debian's CPython 3.13.5 (`/usr/bin/python3.13`, `libpython3.13-stdlib` 3.13.5-2+deb13u5),
-`pathlib/_local.py:117` imports `ntpath` in every `PurePath.__init__`; uv's CPython 3.13.17 imports
-it once, at the top of the module. The hooks' recording builds paths at a worker's start, where
-its first judgement of a module looks for the project root (`project.find_project_root`), and
-while a stage runs, so there each hooked import's recording imports again: a recording that ran
-inside itself would look for the root again, and recurse until `RecursionError`. The recording
-also reads a module's `__name__`, which runs the body of a module `importlib.util.LazyLoader` set
-up, so a project module that body imports is one the stage imported, unless a covered module's
-first import imported it.
+At a worker's start, the recording's first judgement of a module looks for the project root
+(`project.project_root_if_any`), whose own import of `pivot.exceptions` goes through the hooks:
+on any CPython, a recording that ran inside itself would look for the root again and recurse
+until `RecursionError`. The root lookup, and the recording while a stage runs, also build paths,
+and on Debian's CPython 3.13.5 (`/usr/bin/python3.13`, `libpython3.13-stdlib` 3.13.5-2+deb13u5)
+`pathlib/_local.py:117` imports `ntpath` in every `PurePath.__init__` (uv's CPython 3.13.17
+imports it once, at the top of the module), so there each path built is one more hooked import.
+The recording also reads a module's `__name__`, which runs the body of a module
+`importlib.util.LazyLoader` set up, so a project module that body imports is one the stage
+imported, unless a covered module's first import imported it.
 Each test makes the running Python's `PurePath.__init__` import `ntpath` first, as Debian's does,
 in a child process: the hooks replace `builtins.__import__` and the change replaces a `pathlib`
 method, both process-wide, and a fresh process starts with no module judged yet, as a worker does.

@@ -832,7 +832,9 @@ which records the module's file when those bytes are shown to be the bytes it wa
 - the file's change time (`st_ctime`) is at least 2 s older than the process start. The start is
   read on Linux from `/proc/self/stat` against the boot clock, added to the boot's wall-clock
   time, the smaller of its value when Pivot was imported and now, so a step of the wall clock
-  after the import cannot move the start later (psutil elsewhere). The three errors that can make
+  after the import cannot move the start later (psutil elsewhere); a change time from that start
+  to one clock tick past the start as the clock read at Pivot's import gives it, both from one
+  reading, is said to be just before the start or while the process runs. The three errors that can make
   an edit look older than it is share those 2 s: a file system that keeps whole seconds (ext4
   with 128-byte inodes stamps a change up to 1 s before it happened), the kernel's coarse
   timestamps, and a forward step of the wall clock between an edit and Pivot's import, which the
@@ -942,7 +944,8 @@ interpreter, also one a prediction's view places elsewhere than the disk does (a
 restore of the run's earlier writes leaves, or one they remove): the interpreter is given every
 change those writes make (`view_finder.overlay_records`), and each of its import lookups reads a
 changed path as they leave it. A module the interpreter's start imported keeps that origin, as
-in a worker, whatever the run's writes leave on its `sys.path`. A file that code it runs reads
+in a worker; that start runs through the run's earlier writes, so the origin is the file a worker
+started after those writes imports. A file that code it runs reads
 itself, outside the import system, it reads from the disk: through a prediction's view, as the
 disk stands before the run (an accepted case of
 [the skip decision](../concepts/caching.md#the-skip-decision)).
@@ -1054,7 +1057,8 @@ them, and call neither zipimport's path hook nor Python's filesystem finder's: a
 entry for which `sys.path_importer_cache` holds a finder no path hook would make for it (one
 that loads bytecode alone, a third-party finder) is read by that finder, Python's own
 filesystem finder listing it through the view; zipimport's own finder answers as it is for an
-archive the run's writes leave alone, and one they change is read through the view: as that
+archive that stands and that the run's writes leave alone; one they change, or one that no longer
+stands, is read through the view: as that
 finder reads it once the run drops its directory, where no path hook makes it for the entry
 (its own archive and prefix; nothing where no archive stands there), else as the finder a new
 worker's path hooks make;
@@ -1193,8 +1197,14 @@ Limits of the comparison:
   process cannot start, gives no report, runs past its time, or is left no time gives its names no
   answer: the check places them by this process's lookup and keeps no confirmation of them. Each
   forked copy or new interpreter asks Pivot for an object's bytes through the confirming
-  interpreter, one ask at a time, and gets only its own answer. One that ends mid-ask leaves the
-  later packages' asks working, and a process its import forks without exec asks nothing. So a
+  interpreter, one ask at a time, and gets only its own answer. Pivot reads each object once,
+  apart from the others, and answers a line that comes while an answer is still due by failing
+  that ask at once (`restored_records.serve`): the ask of a process that ends mid-ask is ended and
+  its answer dropped (`restored_records.Relay.leave`), so no later ask, the confirming
+  interpreter's own included, waits for that object's read. Once the imports end, an answer still
+  to come is read before the report is written, or Pivot's pipes are given up when the report is
+  due (`origin_processes.drain_relay`). A process its import forks without exec asks nothing, and
+  an interrupt as a process starts kills its group too. So a
   name's origin and note do not depend on the other names it is asked with, except where the time
   runs out. The pool probe refuses every suspect and names the module, loader and reason,
   even if user code catches the first refusal. A class-read note is made at lookup, so an

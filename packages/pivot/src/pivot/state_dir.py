@@ -671,12 +671,21 @@ class View(typing.Protocol):
     def restored(self, path: str | os.PathLike[str]) -> "RestoredAt | None":
         """What a restore of the run's earlier writes leaves at ``path``: the restored entry that
         is or holds what a read of ``path`` reaches, by ``path`` as given or resolved through the
-        view, with ``path``'s relpath inside it (``storage.restore_record.RestoredAt``). None where
-        no such restore writes it, or a later removal of the writes deleted what it wrote: the
-        read takes the disk through the view. None too where ``path``, a string as a caller spells
-        it, reaches nothing as the kernel reads that spelling: the empty name, or a name ending in
-        ``/`` whose entry is no directory (``pathlib.Path`` would read ``.`` or drop the ``/``).
-        The disk answers None: it holds what the run restored."""
+        view, with ``path``'s relpath inside it (``storage.restore_record.RestoredAt``). Where the
+        kernel's lookup of ``path`` stops on its way, only the restore that leaves nothing where it
+        stops (``RestoredAt.holds`` False), at or below that point, answers. None where no such
+        restore writes it, or a later removal of the writes deleted what it wrote: the read takes
+        the disk through the view (``unrestored_bytes``). None too where ``path``, a string as a
+        caller spells it, reaches nothing as the kernel reads that spelling: the empty name, or a
+        name ending in ``/`` whose entry is no directory (``pathlib.Path`` would read ``.`` or
+        drop the ``/``). The disk answers None: it holds what the run restored."""
+        ...
+
+    def unrestored_bytes(self, path: str | os.PathLike[str]) -> bytes:
+        """The bytes a read of the file ``path`` gets where no restore of the writes leaves it
+        (``restored`` None), raising the ``OSError`` that read meets: the disk's own read of
+        ``path`` as spelled; where the writes leave something on its way, the regular file the
+        read reaches through them, as ``open_regular`` opens it."""
         ...
 
     def writes_inside(self, directory: pathlib.Path) -> "Written":

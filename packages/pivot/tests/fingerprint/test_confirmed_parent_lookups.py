@@ -49,6 +49,7 @@ from pivot import (
     fingerprint,
     import_origin,
     loaded_source,
+    origin_processes,
     path_walk,
     restored_archive,
     restored_load,
@@ -734,6 +735,7 @@ def _helper_report_here(args: list[str], **_options: object) -> subprocess.Compl
             restored_records,
             path_walk,
             restored_archive,
+            origin_processes,
         )
     finally:
         sys.path = held_path

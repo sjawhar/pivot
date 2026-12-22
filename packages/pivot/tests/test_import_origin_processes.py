@@ -1,10 +1,11 @@
 """The processes the interpreter that confirms where a worker imports each module starts
-(`import_origin.report_worker_origins`, started by `loaded_source._confirm`): each package is
-imported in a forked copy or a new interpreter of its own, in a process group of its own; how
-that process ends (abnormally, past its deadline, left no time, unable to start) decides only its
-own package's names; the environment it starts in; and the relay of its asks for an object's
-bytes to Pivot, through the confirming interpreter, which holds no deadline up. A prediction's
-answer is compared with the run's."""
+(`import_origin.report_worker_origins`, started by `loaded_source._confirm`, through
+`origin_processes`): each package is imported in a forked copy or a new interpreter of its own,
+in a process group of its own; how that process ends (abnormally, past its deadline, left no
+time, unable to start, interrupted as it starts) decides only its own package's names; the
+environment it starts in; and the relay of its asks for an object's bytes to Pivot, through the
+confirming interpreter, which holds no deadline and no later ask up. A prediction's answer is
+compared with the run's."""
 
 import ast
 import contextlib
@@ -15,24 +16,28 @@ import itertools
 import os
 import pathlib
 import pkgutil
+import signal
 import sys
+import threading
 import time
 from typing import TYPE_CHECKING, cast
 
 import pytest
+import xxhash
 
 from pivot import (
     exceptions,
     fingerprint,
     import_origin,
     loaded_source,
+    origin_processes,
     path_walk,
     restored_archive,
     restored_load,
     restored_records,
     view_finder,
 )
-from pivot.storage import run_writes
+from pivot.storage import cache, run_writes
 from tests import test_import_origin as origins
 
 if TYPE_CHECKING:
@@ -382,14 +387,21 @@ def test_a_package_that_ends_mid_ask_leaves_a_later_packages_ask_answered(
 ) -> None:
     """A prediction's earlier writes restore `vr_od/x.py`, whose bytes Pivot gives 1.5 s after it
     is asked, and `vr_oz/__init__.py`, whose bytes it gives at once, each from an object only the
-    run's download publishes. `vr_od`'s import asks for `vr_od/x.py` and ends its process before
-    the answer comes. `vr_oz.m`, asked after `vr_od.x`, is its file in that prediction as in the
-    run, which reads both files from the disk: the answer to the ended process is read and
-    dropped, and `vr_oz`'s ask is answered after it; no process of `vr_od`'s is left running."""
+    run's download publishes; each writes its own name to `written`. `vr_od`'s import asks for
+    `vr_od/x.py` and ends its process before the answer comes. `vr_oz.m`, asked after `vr_od.x`,
+    is its file in that prediction as in the run, which reads both files from the disk, and
+    `vr_oz`'s import ran its own file: the ask of the ended process is ended, its answer dropped,
+    and `vr_oz`'s ask answered after it; no process of `vr_od`'s is left running."""
     root = tmp_path.resolve()
     mark = root / "mark"
+    written = root / "written"
     files = _helper_positions(root, _ENDS_MID_ASK.format(mark=str(mark)), path, monkeypatch)
     library = root / "library"
+    for name, file in (
+        ("x", library / "vr_od" / "x.py"),
+        ("oz", library / "vr_oz" / "__init__.py"),
+    ):
+        file.write_text(f"with open({str(written)!r}, 'w') as named:\n    named.write({name!r})\n")
     predicted = origins._helper_restored(
         root,
         {
@@ -400,11 +412,13 @@ def test_a_package_that_ends_mid_ask_leaves_a_later_packages_ask_answered(
     names = ["vr_od.x", "vr_oz.m"]
 
     run, run_failure = loaded_source._confirm(names, view_finder.OverlayRecords({}, (), None), None)
+    written.unlink()
     prediction, failure = loaded_source._confirm(names, predicted, None)
     left = int(mark.read_text())
 
     assert (run_failure, failure) == (None, None)
     assert prediction["vr_oz.m"] == run["vr_oz.m"] == (files["vr_oz.m"], False)
+    assert written.read_text() == "oz"
     assert prediction["vr_od.x"] == (
         ("unanswered", f"the {kind} that imported this package ended with no report (exit 3)"),
         False,
@@ -424,16 +438,18 @@ def _helper_until(marker: pathlib.Path, at_most_s: float) -> "Callable[[], None]
 
 
 @pytest.mark.parametrize("path", ["copy", "new-interpreter"])
-def test_an_answer_slow_to_come_holds_up_no_later_package(
+def test_an_answer_slow_to_come_holds_up_no_later_packages_ask(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, path: str
 ) -> None:
-    """A prediction's earlier writes restore `vr_od/x.py` from an object only the run's download
-    publishes, whose bytes Pivot gives once `vr_oz`'s import ran, or after 9 s. `vr_od`'s import
-    writes its process's id to `mark`, asks for them and is ended at its deadline, 3 s; Pivot
-    gives the confirming interpreter 18 s, so its report is due 8 s after Pivot starts it.
-    `vr_oz.m`, asked after `vr_od.x`, is its file in that prediction as in the run: the
-    confirming interpreter reads the answer to the ended import as it comes, so `vr_oz`'s import
-    runs in time, the report comes before Pivot's timeout, and `vr_od`'s process is gone."""
+    """A prediction's earlier writes restore `vr_od/x.py` and `vr_oz/__init__.py`, each from an
+    object only the run's download publishes: Pivot gives `vr_oz/__init__.py`'s bytes at once,
+    and `vr_od/x.py`'s once `vr_oz`'s import ran, or after 9 s. `vr_od`'s import writes its
+    process's id to `mark`, asks for its bytes and is ended at its deadline, 3 s; Pivot gives the
+    confirming interpreter 18 s, so its report is due 8 s after Pivot starts it. `vr_oz.m`,
+    asked after `vr_od.x`, is its file in that prediction as in the run: the ended import's ask
+    is ended and Pivot reads each object apart, so `vr_oz`'s own ask is answered within its own
+    deadline while `vr_od/x.py`'s read goes on, the report comes before Pivot's timeout, and
+    `vr_od`'s process is gone."""
     root = tmp_path.resolve()
     marker = root / "marker"
     mark = root / "mark"
@@ -444,7 +460,11 @@ def test_an_answer_slow_to_come_holds_up_no_later_package(
     library = root / "library"
     (library / "vr_oz" / "__init__.py").write_text(f"open({str(marker)!r}, 'w').close()\n")
     predicted = origins._helper_restored(
-        root, {library / "vr_od" / "x.py": _helper_until(marker, 9.0)}
+        root,
+        {
+            library / "vr_od" / "x.py": _helper_until(marker, 9.0),
+            library / "vr_oz" / "__init__.py": lambda: None,
+        },
     )
     monkeypatch.setattr(import_origin, "GROUP_S", 3.0)
     monkeypatch.setattr(view_finder, "CHILD_TIMEOUT_S", 18)
@@ -463,6 +483,108 @@ def test_an_answer_slow_to_come_holds_up_no_later_package(
     assert origin[1].startswith("Pivot ended this package's import"), origin
     assert elapsed < view_finder.CHILD_TIMEOUT_S
     assert not _helper_running(int(mark.read_text()))
+
+
+# Appended to the startup file: in the first interpreter to start, the confirming one, a thread
+# that is no daemon waits until `vr_od`'s import wrote `mark` and has asked for `vr_od/x.py`,
+# then imports `vr_st` and writes the value it holds to `asked`.
+_STARTUP_LATE_ASK = """
+import threading
+
+
+def _late_ask():
+    import importlib
+    import time
+
+    while not os.path.exists({mark!r}):
+        time.sleep(0.02)
+    time.sleep(0.2)
+    module = importlib.import_module("vr_st")
+    with open({asked!r}, "w") as asked:
+        asked.write(module.VALUE)
+
+
+try:
+    os.close(os.open({claim!r}, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+except FileExistsError:
+    pass
+else:
+    threading.Thread(target=_late_ask).start()
+"""
+
+
+def test_a_startup_thread_asking_behind_the_last_packages_ended_ask_gets_its_own_answer(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prediction's earlier writes restore `vr_od/x.py`, whose bytes Pivot gives 1.5 s after it
+    is asked, and `vr_st.py`, whose bytes it gives at once, each from an object only the run's
+    download publishes. `vr_od`, the last package asked (in a new interpreter, as a startup
+    thread runs), asks for `vr_od/x.py` and ends its process before the answer comes; meanwhile
+    a startup thread of the confirming interpreter that is no daemon imports `vr_st`, its ask
+    waiting behind `vr_od`'s. Once the imports end, the confirming interpreter reads the ended
+    ask's answer, so the thread gets `vr_st`'s own bytes, the interpreter ends and its report is
+    kept, in that prediction as in the run."""
+    root = tmp_path.resolve()
+    mark, asked, claim = root / "mark", root / "asked", root / "claim"
+    _helper_positions(root, _ENDS_MID_ASK.format(mark=str(mark)), "new-interpreter", monkeypatch)
+    library = root / "library"
+    (library / "vr_st.py").write_text("VALUE = 'st'\n")
+    with (root / "startup" / "sitecustomize.py").open("a") as startup:
+        startup.write(_STARTUP_LATE_ASK.format(mark=str(mark), asked=str(asked), claim=str(claim)))
+    predicted = origins._helper_restored(
+        root,
+        {library / "vr_od" / "x.py": lambda: time.sleep(1.5), library / "vr_st.py": lambda: None},
+    )
+    monkeypatch.setattr(view_finder, "CHILD_TIMEOUT_S", 20)
+
+    run, run_failure = loaded_source._confirm(
+        ["vr_od.x"], view_finder.OverlayRecords({}, (), None), None
+    )
+    in_run = asked.read_text()
+    for made in (mark, asked, claim):
+        made.unlink()
+    started = time.monotonic()
+    prediction, failure = loaded_source._confirm(["vr_od.x"], predicted, None)
+    elapsed = time.monotonic() - started
+
+    assert (run_failure, failure) == (None, None)
+    assert (in_run, asked.read_text()) == ("st", "st")
+    assert prediction["vr_od.x"] == (
+        (
+            "unanswered",
+            "the new interpreter that imported this package ended with no report (exit 3)",
+        ),
+        False,
+    )
+    assert run["vr_od.x"][0] is not None
+    assert elapsed < 15, elapsed
+
+
+@pytest.mark.parametrize("path", ["copy", "new-interpreter"])
+def test_a_large_restored_file_is_read_whole_through_the_confirming_interpreter(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """A prediction's earlier writes restore `vr_od/x.py`, 300 KiB, more than a pipe holds, from
+    an object only the run's download publishes: the confirming interpreter passes Pivot's answer
+    on to `vr_od`'s process as that process takes it, so its import reads the whole file, in
+    that prediction as in the run."""
+    root = tmp_path.resolve()
+    mark = root / "mark"
+    init = f"from vr_od import x\nwith open({str(mark)!r}, 'w') as marked:\n"
+    files = _helper_positions(
+        root, init + "    marked.write(str(len(x.DATA)))\n", path, monkeypatch
+    )
+    library = root / "library"
+    (library / "vr_od" / "x.py").write_text(f"DATA = {'a' * 300 * 1024!r}\n")
+    predicted = origins._helper_restored(root, {library / "vr_od" / "x.py": lambda: None})
+
+    run = origins._helper_confirmed(["vr_od.x"])
+    in_run = mark.read_text()
+    mark.unlink()
+    prediction = origins._helper_confirmed(["vr_od.x"], predicted)
+
+    assert (in_run, mark.read_text()) == (str(300 * 1024), str(300 * 1024))
+    assert prediction == run == {"vr_od.x": files["vr_od.x"]}
 
 
 def test_a_package_ended_at_its_deadline_is_placed_by_this_processs_lookup(
@@ -706,12 +828,13 @@ def _helper_refusing_pipes(made: int) -> "Callable[[], tuple[int, int]]":
 
 @pytest.mark.parametrize("relayed", [False, True], ids=["no-asks", "asks-relayed"])
 @pytest.mark.parametrize(
-    ("refused", "threads", "environ", "why"),
+    ("refused", "threads", "environ", "made", "why"),
     [
         pytest.param(
             "fork",
             1,
             {},
+            None,
             "Pivot could not fork this interpreter (BlockingIOError",
             id="fork-refused",
         ),
@@ -719,11 +842,25 @@ def _helper_refusing_pipes(made: int) -> "Callable[[], tuple[int, int]]":
             "spawn",
             2,
             {"": "x"},
+            None,
             "Pivot could not start a new interpreter (ValueError",
             id="environment-entry-with-no-name",
         ),
         pytest.param(
-            "pipe", 1, {}, "Pivot could not fork this interpreter (OSError", id="pipe-refused"
+            "pipe",
+            1,
+            {},
+            (0, 2),
+            "Pivot could not fork this interpreter (OSError",
+            id="pipe-refused",
+        ),
+        pytest.param(
+            "pipe",
+            2,
+            {},
+            (1, 1),
+            "Pivot could not start a new interpreter (OSError",
+            id="second-pipe-of-one-call-refused",
         ),
     ],
 )
@@ -733,14 +870,17 @@ def test_a_package_whose_process_cannot_start_is_unanswered(
     refused: str,
     threads: int,
     environ: dict[str, str],
+    made: tuple[int, int] | None,
     why: str,
     relayed: bool,
 ) -> None:
     """`import_origin.report_worker_origins`, made in this process, where no process of it can
     start: a fork the system refuses, a new interpreter `os.posix_spawn` refuses for an
-    environment entry with no name, or a pipe refused once the pipes of the relay of its asks
-    are made, where Pivot gave it pipes to ask on. Each package's names are unanswered, naming
-    why, and the descriptors made for each process are closed."""
+    environment entry with no name, a pipe refused once the pipes of the relay of its asks are
+    made, where Pivot gave it pipes to ask on, or the second of the pipes made together (the
+    relay's where Pivot gave it pipes, else those of a new interpreter's input and report), the
+    first made. Each package's names are unanswered, naming why, and the descriptors made for
+    each process are closed."""
     entry = tmp_path.resolve() / "entry"
     for package in ("vr_sa", "vr_sb"):
         (entry / package).mkdir(parents=True)
@@ -761,7 +901,7 @@ def test_a_package_whose_process_cannot_start_is_unanswered(
         ]
     )
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(os.fsencode(stdin))))
-    monkeypatch.setattr(import_origin, "_threads", lambda: threads)
+    monkeypatch.setattr(origin_processes, "threads", lambda: threads)
     monkeypatch.setattr(os, "fork", _helper_refused_fork)
     # Were the spawn not refused, the interpreter it started would do nothing.
     monkeypatch.setattr(sys, "orig_argv", [sys.executable, "-c", "pass"])
@@ -776,11 +916,11 @@ def test_a_package_whose_process_cannot_start_is_unanswered(
     )
     monkeypatch.setattr(pkgutil, "extend_path", pkgutil.extend_path)
     read_fd, write_fd = os.pipe()
-    if refused == "pipe":
-        monkeypatch.setattr(os, "pipe", _helper_refusing_pipes(2 if relayed else 0))
+    if made is not None:
+        monkeypatch.setattr(os, "pipe", _helper_refusing_pipes(made[relayed]))
     try:
         import_origin.report_worker_origins(
-            write_fd, restored_load, restored_records, path_walk, restored_archive
+            write_fd, restored_load, restored_records, path_walk, restored_archive, origin_processes
         )
     finally:
         for fd in (*asks, *answers):
@@ -902,12 +1042,15 @@ def test_a_new_interpreter_holds_none_of_pivots_ask_pipes(
     assert not held & set(pivots)
 
 
-def test_an_interrupt_once_a_copy_started_leaves_no_copy_running(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("path", ["copy", "new-interpreter"])
+def test_an_interrupt_as_a_process_starts_leaves_no_process_running(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, path: str
 ) -> None:
-    """`import_origin.report_worker_origins`, made in this process, is interrupted just after it
-    forked the copy that imports `vr_sw`, whose `__init__` waits: the copy's process group is
-    killed and the copy waited for before the interrupt goes on."""
+    """`import_origin.report_worker_origins`, made in this process, is interrupted (`SIGINT`) as
+    the call that starts the process importing `vr_sw` returns, before its pid is bound: a
+    forked copy, whose import of `vr_sw` waits, or a new interpreter that waits. The interrupt
+    goes on once the process's group is killed and the process waited for, not left running nor
+    waited for until it ends by itself."""
     entry = tmp_path.resolve() / "entry"
     (entry / "vr_sw").mkdir(parents=True)
     (entry / "vr_sw" / "__init__.py").write_text("import time\ntime.sleep(60)\n")
@@ -922,25 +1065,28 @@ def test_an_interrupt_once_a_copy_started_leaves_no_copy_running(
             str(entry),
         ]
     )
-    parent = os.getpid()
-    forked = list[int]()
-    fork, setpgid = os.fork, os.setpgid
+    started = list[int]()
+    fork, spawn = os.fork, os.posix_spawn
 
-    def recorded_fork() -> int:
+    def interrupted_fork() -> int:
         pid = fork()
         if pid:
-            forked.append(pid)
+            started.append(pid)
+            signal.raise_signal(signal.SIGINT)
         return pid
 
-    def interrupted_setpgid(pid: int, group: int) -> None:
-        if os.getpid() == parent:
-            raise KeyboardInterrupt
-        setpgid(pid, group)
+    def interrupted_spawn(*args: object, **kwargs: object) -> int:
+        pid = spawn(*args, **kwargs)  # pyright: ignore[reportArgumentType] - passed on as given
+        started.append(pid)
+        signal.raise_signal(signal.SIGINT)
+        return pid
 
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(os.fsencode(stdin))))
-    monkeypatch.setattr(import_origin, "_threads", lambda: 1)
-    monkeypatch.setattr(os, "fork", recorded_fork)
-    monkeypatch.setattr(os, "setpgid", interrupted_setpgid)
+    monkeypatch.setattr(origin_processes, "threads", lambda: 1 if path == "copy" else 2)
+    monkeypatch.setattr(os, "fork", interrupted_fork)
+    monkeypatch.setattr(os, "posix_spawn", interrupted_spawn)
+    monkeypatch.setattr(sys, "orig_argv", [sys.executable, "-c", "import time; time.sleep(60)"])
+    monkeypatch.setattr(sys, "argv", ["-c"])
     monkeypatch.setattr(sys, "path", list(sys.path))
     monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
     monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
@@ -951,14 +1097,111 @@ def test_an_interrupt_once_a_copy_started_leaves_no_copy_running(
     )
     monkeypatch.setattr(pkgutil, "extend_path", pkgutil.extend_path)
     read_fd, write_fd = os.pipe()
+    began = time.monotonic()
     try:
         with pytest.raises(KeyboardInterrupt):
             import_origin.report_worker_origins(
-                write_fd, restored_load, restored_records, path_walk, restored_archive
+                write_fd,
+                restored_load,
+                restored_records,
+                path_walk,
+                restored_archive,
+                origin_processes,
             )
+        elapsed = time.monotonic() - began
+        running = [pid for pid in started if _helper_running(pid)]
     finally:
         os.close(read_fd)
         os.close(write_fd)
+        for pid in [pid for pid in started if _helper_running(pid)]:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
 
-    assert forked
-    assert not _helper_running(forked[0])
+    assert len(started) == 1
+    assert running == []
+    assert elapsed < 30, elapsed
+
+
+# A new interpreter that reads the restored file its standard input names through pipes to ask
+# for an object's bytes on, then reports what it read on descriptor 9.
+_RELAYED_ASKER = """\
+import importlib.util
+import os
+import sys
+
+
+def loaded(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+records_file, walk_file, path, record, ask = sys.stdin.read().split("\\0")
+records = loaded("records", records_file)
+walk = loaded("walk", walk_file)
+asks, answers = (int(fd) for fd in ask.split(","))
+data = records.RecordsBackend({path: record}, walk, (asks, answers)).read_bytes(path)
+with os.fdopen(9, "w") as report:
+    report.write(repr({"read": data.decode()}))
+"""
+
+
+def test_a_relayed_ask_waits_for_the_confirming_interpreters_own_ask_then_is_passed_on(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A thread of the confirming interpreter asks Pivot for `own`, whose read takes 1 s; while
+    it waits, a new interpreter that interpreter starts (`origin_processes.spawned`) asks through
+    it for `relayed`. That ask waits for the thread's to be answered, then is passed on while
+    the wait for the new interpreter's report runs: the new interpreter reads `relayed`'s bytes
+    and the thread `own`'s, each well within the new interpreter's 8 s."""
+    relayed, own = b"VALUE = 'relayed'\n", b"VALUE = 'own'\n"
+    relayed_key, own_key = (xxhash.xxh64(data).hexdigest() for data in (relayed, own))
+    own_path, relayed_path = tmp_path / "own.py", tmp_path / "relayed.py"
+    own_asked = threading.Event()
+
+    def read_object(key: str) -> bytes:
+        if key == own_key:
+            own_asked.set()
+            time.sleep(1.0)
+            return own
+        return relayed
+
+    published = cache.Published(tmp_path / "cache", read_object=read_object)
+    published.add_row([relayed_key, own_key], {})
+    objects = view_finder.ObjectBytes(published, frozenset({relayed_key, own_key}))
+    relayed_record = restored_records.record(0o100444, restored_records.digest_payload(relayed_key))
+    records = {
+        str(own_path): restored_records.record(0o100444, restored_records.digest_payload(own_key))
+    }
+    got = list[bytes]()
+
+    def given(ask: tuple[int, int] | None) -> bytes:
+        assert ask is not None
+        fields = [restored_records.__file__, path_walk.__file__, str(relayed_path), relayed_record]
+        return os.fsencode("\0".join([*fields, f"{ask[0]},{ask[1]}"]))
+
+    monkeypatch.setattr(sys, "orig_argv", [sys.executable, "-c", _RELAYED_ASKER])
+    monkeypatch.setattr(sys, "argv", ["-c"])
+    with view_finder.asked(objects) as ask:
+        assert ask is not None
+        backend = restored_records.RecordsBackend(records, path_walk, ask)
+        relay = backend.relay()
+        assert relay is not None
+        thread = threading.Thread(
+            target=lambda: got.append(backend.read_bytes(str(own_path))), daemon=True
+        )
+        thread.start()
+        assert own_asked.wait(10)
+        reported = origin_processes.spawned(
+            origin_processes.Deadline(time.monotonic() + 8, 8.0),
+            backend,
+            relay,
+            9,
+            dict(os.environ),
+            given,
+        )
+        thread.join(10)
+
+    assert reported == ({"read": relayed.decode()}, "")
+    assert got == [own]

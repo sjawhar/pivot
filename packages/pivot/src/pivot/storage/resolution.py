@@ -33,6 +33,9 @@ class Resolution(NamedTuple):
     reached: bool
     """Whether the kernel's lookup of the path reaches its end, nothing stopping it, so it
     resolves to ``path``."""
+    looked: OSError | None
+    """The error the kernel's lookup of the path meets, as a read of it (``os.stat``) raises it;
+    None where it reaches its end."""
     made: OSError | None
     """The error an open that makes the path's entry meets on its way there
     (``View.resolve_problem``)."""
@@ -131,7 +134,8 @@ def resolution(
     found = path_walk.resolve_path(
         os.fspath(path), whole, entry, link, searchable, None if walked is None else record
     )
-    problem = None if found.made is None else state_dir_mod.os_error(found.made, path)
+    looked = None if found.looked is None else state_dir_mod.os_error(found.looked, path)
+    made = None if found.made is None else state_dir_mod.os_error(found.made, path)
     return Resolution(
-        pathlib.Path(found.path), found.removed, found.reached, problem, found.touched
+        pathlib.Path(found.path), found.removed, found.reached, looked, made, found.touched
     )

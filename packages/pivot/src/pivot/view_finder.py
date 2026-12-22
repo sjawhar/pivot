@@ -628,28 +628,53 @@ class ObjectBytes:
     """The bytes of each object a child's records name by digest alone
     (`restored_records.digest_payload`): those a download of the run publishes, or a lock read
     stores, which the cache lacks now (`cache.Published.file_bytes`), each read once, when a
-    child first asks for them (`asked`)."""
+    child first asks for them (`asked`), on a thread of its own, so a slow read holds up no ask
+    for another object."""
 
     def __init__(self, published: cache.Published, digests: frozenset[str]) -> None:
         self._published: cache.Published = published
         self._digests: frozenset[str] = digests
         self._read: dict[str, bytes | None] = {}
-        # Each child's asks are answered on a thread of their own.
+        # What each read still running gives its bytes to.
+        self._waiting: dict[str, list[Callable[[bytes | None], None]]] = {}
         self._lock: threading.Lock = threading.Lock()
 
-    def bytes_of(self, digest: str) -> bytes | None:
-        """The bytes of object `digest`, one the records name; None for any other, and where
-        none gives them. A raised read is logged by `_read_once` and answered as failed; the
-        child's later asks are answered."""
+    def bytes_of(self, digest: str, give: Callable[[bytes | None], None]) -> None:
+        """Give `give` the bytes of object `digest`, one the records name; None for any other,
+        and where none gives them: at once where they were read, else once their read ends. A
+        raised read is logged by `_read_once` and given as None; the child's later asks are
+        answered."""
         with self._lock:
-            if digest not in self._read:
-                self._read[digest] = self._read_once(digest) if digest in self._digests else None
-            return self._read[digest]
+            if digest in self._digests and digest not in self._read:
+                waiting = self._waiting.get(digest)
+                if waiting is None:
+                    self._waiting[digest] = [give]
+                    # In a copy of this context, so a remote read's warning is held back where
+                    # the serve's context holds back a stage's warnings (`asked`).
+                    threading.Thread(
+                        target=contextvars.copy_context().run,
+                        args=(self._read_apart, digest),
+                        name="pivot-object-read",
+                        daemon=True,
+                    ).start()
+                else:
+                    waiting.append(give)
+                return
+            data = self._read.get(digest)
+        give(data)
+
+    def _read_apart(self, digest: str) -> None:
+        data = self._read_once(digest)
+        with self._lock:
+            self._read[digest] = data
+            waiting = self._waiting.pop(digest)
+        for give in waiting:
+            give(data)
 
     def _read_once(self, digest: str) -> bytes | None:
         try:
             return _object_bytes(self._published, digest)
-        except Exception as error:  # noqa: BLE001 - the thread that answers a child's asks goes on
+        except Exception as error:  # noqa: BLE001 - the thread that reads an object a child asked for goes on
             logger.warning(
                 "Pivot could not read object %s, which an interpreter it started asked for: %s",
                 digest,
@@ -712,12 +737,16 @@ def asked(objects: ObjectBytes | None) -> Iterator[tuple[int, int] | None]:
 CHILD_TIMEOUT_S = 120
 
 
+# The hash seed Pivot's workers start with where the user set none.
+WORKER_HASH_SEED = "0"
+
+
 def worker_environment(environ: Mapping[str, str]) -> dict[str, str]:
     """`environ` as Pivot's workers start in it: `PYTHONHASHSEED` set to `0` where unset, as the
     executor sets it before it starts them (`executor.core._ensure_deterministic_environment`),
     which a prediction makes none of; so a child that models a worker's imports hashes strings
     as the worker does, in the run and every prediction alike."""
-    return {**environ, "PYTHONHASHSEED": environ.get("PYTHONHASHSEED", "0")}
+    return {**environ, "PYTHONHASHSEED": environ.get("PYTHONHASHSEED", WORKER_HASH_SEED)}
 
 
 def overlay_child(

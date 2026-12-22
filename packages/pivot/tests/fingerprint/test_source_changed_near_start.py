@@ -47,7 +47,10 @@ def _helper_saved_before_start(
     monkeypatch.setattr(sys, "dont_write_bytecode", True)
     module = helpers.import_before_recorder(path, monkeypatch)
     written = max(path.stat().st_ctime_ns, path.lstat().st_ctime_ns)
-    monkeypatch.setattr(loaded_source, "_process_start_ns", lambda: written + before_ns)
+    started = written + before_ns
+    monkeypatch.setattr(
+        loaded_source, "_process_start_ns", lambda: loaded_source._Start(started, started)
+    )
     return module
 
 
@@ -65,7 +68,10 @@ def saved_test_module(
     under that start, and once more after the test under the real one."""
     module = sys.modules[__name__]
     saved = max(request.path.stat().st_ctime_ns, request.path.lstat().st_ctime_ns)
-    monkeypatch.setattr(loaded_source, "_process_start_ns", lambda: saved + 1_000_000_000)
+    started = saved + 1_000_000_000
+    monkeypatch.setattr(
+        loaded_source, "_process_start_ns", lambda: loaded_source._Start(started, started)
+    )
     conftest._assertion_source.cache_clear()
     try:
         conftest.declare_rewritten_source(module, request.config)
@@ -153,8 +159,8 @@ def test_a_module_saved_just_before_the_start_is_said_to_change_at_it_after_the_
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """The file is saved 0.1 s before the start as the wall clock read it when Pivot was
-    imported. The wall clock has stepped back since, which moves the start Pivot reads before the
-    save by the step. Its record and the warning of a stage that uses it still say the file
+    imported. The wall clock has stepped back since, which moves the earliest start Pivot reads
+    before the save. Its record and the warning of a stage that uses it still say the file
     changed just before the start or while the process runs, with the fix of running again, not
     that it changed after the start, with the fix of importing it from elsewhere."""
     path = tmp_path / "saved.py"
@@ -164,12 +170,11 @@ def test_a_module_saved_just_before_the_start_is_said_to_change_at_it_after_the_
     saved = max(path.stat().st_ctime_ns, path.lstat().st_ctime_ns)
     started = loaded_source._process_start_ns()
     assert started is not None
-    # The wall clock less the boot clock read this much more at import than it reads now.
-    stepped_back = saved + 100_000_000 - started
+    # At import the wall clock read the start as 0.1 s after the save; it reads less now.
     monkeypatch.setattr(
         loaded_source,
         "_WALL_AT_BOOT_ON_IMPORT_NS",
-        loaded_source._WALL_AT_BOOT_ON_IMPORT_NS + stepped_back,
+        loaded_source._WALL_AT_BOOT_ON_IMPORT_NS + saved + 100_000_000 - started.latest,
     )
 
     for text in _helper_reason_and_warning(module, caplog):

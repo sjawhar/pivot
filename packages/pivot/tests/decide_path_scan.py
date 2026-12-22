@@ -60,15 +60,20 @@ weak reference ``fingerprint._ExpectedDefaults`` holds). A read is also:
   cannot hold on any receiver (``MODULE_READS``: ``inspect.getsourcefile``,
   ``importlib.metadata.distribution``), and any call of ``subprocess``, or of another function
   that starts a process (``os.posix_spawn``, ``posix.fork``, ``os.execv``, ``pty.fork``,
-  ``multiprocessing.Process``, ``managers.SyncManager``, ``loky.get_reusable_executor``), whose
-  process reads the disk itself (``loaded_source._confirm``'s interpreter, a copy of it); the
-  module named as written; through a name a module or a function binds to it by an import
-  (``import os as o``, ``import subprocess as sp``) or by an assignment of a module so read
-  (``runner = subprocess``, ``o = sys.modules['os']``, the import system's own ``os`` that
-  ``restored_records`` binds as ``_os``); taken by its name as a literal (``__import__('os')``,
-  ``importlib.import_module('os')``, ``sys.modules['os']``, ``sys.modules.get('os')``); or a
-  ``multiprocessing`` context (``multiprocessing.get_context('spawn').Process``). A module
-  named in any other way (a name computed at run time) is not followed;
+  ``multiprocessing.Process``, ``managers.SyncManager``, ``loky.get_reusable_executor``, a
+  resource tracker's ``register``), whose process reads the disk itself
+  (``loaded_source._confirm``'s interpreter, a copy of it); its module named as ``_module_of``
+  follows it: as written; through a name the module, a function or one around it binds to it by
+  an import (``import os as o``, ``from os import fork``) or by an assignment, an annotated one
+  or ``:=`` (``runner = subprocess``, ``o = sys.modules['os']``, ``m = mp`` in a function of a
+  module that imports ``multiprocessing as mp``, the import system's own ``os`` that
+  ``restored_records`` binds as ``_os``), or takes from a namespace (``globals()['os']``);
+  taken by its name as a literal (``__import__('os')``, ``importlib.__import__('os')``,
+  ``importlib.import_module('os')``, ``sys.modules['os']``, ``sys.modules.get('os')``); or as
+  an object whose methods are its starters (``multiprocessing.get_context('spawn').Process``,
+  ``asyncio.get_running_loop().subprocess_exec``, ``resource_tracker._resource_tracker.getfd``).
+  A module held in any other way (a parameter, an attribute or an item that holds it,
+  ``importlib`` or ``sys`` under another name, a name computed at run time) is not followed;
 - a read taken by its name as text, called or held as a value: an item of a namespace's mapping
   (``vars(os)['lstat']``, ``os.__dict__['lstat']``, ``vars()['lstat']``, ``globals()['lstat']``,
   ``locals()['lstat']``), an attribute taken by its name (``getattr(os, 'lstat')``,
@@ -107,8 +112,9 @@ weak reference ``fingerprint._ExpectedDefaults`` holds). A read is also:
   A call that gives a reader the view reads through it; where the reader's reason rests on a
   check its callers make, that call is a check of its caller (``ReadContext.checkers``), which
   the guard pins, so a new caller answers for that check. A reader whose reason is where it runs
-  (``ReadContext.unanswered``: no prediction calls it, it runs at the start or the record's end)
-  is the caller's read whatever it is given, the view included, called or given to
+  (``ReadContext.unanswered``: no prediction calls it, it runs at the start or the record's end,
+  or it starts a process only in the interpreter that confirms a worker's imports) is the
+  caller's read whatever it is given, the view included, called or given to
   ``functools.partial``, as is a read by its name of such a reader (``listing.read_bytes``).
 
 A read goes through the view when it is a call on a view (``view.lstat(path)``), or a call that
@@ -144,8 +150,10 @@ A write is a call that changes a path or takes a lock on one, or drops the impor
   or ``+``, a path's ``open`` with such a mode, or ``os.open`` with ``O_WRONLY``, ``O_RDWR``,
   ``O_CREAT``, ``O_TRUNC`` or ``O_APPEND``, where a name its module binds at its top stands for
   the flags it binds (``regular_file._READ_FLAGS``); a mode not written out counts as writing, and
-  so do flags whose bits the scan cannot read (``unread_flags``: a caller's, alone or beside a
-  known flag, ``os.O_RDONLY | extra``);
+  so do flags whose bits the scan cannot read (``open_flags``: bits a caller chooses beside a
+  known flag, ``os.O_RDONLY | extra``). Flags a function takes whole from its caller
+  (``parameters._open_no_follow``'s ``flags | os.O_NOFOLLOW``, ``caller_flags``) are its
+  caller's: each call of that function is such an open, by the flags it gives;
 - a call of a write helper: a function of pivot whose body makes a call of any of these kinds
   outside a foreseen write point (``cache.atomic_write_file``, ``removal.clear_path``, and each
   function that calls one of them there), called as ``WRITE_SCAN`` says, or a name its module
@@ -180,7 +188,7 @@ holds to the functions no prediction calls."""
 from __future__ import annotations
 
 import ast
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, TypeIs
 
 from tests import decide_path_resolution
 
@@ -270,7 +278,10 @@ those ``os`` builds on them (``spawnv``, ``execvp``, ``popen``)."""
 
 MODULE_READS: Mapping[str, frozenset[str] | None] = {
     "_posixsubprocess": frozenset({"fork_exec"}),
-    "asyncio": frozenset({"create_subprocess_exec", "create_subprocess_shell"}),
+    "asyncio": frozenset(
+        {"create_subprocess_exec", "create_subprocess_shell", "subprocess_exec", "subprocess_shell"}
+    ),
+    "asyncio.subprocess": frozenset({"create_subprocess_exec", "create_subprocess_shell"}),
     "concurrent.futures": frozenset({"ProcessPoolExecutor"}),
     "concurrent.futures.process": frozenset({"ProcessPoolExecutor"}),
     "importlib.metadata": frozenset(
@@ -289,14 +300,18 @@ MODULE_READS: Mapping[str, frozenset[str] | None] = {
     "linecache": frozenset({"checkcache", "getline", "getlines", "updatecache"}),
     "loky": frozenset({"ProcessPoolExecutor", "get_reusable_executor"}),
     "loky.backend.fork_exec": frozenset({"fork_exec"}),
-    "loky.backend.resource_tracker": frozenset({"ensure_running"}),
+    "loky.backend.resource_tracker": frozenset(
+        {"ensure_running", "getfd", "maybe_unlink", "register", "unregister"}
+    ),
     "loky.process_executor": frozenset({"ProcessPoolExecutor"}),
     "loky.reusable_executor": frozenset({"get_reusable_executor"}),
     "multiprocessing": frozenset({"Manager", "Pool", "Process"}),
-    "multiprocessing.forkserver": frozenset({"ensure_running"}),
+    "multiprocessing.forkserver": frozenset({"connect_to_new_process", "ensure_running"}),
     "multiprocessing.managers": frozenset({"BaseManager", "SharedMemoryManager", "SyncManager"}),
     "multiprocessing.pool": frozenset({"Pool"}),
-    "multiprocessing.resource_tracker": frozenset({"ensure_running"}),
+    "multiprocessing.resource_tracker": frozenset(
+        {"ensure_running", "getfd", "register", "unregister"}
+    ),
     "os": _PROCESS_STARTS,
     "posix": _POSIX_STARTS,
     "pty": frozenset({"fork", "spawn"}),
@@ -304,14 +319,16 @@ MODULE_READS: Mapping[str, frozenset[str] | None] = {
     "tokenize": frozenset({"open"}),
 }
 """Each module of the standard library, or of loky (the pool pivot's workers run on), by its own
-name (``_module_of`` follows the names it is bound to or taken by), with its functions that read
-files under a name the guard's ``NAMES`` cannot hold on any receiver (``inspect.getsource``,
-where ``loaded_source.getsource`` reads a record), or start a process that reads the disk itself
-(``os``'s ``_PROCESS_STARTS``, ``pty.fork``, ``multiprocessing.Process``, a manager whose
-server process ``start`` begins, ``managers.SyncManager``, ``loky.get_reusable_executor``, a
-helper process such as ``multiprocessing``'s resource tracker); None for every function
-(``subprocess``, each of whose processes reads the disk itself). A ``multiprocessing`` context
-(``multiprocessing.get_context('spawn')``) is read as the module, whose starters it has."""
+name, with its functions that read files under a name the guard's ``NAMES`` cannot hold on any
+receiver (``inspect.getsource``, where ``loaded_source.getsource`` reads a record), or start a
+process that reads the disk itself (``os``'s ``_PROCESS_STARTS``, ``pty.fork``,
+``multiprocessing.Process``, a manager whose server process ``start`` begins,
+``managers.SyncManager``, ``loky.get_reusable_executor``, a helper process such as a resource
+tracker or the fork server, an event loop's ``subprocess_exec``); None for every function
+(``subprocess``, each of whose processes reads the disk itself). ``_module_of`` says which
+spellings of a module the scan follows; an object whose methods are a module's starters (a
+``multiprocessing`` context, a resource tracker, an event loop) is read as that module
+(``_MADE_BY``, ``_HELD_BY``)."""
 
 
 def _defined(tree: ast.Module, name: str) -> ast.ClassDef | ast.FunctionDef:
@@ -415,8 +432,13 @@ class ReadContext(NamedTuple):
     where a function of any other module of pivot is its code (``_is_pivot_function``)."""
     unanswered: frozenset[Key] = frozenset()
     """Each reader whose claim holds only where it is called but rests on no check its caller
-    makes through the view (no prediction calls it, it runs at the start or the record's end):
-    a call that gives it the view is a read in the caller still, which answers for it."""
+    makes through the view (no prediction calls it, it runs at the start or the record's end, or
+    it starts a process only in the interpreter that confirms a worker's imports): a call that
+    gives it the view is a read in the caller still, which answers for it."""
+    module_parameters: Mapping[Key, Mapping[str, str]] | None = None
+    """Each parameter the guard names as holding a module of pivot that every caller gives
+    (``import_origin.report_worker_origins``' ``processes``, ``origin_processes.py``), by
+    function: a call on it calls that module's function, as on a name an import binds."""
 
 
 class Writes(NamedTuple):
@@ -447,6 +469,9 @@ class WriteContext(NamedTuple):
     descriptor already open."""
     names: frozenset[str]
     """The call names the guard counts as writes on any receiver."""
+    openers: Mapping[Key, tuple[int | None, str]]
+    """Each function of pivot with an ``os.open`` whose flags its caller gives (``openers``): a
+    call of one writes by the flags it gives there, and that open is no write in it."""
     fallback: frozenset[str] = frozenset()
     """The method names a call on a receiver whose class the scan cannot tell is a write of: the
     methods the guard lists as writing where they are called (``RUN_ONLY``, ``TURNED_OFF``,
@@ -616,16 +641,19 @@ def _is_pivot_function(
     )
 
 
-def _module_names(statements: Iterable[ast.AST]) -> dict[str, str]:
-    """The names ``statements`` (a module's top, or a function's own nodes) bind to a module
-    outside pivot under another name than its own, with that module: by an import (``import os
-    as o``, ``import subprocess as sp``, ``from concurrent import futures``), or by an assignment
-    of a module of ``MODULE_READS`` as ``_module_of`` reads it (``runner = subprocess``, ``o =
-    sys.modules['os']``, ``restored_records._os``, ``ctx = multiprocessing.get_context('spawn')``),
-    one name assigned another so bound included."""
-    nodes = tuple(statements)
+def _module_names(
+    statements: Iterable[ast.AST], outer: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """The names bound to a module outside pivot under another name than its own, with that
+    module, where ``statements`` (a module's top, or a function's own nodes) stand inside
+    ``outer``'s bindings (those of the scope around): by an import (``import os as o``, ``import
+    subprocess as sp``, ``from concurrent import futures``), or by an assignment, an annotated one
+    or ``:=`` of a module of ``MODULE_READS`` as ``_module_of`` reads it (``runner = subprocess``,
+    ``o = sys.modules['os']``, ``restored_records._os``, ``ctx = multiprocessing.get_context(
+    'spawn')``), one name assigned another so bound included, ``outer``'s too (``m = mp``)."""
     found = dict[str, str]()
-    for node in nodes:
+    assigned = list[tuple[str, ast.expr]]()
+    for node in statements:
         match node:
             case ast.Import(names=aliases):
                 found.update(
@@ -639,47 +667,96 @@ def _module_names(statements: Iterable[ast.AST]) -> dict[str, str]:
                 found.update(
                     (alias.asname or alias.name, f"{module}.{alias.name}") for alias in aliases
                 )
+            case ast.Assign(targets=targets, value=value):
+                assigned.extend(
+                    (target.id, value) for target in targets if isinstance(target, ast.Name)
+                )
+            case (
+                ast.AnnAssign(target=ast.Name(id=name), value=ast.expr() as value)
+                | ast.NamedExpr(target=ast.Name(id=name), value=value)
+            ):
+                assigned.append((name, value))
             case _:
                 pass
-    assigned = [node for node in nodes if isinstance(node, ast.Assign)]
+    given = dict[str, str]() if outer is None else outer
     while True:
         known = len(found)
-        for node in assigned:
-            module = _module_of(node.value, found)
+        for name, value in assigned:
+            if name in found:
+                continue
+            module = _module_of(value, {**given, **found})
             if module is not None and module in MODULE_READS:
-                found.update(
-                    (target.id, module)
-                    for target in node.targets
-                    if isinstance(target, ast.Name) and target.id not in found
-                )
+                found[name] = module
         if len(found) == known:
-            return found
+            return {**given, **found}
 
 
-_CONTEXT_MODULES = frozenset({"multiprocessing", "multiprocessing.context", "loky.backend"})
-"""The modules whose ``get_context`` gives a ``multiprocessing`` context, whose starters
-(``Process``, ``Pool``, ``Manager``) are the module's."""
+_MADE_BY: Mapping[str, str] = {
+    "asyncio.get_event_loop": "asyncio",
+    "asyncio.get_running_loop": "asyncio",
+    "asyncio.new_event_loop": "asyncio",
+    "loky.backend.context.get_context": "multiprocessing",
+    "loky.backend.get_context": "multiprocessing",
+    "loky.backend.resource_tracker.ResourceTracker": "loky.backend.resource_tracker",
+    "multiprocessing.get_context": "multiprocessing",
+    "multiprocessing.resource_tracker.ResourceTracker": "multiprocessing.resource_tracker",
+}
+"""Each function or class, by its module and name, whose call gives an object whose methods are
+the starters of the module it is read as: a ``multiprocessing`` context (``Process``, ``Pool``,
+``Manager``), a resource tracker (``ensure_running``, ``register``), an event loop
+(``subprocess_exec``)."""
+
+_HELD_BY: Mapping[str, str] = {
+    "loky.backend.resource_tracker._resource_tracker": "loky.backend.resource_tracker",
+    "multiprocessing.resource_tracker._resource_tracker": "multiprocessing.resource_tracker",
+}
+"""Each name a module binds to such an object (``_MADE_BY``), with the module it is read as."""
 
 
 def _module_of(receiver: ast.expr, modules: Mapping[str, str]) -> str | None:
     """The module outside pivot ``receiver`` names, where it names one: as written
     (``subprocess``, ``importlib.metadata``) or through a name bound to it (``modules``:
-    ``_module_names``); the import system's own ``os`` (``sys.modules[...]._os``); a module taken
-    by its name (``__import__('os')``, ``importlib.import_module('os')``, ``sys.modules['os']``,
-    ``sys.modules.get('os')``); or a ``multiprocessing`` context, read as that module
-    (``multiprocessing.get_context('spawn')``, ``_CONTEXT_MODULES``)."""
+    ``_module_names``), also taken from a namespace of the scope (``globals()['os']``,
+    ``vars()['os']``, ``locals()['os']``) or bound in place (``(o := os)``); the import system's
+    own ``os`` (``sys.modules[...]._os``); a module taken by its name (``__import__('os')``,
+    ``importlib.__import__('os')``, ``builtins.__import__('os')``,
+    ``importlib.import_module('os')``, ``sys.modules['os']``, ``sys.modules.get('os')``); or an
+    object whose methods are a module's starters, read as that module (``_MADE_BY``:
+    ``multiprocessing.get_context('spawn')``, ``get_context('spawn')`` imported from
+    ``multiprocessing``; ``_HELD_BY``: ``resource_tracker._resource_tracker``)."""
     match receiver:
         case ast.Attribute(attr="_os"):
             return "os"
-        case ast.Name() | ast.Attribute():
-            head, dot, rest = ast.unparse(receiver).partition(".")
-            return modules.get(head, head) + dot + rest
+        case ast.NamedExpr(value=value):
+            return _module_of(value, modules)
+        case (
+            ast.Name(id=name)
+            | ast.Subscript(
+                value=ast.Call(
+                    func=ast.Name(id="globals" | "vars" | "locals"), args=[], keywords=[]
+                ),
+                slice=ast.Constant(value=str(name)),
+            )
+        ):
+            named = modules.get(name, name)
+        case ast.Attribute(value=held, attr=name):
+            module = _module_of(held, modules)
+            if module is None:
+                return None
+            named = f"{module}.{name}"
         case ast.Call(
-            func=ast.Name(id="__import__"), args=[ast.Constant(value=str(name))], keywords=[]
+            func=ast.Name(id="__import__")
+            | ast.Attribute(value=ast.Name(id="importlib" | "builtins"), attr="__import__"),
+            args=[ast.Constant(value=str(name))],
+            keywords=[],
         ):
             return name.partition(".")[0]
         case (
-            ast.Call(func=ast.Name(id="__import__"), args=[ast.Constant(value=str(name)), *_])
+            ast.Call(
+                func=ast.Name(id="__import__")
+                | ast.Attribute(value=ast.Name(id="importlib" | "builtins"), attr="__import__"),
+                args=[ast.Constant(value=str(name)), *_],
+            )
             | ast.Call(
                 func=ast.Attribute(value=ast.Name(id="importlib"), attr="import_module")
                 | ast.Name(id="import_module"),
@@ -697,12 +774,12 @@ def _module_of(receiver: ast.expr, modules: Mapping[str, str]) -> str | None:
             )
         ):
             return name
-        case ast.Call(func=ast.Attribute(value=held, attr="get_context")) if (
-            _module_of(held, modules) in _CONTEXT_MODULES
-        ):
-            return "multiprocessing"
+        case ast.Call(func=ast.Name() | ast.Attribute() as func):
+            made = _module_of(func, modules)
+            return None if made is None else _MADE_BY.get(made)
         case _:
             return None
+    return _HELD_BY.get(named, named)
 
 
 def _is_module_read(receiver: ast.expr | None, name: str, modules: Mapping[str, str]) -> bool:
@@ -1347,12 +1424,19 @@ class _ReadScan:
             run=scope.run or qualname in self.context.run_alone,
             nodes=nodes,
         )
+        held = (self.context.module_parameters or {}).get((self.resolution.module, qualname))
+        if held:
+            inner = inner._replace(
+                imports=decide_path_resolution.Imports(
+                    {**inner.imports.modules, **held}, inner.imports.names
+                )
+            )
         taken = frozenset(
             parameter.arg for parameter in decide_path_resolution.parameters(function)
         )
         bound = _bound_names(nodes)
         outer = self.module_names(scope)
-        self.modules[qualname] = {**outer, **_module_names(nodes)}
+        self.modules[qualname] = _module_names(nodes, outer)
         self.named[qualname] = (
             self.raw_aliases(nodes, inner)
             | _read_aliases(nodes, self.context.names, self.modules[qualname])
@@ -1653,7 +1737,10 @@ class _ReadScan:
             case ast.Call(func=func, args=args, keywords=keywords) if (
                 decide_path_resolution.decorator_name(func) == "partial"
             ):
-                given = [*args, *(keyword.value for keyword in keywords)]
+                return any(
+                    self._gives_view(part, scope)
+                    for part in (*args, *(keyword.value for keyword in keywords))
+                )
             case ast.Lambda(body=body):
                 given = [node for node in ast.walk(body) if isinstance(node, ast.expr)]
             case _:
@@ -1877,14 +1964,16 @@ def read_contexts(  # noqa: PLR0913 - the guard's lists beside the sources
     checked: Collection[Key],
     unanswered: Collection[Key] = (),
     resolutions: Mapping[str, Resolution] | None = None,
+    module_parameters: Mapping[Key, Mapping[str, str]] | None = None,
 ) -> dict[str, ReadContext]:
     """What the reads of each module of ``guarded`` are found by, where ``sources`` holds each of
     them and each module of pivot they import, the readers are those ``listed`` gives
     (``readers``), the functions that ask the view themselves are found by the same scan, with
     the readers of ``checked``, whose reason rests on a check each caller makes, beside them
     (``ReadContext.checkers``), the readers of ``unanswered`` are read by their callers even
-    where given the view (``ReadContext.unanswered``), and ``run_alone`` gives the functions of
-    each module that no prediction calls."""
+    where given the view (``ReadContext.unanswered``), ``run_alone`` gives the functions of
+    each module that no prediction calls, and ``module_parameters`` the parameters that hold a
+    module of pivot (``ReadContext.module_parameters``)."""
     resolved = (
         decide_path_resolution.resolutions(sources, guarded) if resolutions is None else resolutions
     )
@@ -1900,6 +1989,7 @@ def read_contexts(  # noqa: PLR0913 - the guard's lists beside the sources
             foresights,
             held,
             guarded=frozenset(guarded),
+            module_parameters=module_parameters,
         )
         for module, resolution in resolved.items()
     }
@@ -1920,42 +2010,35 @@ def _keyword(call: ast.Call, name: str) -> ast.expr | None:
     return next((keyword.value for keyword in call.keywords if keyword.arg == name), None)
 
 
-def open_flags(call: ast.Call, constants: Mapping[str, ast.expr]) -> set[str]:
-    """Each name and attribute name in the flags ``call``, an ``os.open``, gives (its second
-    argument, or ``flags=``), where a name its module binds at its top (``constants``) stands for
-    the names of the expression it binds (``regular_file._READ_FLAGS``)."""
-    flags = call.args[1] if len(call.args) > 1 else _keyword(call, "flags")
+class OpenFlags(NamedTuple):
+    """What the flags of an ``os.open`` give (``open_flags``)."""
+
+    named: frozenset[str]
+    """Each ``O_`` flag they name as an attribute (``os.O_RDONLY``)."""
+    unread: frozenset[str]
+    """Each part that names no such flag, whose bits the scan cannot read: bits a caller chooses,
+    alone or beside a known flag (``os.O_RDWR | extra``), a name it cannot follow, an attribute of
+    no flag, a number other than 0."""
+
+
+def open_flags(call: ast.Call, bound: Mapping[str, ast.expr]) -> OpenFlags:
+    """What the flags ``call``, an ``os.open``, gives (its second argument, or ``flags=``) name
+    and leave unread (``_flags``)."""
+    return _flags(call.args[1] if len(call.args) > 1 else _keyword(call, "flags"), bound)
+
+
+def _flags(flags: ast.expr | None, bound: Mapping[str, ast.expr]) -> OpenFlags:
+    """What ``flags``, the flags of an ``os.open``, name and leave unread, where each name
+    ``bound`` holds stands for what it binds (a name its module binds at its top:
+    ``regular_file._READ_FLAGS``); a conditional's test chooses between flags and is none."""
     named = set[str]()
-    pending = list[ast.expr]() if flags is None else [flags]
-    expanded = set[str]()
-    while pending:
-        for node in ast.walk(pending.pop()):
-            match node:
-                case ast.Name(id=name) if name in constants:
-                    if name not in expanded:
-                        expanded.add(name)
-                        pending.append(constants[name])
-                case ast.Name(id=name) | ast.Attribute(attr=name):
-                    named.add(name)
-                case _:
-                    pass
-    return named
-
-
-def unread_flags(call: ast.Call, bound: Mapping[str, ast.expr]) -> set[str]:
-    """The parts of the flags ``call``, an ``os.open``, gives that name no ``O_`` flag, where each
-    name ``bound`` holds stands for what it binds: bits a caller chooses beside a known flag
-    (``os.O_RDWR | extra``) or alone, an attribute of no flag, or a number other than 0, whose
-    bits the scan cannot read; a conditional's test chooses between flags and is none."""
-    flags = call.args[1] if len(call.args) > 1 else _keyword(call, "flags")
-    pending = list[ast.expr]() if flags is None else [flags]
     unread = set[str]()
     expanded = set[str]()
+    pending = list[ast.expr]() if flags is None else [flags]
     while pending:
         match pending.pop():
             case ast.Attribute(attr=name):
-                if not name.startswith("O_"):
-                    unread.add(name)
+                (named if name.startswith("O_") else unread).add(name)
             case ast.Name(id=name) if name in bound:
                 if name not in expanded:
                     expanded.add(name)
@@ -1971,7 +2054,85 @@ def unread_flags(call: ast.Call, bound: Mapping[str, ast.expr]) -> set[str]:
                 pending.extend(
                     child for child in ast.iter_child_nodes(node) if isinstance(child, ast.expr)
                 )
-    return unread
+    return OpenFlags(frozenset(named), frozenset(unread))
+
+
+def _is_os_open(node: ast.AST) -> TypeIs[ast.Call]:
+    """Whether ``node`` is a call of ``os.open``, ``os`` named as written."""
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "open"
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "os"
+    )
+
+
+def caller_flags(
+    function: Function, call: ast.Call, constants: Mapping[str, ast.expr]
+) -> str | None:
+    """The parameter of ``function``, a function and no method, whose value the flags of
+    ``call``, an ``os.open`` in it, take whole from its caller (``parameters._open_no_follow``'s
+    ``flags | os.O_NOFOLLOW``): the flags, or an operand of the ``|`` they are, where they name no
+    flag that writes, and that parameter, which ``function`` never binds anew, is their only part
+    the scan cannot read. The open writes by the flags each caller gives there; None where it is
+    ``function``'s own."""
+    flags = open_flags(call, constants)
+    given = [parameter.arg for parameter in decide_path_resolution.parameters(function)]
+    if flags.named & _OPEN_WRITE_FLAGS or given[:1] in (["self"], ["cls"]):
+        return None
+    operands = list[ast.expr]()
+    pending = [call.args[1] if len(call.args) > 1 else _keyword(call, "flags")]
+    while pending:
+        match pending.pop():
+            case ast.BinOp(left=left, op=ast.BitOr(), right=right):
+                pending.extend((left, right))
+            case ast.expr() as operand:
+                operands.append(operand)
+            case None:
+                pass
+    match tuple(flags.unread):
+        case (str(name),) if (
+            name in given
+            and any(isinstance(operand, ast.Name) and operand.id == name for operand in operands)
+            and name not in _bound_names(decide_path_resolution.own_nodes(function))
+        ):
+            return name
+        case _:
+            return None
+
+
+def openers(sources: Mapping[str, ast.Module]) -> dict[Key, tuple[int | None, str]]:
+    """Each function of ``sources`` with an ``os.open`` whose flags its caller gives
+    (``caller_flags``), by key, with the position of that parameter among the positional ones
+    (None for a keyword-only one) and its name."""
+    constants = {module: decide_path_resolution.constants(tree) for module, tree in sources.items()}
+    found: dict[Key, tuple[int | None, str]] = {}
+    for key, node in decide_path_resolution.definitions(sources).items():
+        if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        positional = [parameter.arg for parameter in (*node.args.posonlyargs, *node.args.args)]
+        for call in decide_path_resolution.own_nodes(node):
+            if _is_os_open(call):
+                name = caller_flags(node, call, constants[key[0]])
+                if name is not None:
+                    found[key] = (positional.index(name) if name in positional else None, name)
+    return found
+
+
+def _argument(call: ast.Call, position: int | None, name: str) -> ast.expr | None:
+    """The value ``call`` gives the parameter named ``name`` at ``position`` among the positional
+    ones (None for a keyword-only one), where it gives one the scan can tell."""
+    if position is not None and position < len(call.args):
+        given = call.args[: position + 1]
+        return None if any(isinstance(value, ast.Starred) for value in given) else given[-1]
+    return _keyword(call, name)
+
+
+def _writes_by(flags: OpenFlags) -> bool:
+    """Whether an ``os.open`` given ``flags`` writes: they name a flag that writes, or hold bits
+    the scan cannot read."""
+    return bool(flags.named & _OPEN_WRITE_FLAGS or flags.unread)
 
 
 def _writes_path(
@@ -1994,9 +2155,7 @@ def _writes_path(
     if name != "open":
         return False
     if module == "os":
-        return bool(open_flags(call, constants) & _OPEN_WRITE_FLAGS) or bool(
-            unread_flags(call, constants)
-        )
+        return _writes_by(open_flags(call, constants))
     position = 1 if receiver is None or module == "io" else 0
     mode = call.args[position] if len(call.args) > position else _keyword(call, "mode")
     match mode:
@@ -2093,7 +2252,9 @@ def _write(
 ) -> Call | None:
     """``call``, where it is a write, else None: one of a name the function binds to a write by
     ``getattr`` (``aliases``) included, and a call that makes the run's writes (``RUN_TYPES``,
-    ``_made``), held with ``Call.disk``; where ``context`` gives no write helpers, a call of each
+    ``_made``), held with ``Call.disk``; an ``os.open`` whose flags its caller gives
+    (``caller_flags``) is none, and a call of its function writes by the flags it gives
+    (``WriteContext.openers``); where ``context`` gives no write helpers, a call of each
     function the scan can tell (``decide_path_resolution.callee``) counts as one of a write
     helper; where it gives them, a method call on a receiver whose class the scan cannot tell, of
     a name ``WriteContext.fallback`` holds, is a write, but on a file already open (``files`` the
@@ -2115,6 +2276,15 @@ def _write(
     ):
         return None
     written = ast.unparse(call.func)
+    if (
+        _is_os_open(call)
+        and isinstance(
+            function := resolution.definitions.get((resolution.module, scope.qualname)),
+            ast.FunctionDef | ast.AsyncFunctionDef,
+        )
+        and caller_flags(function, call, context.constants) is not None
+    ):
+        return None
     if (receiver is None and name in aliases) or _writes_path(
         call, name, receiver, context.constants, context.names
     ):
@@ -2123,6 +2293,11 @@ def _write(
     if made is not None and made[1] in decide_path_resolution.RUN_TYPES:
         return decide_path_resolution.Call(call.lineno, written, disk=True)
     found = decide_path_resolution.callee(receiver, name, scope, resolution)
+    opener = None if found is None else context.openers.get(found.key)
+    if opener is not None:
+        given = _argument(call, *opener)
+        if given is None or _writes_by(_flags(given, context.constants)):
+            return decide_path_resolution.Call(call.lineno, written)
     if found is not None and (context.helpers is None or found.key in context.helpers):
         return decide_path_resolution.Call(call.lineno, written, found.key)
     if (
@@ -2228,11 +2403,13 @@ def write_contexts(
 ) -> dict[str, WriteContext]:
     """What the writes of each module of ``guarded`` are found by, where ``sources`` holds each
     of them and each module of pivot they import, where the write helpers are
-    (``write_helpers``, stopped at ``stops``), and ``fallback`` names the methods a call on a
-    receiver of no class the scan can tell is a write of."""
+    (``write_helpers``, stopped at ``stops``) and the functions whose ``os.open`` takes its
+    caller's flags (``openers``), and ``fallback`` names the methods a call on a receiver of no
+    class the scan can tell is a write of."""
     resolved = (
         decide_path_resolution.resolutions(sources, guarded) if resolutions is None else resolutions
     )
+    opening = openers(sources)
     contexts = {
         module: WriteContext(
             resolution,
@@ -2240,6 +2417,7 @@ def write_contexts(
             decide_path_resolution.constants(sources[module]),
             os_names(_top_statements(sources[module])),
             names,
+            opening,
             fallback,
         )
         for module, resolution in resolved.items()

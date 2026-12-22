@@ -31,6 +31,7 @@ from pivot import (
     fingerprint,
     import_origin,
     loaded_source,
+    origin_processes,
     path_walk,
     restored_archive,
     restored_load,
@@ -2133,7 +2134,7 @@ def test_the_confirming_interpreter_reports_the_platform_limit_its_imports_meet(
     read_fd, write_fd = os.pipe()
     try:
         import_origin.report_worker_origins(
-            write_fd, restored_load, restored_records, path_walk, restored_archive
+            write_fd, restored_load, restored_records, path_walk, restored_archive, origin_processes
         )
     finally:
         for name in ("vr_px", "vr_px._native", "vr_px.sub"):
@@ -2188,7 +2189,7 @@ def test_the_confirming_interpreter_reports_a_disk_read_by_its_hash_the_parent_r
     read_fd, write_fd = os.pipe()
     try:
         import_origin.report_worker_origins(
-            write_fd, restored_load, restored_records, path_walk, restored_archive
+            write_fd, restored_load, restored_records, path_walk, restored_archive, origin_processes
         )
     finally:
         for name in ("vr_hashed", "vr_hashed.sub"):
@@ -2243,7 +2244,7 @@ def test_the_confirming_interpreter_reads_an_archive_once_for_every_module_it_lo
     read_fd, write_fd = os.pipe()
     try:
         import_origin.report_worker_origins(
-            write_fd, restored_load, restored_records, path_walk, restored_archive
+            write_fd, restored_load, restored_records, path_walk, restored_archive, origin_processes
         )
     finally:
         sys.modules.pop("vr_zp", None)
@@ -2860,16 +2861,20 @@ def _helper_archive_writes(
 
 
 def _helper_path_answer(
-    overlay: restored_load.Overlay, entry: str
+    overlay: restored_load.Overlay | None, entry: str
 ) -> tuple[str | None, object] | None:
-    """The origin of the spec `overlay`'s lookup of `vr_held` in the search path `[entry]` gives,
-    and the `VALUE` of the module its loader runs with `overlay` installed; None for no spec."""
-    found = overlay.path_spec("vr_held", [entry])
+    """The origin of the spec the lookup of `vr_held` in the search path `[entry]` gives, through
+    `overlay` or, for None, the import system's own (`PathFinder`), and the `VALUE` of the module
+    its loader runs, with `overlay` installed; None for no spec."""
+    if overlay is None:
+        found = importlib.machinery.PathFinder.find_spec("vr_held", [entry])
+    else:
+        found = overlay.path_spec("vr_held", [entry])
     if found is None:
         return None
     assert found.loader is not None
     module = importlib.util.module_from_spec(found)
-    with _helper_installed(overlay):
+    with contextlib.nullcontext() if overlay is None else _helper_installed(overlay):
         found.loader.exec_module(module)
     return found.origin, vars(module)["VALUE"]
 
@@ -2897,10 +2902,12 @@ def test_a_held_archive_finder_no_hook_makes_reads_the_archive_the_writes_leave(
     """Startup holds zipimport's finder of `lib.zip`, or of its directory `sub`, for the search
     path entry `entry`, a directory holding another `vr_held.py`, and no path hook makes that
     finder for `entry`. A stage restores `lib.zip`, removes it or makes it a directory: the run's
-    import asks the held finder, which reads `lib.zip` again once the run drops its directory,
-    and finds nothing where no archive stands there. The run's lookup and a prediction's,
-    through the parent's view or a child's records, answer as it does. For the entry `lib.zip`
-    itself, whose finder zipimport's hook makes, both answer as a new worker's hooks do."""
+    import asks the held finder, which reads `lib.zip` again once the run drops its caches
+    (`importlib.invalidate_caches`), and finds nothing where no archive stands there. The run's
+    lookup, which notes each fact it reads as a confirming interpreter's does, and a
+    prediction's, through the parent's view or a child's records, answer as the import system's
+    own lookup then does. For the entry `lib.zip` itself, whose finder zipimport's hook makes,
+    each answers as a new worker's hooks do."""
     root = tmp_path.resolve()
     archive = root / "lib.zip"
     archive.write_bytes(_helper_held_module_archive("before"))
@@ -2924,11 +2931,21 @@ def test_a_held_archive_finder_no_hook_makes_reads_the_archive_the_writes_leave(
     run_write()
     monkeypatch.setattr(sys, "path_importer_cache", dict(started))
     importlib.invalidate_caches()
-    reads = view_finder.overlay(None) if through == "parent" else _helper_overlay({})
+    facts = list[tuple[str, str, object]]()
+
+    def observe(op: str, path: str, answer: object) -> None:
+        facts.append((op, path, answer))
+
+    if through == "parent":
+        reads = view_finder.overlay(None, observe)
+    else:
+        reads = _helper_overlay({}, observe)
     ran = _helper_path_answer(reads, entry)
+    imported = _helper_path_answer(None, entry)
 
     answer = None if expected is None else (str(archive / inside / "vr_held.py"), expected)
-    assert {"predicted": predicted, "ran": ran} == {"predicted": answer, "ran": answer}
+    assert imported == answer
+    assert {"predicted": predicted, "ran": ran} == {"predicted": imported, "ran": imported}
 
 
 class _TextEntryFinder:

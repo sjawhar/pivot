@@ -4,7 +4,7 @@ import sys
 import threading
 import types
 import typing
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -228,19 +228,39 @@ def test_no_project_is_kept_for_the_working_directory_it_was_looked_for_from_unt
     assert looked == [str(first), str(second), str(second)]
 
 
-@typing.final
-class _SecondThreadBinding:
-    """`root` bound (`project.bound_root`) by a second thread from `start` until `leave`, with
-    `project._root_lock` replaced by a lock that reports a thread finding it held: `start`
-    returns once that thread has bound `root` or waits for a lookup to release the lock."""
+@contextlib.contextmanager
+def _helper_setting(root: Path) -> Iterator[None]:
+    """`project.set_root(root)`, as the block a second thread enters (`_SecondThread`)."""
+    project.set_root(root)
+    yield
 
-    def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+
+@contextlib.contextmanager
+def _helper_forgetting(_root: Path) -> Iterator[None]:
+    """`project.forget_root()`, as the block a second thread enters (`_SecondThread`)."""
+    project.forget_root()
+    yield
+
+
+@typing.final
+class _SecondThread:
+    """A second thread inside the block `store(root)` from `start` until `leave`, with
+    `project._root_lock` replaced by a lock that reports a thread finding it held: `start`
+    returns once that thread is inside the block or waits for a lookup to release the lock."""
+
+    def __init__(
+        self,
+        store: Callable[[Path], contextlib.AbstractContextManager[None]],
+        root: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._store = store
         self._root = root
         self._lock = threading.Lock()
         self._settled = threading.Event()
         self._inside = threading.Event()
         self._leave = threading.Event()
-        self._thread = threading.Thread(target=self._binding)
+        self._thread = threading.Thread(target=self._storing)
         monkeypatch.setattr(project, "_root_lock", self)
 
     def __enter__(self) -> None:
@@ -251,8 +271,8 @@ class _SecondThreadBinding:
     def __exit__(self, *_exc: object) -> None:
         self._lock.release()
 
-    def _binding(self) -> None:
-        with project.bound_root(self._root):
+    def _storing(self) -> None:
+        with self._store(self._root):
             self._inside.set()
             self._settled.set()
             self._leave.wait(timeout=60)
@@ -261,7 +281,7 @@ class _SecondThreadBinding:
         self._thread.start()
         self._settled.wait(timeout=60)
 
-    def bound(self) -> bool:
+    def inside(self) -> bool:
         """Whether the second thread is inside its block."""
         return self._inside.wait(timeout=60)
 
@@ -313,48 +333,100 @@ def _helper_paused_once(
 
 
 @pytest.mark.parametrize(
-    ("with_project", "paused_in", "variable", "found_name"),
+    ("with_project", "paused_in", "variable", "store", "found_name", "held_name"),
     [
-        pytest.param(False, project.find_project_root, None, None, id="no-project-walking-up"),
-        pytest.param(True, project.find_project_root, None, "bound", id="a-project-walking-up"),
-        pytest.param(False, project._NoProject.__new__, None, None, id="no-project-before-keeping"),
         pytest.param(
-            True, project.get_project_root, "current", "work", id="a-project-after-reading"
+            False,
+            project.find_project_root,
+            None,
+            project.bound_root,
+            None,
+            "stored",
+            id="no-project-walking-up-bound",
+        ),
+        pytest.param(
+            True,
+            project.find_project_root,
+            None,
+            project.bound_root,
+            "stored",
+            "stored",
+            id="a-project-walking-up-bound",
+        ),
+        pytest.param(
+            False,
+            project._keep_root,
+            "current",
+            project.bound_root,
+            None,
+            "stored",
+            id="no-project-keeping-bound",
+        ),
+        pytest.param(
+            True,
+            project._keep_root,
+            "current",
+            project.bound_root,
+            "work",
+            "stored",
+            id="a-project-keeping-bound",
+        ),
+        pytest.param(
+            True,
+            project._keep_root,
+            "current",
+            _helper_setting,
+            "work",
+            "stored",
+            id="a-project-keeping-set",
+        ),
+        pytest.param(
+            True,
+            project._keep_root,
+            "current",
+            _helper_forgetting,
+            "work",
+            "elsewhere",
+            id="a-project-keeping-forgotten",
         ),
     ],
 )
-def test_a_root_a_second_thread_binds_during_a_lookup_stays_bound(
+def test_a_store_of_the_root_a_second_thread_makes_during_a_lookup_is_not_lost(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     with_project: bool,
     paused_in: types.FunctionType,
     variable: str | None,
+    store: Callable[[Path], contextlib.AbstractContextManager[None]],
     found_name: str | None,
+    held_name: str,
 ) -> None:
-    """A second thread binds a root (`bound_root`) while a lookup on another thread is paused: as
-    it walks up from the working directory, to no project (`project_root_if_any`) or to one
-    (`get_project_root`); as it makes the record of no project it is about to keep; or once it has
-    read the root kept, before it keeps the project it found. The bound root stays bound in the
-    second thread's block. The lookup gives it where the lookup read the root after the bind, and
-    otherwise gives what it found, the bind waiting for it to keep that."""
+    """A second thread stores the root (binds `stored`, sets it, or forgets the root) while a
+    lookup on another thread is paused: as it walks up from the working directory, to no project
+    (`project_root_if_any`) or to one (`get_project_root`), or once it has read the root before
+    keeping what it found. The lookup gives the stored root where it read the root after the
+    store, else what it found, the store waiting for it to keep that. Then, from another working
+    directory `elsewhere` that holds a project, the root is the stored one, or `elsewhere` after a
+    forget."""
     work = tmp_path.resolve() / "work"
     (work / ".pivot" if with_project else work).mkdir(parents=True)
-    bound = tmp_path.resolve() / "bound"
-    (bound / ".pivot").mkdir(parents=True)
+    for name in ("stored", "elsewhere"):
+        (tmp_path.resolve() / name / ".pivot").mkdir(parents=True)
     assert not any((parent / ".pivot").exists() for parent in work.parents)
     monkeypatch.chdir(work)
     project.forget_root()
     lookup = project.get_project_root if with_project else project.project_root_if_any
-    binding = _SecondThreadBinding(bound, monkeypatch)
+    second = _SecondThread(store, tmp_path.resolve() / "stored", monkeypatch)
     try:
-        found = _helper_paused_once(lookup, paused_in.__code__, variable, binding.start)
-        assert binding.bound()
+        found = _helper_paused_once(lookup, paused_in.__code__, variable, second.start)
+        assert second.inside()
+        monkeypatch.chdir(tmp_path / "elsewhere")
         held = project.project_root_if_any()
     finally:
-        binding.leave()
+        second.leave()
 
     expected = None if found_name is None else tmp_path.resolve() / found_name
-    assert [found, held] == [[expected], bound]
+    assert [found, held] == [[expected], tmp_path.resolve() / held_name]
 
 
 # --- Tests for resolve_path() ---

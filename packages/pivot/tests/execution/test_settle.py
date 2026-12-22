@@ -1481,3 +1481,69 @@ def test_a_step_makes_a_missing_state_directory_where_an_earlier_restore_set_a_w
     assert foreseen.workspace.bits() == {sub}
     assert output.read_text() == "recorded bytes"
     assert (state_dir / "locks").is_dir()
+
+
+@final
+class _HelperCountedRows(settle.RowReads):
+    """A settle's row reads whose remote answers ``answer`` to every read, counting the reads."""
+
+    def __init__(self, unreachable: threading.Event, answer: run_cache.RowMiss) -> None:
+        super().__init__(run_cache.RemoteRef("origin", _UNREACHABLE_URL), unreachable)
+        self.answer: run_cache.RowMiss = answer
+        self.fetched: list[str] = []
+
+    @override
+    def _fetch(
+        self, stage: skip.DecisionStage, run_key: str
+    ) -> tuple[run_cache.RowHit | run_cache.RowMiss, list[str]]:
+        self.fetched.append(stage.name)
+        return self.answer, []
+
+    @override
+    def miss_line(self, stage_name: str, decision: skip.Decision) -> str | None:
+        return None
+
+    @property
+    @override
+    def found_unreachable(self) -> bool:
+        return False
+
+
+def _helper_decision_stage(name: str) -> skip.DecisionStage:
+    return skip.DecisionStage(
+        name=name,
+        fingerprint={},
+        params_instance=None,
+        overrides=None,
+        deps={},
+        outs=[],
+        incremental=False,
+        unsafe_fingerprint=False,
+        instance_of=None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("kind", "later_reads"),
+    [
+        pytest.param("unreachable", [], id="unreachable-ends-every-settles-reads"),
+        pytest.param("no_row", ["p/later"], id="control-a-miss-ends-no-other-read"),
+    ],
+)
+def test_a_settle_already_running_reads_no_row_once_another_finds_the_remote_unreachable(
+    kind: run_cache.MissKind, later_reads: list[str]
+) -> None:
+    """Two settles of one run share its unreachable flag, each with its own row reads, both made
+    before either reads: once one's read finds the remote unreachable, the other, already
+    running, reads no row of its own stage and finds none; a miss of another kind stops no
+    read."""
+    unreachable = threading.Event()
+    miss = run_cache.RowMiss(kind, "the remote's answer")
+    first = _HelperCountedRows(unreachable, miss)
+    later = _HelperCountedRows(unreachable, miss)
+
+    assert first.row(_helper_decision_stage("p/first"), "a" * 64) == (miss, [])
+    found = later.row(_helper_decision_stage("p/later"), "b" * 64)
+
+    assert later.fetched == later_reads
+    assert found == ((miss, []) if later_reads else (None, []))

@@ -387,44 +387,93 @@ with warnings.catch_warnings():
 """
 
 
-def _helper_code_asking_for_files(importer: object, fullname: str) -> object:
+def _helper_path_asking_for_files(importer: object, fullname: str) -> object:
     """A zipimport whose module lookup asks its loader for a table other than `_get_files`."""
     return operator.attrgetter("_files")(importer)[fullname]
 
 
-def _helper_code_refused_elsewhere(importer: object, fullname: str) -> object:
-    """A zipimport that refuses a module without looking it up in its loader's file table."""
-    del importer
-    raise zipimport.ZipImportError(f"can't find module {fullname!r}", name=fullname)
+_OWN_LOAD_MODULE = cast(
+    "Callable[[object, str], object]", vars(zipimport.zipimporter)["load_module"]
+)
+_OWN_MODULE_CODE = cast("Callable[[object, str], object]", vars(zipimport)["_get_module_code"])
+
+
+def _helper_kept_load_module(importer: object, fullname: str) -> object:
+    """A program's own `zipimporter.load_module`, which hands each load to zipimport's."""
+    return _OWN_LOAD_MODULE(importer, fullname)
+
+
+def _helper_kept_module_code(importer: object, fullname: str) -> object:
+    """A program's own `zipimport._get_module_code`, which hands each lookup to zipimport's."""
+    return _OWN_MODULE_CODE(importer, fullname)
+
+
+def _helper_module_code_found_elsewhere(importer: object, fullname: str) -> object:
+    """A program's own `zipimport._get_module_code`, which finds the code outside the archive."""
+    del importer, fullname
+    return compile("VALUE = 'elsewhere'\n", "<elsewhere>", "exec"), False, "<elsewhere>"
 
 
 @pytest.mark.parametrize(
-    "lookup",
+    ("target", "replacement", "why"),
     [
-        pytest.param(None, id="zipimport-as-it-stands"),
-        pytest.param(_helper_code_asking_for_files, id="asks-for-another-table"),
-        pytest.param(_helper_code_refused_elsewhere, id="refuses-without-the-table"),
+        pytest.param(None, None, None, id="zipimport-as-it-stands"),
+        pytest.param(
+            "_get_module_path",
+            _helper_path_asking_for_files,
+            "asks its loader for '_files'",
+            id="asks-for-another-table",
+        ),
+        pytest.param(
+            "_zip_searchorder",
+            (),
+            "ends without looking the module up in its table",
+            id="refuses-without-the-table",
+        ),
+        pytest.param(
+            "zipimporter.load_module",
+            _helper_kept_load_module,
+            "the program's own zipimporter.load_module",
+            id="a-programs-load-module",
+        ),
+        pytest.param(
+            "_get_module_code",
+            _helper_kept_module_code,
+            "the program's own _get_module_code",
+            id="a-programs-module-lookup",
+        ),
+        pytest.param(
+            "_get_module_code",
+            _helper_module_code_found_elsewhere,
+            "the program's own _get_module_code",
+            id="a-programs-module-lookup-finding-code-elsewhere",
+        ),
     ],
 )
 def test_load_module_is_refused_through_a_note_where_zipimport_differs_from_its_model(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
-    lookup: "Callable[[object, str], object] | None",
+    target: str | None,
+    replacement: object,
+    why: str | None,
 ) -> None:
     """`ra_shape`'s import loads `ra_shape_loaded` through the deprecated `load_module` of the
     loader of the archive the run's writes restore, which has zipimport's own `load_module` give
     its warning. With zipimport as it stands, the module loads from the restored bytes. Where
     zipimport's module lookup differs from the one that loader models (it asks the loader for
-    something else, or ends without the loader's file table), the load is noted unmodelled,
-    naming the module, and refused before the module's code runs."""
+    something else, or ends without the loader's file table), or the program replaced
+    zipimport's `load_module` or module lookup, whose code the run's zipimport then runs, the load
+    is noted unmodelled, naming the module and why, and refused before any code of it runs."""
     data = _helper_archive(
         {
             "ra_shape/__init__.py": (_SHAPED_INIT, zipfile.ZIP_STORED),
             "ra_shape_loaded.py": (b"VALUE = 'loaded'\n", zipfile.ZIP_STORED),
         }
     )
-    if lookup is not None:
-        monkeypatch.setattr(zipimport, "_get_module_code", lookup)
+    if target == "zipimporter.load_module":
+        monkeypatch.setattr(zipimport.zipimporter, "load_module", replacement)
+    elif target is not None:
+        monkeypatch.setattr(zipimport, target, replacement)
     notes = list[str]()
     monkeypatch.delitem(sys.modules, "ra_shape_loaded", raising=False)
     try:
@@ -438,9 +487,50 @@ def test_load_module_is_refused_through_a_note_where_zipimport_differs_from_its_
     finally:
         sys.modules.pop("ra_shape_loaded", None)
 
-    expected = ("loaded", True, 0) if lookup is None else ("refused", False, 1)
+    expected = ("loaded", True, 0) if why is None else ("refused", False, 1)
     assert (outcome, ran, len(notes)) == expected
-    assert all(why.startswith("module 'ra_shape_loaded' loads through zipimport") for why in notes)
+    for note in notes:
+        assert note.startswith("module 'ra_shape_loaded' loads through zipimport"), note
+        assert why is not None and why in note, note
+
+
+# A package that loads a module a program seeded in sys.modules through its loader's deprecated
+# `load_module`, with that call's warning silenced.
+_SEEDED_INIT = b"""\
+import warnings
+
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore", DeprecationWarning)
+    LOADED = __spec__.loader.load_module("ra_seeded_loaded").VALUE
+"""
+
+
+def _helper_refused_attribute(name: str) -> object:
+    raise LookupError(f"seeded {name}")
+
+
+@pytest.mark.parametrize("form", ["disk", "restored"])
+def test_load_module_asks_a_seeded_module_for_its_builtins_as_zipimport_does(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, form: str
+) -> None:
+    """`ra_seed`'s import loads `ra_seeded_loaded` through its loader's deprecated `load_module`,
+    where the program seeded `sys.modules` with a module of that name whose `__getattr__` raises.
+    zipimport's own loader, which the run uses where the disk holds the archive, asks that module
+    whether it holds `__builtins__` (`hasattr`), so its `__getattr__` runs and the load raises,
+    and so does a prediction's loader of the bytes the run's writes restore."""
+    data = _helper_archive(
+        {
+            "ra_seed/__init__.py": (_SEEDED_INIT, zipfile.ZIP_STORED),
+            "ra_seeded_loaded.py": (b"VALUE = 'loaded'\n", zipfile.ZIP_STORED),
+        }
+    )
+    seeded = types.ModuleType("ra_seeded_loaded")
+    vars(seeded)["__getattr__"] = _helper_refused_attribute
+    monkeypatch.setitem(sys.modules, "ra_seeded_loaded", seeded)
+
+    with pytest.raises(LookupError, match="seeded __builtins__"):
+        _helper_import(tmp_path, data, "ra_seed", form, monkeypatch)
+    assert "ra_seeded_loaded" not in sys.modules
 
 
 @pytest.mark.parametrize("form", ["disk", "restored"])

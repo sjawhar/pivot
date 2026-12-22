@@ -459,7 +459,8 @@ def import_with(name: str, loader: importlib.abc.Loader, path: str) -> types.Mod
 def started_now(monkeypatch: Any) -> None:
     """Place process start ahead of files written before this call."""
     started = time.time_ns() + loaded_source._CHANGE_TIME_SLACK_NS
-    monkeypatch.setattr(loaded_source, "_process_start_ns", lambda: started)
+    start = loaded_source._Start(started, started)
+    monkeypatch.setattr(loaded_source, "_process_start_ns", lambda: start)
 
 
 class ProxyLoader(importlib.abc.Loader):

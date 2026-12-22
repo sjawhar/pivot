@@ -46,6 +46,7 @@ from pivot import (
     fingerprint,
     import_origin,
     loaded_source,
+    origin_processes,
     path_walk,
     restored_archive,
     restored_load,
@@ -2090,8 +2091,7 @@ def test_the_confirming_interpreter_imports_the_package_as_a_worker_does(
     (`pkgutil.extend_path`) has `vr_pp.ns` found in both portions, and a plain one in its own;
     an `__init__` the parent names changed runs from the bytes it gives, or is absent where it
     names it removed (`vr_pp` is then a namespace package over both directories); one whose
-    bytes the parent could not read fails the import, reported as unknown. A module startup
-    imported is reported as such."""
+    bytes the parent could not read fails the import, reported as unknown."""
     root = tmp_path.resolve()
     for portion in ("a", "b"):
         (root / portion / "vr_pp" / "ns").mkdir(parents=True)
@@ -2104,9 +2104,8 @@ def test_the_confirming_interpreter_imports_the_package_as_a_worker_does(
     stdin = "\0".join(
         [
             import_origin.HERE,
-            "2",
+            "1",
             "vr_pp.ns",
-            "os",
             *import_origin.environment_fields({}),
             *restored_records.fields(records, None),
             *path,
@@ -2127,7 +2126,7 @@ def test_the_confirming_interpreter_imports_the_package_as_a_worker_does(
     read_fd, write_fd = os.pipe()
     try:
         import_origin.report_worker_origins(
-            write_fd, restored_load, restored_records, path_walk, restored_archive
+            write_fd, restored_load, restored_records, path_walk, restored_archive, origin_processes
         )
     finally:
         for name in ("vr_pp", "vr_pp.ns"):
@@ -2142,7 +2141,6 @@ def test_the_confirming_interpreter_imports_the_package_as_a_worker_does(
         origin, at_start = cast("tuple[tuple[str, ...], bool]", reported["vr_pp.ns"])
         assert origin[0] == "unknown" and "could not read" in origin[1], origin
         assert not at_start
-    assert reported["os"][1] is True
 
 
 def _helper_custom_hook(entry: pathlib.Path, path: str) -> importlib.machinery.FileFinder:

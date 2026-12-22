@@ -355,12 +355,14 @@ class Projected(NamedTuple):
                 mtime = checkout.mtime
         else:
             size = 0
+        # Only the device number is wanted, so a directory the disk cannot stat (missing, a link
+        # loop, unsearchable) gives way to the one above it
         parent = path.parent
         while True:
             try:
                 device = disk.DISK.stat(parent).st_dev
                 break
-            except (FileNotFoundError, NotADirectoryError):
+            except OSError:
                 parent = parent.parent
         found_stat = os.stat_result(
             (self.mode, 0, device, 1, os.geteuid(), os.getegid(), size, 0, 0, 0)

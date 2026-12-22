@@ -112,8 +112,9 @@ class Loader(_zipimport.zipimporter):
     A zipimporter, so code that tests a module's loader for one reads its file table and data
     (`_get_files`, `get_data`) from those bytes, and asks it for any module of the archive as it
     would ask zipimport's (`find_spec`, `get_code`, the deprecated `load_module`). `prefix`
-    follows zipimport's convention. The overlay supplies an absolute `archive` path, including
-    when the search entry that led to it was relative."""
+    follows zipimport's convention. `archive` names the archive as the finder whose lookup this
+    loader stands for names it: absolute for the one a path hook makes, a relative search entry
+    taken against the working directory, and as held for a held finder's."""
 
     name: str
     origin: str
@@ -206,20 +207,37 @@ class Loader(_zipimport.zipimporter):
     def load_module(self, fullname: str) -> "types.ModuleType":
         """zipimport's deprecated `load_module` (`zipimporter.load_module`), the code it runs
         selected from these bytes. zipimport's own `load_module` gives its warning, asked of an
-        archive with no member (`_NoMembers`). Where zipimport asks that archive for anything
-        but its file table, or ends otherwise than by not finding the module there, its shape
-        differs from the one modelled here: the load is noted unmodelled (`noted`), so the stage is
-        refused even where user code catches the `ZipImportError` raised before the module's code
-        runs."""
-        stand_in = _NoMembers(self.archive, self.prefix)
-        try:
-            _zipimport.zipimporter.load_module(stand_in, fullname)
-        except _zipimport.ZipImportError:
-            differs = None if stand_in.asked else "ends without looking the module up in its table"
-        except _UnmodelledAskError as asked:
-            differs = f"asks its loader for {asked.args[0]!r}"
+        archive with no member (`_NoMembers`). Where the program replaced zipimport's
+        `load_module` or its module lookup (`_get_module_code`), whose code the run's zipimport
+        then runs, or where zipimport asks that archive for anything but its file table, raises
+        `ZipImportError` without looking the module up in it, or returns, its load differs from
+        the one modelled here: the load is noted unmodelled (`noted`), which in the admission
+        probe's interpreter refuses the stage even where user code catches the `ZipImportError`
+        raised before any code of it runs."""
+        replaced = next(
+            (
+                name
+                for name, held in (
+                    ("zipimporter.load_module", _zipimport.zipimporter.load_module),
+                    ("_get_module_code", vars(_zipimport)["_get_module_code"]),
+                )
+                if getattr(held, "__globals__", None) is not vars(_zipimport)
+            ),
+            None,
+        )
+        if replaced is not None:
+            differs = f"runs the program's own {replaced}"
         else:
-            differs = "loads the module without finding it in its loader's file table"
+            stand_in = _NoMembers(self.archive, self.prefix)
+            try:
+                _zipimport.zipimporter.load_module(stand_in, fullname)
+            except _zipimport.ZipImportError:
+                looked = stand_in.asked
+                differs = None if looked else "ends without looking the module up in its table"
+            except _UnmodelledAskError as unmodelled:
+                differs = f"asks its loader for {unmodelled.args[0]!r}"
+            else:
+                differs = "loads the module without finding it in its loader's file table"
         if differs is not None:
             why = (
                 f"module '{fullname}' loads through zipimport's deprecated load_module, and this "
@@ -238,7 +256,8 @@ class Loader(_zipimport.zipimporter):
         try:
             if package:
                 module.__path__ = [_external._path_join(self.archive, self._module(fullname))]
-            vars(module).setdefault("__builtins__", vars(_zipimport)["__builtins__"])
+            if not hasattr(module, "__builtins__"):
+                module.__builtins__ = vars(_zipimport)["__builtins__"]  # pyright: ignore[reportAttributeAccessIssue] - zipimport sets it as an attribute, so a module's own setattr runs
             _external._fix_up_module(vars(module), fullname, origin)
             exec(code, vars(module))
         except BaseException:

@@ -640,7 +640,10 @@ interpreter, as it starts a worker (about a tenth of a second, once per run), to
 confirm what a worker would import. That interpreter runs your `sitecustomize`
 and `.pth` files once more, as every worker does, and imports no project module.
 A module that `site`, a `sitecustomize` or a `.pth` file imports in every
-interpreter is what the worker imports too, so it is no error. Cases not
+interpreter is what the worker imports too, so it is no error, unless an earlier
+stage's output changes which file that startup import finds: then the module
+Pivot holds can differ from the one a worker holds, and the stage is refused
+(see [the skip decision](caching.md#the-skip-decision)). Cases not
 checked: a module the program loads by file location while Pivot is loading the
 pipeline (from another thread); a finder the program inserted into
 `sys.meta_path` after it started, which Pivot assumes the worker has too; a

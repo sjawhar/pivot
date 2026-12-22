@@ -23,8 +23,8 @@ class _NoProject(typing.NamedTuple):
 # installed distributions); None before any lookup. One state, so resetting the root resets both.
 _project_root_cache: pathlib.Path | _NoProject | None = None
 
-# Held to bind a root (`bound_root`) and to keep what a lookup found (`get_project_root`,
-# `project_root_if_any`), which must not replace a root another thread bound while it walked up.
+# Held for every store of the root: a lookup keeps what it found (`_keep_root`) only where no
+# other store, by another thread while it walked up, came first.
 _root_lock = threading.Lock()
 
 
@@ -52,32 +52,53 @@ def find_project_root() -> pathlib.Path:
 
 
 def get_project_root() -> pathlib.Path:
-    """Get project root (cached after first call). A root another thread bound (`bound_root`)
-    while this lookup walked up stays bound, and is the one given."""
-    global _project_root_cache
+    """Get project root (cached after first call). A root another thread stored (`bound_root`,
+    `set_root`) while this lookup walked up stays stored, and is the one given."""
     found = _project_root_cache
     if isinstance(found, pathlib.Path):
         return found
     root = find_project_root()
+    kept = _keep_root(found, root)
+    return kept if isinstance(kept, pathlib.Path) else root
+
+
+def _keep_root(
+    found: pathlib.Path | _NoProject | None, value: pathlib.Path | _NoProject
+) -> pathlib.Path | _NoProject | None:
+    """Store `value` as the root where the root is still `found`, read before a walk up; the root
+    after, which another thread may have stored meanwhile."""
+    global _project_root_cache
     with _root_lock:
         current = _project_root_cache
         if current is found:
-            _project_root_cache = root
-            return root
-    return current if isinstance(current, pathlib.Path) else root
+            _project_root_cache = current = value
+        return current
+
+
+def _swap_root(value: pathlib.Path | _NoProject | None) -> pathlib.Path | _NoProject | None:
+    """Store `value` as the root, whatever it was; the root before."""
+    global _project_root_cache
+    with _root_lock:
+        previous = _project_root_cache
+        _project_root_cache = value
+        return previous
+
+
+def set_root(root: pathlib.Path) -> None:
+    """Answer ``get_project_root()`` with ``root`` from now on, whatever this process read before:
+    a reused worker process takes each stage's root this way."""
+    _swap_root(root)
 
 
 def forget_root() -> None:
     """Forget the project root this process found, or the working directory it found none above,
     so the next lookup walks up from the working directory again."""
-    global _project_root_cache
-    _project_root_cache = None
+    _swap_root(None)
 
 
 def project_root_if_any() -> pathlib.Path | None:
     """``get_project_root()``, or None where no project lies above the working directory, which
     is looked for again only from another working directory."""
-    global _project_root_cache
     found = _project_root_cache
     if isinstance(found, pathlib.Path):
         return found
@@ -93,9 +114,7 @@ def project_root_if_any() -> pathlib.Path | None:
         return get_project_root()
     except exceptions.ProjectNotInitializedError:
         if cwd is not None:
-            with _root_lock:
-                if _project_root_cache is found:
-                    _project_root_cache = _NoProject(cwd)
+            _keep_root(found, _NoProject(cwd))
         return None
 
 
@@ -106,18 +125,14 @@ def bound_root(root: pathlib.Path) -> Iterator[None]:
     Raises ``ProjectNotInitializedError`` when ``root`` holds no ``.pivot`` directory."""
     from pivot import exceptions
 
-    global _project_root_cache
     resolved = root.resolve()
     if not (resolved / ".pivot").is_dir():
         raise exceptions.ProjectNotInitializedError(f"No .pivot directory in '{resolved}'")
-    with _root_lock:
-        previous = _project_root_cache
-        _project_root_cache = resolved
+    previous = _swap_root(resolved)
     try:
         yield
     finally:
-        with _root_lock:
-            _project_root_cache = previous
+        _swap_root(previous)
 
 
 def resolve_path(path: str | pathlib.Path) -> pathlib.Path:

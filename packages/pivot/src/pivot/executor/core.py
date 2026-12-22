@@ -4013,13 +4013,13 @@ def _run_inner(
 
 @functools.cache
 def _ensure_deterministic_environment() -> None:
-    """Set environment variables for deterministic worker execution
-    (`view_finder.worker_environment`, whose rule the children that model a worker share).
+    """Set environment variables for deterministic worker execution: the hash seed the children
+    that model a worker share (`view_finder.WORKER_HASH_SEED`).
 
     Must be called before ANY loky executor creation, as workers inherit
     parent environment at spawn time. Using setdefault respects user overrides.
     """
-    os.environ.setdefault("PYTHONHASHSEED", view_finder.worker_environment({})["PYTHONHASHSEED"])
+    os.environ.setdefault("PYTHONHASHSEED", view_finder.WORKER_HASH_SEED)
 
 
 def create_executor(

@@ -56,7 +56,6 @@ from pivot import (  # noqa: E402
     loaded_source,
     project,
     read_warnings,
-    source_types,
     stage_code,
 )
 from pivot.compose import Pipeline  # noqa: E402
@@ -318,15 +317,11 @@ def declare_rewritten_source(module: types.ModuleType, config: pytest.Config) ->
         return
     source = _assertion_source(filename)
     if isinstance(source, str):
-        # A provisional claim, unlike a fallback, outlives the end of an import session
-        # (`loaded_source.prune`), and nothing declares the module again within the test.
-        loaded_source._claim(
-            source_types.Loaded(
-                filename, os.path.realpath(filename), namespace["__name__"], None, None, source
-            ),
-            module,
-            kind=loaded_source._ClaimKind.PROVISIONAL,
-        )
+        # The record of pytest's one run of the module, with why its source is unreadable, kept
+        # when an import session ends (`loaded_source.prune`); a second record would count a
+        # second run.
+        if loaded_source.file_record(filename) is None:
+            loaded_source.record_loaded_module(module, None, source)
     else:
         loaded_source._record_initial_source(
             module, filename, source, _assertion_code(filename, config)

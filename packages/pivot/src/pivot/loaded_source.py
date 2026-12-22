@@ -82,6 +82,7 @@ from pivot import (
     fingerprint,
     gc_guard,
     import_origin,
+    origin_processes,
     restored_load,
     restored_records,
     skip,
@@ -364,8 +365,8 @@ _CODE_KINDS = frozenset(
 _CHANGE_TIME_SLACK_NS = 2_000_000_000
 
 # On Linux, the wall clock less the boot clock when this module was imported: the wall-clock time
-# of boot as the wall clock read then. `_process_start_ns` takes the smaller of it and the value
-# now, so a forward step of the wall clock after the import cannot move the start later.
+# of boot as the wall clock read then, which gives the latest bound of the start
+# (`_process_start_ns`); the smaller of it and the value now gives the earliest.
 _WALL_AT_BOOT_ON_IMPORT_NS = (
     time.time_ns() - time.clock_gettime_ns(time.CLOCK_BOOTTIME) if sys.platform == "linux" else 0
 )
@@ -1455,22 +1456,23 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
 
     The check is a cheap prediction (`worker_origin`), then, only for a module the prediction
     places elsewhere, a confirmation in a new interpreter started as a worker starts (`_confirm`),
-    which sees what `site`, a `sitecustomize` or a `.pth` file imports at startup. It refuses only
-    when that interpreter also places the module elsewhere. The prediction searches a submodule
-    in its package's spec's directories; that interpreter imports the package as a worker does,
-    so an `__init__` that extends its `__path__` (`pkgutil.extend_path`) counts there. The first
-    confirmation of a session (for one `sys.path` and working directory) also confirms every
-    other held module the check's stores place elsewhere (`_held_suspects`), so a later check
-    through the same changes takes its answers: a prediction starts an interpreter for that first
-    check and for each later one whose suspects no kept confirmation answers (a check through
-    other changes, or one of a module the first check's stores placed where it was held), and a
-    run one for each check that follows a write of its own. A module nothing would find, or
-    whose package's import or finder raised in that interpreter, is left alone: the worker's
-    import fails loudly. A module whose confirmation ran a module through a loader whose reads
-    Pivot cannot measure (`restored_load.Overlay.unmodelled`), or whose package's import there
-    gave no answer (its process could not start, ended with no report, ran past its deadline, or
-    had no time left to run), is placed by the prediction in this process, as where no
-    interpreter confirms, in the run and in every prediction alike. A module the session
+    which sees what `site`, a `sitecustomize`, a `usercustomize` or a `.pth` file imports at
+    startup. It refuses only when that interpreter also places the module elsewhere, naming a
+    module that interpreter's startup imports (`site.main()`) as such. The prediction searches a
+    submodule in its package's spec's directories; that interpreter imports the package as a
+    worker does, so an `__init__` that extends its `__path__` (`pkgutil.extend_path`) counts
+    there. The first confirmation of a session (for one `sys.path` and working directory) also
+    confirms every other held module the check's stores place elsewhere (`_held_suspects`), so a
+    later check through the same changes takes its answers: a prediction starts an interpreter
+    for that first check and for each later one whose suspects no kept confirmation answers (a
+    check through other changes, or one of a module the first check's stores placed where it was
+    held), and a run one for each check that follows a write of its own. A module nothing would
+    find, or whose package's import or finder raised in that interpreter, is left alone: the
+    worker's import fails loudly. A module whose confirmation ran a module through a loader whose
+    reads Pivot cannot measure (`restored_load.Overlay.unmodelled`), or whose package's import
+    there gave no answer (its process could not start, ended with no report, ran past its
+    deadline, or had no time left to run), is placed by the prediction in this process, as where
+    no interpreter confirms, in the run and in every prediction alike. A module the session
     imported itself resolved on the worker's `sys.path`; one replaced in `sys.modules` during the
     session is not the program's any more. The program's `__main__` is never compared: a worker
     gets its functions by value.
@@ -1536,24 +1538,18 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
                 continue
         if worker is None or worker == held:
             continue
-        if at_start:
-            problems.append(
-                f"module '{name}' is {import_origin.describe(held)} in this process, but a "
-                + "worker's interpreter imports it at startup (a `.pth` file or `sitecustomize`) "
-                + f"from {import_origin.describe(worker)}, as the files stand once the run's "
-                + "earlier writes ran; where an earlier stage's output changes which file startup "
-                + "imports, the module a worker holds depends on when its process started"
+        problems.append(
+            f"module '{name}' is {import_origin.describe(held)} in this process, but a worker"
+            + (
+                "'s interpreter imports it at startup (a `.pth` file, `sitecustomize` or "
+                + f"`usercustomize`) from {import_origin.describe(worker)}, as the files stand once "
+                + "the run's earlier writes ran; where an earlier stage's output changes which file "
+                + "startup imports, the module a worker holds depends on when its process started"
+                if at_start
+                else f" would import {import_origin.describe(worker)}"
             )
-        else:
-            problems.append(
-                f"module '{name}' is {import_origin.describe(held)} in this process, but a worker "
-                + f"would import {import_origin.describe(worker)}"
-                + (
-                    ""
-                    if unconfirmed is None
-                    else f" (Pivot could not confirm this: {unconfirmed[1]})"
-                )
-            )
+            + ("" if unconfirmed is None else f" (Pivot could not confirm this: {unconfirmed[1]})")
+        )
         unmodelled = unmodelled or (unconfirmed is not None and unconfirmed[0] == "unmodelled")
         started = started or at_start
     if not problems:
@@ -1735,10 +1731,11 @@ def find_worker_spec(
 # in a worker's environment, `view_finder.worker_environment`, and this process's working
 # directory), but without site's startup (`-S`), which its report runs through the shared lookup
 # (`import_origin.report_worker_origins`): it imports what that module imports before
-# `prepare()` gives it the worker's `sys.path`, then reports from `import_origin`. The shared
-# lookup, its record codec, path walk and archive reader are loaded by file before the report's
-# startup snapshot, so none imports pivot. The report goes to its own file descriptor in
-# `sys.argv[2]`, since startup code may write to stdout.
+# `prepare()` gives it the worker's `sys.path`, then reports from `import_origin`. The process
+# supervision it imports each package apart with, the shared lookup, its record codec, path walk
+# and archive reader are loaded by file before the report's startup snapshot, so none imports
+# pivot. The report goes to its own file descriptor in `sys.argv[3]`, since startup code may
+# write to stdout.
 _CONFIRM_PROGRAM = """\
 import sys
 import importlib.util
@@ -1749,13 +1746,20 @@ def loaded(name, path):
     spec.loader.exec_module(module)
     return module
 
-origins = loaded("_pivot_import_origin", sys.argv[1])
-restored = loaded("_pivot_restored_load", sys.argv[3])
-records = loaded("_pivot_restored_records", sys.argv[4])
-walk = loaded("_pivot_path_walk", sys.argv[5])
-archive = loaded("_pivot_restored_archive", sys.argv[6])
+processes = loaded("_pivot_origin_processes", sys.argv[1])
+origins = loaded("_pivot_import_origin", sys.argv[2])
+restored = loaded("_pivot_restored_load", sys.argv[4])
+records = loaded("_pivot_restored_records", sys.argv[5])
+walk = loaded("_pivot_path_walk", sys.argv[6])
+archive = loaded("_pivot_restored_archive", sys.argv[7])
 origins.report_worker_origins(
-    int(sys.argv[2]), restored, records, walk, archive, ("argparse", "loky.backend.popen_loky_posix")
+    int(sys.argv[3]),
+    restored,
+    records,
+    walk,
+    archive,
+    processes,
+    ("argparse", "loky.backend.popen_loky_posix"),
 )
 """
 
@@ -1810,7 +1814,14 @@ def _confirm(
     # handler reports the import the limit failed as an unknown origin.
     environ = view_finder.worker_environment(os.environ)
     values, failure = view_finder.overlay_child(
-        [sys.executable, "-S", "-c", _CONFIRM_PROGRAM, import_origin.__file__],
+        [
+            sys.executable,
+            "-S",
+            "-c",
+            _CONFIRM_PROGRAM,
+            origin_processes.__file__,
+            import_origin.__file__,
+        ],
         changes,
         [
             str(len(missing)),
@@ -2067,20 +2078,30 @@ def _compiled_from(code: types.CodeType, compiled: _CompiledCodes | None) -> boo
 
 
 # The parameters of each function definition in a run's verified bytes, by the first line CPython
-# gives the function's code and its name (`_definitions`).
+# gives the function's code and its name (`_parsed_source`).
 type _Definitions = Mapping[tuple[int, str], ast.arguments]
 
+_NO_DEFINITIONS: _Definitions = types.MappingProxyType({})
 
-def _definitions(tree: ast.Module | None) -> _Definitions:
-    """The parameters of each `def` in `tree`, a run's parsed bytes (None when they do not parse,
-    which leaves the table empty), by its code's first line (`_first_line`) and its name."""
+
+@functools.lru_cache(maxsize=16)
+def _parsed_source(data: bytes) -> tuple[_Definitions, frozenset[int]]:
+    """The parameters of each `def` in `data`, a run's bytes, by its code's first line
+    (`_first_line`) and its name, and the first lines of its classes; neither when the bytes do
+    not parse. Kept by the bytes: a module no recorder saw compile is claimed again, with the
+    same bytes, at each discovery (`record_unseen_modules`)."""
+    try:
+        tree = ast.parse(data)
+    except (SyntaxError, ValueError, UnicodeDecodeError):
+        return _NO_DEFINITIONS, frozenset()
     table = dict[tuple[int, str], ast.arguments]()
-    if tree is None:
-        return table
+    class_lines = set[int]()
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             table[(_first_line(node), node.name)] = node.args
-    return table
+        elif isinstance(node, ast.ClassDef):
+            class_lines.add(_first_line(node))
+    return types.MappingProxyType(table), frozenset(class_lines)
 
 
 def _first_line(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> int:
@@ -2306,22 +2327,17 @@ def _claim(
     name = loaded.module
     policy = _CLAIM_POLICIES[kind]
     assert verified_code is not None or not policy.verifies or loaded.data is None
-    # The bytes are parsed once per claim, before the publication retries: the class lines and the
-    # definitions whose defaults `_declarations` checks both come from this tree.
-    tree: ast.Module | None = None
+    # The class lines and the definitions whose defaults `_declarations` checks both come from the
+    # bytes, parsed before the publication retries.
+    definitions, parsed_lines = _NO_DEFINITIONS, frozenset[int]()
     if loaded.data is not None and (policy.verifies or verified_code is not None):
-        with contextlib.suppress(SyntaxError, ValueError, UnicodeDecodeError):
-            tree = ast.parse(loaded.data)
+        definitions, parsed_lines = _parsed_source(loaded.data)
     declarations = (
-        _declarations(module, verified_code, _definitions(tree))
+        _declarations(module, verified_code, definitions)
         if prepared is None and loaded.data is not None
         else None
     )
-    class_lines = frozenset[int]()
-    if policy.verifies and tree is not None:
-        class_lines = frozenset(
-            _first_line(node) for node in ast.walk(tree) if isinstance(node, ast.ClassDef)
-        )
+    class_lines = parsed_lines if policy.verifies else frozenset[int]()
     claim = source_types.Identity()
     new_origins = {loaded.filename, loaded.path, os.path.abspath(loaded.filename)}
     recorded_files = {loaded.filename, str(pathlib.Path(loaded.filename).absolute()), loaded.path}
@@ -2924,17 +2940,29 @@ def _module_file(module: types.ModuleType) -> str | None:
     return origin.path if isinstance(origin, KnownPath) else None
 
 
-def _process_start_ns() -> int | None:
-    """When this process started, in wall-clock nanoseconds, or None if the system does not say,
-    or this process was forked from one that imported this module: its modules were loaded before
-    it started.
+class _Start(NamedTuple):
+    """When this process started, in wall-clock nanoseconds (`_process_start_ns`): a change time
+    stamped at the true start reads at or after `earliest`, and before one clock tick
+    (`_START_TICK_NS`) past `latest`, whether a step of the wall clock since this module's import
+    came before the change or after it. The two are one where the wall clock has not stepped back
+    since."""
 
-    Linux gives the start in clock ticks since boot. Added to the wall-clock time of boot, the
-    smaller of its value when this module was imported and now, it lands within one tick before
-    the true start as a change time stamped before any step of the wall clock reads it, except
-    that a forward step between the start and the import of this module makes it late by the
-    step, and a backward step since the start makes it early by the step
-    (`_wall_clock_stepped_back_ns` measures one since the import). psutil reads it elsewhere.
+    earliest: int
+    latest: int
+
+
+def _process_start_ns() -> _Start | None:
+    """When this process started (`_Start`), or None if the system does not say, or this process
+    was forked from one that imported this module: its modules were loaded before it started.
+
+    Linux gives the start in clock ticks since boot, which lands within one tick before the true
+    start once added to the wall-clock time of boot. That time as the wall clock read it at this
+    module's import gives `latest`; the smaller of it and its value now gives `earliest`, so a
+    forward step of the wall clock since the import cannot move the start later, and a change a
+    backward step since stamps early still reads at or after the start. Both are read from one
+    reading of the clocks. A forward step between the start and the import makes both late by
+    the step, and a backward step there both early by it: Pivot cannot measure either. psutil
+    reads the start elsewhere, where Pivot measures no step.
     """
     if _forked:
         return None
@@ -2942,26 +2970,21 @@ def _process_start_ns() -> int | None:
         import psutil
 
         try:
-            return int(psutil.Process().create_time() * 1_000_000_000)
+            started = int(psutil.Process().create_time() * 1_000_000_000)
         except psutil.Error:
             return None
+        return _Start(started, started)
     try:
         with open("/proc/self/stat") as stat:
             fields = stat.read().rpartition(")")[2].split()
         boot_ns = int(fields[19]) * 1_000_000_000 // os.sysconf("SC_CLK_TCK")
     except (OSError, ValueError, IndexError):
         return None
-    return boot_ns + _WALL_AT_BOOT_ON_IMPORT_NS - _wall_clock_stepped_back_ns()
-
-
-def _wall_clock_stepped_back_ns() -> int:
-    """How far the wall clock stepped back, net of forward steps, since this module's import, as
-    the boot clock measures it on Linux; 0 where it did not, and elsewhere, where Pivot reads no
-    boot clock."""
-    if sys.platform != "linux":
-        return 0
     wall_at_boot = time.time_ns() - time.clock_gettime_ns(time.CLOCK_BOOTTIME)
-    return max(0, _WALL_AT_BOOT_ON_IMPORT_NS - wall_at_boot)
+    return _Start(
+        boot_ns + min(_WALL_AT_BOOT_ON_IMPORT_NS, wall_at_boot),
+        boot_ns + _WALL_AT_BOOT_ON_IMPORT_NS,
+    )
 
 
 def _record_initial_source(
@@ -2993,7 +3016,7 @@ def _record_initial_source(
 
 
 def _verified_source(
-    module: types.ModuleType, filename: str, started: int | None
+    module: types.ModuleType, filename: str, started: _Start | None
 ) -> tuple[bytes | None, types.CodeType | None, str | None]:
     """`filename`'s bytes and the code they compile to if they are the bytes `module` was compiled
     from, else None, None and why Pivot cannot show that.
@@ -3022,14 +3045,12 @@ _CHANGED_BEFORE_START = (
     + "this process started, too close to the start for pivot to tell whether the change came "
     + "before it or while it runs; run again once the file has stayed unchanged that long"
 )
-# How much earlier than the true start `_process_start_ns` can be where the wall clock did not
-# step: one clock tick on Linux, which counts the start in ticks since boot; elsewhere psutil's
-# microsecond.
+# How much earlier than the true start each bound of `_process_start_ns` can be: one clock tick
+# on Linux, which counts the start in ticks since boot; elsewhere psutil's microsecond.
 _START_TICK_NS = 1_000_000_000 // os.sysconf("SC_CLK_TCK") if sys.platform == "linux" else 1_000
-# A change time in the tick after the start Pivot reads, or in the time a backward step of the
-# wall clock since this module's import took off that start (`_wall_clock_stepped_back_ns`), is
-# also that of an edit made just before the true start. A backward step between the start and
-# the import Pivot cannot measure: after one, such an edit is said to come after the start.
+# A change time from the start's earliest bound to a tick past its latest is also that of an edit
+# made just before the true start. A backward step of the wall clock between the start and this
+# module's import Pivot cannot measure: after one, such an edit is said to come after the start.
 _CHANGED_AT_START = (
     "its file changed just before this process started or while it runs, and pivot cannot tell "
     + "which; run again once the file has stayed unchanged for "
@@ -3040,7 +3061,7 @@ _RUN_AGAIN = frozenset({_CHANGED_BEFORE_START, _CHANGED_AT_START})
 
 
 def _verified_file(
-    filename: str, started: int | None, *, bytecode: bool = True
+    filename: str, started: _Start | None, *, bytecode: bool = True
 ) -> tuple[bytes | None, types.CodeType | None, str | None]:
     """`filename`'s bytes when unchanged since before this process started, else None, None and
     why. With `bytecode`, also the code they compile to (`_compiled_source`), which the CPython
@@ -3049,7 +3070,7 @@ def _verified_file(
     code."""
     if started is None:
         return None, None, "pivot cannot tell when this process loaded it"
-    since = started - _CHANGE_TIME_SLACK_NS
+    since = started.earliest - _CHANGE_TIME_SLACK_NS
     try:
         with open(filename, "rb") as file:
             data = file.read()
@@ -3058,11 +3079,10 @@ def _verified_file(
     except OSError as error:
         return None, None, f"its file cannot be read ({error.strerror})"
     changed = max(source.st_ctime_ns, link.st_ctime_ns)
-    if len(data) != source.st_size:
+    if changed >= started.latest + _START_TICK_NS or len(data) != source.st_size:
         return None, None, _CHANGED_AFTER_START
-    if changed >= started:
-        latest = started + _START_TICK_NS + _wall_clock_stepped_back_ns()
-        return None, None, _CHANGED_AT_START if changed < latest else _CHANGED_AFTER_START
+    if changed >= started.earliest:
+        return None, None, _CHANGED_AT_START
     if changed >= since:
         return None, None, _CHANGED_BEFORE_START
     if not bytecode:

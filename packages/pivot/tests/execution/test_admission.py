@@ -6532,6 +6532,63 @@ def test_a_project_module_a_hook_of_its_own_loads_is_no_alias_of_the_one_editabl
     assert str(predicted.value) == str(ran.value)
 
 
+@pytest.mark.parametrize(
+    ("restored", "refused"),
+    [
+        pytest.param("startmod.py", False, id="the-restore-changes-startups-import"),
+        pytest.param("other.py", True, id="the-restore-touches-no-startup-import"),
+    ],
+)
+def test_a_probe_childs_startup_imports_what_the_runs_earlier_writes_leave(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, restored: str, refused: bool
+) -> None:
+    """A `.pth` line imports `startmod` at the start of every interpreter: from `data/out`,
+    first on `PYTHONPATH`, where it stands, else from the site directory `sites`. The run's
+    earlier writes restore `data/out/<restored>`. `data/out/startmod.py` imports `hidlib`, as
+    the library `bridge` a worker's loader module imports does, and the project root holds a
+    `hidlib.py`. Where the restore writes `startmod.py`, each probe child's startup imports the
+    library's `hidlib`, which the root's file then hides from no import: the prediction allows
+    the pool, as the run does. Where it writes only `other.py`, `bridge`'s import finds the
+    root's `hidlib.py`, and the two refuse alike."""
+    root = _hidden_project(tmp_path, monkeypatch, {"hidlib.py": "VALUE = 'project'\n"})
+    out = root / "data" / "out"
+    startup, sites, library = (tmp_path / name for name in ("startup", "sites", "library"))
+    for directory in (out, startup, sites, library):
+        directory.mkdir(parents=True)
+    (sites / "startmod.py").write_text("VALUE = 'site'\n")
+    (sites / "zz_startmod.pth").write_text("import startmod\n")
+    (startup / "sitecustomize.py").write_text(f"import site\n\nsite.addsitedir({str(sites)!r})\n")
+    (library / "hidlib.py").write_text("VALUE = 'library'\n")
+    (library / "bridge.py").write_text("import hidlib\n")
+    monkeypatch.setenv(
+        "PYTHONPATH", os.pathsep.join(str(entry) for entry in (out, startup, library))
+    )
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    monkeypatch.setattr(sys, "path", [*sys.path, str(library)])
+    text = "import hidlib\n" if restored == "startmod.py" else "VALUE = 1\n"
+    stores = lock.ForeseenStores(cache.Published(tmp_path / "cache"), workspace.Foreseen.empty())
+    _restore_probe_source(stores, out / restored, text, "1234567890abcdef")
+
+    def refusal(foresee: lock.ForeseenStores | None) -> str | None:
+        try:
+            admission.refuse_hidden_dependencies(root, ("bridge",), _ONLY_LOADER_CHILD, foresee)
+        except exceptions.HiddenDependencyError as error:
+            return str(error)
+        return None
+
+    predicted = refusal(stores)
+    (out / restored).write_text(text)
+    ran = refusal(None)
+
+    assert predicted == ran
+    if refused:
+        assert ran is not None
+        shown = os.path.realpath(library / "hidlib.py")
+        _assert_hidden_details(ran, [f"hidlib.py would replace module 'hidlib' ({shown})"])
+    else:
+        assert ran is None
+
+
 @pytest.mark.parametrize("written", ["restored", "kept"])
 def test_a_namespace_portion_replaces_a_removed_module_in_the_probe(
     tmp_path: pathlib.Path,

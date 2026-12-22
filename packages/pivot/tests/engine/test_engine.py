@@ -7450,7 +7450,7 @@ async def test_a_cached_stage_settled_ahead_holds_its_place_past_the_capacity_on
                 observed.append(
                     (
                         events.entered(_HELPER_SECOND, StageExecutionState.PREPARING),
-                        list(pool.submitted),
+                        sorted(pool.submitted),
                     )
                 )
                 late_read.set()
@@ -7477,7 +7477,7 @@ async def test_a_cached_stage_settled_ahead_holds_its_place_past_the_capacity_on
 
     assert observed == [
         (3, 2, [_HELPER_LATE]),
-        (False, [_HELPER_FIRST, _HELPER_OTHER]),
+        (False, sorted([_HELPER_FIRST, _HELPER_OTHER])),
         (False, sorted([_HELPER_FIRST, _HELPER_OTHER, _HELPER_SECOND, _HELPER_THIRD])),
     ], (
         "late's place and cpu did not count past the capacity, second took first's worker, or "

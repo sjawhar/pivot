@@ -4289,15 +4289,21 @@ def test_commit_commits_a_stage_with_a_no_commit_record(
     tmp_path: pathlib.Path, seeds: _Seeds
 ) -> None:
     """A forced --no-commit run leaves its record, and the decision skips test/value: commit
-    still commits it, and the one lock in the project records the run key that run reported and
-    the bytes it wrote."""
+    still commits it, retiring the record, and the one lock in the project records the run key
+    that run reported and the bytes it wrote. The seed's lock already holds that key and those
+    bytes, so only the record and the commit's report show the commit took the stage."""
     root, _ = seeds.copy(tmp_path)
     recorded = _run(root, extra=("--force", "--no-commit"))
+    with state.StateDB(root / ".pivot", readonly=True) as db:
+        assert db.get_no_commit_record("test/value") is not None
     rows = _api_rows(root, run_mode=True)
     assert [(row["stage"], row["outcome"]) for row in rows] == [("test/value", "skip")]
     _compare_copy(_prediction(root))
     outputs = _disk_output_hashes(root, ["test/value"])
-    helpers.ok(_cli(root, "commit"))
+    committed = helpers.ok(_cli(root, "commit"))
+    assert "Committed 1 stage(s)" in committed, committed
+    with state.StateDB(root / ".pivot", readonly=True) as db:
+        assert db.get_no_commit_record("test/value") is None
     assert list(_lock_files(root)) == [
         lock.StageLock("test/value", root / ".pivot" / "stages").path
     ]
