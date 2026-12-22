@@ -9,8 +9,10 @@ if TYPE_CHECKING:
     import zipfile
     from collections.abc import Callable
 
-    # The bytes of an archive by offset and size, fewer at its end, as a file's reads give them.
+    # The bytes of a file by offset and size, fewer at its end, as its reads give them.
     type Read = Callable[[int, int], bytes]
+    # zipimport's directory of an archive: each member's fields, by member name (`table`).
+    type Members = dict[str, _ArchiveMember]
 
 _bootstrap = sys.modules["_frozen_importlib"]
 _external = sys.modules["_frozen_importlib_external"]
@@ -21,11 +23,6 @@ _zipimport = sys.modules["zipimport"]
 _CODE_TYPE = type(compile("", "<code type>", "exec"))
 _MODULE_TYPE = type(_zipimport)
 _ArchiveMember = dict[str, int]
-# zipimporter.load_module's own warning, word for word.
-_LOAD_MODULE_DEPRECATED = (
-    "zipimport.zipimporter.load_module() is deprecated and slated for "
-    "removal in Python 3.12; use exec_module() instead"
-)
 
 # This order also decides whether a found name is a package, even if a later member supplies code.
 _ARCHIVE_FORMS = (
@@ -60,7 +57,7 @@ def reads_of(data: bytes) -> "Read":
     return read
 
 
-def table(read: "Read", size: int) -> "dict[str, _ArchiveMember] | None":
+def table(read: "Read", size: int) -> "Members | None":
     """zipimport's directory of an archive of `size` bytes that `read` reads, by member name;
     None where zipimport refuses the archive. Only its end and its directory are read."""
     try:
@@ -72,7 +69,7 @@ def table(read: "Read", size: int) -> "dict[str, _ArchiveMember] | None":
 def spec_from_table(
     read: "Read",
     size: int,
-    members: "dict[str, _ArchiveMember]",
+    members: "Members",
     archive: str,
     inside: str,
     name: str,
@@ -96,7 +93,7 @@ def spec_from_table(
     return found
 
 
-def _module_info(members: "dict[str, _ArchiveMember]", module: str) -> bool | None:
+def _module_info(members: "Members", module: str) -> bool | None:
     """Whether zipimport finds `module` (a path below the archive, no suffix) a package, by the
     first of its forms the archive holds (`zipimport._get_module_info`); None for none."""
     return next(
@@ -120,7 +117,7 @@ class Loader(_zipimport.zipimporter):
     selected: "tuple[types.CodeType, str, bool] | None"
     read: "Read"
     size: int
-    members: dict[str, _ArchiveMember]
+    members: "Members"
     archive: str
     prefix: str
     error: ImportError | None
@@ -131,7 +128,7 @@ class Loader(_zipimport.zipimporter):
         self,
         read: "Read",
         size: int,
-        members: dict[str, _ArchiveMember],
+        members: "Members",
         archive: str,
         module: str,
         name: str,
@@ -194,14 +191,19 @@ class Loader(_zipimport.zipimporter):
         return self._table
 
     def invalidate_caches(self) -> None:
-        """Nothing to read again: these bytes are what the run's writes leave at the archive's
-        path, so zipimport's process-wide directory of that path stays as it stands, where
-        zipimport's own loader drops it (`zipimporter.invalidate_caches`)."""
+        """Nothing to read again, and zipimport's process-wide directory of the archive's path
+        stays as it stands, where zipimport's own loader drops it
+        (`zipimporter.invalidate_caches`): no prediction reader can use that directory either
+        way, since this loader reads the bytes the run's writes leave at that path."""
 
     def load_module(self, fullname: str) -> "types.ModuleType":
         """zipimport's deprecated `load_module` (`zipimporter.load_module`), the code it runs
         selected from these bytes."""
-        vars(_zipimport)["_warnings"].warn(_LOAD_MODULE_DEPRECATED, DeprecationWarning)
+        # This module imports only `sys` (see its first comment), so no contextlib.
+        try:  # noqa: SIM105
+            _zipimport.zipimporter.load_module(_NoMembers(self.archive, self.prefix), fullname)
+        except _zipimport.ZipImportError:
+            pass
         code, origin, package = self._code(fullname)
         module = sys.modules.get(fullname)
         if module is None or not isinstance(module, _MODULE_TYPE):
@@ -261,7 +263,22 @@ class Loader(_zipimport.zipimporter):
         return self.selected
 
 
-def _archive_members(read: "Read", length: int) -> dict[str, _ArchiveMember]:
+class _NoMembers:
+    """An archive with no member, for zipimport's own `load_module`, which gives its deprecation
+    warning from its own code (so a warning filter meets it as it meets zipimport's), then finds
+    no member of the module, so it reads no file and raises `ZipImportError`."""
+
+    __slots__: "tuple[str, ...]" = ("archive", "prefix")
+
+    def __init__(self, archive: str, prefix: str) -> None:
+        self.archive: str = archive
+        self.prefix: str = prefix
+
+    def _get_files(self) -> dict[str, tuple[str | int, ...]]:
+        return {}
+
+
+def _archive_members(read: "Read", length: int) -> "Members":
     """Read zipimport's directory, including its count, offset, filename and zip64 rules."""
     start = max(length - _ARCHIVE_TAIL, 0)
     tail = read(start, length - start)
@@ -286,7 +303,7 @@ def _archive_members(read: "Read", length: int) -> dict[str, _ArchiveMember]:
     # The directory and all after it, read once and searched as zipimport searches the file.
     data = read(at, length - at)
     at = 0
-    members = dict[str, _ArchiveMember]()
+    members: Members = {}
     count = 0
     while True:
         entry = data[at : at + 46]
@@ -389,7 +406,7 @@ def _member_bytes(read: "Read", member: _ArchiveMember) -> bytes:
 
 
 def _module_code(
-    read: "Read", members: dict[str, _ArchiveMember], module: str, name: str, archive: str
+    read: "Read", members: "Members", module: str, name: str, archive: str
 ) -> "tuple[types.CodeType, str, bool]":
     """Select zipimport's first acceptable source/bytecode and retain the code for execution,
     with its origin and whether the member it came from is a package's."""

@@ -912,12 +912,19 @@ def record_unseen_modules() -> None:
 
 def _unseen_reason(why: str) -> str:
     """Why Pivot cannot trust a module no recorder saw compile, for `why`, and what to do."""
-    return (
+    cause = (
         "pivot did not see it compile (it was imported before pivot installed its recorder, by "
         + "sitecustomize, a .pth file or the program that runs pivot, or by a loader the "
         + "recorder does not wrap), and cannot show that its file holds the code it runs, "
-        + f"because {why}. Fix: import it from the pipeline or from a stage instead, with no "
-        + "import hook that loads it with its own loader"
+        + f"because {why}"
+    )
+    if why == _CHANGED_AT_START:
+        # The edit is the cause, not where the module is imported: `why` says to run again.
+        return cause
+    return (
+        cause
+        + ". Fix: import it from the pipeline or from a stage instead, with no import hook that "
+        + "loads it with its own loader"
     )
 
 
@@ -1731,10 +1738,11 @@ def _confirm(
     while the place this process finds each module through `foresee` is the same, and every
     entry and byte read that interpreter actually made still answers as it did, and only at the
     generation of the run's writes it was made at: a write can change a file the interpreter's
-    own code read, which nothing records. A prediction makes no write; the changes its view gives
-    the interpreter choose its report. Those answers also become fingerprint evidence, on a cache
-    hit and miss alike, including when `changes` holds none. The enclosing `confirmations` notes
-    the call."""
+    own code read, which nothing records. A name whose package's import gave no report, or did
+    not run, is not kept: no read vouches for its answer, so the next check asks again. A
+    prediction makes no write; the changes its view gives the interpreter choose its report.
+    Those answers also become fingerprint evidence, on a cache hit and miss alike, including when
+    `changes` holds none. The enclosing `confirmations` notes the call."""
     if (noted := _confirmations.get()) is not None:
         noted.reached = True
     path = worker_path()
@@ -1772,7 +1780,7 @@ def _confirm(
     values, failure = view_finder.overlay_child(
         [sys.executable, "-c", _CONFIRM_PROGRAM, import_origin.__file__],
         changes,
-        [str(len(missing)), *missing],
+        [str(len(missing)), *missing, *import_origin.environment_fields(os.environ)],
         path,
     )
     if values is None:
@@ -1781,6 +1789,7 @@ def _confirm(
         reported = cast("dict[str, tuple[import_origin.Origin | None, bool]]", values["origins"])
         observed = cast("tuple[tuple[str, str, object], ...]", values["observed"])
         conflicts = cast("tuple[tuple[str, str], ...]", values["conflicts"])
+        unanswered = cast("tuple[str, ...]", values["unanswered"])
     except KeyError as exc:
         return {}, f"unreadable report: {exc}"
     observed, changed = _disk_bytes(observed, foresee)
@@ -1794,7 +1803,7 @@ def _confirm(
     )
     for name in missing:
         origin = reported.get(name, (None, False))
-        if not conflicts:
+        if not conflicts and name not in unanswered:
             _confirmed[keys[name]] = _Confirmation(origin, reads, writes)
         reports[name] = origin
     return reports, None
@@ -2928,6 +2937,25 @@ def _record_initial_source(
     )
 
 
+def record_refused_source(module: types.ModuleType, filename: str, why: str) -> bool:
+    """Publish that `module`'s code cannot be trusted because its file `filename` cannot be shown
+    to hold it, and `why` (`_verified_file`'s reason), as `record_unseen_modules` records a
+    refused module: a stage that uses it is never reused, its check's warning names `why`, and
+    so does the record a worker is sent (`stage_records`)."""
+    return _claim(
+        source_types.Loaded(
+            filename,
+            os.path.realpath(filename),
+            fingerprint.module_namespace(module)["__name__"],
+            None,
+            None,
+            why,
+        ),
+        module,
+        kind=_ClaimKind.FALLBACK,
+    )
+
+
 def _verified_source(
     module: types.ModuleType, filename: str, started: int | None
 ) -> tuple[bytes | None, types.CodeType | None, str | None]:
@@ -2951,10 +2979,19 @@ def _verified_source(
 
 
 _DOES_NOT_COMPILE = "its file does not compile"
+# A whole-second change time, or a forward step of the wall clock, can place an edit made after
+# the start in this window, so the text says what the change time shows, not when the edit was.
 _CHANGED_BEFORE_START = (
-    f"its file changed less than {_CHANGE_TIME_SLACK_NS // 1_000_000_000} s before this process "
-    + "started, so pivot cannot tell that change from one made while it runs; run again once the "
-    + "file has stayed unchanged that long"
+    f"its file's change time is less than {_CHANGE_TIME_SLACK_NS // 1_000_000_000} s before "
+    + "this process started, too close to the start for pivot to tell whether the change came "
+    + "before it or while it runs; run again once the file has stayed unchanged that long"
+)
+# The start `_process_start_ns` gives is up to one clock tick early, so a change time at or after
+# it is also that of an edit made just before the start.
+_CHANGED_AT_START = (
+    "its file changed just before this process started or while it runs, and pivot cannot tell "
+    + "which; run again once the file has stayed unchanged for "
+    + f"{_CHANGE_TIME_SLACK_NS // 1_000_000_000} s"
 )
 
 
@@ -2978,7 +3015,7 @@ def _verified_file(
         return None, None, f"its file cannot be read ({error.strerror})"
     changed = max(source.st_ctime_ns, link.st_ctime_ns)
     if changed >= started or len(data) != source.st_size:
-        return None, None, "its file changed after this process started"
+        return None, None, _CHANGED_AT_START
     if changed >= since:
         return None, None, _CHANGED_BEFORE_START
     if not bytecode:

@@ -64,21 +64,24 @@ _log = _Log()
 
 
 def disk_written(paths: Iterable[str | os.PathLike[str]] | None = None) -> None:
-    """Note a batch of the run's writes to the workspace at `paths`, each the top of what it
-    wrote (a file, a directory a restore or a removal wrote whole); None where they are not
-    known, which every reader of `writes_since` takes as reaching each answer it kept. Drop the
-    import system's caches of directories it listed and of path entries it found missing
-    (`importlib.invalidate_caches`), then start a new generation (`disk_writes`) and log the
-    paths, also when a finder's drop raises. The drop comes first: a read on another thread
-    that takes the new generation is then made through caches already dropped. One note at a
-    time: `invalidate_caches` deletes entries of `sys.path_importer_cache` from a copy of it, so
-    a second call meanwhile raises `KeyError`, and a count two threads raise at once can lose
-    one. A prediction writes nothing, so it never calls this."""
+    """Note a batch of the run's writes to the workspace at `paths`, each the path a write
+    names (a file, a directory a restore or a removal wrote whole), not the directories above it
+    that the write made where they were missing: a reader of `writes_since` takes a write as
+    reaching a path it found missing above it. None where the paths are not known, which every
+    reader takes as reaching each answer it kept. Drop the import system's caches of directories
+    it listed and of path entries it found missing (`importlib.invalidate_caches`), then start a
+    new generation (`disk_writes`) and log the paths, also when a finder's drop raises. The drop
+    comes first: a read on another thread that takes the new generation is then made through
+    caches already dropped. One note at a time: `invalidate_caches` deletes entries of
+    `sys.path_importer_cache` from a copy of it, so a second call meanwhile raises `KeyError`, and
+    a count two threads raise at once can lose one. A prediction writes nothing, so it never
+    calls this."""
     global _generation
     written: tuple[str, ...] | None = None
     if paths is not None:
+        resolved = dict[str, str]()
         try:
-            written = tuple(_entry(path) for path in paths)
+            written = tuple(_entry(path, resolved) for path in paths)
         except ValueError:  # a NUL character: no path to compare
             written = None
     with _lock:
@@ -89,12 +92,16 @@ def disk_written(paths: Iterable[str | os.PathLike[str]] | None = None) -> None:
             _log.add(_generation, written)
 
 
-def _entry(path: str | os.PathLike[str]) -> str:
+def _entry(path: str | os.PathLike[str], resolved: dict[str, str]) -> str:
     """The absolute `path` with its directory resolved and its last name kept: the entry a write
     made or removed, not what a symbolic link it made names, as a reader keeps the paths it
-    read."""
+    read. `resolved` holds each directory the batch resolved already, as `os.path.realpath`
+    reads each name of one."""
     directory, name = os.path.split(os.path.abspath(path))
-    return os.path.join(os.path.realpath(directory), name)
+    real = resolved.get(directory)
+    if real is None:
+        real = resolved[directory] = os.path.realpath(directory)
+    return os.path.join(real, name)
 
 
 @contextlib.contextmanager

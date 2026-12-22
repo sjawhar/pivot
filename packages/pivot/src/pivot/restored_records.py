@@ -11,7 +11,7 @@ if TYPE_CHECKING:
     from _thread import LockType
     from collections.abc import Callable, Iterator, Mapping
 
-    from pivot import restored_load
+    from pivot import restored_archive, restored_load
 
 _os = sys.modules["_frozen_importlib_external"]._os
 _imp = sys.modules["_imp"]
@@ -72,6 +72,12 @@ def fields(records: "Mapping[str, str]", ask: "tuple[int, int] | None") -> list[
         section.extend((path, records[path]))
     section.append("" if ask is None else f"{ask[0]},{ask[1]}")
     return section
+
+
+def unasked(section: list[str]) -> list[str]:
+    """The section `fields` gives, with no descriptors to ask the parent for an object's bytes
+    on: its last field."""
+    return [*section[:-1], ""]
 
 
 def serve(asked: int, answer: int, bytes_of: "Callable[[str], bytes | None]") -> None:
@@ -318,16 +324,24 @@ class RecordsBackend:
     def archive(
         self,
         path: str,
-        table: "Callable[[restored_load.Read, int], restored_load.Members | None]",
-    ) -> "tuple[object, restored_load.Read, int, restored_load.Members | None]":
+        table: "Callable[[restored_archive.Read, int], restored_archive.Members | None] | None",
+    ) -> "tuple[object, restored_archive.Read, int, restored_archive.Members | None]":
         """The archive at `path` read whole (`read_bytes`): its bytes, the answer of its bytes
-        fact, are the ones its reads take, and `table` reads its directory from them."""
+        fact, are the ones its reads take, and `table` reads its directory from them (None,
+        unread, with no `table`)."""
         data = self.read_bytes(path)
 
         def read(offset: int, size: int) -> bytes:
             return data[offset : offset + size]
 
-        return data, read, len(data), table(read, len(data))
+        return data, read, len(data), None if table is None else table(read, len(data))
+
+    def stop_asking(self) -> None:
+        """Ask the parent for no object's bytes again, so a read of one fails as where there is
+        no parent to ask: a killed process that shared these descriptors can have left an ask
+        unanswered or an answer unread, which a later ask would take as its own."""
+        self._asks = None
+        self._answers = None
 
     def _asked(self, digest: str, path: str) -> bytes:
         """The bytes of object `digest`, of the restored file at `path`, the parent answers this

@@ -36,6 +36,7 @@ from pivot.storage import (
     regular_file,
     removal,
     restore_record,
+    run_writes,
 )
 from pivot.storage import workspace as workspace_mod
 from pivot.types import (
@@ -4621,25 +4622,28 @@ def _remove_checked(
         return
     if backup_path is None:
         backup_path = _backup_path(path, _restore_target_token(path))
-    try:
+    # The rename takes the directory from `path` and the clearing deletes it at the backup's name,
+    # so the run notes the write under the output's own path, where its readers read it.
+    with run_writes.noting([path]):
         try:
-            renamed = _rename_aside(path, backup_path)
-        except PermissionError as perm_err:
-            # As removal.unlink does: make the parent directory writable, never the entry itself
-            removal.make_parent_writable(path, perm_err)
-            renamed = _rename_aside(path, backup_path)
-    except FileNotFoundError:
-        return
-    if not renamed:
-        before_remove(path)
-        removal.clear_path(path)
-        return
-    try:
-        before_remove(backup_path)
-        removal.clear_path(backup_path)
-    except BaseException:
-        _put_back_checked(backup_path, path)
-        raise
+            try:
+                renamed = _rename_aside(path, backup_path)
+            except PermissionError as perm_err:
+                # As removal.unlink does: make the parent directory writable, never the entry
+                removal.make_parent_writable(path, perm_err)
+                renamed = _rename_aside(path, backup_path)
+        except FileNotFoundError:
+            return
+        if not renamed:
+            before_remove(path)
+            removal.clear_path(path)
+            return
+        try:
+            before_remove(backup_path)
+            removal.clear_path(backup_path)
+        except BaseException:
+            _put_back_checked(backup_path, path)
+            raise
 
 
 def remove_output_problem(

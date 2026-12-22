@@ -7,8 +7,9 @@ each file at a place where an import caches that source's bytecode (``of_source`
 members, those outside it, ``outside``), as the run does it (``remove``) and as a prediction
 foresees it (``removal_problem``). Only a file or a symlink there is bytecode an import loads: a
 directory standing there stays. A name the kernel refuses as too long (``ENAMETOOLONG``: the
-``.opt-1`` and ``.opt-2`` names of a source of 237 bytes or more pass ``NAME_MAX``) holds none,
-since an import's own read of it fails, and CPython ignores any ``OSError`` reading bytecode.
+``.opt-1`` and ``.opt-2`` names of a source whose name is 237 bytes or more pass ``NAME_MAX``)
+holds none, since an import's own read of it fails, and CPython ignores any ``OSError`` reading
+bytecode.
 """
 
 from __future__ import annotations

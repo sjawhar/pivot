@@ -10,11 +10,17 @@ if typing.TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_project_root_cache: pathlib.Path | None = None
-# The working directory a lookup last found no project above (`project_root_if_any`), which
-# `get_project_root` keeps no record of: a library caller with no project would look again on
-# every read of the installed distributions.
-_no_project_from: str | None = None
+
+class _NoProject(typing.NamedTuple):
+    """No project lies above `cwd`, the working directory a lookup started from."""
+
+    cwd: str
+
+
+# The project root this process found, or the working directory it found none above
+# (`project_root_if_any`: a library caller with no project would look again on every read of the
+# installed distributions); None before any lookup. One state, so resetting the root resets both.
+_project_root_cache: pathlib.Path | _NoProject | None = None
 
 
 def find_project_root() -> pathlib.Path:
@@ -43,29 +49,38 @@ def find_project_root() -> pathlib.Path:
 def get_project_root() -> pathlib.Path:
     """Get project root (cached after first call)."""
     global _project_root_cache
-    if _project_root_cache is None:
+    if not isinstance(_project_root_cache, pathlib.Path):
         _project_root_cache = find_project_root()
     return _project_root_cache
+
+
+def forget_root() -> None:
+    """Forget the project root this process found, or the working directory it found none above,
+    so the next lookup walks up from the working directory again."""
+    global _project_root_cache
+    _project_root_cache = None
 
 
 def project_root_if_any() -> pathlib.Path | None:
     """``get_project_root()``, or None where no project lies above the working directory, which
     is looked for again only from another working directory."""
-    from pivot import exceptions
-
-    global _no_project_from
-    if _project_root_cache is not None:
-        return _project_root_cache
+    global _project_root_cache
+    found = _project_root_cache
+    if isinstance(found, pathlib.Path):
+        return found
     try:
         cwd = os.getcwd()
     except OSError:
         cwd = None
-    if cwd is not None and cwd == _no_project_from:
+    if isinstance(found, _NoProject) and found.cwd == cwd:
         return None
+    from pivot import exceptions
+
     try:
         return get_project_root()
     except exceptions.ProjectNotInitializedError:
-        _no_project_from = cwd
+        if cwd is not None:
+            _project_root_cache = _NoProject(cwd)
         return None
 
 

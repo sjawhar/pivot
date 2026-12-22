@@ -709,13 +709,6 @@ class View(typing.Protocol):
         member an entry of unread type would drop."""
         ...
 
-    def entries_unsorted(self, directory: pathlib.Path) -> list[tuple[str, int]]:
-        """``entries`` in the filesystem's own order, not sorted: of a directory on the disk, its
-        entries as one ``os.scandir`` lists them; of a directory a restore writes, its listing's
-        order; then the names the writes inside it add. For a reader that must keep the order
-        ``os.walk`` meets entries in."""
-        ...
-
     def open_regular(self, path: str | os.PathLike[str]) -> int:
         """A descriptor, open for reading, of the regular file a read of ``path`` reaches once
         the writes ran (``storage.regular_file.open_regular_file``, each symlink followed): where
