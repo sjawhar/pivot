@@ -1339,6 +1339,90 @@ def test_an_entry_read_through_a_record_names_the_path_it_was_given(
     assert predicted == ran
 
 
+def _helper_dot_dot_after_a_restored_file(
+    root: pathlib.Path, view: workspace.Foreseen, below: str
+) -> tuple[pathlib.Path, Callable[[], None]]:
+    """root/f is a directory; the run restores the file f in its place. Returns
+    root/f/../``below`` and the run's write."""
+    (root / "f").mkdir()
+    view.restore(root / "f", _helper_file_restored(root.parent / "source", "x"))
+
+    def write() -> None:
+        removal.clear_path(root / "f")
+        (root / "f").write_text("x")
+
+    return root / "f" / ".." / below, write
+
+
+def _helper_dot_dot_after_a_made_directory(
+    root: pathlib.Path, view: workspace.Foreseen, below: str
+) -> tuple[pathlib.Path, Callable[[], None]]:
+    """The run restores the file root/m/``below``, which makes the directory m on its way.
+    Returns root/m/.. and the run's write."""
+    view.restore(root / "m" / below, _helper_file_restored(root.parent / "source", "x"))
+
+    def write() -> None:
+        (root / "m").mkdir()
+        (root / "m" / below).write_text("x")
+
+    return root / "m" / "..", write
+
+
+_RAW_READS: dict[str, Callable[[pathlib.Path], object]] = {
+    "lstat": os.lstat,
+    "open_regular": disk.DISK.open_regular,
+    "readlink": os.readlink,
+    "stat": os.stat,
+}
+"""The run's read of each kind: the kernel's call, and for a file's bytes the run's own open of
+it, which refuses a directory as ``open`` does."""
+
+# A path object alone, as the protocol takes it
+_PATH_ONLY_READS = frozenset({"readlink"})
+
+
+@pytest.mark.parametrize("read", sorted(_RAW_READS))
+@pytest.mark.parametrize(
+    ("layout", "below"),
+    [
+        pytest.param(_helper_entry_under_a_restored_file, "x", id="below-a-restored-file"),
+        pytest.param(_helper_dot_dot_after_a_restored_file, "plain", id="dot-dot-after-a-file"),
+        pytest.param(_helper_entry_past_a_restored_directory, "missing", id="missing-past-a-dir"),
+        pytest.param(_helper_entry_past_a_restored_directory, "plain", id="file-past-a-dir"),
+        pytest.param(_helper_dot_dot_after_a_made_directory, "made", id="dot-dot-after-a-made-dir"),
+    ],
+)
+def test_a_read_through_a_record_meets_what_the_runs_read_meets(
+    tmp_path: pathlib.Path,
+    read: str,
+    layout: Callable[
+        [pathlib.Path, workspace.Foreseen, str], tuple[pathlib.Path, Callable[[], None]]
+    ],
+    below: str,
+) -> None:
+    """root holds the file plain. Through a view whose record restores the file f, in place of
+    a directory, the directory r, or a file in m, a directory it makes on its way, a read of f/x
+    or f/../plain meets the ``ENOTDIR`` of the kernel's lookup past the file f, one of
+    r/../missing its ``ENOENT``, each naming the path as given, whether a path object or its
+    text; one of r/../plain reads plain, and one of m/.. reads root, a directory, which no
+    ``readlink`` reads as a symlink: as the run's read does once the writes ran."""
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "plain").write_text("p")
+    view = workspace.Foreseen.empty()
+    path, write = layout(root, view, below)
+    viewed = getattr(view, read)
+    spellings = (path,) if read in _PATH_ONLY_READS else (path, os.fspath(path))
+
+    predicted = [
+        _helper_open_answer(lambda spelled=spelled: viewed(spelled)) for spelled in spellings
+    ]
+    write()
+
+    ran = _helper_open_answer(lambda: _RAW_READS[read](path))
+    assert predicted == [ran] * len(spellings)
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root searches a directory whatever its mode")
 @pytest.mark.parametrize(
     ("strict", "plain", "kind", "other"),

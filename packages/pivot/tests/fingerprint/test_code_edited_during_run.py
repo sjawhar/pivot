@@ -1240,8 +1240,11 @@ def test_helper_imported_before_discovery_and_edited_before_it_is_never_reused(
     site = tmp_path / "site"
     site.mkdir()
     (site / "sitecustomize.py").write_text(
-        f"import pathlib\nimport sys\nsys.path.insert(0, {str(project)!r})\nimport helpers\n"
-        + f"sys.path.remove({str(project)!r})\n"
+        f"import pathlib\nimport sys\nimport time\nsys.path.insert(0, {str(project)!r})\n"
+        + f"import helpers\nsys.path.remove({str(project)!r})\n"
+        # The change time must fall a clock tick past the start Pivot reads, which can be a tick
+        # early, and the kernel's coarse clock can stamp it up to a tick before the write.
+        + f"time.sleep({2 * loaded_source._START_TICK_NS / 1e9})\n"
         + f"pathlib.Path({str(helpers_file)!r}).write_text({_HELPERS!r})\n"
     )
     _run(project, "config", "set", "core.max_workers", "1", pythonpath=site)

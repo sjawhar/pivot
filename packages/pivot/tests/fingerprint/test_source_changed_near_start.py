@@ -3,8 +3,9 @@ cannot tell that change from one made while it runs, so it cannot trust the modu
 the reason it gives names that cause: for a module imported with no recorder, and for a test
 module pytest imported, which the test suite's conftest declares (``declare_rewritten_source``).
 A file written with no wait before the start has a change time at or after the start Pivot reads,
-which can be one clock tick early: its reason says it changed just before the start or while the
-process runs, with the fix of running again."""
+which can be one clock tick early, and so does a file saved just before the start once the wall
+clock has stepped back, which moves that start earlier by the step: its reason says it changed
+just before the start or while the process runs, with the fix of running again."""
 
 from __future__ import annotations
 
@@ -39,7 +40,8 @@ def _helper_saved_before_start(
 ) -> types.ModuleType:
     """A module imported with no recorder from a file written `before_ns` before the start this
     process reads, as a file saved just before a run is; a negative `before_ns` puts the write
-    after that start, as a write with no wait before the process can be."""
+    after that start: by less than a clock tick, as a write with no wait before the process
+    started can be, or by more, as an edit while the process runs is."""
     path = tmp_path / "saved.py"
     path.write_text('def value():\n    return "v1"\n')
     monkeypatch.setattr(sys, "dont_write_bytecode", True)
@@ -83,6 +85,7 @@ def test_an_unseen_module_saved_just_before_the_start_names_that_cause(
     reason = loaded_source._record_fields(loaded_source.digests()[module.__name__])[2]
     assert _SETTLING in reason, reason
     assert "after this process started" not in reason, reason
+    assert _ELSEWHERE not in reason, reason
 
 
 @_BEFORE
@@ -110,26 +113,66 @@ def test_a_stage_from_a_module_saved_just_before_the_start_warns_with_that_cause
     assert _ELSEWHERE not in warning, warning
 
 
-def test_a_module_written_with_no_wait_before_the_start_is_said_to_change_at_it(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """The file is written with no wait before the process starts, so its change time is after
-    the start this process reads, which can be one clock tick early. Its record and the warning of
-    a stage that uses it say the file changed just before the start or while the process runs,
-    which pivot cannot tell apart, with the fix of running again, not of importing the module
-    from elsewhere."""
-    module = _helper_saved_before_start(tmp_path, monkeypatch, -1_000_000)
+def _helper_reason_and_warning(
+    module: types.ModuleType, caplog: pytest.LogCaptureFixture
+) -> tuple[str, str]:
+    """The reason in `module`'s record once the modules no recorder saw are recorded, and the
+    warning of the check of a stage from `module`, which that record refuses."""
     name = module.__name__
-
     loaded_source.record_unseen_modules()
     reason = loaded_source._record_fields(loaded_source.digests()[name])[2]
     manifest = fingerprint.get_stage_fingerprint(module.value)
     with caplog.at_level(logging.WARNING, logger="pivot.loaded_source"):
         checked = loaded_source.check_stage(manifest, (), set(), "", None)
-
     assert checked == ([], [name])
     (warning,) = [r.getMessage() for r in caplog.records if r.name == "pivot.loaded_source"]
-    for text in (reason, warning):
+    return reason, warning
+
+
+def test_a_module_written_with_no_wait_before_the_start_is_said_to_change_at_it(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The file is written with no wait before the process starts, so its change time can fall
+    after the start this process reads, which can be up to a clock tick early: half a tick after
+    it here. Its record and the warning of a stage that uses it say the file changed just before
+    the start or while the process runs, which pivot cannot tell apart, with the fix of running
+    again, not of importing the module from elsewhere."""
+    module = _helper_saved_before_start(tmp_path, monkeypatch, -loaded_source._START_TICK_NS // 2)
+
+    for text in _helper_reason_and_warning(module, caplog):
+        assert _AT_START in text, text
+        assert _RUN_AGAIN in text, text
+        assert _ELSEWHERE not in text, text
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="Pivot measures a step of the wall clock against the boot clock, which only Linux has",
+)
+def test_a_module_saved_just_before_the_start_is_said_to_change_at_it_after_the_clock_steps_back(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The file is saved 0.1 s before the start as the wall clock read it when Pivot was
+    imported. The wall clock has stepped back since, which moves the start Pivot reads before the
+    save by the step. Its record and the warning of a stage that uses it still say the file
+    changed just before the start or while the process runs, with the fix of running again, not
+    that it changed after the start, with the fix of importing it from elsewhere."""
+    path = tmp_path / "saved.py"
+    path.write_text('def value():\n    return "v1"\n')
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    module = helpers.import_before_recorder(path, monkeypatch)
+    saved = max(path.stat().st_ctime_ns, path.lstat().st_ctime_ns)
+    started = loaded_source._process_start_ns()
+    assert started is not None
+    # The wall clock less the boot clock read this much more at import than it reads now.
+    stepped_back = saved + 100_000_000 - started
+    monkeypatch.setattr(
+        loaded_source,
+        "_WALL_AT_BOOT_ON_IMPORT_NS",
+        loaded_source._WALL_AT_BOOT_ON_IMPORT_NS + stepped_back,
+    )
+
+    for text in _helper_reason_and_warning(module, caplog):
         assert _AT_START in text, text
         assert _RUN_AGAIN in text, text
         assert _ELSEWHERE not in text, text

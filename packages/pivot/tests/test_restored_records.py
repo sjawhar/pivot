@@ -1,8 +1,9 @@
 """A child Pivot starts reads the run's earlier writes through its records (`restored_records`):
 the pipes it asks the parent for an object's bytes on (`serve`, through `view_finder.asked`), the
-reads of either end (`_Reader`), and the bytecode a file it reads may have cached beside it,
-which the parent's lookup and the child's import take only for a file no write changes, and
-which the run's restore of that file removes, as its prediction foresees."""
+reads of either end (`_Reader`), the relay of the asks of the processes the child starts
+(`Relay`), and the bytecode a file it reads may have cached beside it, which the parent's lookup
+and the child's import take only for a file no write changes, and which the run's restore of
+that file removes, as its prediction foresees."""
 
 import contextlib
 import errno
@@ -12,9 +13,12 @@ import importlib.util
 import marshal
 import os
 import pathlib
+import select
 import struct
 import subprocess
 import sys
+import threading
+import time
 import tracemalloc
 from typing import NamedTuple
 
@@ -134,6 +138,143 @@ def test_a_reader_whose_pipe_ends_mid_answer_fails() -> None:
 
     assert size == b"10"
     assert line is None
+
+
+def _helper_answered(relay: restored_records.Relay) -> None:
+    """Read the parent's answers through `relay` as a wait for a process the child started does
+    (`import_origin._awaited`), until it reads none, for at most 10 s."""
+    poller = select.poll()
+    poller.register(relay.answers, select.POLLIN)
+    ends = time.monotonic() + 10
+    while relay.busy and time.monotonic() < ends:
+        if poller.poll(100):
+            relay.read()
+
+
+def _helper_framed(data: bytes) -> bytes:
+    return b"%d\n" % len(data) + data
+
+
+def test_a_relayed_answer_whose_asker_left_is_read_whole_and_the_next_ask_gets_its_own(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A process asks through the relay for an object of 300 KiB, more than one read of a pipe
+    takes, and is gone after the first read of its answer: the rest of that answer is read and
+    dropped, so the next ask gets its own object's bytes; and the parent's end of the pipe, which
+    the child's own asks read too, stays blocking."""
+    large = bytes(range(256)) * 1200
+    small = b"VALUE = 1\n"
+    large_key, small_key = (xxhash.xxh64(data).hexdigest() for data in (large, small))
+    objects = _helper_objects(tmp_path, {large_key: large, small_key: small})
+    left, later = bytearray(), bytearray()
+
+    with view_finder.asked(objects) as ask:
+        assert ask is not None
+        relay = restored_records.Relay(*ask, threading.Lock())
+        relay.ask(large_key.encode(), left)
+        select.select([relay.answers], [], [], 10)
+        relay.read()
+        relay.leave(left)
+        relay.ask(small_key.encode(), later)
+        _helper_answered(relay)
+        blocking = os.get_blocking(ask[1])
+
+    assert later == _helper_framed(small)
+    assert 0 < len(left) < len(large)
+    assert _helper_framed(large).startswith(left)
+    assert blocking
+
+
+@pytest.mark.parametrize(
+    "size", [0, 10, 300 * 1024], ids=["empty", "within-one-read", "over-many-reads"]
+)
+def test_a_relayed_answer_is_given_whole_as_the_parent_frames_it(
+    tmp_path: pathlib.Path, size: int
+) -> None:
+    """The relay gives the process that asked the parent's answer as `serve` frames it, an empty
+    object's included, and reads no more once it is whole."""
+    data = bytes(range(256)) * (size // 256) + b"x" * (size % 256)
+    key = xxhash.xxh64(data).hexdigest()
+    into = bytearray()
+
+    with view_finder.asked(_helper_objects(tmp_path, {key: data})) as ask:
+        assert ask is not None
+        relay = restored_records.Relay(*ask, threading.Lock())
+        relay.ask(key.encode(), into)
+        _helper_answered(relay)
+        busy = relay.busy
+
+    assert (busy, into) == (False, _helper_framed(data))
+
+
+def test_the_relay_passes_on_no_ask_while_the_childs_own_ask_holds_the_pipes(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A thread of the child holds the lock of the parent's pipes for its own ask: the relay
+    passes on no ask until it is free, then passes it on and frees the lock once its answer is
+    whole."""
+    data = b"VALUE = 1\n"
+    key = xxhash.xxh64(data).hexdigest()
+    asking = threading.Lock()
+    into = bytearray()
+
+    with view_finder.asked(_helper_objects(tmp_path, {key: data})) as ask:
+        assert ask is not None
+        relay = restored_records.Relay(*ask, asking)
+        with asking:
+            relay.ask(key.encode(), into)
+            held = relay.busy
+        relay.pass_on()
+        _helper_answered(relay)
+
+    assert (held, into, asking.locked()) == (False, _helper_framed(data), False)
+
+
+def test_a_relaying_child_gives_no_process_it_starts_the_parents_pipes(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The parent hands the child its pipes as inheritable descriptors: once the child relays
+    the asks of the processes it starts, a process it starts no longer inherits them."""
+    asks, answers = os.pipe(), os.pipe()
+    try:
+        for fd in (asks[1], answers[0]):
+            os.set_inheritable(fd, True)
+        backend = restored_records.RecordsBackend({}, path_walk, (asks[1], answers[0]))
+        backend.relay()
+        inherited = [os.get_inheritable(fd) for fd in (asks[1], answers[0])]
+    finally:
+        for fd in (*asks, *answers):
+            os.close(fd)
+
+    assert inherited == [False, False]
+
+
+def test_a_process_the_child_forked_asks_the_parent_for_nothing(tmp_path: pathlib.Path) -> None:
+    """A process the child forks without exec holds the child's pipes: its read of a restored
+    file fails without an ask, so it cannot take an answer meant for the child."""
+    key = xxhash.xxh64(b"VALUE = 1\n").hexdigest()
+    placed = tmp_path / "proj" / "gen_mod.py"
+    records = {str(placed): restored_records.record(0o100444, restored_records.digest_payload(key))}
+    (asks_read, asks_write), (answers_read, answers_write) = os.pipe(), os.pipe()
+    backend = restored_records.RecordsBackend(records, path_walk, (asks_write, answers_read))
+    pid = os.fork()
+    if pid == 0:
+        code = 2
+        try:
+            os.close(answers_write)
+            backend.read_bytes(str(placed))
+        except OSError as error:
+            code = 0 if error.errno == errno.EIO else 3
+        finally:
+            os._exit(code)
+    for fd in (asks_write, answers_read, answers_write):
+        os.close(fd)
+    status = os.waitpid(pid, 0)[1]
+    with os.fdopen(asks_read, "rb") as asked:
+        written = asked.read()
+
+    assert os.waitstatus_to_exitcode(status) == 0
+    assert written == b""
 
 
 # Three sources of one size: the disk's before the run, the restore's, and the one the cached

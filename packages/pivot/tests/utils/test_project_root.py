@@ -1,10 +1,17 @@
 import contextlib
 import os
+import sys
+import threading
+import types
+import typing
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
 from pivot import exceptions, project
+
+type _Trace = Callable[[types.FrameType, str, object], _Trace | None]
 
 
 def _helper_counted_lookups(monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -221,35 +228,133 @@ def test_no_project_is_kept_for_the_working_directory_it_was_looked_for_from_unt
     assert looked == [str(first), str(second), str(second)]
 
 
-def test_a_lookup_that_finds_no_project_keeps_a_root_another_thread_bound_meanwhile(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@typing.final
+class _SecondThreadBinding:
+    """`root` bound (`project.bound_root`) by a second thread from `start` until `leave`, with
+    `project._root_lock` replaced by a lock that reports a thread finding it held: `start`
+    returns once that thread has bound `root` or waits for a lookup to release the lock."""
+
+    def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._root = root
+        self._lock = threading.Lock()
+        self._settled = threading.Event()
+        self._inside = threading.Event()
+        self._leave = threading.Event()
+        self._thread = threading.Thread(target=self._binding)
+        monkeypatch.setattr(project, "_root_lock", self)
+
+    def __enter__(self) -> None:
+        if not self._lock.acquire(blocking=False):
+            self._settled.set()
+            self._lock.acquire()
+
+    def __exit__(self, *_exc: object) -> None:
+        self._lock.release()
+
+    def _binding(self) -> None:
+        with project.bound_root(self._root):
+            self._inside.set()
+            self._settled.set()
+            self._leave.wait(timeout=60)
+
+    def start(self) -> None:
+        self._thread.start()
+        self._settled.wait(timeout=60)
+
+    def bound(self) -> bool:
+        """Whether the second thread is inside its block."""
+        return self._inside.wait(timeout=60)
+
+    def leave(self) -> None:
+        self._leave.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=60)
+
+
+def _helper_paused_once(
+    call: Callable[[], Path | None],
+    code: types.CodeType,
+    variable: str | None,
+    pause: Callable[[], None],
+) -> list[Path | None]:
+    """What `call()` gives on a new thread (nothing where it raises), which runs `pause()` once:
+    as it enters a frame of `code` where `variable` is None, else at the first line traced in such
+    a frame with `variable` bound."""
+    given = list[Path | None]()
+    paused = list[bool]()
+
+    def local_trace(frame: types.FrameType, event: str, arg: object) -> _Trace | None:
+        if not paused and event == "line" and variable in frame.f_locals:
+            paused.append(True)
+            pause()
+        return local_trace
+
+    def global_trace(frame: types.FrameType, event: str, arg: object) -> _Trace | None:
+        if frame.f_code is not code:
+            return None
+        if variable is not None:
+            return local_trace
+        if not paused:
+            paused.append(True)
+            pause()
+        return None
+
+    def calling() -> None:
+        sys.settrace(global_trace)
+        try:
+            given.append(call())
+        finally:
+            sys.settrace(None)
+
+    thread = threading.Thread(target=calling)
+    thread.start()
+    thread.join(timeout=60)
+    return given
+
+
+@pytest.mark.parametrize(
+    ("with_project", "paused_in", "variable", "found_name"),
+    [
+        pytest.param(False, project.find_project_root, None, None, id="no-project-walking-up"),
+        pytest.param(True, project.find_project_root, None, "bound", id="a-project-walking-up"),
+        pytest.param(False, project._NoProject.__new__, None, None, id="no-project-before-keeping"),
+        pytest.param(
+            True, project.get_project_root, "current", "work", id="a-project-after-reading"
+        ),
+    ],
+)
+def test_a_root_a_second_thread_binds_during_a_lookup_stays_bound(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    with_project: bool,
+    paused_in: types.FunctionType,
+    variable: str | None,
+    found_name: str | None,
 ) -> None:
-    """A `project_root_if_any` that finds no project above the working directory while another
-    thread binds a root (`bound_root`, entered while the lookup walks up) leaves that root bound:
-    inside the block, `get_project_root` gives it."""
+    """A second thread binds a root (`bound_root`) while a lookup on another thread is paused: as
+    it walks up from the working directory, to no project (`project_root_if_any`) or to one
+    (`get_project_root`); as it makes the record of no project it is about to keep; or once it has
+    read the root kept, before it keeps the project it found. The bound root stays bound in the
+    second thread's block. The lookup gives it where the lookup read the root after the bind, and
+    otherwise gives what it found, the bind waiting for it to keep that."""
     work = tmp_path.resolve() / "work"
-    work.mkdir()
+    (work / ".pivot" if with_project else work).mkdir(parents=True)
     bound = tmp_path.resolve() / "bound"
     (bound / ".pivot").mkdir(parents=True)
     assert not any((parent / ".pivot").exists() for parent in work.parents)
     monkeypatch.chdir(work)
     project.forget_root()
-    real = project.find_project_root
-    binds = list[Path]()
+    lookup = project.get_project_root if with_project else project.project_root_if_any
+    binding = _SecondThreadBinding(bound, monkeypatch)
+    try:
+        found = _helper_paused_once(lookup, paused_in.__code__, variable, binding.start)
+        assert binding.bound()
+        held = project.project_root_if_any()
+    finally:
+        binding.leave()
 
-    with contextlib.ExitStack() as blocks:
-
-        def binding() -> Path:
-            if not binds:
-                binds.append(bound)
-                blocks.enter_context(project.bound_root(bound))
-            return real()
-
-        monkeypatch.setattr(project, "find_project_root", binding)
-        found = project.project_root_if_any()
-        held = project.get_project_root()
-
-    assert [found, held] == [None, bound]
+    expected = None if found_name is None else tmp_path.resolve() / found_name
+    assert [found, held] == [[expected], bound]
 
 
 # --- Tests for resolve_path() ---

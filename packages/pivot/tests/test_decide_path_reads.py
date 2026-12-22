@@ -424,18 +424,25 @@ WORKER_CONFIRM = (
     + "confirms where a worker would import a module (``loaded_source._confirm``), which imports "
     + "through the shared overlay given every change the run's earlier writes make, as they "
     + "leave each path (``view_finder.overlay_records``), and reads the disk where no record "
-    + "covers a path; or, in that interpreter, starts a process that imports one package apart "
-    + "through the same overlay: a copy of it forked once the overlay is installed "
+    + "covers a path. Its startup, which it runs itself (``import_origin._site_through``), finds "
+    + "each module and lists each site directory and reads each ``.pth`` file through that "
+    + "overlay too, and a module startup imported keeps that origin, as in a worker. A kept "
+    + "report is reused only under the same changes and the place this process "
+    + "finds the module through the same foresight (``find_worker_spec(name, foresee)``), while "
+    + "every read that interpreter observed answers the same (``fingerprint.import_read``) and at "
+    + "the same generation of the run's writes (``run_writes.disk_writes``). A file that code it "
+    + "runs reads itself, outside the import system, is read as the disk stands before the run: a "
+    + "listed difference (``docs/concepts/caching.md``)."
+)
+CONFIRM_PROCESS = (
+    "It runs only in the interpreter that confirms where a worker imports a module "
+    + "(``loaded_source._confirm``), once that interpreter's overlay of every change the run's "
+    + "earlier writes make is installed, and starts there a process that imports one package "
+    + "apart through it: a copy of that interpreter forked with the overlay "
     + "(``import_origin._forked``), or a new interpreter started as it was and given the same "
-    + "changes and search path on its standard input (``import_origin._spawned``): called from a "
-    + "process with no such overlay, either would read the disk as it stands. A module that "
-    + "interpreter's startup imported keeps that origin, as in a worker. A kept report is reused "
-    + "only under the same changes and the place this process finds the module through the same "
-    + "foresight (``find_worker_spec(name, foresee)``), while every read that interpreter "
-    + "observed answers the same (``fingerprint.import_read``) and at the same generation of the "
-    + "run's writes (``run_writes.disk_writes``). A file that code it runs reads itself, outside "
-    + "the import system, is read as the disk stands before the run: a listed difference "
-    + "(``docs/concepts/caching.md``)."
+    + "changes and search path on its standard input (``import_origin._spawned``). Its claim is "
+    + "where it runs: called in any other process, a view given included, it starts a process "
+    + "that reads the disk as it stands, so each caller answers for that place."
 )
 START_REFUSAL = (
     "It gives no foresight (None, which its holder reads as the disk) only to the run's start, "
@@ -525,6 +532,7 @@ REASONS: tuple[str, ...] = (
     DISK_IDENTITY,
     DISK_DEFAULT,
     WORKER_CONFIRM,
+    CONFIRM_PROCESS,
     START_REFUSAL,
     REMOTE_STATE,
 )
@@ -542,16 +550,18 @@ CALLER_REASONS = frozenset(
         PVT_SIDECAR,
         DISK_DEFAULT,
         WORKER_CONFIRM,
+        CONFIRM_PROCESS,
         LOCK_PROBE,
     }
 )
 """The reasons whose claim holds only where the function is called: no prediction calls it, it
-runs at the start or the record's end, a read through the view in its caller came first, its
-caller gives what it reads by in place of the disk, or its caller gives the interpreter that
-confirms a worker's imports the changes its view records. A call of a function listed with one,
-or of a function of a module outside ``MODULES`` that reads, that passes it no view, is a read
-outside the view in the caller too (``decide_path_scan.readers``). A reason is prose, so a reader
-classes it here and in the sets below; the caller reason test keeps them one partition."""
+runs at the start, the record's end or in the interpreter that confirms a worker's imports, a
+read through the view in its caller came first, its caller gives what it reads by in place of
+the disk, or its caller gives that interpreter the changes its view records. A call of a
+function listed with one, or of a function of a module outside ``MODULES`` that reads, that
+passes it no view, is a read outside the view in the caller too (``decide_path_scan.readers``).
+A reason is prose, so a reader classes it here and in the sets below; the caller reason test
+keeps them one partition."""
 
 CHECKED_REASONS = frozenset(
     {
@@ -583,12 +593,13 @@ through the view, so the guard pins each such caller outside a view's own code i
 the call among what it asks (``decide_path_scan.read_contexts``' ``checked``): a new caller, or
 a new call in one, fails until its checks are read again."""
 
-PLACE_REASONS = frozenset({NOT_PREDICTED, START, RECORD_END})
+PLACE_REASONS = frozenset({NOT_PREDICTED, START, RECORD_END, CONFIRM_PROCESS})
 """The reasons of ``CALLER_REASONS`` whose claim is where the function runs: no prediction calls
-it, it runs at the start, or at the record's end. A view its caller gives it answers for none of
-them, so such a call is a read in the caller still (``decide_path_scan.ReadContext.unanswered``),
-which answers for it. With ``CALLER_CHECKS`` and the reasons a caller answers for by what it
-gives (``DISK_DEFAULT``'s parameter, ``WORKER_CONFIRM``'s changes), they are every caller reason
+it, it runs at the start, at the record's end, or in the interpreter that confirms a worker's
+imports. A view its caller gives it answers for none of them, so such a call is a read in the
+caller still (``decide_path_scan.ReadContext.unanswered``), which answers for it. With
+``CALLER_CHECKS`` and the reasons a caller answers for by what it gives (``DISK_DEFAULT``'s
+parameter, ``WORKER_CONFIRM``'s changes), they are every caller reason
 (``test_each_caller_reason_rests_on_a_check_a_place_or_what_the_caller_gives``)."""
 
 OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
@@ -878,6 +889,7 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
     },
     "executor/core.py": {
         "_cleanup_worker_pool": {"create_fresh_executor(1, idle_timeout_s=None)": NOT_PREDICTED},
+        "create_manager": {"managers.SyncManager(ctx=mp.get_context('spawn'))": NOT_PREDICTED},
         "_ensure_cleanup_registered": {"_cleanup_worker_pool": NOT_PREDICTED},
         "create_executor": {
             "_get_executor(max_workers, idle_timeout_s=idle_timeout_s)": NOT_PREDICTED
@@ -1119,7 +1131,7 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
             "regular_file.open_regular_file(held)": CACHE_OBJECTS,
             "regular_file.open_regular_file(path)": VIEW,
             "regular_file.open_regular_file(path) #2": VIEW,
-            "regular_file.open_regular_file(self.resolve(form))": VIEW,
+            "regular_file.open_regular_file(resolved.path)": VIEW,
         },
         "Foreseen._lstat": {"os.lstat(path)": VIEW, "self.bit_kept": VIEW_HELPER},
         "Foreseen._stat": {
@@ -1395,7 +1407,6 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         "record": {"os.path.realpath(filename)": LOADED_SOURCE},
         "record_loaded_module": {"os.path.realpath(filename)": LOADED_SOURCE},
         "record_modules": {"os.path.realpath(filename)": LOADED_SOURCE},
-        "_record_refused_source": {"os.path.realpath(filename)": LOADED_SOURCE},
         "record_unseen_modules": {"os.path.realpath(filename)": LOADED_SOURCE},
     },
     "import_origin.py": {
@@ -1414,26 +1425,26 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         },
         "report_worker_origins": {
             "_answered(changed, given.path, package, group)": WORKER_CONFIRM,
-            "_apart(given, records, facts, changed, package, group, report_fd)": WORKER_CONFIRM,
-            "of_module(module)": WORKER_CONFIRM,
+            "_apart(given, records, facts, changed, package, group, report_fd, relay)": WORKER_CONFIRM,
+            "of_module(module, realpath=changed.realpath)": WORKER_CONFIRM,
+            "changed.realpath": WORKER_CONFIRM,
         },
         "_answered": {"_origins_of(changed, path, package, group)": WORKER_CONFIRM},
         "_apart": {
             "_copied": WORKER_CONFIRM,
-            "_forked(until, relay, _copied, facts, changed, given.path, package, group)": WORKER_CONFIRM,
-            "_spawned(report_fd, os.fsencode('\\x00'.join([*asked, *given.path])), given.environ(), until, relay)": WORKER_CONFIRM,
+            "_forked(deadline, given.changes, relay, _copied, facts, changed, given.path, package, group)": CONFIRM_PROCESS,
+            "_spawned(report_fd, given, records, group, deadline, relay)": CONFIRM_PROCESS,
         },
         "_copied": {"_answered(changed, path, package, group)": WORKER_CONFIRM},
         "_origins_of": {
             "find_spec(name, path, path_finder=changed.path_spec, package_path=loaded_path)": WORKER_CONFIRM,
             "of_spec(spec, realpath=changed.realpath)": WORKER_CONFIRM,
-            "changed.realpath": WORKER_CONFIRM,
         },
         "ask_finder": {"find(fullname, search)": THIRD_PARTY_FINDER},
         "_threads": {"os.listdir('/proc/self/task')": KERNEL},
-        "_forked": {"os.fork()": WORKER_CONFIRM},
+        "_forked": {"os.fork()": CONFIRM_PROCESS},
         "_spawned": {
-            "os.posix_spawn(sys.executable, command, environ, file_actions=[(os.POSIX_SPAWN_DUP2, inputs, 0), (os.POSIX_SPAWN_OPEN, 1, os.devnull, os.O_WRONLY, 0), (os.POSIX_SPAWN_DUP2, report, report_fd)], setpgroup=0)": WORKER_CONFIRM
+            "os.posix_spawn(sys.executable, command, given.environ(), file_actions=[(os.POSIX_SPAWN_DUP2, inputs, 0), (os.POSIX_SPAWN_OPEN, 1, os.devnull, os.O_WRONLY, 0), (os.POSIX_SPAWN_DUP2, report, report_fd)], setpgroup=0)": CONFIRM_PROCESS
         },
     },
     "installed_distributions.py": {
@@ -1484,6 +1495,7 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
             "executor_core.create_fresh_executor(self._max_workers, idle_timeout_s=idle_timeout_s)": NOT_PREDICTED,
             "executor_core.restart_workers(self._max_workers, warm_workers=warm_workers, idle_timeout_s=idle_timeout_s)": NOT_PREDICTED,
         },
+        "WorkerPool._new_output_queue": {"executor_core.create_manager()": NOT_PREDICTED},
         "WorkerPool.restart": {
             # The run's reload, before its next run starts any worker
             "refuse_hidden_dependencies(loader_modules, foresee=None)": NOT_PREDICTED,
@@ -1497,6 +1509,7 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
             "executor_core.create_executor(self._max_workers, idle_timeout_s=idle_timeout_s)": NOT_PREDICTED,
             "self._replace_executor(idle_timeout_s)": NOT_PREDICTED,
             "self._replace_executor(idle_timeout_s) #2": NOT_PREDICTED,
+            "self._new_output_queue": NOT_PREDICTED,
         },
         "_file_stamp": {
             "os.stat(path)": NOT_PREDICTED,
@@ -1577,6 +1590,7 @@ NOT_CONTENT = frozenset(
         DISK_DEFAULT,
         THIRD_PARTY_FINDER,
         WORKER_CONFIRM,
+        CONFIRM_PROCESS,
         PROBE_DISK,
         REMOTE_STATE,
     }
@@ -1633,6 +1647,7 @@ EXCEPTIONS: dict[str, dict[str, tuple[str, ...]]] = {
         "_get_executor": (
             "loky.get_reusable_executor(max_workers=_reusable_worker_target(max_workers, kill_workers=kill_workers, requested_kwargs=requested_kwargs), timeout=idle_timeout_s, kill_workers=kill_workers, reuse=False if kill_workers else 'auto', job_reducers=_JOB_REDUCERS, context=_WORKER_CONTEXT, initializer=_init_worker, initargs=typing.cast('tuple[object, ...]', requested_kwargs['initargs']))",
         ),
+        "create_manager": ("managers.SyncManager(ctx=mp.get_context('spawn'))",),
         "start_resource_trackers": (
             "multiprocessing.resource_tracker.ensure_running()",
             "loky.backend.resource_tracker.ensure_running()",
@@ -1658,10 +1673,9 @@ EXCEPTIONS: dict[str, dict[str, tuple[str, ...]]] = {
         "_namespace": ("os.path.realpath",),
         "_origins_of": (
             "find_spec(name, path, path_finder=changed.path_spec, package_path=loaded_path)",
-            "changed.realpath",
         ),
         "_spawned": (
-            "os.posix_spawn(sys.executable, command, environ, file_actions=[(os.POSIX_SPAWN_DUP2, inputs, 0), (os.POSIX_SPAWN_OPEN, 1, os.devnull, os.O_WRONLY, 0), (os.POSIX_SPAWN_DUP2, report, report_fd)], setpgroup=0)",
+            "os.posix_spawn(sys.executable, command, given.environ(), file_actions=[(os.POSIX_SPAWN_DUP2, inputs, 0), (os.POSIX_SPAWN_OPEN, 1, os.devnull, os.O_WRONLY, 0), (os.POSIX_SPAWN_DUP2, report, report_fd)], setpgroup=0)",
         ),
         "_threads": ("os.listdir('/proc/self/task')",),
         "ask_finder": ("find(fullname, search)",),
@@ -1671,6 +1685,7 @@ EXCEPTIONS: dict[str, dict[str, tuple[str, ...]]] = {
         ),
         "of_module": ("os.path.realpath",),
         "of_spec": ("os.path.realpath",),
+        "report_worker_origins": ("changed.realpath",),
     },
     "installed_distributions.py": {
         "<module>": ("pathlib.Path(prefix).resolve()",),
@@ -1691,7 +1706,6 @@ EXCEPTIONS: dict[str, dict[str, tuple[str, ...]]] = {
         "record": ("os.path.realpath(filename)",),
         "record_loaded_module": ("os.path.realpath(filename)",),
         "record_modules": ("os.path.realpath(filename)",),
-        "_record_refused_source": ("os.path.realpath(filename)",),
         "record_unseen_modules": ("os.path.realpath(filename)",),
     },
     "parameters.py": {
@@ -2183,13 +2197,13 @@ CHECKS: dict[str, dict[str, tuple[str, ...]]] = {
             "self._restored_at",
         ),
         "Foreseen.untouched": ("self._walk",),
-        "Foreseen._recorded_lstat": ("self._deletes_entry", "self._walk"),
+        "Foreseen._recorded_lstat": ("self._deletes_entry", "self._stat", "self._walk"),
         "Foreseen.keep_write_bit": ("self._add_bit",),
         "Foreseen.open_regular": (
             "_spelling_problem",
+            "self._restored_at",
+            "self._walk",
             "self.removed",
-            "self.resolve",
-            "self.restored",
             "self.untouched",
         ),
         "Foreseen.read_only": ("disk.DISK.read_only", "self._walk"),
@@ -2545,6 +2559,7 @@ WRITES_OUTSIDE: dict[str, dict[str, str]] = {
     },
     "parameters.py": {
         "_create_secret_key": CONTROL_WRITES,
+        "_open_no_follow": CONTROL_WRITES,
     },
     "fingerprint.py": {
         "_save_manifest_snapshot": CONTROL_WRITES,
@@ -3998,11 +4013,12 @@ def _helper_making_opens(
     outside: Mapping[str, Mapping[str, Mapping[str, str]]], trees: Mapping[str, ast.Module]
 ) -> list[str]:
     """Each ``os.open`` ``outside`` lists for a probe of a lock (``LOCK_PROBE``, ``FLOCK_SUPPORT``)
-    whose flags make or change a file (``_MAKING_FLAGS``), or that names no flag the scan can read
-    (flags a caller gives), by module and function: each call its entry names in the function's
-    source (``trees``) that calls ``open`` on a name the module or the function binds to ``os``,
-    with the flags it gives, a name its function or its module binds standing for those it binds
-    (``_helper_bound_flags``, ``decide_path_scan.open_flags``)."""
+    whose flags make or change a file (``_MAKING_FLAGS``), or hold bits the guard cannot read
+    (``decide_path_scan.unread_flags``, the write scan's rule: flags a caller gives), by module
+    and function: each call its entry names in the function's source (``trees``) that calls
+    ``open`` on a name the module or the function binds to ``os``, with the flags it gives, a
+    name its function or its module binds standing for those it binds (``_helper_bound_flags``,
+    ``decide_path_scan.open_flags``)."""
     found = list[str]()
     for module, entries in outside.items():
         for function, given in entries.items():
@@ -4030,7 +4046,7 @@ def _helper_making_opens(
                 ):
                     continue
                 flags = decide_path_scan.open_flags(call, bound)
-                if flags & _MAKING_FLAGS or not any(flag.startswith("O_") for flag in flags):
+                if flags & _MAKING_FLAGS or decide_path_scan.unread_flags(call, bound):
                     found.append(f"{module}: {function}: {ast.unparse(call)}")
     return sorted(found)
 
@@ -4088,6 +4104,18 @@ def _helper_making_opens(
             id="a-probe-given-flags-its-caller-chooses",
         ),
         pytest.param(
+            "import os\n\n\ndef f(landing, extra):\n    return os.open(landing, os.O_RDWR | extra)\n",
+            {"os.open(landing, os.O_RDWR | extra)": FLOCK_SUPPORT},
+            ["m.py: f: os.open(landing, os.O_RDWR | extra)"],
+            id="a-probe-given-a-known-flag-beside-bits-its-caller-chooses",
+        ),
+        pytest.param(
+            "import os\n\n\ndef f(landing):\n    return os.open(landing, os.O_RDWR | 64)\n",
+            {"os.open(landing, os.O_RDWR | 64)": LOCK_PROBE},
+            ["m.py: f: os.open(landing, os.O_RDWR | 64)"],
+            id="a-probe-given-a-known-flag-beside-a-number",
+        ),
+        pytest.param(
             "import os\n\n\n"
             + "def f(landing):\n    flags = os.O_RDWR | os.O_NONBLOCK\n"
             + "    return os.open(landing, flags)\n",
@@ -4111,8 +4139,9 @@ def test_a_probe_of_a_lock_opens_it_with_no_flag_that_writes_or_makes(
     .exclusive_try``; ``FLOCK_SUPPORT``: ``artifact_lock.flock_refused``) opens a file that
     stands, to read and write or read-only, with no flag that makes it or changes its bytes
     (``_MAKING_FLAGS``), so in a prediction the probe changes nothing on the disk: an open given
-    such a flag, spelled out or bound to a name of its function or its module, or flags its
-    caller chooses, which the guard cannot read, fails here."""
+    such a flag, spelled out or bound to a name of its function or its module, or bits the guard
+    cannot read (flags its caller chooses, alone or beside a known flag, or a number), fails
+    here."""
     outside = {**OUTSIDE, "m.py": {"f": added}}
 
     assert _helper_making_opens(outside, {**sources, "m.py": ast.parse(source)}) == making, (
@@ -6386,13 +6415,31 @@ def test_write_helpers_resolve_imports_inside_the_calling_function(
             {"f": ["os.open"]},
             id="flags-not-written-out",
         ),
+        pytest.param(
+            "def f(path, extra):\n    return os.open(path, os.O_RDONLY | extra)\n",
+            {"f": ["os.open"]},
+            id="a-read-flag-beside-bits-its-caller-chooses",
+        ),
+        pytest.param(
+            "def f(path):\n    return os.open(path, os.O_RDONLY | 64)\n",
+            {"f": ["os.open"]},
+            id="a-read-flag-beside-a-number",
+        ),
+        pytest.param(
+            "def f(path, strict):\n"
+            + "    return os.open(path, (os.O_NOFOLLOW if strict else os.O_RDONLY) | os.O_CLOEXEC)\n",
+            {},
+            id="read-flags-a-conditional-chooses-between",
+        ),
     ],
 )
 def test_an_os_open_writes_by_the_flags_its_module_binds(
     source: str, writes: dict[str, list[str]]
 ) -> None:
     """An ``os.open`` whose flags are a name its module binds at its top writes by the flags that
-    name binds, and one whose flags are not written out counts as writing."""
+    name binds, and one whose flags hold bits the scan cannot read counts as writing
+    (``decide_path_scan.unread_flags``, the lock probe's rule too): flags a caller gives, alone or
+    beside a known flag, or a number; a conditional's test only chooses between flags."""
     tree = ast.parse(source)
     found = decide_path_scan.module_writes(_helper_write_context(tree), tree)
 
@@ -7211,9 +7258,9 @@ def test_a_fingerprint_read_taken_back_to_the_disk_fails_the_guard(
             "refuse_hidden_dependencies",
             [
                 (
-                    "    executor_core._ensure_deterministic_environment()",
+                    "    admission.refuse_hidden_dependencies(",
                     "    foresee = None if loader_modules else foresee\n"
-                    + "    executor_core._ensure_deterministic_environment()",
+                    + "    admission.refuse_hidden_dependencies(",
                 )
             ],
             [
@@ -7401,6 +7448,66 @@ def test_a_read_held_only_by_its_call_or_its_checks_fails_the_guard(
 
 _SIDECARS = "    root_prefix = os.path.join(root, '')\n"
 """The first statement of ``ownership._find_sidecars``, after which a mutation reads."""
+
+_STARTERS = (
+    ("_posixsubprocess", "fork_exec"),
+    ("asyncio", "create_subprocess_exec"),
+    ("asyncio", "create_subprocess_shell"),
+    ("concurrent.futures", "ProcessPoolExecutor"),
+    ("concurrent.futures.process", "ProcessPoolExecutor"),
+    ("loky", "ProcessPoolExecutor"),
+    ("loky", "get_reusable_executor"),
+    ("loky.backend.fork_exec", "fork_exec"),
+    ("loky.backend.resource_tracker", "ensure_running"),
+    ("loky.process_executor", "ProcessPoolExecutor"),
+    ("loky.reusable_executor", "get_reusable_executor"),
+    ("multiprocessing", "Manager"),
+    ("multiprocessing", "Pool"),
+    ("multiprocessing", "Process"),
+    ("multiprocessing.forkserver", "ensure_running"),
+    ("multiprocessing.managers", "BaseManager"),
+    ("multiprocessing.managers", "SharedMemoryManager"),
+    ("multiprocessing.managers", "SyncManager"),
+    ("multiprocessing.pool", "Pool"),
+    ("multiprocessing.resource_tracker", "ensure_running"),
+    *(
+        ("os", name)
+        for name in (
+            "execl",
+            "execle",
+            "execlp",
+            "execlpe",
+            "execv",
+            "execve",
+            "execvp",
+            "execvpe",
+            "fork",
+            "forkpty",
+            "popen",
+            "posix_spawn",
+            "posix_spawnp",
+            "spawnl",
+            "spawnle",
+            "spawnlp",
+            "spawnlpe",
+            "spawnv",
+            "spawnve",
+            "spawnvp",
+            "spawnvpe",
+            "system",
+        )
+    ),
+    *(
+        ("posix", name)
+        for name in ("execv", "execve", "fork", "forkpty", "posix_spawn", "posix_spawnp", "system")
+    ),
+    ("pty", "fork"),
+    ("pty", "spawn"),
+    ("subprocess", "Popen"),
+    ("subprocess", "run"),
+)
+"""Each function, by its module, that starts a process, written out here apart from the scan's
+table (``decide_path_scan.MODULE_READS``), so a starter dropped from that table fails its row."""
 
 _ENTRY = "    projected = self._projection(path)\n"
 """The first statement of ``restored_records.RecordsBackend.entry``, after which a mutation
@@ -8036,6 +8143,53 @@ which a mutation calls."""
                     False,
                     "control-another-function-of-multiprocessing",
                 ),
+                ("posix.fork()", True, "a-process-started-through-posix"),
+                (
+                    "sys.modules.get('os').fork()",
+                    True,
+                    "a-process-started-through-os-got-by-name",
+                ),
+                (
+                    "o = sys.modules['os']\n    o.fork()",
+                    True,
+                    "a-process-started-through-os-looked-up-and-bound",
+                ),
+                (
+                    "ctx = multiprocessing.get_context('spawn')\n    ctx.Process(target=len).start()",
+                    True,
+                    "a-process-started-through-a-bound-multiprocessing-context",
+                ),
+                (
+                    "multiprocessing.get_context('spawn').Pool()",
+                    True,
+                    "a-pool-started-through-a-multiprocessing-context",
+                ),
+                (
+                    "from multiprocessing import managers\n    managers.SyncManager().start()",
+                    True,
+                    "a-manager-process-started",
+                ),
+                ("vars()['lstat'](output_path)", True, "a-read-taken-from-the-scopes-namespace"),
+                (
+                    "globals()['lstat'](output_path)",
+                    True,
+                    "a-read-taken-from-the-modules-namespace",
+                ),
+                (
+                    "locals()['lstat'](output_path)",
+                    True,
+                    "a-read-taken-from-the-functions-namespace",
+                ),
+                (
+                    "multiprocessing.get_context('spawn').cpu_count()",
+                    False,
+                    "control-another-function-of-a-multiprocessing-context",
+                ),
+                (
+                    "vars()['fspath'](output_path)",
+                    False,
+                    "control-another-name-from-the-scopes-namespace",
+                ),
                 (
                     "getattr(os, 'fspath')(output_path)",
                     False,
@@ -8044,6 +8198,16 @@ which a mutation calls."""
                 ("view.listdir(output_path)", False, "a-listing-through-the-view-control"),
                 ("len(root)", False, "a-call-of-no-reader-control"),
             )
+        ],
+        *[
+            pytest.param(
+                "storage/ownership.py",
+                "_find_sidecars",
+                [(_SIDECARS, f"{_SIDECARS}    {module}.{name}()\n")],
+                True,
+                id=f"a-process-started-by-{module}-{name}".replace(".", "-").replace("_", "-"),
+            )
+            for module, name in _STARTERS
         ],
         *[
             pytest.param(
@@ -8081,6 +8245,16 @@ which a mutation calls."""
                     "import_origin._spawned(b'', {}, 0.0)",
                     True,
                     "a-prediction-that-spawns-as-the-confirming-interpreter-does",
+                ),
+                (
+                    "import_origin._forked(0.0, str, foresee)",
+                    True,
+                    "a-prediction-that-forks-given-its-view-as-the-confirming-interpreter-does",
+                ),
+                (
+                    "import_origin._spawned(0, b'', {}, 0.0, foresee)",
+                    True,
+                    "a-prediction-that-spawns-given-its-view-as-the-confirming-interpreter-does",
                 ),
                 (
                     "import_origin.describe(('file', ''))",
@@ -8139,11 +8313,12 @@ def test_a_changed_read_is_reported_and_its_control_is_not(
     walk's own state, however its factory is reached; callers answer for a reader's place or view
     checks, and a partial that gives a reader the view reads through it; native zipimport
     requires the archive's resolution and backend digest; reads held as values, or taken by their
-    name as text, still count; a process started reads the disk itself, by ``subprocess``,
-    ``os``, ``pty``, ``multiprocessing``, ``concurrent.futures``, ``asyncio`` or loky, whatever
-    name its module is bound to or taken by, and a prediction that starts one as the confirming
-    interpreter does answers for it. Each mutation fails the guard at its function, and each
-    control fails it nowhere."""
+    name as text, still count; a process started reads the disk itself, by each starter of
+    ``_STARTERS``, its module named as written, through a name an import or an assignment binds to
+    it, taken by its name as a literal (``sys.modules.get('os')``) or as a ``multiprocessing``
+    context, and a prediction that starts one as the confirming interpreter does answers for it,
+    a view given included. Each mutation fails the guard at its function, and each control fails
+    it nowhere."""
     found = decide_path_scan.module_reads(
         read_contexts[module], _helper_mutated(module, function, changes)
     )

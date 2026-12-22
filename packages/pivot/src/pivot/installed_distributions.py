@@ -43,7 +43,7 @@ from typing import TYPE_CHECKING, NamedTuple, cast
 
 import xxhash
 
-from pivot import depth_bound, distribution_names, installed_distribution_io, project
+from pivot import depth_bound, distribution_names, installed_distribution_io, path_walk, project
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
@@ -67,40 +67,25 @@ INTERPRETER_PREFIXES = tuple(
 )
 
 
-def in_site_packages(path: pathlib.PurePath) -> bool:
+def in_site_packages(path: str | os.PathLike[str]) -> bool:
     """Whether the resolved path `path` lies in a site-packages directory: one of its names is in
     `_SITE_PACKAGE_PATHS`."""
-    return _names_site_packages(os.fspath(path))
+    text = os.fspath(path)
+    return "-packages" in text and any(name in _SITE_PACKAGE_PATHS for name in text.split("/"))
 
 
-def in_library_location(path: pathlib.PurePath) -> bool:
+def in_library_location(path: str | os.PathLike[str]) -> bool:
     """Whether the resolved path `path` lies in a library location: in a site-packages directory
-    (`in_site_packages`), or under one of `INTERPRETER_PREFIXES`."""
-    return library_location(os.fspath(path))
-
-
-def library_location(path: str) -> bool:
-    """`in_library_location` of `path` given as text: the text of a `pathlib.PurePath`, or an
-    absolute path whose directory is normalised and whose last name is any, of which a `.` or an
-    empty one names that directory, as `pathlib` reads it (a file of a chain of links,
-    `installed_distribution_io.Reads.link_chain`). The text decides, with no path built, which
-    costs many times as much: a worker classifies each loaded module's file."""
-    return _names_site_packages(path) or any(
-        lies_in(path, os.fspath(prefix)) for prefix in INTERPRETER_PREFIXES
+    (`in_site_packages`), or under one of `INTERPRETER_PREFIXES`. Given as text, `path` is that
+    of a `pathlib.PurePath`, or an absolute path whose directory is normalised and whose last
+    name is any, of which a `.` or an empty one names that directory, as `pathlib` reads it (a
+    file of a chain of links, `installed_distribution_io.Reads.links`): the text decides, with no
+    path built, which costs many times as much, since a worker classifies each loaded module's
+    file."""
+    text = os.fspath(path)
+    return in_site_packages(text) or any(
+        path_walk.lies_in(text, os.fspath(prefix)) for prefix in INTERPRETER_PREFIXES
     )
-
-
-def lies_in(path: str, directory: str) -> bool:
-    """`pathlib.PurePosixPath(path).is_relative_to(directory)` of `path` as `library_location`
-    takes it and the normalised absolute path `directory`: `path` is `directory` or lies below
-    it. Only `/` is below `/`, as `pathlib` reads the anchor `//` of a path as its own."""
-    if directory == "/":
-        return path.startswith("/") and not path.startswith("//")
-    return path == directory or path.startswith(directory + "/")
-
-
-def _names_site_packages(path: str) -> bool:
-    return "-packages" in path and any(name in _SITE_PACKAGE_PATHS for name in path.split("/"))
 
 
 # The prefix of every key this module makes.
@@ -648,7 +633,7 @@ def install_key_values(
     }
     values = list[str | None]()
     for entry in installed:
-        if entry.name != name or not in_library_location(pathlib.PurePath(entry.site_dir)):
+        if entry.name != name or not in_library_location(entry.site_dir):
             continue
         found = [
             digest
@@ -732,23 +717,25 @@ def scope(path: Sequence[str], pivot_dirs: Collection[str]) -> Scope:
     return Scope(_absolute_path(path), frozenset(pivot_dirs))
 
 
-def sys_path_scope(pivot_dirs: Callable[[], Collection[str]]) -> Scope | None:
-    """The scope of the worker path of this process's `sys.path` and pivot's directories
-    `pivot_dirs()`, worked out from one copy of `sys.path` and kept for it until `sys.path`
-    changes or `reset`: a worker classifies each loaded module's file, and `sys.path` seldom
-    changes between two. None where an entry is empty or relative, whose worker path depends on
-    the directory a worker starts in or the working directory (`loaded_source.worker_path`)."""
+def sys_path_scope(
+    worker_path: Callable[[Iterable[object]], Sequence[str]],
+    pivot_dirs: Callable[[], Collection[str]],
+) -> Scope:
+    """The scope of the worker path of one copy of this process's `sys.path` (`worker_path` of
+    those entries, `loaded_source.worker_path_of`) and of pivot's directories `pivot_dirs()`,
+    kept for that copy until `sys.path` changes or `reset`: a worker classifies each loaded
+    module's file, and `sys.path` seldom changes between two. Not kept where an entry is empty
+    or relative, whose worker path depends on the directory the process started in or on the
+    working directory."""
     global _sys_path_scope
     kept = _sys_path_scope
     if kept is not None and kept[0] == sys.path:
         return kept[1]
     entries = list[object](sys.path)
-    # `loaded_source.worker_path` of these entries, none of which is empty: each `str` one.
-    path = tuple(entry for entry in entries if isinstance(entry, str))
-    if not all(os.path.isabs(entry) for entry in path):
-        return None
-    found = Scope(path, frozenset(pivot_dirs()))
-    _sys_path_scope = (entries, found)
+    path = worker_path(entries)
+    found = scope(path, pivot_dirs())
+    if "" not in entries and all(os.path.isabs(entry) for entry in path):
+        _sys_path_scope = (entries, found)
     return found
 
 
@@ -1160,7 +1147,7 @@ def _projects_own(installed: Installed) -> bool:
     `<venv>/src`) holds library code, which the walk records by name and does not hash, so a
     reached file there that no RECORD lists is refused beside it."""
     return installed.classification.form is InstallForm.INDEX and not in_library_location(
-        pathlib.PurePath(installed.site_dir)
+        installed.site_dir
     )
 
 

@@ -59,18 +59,24 @@ weak reference ``fingerprint._ExpectedDefaults`` holds). A read is also:
 - a call of a function of the standard library that reads files by a name the guard's ``NAMES``
   cannot hold on any receiver (``MODULE_READS``: ``inspect.getsourcefile``,
   ``importlib.metadata.distribution``), and any call of ``subprocess``, or of another function
-  that starts a process (``os.posix_spawn``, ``os.fork``, ``os.execv``, ``pty.fork``,
-  ``multiprocessing.Process``, ``loky.get_reusable_executor``), whose process reads the disk
-  itself (``loaded_source._confirm``'s interpreter, a copy of it); the module named as written,
-  through a name a module or a function binds to it (``import os as o``, ``import subprocess as
-  sp``, the import system's own ``os`` that ``restored_records`` binds as ``_os``), or taken by
-  its name (``__import__('os')``, ``importlib.import_module('os')``, ``sys.modules['os']``);
+  that starts a process (``os.posix_spawn``, ``posix.fork``, ``os.execv``, ``pty.fork``,
+  ``multiprocessing.Process``, ``managers.SyncManager``, ``loky.get_reusable_executor``), whose
+  process reads the disk itself (``loaded_source._confirm``'s interpreter, a copy of it); the
+  module named as written; through a name a module or a function binds to it by an import
+  (``import os as o``, ``import subprocess as sp``) or by an assignment of a module so read
+  (``runner = subprocess``, ``o = sys.modules['os']``, the import system's own ``os`` that
+  ``restored_records`` binds as ``_os``); taken by its name as a literal (``__import__('os')``,
+  ``importlib.import_module('os')``, ``sys.modules['os']``, ``sys.modules.get('os')``); or a
+  ``multiprocessing`` context (``multiprocessing.get_context('spawn').Process``). A module
+  named in any other way (a name computed at run time) is not followed;
 - a read taken by its name as text, called or held as a value: an item of a namespace's mapping
-  (``vars(os)['lstat']``, ``os.__dict__['lstat']``), an attribute taken by its name
-  (``getattr(os, 'lstat')``, ``os.__getattribute__('lstat')``, ``object.__getattribute__(os,
-  'lstat')``, ``operator.attrgetter('lstat')(os)``), a function of ``MODULE_READS`` so taken from
-  its module (``getattr(os, 'fork')``, ``vars(inspect)['getsource']``), and a caller of a method
-  made of its name (``operator.methodcaller('is_file')``, or one applied to such a module,
+  (``vars(os)['lstat']``, ``os.__dict__['lstat']``, ``vars()['lstat']``, ``globals()['lstat']``,
+  ``locals()['lstat']``), an attribute taken by its name (``getattr(os, 'lstat')``,
+  ``os.__getattribute__('lstat')``, ``object.__getattribute__(os, 'lstat')``,
+  ``operator.attrgetter('lstat')(os)``), a function of
+  ``MODULE_READS`` so taken from its module (``getattr(os, 'fork')``,
+  ``vars(inspect)['getsource']``), and a caller of a method made of its name
+  (``operator.methodcaller('is_file')``, or one applied to such a module,
   ``operator.methodcaller('fork')(os)``), but one bound to a name, each call of which is the read
   (below), or compared, which calls nothing;
 - a call of a name a function binds to a read taken by its name (``getattr(finder,
@@ -137,8 +143,9 @@ A write is a call that changes a path or takes a lock on one, or drops the impor
 - an ``open`` for writing: the builtin or ``io.open`` with a mode that holds ``w``, ``a``, ``x``
   or ``+``, a path's ``open`` with such a mode, or ``os.open`` with ``O_WRONLY``, ``O_RDWR``,
   ``O_CREAT``, ``O_TRUNC`` or ``O_APPEND``, where a name its module binds at its top stands for
-  the flags it binds (``regular_file._READ_FLAGS``); a mode or flags not written out count as
-  writing;
+  the flags it binds (``regular_file._READ_FLAGS``); a mode not written out counts as writing, and
+  so do flags whose bits the scan cannot read (``unread_flags``: a caller's, alone or beside a
+  known flag, ``os.O_RDONLY | extra``);
 - a call of a write helper: a function of pivot whose body makes a call of any of these kinds
   outside a foreseen write point (``cache.atomic_write_file``, ``removal.clear_path``, and each
   function that calls one of them there), called as ``WRITE_SCAN`` says, or a name its module
@@ -231,21 +238,23 @@ _MATCHING = frozenset({"match", "fullmatch", "search"})
 _SYNTAX_MODULES = frozenset({"ast"})
 """The modules whose functions named as a read read no path (``ast.walk``)."""
 
-_PROCESS_STARTS = frozenset(
+_POSIX_STARTS = frozenset(
+    {"execv", "execve", "fork", "forkpty", "posix_spawn", "posix_spawnp", "system"}
+)
+"""The functions of ``posix``, the module ``os`` re-exports on POSIX, that start a process, or
+make this one another program's: a copy of this process (``fork``), a new one (``posix_spawn``,
+``system``), or this one replaced (``execv``). A program it starts reads the disk itself, as one
+``subprocess`` starts does."""
+
+_PROCESS_STARTS = _POSIX_STARTS | frozenset(
     {
         "execl",
         "execle",
         "execlp",
         "execlpe",
-        "execv",
-        "execve",
         "execvp",
         "execvpe",
-        "fork",
-        "forkpty",
         "popen",
-        "posix_spawn",
-        "posix_spawnp",
         "spawnl",
         "spawnle",
         "spawnlp",
@@ -254,13 +263,10 @@ _PROCESS_STARTS = frozenset(
         "spawnve",
         "spawnvp",
         "spawnvpe",
-        "system",
     }
 )
-"""The functions of ``os`` that start a process, or make this one another program's: a copy of
-this process (``fork``), a new one (``posix_spawn``, ``spawnv``, ``system``, ``popen``), or this
-one replaced (``execv``). A program it starts reads the disk itself, as one ``subprocess``
-starts does."""
+"""The functions of ``os`` that start a process: those of ``posix`` (``_POSIX_STARTS``), and
+those ``os`` builds on them (``spawnv``, ``execvp``, ``popen``)."""
 
 MODULE_READS: Mapping[str, frozenset[str] | None] = {
     "_posixsubprocess": frozenset({"fork_exec"}),
@@ -284,21 +290,28 @@ MODULE_READS: Mapping[str, frozenset[str] | None] = {
     "loky": frozenset({"ProcessPoolExecutor", "get_reusable_executor"}),
     "loky.backend.fork_exec": frozenset({"fork_exec"}),
     "loky.backend.resource_tracker": frozenset({"ensure_running"}),
+    "loky.process_executor": frozenset({"ProcessPoolExecutor"}),
+    "loky.reusable_executor": frozenset({"get_reusable_executor"}),
     "multiprocessing": frozenset({"Manager", "Pool", "Process"}),
     "multiprocessing.forkserver": frozenset({"ensure_running"}),
+    "multiprocessing.managers": frozenset({"BaseManager", "SharedMemoryManager", "SyncManager"}),
+    "multiprocessing.pool": frozenset({"Pool"}),
     "multiprocessing.resource_tracker": frozenset({"ensure_running"}),
     "os": _PROCESS_STARTS,
+    "posix": _POSIX_STARTS,
     "pty": frozenset({"fork", "spawn"}),
     "subprocess": None,
     "tokenize": frozenset({"open"}),
 }
 """Each module of the standard library, or of loky (the pool pivot's workers run on), by its own
-name (``_module_of`` follows a name bound to it), with its functions that read files under a
-name the guard's ``NAMES`` cannot hold on any receiver (``inspect.getsource``, where
-``loaded_source.getsource`` reads a record), or start a process that reads the disk itself
-(``os``'s ``_PROCESS_STARTS``, ``pty.fork``, ``multiprocessing.Process``,
-``loky.get_reusable_executor``, a helper process such as ``multiprocessing``'s resource tracker);
-None for every function (``subprocess``, each of whose processes reads the disk itself)."""
+name (``_module_of`` follows the names it is bound to or taken by), with its functions that read
+files under a name the guard's ``NAMES`` cannot hold on any receiver (``inspect.getsource``,
+where ``loaded_source.getsource`` reads a record), or start a process that reads the disk itself
+(``os``'s ``_PROCESS_STARTS``, ``pty.fork``, ``multiprocessing.Process``, a manager whose
+server process ``start`` begins, ``managers.SyncManager``, ``loky.get_reusable_executor``, a
+helper process such as ``multiprocessing``'s resource tracker); None for every function
+(``subprocess``, each of whose processes reads the disk itself). A ``multiprocessing`` context
+(``multiprocessing.get_context('spawn')``) is read as the module, whose starters it has."""
 
 
 def _defined(tree: ast.Module, name: str) -> ast.ClassDef | ast.FunctionDef:
@@ -606,9 +619,10 @@ def _is_pivot_function(
 def _module_names(statements: Iterable[ast.AST]) -> dict[str, str]:
     """The names ``statements`` (a module's top, or a function's own nodes) bind to a module
     outside pivot under another name than its own, with that module: by an import (``import os
-    as o``, ``import subprocess as sp``, ``from concurrent import futures``), to the import
-    system's own ``os`` (an attribute ``_os``: ``restored_records._os``, as ``os_names``), or by
-    an assignment of a module of ``MODULE_READS`` so named (``runner = subprocess``)."""
+    as o``, ``import subprocess as sp``, ``from concurrent import futures``), or by an assignment
+    of a module of ``MODULE_READS`` as ``_module_of`` reads it (``runner = subprocess``, ``o =
+    sys.modules['os']``, ``restored_records._os``, ``ctx = multiprocessing.get_context('spawn')``),
+    one name assigned another so bound included."""
     nodes = tuple(statements)
     found = dict[str, str]()
     for node in nodes:
@@ -625,29 +639,35 @@ def _module_names(statements: Iterable[ast.AST]) -> dict[str, str]:
                 found.update(
                     (alias.asname or alias.name, f"{module}.{alias.name}") for alias in aliases
                 )
-            case ast.Assign(targets=targets, value=ast.Attribute(attr="_os")):
-                found.update(
-                    (target.id, "os") for target in targets if isinstance(target, ast.Name)
-                )
             case _:
                 pass
-    for node in nodes:
-        if not (isinstance(node, ast.Assign) and isinstance(node.value, ast.Name | ast.Attribute)):
-            continue
-        module = _module_of(node.value, found)
-        if module is not None and module in MODULE_READS:
-            found.update(
-                (target.id, module) for target in node.targets if isinstance(target, ast.Name)
-            )
-    return found
+    assigned = [node for node in nodes if isinstance(node, ast.Assign)]
+    while True:
+        known = len(found)
+        for node in assigned:
+            module = _module_of(node.value, found)
+            if module is not None and module in MODULE_READS:
+                found.update(
+                    (target.id, module)
+                    for target in node.targets
+                    if isinstance(target, ast.Name) and target.id not in found
+                )
+        if len(found) == known:
+            return found
+
+
+_CONTEXT_MODULES = frozenset({"multiprocessing", "multiprocessing.context", "loky.backend"})
+"""The modules whose ``get_context`` gives a ``multiprocessing`` context, whose starters
+(``Process``, ``Pool``, ``Manager``) are the module's."""
 
 
 def _module_of(receiver: ast.expr, modules: Mapping[str, str]) -> str | None:
     """The module outside pivot ``receiver`` names, where it names one: as written
     (``subprocess``, ``importlib.metadata``) or through a name bound to it (``modules``:
-    ``_module_names``), the import system's own ``os`` (``sys.modules[...]._os``), or a module
-    taken by its name (``__import__('os')``, ``importlib.import_module('os')``,
-    ``sys.modules['os']``)."""
+    ``_module_names``); the import system's own ``os`` (``sys.modules[...]._os``); a module taken
+    by its name (``__import__('os')``, ``importlib.import_module('os')``, ``sys.modules['os']``,
+    ``sys.modules.get('os')``); or a ``multiprocessing`` context, read as that module
+    (``multiprocessing.get_context('spawn')``, ``_CONTEXT_MODULES``)."""
     match receiver:
         case ast.Attribute(attr="_os"):
             return "os"
@@ -669,8 +689,18 @@ def _module_of(receiver: ast.expr, modules: Mapping[str, str]) -> str | None:
                 value=ast.Attribute(value=ast.Name(id="sys"), attr="modules"),
                 slice=ast.Constant(value=str(name)),
             )
+            | ast.Call(
+                func=ast.Attribute(
+                    value=ast.Attribute(value=ast.Name(id="sys"), attr="modules"), attr="get"
+                ),
+                args=[ast.Constant(value=str(name)), *_],
+            )
         ):
             return name
+        case ast.Call(func=ast.Attribute(value=held, attr="get_context")) if (
+            _module_of(held, modules) in _CONTEXT_MODULES
+        ):
+            return "multiprocessing"
         case _:
             return None
 
@@ -844,14 +874,21 @@ def _returned_nones(function: Function, nodes: Sequence[ast.AST]) -> dict[int, a
     return found
 
 
-def _taken(node: ast.expr) -> tuple[ast.expr, str] | None:
+def _taken(node: ast.expr) -> tuple[ast.expr | None, str] | None:
     """What ``node`` takes an attribute of by its name as text, and that name, where it takes
-    one: an item of a namespace's mapping (``vars(os)['lstat']``, ``os.__dict__['lstat']``), or
-    an attribute taken by its name (``getattr(os, 'lstat')``, ``getattr(path, 'is_file')``,
-    ``os.__getattribute__('lstat')``, ``object.__getattribute__(os, 'lstat')``,
-    ``operator.attrgetter('lstat')(os)``, a dotted name as given:
-    ``operator.attrgetter('path.isfile')(os)``)."""
+    one: an item of a namespace's mapping (``vars(os)['lstat']``, ``os.__dict__['lstat']``, or,
+    from no object, a namespace of the scope it stands in, ``vars()['lstat']``,
+    ``globals()['lstat']``, ``locals()['lstat']``), or an attribute taken by its name
+    (``getattr(os, 'lstat')``, ``getattr(path, 'is_file')``, ``os.__getattribute__('lstat')``,
+    ``object.__getattribute__(os, 'lstat')``, ``operator.attrgetter('lstat')(os)``, a dotted name
+    as given: ``operator.attrgetter('path.isfile')(os)``)."""
     match node:
+        case ast.Subscript(
+            value=ast.Call(func=ast.Name(id="vars" | "globals" | "locals"), args=[], keywords=[]),
+            slice=ast.Constant(value=str(name)),
+            ctx=ast.Load(),
+        ):
+            return None, name
         case ast.Subscript(
             value=ast.Call(func=ast.Name(id="vars"), args=[held])
             | ast.Attribute(value=held, attr="__dict__"),
@@ -895,7 +932,7 @@ def _takes_read(node: ast.expr, names: frozenset[str], modules: Mapping[str, str
     prefix, dot, name = dotted.rpartition(".")
     if name in names:
         return True
-    module = None if modules is None else _module_of(held, modules)
+    module = None if modules is None or held is None else _module_of(held, modules)
     return module is not None and _is_module_function(module + dot + prefix, name)
 
 
@@ -1905,6 +1942,38 @@ def open_flags(call: ast.Call, constants: Mapping[str, ast.expr]) -> set[str]:
     return named
 
 
+def unread_flags(call: ast.Call, bound: Mapping[str, ast.expr]) -> set[str]:
+    """The parts of the flags ``call``, an ``os.open``, gives that name no ``O_`` flag, where each
+    name ``bound`` holds stands for what it binds: bits a caller chooses beside a known flag
+    (``os.O_RDWR | extra``) or alone, an attribute of no flag, or a number other than 0, whose
+    bits the scan cannot read; a conditional's test chooses between flags and is none."""
+    flags = call.args[1] if len(call.args) > 1 else _keyword(call, "flags")
+    pending = list[ast.expr]() if flags is None else [flags]
+    unread = set[str]()
+    expanded = set[str]()
+    while pending:
+        match pending.pop():
+            case ast.Attribute(attr=name):
+                if not name.startswith("O_"):
+                    unread.add(name)
+            case ast.Name(id=name) if name in bound:
+                if name not in expanded:
+                    expanded.add(name)
+                    pending.append(bound[name])
+            case ast.Name(id=name):
+                unread.add(name)
+            case ast.Constant(value=value):
+                if value != 0:
+                    unread.add(repr(value))
+            case ast.IfExp(body=body, orelse=orelse):
+                pending.extend((body, orelse))
+            case node:
+                pending.extend(
+                    child for child in ast.iter_child_nodes(node) if isinstance(child, ast.expr)
+                )
+    return unread
+
+
 def _writes_path(
     call: ast.Call,
     name: str,
@@ -1925,8 +1994,9 @@ def _writes_path(
     if name != "open":
         return False
     if module == "os":
-        named = open_flags(call, constants)
-        return bool(named & _OPEN_WRITE_FLAGS) or not any(flag.startswith("O_") for flag in named)
+        return bool(open_flags(call, constants) & _OPEN_WRITE_FLAGS) or bool(
+            unread_flags(call, constants)
+        )
     position = 1 if receiver is None or module == "io" else 0
     mode = call.args[position] if len(call.args) > position else _keyword(call, "mode")
     match mode:
@@ -1962,19 +2032,20 @@ def _opened_files(nodes: Sequence[ast.AST]) -> frozenset[str]:
 
 def os_names(statements: Iterable[ast.AST]) -> frozenset[str]:
     """The names ``statements`` (a module's top, or a function's own nodes) bind to ``os``: by
-    ``import os``, under that name or another, or to the import system's own ``os`` (an
-    attribute ``_os``: ``sys.modules["_frozen_importlib_external"]._os``, which a module a child
-    loads before it imports any filesystem module binds, ``restored_records._os``)."""
-    found = set[str]()
-    for node in statements:
-        match node:
-            case ast.Import(names=aliases):
-                found.update(alias.asname or alias.name for alias in aliases if alias.name == "os")
-            case ast.Assign(targets=targets, value=ast.Attribute(attr="_os")):
-                found.update(target.id for target in targets if isinstance(target, ast.Name))
-            case _:
-                pass
-    return frozenset(found)
+    ``import os`` under its own name, or each name ``_module_names`` finds bound to it (``import
+    os as o``, the import system's own ``os``, which a module a child loads before it imports any
+    filesystem module binds, ``restored_records._os``)."""
+    nodes = tuple(statements)
+    return frozenset(
+        {
+            alias.name
+            for node in nodes
+            if isinstance(node, ast.Import)
+            for alias in node.names
+            if alias.name == "os" and alias.asname is None
+        }
+        | {name for name, module in _module_names(nodes).items() if module == "os"}
+    )
 
 
 def _is_file(receiver: ast.expr, files: frozenset[str]) -> bool:

@@ -15,10 +15,13 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import errno
 import importlib.machinery
+import io
 import os
 import select
 import signal
+import site
 import sys
 import time
 import types
@@ -27,6 +30,8 @@ from typing import TYPE_CHECKING, NamedTuple, cast
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
     from typing import Any
+
+    from pivot import restored_load, restored_records
 
     type PathFinder = Callable[[str, list[str]], importlib.machinery.ModuleSpec | None]
     type MetaFinder = Callable[
@@ -62,12 +67,12 @@ def of_module(
     file = file_of_module(module)
     if file is not None:
         return ("file", realpath(file))
-    spec = _held(module, "__spec__")
+    spec = held_attribute(module, "__spec__")
     if isinstance(spec, importlib.machinery.ModuleSpec) and (
         (origin := _built_in_or_frozen(spec)) is not None
     ):
         return origin
-    path = _held(module, "__path__")
+    path = held_attribute(module, "__path__")
     if path is not None:
         return _namespace(cast("Iterable[str]", path), realpath)
     return NO_FILE
@@ -77,23 +82,27 @@ def file_of_module(module: types.ModuleType) -> str | None:
     """The file a loaded module comes from as its import located it, not resolved: its spec's
     location, else its `__file__`; None for a built-in or frozen module and for one with neither.
     `of_module` resolves it into a `("file", ...)` origin."""
-    spec = _held(module, "__spec__")
+    spec = held_attribute(module, "__spec__")
     if isinstance(spec, importlib.machinery.ModuleSpec):
         if _built_in_or_frozen(spec) is not None:
             return None
         if (file := file_of_spec(spec)) is not None:
             return file
-    filename = _held(module, "__file__")
+    filename = held_attribute(module, "__file__")
     return filename if isinstance(filename, str) else None
 
 
-def _held(module: types.ModuleType, name: str) -> object:
-    """The attribute `name` the module holds, None where it holds none, read without running the
-    body of a module `LazyLoader` deferred, as a read through the module's class does."""
-    try:
-        return object.__getattribute__(module, name)
-    except AttributeError:
-        return None
+def held_attribute(module: types.ModuleType, name: str) -> object:
+    """The attribute `name` of the module, None where it has none. A module `LazyLoader`
+    deferred is read through the module's class, so its body does not run where Pivot reads it;
+    any other module as a read in its program would be, whose `__getattr__` can serve it."""
+    util = sys.modules.get("importlib.util")
+    if util is not None and type(module) is vars(util).get("_LazyModule"):
+        try:
+            return object.__getattribute__(module, name)
+        except AttributeError:
+            return None
+    return getattr(module, name, None)
 
 
 def of_spec(
@@ -294,6 +303,7 @@ def report_worker_origins(
     records: types.ModuleType,
     walk: types.ModuleType,
     archive: types.ModuleType,
+    worker_imports: Sequence[str] = (),
 ) -> None:
     """Write to file descriptor `report_fd` the origin of each module named on stdin, in an
     interpreter started as a Pivot worker starts, once given the worker's `sys.path` (also on
@@ -310,9 +320,13 @@ def report_worker_origins(
     Each package is imported from the state startup left, in a process of its own (`_apart`), so
     one package's import does not change another's answer. A package whose import, or the run of
     a module it or startup deferred, raises an `Exception` or `SystemExit` gives the names below
-    it `("unknown", <why>)`, as a worker's import of them fails. Where its process gives no report
-    by its deadline (`GROUP_S`, cut to what is left before the report is due), its names are
-    `("unanswered", <why>)`, for Pivot to place by its own lookup.
+    it `("unknown", <why>)`, as a worker's import of them fails. Where no time is left for its
+    import, its process cannot start, or it gives no report by its deadline (`GROUP_S`, cut to
+    what is left before the report is due), its names are `("unanswered", <why>)`, for Pivot to
+    place by its own lookup. Each process, a forked copy or a new interpreter, asks Pivot for an
+    object's bytes through this interpreter (`restored_records.Relay`), which reads each answer
+    as it comes: a process that ends mid-ask leaves the later ones' asks working, and an answer
+    slow to come holds up no deadline.
 
     The paths the run's writes before the stage change, which this interpreter cannot see on
     the disk, are read by its imports as those writes leave them (`restored_load.Overlay`,
@@ -329,6 +343,12 @@ def report_worker_origins(
     same overlay serves the hidden-dependency probe. The report has its own descriptor because
     startup code may write to stdout.
 
+    An interpreter started without site's startup (`-S`), as Pivot starts this one, runs it
+    here through the overlay (`_site_through`): a module startup imports (a `.pth` import line,
+    `sitecustomize`, `usercustomize`) is found, and each site directory listed and each `.pth`
+    file read, as the run's earlier writes leave the disk, in the run and every prediction
+    alike. Then it imports `worker_imports`, as a worker's start does before `prepare()`.
+
     Input: NUL-separated fields, encoded with `os.fsencode`: the number of names, the names,
     the bounds of the imports (`deadline_fields`), the environment this interpreter started in
     (`environment_fields`), the changed entries (`restored_records.fields`), then the worker's
@@ -342,25 +362,30 @@ def report_worker_origins(
     interpreter read.
     """
     given = _Given.read(records, walk)
-    sys.path = given.path
-    started = dict(sys.modules)
     facts = _Facts(restored)
     changed = restored.Overlay(given.changes, walk, archive, observe=facts.observe)
+    if sys.flags.no_site:
+        _site_through(changed)
+    for name in worker_imports:
+        importlib.import_module(name)
+    sys.path = given.path
+    started = dict(sys.modules)
     results = dict[str, tuple[Origin | None, bool]]()
     packages = dict[str, list[str]]()
-    for name in given.names:
-        module = started.get(name)
-        if isinstance(module, types.ModuleType):
-            results[name] = (of_module(module), True)
-        else:
-            packages.setdefault(name.rpartition(".")[0], []).append(name)
     changed.install(importlib.machinery.PathFinder)
+    relay = None if given.ends is None else given.changes.relay()
     try:
+        for name in given.names:
+            module = started.get(name)
+            if isinstance(module, types.ModuleType):
+                results[name] = (of_module(module, realpath=changed.realpath), True)
+            else:
+                packages.setdefault(name.rpartition(".")[0], []).append(name)
         for package, group in packages.items():
             if given.ends is None:
                 results.update(_answered(changed, given.path, package, group))
                 continue
-            answer, why = _apart(given, records, facts, changed, package, group, report_fd)
+            answer, why = _apart(given, records, facts, changed, package, group, report_fd, relay)
             if answer is None:
                 results.update(dict.fromkeys(group, (("unanswered", why), False)))
             else:
@@ -369,6 +394,91 @@ def report_worker_origins(
         changed.close()
     with os.fdopen(report_fd, "w", encoding="utf-8") as written:
         written.write(repr(facts.report(results)))
+
+
+def _site_through(changed: restored_load.Overlay) -> None:
+    """Run site's startup (`site.main()`), which this interpreter, started with `-S`, skipped,
+    through the overlay `changed`, installed for it: startup's imports go through its lookup,
+    and `site`'s own listing of each site directory and read of each `.pth` file, which bypass
+    the import system, through its reads."""
+    held = {name: getattr(site, name) for name in ("os", "io")}
+    writes_bytecode = sys.dont_write_bytecode
+    changed.install(importlib.machinery.PathFinder)
+    for name, through in (("os", _SiteOs(changed)), ("io", _SiteIo(changed))):
+        setattr(site, name, through)
+    # Bytecode startup's imports cached would change the directories the later lookups list,
+    # so the facts this interpreter reports would conflict and no confirmation would be kept.
+    sys.dont_write_bytecode = True
+    # A normal start runs site's startup before it puts the program's directory first on
+    # `sys.path`, so site, which makes each entry it holds absolute, leaves that one as given.
+    first = [] if sys.flags.safe_path else sys.path[:1]
+    del sys.path[: len(first)]
+    try:
+        site.main()
+    finally:
+        sys.path[:0] = first
+        sys.dont_write_bytecode = writes_bytecode
+        for name, value in held.items():
+            setattr(site, name, value)
+        # The overlay patches the editable finders startup's `.pth` lines add only as it is
+        # installed, so it is installed again for the packages' imports.
+        changed.close()
+
+
+class _SitePath:
+    """`os.path` as `site` reads it while its startup runs through the overlay
+    (`_site_through`): whether a path stands, as the overlay `changed` finds it."""
+
+    def __init__(self, changed: restored_load.Overlay) -> None:
+        self._changed: restored_load.Overlay = changed
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(os.path, name)
+
+    def exists(self, path: str) -> bool:
+        return self._changed.exists(os.fspath(path))
+
+    def isdir(self, path: str) -> bool:
+        return self._changed.is_dir(os.fspath(path))
+
+    def isfile(self, path: str) -> bool:
+        return self._changed.is_file(os.fspath(path))
+
+
+class _SiteOs:
+    """`os` as `site` reads it while its startup runs through the overlay (`_site_through`):
+    each directory listed, and each `.pth` file found, as the overlay `changed` finds it."""
+
+    def __init__(self, changed: restored_load.Overlay) -> None:
+        self._changed: restored_load.Overlay = changed
+        self.path: _SitePath = _SitePath(changed)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(os, name)
+
+    def listdir(self, path: str) -> list[str]:
+        return self._changed.listdir(os.fspath(path))
+
+    def lstat(self, path: str) -> os.stat_result:
+        # `site` asks only whether a `.pth` file stands and whether it is marked hidden, a mark
+        # no Linux file carries.
+        if not self._changed.exists(os.fspath(path)):
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+        return os.stat_result((0,) * 10)
+
+
+class _SiteIo:
+    """`io` as `site` reads it while its startup runs through the overlay (`_site_through`):
+    each `.pth` file's bytes as the overlay `changed` reads them."""
+
+    def __init__(self, changed: restored_load.Overlay) -> None:
+        self._changed: restored_load.Overlay = changed
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(io, name)
+
+    def open_code(self, path: str) -> io.BytesIO:
+        return io.BytesIO(self._changed.read_bytes(os.fspath(path)))
 
 
 class _Given(NamedTuple):
@@ -383,7 +493,7 @@ class _Given(NamedTuple):
     group_s: float
     environment: list[str]
     records: list[str]
-    changes: Any
+    changes: restored_records.RecordsBackend
     path: list[str]
 
     @classmethod
@@ -464,7 +574,7 @@ class _Facts:
 
 
 def _origins_of(
-    changed: Any, path: list[str], package: str, group: list[str]
+    changed: restored_load.Overlay, path: list[str], package: str, group: list[str]
 ) -> dict[str, tuple[Origin | None, bool]]:
     """The origins of `group`'s names, whose package `package` (none for top-level names) is
     imported through the installed overlay `changed`, with the worker's `sys.path` `path`."""
@@ -476,7 +586,7 @@ def _origins_of(
             importlib.import_module(package)
         except (Exception, SystemExit) as exc:  # noqa: BLE001 - reported as a worker's import fails
             failed = _unknown(exc)
-        raised = cast("dict[str, BaseException]", changed.run_deferred())
+        raised = changed.run_deferred()
     notes = [why for _held_name, why in changed.unmodelled[start:]]
     found = dict[str, tuple[Origin | None, bool]]()
     for name in group:
@@ -497,7 +607,7 @@ def _origins_of(
 
 
 def _answered(
-    changed: Any, path: list[str], package: str, group: list[str]
+    changed: restored_load.Overlay, path: list[str], package: str, group: list[str]
 ) -> dict[str, tuple[Origin | None, bool]]:
     """`_origins_of`, each name `("unknown", <why>)` where its lookups raise past it."""
     try:
@@ -506,7 +616,9 @@ def _answered(
         return dict.fromkeys(group, (_unknown(exc), False))
 
 
-def _copied(facts: _Facts, changed: Any, path: list[str], package: str, group: list[str]) -> str:
+def _copied(
+    facts: _Facts, changed: restored_load.Overlay, path: list[str], package: str, group: list[str]
+) -> str:
     """The report of `group` a forked copy of this interpreter writes, of only what its own
     package's import reads."""
     facts.clear()
@@ -517,28 +629,36 @@ def _apart(
     given: _Given,
     records: types.ModuleType,
     facts: _Facts,
-    changed: Any,
+    changed: restored_load.Overlay,
     package: str,
     group: list[str],
     report_fd: int,
+    relay: restored_records.Relay | None,
 ) -> tuple[dict[str, Any] | None, str]:
     """The report of `group`'s names, of `package`, from its import in a process of its own, a
     forked copy of this interpreter or, where another thread may run here, a new interpreter
-    started as this one was (`_spawned`), which asks for an object's bytes through this one
-    (`_Relay`); None, with why, where none came by its deadline (`_awaited`)."""
-    until = min(cast("float", given.ends), time.monotonic() + given.group_s)
-    if until <= time.monotonic():
+    started as this one was (`_spawned`), which asks for an object's bytes through `relay`
+    (`restored_records.Relay`, None where Pivot answers no ask); None, with why, where no time
+    was left, the process could not start, or it gave no report by its deadline (`_Awaited`)."""
+    now = time.monotonic()
+    until = min(cast("float", given.ends), now + given.group_s)
+    if until <= now:
         return None, "Pivot had no time left to import this package"
-    relay = _Relay(given.changes) if given.changes.asks else None
+    deadline = _Deadline(until, until - now)
     if _threads() == 1:
-        return _forked(until, relay, _copied, facts, changed, given.path, package, group)
+        return _forked(
+            deadline, given.changes, relay, _copied, facts, changed, given.path, package, group
+        )
     # A fork copies a lock another thread holds as held, which its copy never frees; where the
     # threads cannot be counted, a native thread may hold one.
-    ask = None if relay is None else relay.child
-    asked = [HERE, str(len(group)), *group, *given.environment, *records.asking(given.records, ask)]
-    return _spawned(
-        report_fd, os.fsencode("\0".join([*asked, *given.path])), given.environ(), until, relay
-    )
+    return _spawned(report_fd, given, records, group, deadline, relay)
+
+
+class _Deadline(NamedTuple):
+    """When a package's import is ended (`time.monotonic`), and the time that leaves it."""
+
+    until: float
+    allowed: float
 
 
 def _unknown(error: BaseException) -> Origin:
@@ -554,19 +674,41 @@ def _threads() -> int | None:
         return None
 
 
-class _Relay:
-    """The pipes a process this interpreter starts asks it for an object's bytes on: this
-    interpreter passes each ask on to Pivot and reads each whole answer
-    (`restored_records.RecordsBackend.relay`), so Pivot's pipes stay in step whatever becomes of
-    that process."""
+def _pipes(count: int) -> list[tuple[int, int]]:
+    """`count` new pipes, each a read end and a write end; none left open where one fails."""
+    made = list[tuple[int, int]]()
+    try:
+        for _ in range(count):
+            made.append(os.pipe())
+    except BaseException:
+        for pair in made:
+            os.close(pair[0])
+            os.close(pair[1])
+        raise
+    return made
 
-    def __init__(self, backend: Any) -> None:
-        self.backend: Any = backend
-        asks_read, asks_write = os.pipe()
-        answers_read, answers_write = os.pipe()
-        self._asks: int = asks_read
-        self._answers: int = answers_write
-        self.child: tuple[int, int] = (asks_write, answers_read)
+
+class _AskPipes:
+    """The pipes a process this interpreter starts asks it for an object's bytes on: each ask is
+    passed on to Pivot through `relay` (`restored_records.Relay`), and each answer written to the
+    process as the relay reads it, while the process waits (`_awaited`)."""
+
+    def __init__(
+        self, backend: restored_records.RecordsBackend, relay: restored_records.Relay
+    ) -> None:
+        self.backend: restored_records.RecordsBackend = backend
+        self.relay: restored_records.Relay = relay
+        (asks, asks_child), (answers_child, answers) = _pipes(2)
+        self._asks: int = asks
+        self._answers: int = answers
+        self.child: tuple[int, int] = (asks_child, answers_child)
+        self._open: list[int] = [asks, answers, asks_child, answers_child]
+        self._poller: select.poll = select.poll()
+        self._lines: bytearray = bytearray()
+        # The process's answers, as the relay reads them, still to write to it.
+        self._into: bytearray = bytearray()
+        self._reading: bool = False
+        self._writing: bool = False
 
     def in_copy(self) -> None:
         """In a forked copy: ask through the copy's ends from now on."""
@@ -574,40 +716,115 @@ class _Relay:
         os.close(self._answers)
         self.backend.ask_through(self.child)
 
-    def served(self) -> tuple[int, int, Callable[[bytes], bytes]]:
-        """Once the process started: its ends closed here; this interpreter's ends and how it
-        answers an ask."""
-        os.close(self.child[0])
-        os.close(self.child[1])
-        return self._asks, self._answers, self.backend.relay
+    def started(self, poller: select.poll) -> None:
+        """Once the process started: its ends closed here, and the asks it makes polled by
+        `poller`."""
+        for fd in self.child:
+            self._close(fd)
+        os.set_blocking(self._answers, False)
+        self._poller = poller
+        poller.register(self._asks, select.POLLIN)
+
+    def step(self) -> None:
+        """Before each poll: the first ask waiting passed on where it can be now, the relay's pipe
+        polled while an answer is read, and the process's answers pipe while bytes wait for it."""
+        self.relay.pass_on()
+        if self.relay.busy != self._reading:
+            self._reading = self.relay.busy
+            self._watch(self.relay.answers, select.POLLIN, watched=self._reading)
+        if bool(self._into) != self._writing:
+            self._writing = bool(self._into)
+            self._watch(self._answers, select.POLLOUT, watched=self._writing)
+
+    def take(self, fd: int) -> None:
+        """Handle `fd`, which poll found ready, where it is one of these pipes."""
+        if fd == self._asks:
+            chunk = os.read(fd, _CHUNK)
+            if not chunk:
+                self._poller.unregister(fd)
+            self._lines += chunk
+            while (end := self._lines.find(b"\n")) >= 0:
+                self.relay.ask(bytes(self._lines[:end]), self._into)
+                del self._lines[: end + 1]
+        elif fd == self.relay.answers:
+            self.relay.read()
+        elif fd == self._answers:
+            try:
+                del self._into[: os.write(fd, self._into)]
+            except BlockingIOError:
+                pass
+            except BrokenPipeError:
+                # It ended, or stopped reading: what it reported tells.
+                self.relay.leave(self._into)
+                self._into.clear()
 
     def close(self) -> None:
-        for fd in (self._asks, self._answers, *self.child):
-            os.close(fd)
+        """Give the process no more answers, and close each of these pipes' ends still open."""
+        self.relay.leave(self._into)
+        for fd in list(self._open):
+            self._close(fd)
+
+    def _watch(self, fd: int, event: int, *, watched: bool) -> None:
+        if watched:
+            self._poller.register(fd, event)
+        else:
+            self._poller.unregister(fd)
+
+    def _close(self, fd: int) -> None:
+        self._open.remove(fd)
+        os.close(fd)
+
+
+class _Group:
+    """The process group a process this interpreter started leads, owned by a block: once the
+    block ends, whatever ends it, the group is killed, so no process its import started in that
+    group outlives the wait for its report (one it put in a session of its own does), and the
+    process is waited for (`status`)."""
+
+    def __init__(self, pid: int) -> None:
+        self.pid: int = pid
+        self.status: int = 0
+
+    def __enter__(self) -> _Group:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(self.pid, signal.SIGKILL)
+        self.status = os.waitpid(self.pid, 0)[1]
 
 
 def _spawned(
     report_fd: int,
-    asked: bytes,
-    environ: Mapping[str, str],
-    until: float,
-    relay: _Relay | None,
+    given: _Given,
+    records: types.ModuleType,
+    group: list[str],
+    deadline: _Deadline,
+    relay: restored_records.Relay | None,
 ) -> tuple[dict[str, Any] | None, str]:
-    """The report of a new interpreter, started as this one was (`sys.orig_argv`) in `environ`
-    and its own process group, its descriptor `report_fd` a pipe of this one, once given `asked`
-    on its standard input, its standard output discarded and its errors written where this
-    one's go (`_awaited`)."""
-    reports, report = os.pipe()
-    inputs, given = os.pipe()
+    """The report of `group`'s names from a new interpreter, started as this one was
+    (`sys.orig_argv`) in the environment this one started in and in its own process group, its
+    descriptor `report_fd` a pipe of this one, once given on its standard input the input of an
+    interpreter that imports every package itself (`HERE`), its standard output discarded and
+    its errors written where this one's go (`_awaited`)."""
+    pipes = None
+    try:
+        pipes = None if relay is None else _AskPipes(given.changes, relay)
+        (reports, report), (inputs, writes) = _pipes(2)
+    except OSError as exc:
+        if pipes is not None:
+            pipes.close()
+        return None, f"Pivot could not start a new interpreter ({type(exc).__name__}: {exc})"
+    ask = None if pipes is None else pipes.child
+    asked = [HERE, str(len(group)), *group, *given.environment, *records.asking(given.records, ask)]
     command = [*sys.orig_argv[: len(sys.orig_argv) - len(sys.argv) + 1], *sys.argv[1:]]
-    if relay is not None:
-        for fd in relay.child:
-            os.set_inheritable(fd, True)
+    for fd in ask or ():
+        os.set_inheritable(fd, True)
     try:
         pid = os.posix_spawn(
             sys.executable,
             command,
-            environ,
+            given.environ(),
             file_actions=[
                 (os.POSIX_SPAWN_DUP2, inputs, 0),
                 (os.POSIX_SPAWN_OPEN, 1, os.devnull, os.O_WRONLY, 0),
@@ -616,46 +833,57 @@ def _spawned(
             setpgroup=0,
         )
     except (OSError, ValueError) as exc:
-        os.close(reports)
-        os.close(given)
-        if relay is not None:
-            relay.close()
+        for fd in (reports, report, inputs, writes):
+            os.close(fd)
+        if pipes is not None:
+            pipes.close()
         return None, f"Pivot could not start a new interpreter ({type(exc).__name__}: {exc})"
-    finally:
+    with _Group(pid) as started:
         os.close(inputs)
         os.close(report)
-    served = None if relay is None else relay.served()
-    return _awaited(pid, reports, until, "new interpreter", given, asked, served)
+        awaited = _awaited(
+            pid, reports, deadline, writes, os.fsencode("\0".join([*asked, *given.path])), pipes
+        )
+    return awaited.report(started.status, "new interpreter")
 
 
 def _forked[**P](
-    until: float,
-    relay: _Relay | None,
+    deadline: _Deadline,
+    backend: restored_records.RecordsBackend,
+    relay: restored_records.Relay | None,
     work: Callable[P, str],
     *args: P.args,
     **kwargs: P.kwargs,
 ) -> tuple[dict[str, Any] | None, str]:
     """The report whose text `work(*args, **kwargs)` gives in a forked copy of this process, in
-    its own process group, so nothing it imports or changes reaches this one (`_awaited`). The
+    its own process group, so nothing it imports or changes reaches this one (`_awaited`); it
+    asks for an object's bytes through `relay` where that is not None, on pipes of its own. The
     copy ends with `os._exit`: neither this process's exit handlers nor the frames of its caller
     run there, and a thread its work left ends with it."""
     _flush()
-    read, write = os.pipe()
+    pipes = None
+    try:
+        pipes = None if relay is None else _AskPipes(backend, relay)
+        read, write = os.pipe()
+    except OSError as exc:
+        if pipes is not None:
+            pipes.close()
+        return None, f"Pivot could not fork this interpreter ({type(exc).__name__}: {exc})"
     try:
         pid = os.fork()
     except OSError as exc:
         os.close(read)
         os.close(write)
-        if relay is not None:
-            relay.close()
+        if pipes is not None:
+            pipes.close()
         return None, f"Pivot could not fork this interpreter ({type(exc).__name__}: {exc})"
     if pid == 0:
         code = 1
         try:
             os.setpgid(0, 0)
             os.close(read)
-            if relay is not None:
-                relay.in_copy()
+            if pipes is not None:
+                pipes.in_copy()
             with os.fdopen(write, "w", encoding="utf-8") as given:
                 given.write(work(*args, **kwargs))
             code = 0
@@ -666,13 +894,13 @@ def _forked[**P](
                 _flush()
             finally:
                 os._exit(code)
-    os.close(write)
-    # Also made here, so the group stands before this process can kill it.
-    with contextlib.suppress(OSError):
-        os.setpgid(pid, pid)
-    return _awaited(
-        pid, read, until, "forked copy", relay=None if relay is None else relay.served()
-    )
+    with _Group(pid) as started:
+        os.close(write)
+        # Also made here, so the group stands before this process can kill it.
+        with contextlib.suppress(OSError):
+            os.setpgid(pid, pid)
+        awaited = _awaited(pid, read, deadline, pipes=pipes)
+    return awaited.report(started.status, "forked copy")
 
 
 def _flush() -> None:
@@ -683,62 +911,64 @@ def _flush() -> None:
             stream.flush()
 
 
+class _Awaited(NamedTuple):
+    """What the wait for a process's report took (`_awaited`): the text the process wrote,
+    whether the process ended, and the time its import was left (`_Deadline`)."""
+
+    text: bytes
+    ended: bool
+    allowed: float
+
+    def report(self, status: int, kind: str) -> tuple[dict[str, Any] | None, str]:
+        """The `repr` of a report's dict read; None, with why, where no whole report came.
+        `status` is the process's wait status, `kind` names it."""
+        try:
+            answer: object = ast.literal_eval(self.text.decode())
+        except (ValueError, SyntaxError, UnicodeDecodeError, MemoryError, RecursionError):
+            answer = None
+        if isinstance(answer, dict):
+            return cast("dict[str, Any]", answer), ""
+        if not self.ended:
+            return None, f"Pivot ended this package's import, unfinished after {self.allowed:.1f} s"
+        code = os.waitstatus_to_exitcode(status)
+        ending = f"exit {code}" if code >= 0 else f"signal {-code}"
+        return None, f"the {kind} that imported this package ended with no report ({ending})"
+
+
 def _awaited(
     pid: int,
     report: int,
-    until: float,
-    kind: str,
+    deadline: _Deadline,
     given: int | None = None,
     asked: bytes = b"",
-    relay: tuple[int, int, Callable[[bytes], bytes]] | None = None,
-) -> tuple[dict[str, Any] | None, str]:
-    """The report that the process `pid`, its process group's leader, writes to the pipe
-    `report`, given `asked` on the pipe `given` as it reads it and its asks for an object's
-    bytes answered on `relay` (the pipe it asks on, the one it reads answers from, and how an
-    ask is answered): the `repr` of a report's dict, whole once the pipe ends or the process
-    ended (a process it forked can hold the pipe open), or by the time `until`
-    (`time.monotonic`). Then its group is killed, so no process its import started in that group
-    outlives its answer or its deadline (one it put in a session of its own does), and it is
-    waited for. None, with why, where no whole report came; `kind` names the process."""
-    allowed = until - time.monotonic()
+    pipes: _AskPipes | None = None,
+) -> _Awaited:
+    """What the process `pid` writes to the pipe `report`, given `asked` on the pipe `given` as
+    it reads it and its asks for an object's bytes answered through `pipes`: whole once the pipe
+    ends or the process ended (a process it forked can hold the pipe open), else what came by
+    `deadline`. Pivot's answers are read as they come, so no answer holds the wait past it; one
+    still coming when it ends is read and dropped while a later wait runs. Each of these pipes is
+    closed by the end."""
     chunks = list[bytes]()
-    pending = dict[int, bytearray]()
-    poller = select.poll()
-    poller.register(report, select.POLLIN)
-    if given is not None:
-        pending[given] = bytearray(asked)
-        os.set_blocking(given, False)
-        poller.register(given, select.POLLOUT)
-    asks = answers = None
-    ask: Callable[[bytes], bytes] | None = None
-    lines = bytearray()
-    if relay is not None:
-        asks, answers, ask = relay
-        os.set_blocking(answers, False)
-        poller.register(asks, select.POLLIN)
+    left = bytearray(asked)
     ended = False
     try:
-        while not ended and (wait := until - time.monotonic()) > 0:
+        poller = select.poll()
+        poller.register(report, select.POLLIN)
+        if given is not None:
+            os.set_blocking(given, False)
+            poller.register(given, select.POLLOUT)
+        if pipes is not None:
+            pipes.started(poller)
+        while not ended and (wait := deadline.until - time.monotonic()) > 0:
+            if pipes is not None:
+                pipes.step()
             for fd, _event in poller.poll(min(wait, _EXIT_POLL_S) * 1000):
                 if fd == report:
                     chunk = os.read(report, _CHUNK)
                     chunks.append(chunk)
                     ended = not chunk
-                elif fd == asks:
-                    chunk = os.read(fd, _CHUNK)
-                    if not chunk:
-                        poller.unregister(fd)
-                    lines += chunk
-                    while (
-                        answers is not None and ask is not None and (end := lines.find(b"\n")) >= 0
-                    ):
-                        if answers not in pending:
-                            pending[answers] = bytearray()
-                            poller.register(answers, select.POLLOUT)
-                        pending[answers] += ask(bytes(lines[:end]))
-                        del lines[: end + 1]
-                else:
-                    left = pending[fd]
+                elif fd == given:
                     try:
                         del left[: os.write(fd, left)]
                     except BlockingIOError:
@@ -747,32 +977,21 @@ def _awaited(
                         # It ended, or stopped reading: what it reported tells.
                         left.clear()
                     if not left:
-                        del pending[fd]
                         poller.unregister(fd)
-                        if given is not None and fd == given:
-                            os.close(given)
-                            given = None
+                        os.close(fd)
+                        given = None
+                elif pipes is not None:
+                    pipes.take(fd)
             if not ended and os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
                 ended = True
                 chunks.extend(_drained(report))
     finally:
-        for fd in (report, given, asks, answers):
-            if fd is not None:
-                os.close(fd)
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(pid, signal.SIGKILL)
-        status = os.waitpid(pid, 0)[1]
-    try:
-        answer: object = ast.literal_eval(b"".join(chunks).decode())
-    except (ValueError, SyntaxError, UnicodeDecodeError, MemoryError, RecursionError):
-        answer = None
-    if isinstance(answer, dict):
-        return cast("dict[str, Any]", answer), ""
-    if not ended:
-        return None, f"Pivot ended this package's import, unfinished after {allowed:.0f} s"
-    code = os.waitstatus_to_exitcode(status)
-    ending = f"exit {code}" if code >= 0 else f"signal {-code}"
-    return None, f"the {kind} that imported this package ended with no report ({ending})"
+        os.close(report)
+        if given is not None:
+            os.close(given)
+        if pipes is not None:
+            pipes.close()
+    return _Awaited(b"".join(chunks), ended, deadline.allowed)
 
 
 def _drained(fd: int) -> list[bytes]:

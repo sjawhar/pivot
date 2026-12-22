@@ -829,6 +829,36 @@ def test_a_computation_under_way_when_the_scope_changes_takes_no_answer_of_the_o
     assert own == ["a", ("a", b"flag")]
 
 
+def test_a_computation_under_way_when_the_root_changes_takes_no_answer_kept_for_the_new_root(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A prediction under the root `one` restores `one/flag`, to which `two/link`, under the root
+    `two`, is a link. While its read of `two/link` is under way (`Reads.held`), the store changes
+    to the root `two` and keeps the disk's read of `two/link`, which records `two/link` and no
+    path under `one`, so no write of the prediction reaches it. The prediction's own read then
+    gives the bytes it restores, not the disk's."""
+    one, two = tmp_path.resolve() / "one", tmp_path.resolve() / "two"
+    one.mkdir()
+    two.mkdir()
+    flag = one / "flag"
+    flag.write_bytes(b"disk")
+    link = two / "link"
+    link.symlink_to(flag)
+    stores = installed_distribution_io.Stores()
+    foresee, objects = dist_reads.stores(tmp_path)
+    dist_reads.restore(foresee, objects, flag, b"restored")
+    on_two = list[object]()
+
+    def on_one() -> object:
+        on_two.append(stores.reads((), frozenset(), two, None).read(str(link)))
+        return reads_one.read(str(link))
+
+    reads_one = stores.reads((), frozenset(), one, foresee)
+    found = reads_one.held(("outer",), on_one, installed_distribution_io.Lifetime.FILES)
+
+    assert [on_two, found] == [[b"disk"], b"restored"]
+
+
 def test_a_scope_change_during_distribution_keys_gives_neither_path_the_other_s_answers(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -901,6 +931,30 @@ def test_a_change_of_sys_path_while_the_worker_scope_is_worked_out_keeps_the_sco
     after = fingerprint._library_scope()
 
     assert [during.path, after.path] == [(first,), (first, added)]
+
+
+def test_reset_forgets_the_worker_scope_kept_for_sys_path(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The worker scope kept for `sys.path` (`installed_distributions.sys_path_scope`) keeps
+    pivot's directories as they were when it was worked out, since only a test changes them,
+    until `installed_distributions.reset` forgets it: the next ask takes them again."""
+    added = tmp_path / "pivot"
+    monkeypatch.setattr(sys, "path", [str(tmp_path / "first")])
+    installed_distributions.reset()
+    first = fingerprint._library_scope()
+    monkeypatch.setattr(
+        fingerprint, "_PIVOT_PACKAGE_DIRS", (*fingerprint._PIVOT_PACKAGE_DIRS, added)
+    )
+    kept = fingerprint._library_scope()
+    installed_distributions.reset()
+    again = fingerprint._library_scope()
+
+    assert [str(added) in scope.pivot_dirs for scope in (first, kept, again)] == [
+        False,
+        False,
+        True,
+    ]
 
 
 def test_a_file_is_judged_again_after_each_change_of_sys_path_in_place(

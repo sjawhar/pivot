@@ -4019,9 +4019,7 @@ def _ensure_deterministic_environment() -> None:
     Must be called before ANY loky executor creation, as workers inherit
     parent environment at spawn time. Using setdefault respects user overrides.
     """
-    os.environ.setdefault(
-        "PYTHONHASHSEED", view_finder.worker_environment(os.environ)["PYTHONHASHSEED"]
-    )
+    os.environ.setdefault("PYTHONHASHSEED", view_finder.worker_environment({})["PYTHONHASHSEED"])
 
 
 def create_executor(

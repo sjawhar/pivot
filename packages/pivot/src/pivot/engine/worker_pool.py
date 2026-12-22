@@ -65,9 +65,8 @@ def refuse_hidden_dependencies(
     (``admission.refuse_hidden_dependencies``): the check a pool makes before it starts
     workers (``WorkerPool.start``, ``WorkerPool.restart``), on the disk, and each prediction of
     a run that would start them, through ``foresee``, its view of the run's writes before its
-    pool starts and its model of the cache. The children's environment is prepared first, so
-    the check measures them in the environment they start in."""
-    executor_core._ensure_deterministic_environment()  # pyright: ignore[reportPrivateUsage] - the executor's own rule for its children's environment, applied before the check
+    pool starts and its model of the cache. The check measures the children in the environment
+    they start in (``view_finder.worker_environment``) and leaves this process's own as it is."""
     admission.refuse_hidden_dependencies(
         discovery.import_session_root(), loader_modules, executor_core.POOL_CHILDREN, foresee
     )

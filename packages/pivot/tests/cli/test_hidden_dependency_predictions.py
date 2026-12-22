@@ -1310,7 +1310,6 @@ def test_a_working_directory_the_run_deletes_refuses_no_prediction(
     sub = set_project_root / "sub"
     sub.mkdir()
     monkeypatch.chdir(sub)
-    monkeypatch.setenv("PYTHONHASHSEED", "0")
     view = workspace.Foreseen.empty()
     view.remove([sub])
     at_pool_start = status.no_walk()._replace(

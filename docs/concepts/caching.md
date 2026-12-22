@@ -672,6 +672,18 @@ A watch session fingerprints every stage before its first run and waits, with
 its pipeline invalid, where one fails; its prediction refuses with the errors
 the session shows.
 
+A module that interpreter startup imports (a `.pth` import line or
+`sitecustomize`) is placed as a worker started after the run's earlier writes
+imports it. The interpreter that confirms where a worker imports a module starts
+without site's startup and runs it through those writes: its listing of each
+site directory and its read of each `.pth` file go through them too, in the run
+and every prediction alike. Where an earlier stage's output changes which file
+startup imports, so that the module Pivot holds differs from the one such a
+worker holds, the run and each prediction refuse the stage, naming the module,
+the file startup imports and that cause. They refuse whether or not the run's
+worker pool started before that output was written: which file a worker holds
+depends on when its process started, which no read before the run fixes.
+
 A prediction runs code of a stage's modules in two child interpreters: the
 probe interpreters of that check, and the interpreter that confirms where a
 worker would import a module, where the module's packages are imported and

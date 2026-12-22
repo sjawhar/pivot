@@ -60,6 +60,7 @@ from pivot import (
     loaded_source,
     loaders,
     metrics,
+    path_walk,
     skip,
     source_provenance,
     view_finder,
@@ -10534,32 +10535,22 @@ def _is_user_code_impl(obj: Any) -> bool:
     return not is_library_file(module.__file__)
 
 
-def is_library_path(path: pathlib.Path) -> bool:
+def is_library_path(path: str | os.PathLike[str]) -> bool:
     """Whether resolved file or directory ``path`` belongs to a library, not to user code: it lies
     in a library location (``installed_distributions.in_library_location``: a site-packages or
     dist-packages directory, or under the interpreter's prefix, the stdlib or a virtualenv), or
     in one of pivot's own packages, which an editable install puts outside site-packages
-    (``_under_pivot_package_dirs``)."""
-    return _is_library_text(os.fspath(path))
+    (``_under_pivot_package_dirs``). Given as text, ``path`` is as ``in_library_location`` takes
+    it, which builds no path object."""
+    text = os.fspath(path)
+    return installed_distributions.in_library_location(text) or _under_pivot_package_dirs(text)
 
 
-def _is_library_text(path: str) -> bool:
-    """``is_library_path`` of ``path`` given as text, as
-    ``installed_distributions.library_location`` takes it, with no path built."""
-    return installed_distributions.library_location(path) or _under_pivot_package_text(path)
-
-
-def _under_pivot_package_dirs(resolved: pathlib.Path) -> bool:
-    """Whether the resolved path ``resolved`` lies in one of pivot's own packages
+def _under_pivot_package_dirs(path: str | os.PathLike[str]) -> bool:
+    """Whether the resolved path ``path`` lies in one of pivot's own packages
     (``_PIVOT_PACKAGE_DIRS``)."""
-    return _under_pivot_package_text(os.fspath(resolved))
-
-
-def _under_pivot_package_text(path: str) -> bool:
-    return any(
-        installed_distributions.lies_in(path, os.fspath(directory))
-        for directory in _PIVOT_PACKAGE_DIRS
-    )
+    text = os.fspath(path)
+    return any(path_walk.lies_in(text, os.fspath(directory)) for directory in _PIVOT_PACKAGE_DIRS)
 
 
 def is_library_file(filename: str) -> bool:
@@ -10576,7 +10567,7 @@ def is_library_file(filename: str) -> bool:
        worker's ``sys.path``). Then the resolved path decides, as in pivot 0.10.4: user code.
     3. Else user code: the chain meets a file that is no library path and no link before one that
        is a library path, or reaches no library path within the links its walk follows
-       (``installed_distribution_io.Reads.link_chain``).
+       (``installed_distribution_io.Reads.links``).
 
     So a file that uv's ``UV_LINK_MODE=symlink`` links into its cache from a real directory of
     ``site-packages``, a library package linked into the project root, a ``sys.path`` entry that
@@ -10610,19 +10601,21 @@ def _classified(filename: str, foresee: lock.ForeseenStores | None) -> tuple[boo
     if held:
         return cast("bool", answer), True
     reads = installed_distributions.workspace_reads(scope, foresee=foresee)
-    answer = reads.held(
+    answer = reads.held_on_links(
         key,
-        functools.partial(_library_answer, key[1], reads=reads),
+        key[1],
+        functools.partial(_library_answer, reads=reads),
         installed_distribution_io.Lifetime.SCOPE,
     )
     return answer, reads.outside(key)
 
 
-def _library_answer(absolute: str, *, reads: installed_distribution_io.Reads) -> bool:
-    resolved, chain = reads.link_chain(absolute)
-    if _is_library_text(resolved):
+def _library_answer(
+    resolved: str, chain: tuple[str, ...], *, reads: installed_distribution_io.Reads
+) -> bool:
+    if is_library_path(resolved):
         return True
-    judged = next((hop for hop in chain if hop != resolved and _is_library_text(hop)), None)
+    judged = next((hop for hop in chain if hop != resolved and is_library_path(hop)), None)
     return judged is not None and not installed_distributions.editable_record_lists(
         judged, reads=reads
     )
@@ -10641,7 +10634,7 @@ def _places(filename: str) -> tuple[str, ...]:
     library path."""
     chain = _library_reads(scope_foresee()).links(_absolute_file(filename))[1]
     for index, hop in enumerate(chain):
-        if _is_library_text(hop):
+        if is_library_path(hop):
             return chain[index:]
     return chain[:1]
 
@@ -10653,14 +10646,9 @@ def _library_reads(foresee: lock.ForeseenStores | None) -> installed_distributio
 
 
 def _library_scope() -> installed_distributions.Scope:
-    """The worker path and pivot's own directories as `installed_distributions` takes them: the
-    scope kept for `sys.path` (`installed_distributions.sys_path_scope`), else, where the worker
-    path depends on the directory a worker starts in or the working directory, the scope of
-    `loaded_source.worker_path`."""
-    found = installed_distributions.sys_path_scope(_pivot_dir_names)
-    if found is None:
-        found = installed_distributions.scope(loaded_source.worker_path(), _pivot_dir_names())
-    return found
+    """The worker path and pivot's own directories as `installed_distributions` takes them
+    (`installed_distributions.sys_path_scope`)."""
+    return installed_distributions.sys_path_scope(loaded_source.worker_path_of, _pivot_dir_names)
 
 
 def _absolute_file(filename: str) -> str:

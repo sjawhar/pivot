@@ -4,6 +4,7 @@ import importlib.machinery
 import importlib.util
 import io
 import marshal
+import operator
 import pathlib
 import sys
 import time
@@ -20,7 +21,7 @@ import xxhash
 from pivot import path_walk, restored_archive, restored_load, restored_records
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     from pytest_mock import MockerFixture
 
@@ -62,6 +63,7 @@ def _helper_import(
     name: str,
     form: str,
     monkeypatch: pytest.MonkeyPatch,
+    noted: "Callable[[str], None] | None" = None,
 ) -> types.ModuleType:
     archive = root / "lib.zip"
     monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
@@ -83,7 +85,10 @@ def _helper_import(
         archive.write_bytes(data)
     if form != "disk":
         overlay = restored_load.Overlay(
-            restored_records.RecordsBackend(records, path_walk), path_walk, restored_archive
+            restored_records.RecordsBackend(records, path_walk),
+            path_walk,
+            restored_archive,
+            noted=noted,
         )
     try:
         if overlay is not None:
@@ -369,6 +374,73 @@ def test_load_modules_warning_meets_a_filter_on_zipimport_in_the_run_and_a_predi
     (warned,) = [entry for entry in caught if entry.category is DeprecationWarning]
     assert warned.filename == own.co_filename
     assert warned.lineno in {line for _start, _end, line in own.co_lines()}
+
+
+# A package that loads another module of its archive through its loader's deprecated
+# `load_module`, with that call's warning silenced.
+_SHAPED_INIT = b"""\
+import warnings
+
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore", DeprecationWarning)
+    LOADED = __spec__.loader.load_module("ra_shape_loaded").VALUE
+"""
+
+
+def _helper_code_asking_for_files(importer: object, fullname: str) -> object:
+    """A zipimport whose module lookup asks its loader for a table other than `_get_files`."""
+    return operator.attrgetter("_files")(importer)[fullname]
+
+
+def _helper_code_refused_elsewhere(importer: object, fullname: str) -> object:
+    """A zipimport that refuses a module without looking it up in its loader's file table."""
+    del importer
+    raise zipimport.ZipImportError(f"can't find module {fullname!r}", name=fullname)
+
+
+@pytest.mark.parametrize(
+    "lookup",
+    [
+        pytest.param(None, id="zipimport-as-it-stands"),
+        pytest.param(_helper_code_asking_for_files, id="asks-for-another-table"),
+        pytest.param(_helper_code_refused_elsewhere, id="refuses-without-the-table"),
+    ],
+)
+def test_load_module_is_refused_through_a_note_where_zipimport_differs_from_its_model(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    lookup: "Callable[[object, str], object] | None",
+) -> None:
+    """`ra_shape`'s import loads `ra_shape_loaded` through the deprecated `load_module` of the
+    loader of the archive the run's writes restore, which has zipimport's own `load_module` give
+    its warning. With zipimport as it stands, the module loads from the restored bytes. Where
+    zipimport's module lookup differs from the one that loader models (it asks the loader for
+    something else, or ends without the loader's file table), the load is noted unmodelled,
+    naming the module, and refused before the module's code runs."""
+    data = _helper_archive(
+        {
+            "ra_shape/__init__.py": (_SHAPED_INIT, zipfile.ZIP_STORED),
+            "ra_shape_loaded.py": (b"VALUE = 'loaded'\n", zipfile.ZIP_STORED),
+        }
+    )
+    if lookup is not None:
+        monkeypatch.setattr(zipimport, "_get_module_code", lookup)
+    notes = list[str]()
+    monkeypatch.delitem(sys.modules, "ra_shape_loaded", raising=False)
+    try:
+        try:
+            outcome = _helper_import(
+                tmp_path, data, "ra_shape", "restored", monkeypatch, notes.append
+            ).LOADED
+        except zipimport.ZipImportError:
+            outcome = "refused"
+        ran = "ra_shape_loaded" in sys.modules
+    finally:
+        sys.modules.pop("ra_shape_loaded", None)
+
+    expected = ("loaded", True, 0) if lookup is None else ("refused", False, 1)
+    assert (outcome, ran, len(notes)) == expected
+    assert all(why.startswith("module 'ra_shape_loaded' loads through zipimport") for why in notes)
 
 
 @pytest.mark.parametrize("form", ["disk", "restored"])

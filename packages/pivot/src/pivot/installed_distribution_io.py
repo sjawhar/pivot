@@ -136,17 +136,18 @@ class _Kept:
     """An answer and the paths at or below the root it read (`_Paths`), but a path whose child it
     read (a write at or above the child is at or above it) and a path below one whose content or
     metadata listing it read (a write there reaches that read too). `seen` is the generation of
-    the run's writes up to which none reaches it."""
+    the run's writes up to which none reaches it. Each path rule stops at `root`, the root it was
+    read under, which a computation under way when the store's root changes still holds."""
 
     __slots__ = ("contents", "lifetime", "listed", "read", "seen", "value")
 
     def __init__(
-        self, value: object, paths: _Paths, seen: int, lifetime: Lifetime, stores: Stores
+        self, value: object, paths: _Paths, seen: int, lifetime: Lifetime, root: str | None
     ) -> None:
         read = paths.read | paths.contents | paths.listed
         contents, listed = paths.contents, paths.listed
         if contents or listed:
-            read = {path for path in read if not stores.covered(path, contents, listed)}
+            read = {path for path in read if not _covered(path, contents, listed, root)}
             contents = {path for path in contents if path in read}
             listed = {path for path in listed if path in read}
         parents = {os.path.dirname(path) for path in read}
@@ -157,10 +158,31 @@ class _Kept:
         self.seen: int = seen
         self.lifetime: Lifetime = lifetime
 
-    def reached_by(self, written: _Written, stores: Stores) -> bool:
+    def reached_by(self, written: _Written, root: str | None) -> bool:
         if not (written.below.isdisjoint(self.contents) and written.listed.isdisjoint(self.listed)):
             return True
-        return any(stores.above(path, written.at) for path in self.read)
+        return any(_above(path, written.at, root) for path in self.read)
+
+
+def _above(path: str, written: frozenset[str], root: str | None) -> bool:
+    """Whether one of `written` is `path`, at or below `root`, or a directory above it up to
+    `root`."""
+    while path not in written:
+        if path == root or not root:
+            return False
+        path = path_walk.parent(path)
+    return True
+
+
+def _covered(path: str, contents: set[str], listed: set[str], root: str | None) -> bool:
+    """Whether `path`, at or below `root`, lies below one of `contents`, or below one of `listed`
+    through a metadata directory's name, up to `root`."""
+    while path != root and root:
+        parent = path_walk.parent(path)
+        if parent in contents or (parent in listed and is_metadata_name(path[len(parent) :])):
+            return True
+        path = parent
+    return False
 
 
 # What a lookup of a kept answer finds (`Reads._lookup`): the value, the disk's or a prediction's
@@ -179,8 +201,9 @@ class Stores:
     looked up without it: a change of scope or root puts them in a new dictionary, never
     removing one from the dictionary a reader may hold, and starts a new era. Each `Reads` keeps
     the dictionary of its own era, and takes the disk's answers of a later era only where they
-    outlive a change of scope (`Lifetime.FILES`), so a computation under way when the scope
-    changes takes no other scope's answer."""
+    outlive a change of scope (`Lifetime.FILES`) and the root is still its own, so a computation
+    under way when the scope or the root changes takes no answer kept for another: an answer
+    kept for another root records no path it read under this one."""
 
     def __init__(self) -> None:
         self.lock = threading.RLock()
@@ -191,7 +214,7 @@ class Stores:
         self._key: tuple[tuple[str, ...], frozenset[str], pathlib.Path | None] | None = None
         # The scope and root the process's answers are kept for, beside them, read together.
         self._outside: tuple[object, dict[tuple[object, ...], object]] = (None, self.library)
-        self._root: str | None = None
+        self.root: str | None = None
         self.era = object()
         self._disk_reads: Reads | None = None
         # The run's writes after each generation an answer was kept at, up to `_now`.
@@ -231,17 +254,17 @@ class Stores:
                     self._disk_reads = None
                 else:
                     self.forget()
-                    self._root = None if root is None else os.fspath(root)
+                    self.root = None if root is None else os.fspath(root)
                 self._key = (path, pivot_dirs, root)
                 self._outside = (self._key, self.library)
             if foresee is None:
                 if self._disk_reads is None:
-                    self._disk_reads = Reads(self, None, self._root, path, pivot_dirs)
+                    self._disk_reads = Reads(self, None, self.root, path, pivot_dirs)
                 return self._disk_reads
             kept = lock.kept_answers(foresee)
             found = kept.get(self.era)
             if not isinstance(found, Reads):
-                found = Reads(self, foresee, self._root, path, pivot_dirs)
+                found = Reads(self, foresee, self.root, path, pivot_dirs)
                 kept[self.era] = found
             return found
 
@@ -271,7 +294,7 @@ class Stores:
             self._scoped = set[tuple[object, ...]]()
             self._key = None
             self._outside = (None, self.library)
-            self._root = None
+            self.root = None
             self.era = object()
             self._disk_reads = None
             self._written = {}
@@ -280,25 +303,6 @@ class Stores:
         self.library[key] = value
         if lifetime is Lifetime.SCOPE:
             self._scoped.add(key)
-
-    def above(self, path: str, written: frozenset[str]) -> bool:
-        """Whether one of `written` is `path`, at or below the root, or a directory above it up
-        to the root."""
-        while path not in written:
-            if path == self._root or not self._root:
-                return False
-            path = path_walk.parent(path)
-        return True
-
-    def covered(self, path: str, contents: set[str], listed: set[str]) -> bool:
-        """Whether `path` lies below one of `contents`, or below one of `listed` through a
-        metadata directory's name, up to the root."""
-        while path != self._root and self._root:
-            parent = path_walk.parent(path)
-            if parent in contents or (parent in listed and is_metadata_name(path[len(parent) :])):
-                return True
-            path = parent
-        return False
 
     def kept(self, key: tuple[object, ...]) -> _Kept | None:
         """The disk's answer for `key`, while no write of the run since it was kept reaches it,
@@ -315,7 +319,7 @@ class Stores:
                 paths = run_writes.writes_since(found.seen)
                 self._written[found.seen] = None if paths is None else _written(paths)
             written = self._written[found.seen]
-            if written is None or found.reached_by(written, self):
+            if written is None or found.reached_by(written, self.root):
                 del self.disk[key]
                 return None
             found.seen = now
@@ -359,12 +363,19 @@ class Reads:
         self._state = dict[tuple[object, ...], _Kept]()
         self._local = _Local()
 
-    def held[T](self, key: tuple[object, ...], compute: Callable[[], T], lifetime: Lifetime) -> T:
-        """`compute()`, kept for later states by the paths it read (`Stores`), across a change of
-        scope as `lifetime` says. It runs outside the store's lock, which only looks answers up
-        and publishes them: where two threads compute one key at once, both give the answer
-        published first. Where it raises, the paths it read go with the answer that catches its
-        error. An answer of the process's, which read no path to keep, is taken with no lock."""
+    def held[*Arguments, T](
+        self,
+        key: tuple[object, ...],
+        compute: Callable[[*Arguments], T],
+        lifetime: Lifetime,
+        *arguments: *Arguments,
+    ) -> T:
+        """`compute(*arguments)`, kept for later states by the paths it read (`Stores`), across a
+        change of scope as `lifetime` says. It runs outside the store's lock, which only looks
+        answers up and publishes them: where two threads compute one key at once, both give the
+        answer published first. Where it raises, the paths it read go with the answer that catches
+        its error. An answer of the process's, which read no path to keep, is taken with no lock,
+        and with no callable built where `compute` is a method taking `arguments`."""
         stores = self._stores
         found = self._library.get(key, _MISSING)
         if found is not _MISSING:
@@ -377,7 +388,7 @@ class Reads:
             stack = self._local.stack
             stack.append(None)
             try:
-                value = compute()
+                value = compute(*arguments)
             except BaseException:
                 paths = stack.pop()
                 if paths is not None:
@@ -400,7 +411,8 @@ class Reads:
 
     def _lookup(self, key: tuple[object, ...], lifetime: Lifetime) -> _Found | None:
         """The answer kept for `key`, looked up under the store's lock: the disk's only while
-        this state's era is the store's, or where the answer outlives a change of scope."""
+        this state's era is the store's, or where the answer outlives a change of scope and the
+        store keeps this state's root."""
         found = self._library.get(key, _MISSING)
         if found is not _MISSING:
             return found, None, False
@@ -408,7 +420,11 @@ class Reads:
         if kept is not None:
             return kept.value, kept, True
         stores = self._stores
-        if self._era is not stores.era and lifetime is not Lifetime.FILES:
+        # Most keys the disk keeps no answer of: a membership test spares the call.
+        if key not in stores.disk or (
+            self._era is not stores.era
+            and (lifetime is not Lifetime.FILES or stores.root != self._root)
+        ):
             return None
         kept = stores.kept(key)
         if kept is None or self._reached(kept):
@@ -428,18 +444,20 @@ class Reads:
         began, whose answers are no longer its own."""
         stores = self._stores
         if paths is None or not (paths.read or paths.contents or paths.listed):
-            if self._era is stores.era:
-                stores.keep_library(key, value, lifetime)
-                stores.publications += 1
-            return value, None, False
-        kept = _Kept(value, paths, seen, lifetime, stores)
-        reached = paths.reached or self._reached(kept)
-        if reached:
-            self._state[key] = kept
-            stores.publications += 1
-        elif self._era is stores.era:
-            stores.disk[key] = kept
-            stores.publications += 1
+            kept, reached = None, False
+            if self._era is not stores.era:
+                return value, kept, reached
+            stores.keep_library(key, value, lifetime)
+        else:
+            kept = _Kept(value, paths, seen, lifetime, self._root)
+            reached = paths.reached or self._reached(kept)
+            if reached:
+                self._state[key] = kept
+            elif self._era is stores.era:
+                stores.disk[key] = kept
+            else:
+                return value, kept, reached
+        stores.publications += 1
         return value, kept, reached
 
     def _holds(self, key: tuple[object, ...]) -> bool:
@@ -448,7 +466,7 @@ class Reads:
             return self._lookup(key, Lifetime.FILES) is not None
 
     def _reached(self, kept: _Kept) -> bool:
-        return self._written is not None and kept.reached_by(self._written, self._stores)
+        return self._written is not None and kept.reached_by(self._written, self._root)
 
     def _top(self) -> _Paths | None:
         """The paths of the innermost computation under way on this thread, made here at its
@@ -477,7 +495,7 @@ class Reads:
 
     def _record(self, path: str, *, content: bool = False, listed: bool = False) -> None:
         """Keep `path`, read by the computation under way, where it lies at or below the root."""
-        if not self._inside(path):
+        if self._root is None or (path != self._root and not path.startswith(self._root_prefix)):
             return
         paths = self._top()
         if paths is not None:
@@ -487,9 +505,6 @@ class Reads:
             if listed:
                 paths.listed.add(path)
 
-    def _inside(self, path: str) -> bool:
-        return self._root is not None and (path == self._root or path.startswith(self._root_prefix))
-
     def realpath(self, path: str) -> str:
         """`os.path.realpath` of the absolute `path` as this state resolves it: its directory's
         real path (`_real_directory`) joined to its last name, where that is no link (one
@@ -497,11 +512,7 @@ class Reads:
         more, the walk of the whole path (`_walked`). Only the path asked and its directory are
         kept, so the answers' bytes grow with the paths asked, not with the square of a path's
         depth."""
-        key = ("realpath", path)
-        found = self._library.get(key, _MISSING)
-        if found is not _MISSING:
-            return cast("str", found)
-        return self.held(key, functools.partial(self._resolved, path, self._walked), Lifetime.FILES)
+        return self.held(("realpath", path), self._resolved, Lifetime.FILES, path, self._walked)
 
     def _resolved(self, path: str, whole: Callable[[str], str]) -> str:
         """`path` with its directory's real path (`_real_directory`) and its last name kept,
@@ -515,11 +526,7 @@ class Reads:
     def _real_directory(self, directory: str) -> str:
         if directory == "/":
             return directory
-        key = ("realpath", directory)
-        found = self._library.get(key, _MISSING)
-        if found is not _MISSING:
-            return cast("str", found)
-        return self.held(key, functools.partial(self._descended, directory), Lifetime.FILES)
+        return self.held(("realpath", directory), self._descended, Lifetime.FILES, directory)
 
     def _descended(self, directory: str) -> str:
         """The real path of `directory` from that of the nearest directory above it kept, a name
@@ -562,16 +569,11 @@ class Reads:
     def _entry(self, path: str) -> tuple[int | None, bool, bool]:
         """The mode of the entry `path` as the walk takes it (`path_walk.resolve_path`), None for
         one that is missing, kept as read before its `lstat`, and as missing where it is."""
-        paths = self._top() if self._inside(path) else None
-        if paths is not None:
-            paths.read.add(path)
-            # A write at or above the directory is at or above its entry too.
-            paths.read.discard(path_walk.parent(path))
+        self._record(path)
         try:
             return self.view.lstat(path).st_mode, False, False
         except FileNotFoundError:
-            if paths is not None:
-                paths.contents.add(path)
+            self._record(path, content=True)
             return None, False, False
 
     def _link(self, path: str) -> str:
@@ -584,12 +586,21 @@ class Reads:
         and its last name kept. The chain ends at a file that is no symbolic link this state can
         read (not a link; missing; unreadable), or after `MAX_LINK_HOPS` links, the most a Linux
         path lookup follows, so a loop of links ends too."""
-        return self.held(("links", path), functools.partial(self.link_chain, path), Lifetime.FILES)
+        return self.held(("links", path), self._link_chain, Lifetime.FILES, path, _chain_of)
 
-    def link_chain(self, path: str) -> tuple[str, tuple[str, ...]]:
-        """`links` of `path`, read as part of the answer under way and kept with it, not as an
-        answer of its own: a worker classifies each loaded module's file once
-        (`fingerprint.is_library_file`)."""
+    def held_on_links[T](
+        self,
+        key: tuple[object, ...],
+        path: str,
+        decide: Callable[[str, tuple[str, ...]], T],
+        lifetime: Lifetime,
+    ) -> T:
+        """`decide` of the real path of `path` and its chain of links (`links`), kept as one
+        answer (`held`) by the paths both read: the chain is no answer of its own, since a worker
+        classifies each loaded module's file once (`fingerprint.is_library_file`)."""
+        return self.held(key, self._link_chain, lifetime, path, decide)
+
+    def _link_chain[T](self, path: str, decide: Callable[[str, tuple[str, ...]], T]) -> T:
         directory, name = _split(path)
         file = path_walk.join(self.realpath(directory), name)
         chain = [file]
@@ -608,7 +619,7 @@ class Reads:
             directory, name = os.path.split(os.path.join(os.path.dirname(file), target))
             file = os.path.join(self.realpath(directory), name)
             chain.append(file)
-        return (self.realpath(path) if resolved is None else resolved), tuple(chain)
+        return decide(self.realpath(path) if resolved is None else resolved, tuple(chain))
 
     def _is_link(self, path: str) -> bool:
         """`os.path.islink` of `path`, whose directory is resolved, read as the walk reads an
@@ -677,18 +688,16 @@ class Reads:
     def _located(self, path: str) -> pathlib.Path:
         """Where a read of `path` opens, kept as its content where that lies at or below the
         root: through a prediction's writes, `path` as they resolve it; on the disk, `path`
-        itself, whose kernel follows each link, resolved alike (`_real_file`), so a path outside
-        the root whose directory or last name links into it is read under the root."""
-        path = self.realpath(path) if self._written is not None else self._real_file(path)
+        itself, whose kernel follows each link, resolved alike, so a path outside the root whose
+        directory or last name links into it is read under the root. On the disk the one `lstat`
+        that tells whether the file is a link is kept with the read that asks, not as an answer
+        of its own: a venv holds hundreds of metadata files, few of them links."""
+        if self._written is not None:
+            path = self.realpath(path)
+        else:
+            path = self._resolved(path, self.realpath)
         self._record(path, content=True)
         return pathlib.Path(path)
-
-    def _real_file(self, path: str) -> str:
-        """`realpath` of the file `path` on the disk, where the one `lstat` that tells whether the
-        file is a link is kept with the read that asks, not as an answer of its own: a venv holds
-        hundreds of metadata files, few of them links. Resolved whole where it is a link, so a
-        write at a link's target reaches the read."""
-        return self._resolved(path, self.realpath)
 
     def read(self, path: str) -> bytes | OSError | None:
         """The bytes of the file at `path`; None when nothing is there; the error reading met,
@@ -735,6 +744,10 @@ class Reads:
 def _searchable(_path: str) -> tuple[bool, bool]:
     """Search permission before a `.` or `..` of the walk: `os.path.realpath` reads none."""
     return True, False
+
+
+def _chain_of(resolved: str, chain: tuple[str, ...]) -> tuple[str, tuple[str, ...]]:
+    return resolved, chain
 
 
 def _split(path: str) -> tuple[str, str]:

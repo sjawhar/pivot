@@ -99,6 +99,8 @@ markers = [
 ]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+# A test that hangs dumps every thread's stack after 10 minutes, so a stalled run names it.
+faulthandler_timeout = 600
 filterwarnings = [
   "error:coroutine .* was never awaited:RuntimeWarning",
   "error:Enable tracemalloc:RuntimeWarning",

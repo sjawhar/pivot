@@ -45,7 +45,7 @@ def spec(
     members = table(read, len(data))
     if members is None:
         return None
-    return spec_from_table(read, len(data), members, archive, inside, name)
+    return spec_from_table(read, len(data), members, archive, inside, name, noted=None)
 
 
 def reads_of(data: bytes) -> "Read":
@@ -73,9 +73,12 @@ def spec_from_table(
     archive: str,
     inside: str,
     name: str,
+    *,
+    noted: "Callable[[str, str], None] | None",
 ) -> "importlib.machinery.ModuleSpec | None":
     """`spec` of an archive of `size` bytes that `read` reads, whose directory is `members`
-    (`table`): only the members its code is selected from are read."""
+    (`table`): only the members its code is selected from are read. `noted` receives each load
+    its loader cannot model, by module name and why (`Loader.load_module`)."""
     tail = name.rpartition(".")[2]
     module = f"{inside}/{tail}" if inside else tail
     package = _module_info(members, module)
@@ -85,7 +88,7 @@ def spec_from_table(
         portion = _bootstrap.ModuleSpec(name, None, is_package=True)
         portion.submodule_search_locations = [f"{archive}/{module}"]
         return portion
-    loader = Loader(read, size, members, archive, module, name)
+    loader = Loader(read, size, members, archive, module, name, noted=noted)
     found = _bootstrap.ModuleSpec(name, loader, origin=loader.origin, is_package=package)
     found.has_location = True
     if package:
@@ -123,6 +126,7 @@ class Loader(_zipimport.zipimporter):
     error: ImportError | None
     _table: dict[str, tuple[str | int, ...]] | None
     _resources: "zipfile.ZipFile | None"
+    noted: "Callable[[str, str], None] | None"
 
     def __init__(  # pyright: ignore[reportMissingSuperCall] - zipimporter's own reads the archive on the disk, which may not hold it yet
         self,
@@ -132,6 +136,8 @@ class Loader(_zipimport.zipimporter):
         archive: str,
         module: str,
         name: str,
+        *,
+        noted: "Callable[[str, str], None] | None",
     ) -> None:
         self.name = name
         self.read = read
@@ -143,6 +149,7 @@ class Loader(_zipimport.zipimporter):
         self.error = None
         self._table = None
         self._resources = None
+        self.noted = noted
         try:
             self.selected = _module_code(read, members, module, name, archive)
         except ImportError as error:
@@ -198,12 +205,30 @@ class Loader(_zipimport.zipimporter):
 
     def load_module(self, fullname: str) -> "types.ModuleType":
         """zipimport's deprecated `load_module` (`zipimporter.load_module`), the code it runs
-        selected from these bytes."""
-        # This module imports only `sys` (see its first comment), so no contextlib.
-        try:  # noqa: SIM105
-            _zipimport.zipimporter.load_module(_NoMembers(self.archive, self.prefix), fullname)
+        selected from these bytes. zipimport's own `load_module` gives its warning, asked of an
+        archive with no member (`_NoMembers`). Where zipimport asks that archive for anything
+        but its file table, or ends otherwise than by not finding the module there, its shape
+        differs from the one modelled here: the load is noted unmodelled (`noted`), so the stage is
+        refused even where user code catches the `ZipImportError` raised before the module's code
+        runs."""
+        stand_in = _NoMembers(self.archive, self.prefix)
+        try:
+            _zipimport.zipimporter.load_module(stand_in, fullname)
         except _zipimport.ZipImportError:
-            pass
+            differs = None if stand_in.asked else "ends without looking the module up in its table"
+        except _UnmodelledAskError as asked:
+            differs = f"asks its loader for {asked.args[0]!r}"
+        else:
+            differs = "loads the module without finding it in its loader's file table"
+        if differs is not None:
+            why = (
+                f"module '{fullname}' loads through zipimport's deprecated load_module, and this "
+                + f"Python's zipimport {differs}, unlike the zipimport Pivot models, so Pivot "
+                + "cannot load it from the bytes the run's writes restore as the run loads it"
+            )
+            if self.noted is not None:
+                self.noted(fullname, why)
+            raise _zipimport.ZipImportError(why, name=fullname)
         code, origin, package = self._code(fullname)
         module = sys.modules.get(fullname)
         if module is None or not isinstance(module, _MODULE_TYPE):
@@ -265,17 +290,28 @@ class Loader(_zipimport.zipimporter):
 
 class _NoMembers:
     """An archive with no member, for zipimport's own `load_module`, which gives its deprecation
-    warning from its own code (so a warning filter meets it as it meets zipimport's), then finds
-    no member of the module, so it reads no file and raises `ZipImportError`."""
+    warning from its own code (so a warning filter meets it as it meets zipimport's), then looks
+    the module up in its empty file table (`asked`), so it reads no file and raises
+    `ZipImportError`. Anything else zipimport asks of it raises `_UnmodelledAskError`."""
 
-    __slots__: "tuple[str, ...]" = ("archive", "prefix")
+    __slots__: "tuple[str, ...]" = ("archive", "asked", "prefix")
 
     def __init__(self, archive: str, prefix: str) -> None:
         self.archive: str = archive
         self.prefix: str = prefix
+        self.asked: bool = False
 
     def _get_files(self) -> dict[str, tuple[str | int, ...]]:
+        self.asked = True
         return {}
+
+    def __getattr__(self, name: str) -> object:
+        raise _UnmodelledAskError(name)
+
+
+class _UnmodelledAskError(BaseException):
+    """zipimport asked `_NoMembers` for `args[0]`, which it does not model. Not an `Exception`,
+    so no handler of zipimport's takes it for a failed lookup and reads the disk instead."""
 
 
 def _archive_members(read: "Read", length: int) -> "Members":

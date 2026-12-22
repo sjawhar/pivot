@@ -324,7 +324,7 @@ def held_origin(
     *,
     observe: Observer | None = None,
 ) -> import_origin.Origin:
-    spec = getattr(module, "__spec__", None)
+    spec = import_origin.held_attribute(module, "__spec__")
     reads = overlay(foresee, observe)
     if not isinstance(spec, importlib.machinery.ModuleSpec) or not import_origin.recomputed(spec):
         return import_origin.of_module(module, realpath=reads.realpath)
@@ -486,9 +486,7 @@ def _hooks_make(finder: object, entry: str) -> bool:
     of `sys.path_hooks` makes for it: zipimport's of an archive or a directory inside it, or a
     filesystem finder with the loader table of a hook `FileFinder.path_hook` made."""
     if type(finder) is zipimport.zipimporter:
-        return zipimport.zipimporter in sys.path_hooks and (
-            os.path.join(finder.archive, finder.prefix).rstrip(os.sep) == entry.rstrip(os.sep)
-        )
+        return restored_load.hooks_make_archive_finder(finder, entry)
     loaders = restored_load.filesystem_loaders(finder)
     if loaders is None or not isinstance(finder, importlib.machinery.FileFinder):
         return False
@@ -728,13 +726,13 @@ def overlay_child(
     before: Sequence[str],
     after: Sequence[str],
     *,
-    env: Mapping[str, str] | None = None,
+    env: Mapping[str, str],
 ) -> tuple[dict[object, object] | None, str | None]:
     """The report of a child interpreter that imports through the run's earlier writes as
     `changes` gives them (the interpreter that confirms where a worker imports a module, a probe
     of the pool's start check), or why there is none (`child_report`). It runs as `command`, then
     the descriptor of its report and the files of the shared lookup it loads (`restored_load`,
-    `restored_records`, `path_walk`, `restored_archive`), in `env` (None: this process's); on
+    `restored_records`, `path_walk`, `restored_archive`), in the environment `env`; on
     stdin it is given the NUL-separated fields `before`, the records of `changes` with the
     descriptors it asks this process for an object's bytes on (`asked`), then `after`."""
     try:

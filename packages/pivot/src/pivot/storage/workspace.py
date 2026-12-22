@@ -27,10 +27,34 @@ from pivot.storage import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
+    from types import TracebackType
 
     import pygtrie
 
     from pivot.storage import cache
+
+
+@final
+class _AsGiven:
+    """A block whose every ``OSError`` names ``path`` as its caller spelled it, as the kernel's
+    call on that spelling names it, whichever path inside the view met the error."""
+
+    __slots__ = ("_text",)
+
+    def __init__(self, path: str | os.PathLike[str]) -> None:
+        self._text = os.fspath(path)
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(
+        self,
+        kind: type[BaseException] | None,
+        error: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        if isinstance(error, OSError):
+            error.filename = self._text
 
 
 class TimesSet(NamedTuple):
@@ -473,24 +497,18 @@ class Foreseen:
                 # included, so its lstat is the stat of that spelling
                 return self.stat(text)
             path = pathlib.Path(text)
-        try:
+        with _AsGiven(text):
             return self._timed(*self._lstat(path))
-        except OSError as error:
-            error.filename = text
-            raise
 
     def readlink(self, path: pathlib.Path) -> str:
         if not self._entries and not self._restores:
             return os.readlink(path)
-        try:
+        with _AsGiven(path):
             found, _ = self._lstat(path)
             if not stat.S_ISLNK(found.st_mode):
                 raise state_dir_mod.os_error(errno.EINVAL, path)
             parent = self._walk(path.parent, whole=False)
             return self._restores.link_target(parent.path / path.name)
-        except OSError as error:
-            error.filename = os.fspath(path)
-            raise
 
     def _lstat(self, path: pathlib.Path) -> tuple[os.stat_result, pathlib.Path | None]:
         """``lstat`` of ``path`` and the key of a time set on the entry only the record holds
@@ -508,11 +526,8 @@ class Foreseen:
         problem = _spelling_problem(self, text)
         if problem is not None:
             raise problem
-        try:
+        with _AsGiven(text):
             return self._timed(*self._stat(pathlib.Path(text)))
-        except OSError as error:
-            error.filename = text
-            raise
 
     def _stat(self, path: pathlib.Path) -> tuple[os.stat_result, pathlib.Path | None]:
         """``stat`` of ``path`` and the key of a time set on the entry only the record holds
@@ -599,6 +614,9 @@ class Foreseen:
         time set on it (``_lstat``), where the resolution of its directory or its entry meets
         anything the record holds; None where it meets nothing, for the disk's own ``lstat`` of
         ``path``."""
+        if path.name == "..":
+            # It names the directory the lookup reaches, never a symlink, so it reads as stat
+            return self._stat(path)
         parent = self._walk(path.parent, whole=False)
         at = parent.path / path.name
         projected = self._restores.mode(at, self._entries, follow=False) if parent.reached else None
@@ -801,16 +819,20 @@ class Foreseen:
         problem = _spelling_problem(self, text)
         if problem is not None:
             raise problem
-        restored = self.restored(form)
-        if restored is not None:
-            record = restored.opened_file(path)
-            held = None if record is None else restored.cache_object()
-            if held is None:
+        with _AsGiven(text):
+            resolved = self._walk(form, whole=False)
+            if not resolved.reached:
+                raise resolved.made or state_dir_mod.os_error(errno.ENOENT, path)
+            restored = self._restored_at(resolved.path) if self._restores else None
+            if restored is not None:
+                record = restored.opened_file(path)
+                held = None if record is None else restored.cache_object()
+                if held is None:
+                    raise state_dir_mod.os_error(errno.ENOENT, path)
+                return regular_file.open_regular_file(held)
+            if self.removed(form):
                 raise state_dir_mod.os_error(errno.ENOENT, path)
-            return regular_file.open_regular_file(held)
-        if self.removed(form):
-            raise state_dir_mod.os_error(errno.ENOENT, path)
-        return regular_file.open_regular_file(self.resolve(form))
+            return regular_file.open_regular_file(resolved.path)
 
     def walk(
         self, directory: pathlib.Path, on_error: Callable[[OSError], None] | None = None
@@ -941,9 +963,9 @@ def _spelling_problem(view: state_dir_mod.View, text: str) -> OSError | None:
     if not text.endswith(("/", "/.")):
         return None
     try:
-        found = view.stat(pathlib.Path(text))
+        with _AsGiven(text):
+            found = view.stat(pathlib.Path(text))
     except OSError as error:
-        error.filename = text
         return error
     return None if stat.S_ISDIR(found.st_mode) else state_dir_mod.os_error(errno.ENOTDIR, text)
 

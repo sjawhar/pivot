@@ -88,6 +88,8 @@ if TYPE_CHECKING:
             archive: str,
             inside: str,
             name: str,
+            *,
+            noted: Callable[[str, str], None] | None,
         ) -> importlib.machinery.ModuleSpec | None: ...
 
 
@@ -169,6 +171,16 @@ def filesystem_loaders(finder: object) -> "Loaders | None":
 def is_zipimporter(finder: object) -> bool:
     """Whether `finder` looks a module up as zipimport's own finder does."""
     return getattr(type(finder), "find_spec", None) is _zipimport.zipimporter.find_spec
+
+
+def hooks_make_archive_finder(finder: "Any", entry: str) -> bool:
+    """Whether zipimport's finder `finder`, held for search path entry `entry`, is the one
+    zipimport's path hook makes for it: of the archive and the path inside it `entry` names."""
+    return (
+        type(finder) is _zipimport.zipimporter
+        and _zipimport.zipimporter in sys.path_hooks
+        and _external._path_join(finder.archive, finder.prefix) == entry.rstrip("/")
+    )
 
 
 def read_answer(data: bytes) -> "tuple[str, str]":
@@ -609,16 +621,26 @@ class Overlay:
                     return None
                 inside.append(candidate.rpartition("/")[2])
                 candidate = parent
+        found = self._zip_table(mode, reached)
+        if found is None:
+            return None
+        read, size, members = found
+        return candidate, "/".join(reversed(inside)), read, size, members
+
+    def _zip_table(self, mode: int, path: str) -> "tuple[Read, int, Members] | None":
+        """The reads, the size and the directory of the archive at `path`, reached, whose mode is
+        `mode` (`_archive_reads`); None where that is no file, or one whose directory zipimport
+        cannot read."""
         if mode & self._walk.S_IFMT != self._walk.S_IFREG:
             return None
         try:
-            read, size, directory = self._archive_reads(reached)
+            read, size, directory = self._archive_reads(path)
             members = directory()
         except OSError:
             return None
         if members is None:
             return None
-        return candidate, "/".join(reversed(inside)), read, size, members
+        return read, size, members
 
     def _archive_reads(self, path: str) -> "tuple[Read, int, Callable[[], Members | None]]":
         """The reads of the archive at `path`, reached, its size and its directory, read once
@@ -644,9 +666,11 @@ class Overlay:
     ) -> "importlib.machinery.ModuleSpec | None":
         """The spec the entry `entry`'s finder `finder` gives `name`: zipimport's own finder and
         loader for an archive the writes leave untouched, which package readers identify by
-        class; for no finder or an archive the writes change, the finder a new worker's path
-        hooks make, read through the backend (`_hooked_spec`); Python's filesystem finder's
-        lookup read through the backend; and any other finder asked as it is."""
+        class; for an archive the writes change, the answer of a held zipimport finder no path
+        hook makes for `entry` read through the backend (`_held_archive_spec`), and for no finder
+        or another zipimport finder, the finder a new worker's path hooks make, read through the
+        backend (`_hooked_spec`); Python's filesystem finder's lookup read through the backend;
+        and any other finder asked as it is."""
         if is_zipimporter(finder):
             archive = self._absolute(finder.archive)
             found = self.resolution(archive)
@@ -656,6 +680,8 @@ class Overlay:
                     # zipimport's own loader reads the directory: this lookup reads none.
                     self._archive_reads(found.path)
                 return finder.find_spec(name, target)
+            if not hooks_make_archive_finder(finder, entry):
+                return self._held_archive_spec(finder, archive, name)
         if finder is None or is_zipimporter(finder):
             return self._hooked_spec(entry, name, target)
         loaders = filesystem_loaders(finder)
@@ -665,6 +691,26 @@ class Overlay:
         if not self.is_dir(finder.path):
             return self._hooked_spec(entry, name, target)
         return self._directory_spec(finder.path, name, loaders)
+
+    def _held_archive_spec(
+        self, finder: "Any", archive: str, name: str
+    ) -> "importlib.machinery.ModuleSpec | None":
+        """What zipimport's finder `finder` of the archive at `archive`, held for a search path
+        entry no path hook makes it for, answers once the run's writes change that archive and
+        the run drops its directory (`importlib.invalidate_caches`): `name` below its prefix in
+        the archive the writes leave there, read through the backend; None where they leave
+        none, as zipimport finds nothing in an archive whose directory it cannot read."""
+        try:
+            mode, reached = self._status(archive)
+        except (OSError, ValueError):
+            return None
+        found = self._zip_table(mode, reached)
+        if found is None:
+            return None
+        read, size, members = found
+        return self._archives.spec_from_table(
+            read, size, members, finder.archive, finder.prefix.rstrip("/"), name, noted=self._note
+        )
 
     def _hooked_spec(
         self, entry: str, name: str, target: object
@@ -681,7 +727,9 @@ class Overlay:
                 if archive is None:
                     continue
                 path, inside, read, size, members = archive
-                return self._archives.spec_from_table(read, size, members, path, inside, name)
+                return self._archives.spec_from_table(
+                    read, size, members, path, inside, name, noted=self._note
+                )
             loaders = path_hook_loaders(hook)
             if loaders is not None:
                 if not self.is_dir(directory):

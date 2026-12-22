@@ -1054,7 +1054,10 @@ them, and call neither zipimport's path hook nor Python's filesystem finder's: a
 entry for which `sys.path_importer_cache` holds a finder no path hook would make for it (one
 that loads bytecode alone, a third-party finder) is read by that finder, Python's own
 filesystem finder listing it through the view; zipimport's own finder answers as it is for an
-archive the run's writes leave alone, and one they change is read through the view;
+archive the run's writes leave alone, and one they change is read through the view: as that
+finder reads it once the run drops its directory, where no path hook makes it for the entry
+(its own archive and prefix; nothing where no archive stands there), else as the finder a new
+worker's path hooks make;
 any other entry is read through the view alone, as the finder a new worker's path hooks make
 would read it (`view_finder._held_finder`, `restored_load.Overlay._hooked_spec`; a third-party
 hook is asked as it is), whether or not this process holds that finder yet, or dropped it since
@@ -1171,23 +1174,29 @@ Limits of the comparison:
   before their imports end, judging that load then; other wrappers keep their own class.
   A name whose package ran an unmodelled loader has origin `("unmodelled", <why>)`, and the
   worker-import check places that name's module by this process's lookup, in both the run and
-  every prediction. The confirming interpreter, started in the environment a worker starts in
-  (`PYTHONHASHSEED` set to `0` where unset, in a prediction too), imports each asked name's
-  package apart, from the state its startup left: in a forked copy, or, where another thread may
-  run there (or its threads cannot be counted), in a new interpreter started in that environment.
-  A module startup loaded is answered without running a deferred body. Each package's import
+  every prediction. The confirming interpreter starts in the environment a worker starts in
+  (`PYTHONHASHSEED` set to `0` where unset, in a prediction too), without site's startup, which
+  it then runs through the run's earlier writes, each site directory's listing and each `.pth`
+  file read included, so a module startup imports is the file a worker started after those
+  writes imports, in the run and every prediction alike. It imports each asked name's package
+  apart, from the state that startup left: in a forked copy, or, where another thread may run
+  there (or its threads cannot be counted), in a new interpreter started in that environment.
+  A module startup loaded is answered without running a deferred body, its path resolved through
+  those writes; a refusal of one names startup's import as its cause. Each package's import
   runs in a process group of its own, killed once its process has given its report or ended, or
-  after 30 s, all within a time Pivot sets when it starts the confirming interpreter, before its
-  own timeout; a process the import put in a session of its own escapes that kill. A package
-  whose import, or the run of a module it or startup deferred, raises an `Exception` or
-  `SystemExit` gives the names below it `("unknown", <why>)`, which the check skips, as the
-  worker's import fails. A package whose process gives no report, runs past its time, or is left
-  no time gives its names no answer: the check places them by this process's lookup and keeps no
-  confirmation of them. A copy asks Pivot for an object's bytes through the confirming
-  interpreter, which reads each whole answer, so one that ends mid-ask leaves the later packages'
-  asks working. So a name's origin and note do not depend on the other names it is asked with,
-  except where the time runs out. The pool probe refuses every suspect and names the module,
-  loader and reason,
+  at its deadline: 30 s, cut to what is left before the time Pivot sets when it starts the
+  confirming interpreter, before its own timeout. The deadline holds while an ask for an object's
+  bytes waits, because the confirming interpreter reads Pivot's answers as they come; a process
+  the import put in a session of its own escapes that kill. A package whose import, or the run of
+  a module it or startup deferred, raises an `Exception` or `SystemExit` gives the names below it
+  `("unknown", <why>)`, which the check skips, as the worker's import fails. A package whose
+  process cannot start, gives no report, runs past its time, or is left no time gives its names no
+  answer: the check places them by this process's lookup and keeps no confirmation of them. Each
+  forked copy or new interpreter asks Pivot for an object's bytes through the confirming
+  interpreter, one ask at a time, and gets only its own answer. One that ends mid-ask leaves the
+  later packages' asks working, and a process its import forks without exec asks nothing. So a
+  name's origin and note do not depend on the other names it is asked with, except where the time
+  runs out. The pool probe refuses every suspect and names the module, loader and reason,
   even if user code catches the first refusal. A class-read note is made at lookup, so an
   `importlib.util.find_spec` for an optional module can refuse without loading that module.
   A conflicting answer invalidates the attempt; a cached fingerprint is checked again when any
@@ -1394,7 +1403,7 @@ Limits:
 | Files a distribution installs outside the directory that holds its `.dist-info` directory: console scripts, data files, headers, and a platlib directory apart from purelib | Not hashed: RECORD lists them with a path that leaves that directory, and a console script's first line names its own virtual environment. A change to them alone reruns nothing |
 | Markers and extras of a requirement (`Requires-Dist`, or a `requires.txt` line, whose `[extra]` and `[:marker]` section headers are not evaluated either) | Not evaluated: only each requirement's leading name is read, so a requirement behind a false marker or an extra that names an installed git or local distribution still adds its key. That can rerun a stage when a library it never imports changes; it never hides a change |
 | A package or namespace package that a stage reads by its name (`import company.vendor` binds `company`) | Every git or local distribution with a file under its directories gives its key, though the stage may use only one of them |
-| A reinstall while a Pivot process runs | Pivot reads the installed distributions outside the project root, and each keyed distribution's files there, once per process, also across a change of the worker `sys.path` (an entry it has not listed before is listed when a worker path first holds it), so the running process keeps the values it read: `pivot repro --watch`, with or without `--serve`, sees a reinstall when Pivot starts again. The next process reads the new files, and a stage that reaches a changed one reruns once. Metadata, RECORD and files at or below the project root are read again once a run write reaches a path they read (a write at or above a path read; for a file whose bytes were read, a directory whose listing was read, or a path found missing, also a write below it), and a prediction reads them as the run's earlier writes and its own restores and removals leave them |
+| A reinstall while a Pivot process runs | Pivot reads the installed distributions outside the project root, and each keyed distribution's files there, once per process, also across a change of the worker `sys.path` (an entry it has not listed before is listed when a worker path first holds it), so the running process keeps the values it read: `pivot repro --watch`, with or without `--serve`, sees a reinstall when Pivot starts again. The next process reads the new files, and a stage that reaches a changed one reruns once. Metadata, RECORD and files at or below the project root are read again once a run write reaches a path they read (a write at or above a path read; for a file whose bytes were read, a directory whose listing was read, or a path found missing, also a write below it; for a directory whose metadata directories were listed, a write below it only through the name of a metadata directory, `*.dist-info` or `*.egg-info`), and a prediction reads them as the run's earlier writes and its own restores and removals leave them |
 | An editable install | No key. Its source is user code when it lies outside the interpreter's prefix and outside every `site-packages` or `dist-packages` directory, and the walk hashes it as it hashes the project's code. pip's checkout of a `pip install -e git+…` package, in `<venv>/src`, lies under the interpreter's prefix, so it is library code with no key, recorded by name and not walked: a change to its files is seen only where the walk hashes library code (a stage function it defines, a loader's `load`, `save` and `empty`). Where a `.pth` line puts that checkout itself on `sys.path` and its build left `<name>.egg-info` there, with no RECORD, which requires a library installed from git, a local path or a local archive, a stage that reaches a module of the checkout, or a namespace package by its top name with a part in the checkout, is refused: no RECORD lists that module's file, or a file of that part, beside that metadata (the refusal of a file that no RECORD lists, below). Reinstalling it editable, as the refusal's fix says, leaves that `<name>.egg-info` there, and the refusal stays: install the checkout non-editable instead, or set `core.unsafe_fingerprinting`. Where its build left no `<name>.egg-info` in an entry of `sys.path`, as a build backend that writes no metadata into the source tree leaves it (hatchling, flit-core, pdm, poetry-core, uv_build), and as setuptools leaves it for a flat-layout package (its editable install loads the checkout through a finder module, `__editable___<name>_<version>_finder.py`, and no `.pth` line puts the checkout on `sys.path`, so the `<name>.egg-info` it writes in the checkout lies in no entry of `sys.path`), nothing is refused, and a library installed from git, a local path or a local archive that the checkout requires gets no key through it: the checkout's editable `.dist-info` has a RECORD that lists its `.pth` file and no file of the checkout, so no distribution owns the checkout's modules and Pivot follows none of its requirements, where it follows the requirements of a package-index library that a stage reaches. A change to such a library then reruns no stage that reaches it only through the checkout. Install the checkout non-editable, or keep it outside the virtual environment: there its code is user code, which the walk hashes as it hashes the project's code, and the libraries it calls get their keys as the project's code's do |
 | A distribution in a zip archive on `sys.path`, or behind any entry Pivot cannot list as a directory | Not read: it owns no module and gets no key. pip and uv install into a directory |
 | A git or local library with compiled extensions | Its extension modules have platform-tagged names (`*.cpython-313-x86_64-linux-gnu.so`) and bytes that differ by platform, compiler and build, so its `dist:` value differs between machines, and can differ when the same commit is built again: a lock written on one machine reads stale on another |

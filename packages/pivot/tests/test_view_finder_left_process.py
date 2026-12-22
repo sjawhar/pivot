@@ -60,7 +60,11 @@ def test_a_process_a_child_left_holding_its_ask_end_does_not_hold_the_block(
     block = threading.Thread(
         target=lambda: reports.append(
             view_finder.overlay_child(
-                [sys.executable, "-c", _LEAVES_A_PROCESS], changes, [str(release)], []
+                [sys.executable, "-c", _LEAVES_A_PROCESS],
+                changes,
+                [str(release)],
+                [],
+                env=dict(os.environ),
             )
         ),
         daemon=True,

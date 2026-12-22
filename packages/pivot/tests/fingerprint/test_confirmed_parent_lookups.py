@@ -729,7 +729,11 @@ def _helper_report_here(args: list[str], **_options: object) -> subprocess.Compl
     sys.stdin = io.TextIOWrapper(io.BytesIO(stdin))
     try:
         import_origin.report_worker_origins(
-            os.dup(int(args[4])), restored_load, restored_records, path_walk, restored_archive
+            os.dup(int(args[args.index(import_origin.__file__) + 1])),
+            restored_load,
+            restored_records,
+            path_walk,
+            restored_archive,
         )
     finally:
         sys.path = held_path

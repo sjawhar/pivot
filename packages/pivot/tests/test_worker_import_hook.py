@@ -3,12 +3,13 @@ the covered thread rule, after it, and leaves no queue behind when a stage is in
 
 On Debian's CPython 3.13.5 (`/usr/bin/python3.13`, `libpython3.13-stdlib` 3.13.5-2+deb13u5),
 `pathlib/_local.py:117` imports `ntpath` in every `PurePath.__init__`; uv's CPython 3.13.17 imports
-it once, at the top of the module. The hooks' recording can build paths while a stage runs, so
-there each hooked import's recording imports again, and a recording that built a path for each
-module it judged stopped a worker at start with `RecursionError`. The recording also reads a
-module's `__name__`, which runs the body of a module `importlib.util.LazyLoader` set up, so a
-project module that body imports is one the stage imported, unless a covered module's first
-import imported it.
+it once, at the top of the module. The hooks' recording builds paths at a worker's start, where
+its first judgement of a module looks for the project root (`project.find_project_root`), and
+while a stage runs, so there each hooked import's recording imports again: a recording that ran
+inside itself would look for the root again, and recurse until `RecursionError`. The recording
+also reads a module's `__name__`, which runs the body of a module `importlib.util.LazyLoader` set
+up, so a project module that body imports is one the stage imported, unless a covered module's
+first import imported it.
 Each test makes the running Python's `PurePath.__init__` import `ntpath` first, as Debian's does,
 in a child process: the hooks replace `builtins.__import__` and the change replaces a `pathlib`
 method, both process-wide, and a fresh process starts with no module judged yet, as a worker does.
@@ -121,19 +122,19 @@ _PROJECT_FILES = {
     "site-packages/libfrom/lazysub.py": "from projpkg import sub\n",
 }
 
-# As the reproduction of a stage import that recursed in the hooks starts a worker
-# (`core._init_worker`, loky's initializer), then imports as the stage would.
+# A worker starts (`core._init_worker`, loky's initializer), then imports as a stage would;
+# `paths` counts the paths its start built while a recording ran.
 _WORKER_START = """\
 import os
 
 from pivot.executor import core
 
 core._init_worker(os.getppid(), None, dict())
-print("init ok")
+paths_at_start = paths_built_while_recording
 received.clear()
 import hookwork_statement
 importlib.import_module("hookwork_dynamic")
-print(json.dumps({"received": received}))
+print(json.dumps({"paths": paths_at_start, "received": received}))
 """
 
 # A stage is running, as `execute_stage` runs one (`worker._track_stage_imports`, which installs
@@ -409,15 +410,13 @@ def test_a_worker_starts_and_records_the_stage_imports_where_pathlib_imports_ntp
 ) -> None:
     """`core._init_worker`, which installs the hooks and then judges every module the worker
     holds, returns with no `RecursionError` where each path built imports `ntpath` as `nested`
-    spells it, and the worker then records the stage's own imports. Judging a module reads its
-    path as text, so recording these imports builds no path; while a stage runs, the recording
-    does (the next test)."""
+    spells it, though the recording of its first hooked import builds paths as it looks for the
+    project root; the worker then records the stage's own imports."""
     done = _helper_run_child(tmp_path, _WORKER_START, nested)
 
     assert done.returncode == 0, done.stderr
-    started, imported = done.stdout.splitlines()
-    assert started == "init ok"
-    result = json.loads(imported)
+    result = json.loads(done.stdout)
+    assert result["paths"] > 0, "the worker's start built no path while recording"
     assert _helper_watched(result["received"]) == _STAGE_RECORDS
 
 

@@ -70,6 +70,16 @@ def join(directory: str, name: str) -> str:
     return directory + name if directory.endswith("/") else directory + "/" + name
 
 
+def lies_in(path: str, directory: str) -> bool:
+    """Whether `path` is the normalised absolute path `directory` or lies below it, as
+    `pathlib.PurePosixPath(path).is_relative_to(directory)` decides for the text of a pure path or
+    for an absolute path whose directory is normalised and whose last name is any: `/` holds every
+    absolute path but one whose anchor is `//`, which `pathlib` keeps apart."""
+    if directory == "/":
+        return path.startswith("/") and not path.startswith("//")
+    return path == directory or path.startswith(directory + "/")
+
+
 def resolve_path(
     path: str,
     whole: bool,

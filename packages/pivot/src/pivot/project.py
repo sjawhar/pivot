@@ -23,8 +23,8 @@ class _NoProject(typing.NamedTuple):
 # installed distributions); None before any lookup. One state, so resetting the root resets both.
 _project_root_cache: pathlib.Path | _NoProject | None = None
 
-# Held to bind a root (`bound_root`) and to keep a lookup's finding of no project, which must not
-# replace a root another thread bound while that lookup walked up.
+# Held to bind a root (`bound_root`) and to keep what a lookup found (`get_project_root`,
+# `project_root_if_any`), which must not replace a root another thread bound while it walked up.
 _root_lock = threading.Lock()
 
 
@@ -52,11 +52,19 @@ def find_project_root() -> pathlib.Path:
 
 
 def get_project_root() -> pathlib.Path:
-    """Get project root (cached after first call)."""
+    """Get project root (cached after first call). A root another thread bound (`bound_root`)
+    while this lookup walked up stays bound, and is the one given."""
     global _project_root_cache
-    if not isinstance(_project_root_cache, pathlib.Path):
-        _project_root_cache = find_project_root()
-    return _project_root_cache
+    found = _project_root_cache
+    if isinstance(found, pathlib.Path):
+        return found
+    root = find_project_root()
+    with _root_lock:
+        current = _project_root_cache
+        if current is found:
+            _project_root_cache = root
+            return root
+    return current if isinstance(current, pathlib.Path) else root
 
 
 def forget_root() -> None:

@@ -1468,9 +1468,9 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
     whose package's import or finder raised in that interpreter, is left alone: the worker's
     import fails loudly. A module whose confirmation ran a module through a loader whose reads
     Pivot cannot measure (`restored_load.Overlay.unmodelled`), or whose package's import there
-    gave no answer (its process ended with no report, ran past its deadline, or had no time left
-    to run), is placed by the prediction in this process, as where no interpreter confirms, in
-    the run and in every prediction alike. A module the session
+    gave no answer (its process could not start, ended with no report, ran past its deadline, or
+    had no time left to run), is placed by the prediction in this process, as where no
+    interpreter confirms, in the run and in every prediction alike. A module the session
     imported itself resolved on the worker's `sys.path`; one replaced in `sys.modules` during the
     session is not the program's any more. The program's `__main__` is never compared: a worker
     gets its functions by value.
@@ -1522,27 +1522,40 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
         )
     problems = list[str]()
     unmodelled = False
+    started = False
     for name, held in suspects.items():
-        note: str | None = None
-        loader = False
+        unconfirmed: import_origin.Origin | None = None
+        at_start = False
         if failure is not None:
             worker = worker_origin(name)
         else:
-            worker, _at_start = confirmed[name]
+            worker, at_start = confirmed[name]
             if worker is not None and worker[0] in ("unmodelled", "unanswered"):
-                loader = worker[0] == "unmodelled"
-                note = worker[1]
-                worker = worker_origin(name)
+                unconfirmed, worker = worker, worker_origin(name)
             elif worker is not None and worker[0] == "unknown":
                 continue
         if worker is None or worker == held:
             continue
-        problems.append(
-            f"module '{name}' is {import_origin.describe(held)} in this process, but a worker "
-            + f"would import {import_origin.describe(worker)}"
-            + ("" if note is None else f" (Pivot could not confirm this: {note})")
-        )
-        unmodelled = unmodelled or loader
+        if at_start:
+            problems.append(
+                f"module '{name}' is {import_origin.describe(held)} in this process, but a "
+                + "worker's interpreter imports it at startup (a `.pth` file or `sitecustomize`) "
+                + f"from {import_origin.describe(worker)}, as the files stand once the run's "
+                + "earlier writes ran; where an earlier stage's output changes which file startup "
+                + "imports, the module a worker holds depends on when its process started"
+            )
+        else:
+            problems.append(
+                f"module '{name}' is {import_origin.describe(held)} in this process, but a worker "
+                + f"would import {import_origin.describe(worker)}"
+                + (
+                    ""
+                    if unconfirmed is None
+                    else f" (Pivot could not confirm this: {unconfirmed[1]})"
+                )
+            )
+        unmodelled = unmodelled or (unconfirmed is not None and unconfirmed[0] == "unmodelled")
+        started = started or at_start
     if not problems:
         return
     checked = (
@@ -1556,10 +1569,17 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
         if unmodelled
         else ""
     )
+    startup_fix = (
+        "keep the module that interpreter startup imports out of every stage's output, or stop "
+        + "importing it at startup; or "
+        if started
+        else ""
+    )
     fingerprint.refuse(
         "; ".join(problems)
         + f". The stage would run code its fingerprint does not describe ({checked}). Fix: "
         + loader_fix
+        + startup_fix
         + "rename one of the two modules; or, when this program imported its own module of that "
         + "name before it ran Pivot, run Pivot in a new process (the `pivot` command)."
     )
@@ -1639,10 +1659,14 @@ def worker_path() -> list[str]:
     so a path hook keyed on an entry's exact text (setuptools' editable namespace finder's
     placeholder) takes it in the worker; without the entries that are not `str`, which
     `PathFinder` skips."""
+    # Typed `list[str]`, but a program can put any object in `sys.path` (a `pathlib.Path`).
+    return worker_path_of(cast("Iterable[object]", sys.path))
+
+
+def worker_path_of(entries: Iterable[object]) -> list[str]:
+    """`worker_path` of the `sys.path` entries `entries`, a copy the caller took once."""
     # Typeshed does not declare `ORIGINAL_DIR`; loky reads the same attribute.
     start_dir = cast("str", vars(multiprocessing.process)["ORIGINAL_DIR"])
-    # Typed `list[str]`, but a program can put any object in `sys.path` (a `pathlib.Path`).
-    entries = cast("Iterable[object]", sys.path)
     return [entry or start_dir for entry in entries if isinstance(entry, str)]
 
 
@@ -1709,14 +1733,14 @@ def find_worker_spec(
 
 # A new interpreter started as a loky worker starts (`python -m loky.backend.popen_loky_posix`,
 # in a worker's environment, `view_finder.worker_environment`, and this process's working
-# directory): it imports what that module imports
-# before `prepare()` gives it the worker's `sys.path`, then reports from `import_origin`. The
-# shared lookup, its record codec, path walk and archive reader are loaded by file before the
-# report's startup snapshot, so none imports pivot. The report goes to its own file descriptor in
+# directory), but without site's startup (`-S`), which its report runs through the shared lookup
+# (`import_origin.report_worker_origins`): it imports what that module imports before
+# `prepare()` gives it the worker's `sys.path`, then reports from `import_origin`. The shared
+# lookup, its record codec, path walk and archive reader are loaded by file before the report's
+# startup snapshot, so none imports pivot. The report goes to its own file descriptor in
 # `sys.argv[2]`, since startup code may write to stdout.
 _CONFIRM_PROGRAM = """\
 import sys
-import argparse, loky.backend.popen_loky_posix
 import importlib.util
 
 def loaded(name, path):
@@ -1730,7 +1754,9 @@ restored = loaded("_pivot_restored_load", sys.argv[3])
 records = loaded("_pivot_restored_records", sys.argv[4])
 walk = loaded("_pivot_path_walk", sys.argv[5])
 archive = loaded("_pivot_restored_archive", sys.argv[6])
-origins.report_worker_origins(int(sys.argv[2]), restored, records, walk, archive)
+origins.report_worker_origins(
+    int(sys.argv[2]), restored, records, walk, archive, ("argparse", "loky.backend.popen_loky_posix")
+)
 """
 
 
@@ -1784,7 +1810,7 @@ def _confirm(
     # handler reports the import the limit failed as an unknown origin.
     environ = view_finder.worker_environment(os.environ)
     values, failure = view_finder.overlay_child(
-        [sys.executable, "-c", _CONFIRM_PROGRAM, import_origin.__file__],
+        [sys.executable, "-S", "-c", _CONFIRM_PROGRAM, import_origin.__file__],
         changes,
         [
             str(len(missing)),
@@ -2242,7 +2268,6 @@ def _declarations(
 class _ClaimKind(enum.Enum):
     RECORDER = enum.auto()
     PROVISIONAL = enum.auto()
-    REFUSED = enum.auto()
     FALLBACK = enum.auto()
     COMPILATION = enum.auto()
     VERIFICATION = enum.auto()
@@ -2259,8 +2284,6 @@ class _ClaimPolicy(NamedTuple):
 _CLAIM_POLICIES = {
     _ClaimKind.RECORDER: _ClaimPolicy(writes_bulk=True, claims=True),
     _ClaimKind.PROVISIONAL: _ClaimPolicy(resident_only=True, writes_bulk=True),
-    # Unlike a fallback, kept when an import session ends (`prune`): nothing records it again.
-    _ClaimKind.REFUSED: _ClaimPolicy(resident_only=True, writes_bulk=True),
     _ClaimKind.FALLBACK: _ClaimPolicy(
         resident_only=True, verifies=True, writes_bulk=True, marks_unseen=True
     ),
@@ -2908,8 +2931,10 @@ def _process_start_ns() -> int | None:
 
     Linux gives the start in clock ticks since boot. Added to the wall-clock time of boot, the
     smaller of its value when this module was imported and now, it lands within one tick before
-    the true start, unless the wall clock stepped forward between the start and the import of
-    this module: then it is late by the step. psutil reads it elsewhere.
+    the true start as a change time stamped before any step of the wall clock reads it, except
+    that a forward step between the start and the import of this module makes it late by the
+    step, and a backward step since the start makes it early by the step
+    (`_wall_clock_stepped_back_ns` measures one since the import). psutil reads it elsewhere.
     """
     if _forked:
         return None
@@ -2926,8 +2951,17 @@ def _process_start_ns() -> int | None:
         boot_ns = int(fields[19]) * 1_000_000_000 // os.sysconf("SC_CLK_TCK")
     except (OSError, ValueError, IndexError):
         return None
+    return boot_ns + _WALL_AT_BOOT_ON_IMPORT_NS - _wall_clock_stepped_back_ns()
+
+
+def _wall_clock_stepped_back_ns() -> int:
+    """How far the wall clock stepped back, net of forward steps, since this module's import, as
+    the boot clock measures it on Linux; 0 where it did not, and elsewhere, where Pivot reads no
+    boot clock."""
+    if sys.platform != "linux":
+        return 0
     wall_at_boot = time.time_ns() - time.clock_gettime_ns(time.CLOCK_BOOTTIME)
-    return boot_ns + min(_WALL_AT_BOOT_ON_IMPORT_NS, wall_at_boot)
+    return max(0, _WALL_AT_BOOT_ON_IMPORT_NS - wall_at_boot)
 
 
 def _record_initial_source(
@@ -2955,24 +2989,6 @@ def _record_initial_source(
         module,
         kind=kind,
         verified_code=code,
-    )
-
-
-def _record_refused_source(module: types.ModuleType, filename: str, why: str) -> None:  # pyright: ignore[reportUnusedFunction] - the test suite's conftest declares its rewritten modules
-    """Publish that `module`'s code cannot be trusted because its file `filename` cannot be shown
-    to hold it, and `why` (`_verified_file`'s reason): a stage that uses it is never reused, its
-    check's warning names `why`, and so does the record a worker is sent (`stage_records`)."""
-    _claim(
-        source_types.Loaded(
-            filename,
-            os.path.realpath(filename),
-            fingerprint.module_namespace(module)["__name__"],
-            None,
-            None,
-            why,
-        ),
-        module,
-        kind=_ClaimKind.REFUSED,
     )
 
 
@@ -3006,11 +3022,14 @@ _CHANGED_BEFORE_START = (
     + "this process started, too close to the start for pivot to tell whether the change came "
     + "before it or while it runs; run again once the file has stayed unchanged that long"
 )
-# How much earlier than the true start `_process_start_ns` can be: one clock tick on Linux, which
-# counts the start in ticks since boot; elsewhere psutil's microsecond.
+# How much earlier than the true start `_process_start_ns` can be where the wall clock did not
+# step: one clock tick on Linux, which counts the start in ticks since boot; elsewhere psutil's
+# microsecond.
 _START_TICK_NS = 1_000_000_000 // os.sysconf("SC_CLK_TCK") if sys.platform == "linux" else 1_000
-# A change time in the tick after the start Pivot reads is also that of an edit made just before
-# the true start.
+# A change time in the tick after the start Pivot reads, or in the time a backward step of the
+# wall clock since this module's import took off that start (`_wall_clock_stepped_back_ns`), is
+# also that of an edit made just before the true start. A backward step between the start and
+# the import Pivot cannot measure: after one, such an edit is said to come after the start.
 _CHANGED_AT_START = (
     "its file changed just before this process started or while it runs, and pivot cannot tell "
     + "which; run again once the file has stayed unchanged for "
@@ -3039,10 +3058,11 @@ def _verified_file(
     except OSError as error:
         return None, None, f"its file cannot be read ({error.strerror})"
     changed = max(source.st_ctime_ns, link.st_ctime_ns)
-    if changed >= started + _START_TICK_NS or len(data) != source.st_size:
+    if len(data) != source.st_size:
         return None, None, _CHANGED_AFTER_START
     if changed >= started:
-        return None, None, _CHANGED_AT_START
+        latest = started + _START_TICK_NS + _wall_clock_stepped_back_ns()
+        return None, None, _CHANGED_AT_START if changed < latest else _CHANGED_AFTER_START
     if changed >= since:
         return None, None, _CHANGED_BEFORE_START
     if not bytecode:

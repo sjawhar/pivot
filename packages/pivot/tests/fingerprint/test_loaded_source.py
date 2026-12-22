@@ -1694,7 +1694,10 @@ def test_a_worker_judges_the_modules_it_imported_before_its_initializer(
         [
             sys.executable,
             "-c",
-            f"import os, pathlib, sys\nsys.path.insert(0, {str(tmp_path)!r})\n"
+            f"import os, pathlib, sys, time\nsys.path.insert(0, {str(tmp_path)!r})\n"
+            # The change time must fall a clock tick past the start Pivot reads, which can be a tick
+            # early, and the kernel's coarse clock can stamp it up to a tick before the write.
+            + f"time.sleep({2 * loaded_source._START_TICK_NS / 1e9})\n"
             + f"pathlib.Path({str(path)!r}).write_text('VALUE = 1\\n')\n"
             + "import worker_preloaded\nfrom pivot import loaded_source\n"
             + "from pivot.executor import core\ncore._init_worker(os.getppid(), None, {})\n"

@@ -56,6 +56,7 @@ from pivot import (  # noqa: E402
     loaded_source,
     project,
     read_warnings,
+    source_types,
     stage_code,
 )
 from pivot.compose import Pipeline  # noqa: E402
@@ -266,8 +267,6 @@ def reset_pivot_state(_default_project_root: pathlib.Path) -> Generator[None]:
     Tests using isolated_filesystem() that create their own .pivot should
     reset the cache: project.forget_root()
     """
-    # Direct assignment, not mocker.patch, so a test can replace the root (`project.forget_root`,
-    # `project.bound_root`) without a patch's undo putting this value back under it.
     project._project_root_cache = _default_project_root
     config_io.clear_config_cache()
     installed_distributions.reset()
@@ -319,7 +318,15 @@ def declare_rewritten_source(module: types.ModuleType, config: pytest.Config) ->
         return
     source = _assertion_source(filename)
     if isinstance(source, str):
-        loaded_source._record_refused_source(module, filename, source)
+        # A provisional claim, unlike a fallback, outlives the end of an import session
+        # (`loaded_source.prune`), and nothing declares the module again within the test.
+        loaded_source._claim(
+            source_types.Loaded(
+                filename, os.path.realpath(filename), namespace["__name__"], None, None, source
+            ),
+            module,
+            kind=loaded_source._ClaimKind.PROVISIONAL,
+        )
     else:
         loaded_source._record_initial_source(
             module, filename, source, _assertion_code(filename, config)

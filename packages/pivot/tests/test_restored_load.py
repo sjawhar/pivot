@@ -2820,6 +2820,117 @@ def test_a_native_archive_finder_reads_the_view_instead_of_its_older_disk_archiv
         assert loaded.VALUE == "restored"
 
 
+def _helper_held_module_archive(value: str) -> bytes:
+    """An archive holding `vr_held.py`, which sets `VALUE` to `value`, and `sub/vr_held.py`,
+    which sets it to `sub-<value>`."""
+    held = io.BytesIO()
+    with zipfile.ZipFile(held, "w") as archive:
+        archive.writestr("vr_held.py", f"VALUE = {value!r}\n")
+        archive.writestr("sub/vr_held.py", f"VALUE = 'sub-{value}'\n")
+    return held.getvalue()
+
+
+def _helper_archive_writes(
+    root: pathlib.Path, write: str
+) -> "tuple[workspace.Foreseen, Callable[[], None]]":
+    """A prediction's view of a stage's write `write` to `<root>/lib.zip`, and that write as the
+    run makes it: a restore, checked out as a link to its object in `<root>/cache`, with the
+    bytes `lib.zip` holds or with other bytes that still hold `vr_held.py`; a removal; or a
+    directory in its place with a restored `vr_held.py`."""
+    archive = root / "lib.zip"
+    view = workspace.Foreseen.empty()
+    if write == "removed":
+        view.remove([archive])
+        return view, archive.unlink
+    if write == "directory":
+        view.remove([archive])
+        placed, data = archive / "vr_held.py", b"VALUE = 'directory'\n"
+    else:
+        placed = archive
+        data = _helper_held_module_archive("before" if write == "same-bytes" else "after")
+    key = _helper_object(root / "cache", data)
+    view.restore(placed, _helper_restored_link(root, key, len(data)))
+
+    def written() -> None:
+        archive.unlink()
+        placed.parent.mkdir(exist_ok=True)
+        placed.symlink_to(cache.get_cache_path(root / "cache", key))
+
+    return view, written
+
+
+def _helper_path_answer(
+    overlay: restored_load.Overlay, entry: str
+) -> tuple[str | None, object] | None:
+    """The origin of the spec `overlay`'s lookup of `vr_held` in the search path `[entry]` gives,
+    and the `VALUE` of the module its loader runs with `overlay` installed; None for no spec."""
+    found = overlay.path_spec("vr_held", [entry])
+    if found is None:
+        return None
+    assert found.loader is not None
+    module = importlib.util.module_from_spec(found)
+    with _helper_installed(overlay):
+        found.loader.exec_module(module)
+    return found.origin, vars(module)["VALUE"]
+
+
+@pytest.mark.parametrize("through", ["child", "parent"])
+@pytest.mark.parametrize(
+    ("finder", "write", "expected"),
+    [
+        pytest.param("held", "same-bytes", "before", id="held-same-bytes"),
+        pytest.param("held", "changed-bytes", "after", id="held-changed-bytes"),
+        pytest.param("held-inside", "changed-bytes", "sub-after", id="held-inside-changed-bytes"),
+        pytest.param("held", "removed", None, id="held-removed"),
+        pytest.param("held", "directory", None, id="held-made-a-directory"),
+        pytest.param("hooks", "directory", "directory", id="hooks-made-a-directory"),
+    ],
+)
+def test_a_held_archive_finder_no_hook_makes_reads_the_archive_the_writes_leave(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    through: str,
+    finder: str,
+    write: str,
+    expected: str | None,
+) -> None:
+    """Startup holds zipimport's finder of `lib.zip`, or of its directory `sub`, for the search
+    path entry `entry`, a directory holding another `vr_held.py`, and no path hook makes that
+    finder for `entry`. A stage restores `lib.zip`, removes it or makes it a directory: the run's
+    import asks the held finder, which reads `lib.zip` again once the run drops its directory,
+    and finds nothing where no archive stands there. The run's lookup and a prediction's,
+    through the parent's view or a child's records, answer as it does. For the entry `lib.zip`
+    itself, whose finder zipimport's hook makes, both answer as a new worker's hooks do."""
+    root = tmp_path.resolve()
+    archive = root / "lib.zip"
+    archive.write_bytes(_helper_held_module_archive("before"))
+    (root / "entry").mkdir()
+    (root / "entry" / "vr_held.py").write_text("VALUE = 'entry'\n")
+    inside = "sub" if finder == "held-inside" else ""
+    entry = str(archive if finder == "hooks" else root / "entry")
+    started = {key: held for key, held in sys.path_importer_cache.items() if key != entry}
+    if finder != "hooks":
+        started[entry] = zipimport.zipimporter(str(archive / inside))
+    view, run_write = _helper_archive_writes(root, write)
+    stores = lock.ForeseenStores(cache.Published(root / "cache"), view)
+
+    monkeypatch.setattr(sys, "path_importer_cache", dict(started))
+    with contextlib.ExitStack() as scratch:
+        if through == "parent":
+            predicted = _helper_path_answer(view_finder.overlay(stores), entry)
+        else:
+            records = view_finder.overlay_records(stores, scratch).records
+            predicted = _helper_path_answer(_helper_overlay(records), entry)
+    run_write()
+    monkeypatch.setattr(sys, "path_importer_cache", dict(started))
+    importlib.invalidate_caches()
+    reads = view_finder.overlay(None) if through == "parent" else _helper_overlay({})
+    ran = _helper_path_answer(reads, entry)
+
+    answer = None if expected is None else (str(archive / inside / "vr_held.py"), expected)
+    assert {"predicted": predicted, "ran": ran} == {"predicted": answer, "ran": answer}
+
+
 class _TextEntryFinder:
     """A path entry finder of a hook of its own, whose answer comes from no file."""
 
