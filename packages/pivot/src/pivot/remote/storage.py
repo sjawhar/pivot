@@ -5,6 +5,7 @@ import contextlib
 import functools
 import logging
 import os
+import sys
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
 from pivot import config, exceptions
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
     import aioboto3
     import aiohttp
     from aiobotocore.config import AioConfig
+    from aiobotocore.credentials import AioCredentials
     from botocore.exceptions import BotoCoreError, ClientError
     from types_aiobotocore_s3 import S3Client
     from types_aiobotocore_s3.type_defs import (
@@ -327,16 +329,15 @@ async def _stream_upload(
 ) -> None:
     """Upload a local file, or bytes held in memory, to S3: one ``put_object`` up to
     ``STREAM_CHUNK_SIZE``, a multipart upload above it, so a large file is never read whole.
-    Each read of the file runs on a daemon thread of its own (``keys.to_its_end``), so a slow
-    disk holds up no other request on the loop of S3 requests, and a cancel waits for the read
-    under way before the file is closed."""
-    with keys.open_upload(source) as opened:
+    The reads of the file run on one daemon thread the upload starts (``keys.transfer_thread``),
+    so a slow disk holds up no other request on the loop of S3 requests, and a cancel waits for
+    the read under way before the file is closed."""
+    with keys.open_upload(source) as opened, keys.transfer_thread():
         if opened.size <= STREAM_CHUNK_SIZE:
             body = await keys.to_its_end(opened.body.read)
             await s3.put_object(Bucket=bucket, Key=key, Body=body)
             return
 
-        # For large files, use multipart upload
         mpu = await s3.create_multipart_upload(Bucket=bucket, Key=key)
         upload_id: str = mpu["UploadId"]
         parts = list[_MultipartPart]()
@@ -375,9 +376,10 @@ class S3Remote:
     """Async S3 remote storage backend.
 
     Each remote reuses an aiobotocore session wrapped in ``aioboto3.Session``. Its MFA prompter
-    asks on the requesting thread (``s3_loop.asked_on_the_asking_thread``). A prompt abandoned
-    before it appears replaces the session so a later request can still prompt
-    (``_renew_session``).
+    asks on the requesting thread (``s3_loop.asked_on_the_asking_thread``). A prompt that leaves
+    the session without credentials (it never showed or gave no code, or STS refused its code,
+    or the request was cancelled before STS answered) replaces the session for later clients,
+    so a later request prompts again (``_renew_session``).
 
     Methods run on the process's S3 loop, whichever thread calls them: refreshable credentials
     contain locks tied to that loop. Each method opens a client with its own connection pool.
@@ -389,6 +391,7 @@ class S3Remote:
     _bucket: str
     _prefix: str
     _session: aioboto3.Session
+    _asks_mfa: bool
 
     def __init__(self, url: str) -> None:
         """Initialize S3 remote from s3://bucket/prefix URL."""
@@ -408,27 +411,28 @@ class S3Remote:
         self._bucket = bucket
         self._prefix = prefix.rstrip("/") + "/" if prefix else ""
         try:
-            self._session = self._new_session()
+            self._session, self._asks_mfa = self._new_session()
         except Exception as e:  # no session means no S3 access at all
             raise exceptions.RemoteConnectionError(
                 f"Cannot set up S3 access for {self.url}: {e}"
             ) from e
 
-    def _new_session(self) -> aioboto3.Session:
+    def _new_session(self) -> tuple[aioboto3.Session, bool]:
         """A session of this remote's profile that asks an MFA code on the thread that asked for
-        the request; it reads the AWS profile, so AWS_PROFILE naming a missing profile fails
-        here."""
+        the request, and whether that profile asks one; it reads the AWS profile, so AWS_PROFILE
+        naming a missing profile fails here."""
         import aioboto3
         import aiobotocore.session
 
         botocore_session = aiobotocore.session.get_session()
-        s3_loop.asked_on_the_asking_thread(botocore_session, self._renew_session)
-        return aioboto3.Session(botocore_session=botocore_session)
+        asks_mfa = s3_loop.asked_on_the_asking_thread(botocore_session)
+        return aioboto3.Session(botocore_session=botocore_session), asks_mfa
 
     def _renew_session(self) -> None:
         """Open later clients on a new session, which resolves the credentials anew: botocore
-        allows one MFA prompt for each resolution, which a prompt that never showed used up."""
-        self._session = self._new_session()
+        allows one MFA prompt for each resolution, which a prompt that left the session without
+        credentials used up."""
+        self._session, self._asks_mfa = self._new_session()
 
     @property
     def bucket(self) -> str:
@@ -449,25 +453,46 @@ class S3Remote:
     async def _client(self) -> AsyncIterator[S3Client]:
         """An S3 client from the instance's session, for one method call, opened only on the loop
         of S3 requests (a method that opens one is an ``_s3_client_method``; anywhere else this
-        raises ``RuntimeError``) and one at a time there, under the lock that loop keeps for this
-        instance (``s3_loop.client_lock``): aiobotocore keeps the credentials a session resolves
-        only once a resolution returned, so clients opened at once would each resolve them, a
-        ``credential_process`` run each, and under an assume-role profile whose source takes an
-        await to resolve, all but one would raise botocore's ``InfiniteLoopConfigError``, its
-        provider marking on itself the profiles a resolution visits.
+        raises ``RuntimeError``), one at a time under the instance's opening lock
+        (``s3_loop.client_lock``). Where the profile asks an MFA code, its initial deferred
+        credentials resolve under that lock before the client opens: a failed first attempt
+        spends the session's one prompt, so the session is renewed before a queued opener can
+        bind to it. Credentials already obtained keep their normal refresh at signing, and any
+        other profile's credentials resolve as the client opens. Serial opens also prevent
+        repeated ``credential_process`` runs and botocore's ``InfiniteLoopConfigError`` while
+        concurrent resolutions visit the same source profiles.
 
         A client that cannot start (an invalid AWS_ENDPOINT_URL, for example) raises
         ``RemoteConnectionError``, as the GCS backend does, so a caller that reports each file's
         result keeps reporting them.
         """
+        from aiobotocore import credentials as aio_credentials
+
         opening = s3_loop.client_lock(self)
         client_config = _get_s3_config()
         async with contextlib.AsyncExitStack() as stack:
             try:
                 async with opening:
-                    s3 = await stack.enter_async_context(
-                        self._session.client("s3", config=client_config)
-                    )
+                    session = self._session
+                    if self._asks_mfa:
+                        # aioboto3 inherits this getter from boto3: it returns the coroutine of
+                        # its underlying AioSession, though aioboto3's stubs declare a synchronous
+                        # result.
+                        credentials = await cast(
+                            "Awaitable[AioCredentials | None]",
+                            cast("object", session.get_credentials()),
+                        )
+                        # A negative refresh window selects only credentials never obtained, not
+                        # successful ones approaching expiry, whose refresh stays at signing.
+                        if isinstance(
+                            credentials, aio_credentials.AioDeferredRefreshableCredentials
+                        ) and credentials.refresh_needed(-sys.maxsize):
+                            try:
+                                await credentials.get_frozen_credentials()
+                            except BaseException:
+                                self._renew_session()
+                                raise
+                    s3 = await stack.enter_async_context(session.client("s3", config=client_config))
             except Exception as e:  # no client means no S3 access at all
                 raise exceptions.RemoteConnectionError(
                     f"Cannot set up S3 access for {self.url}: {e}"

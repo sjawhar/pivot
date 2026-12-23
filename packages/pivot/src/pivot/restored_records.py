@@ -36,12 +36,13 @@ _RELAYED = "relayed"
 # What the parent writes on a child's asks to end its serve (`serve`) once the child ended: a
 # newline that ends an ask the child left unfinished, then the empty line the serve ends at.
 END = b"\n\n"
-# What a child gives its parent where Pivot's answer to one of its own asks did not reach it in
-# time (it came past the ask's bound, or the program's own code cut the wait short), with that
-# file's path: the field `slow_read` of its report (`RecordsBackend.failed_read`), and a line on
-# its standard error for a child that ends with no report. The parent then takes no answer of
+# How the line starts that names a child's own read that got no answer from its parent, with the
+# file's path next: the field `slow_read` of its report (`RecordsBackend.failed_read`), and a line
+# on its standard error for a child that ends with no report. The parent then takes no answer of
 # that child (`view_finder.named_failure`), whatever its code did with the failed read.
-SLOW_READ = "Pivot's answer for the restored file {} did not reach the interpreter in time"
+UNANSWERED_READ = "Pivot's answer for the restored file "
+# That line where the answer came past the ask's bound (`RecordsBackend.bound_asks`).
+SLOW_READ = UNANSWERED_READ + "{} did not reach the interpreter in time"
 
 
 def record(mode: int, payload: str = "", link: str = "", alias: bool = False) -> str:
@@ -216,6 +217,21 @@ def _write(fd: int, data: bytes) -> None:
         view = view[_os.write(fd, view) :]
 
 
+class _PastBoundError(TimeoutError):
+    """An own ask's answer still to come at the ask's bound (`RecordsBackend.bound_asks`), apart
+    from a `TimeoutError` the program's own code raises."""
+
+
+def _unanswered(path: str, error: BaseException) -> str:
+    """The line naming the read of the file at `path` that `error` left with no answer from the
+    parent (`UNANSWERED_READ`): past its bound, or by what the error is (a program's signal
+    handler's exception, a pipe that ends mid-answer)."""
+    if isinstance(error, _PastBoundError):
+        return SLOW_READ.format(path)
+    what = f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
+    return f"{UNANSWERED_READ}{path} did not reach the interpreter ({what})"
+
+
 def _say_apart(line: str) -> None:
     """Write `line` on standard error, on a line of its own whatever the program wrote there
     before; a write the program's handling of its standard error refuses is left out, and changes
@@ -242,7 +258,7 @@ class _Reader:
     """The reads of the read end `fd` of a pipe, a line or a count of bytes at a time, each read
     taking what the pipe holds, what it took past that kept for the next. Where `ready` is set,
     each read waits only as long as it does: it waits for `fd` to be readable, and a read it
-    finds still unready fails with `TimeoutError`."""
+    finds still unready fails with `_PastBoundError`."""
 
     def __init__(self, fd: int) -> None:
         self.fd: int = fd
@@ -251,7 +267,7 @@ class _Reader:
 
     def _read(self, size: int) -> bytes:
         if self.ready is not None and not self.ready(self.fd):
-            raise TimeoutError(errno.ETIMEDOUT, "the parent's answer did not come in time")
+            raise _PastBoundError(errno.ETIMEDOUT, "the parent's answer did not come in time")
         return _os.read(self.fd, size)
 
     def line(self, *, limit: int | None = None) -> bytes | None:
@@ -321,15 +337,57 @@ def _apart(name: str) -> "types.ModuleType":
     raise ImportError(name)
 
 
+class _OwnAsks:
+    """The own asks of a child that are out, each from before it waits for the pipes' lock until
+    it let that lock go and kept its failure, and the first of their reads that got no answer
+    (`RecordsBackend.failed_read`). Entered by each own ask."""
+
+    def __init__(self) -> None:
+        self._counted: LockType = _thread.allocate_lock()
+        # Held while any own ask is out, taken by the first and let go by the last, whichever
+        # threads they run on, so a report can wait for all of them at once.
+        self._busy: LockType = _thread.allocate_lock()
+        self._out: int = 0
+        self.failed: str | None = None
+
+    def __enter__(self) -> None:
+        with self._counted:
+            self._out += 1
+            if self._out == 1:
+                self._busy.acquire()
+
+    def __exit__(self, *_exc: object) -> None:
+        with self._counted:
+            self._out -= 1
+            if not self._out:
+                self._busy.release()
+
+    def first(self, line: str) -> str | None:
+        """Keep `line`, naming a read that got no answer, where no earlier one is kept; `line`
+        where it is kept, else None."""
+        with self._counted:
+            if self.failed is not None:
+                return None
+            self.failed = line
+            return line
+
+    def ended(self) -> str | None:
+        """The failure kept once no own ask is out."""
+        with self._busy:
+            pass
+        return self.failed
+
+
 class _ParentPipes:
     """The pipes a child asks its parent for an object's bytes on for itself (`serve`,
-    `RecordsBackend._asked`): the write end of the asks, the reads of the answers, and the lock
-    an ask holds from its write to the end of its answer."""
+    `RecordsBackend._asked`): the write end of the asks, the reads of the answers, the lock an
+    ask holds from its write to the end of its answer, and the asks out (`_OwnAsks`)."""
 
     def __init__(self, asks: int, answers: int) -> None:
         self.asks: int = asks
         self.answers: _Reader = _Reader(answers)
         self.lock: LockType = _thread.allocate_lock()
+        self.out: _OwnAsks = _OwnAsks()
         # An ask that left before its answer was read whole (an exception raised out of a read:
         # one past its bound, or a program's signal handler's) leaves the rest of that answer
         # where a later ask would take it as its own, so no later ask is made.
@@ -499,8 +557,6 @@ class RecordsBackend:
         self._parent: _ParentPipes | None = None if ask is None else _ParentPipes(*ask)
         self._relayed: tuple[int, int] | None = relayed
         self._pid: int = _os.getpid()
-        # The message naming the first own read whose answer did not reach this child in time.
-        self._failed: str | None = None
         self.records: dict[str, tuple[int, str, str, bool]] = {
             path: _parse(value, walk) for path, value in records.items()
         }
@@ -668,17 +724,18 @@ class RecordsBackend:
             self._parent.answers.ready = _readable_by(due)
 
     def failed_read(self) -> str | None:
-        """What this child's report names (`SLOW_READ`): the first of its own reads whose answer
-        did not reach it in time, past the ask's bound or cut short by the program's code, which
-        it may have computed its answer without. Where its asks are bounded, an own ask still out
-        on another thread is waited for first, no later than its bound, so a thread the end of
-        the program would not wait for leaves no report that lacks its read. None where no read
-        failed so."""
+        """What this child's report names (`UNANSWERED_READ`): the first of its own reads that got
+        no answer from the parent, past the ask's bound, or by an exception raised out of the ask
+        (a program's signal handler's, while the ask waits for the pipes or for its answer, or
+        a pipe that ends mid-answer), which it may have computed its answer without. Where its
+        asks are bounded, every own ask still out, on any thread, is waited for first: each ends
+        by its bound, or at once after an earlier one was cut short, so a thread the end of the
+        program would not wait for leaves no report that lacks its read. None where no read
+        failed so, or in a process this child forked that asks nothing of its own."""
         parent = self._parent
-        if parent is not None and parent.answers.ready is not None and _os.getpid() == self._pid:
-            with parent.lock:
-                pass
-        return self._failed
+        if parent is None or _os.getpid() != self._pid:
+            return None
+        return parent.out.ended() if parent.answers.ready is not None else parent.out.failed
 
     def relay(self) -> "Relay | None":
         """The relay of the asks of the processes this child starts to its parent (`Relay`), on
@@ -715,22 +772,27 @@ class RecordsBackend:
         fails; so it does in a process this child forked, whose ask and the child's would share
         the pipes, so that either could take the other's answer, and after an ask of this child's
         that left before its answer was read whole (`_ParentPipes.answer`). The first ask that
-        leaves so is the read the report names (`failed_read`), and is named on standard error
-        too, for a child that ends with no report."""
+        an exception leaves with no answer is the read the report names (`failed_read`), kept
+        while the ask still counts as out, and named on standard error too, once the ask let the
+        pipes go, for a child that ends with no report."""
         failed = OSError(errno.EIO, "Pivot could not read the restored file", path)
         parent = self._parent
         if parent is None or _os.getpid() != self._pid:
             raise failed
-        with parent.lock:
-            try:
-                data = parent.answer(digest)
-            except BaseException as error:
-                if self._failed is None:
-                    self._failed = SLOW_READ.format(path)
-                    _say_apart(self._failed)
-                if isinstance(error, OSError):
-                    raise failed from error
-                raise
+        named = None
+        try:
+            with parent.out:
+                try:
+                    with parent.lock:
+                        data = parent.answer(digest)
+                except BaseException as error:
+                    named = parent.out.first(_unanswered(path, error))
+                    raise
+        except OSError as error:
+            raise failed from error
+        finally:
+            if named is not None:
+                _say_apart(named)
         if data is None:
             raise failed
         return data

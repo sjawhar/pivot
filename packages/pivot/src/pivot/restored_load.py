@@ -84,8 +84,26 @@ if TYPE_CHECKING:
 
         def table(self, read: Read, size: int) -> Members | None: ...
         def spec_from_table(
-            self, read: Read, size: int, members: Members, archive: str, inside: str, name: str
+            self,
+            read: Read,
+            size: int,
+            members: Members,
+            archive: str,
+            inside: str,
+            name: str,
+            *,
+            restored: Callable[[str], tuple[Read, int] | None] | None,
         ) -> importlib.machinery.ModuleSpec | None: ...
+        def loader_from_table(
+            self,
+            read: Read,
+            size: int,
+            members: Members,
+            archive: str,
+            inside: str,
+            *,
+            restored: Callable[[str], tuple[Read, int] | None] | None,
+        ) -> Any: ...
         def serve_data(
             self, restored: Callable[[str], tuple[Read, int] | None]
         ) -> Callable[[], None] | None: ...
@@ -782,12 +800,15 @@ class Overlay:
         return held
 
     def _archive_bytes(self, archive: str) -> "tuple[Read, int] | None":
-        """What zipimport's member reader opens at `archive`, as zipimport spells its path, for an
-        entry of the file table of an archive the run's writes change (`restored_archive`): the
-        reads and size of the bytes those writes leave there (`_archive_reads`), or None where
-        they leave no regular file but one zipimport's own reader opens on the disk. Raises the
-        `OSError` an open of the path meets once those writes ran."""
+        """What zipimport's member reader or directory reader opens at `archive`, as zipimport
+        spells its path, while a child serves them (`restored_archive.serve_data`): the reads and
+        size of the bytes the run's writes leave there (`_archive_reads`); None, with nothing
+        read, where those writes leave the archive untouched, or leave no regular file but one
+        zipimport's own reader opens on the disk. Raises the `OSError` an open of the path meets
+        once those writes ran."""
         found = self.resolution(self._absolute(archive))
+        if found.reached and not found.touched and self.backend.digest(found.path) is None:
+            return None
         if not found.reached:
             raise _open_error(found.looked or errno.ENOENT, archive)
         mode = self._entry(found.path)[0]
@@ -852,16 +873,18 @@ class Overlay:
         longer stands: `name` below its prefix in the archive that stands there, read through the
         backend; None where none does, as zipimport finds nothing in an archive whose directory
         it cannot read."""
-        try:
-            mode, reached = self._status(archive)
-        except (OSError, ValueError):
+        held = self._held_archive_table(archive)
+        if held is None:
             return None
-        found = self._zip_table(mode, reached)
-        if found is None:
-            return None
-        read, size, members = found
-        return self._archives.spec_from_table(
-            read, size, members, finder.archive, finder.prefix.rstrip("/"), name
+        read, size, members = held
+        return self._archive_spec(
+            read,
+            size,
+            members,
+            finder.archive,
+            finder.prefix.rstrip("/"),
+            name,
+            restored=self._archive_bytes,
         )
 
     def _hooked_spec(
@@ -880,7 +903,9 @@ class Overlay:
                 if archive is None:
                     continue
                 spelled, inside, read, size, members = archive
-                return self._archives.spec_from_table(read, size, members, spelled, inside, name)
+                return self._archive_spec(
+                    read, size, members, spelled, inside, name, restored=self._archive_bytes
+                )
             loaders = path_hook_loaders(hook)
             if loaders is not None:
                 if not self.is_dir(directory):
@@ -898,6 +923,97 @@ class Overlay:
             # A filesystem finder of a path that is no directory finds nothing, as
             # `_directory_spec` answers for it.
             return self._directory_spec(finder.path, name, loaders)
+        return None
+
+    def _archive_spec(
+        self,
+        read: "Read",
+        size: int,
+        members: "Members",
+        archive: str,
+        inside: str,
+        name: str,
+        *,
+        restored: "Callable[[str], tuple[Read, int] | None]",
+    ) -> "importlib.machinery.ModuleSpec | None":
+        """`Archives.spec_from_table`, as `_held_archive_spec` and `_hooked_spec` ask it. A
+        parent's lookup installs no hooks, so while it runs, `pkgutil` answers as `install`
+        patches it on this thread alone (`_PARENT_LOOKUPS`): a program's finder that asks
+        `pkgutil` during it gets the importer the run's writes leave (`get_importer`), every other
+        thread gets `pkgutil`'s own answer, and nothing stays patched after the last lookup."""
+        if self._reads is not None:
+            return self._archives.spec_from_table(
+                read, size, members, archive, inside, name, restored=restored
+            )
+        _PARENT_LOOKUPS.enter(self)
+        try:
+            return self._archives.spec_from_table(
+                read, size, members, archive, inside, name, restored=restored
+            )
+        finally:
+            _PARENT_LOOKUPS.exit()
+
+    def _held_archive_table(self, archive: str) -> "tuple[Read, int, Members] | None":
+        """The reads, size and directory of the archive that stands at `archive` once the run's
+        writes ran, read through the backend (`_zip_table`); None where none does."""
+        try:
+            mode, reached = self._status(archive)
+        except (OSError, ValueError):
+            return None
+        return self._zip_table(mode, reached)
+
+    def get_importer(self, path_item: object) -> object:
+        """`pkgutil.get_importer(path_item)` as the run's earlier writes leave the entry, with no
+        write to `sys.path_importer_cache`: for zipimport's finder of an archive the writes
+        change or that no longer stands, held or one a new worker's path hooks make, this
+        module's loader of the restored table (`Archives.loader_from_table`), as `entry_spec`
+        answers a lookup; any other held importer as it is, zipimport's too where the program
+        replaced zipimport code on the data path; and for none held, the first path hook that
+        takes the entry, Python's filesystem hook only where the backend shows a directory."""
+        entry = _external._os.fspath(path_item)
+        if isinstance(entry, bytes):
+            entry = entry.decode(sys.getfilesystemencoding(), sys.getfilesystemencodeerrors())
+        finder = self._importer(entry)
+        replaced = self._archives.data_path_replaced()
+        if finder is not None and (replaced or not is_zipimporter(finder)):
+            if not is_zipimporter(finder) and filesystem_loaders(finder) is None:
+                self._as_it_is("path entry finder", finder, entry)
+            return finder
+        if finder is not None:
+            archive = self._absolute(finder.archive)
+            found = self.resolution(archive)
+            if found.reached and not found.touched and self.backend.digest(found.path) is None:
+                return finder
+            if not hooks_make_archive_finder(finder, entry):
+                held = self._held_archive_table(archive)
+                if held is None:
+                    return None
+                read, size, members = held
+                return self._archives.loader_from_table(
+                    read,
+                    size,
+                    members,
+                    finder.archive,
+                    finder.prefix.rstrip("/"),
+                    restored=self._archive_bytes,
+                )
+        for hook in tuple(sys.path_hooks):
+            if hook is _zipimport.zipimporter and not replaced:
+                taken = self._archive(entry)
+                if taken is None:
+                    continue
+                spelled, inside, read, size, members = taken
+                return self._archives.loader_from_table(
+                    read, size, members, spelled, inside, restored=self._archive_bytes
+                )
+            if path_hook_loaders(hook) is None:
+                self._as_it_is("path hook", hook, entry)
+            elif not self.is_dir(self._absolute(entry)):
+                continue
+            try:
+                return hook(entry)
+            except ImportError:
+                continue
         return None
 
     def _directory_spec(
@@ -1127,9 +1243,15 @@ class Overlay:
                 + "anonymous memory file or private temporary copy; the run loads it from the "
                 + "workspace instead."
             )
-            if not PLATFORM_LIMITS:
-                sys.stderr.write(limit + "\n")
+            first = not PLATFORM_LIMITS
+            # Recorded before the line is written, so the report names the limit even where the
+            # program's standard error refuses the write (a closed descriptor).
             PLATFORM_LIMITS.append(limit)
+            if first:
+                try:  # noqa: SIM105 - this module imports no contextlib (see its docstring)
+                    sys.stderr.write(limit + "\n")
+                except OSError:
+                    pass
             raise
         # A single-phase extension's creation names the copy as its file, which an import keeps.
         module.__file__ = origin
@@ -1232,6 +1354,9 @@ class Overlay:
         if vars(held).get("extend_path") != self.extend_path:
             self._patches.append((held, "extend_path", vars(held)["extend_path"]))
             vars(held)["extend_path"] = self.extend_path
+        if vars(held).get("get_importer") != self.get_importer:
+            self._patches.append((held, "get_importer", vars(held)["get_importer"]))
+            vars(held)["get_importer"] = self.get_importer
 
     def _restore_loading(self) -> None:
         # Only our own wrapper is put back: code that replaced it since keeps its replacement.
@@ -1317,6 +1442,91 @@ class Overlay:
             # read of its module runs is outside the imports this overlay judges.
             self._deferred.clear()
             self._archive_data.clear()
+
+
+class _ParentLookups:
+    """`pkgutil` while the parent's archive lookups run on any thread (`Overlay._archive_spec`):
+    its `get_importer` and `extend_path` answer, on a thread whose lookup runs, as the innermost
+    lookup's overlay does (`Overlay.get_importer`, `Overlay.extend_path`), and on every other
+    thread as the value they replaced. Until `pkgutil` loads, its import is wrapped to patch it
+    then, as `install` does (`Overlay._install_observer`). As the last lookup ends, each name
+    that still holds its wrapper holds what it replaced again."""
+
+    def __init__(self) -> None:
+        self._lock: Any = _thread.RLock()
+        self._local: Any = _thread._local()
+        self._count: int = 0
+        self._patched: list[tuple[dict[str, object], str, object, object]] = []
+        self._loading: tuple[Any, Any] | None = None
+
+    def enter(self, overlay: Overlay) -> None:
+        """Count a lookup of `overlay` in on this thread."""
+        overlays: list[Overlay] | None = getattr(self._local, "overlays", None)
+        if overlays is None:
+            overlays = self._local.overlays = []
+        overlays.append(overlay)
+        with self._lock:
+            self._count += 1
+            if self._count > 1:
+                return
+            held = sys.modules.get("pkgutil")
+            if held is not None:
+                self._patch(held)
+                return
+            find_and_load = _bootstrap._find_and_load_unlocked
+
+            def loaded(name: str, import_: "Any") -> "Any":
+                module = find_and_load(name, import_)
+                if name == "pkgutil":
+                    with self._lock:
+                        if self._count:
+                            self._patch(module)
+                return module
+
+            self._loading = (find_and_load, loaded)
+            vars(_bootstrap)["_find_and_load_unlocked"] = loaded
+
+    def exit(self) -> None:
+        """Count this thread's innermost lookup out (`enter`)."""
+        self._local.overlays.pop()
+        with self._lock:
+            self._count -= 1
+            if self._count:
+                return
+            for names, name, previous, wrapper in reversed(self._patched):
+                if names.get(name) is wrapper:
+                    names[name] = previous
+            self._patched.clear()
+            if self._loading is not None:
+                original, wrapper = self._loading
+                if vars(_bootstrap).get("_find_and_load_unlocked") is wrapper:
+                    vars(_bootstrap)["_find_and_load_unlocked"] = original
+                self._loading = None
+
+    def _patch(self, module: "types.ModuleType") -> None:
+        # A program's own module of that name is imported as the run imports it.
+        if self._patched or getattr(module, "__file__", None) != _STDLIB_PKGUTIL:
+            return
+        names = vars(module)
+        for name in ("extend_path", "get_importer"):
+            previous = names[name]
+            wrapper = self._through(name, previous)
+            self._patched.append((names, name, previous, wrapper))
+            names[name] = wrapper
+
+    def _through(self, name: str, previous: "Any") -> "Callable[..., object]":
+        local = self._local
+
+        def through(*arguments: object, **keywords: object) -> object:
+            overlays: list[Overlay] | None = getattr(local, "overlays", None)
+            if not overlays:
+                return previous(*arguments, **keywords)
+            return getattr(overlays[-1], name)(*arguments, **keywords)
+
+        return through
+
+
+_PARENT_LOOKUPS = _ParentLookups()
 
 
 class _EntryFinder:

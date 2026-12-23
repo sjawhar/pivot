@@ -361,6 +361,13 @@ def _search_locations(
 
 @contextlib.contextmanager
 def _zip_directories_kept() -> Iterator[None]:
+    """Remove, as the lookup inside ends, each key added to zipimport's directory cache while it
+    ran, so the lookup leaves that cache as it found it: a finder it asks as it is (a program's
+    path hook or finder, or zipimport's own once the program replaced zipimport code on the data
+    path) reads an archive's directory into the cache. A key another thread of this process adds
+    while the lookup runs is removed with the lookup's own, and that thread then reads that
+    archive's directory from the disk again at its next read of it. The lookup records no archive
+    such a finder reads, so it cannot tell its own keys from that thread's."""
     held = cast("dict[str, object]", vars(zipimport)["_zip_directory_cache"])
     found = set(held)
     try:
@@ -724,7 +731,9 @@ def overlay_child(
             )
             report.seek(0)
             text = report.read()
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired as exc:
+        return None, f"Pivot ended the interpreter at its timeout ({exc.timeout:g} s)"
+    except OSError as exc:
         return None, f"{type(exc).__name__}: {exc}"
     return child_report(text, proc)
 
@@ -756,26 +765,25 @@ def named_failure(envelope: Mapping[str, object] | None, stderr: bytes) -> str |
     as the child names it, whether or not it exited cleanly, since the code it runs can catch
     the import that failed and compute its report without that file: the platform limit it met
     (`restored_load.PLATFORM_LIMITS`), the first its report names, else the first line of its
-    `stderr` that names one; else its own read whose answer did not reach it in time
-    (`restored_records.SLOW_READ`), as its report names it, or, where no report was read, as a
-    line of its `stderr` does, so a line of the program's own that starts as that one does drops
-    no report. None where it names neither."""
+    `stderr` that names one; else its own read that got no answer
+    (`restored_records.UNANSWERED_READ`), as its report names it, or, where no report was read,
+    as the first line of its `stderr` that names one, so a line of the program's own that starts
+    as that one does drops no report. None where it names neither."""
     limits = None if envelope is None else envelope.get("platform_limits")
     if isinstance(limits, list | tuple):
         first = next(iter(limits), None)  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType] - a child's report
         if isinstance(first, str):
             return first
-    slow = None
-    lead = restored_records.SLOW_READ.partition("{}")[0]
-    for line in stderr.decode(errors="replace").splitlines():
-        if line.startswith(restored_load.PLATFORM_LIMIT_PREFIX):
-            return line
-        if envelope is None and slow is None and line.startswith(lead):
-            slow = line
+    lines = stderr.decode(errors="replace").splitlines()
+    limit = next(
+        (line for line in lines if line.startswith(restored_load.PLATFORM_LIMIT_PREFIX)), None
+    )
+    if limit is not None:
+        return limit
     if envelope is not None:
-        reported = envelope.get("slow_read")
-        return reported if isinstance(reported, str) else None
-    return slow
+        unanswered = envelope.get("slow_read")
+        return unanswered if isinstance(unanswered, str) else None
+    return next((line for line in lines if line.startswith(restored_records.UNANSWERED_READ)), None)
 
 
 def overlay_records(

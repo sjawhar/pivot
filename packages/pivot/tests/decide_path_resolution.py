@@ -1442,7 +1442,7 @@ def constants(tree: ast.Module) -> dict[str, ast.expr]:
     }
 
 
-def top_nodes(statements: Iterable[ast.stmt]) -> Iterator[ast.AST]:
+def top_nodes(statements: Iterable[ast.AST]) -> Iterator[ast.AST]:
     """Each node of ``statements``, a module's top, in source order, outside the functions,
     lambdas and classes they define: a statement in any block there (an ``if``, a ``try``, a
     ``with``, a ``match`` or a loop) included, and a ``:=`` in an expression (``(o := os)``)."""
@@ -1474,15 +1474,17 @@ def flow_bound(
     """The bindings after ``block`` runs from ``state``, each name with every value it may hold
     as the block ends: ``bind`` gives the state after a statement that holds no block (an
     import, an assignment, a definition) or a ``:=``. A later binding of a name in the same run
-    of statements replaces an earlier one; the branches of an ``if``, a ``try``, a ``match`` or
-    a loop each add theirs (a name one branch binds to one value and the other to another may
-    hold either). ``points`` gets the state each statement of the block, and of each block in
-    it, runs from, by the statement's identity: what a use in that statement sees."""
-    for statement in block:
-        if points is not None:
-            points[id(statement)] = state
-        state = _flow_after(statement, state, bind, points)
-    return state
+    of statements replaces an earlier one; the branches of an ``if``, a ``try``, a ``match`` or a
+    loop each add theirs (a name one branch binds to one value and the other to another may hold
+    either), and so does each place a block can be left in its middle: a handler or a
+    ``finally`` can start after any statement of the ``try``, the code after a ``with`` after
+    any statement of its body (its manager may suppress an exception), and a loop's pass where
+    any earlier pass, or a ``break`` out of it, left off. Each statement is taken once, so the
+    cost grows with the block's size, not with how deep its loops nest. ``points`` gets, by each
+    statement's identity, the bindings a use in that statement's own parts may see: those it
+    runs from, with what each ``:=`` in those parts binds, and for a ``while`` test what the
+    loop's body binds too, since the test runs again after each pass."""
+    return _Flow(bind, points).block(block, state)
 
 
 class Binder(Protocol):
@@ -1502,59 +1504,133 @@ def merged(*states: Mapping[str, frozenset[str]]) -> Bound:
     return found
 
 
-def _flow_after(
-    statement: ast.stmt, state: Bound, bind: Binder, points: dict[int, Bound] | None
-) -> Bound:
-    """The bindings (``flow_bound``) after ``statement`` runs from ``state``."""
-    match statement:
-        case ast.If(test=test, body=body, orelse=orelse):
-            state = _walrus_bound(test, state, bind)
-            return merged(
-                flow_bound(body, state, bind, points), flow_bound(orelse, state, bind, points)
-            )
-        case (
-            ast.For(iter=head, body=body, orelse=orelse)
-            | ast.AsyncFor(iter=head, body=body, orelse=orelse)
-            | ast.While(test=head, body=body, orelse=orelse)
-        ):
-            state = _walrus_bound(head, state, bind)
-            # Reads before a loop's rebinding may see a value from an earlier pass.
-            looped = merged(state, flow_bound(body, state, bind))
-            looped = merged(looped, flow_bound(body, looped, bind, points))
-            return merged(looped, flow_bound(orelse, looped, bind, points))
-        case (
-            ast.Try(body=body, handlers=handlers, orelse=orelse, finalbody=final)
-            | ast.TryStar(body=body, handlers=handlers, orelse=orelse, finalbody=final)
-        ):
-            tried = flow_bound(body, state, bind, points)
-            reached = merged(state, tried)
-            ends = [flow_bound(orelse, tried, bind, points)] + [
-                flow_bound(handler.body, reached, bind, points) for handler in handlers
-            ]
-            return flow_bound(final, merged(*ends), bind, points)
-        case ast.With(items=items, body=body) | ast.AsyncWith(items=items, body=body):
-            for item in items:
-                state = _walrus_bound(item.context_expr, state, bind)
-            return flow_bound(body, state, bind, points)
-        case ast.Match(subject=subject, cases=cases):
-            state = _walrus_bound(subject, state, bind)
-            return merged(state, *(flow_bound(case.body, state, bind, points) for case in cases))
-        case ast.FunctionDef() | ast.AsyncFunctionDef() | ast.ClassDef():
-            return bind(statement, state)
-        case _:
-            return bind(statement, _walrus_bound(statement, state, bind))
+_BINDING_NODES = (
+    ast.Import,
+    ast.ImportFrom,
+    ast.Assign,
+    ast.AnnAssign,
+    ast.NamedExpr,
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+)
+"""The nodes a ``Binder`` gives bindings after: each other node binds no name it follows."""
 
 
-def _walrus_bound(node: ast.AST, state: Bound, bind: Binder) -> Bound:
-    """The bindings (``flow_bound``) after each ``:=`` in ``node``, outside a lambda in it."""
+class _Flow:
+    """One run of ``flow_bound`` over a block."""
+
+    bind: Binder
+    points: dict[int, Bound] | None
+    seen: list[list[Bound]]
+    """For each block being taken whose every binding a caller needs (``within``), the bindings
+    each statement of it may see so far."""
+
+    def __init__(self, bind: Binder, points: dict[int, Bound] | None) -> None:
+        self.bind = bind
+        self.points = points
+        self.seen = []
+
+    def block(self, block: Iterable[ast.stmt], state: Bound) -> Bound:
+        """The bindings after ``block`` runs from ``state``."""
+        for statement in block:
+            state = self.statement(statement, state)
+        return state
+
+    def within(self, block: Iterable[ast.stmt], state: Bound) -> tuple[Bound, Bound]:
+        """The bindings after ``block`` runs from ``state``, and every binding the code may hold
+        at any statement of it, in a block in it too, or at its end: where it may be left."""
+        self.seen.append([])
+        end = self.block(block, state)
+        return end, merged(state, *self.seen.pop(), end)
+
+    def note(self, statement: ast.stmt, state: Bound) -> None:
+        """Note that a use in ``statement``'s own parts may see ``state``."""
+        if self.points is not None:
+            self.points[id(statement)] = state
+        for held in self.seen:
+            held.append(state)
+
+    def head(self, statement: ast.stmt, parts: Iterable[ast.AST], state: Bound) -> Bound:
+        """The bindings after each ``:=`` in ``parts`` (``statement``'s own, run before any
+        block of it) binds, from ``state``; ``statement`` is noted with each binding they pass
+        through, so a use after a ``:=`` in the same statement sees what it binds."""
+        passed = [state]
+        for part in parts:
+            for walrus in _walruses(part):
+                state = self.bind(walrus, state)
+                passed.append(state)
+        self.note(statement, merged(*passed))
+        return state
+
+    def passes(self, parts: Iterable[ast.AST], state: Bound) -> Bound:
+        """The bindings a pass of a loop may start from: ``state``, with each value a binding
+        among ``parts`` (the loop's body and test, a block in them included) may give, taken
+        again until none adds one, since a pass starts where an earlier one left off."""
+        binders = [node for node in top_nodes(parts) if isinstance(node, _BINDING_NODES)]
+        while True:
+            grown = state
+            for node in binders:
+                grown = merged(grown, self.bind(node, grown))
+            if grown == state:
+                return state
+            state = grown
+
+    def statement(self, statement: ast.stmt, state: Bound) -> Bound:
+        """The bindings after ``statement`` runs from ``state``."""
+        match statement:
+            case ast.If(test=test, body=body, orelse=orelse):
+                state = self.head(statement, [test], state)
+                return merged(self.block(body, state), self.block(orelse, state))
+            case (
+                ast.For(iter=head, body=body, orelse=orelse)
+                | ast.AsyncFor(iter=head, body=body, orelse=orelse)
+            ):
+                entry = self.passes(body, self.head(statement, [head], state))
+                left = merged(entry, self.block(body, entry))
+                return merged(left, self.block(orelse, left))
+            case ast.While(test=test, body=body, orelse=orelse):
+                entry = self.passes([test, *body], state)
+                tested = self.head(statement, [test], entry)
+                left = merged(entry, tested, self.block(body, tested))
+                return merged(left, self.block(orelse, left))
+            case (
+                ast.Try(body=body, handlers=handlers, orelse=orelse, finalbody=final)
+                | ast.TryStar(body=body, handlers=handlers, orelse=orelse, finalbody=final)
+            ):
+                self.note(statement, state)
+                tried, inside = self.within(body, state)
+                handled = [self.within(handler.body, inside) for handler in handlers]
+                ended, otherwise = self.within(orelse, tried)
+                normal = merged(ended, *(end for end, _ in handled))
+                if not final:
+                    return normal
+                return self.block(
+                    final, merged(normal, inside, otherwise, *(held for _, held in handled))
+                )
+            case ast.With(items=items, body=body) | ast.AsyncWith(items=items, body=body):
+                state = self.head(statement, [item.context_expr for item in items], state)
+                end, inside = self.within(body, state)
+                return merged(end, inside)
+            case ast.Match(subject=subject, cases=cases):
+                state = self.head(statement, [subject], state)
+                return merged(state, *(self.block(case.body, state) for case in cases))
+            case ast.FunctionDef() | ast.AsyncFunctionDef() | ast.ClassDef():
+                self.note(statement, state)
+                return self.bind(statement, state)
+            case _:
+                return self.bind(statement, self.head(statement, [statement], state))
+
+
+def _walruses(node: ast.AST) -> Iterator[ast.NamedExpr]:
+    """Each ``:=`` in ``node``, outside a lambda in it, in source order."""
     pending: list[ast.AST] = [node]
     while pending:
         current = pending.pop()
         if isinstance(current, ast.NamedExpr):
-            state = bind(current, state)
+            yield current
         if not isinstance(current, ast.Lambda):
             pending.extend(reversed(list(ast.iter_child_nodes(current))))
-    return state
 
 
 def rebound(

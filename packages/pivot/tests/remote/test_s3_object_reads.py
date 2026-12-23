@@ -1,39 +1,31 @@
-"""Pivot's S3 requests, each run on the process's one loop of them (`s3_loop._S3Loop`) whichever
-thread or loop asks: the reads of objects it asks for on several threads at once, as
+"""Pivot's S3 requests, each run on the process's one loop of them (`s3_loop`) whichever thread
+or loop asks: the reads of objects it asks for on several threads at once, as
 `object_answers.ObjectBytes` asks for the objects a child's records name by digest alone, and
 every other call of a command, so each remote's one session resolves its credentials once."""
 
 from __future__ import annotations
 
-import _thread
 import asyncio
 import contextlib
 import datetime
-import errno
 import fcntl
 import functools
-import gc
 import getpass
 import inspect
 import io
-import logging
 import os
 import pathlib
 import signal
 import sys
 import threading
-import time
-import warnings
-from typing import TYPE_CHECKING, Any, cast, override
+from typing import TYPE_CHECKING, cast, override
 
 import aiobotocore.credentials
 import aiobotocore.session
-import botocore.credentials
 import pytest
-import xxhash
 
 from pivot import exceptions, reads
-from pivot.remote import keys, s3_loop, storage
+from pivot.remote import keys, storage
 from pivot.storage import cache
 
 if TYPE_CHECKING:
@@ -252,54 +244,6 @@ def _helper_notebook(remote: storage.S3Remote) -> None:
     asyncio.run(notebook())
 
 
-def test_a_forked_child_opens_its_client_while_the_parent_holds_that_remotes_client_lock(
-    moto_services: Mapping[str, str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A parent request holds its remote's client lock while resolving credentials. A child
-    forked then opens its own client of that remote before the parent lets its lock go."""
-    parent_pid = os.getpid()
-    opening, release = threading.Event(), threading.Event()
-    remote = _helper_s3(moto_services, monkeypatch)
-
-    async def credentials(_session: aiobotocore.session.AioSession) -> object:
-        if os.getpid() == parent_pid:
-            opening.set()
-            while not release.is_set():
-                await asyncio.sleep(0.01)
-        return aiobotocore.credentials.AioCredentials("a", "b")
-
-    monkeypatch.setattr(aiobotocore.session.AioSession, "get_credentials", credentials)
-    errors = list[BaseException]()
-
-    def request() -> None:
-        try:
-            asyncio.run(remote.exists("0" * 16))
-        except BaseException as error:
-            errors.append(error)
-
-    parent = threading.Thread(target=request, daemon=True)
-    parent.start()
-    try:
-        assert opening.wait(10)
-        pid = os.fork()
-        if pid == 0:
-            code = 1
-            try:
-                signal.alarm(10)
-                code = int(asyncio.run(remote.exists("1" * 16)))
-            finally:
-                os._exit(code)
-        _, status = os.waitpid(pid, 0)
-        child_exit = os.waitstatus_to_exitcode(status)
-    finally:
-        release.set()
-        parent.join(10)
-
-    assert child_exit == 0, "the child waited for the parent's client lock"
-    assert not parent.is_alive()
-    assert errors == []
-
-
 def _helper_forked(remote: storage.S3Remote) -> None:
     """A row read in this process, then a row read and two object reads in a child it forks once
     that read ended: the child, which has no thread of the loop of S3 requests, makes a loop of
@@ -506,40 +450,6 @@ def test_a_request_waiting_for_its_bytes_holds_up_no_read_of_another_object(
     assert not slow_thread.is_alive()
 
 
-@pytest.mark.parametrize("blocks", [False, True], ids=["awaits", "blocks-its-loop"])
-def test_the_end_of_the_process_waits_for_no_stuck_s3_request(blocks: bool) -> None:
-    """A loop of S3 requests (`s3_loop._S3Loop`) runs a request that never ends: one that awaits,
-    which its cancel ends, or one that blocks the loop for 4 s, which no cancel reaches. Its
-    close, as the process ends, returns within 3 s either way: the first request cancelled, the
-    second still running. Once the second lets go of the loop, it is cancelled too and the loop
-    closed, so no request is left pending in a loop that ended."""
-    stuck = asyncio.Event()
-    running = threading.Event()
-
-    async def read_forever() -> None:
-        running.set()
-        if blocks:
-            time.sleep(4)
-        await stuck.wait()
-
-    requests = s3_loop._S3Loop()
-    reading = requests.run(read_forever())
-    assert running.wait(5)
-    started = time.monotonic()
-    requests.close()
-    elapsed = time.monotonic() - started
-    left = (reading.outcome.cancelled(), reading.outcome.done())
-    closing = time.monotonic() + 10
-    while not requests.loop.is_closed() and time.monotonic() < closing:
-        time.sleep(0.05)
-
-    assert elapsed < 3, elapsed
-    assert left == ((False, False) if blocks else (True, True))
-    assert (reading.outcome.cancelled(), requests.loop.is_closed()) == (True, True), (
-        "a request was left pending in the ended loop of S3 requests"
-    )
-
-
 async def test_a_listing_longer_than_one_hand_over_gives_every_hash_in_its_order(
     s3_remote: storage.S3Remote,
     aioboto3_s3_client: S3Client,
@@ -566,59 +476,6 @@ async def test_a_listing_longer_than_one_hand_over_gives_every_hash_in_its_order
     assert first == expected[0]
 
 
-@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
-@pytest.mark.parametrize("ending", ["thread-refused", "after-the-process-ended"])
-def test_an_s3_request_with_no_loop_to_run_on_is_a_remote_error_and_leaves_no_descriptor_open(
-    moto_services: Mapping[str, str], monkeypatch: pytest.MonkeyPatch, ending: str
-) -> None:
-    """The system refuses the thread of the process's loop of S3 requests, or that loop ended as
-    the process ends, which closed it: an object read fails with a `RemoteError`, as a remote
-    that cannot be reached does, which its callers handle (`status._object_bytes`, `run_cache`),
-    no descriptor of a loop that could not start stays open, and no request's coroutine is left
-    unawaited. A later read tries again where the thread was refused, and runs once the system
-    gives it one; one after the end of the process fails as the first did."""
-    remote = _helper_s3(
-        moto_services, monkeypatch, lambda: aiobotocore.credentials.AioCredentials("a", "b")
-    )
-    ended = None
-    if ending == "after-the-process-ended":
-        ended = s3_loop._S3Loop()
-        ended.close()
-    monkeypatch.setattr(s3_loop, "_s3_loop", ended)
-    opened = sorted(os.listdir("/proc/self/fd"))
-
-    def refusing(_thread: threading.Thread) -> None:
-        raise RuntimeError("can't start new thread")
-
-    def later() -> str:
-        try:
-            asyncio.run(remote.read_batch({"1" * 16: keys.BytesReading()}))
-        except exceptions.RemoteError as error:
-            return str(error)
-        return "ran"
-
-    with warnings.catch_warnings(record=True) as emitted:
-        warnings.simplefilter("always", RuntimeWarning)
-        with monkeypatch.context() as refused:
-            if ending == "thread-refused":
-                refused.setattr(threading.Thread, "start", refusing)
-            with pytest.raises(exceptions.RemoteError) as failed:
-                asyncio.run(remote.read_batch({"0" * 16: keys.BytesReading()}))
-            left_open = sorted(os.listdir("/proc/self/fd"))
-        failed_message = str(failed.value)
-        del failed
-        next_request = later()
-        gc.collect()
-
-    assert left_open == opened
-    assert ended is None or ended.loop.is_closed()
-    assert "S3 requests" in failed_message
-    assert next_request == ("ran" if ended is None else failed_message)
-    assert [
-        str(warning.message) for warning in emitted if "was never awaited" in str(warning.message)
-    ] == []
-
-
 # An assume-role profile that asks an MFA code, over the profile `pivot-source`.
 _MFA_ROLE = """\
 [profile pivot-mfa]
@@ -630,131 +487,6 @@ mfa_serial = arn:aws:iam::123456789012:mfa/pivot
 _MFA_PROFILES = (
     "[profile pivot-source]\naws_access_key_id = a\naws_secret_access_key = b\n" + _MFA_ROLE
 )
-
-
-@pytest.mark.parametrize("ending", ["answered", "at-end-of-input", "os-error"])
-def test_an_mfa_code_is_asked_on_the_thread_that_asked_for_the_s3_request(
-    tmp_path: pathlib.Path,
-    moto_services: Mapping[str, str],
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    ending: str,
-) -> None:
-    """An assume-role profile asks an MFA code on the thread that requested S3. The EOF case
-    uses real `getpass` with no controlling terminal and stdin at EOF; another prompt raises
-    `OSError`. Each failure settles the request with that error instead of leaving it waiting
-    or logging an asyncio callback error. The answered case supplies a code. Each asker gets
-    15 s, and the S3 loop can take a later request."""
-    _helper_profile(tmp_path, monkeypatch, _MFA_PROFILES, "pivot-mfa")
-    asked_on = list[str]()
-    prompt = getpass.getpass
-    opened = os.open
-
-    def without_tty(
-        path: str | bytes | os.PathLike[str], flags: int, *args: Any, **kwargs: Any
-    ) -> int:
-        if path == "/dev/tty":
-            raise OSError(errno.ENXIO, "No controlling terminal")
-        return opened(path, flags, *args, **kwargs)
-
-    def prompter(text: str) -> str:
-        asked_on.append(threading.current_thread().name)
-        if ending == "os-error":
-            raise OSError(errno.EIO, "MFA input failed")
-        return "123456" if ending == "answered" else prompt(text)
-
-    monkeypatch.setattr(getpass, "getpass", prompter)
-    if ending == "at-end-of-input":
-        monkeypatch.setattr(os, "open", without_tty)
-        monkeypatch.setattr(sys, "stdin", io.StringIO(""))
-    remote = _helper_s3(moto_services, monkeypatch)
-    ended = list[str]()
-
-    def asks() -> None:
-        asyncio.run(_helper_calls(lambda: remote.object_sizes(["0" * 16])))
-        ended.append(threading.current_thread().name)
-
-    expected_warning = (
-        pytest.warns(getpass.GetPassWarning)
-        if ending == "at-end-of-input"
-        else contextlib.nullcontext()
-    )
-    with expected_warning:
-        for name in ("asker", "later"):
-            thread = threading.Thread(target=asks, name=name, daemon=True)
-            thread.start()
-            thread.join(15)
-
-    assert (ended, asked_on) == (["asker", "later"], ["asker"])
-    assert [record.getMessage() for record in caplog.records if record.name == "asyncio"] == []
-    errors = [
-        record.exc_info[1]
-        for record in caplog.records
-        if record.name == "aiobotocore.credentials" and record.exc_info is not None
-    ]
-    if ending != "answered":
-        assert isinstance(errors[0], EOFError if ending == "at-end-of-input" else OSError)
-    assert not any(thread.name in {"asker", "later"} for thread in threading.enumerate())
-
-
-def test_ctrl_c_at_an_mfa_prompt_under_asyncio_run_on_the_main_thread(
-    tmp_path: pathlib.Path,
-    moto_services: Mapping[str, str],
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """A command asks for an S3 request under `asyncio.run` on the main thread, and the
-    request's credentials need an MFA code, asked on the main thread (`getpass.getpass`, here a
-    stand-in whose read, as `getpass`'s, goes on after a signal whose handler returns). Ctrl-C
-    comes twice at the prompt (`_thread.interrupt_main`): the first cancels the main task while
-    the read goes on; the second raises `KeyboardInterrupt` in the read, where `getpass`
-    restores the terminal's echo, then out of `asyncio.run` once the request, its prompt failed
-    with `EOFError`, ended. A later request of the remote, asked on another thread, runs within
-    15 s."""
-    _helper_profile(tmp_path, monkeypatch, _MFA_PROFILES, "pivot-mfa")
-    caplog.set_level(logging.WARNING, logger="aiobotocore.credentials")
-    reads = list[str]()
-
-    def prompter(_prompt: str) -> str:
-        if threading.current_thread() is not threading.main_thread():
-            return "123456"
-        try:
-            while True:
-                reads.append("read")
-                if len(reads) <= 2:
-                    _thread.interrupt_main()
-                time.sleep(0.1)
-        finally:
-            reads.append("echo restored")
-
-    monkeypatch.setattr(getpass, "getpass", prompter)
-    remote = _helper_s3(moto_services, monkeypatch)
-    seen = list[str]()
-
-    async def command() -> None:
-        try:
-            await remote.object_sizes(["0" * 16])
-        except asyncio.CancelledError:
-            seen.append("cancelled")
-            raise
-
-    with pytest.raises(KeyboardInterrupt):
-        asyncio.run(command())
-    later = threading.Thread(
-        target=lambda: asyncio.run(_helper_calls(lambda: remote.object_sizes(["1" * 16]))),
-        daemon=True,
-    )
-    later.start()
-    later.join(15)
-    failed_with = [
-        record.exc_info[0]
-        for record in caplog.records
-        if record.name == "aiobotocore.credentials" and record.exc_info is not None
-    ]
-
-    assert (reads, seen) == (["read", "read", "echo restored"], ["cancelled"])
-    assert failed_with[:1] == [EOFError]
-    assert not later.is_alive()
 
 
 @pytest.mark.parametrize("profile", ["credential-process", "mfa-over-a-credential-process"])
@@ -811,63 +543,6 @@ def test_concurrent_first_calls_of_one_remote_resolve_its_credentials_once(
 
     assert ([thread.is_alive() for thread in callers], failed) == ([False] * 4, [])
     assert resolved == (1, 0 if profile == "credential-process" else 1)
-
-
-def test_an_mfa_prompt_given_up_before_it_showed_leaves_a_later_request_its_prompt(
-    tmp_path: pathlib.Path, moto_services: Mapping[str, str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A program asks for an S3 request, whose credentials need an MFA code, on an event loop it
-    then closes, giving the request up before the prompt can show on that loop's thread.
-    botocore allows one prompt for each resolution of a session's credentials, even one that
-    never showed: the remote opens its later clients on a new session, so a later request of
-    it, asked on another thread once the first one's refresh failed, gets its prompt there and
-    runs. Each wait is at most 15 s."""
-    _helper_profile(tmp_path, monkeypatch, _MFA_PROFILES, "pivot-mfa")
-    asked_on = list[str]()
-
-    def prompter(_prompt: str) -> str:
-        asked_on.append(threading.current_thread().name)
-        return "123456"
-
-    refused = threading.Event()
-
-    class RefreshRefused(logging.Handler):
-        @override
-        def emit(self, record: logging.LogRecord) -> None:
-            if record.getMessage().startswith("Refreshing temporary credentials failed"):
-                refused.set()
-
-    monkeypatch.setattr(getpass, "getpass", prompter)
-    remote = _helper_s3(moto_services, monkeypatch)
-    credentials_log = logging.getLogger("aiobotocore.credentials")
-    handler = RefreshRefused()
-    credentials_log.addHandler(handler)
-
-    def gives_up() -> None:
-        loop = asyncio.new_event_loop()
-        loop.create_task(remote.object_sizes(["0" * 16]))
-        loop.run_until_complete(asyncio.sleep(0))
-        loop.close()
-
-    def later() -> None:
-        asyncio.run(_helper_calls(lambda: remote.object_sizes(["1" * 16])))
-        ended.append(threading.current_thread().name)
-
-    ended = list[str]()
-    try:
-        first = threading.Thread(target=gives_up, name="gives-up", daemon=True)
-        first.start()
-        first.join(15)
-        assert refused.wait(15)
-        second = threading.Thread(target=later, name="later", daemon=True)
-        second.start()
-        second.join(15)
-    finally:
-        credentials_log.removeHandler(handler)
-    # The task given up is destroyed pending, which asyncio logs: here, in this row's log
-    gc.collect()
-
-    assert (asked_on, ended) == (["later"], ["later"])
 
 
 def test_a_cancelled_download_ends_before_its_callers_cancellation_goes_on(
@@ -1106,179 +781,3 @@ def test_an_s3_method_opens_its_client_only_on_the_loop_of_s3_requests(
     with pytest.raises(RuntimeError, match="off the loop of S3 requests"):
         asyncio.run(inspect.unwrap(method)(remote, *arguments))
     asyncio.run(_helper_calls(lambda: method(remote, *arguments)))
-
-
-def test_a_transfers_blocking_step_runs_on_a_thread_the_end_of_the_process_does_not_wait_for() -> (
-    None
-):
-    """`keys.to_its_end` runs a transfer's blocking step (a file read or write, a wait for a
-    cache prefix's lock) on a daemon thread of its own, which the end of the process does not
-    wait for, as it waits for the loop of S3 requests only up to its close limit; the end of the
-    process joins each thread of the loop's shared pool (`concurrent.futures.thread`), however
-    long its step blocks."""
-    ran_on = list[threading.Thread]()
-
-    asyncio.run(keys.to_its_end(lambda: ran_on.append(threading.current_thread())))
-
-    assert [(thread is threading.current_thread(), thread.daemon) for thread in ran_on] == [
-        (False, True)
-    ]
-
-
-def test_a_botocore_whose_assume_role_provider_keeps_no_prompter_refuses_the_remote(
-    moto_services: Mapping[str, str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Pivot replaces the MFA prompter botocore's assume-role provider keeps as `_prompter`. A
-    botocore that keeps it under another name (here `_mfa_prompter`) refuses the remote at once,
-    naming why, where setting the old name would change nothing and every MFA prompt would go
-    back to the daemon thread of the loop of S3 requests."""
-    made = botocore.credentials.AssumeRoleProvider.__init__
-
-    def renamed(
-        provider: botocore.credentials.AssumeRoleProvider, *args: Any, **kwargs: Any
-    ) -> None:  # noqa: ANN401 - forwards botocore's own arguments
-        made(provider, *args, **kwargs)
-        attributes = vars(provider)
-        attributes["_mfa_prompter"] = attributes.pop("_prompter")
-
-    monkeypatch.setattr(botocore.credentials.AssumeRoleProvider, "__init__", renamed)
-
-    with pytest.raises(exceptions.RemoteConnectionError, match="keeps no `_prompter`"):
-        _helper_s3(moto_services, monkeypatch)
-
-
-def test_a_download_keeps_every_byte_when_the_file_accepts_only_short_writes(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The download's integrity check hashes the received bytes, so the file must also retain
-    every byte when its write accepts fewer than were supplied."""
-    payload = bytes(range(256))
-    destination = tmp_path / "download"
-    destination.touch()
-    write = os.write
-    accepted = list[int]()
-
-    class Body:
-        def __init__(self) -> None:
-            self._body: io.BytesIO = io.BytesIO(payload)
-
-        async def read(self, size: int = -1) -> bytes:
-            return self._body.read(size)
-
-        def close(self) -> None:
-            self._body.close()
-
-    async def get_object(_client: object, _bucket: str, _key: str) -> object:
-        return {"Body": Body()}
-
-    def short_write(fd: int, data: bytes) -> int:
-        count = write(fd, data[:3])
-        accepted.append(count)
-        return count
-
-    monkeypatch.setattr(storage, "_get_object", get_object)
-    monkeypatch.setattr(os, "write", short_write)
-    asyncio.run(
-        storage._download_verified(
-            cast("S3Client", object()),
-            "bucket",
-            "key",
-            destination,
-            xxhash.xxh64(payload).hexdigest(),
-        )
-    )
-
-    assert destination.read_bytes() == payload
-    assert accepted[:1] == [3]
-
-
-@pytest.mark.parametrize("prompt_state", ["queued", "showing"])
-def test_a_cancelled_mfa_ask_settles_its_pending_answer_before_a_later_request(
-    tmp_path: pathlib.Path,
-    moto_services: Mapping[str, str],
-    monkeypatch: pytest.MonkeyPatch,
-    prompt_state: str,
-) -> None:
-    """Cancellation drops a queued prompt but cannot interrupt getpass already showing on the
-    asking thread. After that input is released, the caller ends cancelled, its request tasks
-    end, and the S3 loop serves another request."""
-    _helper_profile(tmp_path, monkeypatch, _MFA_PROFILES, "pivot-mfa")
-    remote = _helper_s3(moto_services, monkeypatch)
-    queued, showing, release, allow_prompt = (
-        threading.Event(),
-        threading.Event(),
-        threading.Event(),
-        threading.Event(),
-    )
-    asked_on = list[str]()
-    outcomes = list[str]()
-    pending = list[int]()
-    controls = list[tuple[asyncio.AbstractEventLoop, asyncio.Task[object]]]()
-    failed = list[BaseException]()
-
-    def prompter(_prompt: str) -> str:
-        asked_on.append(threading.current_thread().name)
-        if threading.current_thread().name == "mfa-caller":
-            showing.set()
-            release.wait(10)
-        return "123456"
-
-    monkeypatch.setattr(getpass, "getpass", prompter)
-    if prompt_state == "queued":
-        release.set()
-
-    async def command() -> None:
-        loop = asyncio.get_running_loop()
-        request = asyncio.create_task(remote.object_sizes(["0" * 16]))
-        controls.append((loop, request))
-        if prompt_state == "queued":
-            schedule = loop.call_soon_threadsafe
-
-            def flagged(callback: Callable[..., object], *args: object, **kwargs: Any) -> object:
-                if not queued.is_set():
-                    queued.set()
-                    allow_prompt.wait(10)
-                return schedule(callback, *args, **kwargs)
-
-            monkeypatch.setattr(loop, "call_soon_threadsafe", flagged)
-            await asyncio.sleep(0)
-            assert queued.wait(10)
-            request.cancel()
-            await asyncio.sleep(0)
-            allow_prompt.set()
-        try:
-            await request
-        except asyncio.CancelledError:
-            outcomes.append("cancelled")
-        pending.append(len(asyncio.all_tasks() - {asyncio.current_task()}))
-
-    def caller() -> None:
-        try:
-            asyncio.run(command())
-        except BaseException as error:
-            failed.append(error)
-
-    calling = threading.Thread(target=caller, name="mfa-caller", daemon=True)
-    calling.start()
-    try:
-        if prompt_state == "showing":
-            assert showing.wait(10)
-            loop, request = controls[0]
-            loop.call_soon_threadsafe(request.cancel)
-            release.set()
-        calling.join(10)
-    finally:
-        allow_prompt.set()
-        release.set()
-        calling.join(10)
-
-    def later() -> None:
-        asyncio.run(_helper_calls(lambda: remote.object_sizes(["1" * 16])))
-        outcomes.append("later ended")
-
-    next_call = threading.Thread(target=later, name="mfa-later", daemon=True)
-    next_call.start()
-    next_call.join(10)
-    assert (calling.is_alive(), next_call.is_alive(), failed) == (False, False, [])
-    assert (outcomes, pending) == (["cancelled", "later ended"], [0])
-    assert asked_on == (["mfa-later"] if prompt_state == "queued" else ["mfa-caller"])

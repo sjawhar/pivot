@@ -343,7 +343,9 @@ def test_a_threads_note_is_judged_by_the_code_that_thread_runs(
     origin = run["vr_pk.m"]
     if counts:
         assert origin is not None and origin[0] == "unmodelled", origin
-        assert "module 'vr_tn' loads through sitecustomize.OwnData" in str(origin[1]), origin
+        assert restored_rows._helper_named(
+            "vr_tn", "OwnData", "get_data", owner="sitecustomize"
+        ) in str(origin[1]), origin
     else:
         assert origin == ("file", str(module))
 
@@ -365,18 +367,18 @@ def test_a_threads_note_is_judged_by_the_frames_its_stack_shows(
     the run alike."""
     root = tmp_path.resolve()
     module = root / "library" / "vr_pk" / "m.py"
-    added, waiting, _counts_in_a_probe, counts = restored_rows._PLAIN_THREAD_NOTES[case]
+    note = restored_rows._PLAIN_THREAD_NOTES[case]
     origins._helper_tree(
         root,
         {
             "noted/vr_tn.py": "VALUE = 1\n",
-            "library/vr_pk/__init__.py": waiting.replace("MODULE", "vr_tn"),
+            "library/vr_pk/__init__.py": note.waiting.replace("MODULE", "vr_tn"),
             "library/vr_pk/m.py": "VALUE = 1\n",
         },
         monkeypatch,
     )
     (root / "startup" / "sitecustomize.py").write_text(
-        restored_rows._helper_plain_noted_hook(root / "noted", "vr_tn", "vr_pk", added)
+        restored_rows._helper_plain_noted_hook(root / "noted", "vr_tn", "vr_pk", note.added)
     )
     predicted = origins._helper_restored(root, {module: lambda: None})
 
@@ -385,9 +387,11 @@ def test_a_threads_note_is_judged_by_the_frames_its_stack_shows(
 
     assert prediction == run, (prediction, run)
     origin = run["vr_pk.m"]
-    if counts:
+    if note.counts_in_the_confirming_interpreter:
         assert origin is not None and origin[0] == "unmodelled", origin
-        assert "module 'vr_tn' loads through sitecustomize.OwnData" in str(origin[1]), origin
+        assert restored_rows._helper_named(
+            "vr_tn", "OwnData", "get_data", owner="sitecustomize"
+        ) in str(origin[1]), origin
     else:
         assert origin == ("file", str(module))
 
@@ -462,10 +466,10 @@ def test_the_reporter_that_imports_each_package_itself_marks_only_what_sites_sta
 
 # The `usercustomize` of the parity row below, the last code site's startup runs: what that
 # startup left, as JSON, in the file `VR_SHOWN` names, with, in the confirming interpreter, the
-# modules held when site's startup began, which `restored_load.Overlay.run_startup` holds as
-# `before` (None in a normal start): the confirming program imports `io`, `os` and `site`, then
-# its own helpers' modules, before startup runs, so no module of startup's own marks where its
-# imports end, and the modules held when `sitecustomize` ran include those `.pth` lines loaded.
+# locals of `restored_load.Overlay.run_startup`, whose `before` holds the modules held when site's
+# startup began (None in a normal start): the confirming program imports `io`, `os` and `site`,
+# then its own helpers' modules, before startup runs, so no module of startup's own marks where
+# its imports end, and the modules held when `sitecustomize` ran include those `.pth` lines loaded.
 _STARTUP_SHOWN = """\
 import json
 import os
@@ -484,7 +488,10 @@ with open(os.environ["VR_SHOWN"], "w") as shown:
             name: module.__file__ for name, module in list(sys.modules.items())
             if isinstance(getattr(module, "__file__", None), str)
         },
-        "before_site": None if frame is None else sorted(frame.f_locals["before"]),
+        "run_startup": None if frame is None else {
+            name: sorted(value) if name == "before" else repr(value)
+            for name, value in frame.f_locals.items()
+        },
     }, shown)
 """
 
@@ -583,8 +590,14 @@ def test_site_startup_through_an_overlay_of_no_writes_leaves_what_a_normal_one_d
     # their modules before startup runs: the modules held when site's startup began are set
     # aside, and every other module the confirming interpreter holds is one a normal start holds,
     # from the same file.
-    assert normal["before_site"] is None
-    aside = set(through["before_site"])
+    started = cast("dict[str, object] | None", through["run_startup"])
+    assert normal["run_startup"] is None
+    assert started is not None, "the confirming interpreter ran site's startup in no run_startup"
+    assert "before" in started, (
+        "restored_load.Overlay.run_startup no longer holds the modules held when site's startup"
+        + f" began as `before`; its locals: {sorted(started)}"
+    )
+    aside = set(cast("list[str]", started["before"]))
     assert {name: file for name, file in through["modules"].items() if name not in aside} == {
         name: file for name, file in normal["modules"].items() if name not in aside
     }

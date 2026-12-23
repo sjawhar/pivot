@@ -1141,9 +1141,8 @@ if tool is not None:
 overlay.close()
 if tool is not None:
     monitoring.free_tool_id(tool)
-# A read whose answer did not reach this child in time leaves its answer unknown, whatever the
-# code it ran did with the failed read, so the report names it in place of any note
-# (`view_finder.named_failure`).
+# A read that got no answer leaves this child's answer unknown, whatever the code it ran did with
+# the failed read, so the report names it in place of any note (`view_finder.named_failure`).
 slow_read = backend.failed_read()
 notes = overlay.unmodelled
 if notes and slow_read is None:

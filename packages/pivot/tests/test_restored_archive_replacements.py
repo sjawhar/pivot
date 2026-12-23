@@ -4,6 +4,7 @@ run's answer where the replacement is off the data path, and where it is on it, 
 start before those writes (the accepted file-read case)."""
 
 import importlib.util
+import inspect
 import operator
 import pathlib
 import sys
@@ -13,8 +14,9 @@ import zipimport
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import pytest
+import xxhash
 
-from pivot import restored_archive
+from pivot import path_walk, restored_archive, restored_load, restored_records, view_finder
 from tests import test_restored_archive as archive_rows
 
 if TYPE_CHECKING:
@@ -25,6 +27,16 @@ _OWN_GET_DATA = cast("Callable[[object, str], bytes]", vars(zipimport.zipimporte
 _OWN_MODULE_CODE = cast("Callable[[object, str], Any]", vars(zipimport)["_get_module_code"])
 _OWN_MODULE_PATH = cast("Callable[[object, str], str]", vars(zipimport)["_get_module_path"])
 _OWN_SEARCH_ORDER = cast("tuple[object, ...]", vars(zipimport)["_zip_searchorder"])
+_OWN_UNPACK_UINT32 = cast("Callable[[bytes], int]", vars(zipimport)["_unpack_uint32"])
+_OWN_COMPILE_SOURCE = cast("Callable[[str, bytes], object]", vars(zipimport)["_compile_source"])
+_OWN_UNPACK_UINT64 = cast("Callable[[bytes], int]", vars(zipimport)["_unpack_uint64"])
+_OWN_DECOMPRESS_FUNC = cast("Callable[[], object]", vars(zipimport)["_get_decompress_func"])
+_OWN_NORMALIZE_LINE_ENDINGS = cast(
+    "Callable[[bytes], bytes]", vars(zipimport)["_normalize_line_endings"]
+)
+_OWN_MTIME_AND_SIZE = cast(
+    "Callable[[object, str], tuple[int, int]]", vars(zipimport)["_get_mtime_and_size_of_source"]
+)
 
 # A package that loads another module of its archive through its loader's deprecated
 # `load_module`, with that call's warning silenced.
@@ -832,6 +844,27 @@ with warnings.catch_warnings(record=True) as caught:
 SHOWN = len([warning for warning in caught if str(warning.message) == "deep"])
 """
 
+# The same through two loaders, where the package first replaced zipimport's `_warnings` with one
+# that hands each warning on to `warnings.warn`, issued from its own caller's frame
+_WARNINGS_REPLACED_INIT = b"""\
+import importlib
+import types
+import warnings
+import zipimport
+
+
+def _warn(message, category=None):
+    warnings.warn(message, category, stacklevel=2)
+
+
+zipimport._warnings = types.SimpleNamespace(warn=_warn)
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("default")
+    __spec__.loader.load_module("rr_warn_top")
+    importlib.import_module("rr_warn_sub").__loader__.load_module("rr_warn_sub_loaded")
+SHOWN = len(caught)
+"""
+
 # A module that warns from the frame that imports it
 _DEEP = b"import warnings\n\nwarnings.warn('deep', stacklevel=2)\n"
 
@@ -842,6 +875,7 @@ _DEEP = b"import warnings\n\nwarnings.warn('deep', stacklevel=2)\n"
         pytest.param(_WARNING_TWICE_INIT, 1, id="through-two-loaders"),
         pytest.param(_REGISTRY_REPLACED_INIT, 2, id="with-the-registry-replaced-between"),
         pytest.param(_DEEP_WARNING_INIT, 1, id="from-two-loaded-modules-at-stacklevel-2"),
+        pytest.param(_WARNINGS_REPLACED_INIT, 1, id="with-zipimports-warnings-replaced"),
     ],
 )
 def test_zipimports_warnings_are_shown_as_often_as_in_the_run(
@@ -851,9 +885,10 @@ def test_zipimports_warnings_are_shown_as_often_as_in_the_run(
     through zipimport's `load_module`, which warns from one place in its code, under a filter
     that shows a warning once for each place: zipimport's module holds the record of the
     warnings shown, as it holds it as each warning is issued. Through two loaders the run shows
-    the warning once; where the package gives zipimport a new record between the loads, twice;
-    and a warning two loaded modules issue from the frame of `load_module` that runs them, once.
-    A prediction shows each as often."""
+    the warning once, and so where the package replaced zipimport's `_warnings` with its own; where
+    the package gives zipimport a new record between the loads, twice; and a warning two loaded
+    modules issue from the frame of `load_module` that runs them, once. A prediction shows each
+    as often."""
     members = {
         "rr_warn/__init__.py": init,
         "rr_warn_top.py": b"",
@@ -864,6 +899,7 @@ def test_zipimports_warnings_are_shown_as_often_as_in_the_run(
         "sub/rr_warn_sub_deep.py": _DEEP,
     }
     found = dict[str, tuple[object, list[str]]]()
+    monkeypatch.setattr(zipimport, "_warnings", vars(zipimport)["_warnings"])
     for form in ("restored", "disk"):
         monkeypatch.setitem(vars(zipimport), "__warningregistry__", {})
         monkeypatch.syspath_prepend(str(tmp_path / form / "lib.zip" / "sub"))
@@ -892,3 +928,348 @@ def test_a_prediction_in_pivots_own_process_gives_zipimport_no_record_where_noth
 
     assert vars(module)["VALUE"] == "quiet"
     assert "__warningregistry__" not in vars(zipimport)
+
+
+# A package that reads its data.txt, stored before its code, through its loader's `get_data` and
+# through its resource reader
+_READ_TWICE_INIT = b"""\
+import importlib.resources
+
+DATA = __loader__.get_data(__file__.rpartition("/")[0] + "/data.txt")
+RESOURCE = importlib.resources.files(__name__).joinpath("data.txt").read_bytes()
+"""
+
+# `rr_one` as an earlier stage's restore leaves it, with a data.txt longer than one that stood
+_RESTORED = {"rr_one/data.txt": b"fresh, and longer", "rr_one/__init__.py": _READ_TWICE_INIT}
+
+
+def _helper_child_answer(
+    root: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    members: dict[str, bytes],
+    name: str,
+    reads: tuple[str, ...],
+    *,
+    standing: dict[str, bytes] | None,
+    outside: dict[str, bytes] | None,
+) -> tuple[object, list[str]]:
+    """`name` imported while a child's overlay is installed, as `_helper_answer` gives a
+    prediction's import."""
+    return _helper_answer(
+        root, "restored", monkeypatch, members, name, reads, standing=standing, outside=outside
+    )
+
+
+def _helper_own_process_answer(
+    root: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    members: dict[str, bytes],
+    name: str,
+    reads: tuple[str, ...],
+    *,
+    standing: dict[str, bytes] | None,
+    outside: dict[str, bytes] | None,
+) -> tuple[object, list[str]]:
+    """`name` looked up in Pivot's own process as the parent's lookup asks for it, then run
+    there, with no overlay installed: an overlay over the run's earlier writes, which restore
+    `root`/lib.zip holding `members`, asked for `name` in lib.zip with the finders this process
+    holds (`view_finder`), where lib.zip holding `standing` stands on the disk, or none, with the
+    files `outside` beside it on the search path after it. As `_helper_answer` gives an answer:
+    an error the lookup or the module raises is the answer, a lookup that finds nothing the
+    import system's error."""
+    root.mkdir()
+    archive = root / "lib.zip"
+    if standing is not None:
+        archive.write_bytes(_helper_stored(standing))
+    for file, body in (outside or {}).items():
+        (root / file).write_bytes(body)
+    if outside:
+        monkeypatch.syspath_prepend(str(root))
+    data = _helper_stored(members)
+    held = root / "objects" / xxhash.xxh64(data).hexdigest()
+    held.parent.mkdir()
+    held.write_bytes(data)
+    record = restored_records.record(0o100444, restored_records.file_payload(held.name, str(held)))
+    overlay = restored_load.Overlay(
+        restored_records.RecordsBackend({str(archive): record}, path_walk),
+        path_walk,
+        restored_archive,
+        importer=view_finder._held_finder,
+    )
+    try:
+        found = overlay.path_spec(name, [str(archive)])
+        if found is None or found.loader is None:
+            raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+        module = importlib.util.module_from_spec(found)
+        sys.modules[name] = module
+        found.loader.exec_module(module)
+        answer: object = tuple(vars(module)[key] for key in reads)
+    except Exception as error:  # noqa: BLE001 - the error is the answer compared
+        answer = (type(error).__name__, str(error))
+    finally:
+        for key in [key for key in sys.modules if key.startswith("rr_")]:
+            del sys.modules[key]
+    return _helper_rooted(answer, root), []
+
+
+# Where a prediction runs: in a child, whose overlay serves zipimport's member reader, or in
+# Pivot's own process, which serves none
+_PROCESSES = {"child": _helper_child_answer, "pivots-own-process": _helper_own_process_answer}
+
+
+def _helper_pre_run_answers(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    members: dict[str, bytes],
+    standing: dict[str, bytes] | None,
+    name: str,
+    reads: tuple[str, ...],
+    *,
+    predicted: "Callable[..., tuple[object, list[str]]]" = _helper_child_answer,
+    outside: dict[str, bytes] | None = None,
+    reset: "Callable[[], None]" = lambda: None,
+) -> dict[str, tuple[object, list[str]]]:
+    """`name` imported from lib.zip, with the files `outside` beside it: by a prediction from the
+    archive the run's writes restore holding `members`, over lib.zip holding `standing` where it
+    stood, as `predicted` gives it (`restored`); by the run (`ran`); and by a start before the
+    run where anything stood (`before`). `reset` runs before each import."""
+    reset()
+    answers = {
+        "restored": predicted(
+            tmp_path / "restored",
+            monkeypatch,
+            members,
+            name,
+            reads,
+            standing=standing,
+            outside=outside,
+        )
+    }
+    for form, held in (("ran", members), ("before", standing)):
+        if held is not None:
+            reset()
+            answers[form] = _helper_answer(
+                tmp_path / form, "disk", monkeypatch, held, name, reads, outside=outside
+            )
+    return answers
+
+
+def _helper_uint32_handing_on(data: bytes) -> int:
+    """A program's own `zipimport._unpack_uint32`, which hands each number it decodes on to
+    zipimport's."""
+    return _OWN_UNPACK_UINT32(data)
+
+
+def _helper_compile_source_handing_on(pathname: str, source: bytes) -> object:
+    """A program's own `zipimport._compile_source`, which hands each member's source on to
+    zipimport's."""
+    return _OWN_COMPILE_SOURCE(pathname, source)
+
+
+def _helper_uint64_handing_on(data: bytes) -> int:
+    """A program's own `zipimport._unpack_uint64`, which hands each number it decodes on to
+    zipimport's."""
+    return _OWN_UNPACK_UINT64(data)
+
+
+def _helper_decompress_func_handing_on() -> object:
+    """A program's own `zipimport._get_decompress_func`, which hands back zipimport's
+    decompressor."""
+    return _OWN_DECOMPRESS_FUNC()
+
+
+def _helper_line_endings_handing_on(source: bytes) -> bytes:
+    """A program's own `zipimport._normalize_line_endings`, which hands each member's source on
+    to zipimport's."""
+    return _OWN_NORMALIZE_LINE_ENDINGS(source)
+
+
+def _helper_mtime_and_size_handing_on(importer: object, path: str) -> tuple[int, int]:
+    """A program's own `zipimport._get_mtime_and_size_of_source`, which hands each source
+    member's time and size on to zipimport's, read through the loader's table."""
+    return _OWN_MTIME_AND_SIZE(importer, path)
+
+
+# zipimport code off the data path that decodes what it is handed, or reads only through the
+# loader's table, by name, and the program's replacement of it
+_DECODERS = {
+    "_compile_source": _helper_compile_source_handing_on,
+    "_get_decompress_func": _helper_decompress_func_handing_on,
+    "_get_mtime_and_size_of_source": _helper_mtime_and_size_handing_on,
+    "_normalize_line_endings": _helper_line_endings_handing_on,
+    "_unpack_uint32": _helper_uint32_handing_on,
+    "_unpack_uint64": _helper_uint64_handing_on,
+}
+
+
+@pytest.mark.parametrize("decoder", sorted(_DECODERS))
+@pytest.mark.parametrize("process", sorted(_PROCESSES))
+def test_a_decoder_the_program_replaced_off_the_data_path_reads_a_restored_archive_as_the_run(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, process: str, decoder: str
+) -> None:
+    """The program replaced zipimport code that only decodes what it is handed (`decoder`): a
+    table's numbers, the decompressor a compressed member is read with, or a member's source and
+    its line endings as it is compiled; or that reads a source member's time and size through the
+    loader's table. zipimport's own code for it opens no file, and its replacement hands Pivot no
+    table and no bytes, so it is off the data path.
+    `rr_one` reads its data.txt through its loader's `get_data` and its resource reader, from
+    lib.zip as an earlier stage's restore leaves it with a longer data.txt, stored before the
+    package's code, than the one that stood. A prediction, in a child or in Pivot's own process
+    (`process`), gives the run's answer, the restored archive's table and bytes, not what stood."""
+    _helper_replace(monkeypatch, decoder, _DECODERS[decoder])
+
+    answers = _helper_pre_run_answers(
+        tmp_path,
+        monkeypatch,
+        _RESTORED,
+        {**_RESTORED, "rr_one/data.txt": b"stale"},
+        "rr_one",
+        ("DATA", "RESOURCE"),
+        predicted=_PROCESSES[process],
+    )
+
+    assert answers["restored"] == answers["ran"]
+    assert answers["before"] != answers["ran"]
+
+
+def _helper_refusing_zipimports_load_module(held: "Callable[..., None]") -> "Callable[..., None]":
+    """A program's own `_warnings.warn`, which raises on the warning zipimport's `load_module`
+    issues and hands every other warning on to `held`, Python's own."""
+
+    def warn(
+        message: object, category: object = None, stacklevel: int = 1, source: object = None
+    ) -> None:
+        if str(message).startswith("zipimport.zipimporter.load_module()"):
+            raise RuntimeError("the program refuses load_module")
+        held(message, category, stacklevel + 1, source)
+
+    return warn
+
+
+@pytest.mark.parametrize("process", sorted(_PROCESSES))
+def test_a_warn_hook_the_program_set_runs_in_a_predictions_load_module_as_in_the_run(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, process: str
+) -> None:
+    """The program replaced `_warnings.warn` with a hook that raises on the warning zipimport's
+    `load_module` issues. `rr_shape`, from lib.zip as an earlier stage's restore leaves it, loads
+    another module of its archive through its loader's `load_module`: in the run the hook raises
+    and the import fails. A prediction, in a child or in Pivot's own process (`process`), runs
+    the hook where zipimport's code calls `_warnings.warn`, and its import fails alike."""
+    warnings_module = sys.modules["_warnings"]
+    hook = _helper_refusing_zipimports_load_module(warnings_module.warn)
+    monkeypatch.setattr(warnings_module, "warn", hook)
+
+    answers = _helper_pre_run_answers(
+        tmp_path,
+        monkeypatch,
+        _SHAPE,
+        None,
+        "rr_shape",
+        ("LOADED",),
+        predicted=_PROCESSES[process],
+    )
+
+    refused = (("RuntimeError", "the program refuses load_module"), [])
+    assert answers["restored"] == answers["ran"] == refused
+
+
+def _helper_two_argument_hook(
+    callers: list[tuple[str, object]],
+) -> "Callable[[object, object], None]":
+    """A program's own `_warnings.warn`, which takes only the message and category zipimport's
+    `load_module` passes it and records the name and module of the frame that calls it."""
+
+    def warn(message: object, category: object) -> None:
+        del message, category
+        frame = inspect.currentframe()
+        caller = None if frame is None else frame.f_back
+        assert caller is not None
+        callers.append((caller.f_code.co_name, caller.f_globals.get("__name__")))
+
+    return warn
+
+
+def _helper_taking[T](held: list[T], taken: list[list[T]]) -> "Callable[[], None]":
+    """A reset that takes what `held` holds into `taken`, then empties it."""
+
+    def take() -> None:
+        taken.append(list(held))
+        held.clear()
+
+    return take
+
+
+@pytest.mark.parametrize("process", sorted(_PROCESSES))
+def test_a_warn_hook_taking_zipimports_two_arguments_runs_as_in_the_run(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, process: str
+) -> None:
+    """The program replaced `_warnings.warn` with a hook that takes only the message and the
+    category zipimport's `load_module` passes it. `rr_shape`, from lib.zip as an earlier stage's
+    restore leaves it, loads another module of its archive through its loader's `load_module`:
+    the run calls the hook from `load_module`'s frame and loads the module. A prediction, in a
+    child or in Pivot's own process (`process`), calls it alike, from a frame of zipimport's
+    `load_module`, and loads the module."""
+    callers = list[tuple[str, object]]()
+    taken = list[list[tuple[str, object]]]()
+    monkeypatch.setattr(sys.modules["_warnings"], "warn", _helper_two_argument_hook(callers))
+
+    answers = _helper_pre_run_answers(
+        tmp_path,
+        monkeypatch,
+        _SHAPE,
+        None,
+        "rr_shape",
+        ("LOADED",),
+        predicted=_PROCESSES[process],
+        reset=_helper_taking(callers, taken),
+    )
+
+    assert answers["restored"] == answers["ran"] == (("loaded",), [])
+    assert taken[1] == callers == [("load_module", "zipimport")]
+
+
+def _helper_refusing_archive_open(
+    own: "Callable[[str], object]", calls: list[str]
+) -> "Callable[[str], object]":
+    """A program's `_io.open_code` hook which records each open of lib.zip and refuses every
+    one after the first, its directory read, handing any other file on."""
+
+    def open_code(path: str) -> object:
+        if path.endswith("/lib.zip"):
+            calls.append(path)
+            if len(calls) > 1:
+                raise RuntimeError("the program refuses lib.zip")
+        return own(path)
+
+    return open_code
+
+
+@pytest.mark.parametrize("process", sorted(_PROCESSES))
+def test_a_programs_open_code_hook_refuses_a_restored_archive_as_in_the_run(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, process: str
+) -> None:
+    """A program replaces the C `_io` module's `open_code`, not zipimport's `_io` module, with a
+    hook that lets lib.zip's directory be read and refuses every later open of it, the reads of
+    its members. In a child and in Pivot's own process, the prediction calls the hook as the run
+    does, so its import is refused as the run's is, not read from the restored bytes."""
+    calls = list[str]()
+    taken = list[list[str]]()
+    io_module = sys.modules["_io"]
+    monkeypatch.setattr(
+        io_module, "open_code", _helper_refusing_archive_open(io_module.open_code, calls)
+    )
+
+    answers = _helper_pre_run_answers(
+        tmp_path,
+        monkeypatch,
+        {"rr_open.py": b"VALUE = 'restored'\n"},
+        {"rr_open.py": b"VALUE = 'stood'\n"},
+        "rr_open",
+        ("VALUE",),
+        predicted=_PROCESSES[process],
+        reset=_helper_taking(calls, taken),
+    )
+
+    refused = (("RuntimeError", "the program refuses lib.zip"), [])
+    assert answers["restored"] == answers["ran"] == answers["before"] == refused
+    assert [len(called) for called in taken[1:]] + [len(calls)] == [2, 2, 2]

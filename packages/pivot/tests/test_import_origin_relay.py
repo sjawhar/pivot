@@ -314,14 +314,15 @@ while not os.path.exists(READING):
     time.sleep(0.02)
 """
 
-# Appended to the startup file: what the case does to standard error, then an import of `vr_slow`,
-# from the startup directory, catching `OSError`, so that site writes nothing there of the failed
-# read.
+# What the case does to standard error, then an import of `vr_slow`, from the startup directory,
+# catching `OSError`, so that site writes nothing there of the failed read: appended to the
+# confirming interpreter's startup file, and a probe child's whole `sitecustomize`
+# (`execution/test_admission.py`).
 _SLOW_AFTER = "\nimport os\n\n{}\ntry:\n    import vr_slow\nexcept OSError:\n    pass\n"
 
-# Appended to the startup file: a daemon thread, which the end of the program does not wait for,
-# imports `vr_late`, from the startup directory; startup goes on once that import ended or Pivot
-# started reading that module's file (`reading`).
+# A daemon thread, which the end of the program does not wait for, imports `vr_late`, from the
+# startup directory; startup goes on once that import ended or Pivot started reading that
+# module's file (`reading`). Appended to the startup file, or a probe child's whole one.
 _DAEMON_ASK = """
 import os
 import threading
@@ -417,14 +418,14 @@ def test_a_confirming_interpreter_whose_own_read_outlasts_its_bound_gives_no_ans
     standard error to `/dev/null`, closed it or wrote part of a line there, or a module a thread
     of startup imports, whose ask goes on past startup: a thread that catches `OSError`, or a
     daemon thread, which the end of the program does not wait for. Pivot gives that interpreter
-    20 s, its report due 10 s before. Where Pivot's read of the object outlasts that time, the
-    code that imported it goes on without the file, but the interpreter's report, which waits for
-    an own ask still out, names the read: the confirmation gives no answer, naming that read once,
-    by the time the report was due. Where the asked module is the restored one, that answer
-    would be a startup's without the file; where it is the `sitecustomize` a thread's import
-    leaves out, its own answer is the same either way, and the row shows only that no answer of
-    such an interpreter is taken. A read that ends within it gives the run's answer: the asked
-    module is the file startup imports it from."""
+    12 s (20 s where the read ends in time), its report due 10 s before. Where Pivot's read of
+    the object outlasts that time, the code that imported it goes on without the file, but the
+    interpreter's report, which waits for an own ask still out, names the read: the confirmation
+    gives no answer, naming that read once, by the time the report was due. Where the asked
+    module is the restored one, that answer would be a startup's without the file; where it is
+    the `sitecustomize` a thread's import leaves out, its own answer is the same either way, and
+    the row shows only that no answer of such an interpreter is taken. A read that ends within it
+    gives the run's answer: the asked module is the file startup imports it from."""
     appended, files, restored_name, (name, file) = _SLOW_STARTUP_CASES[case]
     root = tmp_path.resolve()
     reading = root / "reading"
@@ -443,7 +444,9 @@ def test_a_confirming_interpreter_whose_own_read_outlasts_its_bound_gives_no_ans
         released.wait(wait_s)
 
     predicted = origins._helper_restored(root, {restored: read_slowly})
-    monkeypatch.setattr(view_finder, "CHILD_TIMEOUT_S", 20)
+    # A read that outlasts the bound need hold the interpreter only until its report is due,
+    # `import_origin._REPORT_MARGIN_S` before Pivot would end it.
+    monkeypatch.setattr(view_finder, "CHILD_TIMEOUT_S", 12 if slow else 20)
     # The run reads no object from Pivot: its startup thread asks the disk at once.
     reading.touch()
 
@@ -462,7 +465,86 @@ def test_a_confirming_interpreter_whose_own_read_outlasts_its_bound_gives_no_ans
     assert (prediction, failure) == (
         ({}, restored_records.SLOW_READ.format(restored)) if slow else (run, None)
     )
-    assert elapsed < 20, elapsed
+    assert elapsed < view_finder.CHILD_TIMEOUT_S, elapsed
+
+
+# `vr_pk`'s `__init__`: a program's `SIGALRM` handler raises out of its import of `vr_pk._slow`,
+# which the `__init__` goes on without; `_slow`, once imported, puts `vr_pk/other` first on the
+# package's search path, so `vr_pk.m` is then `vr_pk/other/m.py`.
+_CUT_IN_A_PACKAGE = """\
+import signal
+
+
+class _Cut(Exception):
+    pass
+
+
+def _cut(_signum, _frame):
+    raise _Cut
+
+
+signal.signal(signal.SIGALRM, _cut)
+signal.setitimer(signal.ITIMER_REAL, 1.0)
+try:
+    from vr_pk import _slow
+except _Cut:
+    pass
+finally:
+    signal.setitimer(signal.ITIMER_REAL, 0)
+"""
+
+# The startup file's addition that keeps a thread running in every interpreter it starts, so
+# the confirming interpreter imports each package in a new interpreter, not a forked copy.
+_A_THREAD_RUNS = """
+import threading
+import time
+
+threading.Thread(target=time.sleep, args=(60,), daemon=True).start()
+"""
+
+
+@pytest.mark.parametrize("path", ["copy", "new-interpreter"])
+def test_a_package_process_whose_own_read_a_signal_cuts_short_gives_no_answer(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """A prediction's earlier writes restore `vr_pk/_slow.py` from an object only the run's
+    download publishes, whose read Pivot is slow to give. The confirming interpreter imports
+    `vr_pk` in a process of its own, a forked copy or a new interpreter, where a program's
+    `SIGALRM` handler raises out of that import's ask, which the package's `__init__` catches,
+    going on without the file: that process names the read in its report, and the confirmation
+    gives no answer, naming that read, where it would give `vr_pk.m` the answer of an import
+    without that file, `vr_pk/m.py`. The run, which reads the disk, answers
+    `vr_pk/other/m.py`."""
+    root = tmp_path.resolve()
+    origins._helper_tree(
+        root,
+        {
+            "library/vr_pk/__init__.py": _CUT_IN_A_PACKAGE,
+            "library/vr_pk/_slow.py": "import os\n\nimport vr_pk\n\n"
+            + "vr_pk.__path__.insert(0, os.path.join(os.path.dirname(__file__), 'other'))\n",
+            "library/vr_pk/m.py": "VALUE = 'm'\n",
+            "library/vr_pk/other/m.py": "VALUE = 'other'\n",
+        },
+        monkeypatch,
+    )
+    if path == "new-interpreter":
+        with (root / "startup" / "sitecustomize.py").open("a") as startup:
+            startup.write(_A_THREAD_RUNS)
+    slow = root / "library" / "vr_pk" / "_slow.py"
+    released = threading.Event()
+    predicted = origins._helper_restored(root, {slow: lambda: released.wait(30)})
+
+    run = origins._helper_confirmed(["vr_pk.m"])
+    try:
+        prediction, failure = loaded_source._confirm(["vr_pk.m"], predicted, None)
+    finally:
+        released.set()
+
+    assert run == {"vr_pk.m": ("file", str(root / "library" / "vr_pk" / "other" / "m.py"))}
+    assert (prediction, failure) == (
+        {},
+        f"Pivot's answer for the restored file {slow} did not reach the interpreter (_Cut)",
+    )
 
 
 # Appended to the startup file: in the first interpreter to start, the confirming one, a thread

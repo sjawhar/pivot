@@ -40,7 +40,7 @@ from pivot import types as pivot_types
 from pivot.storage import cache, lock, removal, restore_record, workspace
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
 
 def _helper_objects(
@@ -473,50 +473,279 @@ class _AlarmError(Exception):
     """What a program's signal handler raises."""
 
 
-@pytest.mark.parametrize("cut", ["before-its-size-line", "mid-answer"])
-def test_an_own_ask_a_programs_signal_cuts_off_leaves_no_answer_to_a_later_ask_and_is_named(
-    tmp_path: pathlib.Path, capfd: pytest.CaptureFixture[str], cut: str
-) -> None:
-    """A program's `SIGALRM` handler raises out of the read of the child's own answer, before
-    its size line or partway through its bytes: the rest of that answer, still to come, would be
-    the next ask's answer, so the child's later asks fail without asking, as a read of a file
-    that cannot be read does. The child names the read cut short, once, in its report and on a
-    line of its own on standard error, since the code it ran may answer without that file."""
-    first, second = b"VALUE = 'first'\n", b"VALUE = 'second'\n"
-    first_key, second_key = (xxhash.xxh64(data).hexdigest() for data in (first, second))
-    paths = [str(tmp_path / "first.py"), str(tmp_path / "second.py")]
-    records = {
-        path: restored_records.record(0o100444, restored_records.digest_payload(key))
-        for path, key in zip(paths, (first_key, second_key), strict=True)
-    }
-    (asks_read, asks_write), (answers_read, answers_write) = os.pipe(), os.pipe()
-    backend = restored_records.RecordsBackend(records, path_walk, (asks_write, answers_read))
-    framed = _helper_framed(first)
-    given = 0 if cut == "before-its-size-line" else len(framed) - 4
-    os.write(answers_write, framed[:given])
+@contextlib.contextmanager
+def _helper_alarm(after: float) -> "Iterator[None]":
+    """A program's `SIGALRM` handler, raising `_AlarmError` `after` seconds on."""
 
     def alarm(_signum: int, _frame: object) -> NoReturn:
         raise _AlarmError
 
     held = signal.signal(signal.SIGALRM, alarm)
     try:
-        signal.setitimer(signal.ITIMER_REAL, 0.2)
-        with pytest.raises(_AlarmError):
-            backend.read_bytes(paths[0])
-        os.write(answers_write, framed[given:] + _helper_framed(second))
-        with pytest.raises(OSError, match="could not read"):
-            backend.read_bytes(paths[1])
+        signal.setitimer(signal.ITIMER_REAL, after)
+        yield
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, held)
-        for fd in (asks_write, answers_read, answers_write):
-            os.close(fd)
-    with os.fdopen(asks_read, "rb") as asked:
-        written = asked.read()
 
-    named = restored_records.SLOW_READ.format(paths[0])
-    assert written == first_key.encode() + b"\n"
-    assert (backend.failed_read(), capfd.readouterr().err) == (named, f"\n{named}\n")
+
+# The bytes of two restored files a child asks the parent for.
+_FIRST, _SECOND = b"VALUE = 'first'\n", b"VALUE = 'second'\n"
+_FIRST_KEY, _SECOND_KEY = (xxhash.xxh64(data).hexdigest() for data in (_FIRST, _SECOND))
+
+
+class _TwoFiles(NamedTuple):
+    """A child's backend asking for the restored files `paths`, of `_FIRST` and `_SECOND`, on
+    pipes the test answers: the read end of its asks and the write end of its answers."""
+
+    backend: restored_records.RecordsBackend
+    paths: list[str]
+    asks: int
+    answers: int
+
+
+@contextlib.contextmanager
+def _helper_two_files(root: pathlib.Path) -> "Iterator[_TwoFiles]":
+    paths = [str(root / "first.py"), str(root / "second.py")]
+    records = {
+        path: restored_records.record(0o100444, restored_records.digest_payload(key))
+        for path, key in zip(paths, (_FIRST_KEY, _SECOND_KEY), strict=True)
+    }
+    (asks_read, asks_write), (answers_read, answers_write) = os.pipe(), os.pipe()
+    backend = restored_records.RecordsBackend(records, path_walk, (asks_write, answers_read))
+    try:
+        yield _TwoFiles(backend, paths, asks_read, answers_write)
+    finally:
+        for fd in (asks_read, asks_write, answers_read, answers_write):
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _helper_asked(asks: int) -> bytes:
+    """What the child has written on its asks so far."""
+    os.set_blocking(asks, False)
+    try:
+        return os.read(asks, 4096)
+    except BlockingIOError:
+        return b""
+
+
+def _helper_unanswered(path: str, what: str) -> str:
+    return f"Pivot's answer for the restored file {path} did not reach the interpreter ({what})"
+
+
+@pytest.mark.parametrize(
+    ("cut", "what"),
+    [
+        pytest.param(
+            "signal-before-its-size-line", "_AlarmError", id="signal-before-its-size-line"
+        ),
+        pytest.param("signal-mid-answer", "_AlarmError", id="signal-mid-answer"),
+        pytest.param(
+            "answers-end-mid-answer",
+            f"OSError: [Errno {errno.EIO}] the parent's answer ended early",
+            id="answers-end-mid-answer",
+        ),
+    ],
+)
+def test_an_own_ask_cut_off_leaves_no_answer_to_a_later_ask_and_is_named_by_what_cut_it(
+    tmp_path: pathlib.Path, capfd: pytest.CaptureFixture[str], cut: str, what: str
+) -> None:
+    """A program's `SIGALRM` handler raises out of the read of the child's own answer, before
+    its size line or partway through its bytes, or the parent's end of the answers closes
+    partway through them: the rest of that answer, still to come, would be the next ask's
+    answer, so the child's later asks fail without asking, as a read of a file that cannot be
+    read does. The child names the read cut short by what cut it, once, in its report and on a
+    line of its own on standard error, since the code it ran may answer without that file."""
+    with _helper_two_files(tmp_path) as two:
+        framed = _helper_framed(_FIRST)
+        given = 0 if cut == "signal-before-its-size-line" else len(framed) - 4
+        os.write(two.answers, framed[:given])
+        if cut == "answers-end-mid-answer":
+            os.close(two.answers)
+            with pytest.raises(OSError, match="could not read"):
+                two.backend.read_bytes(two.paths[0])
+        else:
+            with _helper_alarm(0.2), pytest.raises(_AlarmError):
+                two.backend.read_bytes(two.paths[0])
+            os.write(two.answers, framed[given:] + _helper_framed(_SECOND))
+        with pytest.raises(OSError, match="could not read"):
+            two.backend.read_bytes(two.paths[1])
+        written = _helper_asked(two.asks)
+        named = two.backend.failed_read()
+
+    expected = _helper_unanswered(two.paths[0], what)
+    assert written == _FIRST_KEY.encode() + b"\n"
+    assert (named, capfd.readouterr().err) == (expected, f"\n{expected}\n")
+
+
+def test_an_own_ask_a_programs_signal_cuts_off_while_it_waits_for_the_pipes_is_named(
+    tmp_path: pathlib.Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """Another thread's own ask holds the pipes, its answer still to come, when a program's
+    `SIGALRM` handler raises out of the main thread's ask, which waits for them: that read got no
+    answer either, so the child names it, once, in its report and on standard error; the other
+    ask then gets its own answer."""
+    with _helper_two_files(tmp_path) as two:
+        other, got = _helper_asking(two.backend, pathlib.Path(two.paths[0]))
+        other.start()
+        holding = os.read(two.asks, 4096)
+        with _helper_alarm(0.2), pytest.raises(_AlarmError):
+            two.backend.read_bytes(two.paths[1])
+        os.write(two.answers, _helper_framed(_FIRST))
+        other.join(5)
+        named = two.backend.failed_read()
+
+    expected = _helper_unanswered(two.paths[1], "_AlarmError")
+    assert (holding, got) == (_FIRST_KEY.encode() + b"\n", [_FIRST])
+    assert (named, capfd.readouterr().err) == (expected, f"\n{expected}\n")
+
+
+@pytest.mark.parametrize("after", [True, False], ids=["a-cut-after-it", "no-cut-after-it"])
+def test_a_forked_copy_asking_on_pipes_of_its_own_names_only_a_cut_on_those(
+    tmp_path: pathlib.Path, after: bool
+) -> None:
+    """A program's `SIGALRM` handler cuts off the child's own ask for `first.py`; then the child
+    asks on new pipes from now on, as a forked copy does once the process that forked it hands
+    it a relay's (`ask_through`, `origin_processes._AskPipes.in_copy`). The read the copy's
+    report names is its own: its cut ask for `second.py` on the new pipes, or none, never the
+    cut that came before the handoff, which the process that forked it names."""
+    with _helper_two_files(tmp_path) as two:
+        with _helper_alarm(0.2), pytest.raises(_AlarmError):
+            two.backend.read_bytes(two.paths[0])
+        (asks_read, asks_write), (answers_read, answers_write) = os.pipe(), os.pipe()
+        try:
+            two.backend.ask_through((asks_write, answers_read))
+            if after:
+                with _helper_alarm(0.2), pytest.raises(_AlarmError):
+                    two.backend.read_bytes(two.paths[1])
+            named = two.backend.failed_read()
+        finally:
+            for fd in (asks_read, asks_write, answers_read, answers_write):
+                os.close(fd)
+
+    assert named == (_helper_unanswered(two.paths[1], "_AlarmError") if after else None)
+
+
+def test_a_report_waits_for_each_own_ask_still_out_on_any_thread(tmp_path: pathlib.Path) -> None:
+    """The child's own asks are bounded 1 s on. An own ask holds the pipes while another
+    thread's waits for them; once the first let them go, the report waits for the second,
+    whose answer does not come by the bound, and names that read, not leaving it out."""
+    with _helper_two_files(tmp_path) as two:
+        parent = two.backend._parent
+        assert parent is not None
+        started = time.monotonic()
+        two.backend.bound_asks(started + 1)
+        queued, got = _helper_asking(two.backend, pathlib.Path(two.paths[1]))
+        with parent.lock:
+            queued.start()
+            ends = time.monotonic() + 5
+            while parent.out._out == 0 and time.monotonic() < ends:
+                time.sleep(0.005)
+        named = two.backend.failed_read()
+        waited = time.monotonic() - started
+        queued.join(5)
+
+    assert named == restored_records.SLOW_READ.format(two.paths[1])
+    assert [type(error) for error in got] == [OSError]
+    assert 0.9 < waited < 3, waited
+
+
+@contextlib.contextmanager
+def _helper_full_stderr() -> "Iterator[Callable[[], None]]":
+    """Standard error a pipe whose buffer is full, which nothing reads; the call given reads what
+    it holds."""
+    read, write = os.pipe()
+    os.set_blocking(write, False)
+    with contextlib.suppress(BlockingIOError):
+        while True:
+            os.write(write, b"x" * 65536)
+    os.set_blocking(write, True)
+    saved = os.dup(2)
+    os.dup2(write, 2)
+    os.close(write)
+
+    def drain() -> None:
+        os.set_blocking(read, False)
+        with contextlib.suppress(BlockingIOError):
+            while os.read(read, 65536):
+                pass
+
+    try:
+        yield drain
+    finally:
+        os.dup2(saved, 2)
+        os.close(saved)
+        os.close(read)
+
+
+def test_a_report_waits_for_no_line_on_a_standard_error_nothing_reads(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Standard error is a full pipe nothing reads, so the child's line naming a read that got
+    no answer by its bound blocks: the report, asked for while that ask is out, names the read
+    once the ask ended, without waiting for the line."""
+    reported = list[str | None]()
+    with _helper_two_files(tmp_path) as two, _helper_full_stderr() as drain:
+        two.backend.bound_asks(time.monotonic() + 0.5)
+        asking, _got = _helper_asking(two.backend, pathlib.Path(two.paths[0]))
+        asking.start()
+        os.read(two.asks, 4096)
+        reporting = threading.Thread(
+            target=lambda: reported.append(two.backend.failed_read()), daemon=True
+        )
+        reporting.start()
+        reporting.join(5)
+        before_the_line = list(reported)
+        drain()
+        asking.join(5)
+        reporting.join(5)
+
+    assert before_the_line == [restored_records.SLOW_READ.format(two.paths[0])]
+
+
+@contextlib.contextmanager
+def _helper_closed_stderr() -> "Iterator[None]":
+    saved = os.dup(2)
+    os.close(2)
+    try:
+        yield
+    finally:
+        os.dup2(saved, 2)
+        os.close(saved)
+
+
+def test_an_own_ask_past_its_bound_where_standard_error_is_closed_fails_as_its_read_does(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The program closed standard error, so the line naming the read refuses to be written:
+    the read still fails with its own error, and the report still names it."""
+    with _helper_two_files(tmp_path) as two:
+        two.backend.bound_asks(time.monotonic())
+        with _helper_closed_stderr(), pytest.raises(OSError) as raised:
+            two.backend.read_bytes(two.paths[0])
+        named = two.backend.failed_read()
+
+    assert (raised.value.errno, raised.value.filename) == (errno.EIO, two.paths[0])
+    assert named == restored_records.SLOW_READ.format(two.paths[0])
+
+
+def test_the_line_naming_a_read_with_no_answer_stands_apart_from_a_partial_line(
+    tmp_path: pathlib.Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """The program left a line on standard error unfinished: the child's line naming its read
+    past the bound still starts a line, so the parent's reading of a child that gave no report
+    finds it (`view_finder.named_failure`)."""
+    with _helper_two_files(tmp_path) as two:
+        two.backend.bound_asks(time.monotonic())
+        os.write(2, b"a line the program did not end")
+        with pytest.raises(OSError, match="could not read"):
+            two.backend.read_bytes(two.paths[0])
+
+    stderr = capfd.readouterr().err.encode()
+    assert view_finder.named_failure(None, stderr) == restored_records.SLOW_READ.format(
+        two.paths[0]
+    )
 
 
 @pytest.mark.parametrize(

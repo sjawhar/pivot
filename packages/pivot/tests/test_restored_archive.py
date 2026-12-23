@@ -580,13 +580,14 @@ def test_each_fact_a_held_archive_finders_lookup_records_answers_again_as_record
 
 
 @pytest.mark.parametrize("form", ["disk", "restored"])
-def test_invalidating_a_restored_archives_loader_leaves_zipimports_directories_as_they_are(
+def test_invalidating_a_restored_archives_loader_drops_zipimports_directory_as_the_run_does(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, form: str
 ) -> None:
     """`ra_inv`'s import invalidates its loader's caches. zipimport's own loader drops the
-    process-wide directory it read of the archive's path, read again from that file (`disk`).
-    The bytes a restore leaves are what the run's disk holds there, so a restored archive's
-    loader leaves that directory as it stands, here one of other bytes (`restored`)."""
+    process-wide directory it read of the archive's path (`disk`). A child's directory of an
+    archive the run's writes restore is the run's, read from the bytes the restore leaves even
+    where one of other bytes was held before the overlay (`restored`), and its loader drops it as
+    the run's does."""
     data = _helper_archive(
         {"ra_inv/__init__.py": (b"__spec__.loader.invalidate_caches()\n", zipfile.ZIP_STORED)}
     )
@@ -594,13 +595,12 @@ def test_invalidating_a_restored_archives_loader_leaves_zipimports_directories_a
         zipimport, "_zip_directory_cache", dict(vars(zipimport)["_zip_directory_cache"])
     )
     directories = cast("dict[str, object]", vars(zipimport)["_zip_directory_cache"])
-    stale = dict[str, object]()
     if form == "restored":
-        directories[str(tmp_path / "lib.zip")] = stale
+        directories[str(tmp_path / "lib.zip")] = {}
 
     _helper_import(tmp_path, data, "ra_inv", form, monkeypatch)
 
-    assert directories.get(str(tmp_path / "lib.zip")) is (None if form == "disk" else stale)
+    assert directories.get(str(tmp_path / "lib.zip")) is None
 
 
 def test_source_inspection_uses_zipimports_sibling_source_when_bytecode_runs(

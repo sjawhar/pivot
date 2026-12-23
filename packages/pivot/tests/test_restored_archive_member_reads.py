@@ -10,7 +10,9 @@ import inspect
 import io
 import operator
 import pathlib
+import pkgutil
 import sys
+import threading
 import types
 import warnings
 import zipimport
@@ -23,7 +25,7 @@ from pivot import path_walk, restored_archive, restored_load, restored_records, 
 from tests import test_restored_archive_replacements as replacement_rows
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
 _OWN_MEMBER_READ = cast("Callable[[str, object], bytes]", vars(zipimport)["_get_data"])
 _OWN_READ_DIRECTORY = cast("Callable[[str], object]", vars(zipimport)["_read_directory"])
@@ -35,8 +37,6 @@ _OWN_GET_FILENAME = cast(
 _OWN_RESOURCE_READER = cast(
     "Callable[[object, str], object]", vars(zipimport.zipimporter)["get_resource_reader"]
 )
-_OWN_UNPACK_UINT32 = cast("Callable[[bytes], int]", vars(zipimport)["_unpack_uint32"])
-_OWN_COMPILE_SOURCE = cast("Callable[[str, bytes], object]", vars(zipimport)["_compile_source"])
 
 
 def _helper_stored_member(archive: str, entry: Any) -> bytes:
@@ -153,7 +153,7 @@ def _helper_loader_entry(data: bytes, archive: str, member: str) -> object:
     read = restored_archive.reads_of(data)
     members = restored_archive.table(read, len(data))
     assert members is not None
-    loader = restored_archive.Loader(read, len(data), members, archive, "")
+    loader = restored_archive.Loader(read, len(data), members, archive, "", restored=None)
     return cast("dict[str, object]", operator.methodcaller("_get_files")(loader))[member]
 
 
@@ -323,65 +323,6 @@ def test_the_served_member_reader_reads_a_relative_archive_against_each_reads_di
     assert read == {"restored": b"fresh", "other": b"other"}
 
 
-@pytest.mark.parametrize("process", ["child", "pivots-own-process"])
-def test_a_loader_whose_archive_the_program_rebinds_reads_the_other_archive_as_zipimport_does(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, process: str
-) -> None:
-    """A prediction's loader of lib.zip, which an earlier stage's restore leaves
-    (`restored_archive.Loader`), reads a member, then the program rebinds its `archive` to
-    other.zip, which stands on the disk with that member elsewhere in it, and reads the member
-    again. In a child, whose overlay serves zipimport's member reader, and in Pivot's own process,
-    it reads other.zip's member with other.zip's own table, as a zipimporter whose archive is
-    rebound the same way does, never at the restored table's offsets in other.zip."""
-    fresh = replacement_rows._helper_stored({"rr/data.txt": b"restored"})
-    held = tmp_path / "held.zip"
-    held.write_bytes(fresh)
-    other = tmp_path / "other.zip"
-    other.write_bytes(
-        replacement_rows._helper_stored(
-            {"pad.txt": b"stored first", "rr/data.txt": b"other, longer"}
-        )
-    )
-    archive = str(tmp_path / "lib.zip")
-    read = restored_archive.reads_of(fresh)
-    members = restored_archive.table(read, len(fresh))
-    assert members is not None
-    loader = restored_archive.Loader(read, len(fresh), members, archive, "")
-    record = restored_records.record(
-        0o100444, restored_records.file_payload(xxhash.xxh64(fresh).hexdigest(), str(held))
-    )
-    overlay = _helper_records_overlay({archive: record}) if process == "child" else None
-    monkeypatch.setattr(zipimport, "_get_data", _OWN_MEMBER_READ)
-
-    if overlay is not None:
-        overlay.install(importlib.machinery.PathFinder)
-    try:
-        first = loader.get_data(f"{archive}/rr/data.txt")
-        loader.archive = str(other)
-        predicted = _helper_member_answer(lambda: loader.get_data(f"{other}/rr/data.txt"))
-    finally:
-        if overlay is not None:
-            overlay.close()
-    run = zipimport.zipimporter(str(held))
-    run.get_data(f"{held}/rr/data.txt")
-    run.archive = str(other)
-
-    assert first == b"restored"
-    assert predicted == run.get_data(f"{other}/rr/data.txt") == b"other, longer"
-
-
-# A package that reads its data.txt, stored before its code, through its loader's `get_data` and
-# through its resource reader
-_READ_TWICE_INIT = b"""\
-import importlib.resources
-
-DATA = __loader__.get_data(__file__.rpartition("/")[0] + "/data.txt")
-RESOURCE = importlib.resources.files(__name__).joinpath("data.txt").read_bytes()
-"""
-
-# `rr_one` as an earlier stage's restore leaves it, with a data.txt longer than one that stood
-_RESTORED = {"rr_one/data.txt": b"fresh, and longer", "rr_one/__init__.py": _READ_TWICE_INIT}
-
 # Each way code of the program's on the data path reads an archive, handing each read on to
 # zipimport's own or reading the file itself, by the zipimport name the program sets (a name of
 # zipimport or `zipimporter.<method>`, the reader's name up to any `-`) and its value
@@ -424,117 +365,6 @@ def _helper_stood(
 _NOT_FOUND = ("ModuleNotFoundError", "No module named 'rr_one'")
 
 
-def _helper_child_answer(
-    root: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    members: dict[str, bytes],
-    name: str,
-    reads: tuple[str, ...],
-    *,
-    standing: dict[str, bytes] | None,
-    outside: dict[str, bytes] | None,
-) -> tuple[object, list[str]]:
-    """`name` imported while a child's overlay is installed, as `_helper_answer` gives a
-    prediction's import."""
-    return replacement_rows._helper_answer(
-        root, "restored", monkeypatch, members, name, reads, standing=standing, outside=outside
-    )
-
-
-def _helper_own_process_answer(
-    root: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    members: dict[str, bytes],
-    name: str,
-    reads: tuple[str, ...],
-    *,
-    standing: dict[str, bytes] | None,
-    outside: dict[str, bytes] | None,
-) -> tuple[object, list[str]]:
-    """`name` looked up in Pivot's own process as the parent's lookup asks for it, then run
-    there, with no overlay installed: an overlay over the run's earlier writes, which restore
-    `root`/lib.zip holding `members`, asked for `name` in lib.zip with the finders this process
-    holds (`view_finder`), where lib.zip holding `standing` stands on the disk, or none, with the
-    files `outside` beside it on the search path after it. As `_helper_answer` gives an answer:
-    an error the lookup or the module raises is the answer, a lookup that finds nothing the
-    import system's error."""
-    root.mkdir()
-    archive = root / "lib.zip"
-    if standing is not None:
-        archive.write_bytes(replacement_rows._helper_stored(standing))
-    for file, body in (outside or {}).items():
-        (root / file).write_bytes(body)
-    if outside:
-        monkeypatch.syspath_prepend(str(root))
-    data = replacement_rows._helper_stored(members)
-    held = root / "objects" / xxhash.xxh64(data).hexdigest()
-    held.parent.mkdir()
-    held.write_bytes(data)
-    record = restored_records.record(0o100444, restored_records.file_payload(held.name, str(held)))
-    overlay = restored_load.Overlay(
-        restored_records.RecordsBackend({str(archive): record}, path_walk),
-        path_walk,
-        restored_archive,
-        importer=view_finder._held_finder,
-    )
-    try:
-        found = overlay.path_spec(name, [str(archive)])
-        if found is None or found.loader is None:
-            raise ModuleNotFoundError(f"No module named {name!r}", name=name)
-        module = importlib.util.module_from_spec(found)
-        sys.modules[name] = module
-        found.loader.exec_module(module)
-        answer: object = tuple(vars(module)[key] for key in reads)
-    except Exception as error:  # noqa: BLE001 - the error is the answer compared
-        answer = (type(error).__name__, str(error))
-    finally:
-        for key in [key for key in sys.modules if key.startswith("rr_")]:
-            del sys.modules[key]
-    return replacement_rows._helper_rooted(answer, root), []
-
-
-# Where a prediction runs: in a child, whose overlay serves zipimport's member reader, or in
-# Pivot's own process, which serves none
-_PROCESSES = {"child": _helper_child_answer, "pivots-own-process": _helper_own_process_answer}
-
-
-def _helper_pre_run_answers(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    members: dict[str, bytes],
-    standing: dict[str, bytes] | None,
-    name: str,
-    reads: tuple[str, ...],
-    *,
-    predicted: "Callable[..., tuple[object, list[str]]]" = _helper_child_answer,
-    outside: dict[str, bytes] | None = None,
-    reset: "Callable[[], None]" = lambda: None,
-) -> dict[str, tuple[object, list[str]]]:
-    """`name` imported from lib.zip, with the files `outside` beside it: by a prediction from the
-    archive the run's writes restore holding `members`, over lib.zip holding `standing` where it
-    stood, as `predicted` gives it (`restored`); by the run (`ran`); and by a start before the
-    run where anything stood (`before`). `reset` runs before each import."""
-    reset()
-    answers = {
-        "restored": predicted(
-            tmp_path / "restored",
-            monkeypatch,
-            members,
-            name,
-            reads,
-            standing=standing,
-            outside=outside,
-        )
-    }
-    for form, held in (("ran", members), ("before", standing)):
-        if held is not None:
-            reset()
-            answers[form] = replacement_rows._helper_answer(
-                tmp_path / form, "disk", monkeypatch, held, name, reads, outside=outside
-            )
-    return answers
-
-
 def _helper_assert_pre_run(
     answers: dict[str, tuple[object, list[str]]], stood: str, absent: object
 ) -> None:
@@ -548,7 +378,7 @@ def _helper_assert_pre_run(
 
 @pytest.mark.parametrize("stood", _STOOD)
 @pytest.mark.parametrize("reader", sorted(_READERS))
-@pytest.mark.parametrize("process", sorted(_PROCESSES))
+@pytest.mark.parametrize("process", sorted(replacement_rows._PROCESSES))
 def test_code_the_program_put_on_the_data_path_reads_a_restored_archive_as_a_start_before_the_run(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, process: str, reader: str, stood: str
 ) -> None:
@@ -562,67 +392,19 @@ def test_code_the_program_put_on_the_data_path_reads_a_restored_archive_as_a_sta
     bytes and never an error zipimport does not raise: where no lib.zip stood, no module. Where
     the restore leaves the bytes that stood, the run's answer."""
     replacement_rows._helper_replace(monkeypatch, reader.partition("-")[0], _READERS[reader])
-    standing = _helper_stood(_RESTORED, "rr_one/data.txt", b"stale", stood)
+    standing = _helper_stood(replacement_rows._RESTORED, "rr_one/data.txt", b"stale", stood)
 
-    answers = _helper_pre_run_answers(
+    answers = replacement_rows._helper_pre_run_answers(
         tmp_path,
         monkeypatch,
-        _RESTORED,
+        replacement_rows._RESTORED,
         standing,
         "rr_one",
         ("DATA", "RESOURCE"),
-        predicted=_PROCESSES[process],
+        predicted=replacement_rows._PROCESSES[process],
     )
 
     _helper_assert_pre_run(answers, stood, _NOT_FOUND)
-
-
-def _helper_uint32_handing_on(data: bytes) -> int:
-    """A program's own `zipimport._unpack_uint32`, which hands each number it decodes on to
-    zipimport's."""
-    return _OWN_UNPACK_UINT32(data)
-
-
-def _helper_compile_source_handing_on(pathname: str, source: bytes) -> object:
-    """A program's own `zipimport._compile_source`, which hands each member's source on to
-    zipimport's."""
-    return _OWN_COMPILE_SOURCE(pathname, source)
-
-
-# zipimport code off the data path that decodes what it is handed, by name, and the program's
-# replacement of it
-_DECODERS = {
-    "_compile_source": _helper_compile_source_handing_on,
-    "_unpack_uint32": _helper_uint32_handing_on,
-}
-
-
-@pytest.mark.parametrize("decoder", sorted(_DECODERS))
-@pytest.mark.parametrize("process", sorted(_PROCESSES))
-def test_a_decoder_the_program_replaced_off_the_data_path_reads_a_restored_archive_as_the_run(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, process: str, decoder: str
-) -> None:
-    """The program replaced zipimport code that only decodes what it is handed (`decoder`): a
-    table's numbers, or a member's source as it is compiled. zipimport's own code for it opens no
-    file, and its replacement hands Pivot no table and no bytes, so it is off the data path.
-    `rr_one` reads its data.txt through its loader's `get_data` and its resource reader, from
-    lib.zip as an earlier stage's restore leaves it with a longer data.txt, stored before the
-    package's code, than the one that stood. A prediction, in a child or in Pivot's own process
-    (`process`), gives the run's answer, the restored archive's table and bytes, not what stood."""
-    replacement_rows._helper_replace(monkeypatch, decoder, _DECODERS[decoder])
-
-    answers = _helper_pre_run_answers(
-        tmp_path,
-        monkeypatch,
-        _RESTORED,
-        _helper_stood(_RESTORED, "rr_one/data.txt", b"stale", "changed-bytes"),
-        "rr_one",
-        ("DATA", "RESOURCE"),
-        predicted=_PROCESSES[process],
-    )
-
-    assert answers["restored"] == answers["ran"]
-    assert answers["before"] != answers["ran"]
 
 
 def _helper_swapped_get_data(archive: str) -> types.CodeType:
@@ -636,7 +418,7 @@ def _helper_swapped_get_data(archive: str) -> types.CodeType:
     return next(code for code in made if isinstance(code, types.CodeType))
 
 
-@pytest.mark.parametrize("process", sorted(_PROCESSES))
+@pytest.mark.parametrize("process", sorted(replacement_rows._PROCESSES))
 def test_a_loader_method_whose_code_the_program_swapped_reads_another_archive_from_the_disk(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, process: str
 ) -> None:
@@ -653,52 +435,17 @@ def test_a_loader_method_whose_code_the_program_swapped_reads_another_archive_fr
     swapped = _helper_swapped_get_data(str(sig))
     monkeypatch.setattr(vars(zipimport.zipimporter)["get_data"], "__code__", swapped)
 
-    answers = _helper_pre_run_answers(
-        tmp_path, monkeypatch, _RESTORED, None, "rr_one", ("DATA",), predicted=_PROCESSES[process]
+    answers = replacement_rows._helper_pre_run_answers(
+        tmp_path,
+        monkeypatch,
+        replacement_rows._RESTORED,
+        None,
+        "rr_one",
+        ("DATA",),
+        predicted=replacement_rows._PROCESSES[process],
     )
 
     assert answers["restored"] == answers["ran"] == ((b"sig",), [])
-
-
-def _helper_refusing_zipimports_load_module(held: "Callable[..., None]") -> "Callable[..., None]":
-    """A program's own `_warnings.warn`, which raises on the warning zipimport's `load_module`
-    issues and hands every other warning on to `held`, Python's own."""
-
-    def warn(
-        message: object, category: object = None, stacklevel: int = 1, source: object = None
-    ) -> None:
-        if str(message).startswith("zipimport.zipimporter.load_module()"):
-            raise RuntimeError("the program refuses load_module")
-        held(message, category, stacklevel + 1, source)
-
-    return warn
-
-
-@pytest.mark.parametrize("process", sorted(_PROCESSES))
-def test_a_warn_hook_the_program_set_runs_in_a_predictions_load_module_as_in_the_run(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, process: str
-) -> None:
-    """The program replaced `_warnings.warn` with a hook that raises on the warning zipimport's
-    `load_module` issues. `rr_shape`, from lib.zip as an earlier stage's restore leaves it, loads
-    another module of its archive through its loader's `load_module`: in the run the hook raises
-    and the import fails. A prediction, in a child or in Pivot's own process (`process`), runs
-    the hook where zipimport's code calls `_warnings.warn`, and its import fails alike."""
-    warnings_module = sys.modules["_warnings"]
-    hook = _helper_refusing_zipimports_load_module(warnings_module.warn)
-    monkeypatch.setattr(warnings_module, "warn", hook)
-
-    answers = _helper_pre_run_answers(
-        tmp_path,
-        monkeypatch,
-        replacement_rows._SHAPE,
-        None,
-        "rr_shape",
-        ("LOADED",),
-        predicted=_PROCESSES[process],
-    )
-
-    refused = (("RuntimeError", "the program refuses load_module"), [])
-    assert answers["restored"] == answers["ran"] == refused
 
 
 # A module of the program's, outside the archive, that replaces zipimport's member reader with
@@ -756,11 +503,11 @@ def test_a_member_reader_a_program_sets_while_a_prediction_runs_reads_as_a_start
     prediction gives, with no note, what a start before the run gives, its table and bytes
     alike, never one side's table with the other side's bytes: where no lib.zip stood, no
     module. Where the restore leaves the bytes that stood, the run's answer."""
-    answers = _helper_pre_run_answers(
+    answers = replacement_rows._helper_pre_run_answers(
         tmp_path,
         monkeypatch,
-        _RESTORED,
-        _helper_stood(_RESTORED, "rr_one/data.txt", b"stale", stood),
+        replacement_rows._RESTORED,
+        _helper_stood(replacement_rows._RESTORED, "rr_one/data.txt", b"stale", stood),
         "rr_setter",
         ("DATA",),
         outside={"rr_setter.py": setter},
@@ -797,9 +544,9 @@ def test_zipimports_member_reader_held_as_a_prediction_runs_reads_as_its_process
     restored = {"rr_one/data.txt": b"fresh, and longer", "rr_one/__init__.py": _HELD_READER_INIT}
     standing = _helper_stood(restored, "rr_one/data.txt", b"stale", stood)
     found = dict[str, dict[str, tuple[object, list[str]]]]()
-    for process, predicted in _PROCESSES.items():
+    for process, predicted in replacement_rows._PROCESSES.items():
         (tmp_path / process).mkdir()
-        found[process] = _helper_pre_run_answers(
+        found[process] = replacement_rows._helper_pre_run_answers(
             tmp_path / process,
             monkeypatch,
             restored,
@@ -894,7 +641,7 @@ def test_a_reader_a_package_replaces_as_it_runs_reads_a_restored_archive_as_a_st
         monkeypatch.setattr(zipimport, "_io", held_io)
         monkeypatch.setattr(zipimport, "_get_data", _OWN_MEMBER_READ)
 
-    answers = _helper_pre_run_answers(
+    answers = replacement_rows._helper_pre_run_answers(
         tmp_path,
         monkeypatch,
         members,
@@ -908,12 +655,47 @@ def test_a_reader_a_package_replaces_as_it_runs_reads_a_restored_archive_as_a_st
 
 
 # `rr_held` as an earlier stage's restore leaves it, with a data.txt longer than the one that
-# stood, and a module its loader loads
+# stood, a module its loader loads and a module that did not stand
 _HELD_MEMBERS = {
     "rr_held/data.txt": b"fresh, and longer",
     "rr_held/__init__.py": b"",
     "rr_held_child.py": b"VALUE = 'the archive'\n",
+    "rr_held_added.py": b"",
 }
+
+# lib.zip as it stood before that restore
+_HELD_STANDING = {
+    "rr_held/data.txt": b"stale",
+    "rr_held/__init__.py": b"",
+    "rr_held_child.py": b"VALUE = 'the archive'\n",
+}
+
+# other.zip as it stands beside lib.zip: its data.txt lies elsewhere than lib.zip's, and it holds
+# a member lib.zip lacks and none of lib.zip's modules
+_OTHER = {
+    "pad.txt": b"stored first",
+    "rr_held/__init__.py": b"",
+    "rr_held/data.txt": b"other, longer",
+    "rr_held/other.txt": b"only in other.zip",
+}
+
+# other.zip as an earlier stage's restore leaves it, each member longer than the one that stood
+_OTHER_RESTORED = {
+    "pad.txt": b"stored first, and padded",
+    "rr_held/__init__.py": b"",
+    "rr_held/data.txt": b"other restored, longer",
+    "rr_held/other.txt": b"only in the restored other.zip",
+}
+
+
+def _helper_record(root: pathlib.Path, members: dict[str, bytes]) -> str:
+    """The record of a restore that leaves an archive holding `members`, its object kept in
+    `root`."""
+    data = replacement_rows._helper_stored(members)
+    held = root / "objects" / xxhash.xxh64(data).hexdigest()
+    held.parent.mkdir(exist_ok=True)
+    held.write_bytes(data)
+    return restored_records.record(0o100444, restored_records.file_payload(held.name, str(held)))
 
 
 def _helper_held_loader_answer(
@@ -921,33 +703,34 @@ def _helper_held_loader_answer(
     form: str,
     monkeypatch: pytest.MonkeyPatch,
     program: "Callable[[Any, pytest.MonkeyPatch], object]",
+    *,
+    other: dict[str, bytes] | None = None,
 ) -> object:
     """What `program` gives with the loader that the lookup of `rr_held` in `root`/lib.zip makes
     before the program changes anything. In a prediction (`form` `child`, whose overlay serves
-    zipimport's member reader, or `pivots-own-process`, which serves none), that loader is a
-    `restored_archive.Loader` of the restored `_HELD_MEMBERS`, over lib.zip holding the stale
-    data.txt on the disk. In the run (`ran`) and a start before it (`before`), it is zipimport's
-    own loader of lib.zip holding the restored or stale members. An error the program raises is
-    the answer, with `<root>` for `root`."""
+    zipimport's readers, or `pivots-own-process`, which serves none), that loader is a
+    `restored_archive.Loader` of the restored `_HELD_MEMBERS`, over lib.zip holding
+    `_HELD_STANDING` on the disk. In the run (`ran`) and a start before it (`before`), it is
+    zipimport's own loader of lib.zip holding the restored or standing members. other.zip stands
+    beside lib.zip holding `_OTHER`, or, where the run's writes restore it holding `other`, holds
+    those in the run and in a prediction's restore. An error the program raises is the answer,
+    with `<root>` for `root`."""
     root.mkdir()
-    standing = {**_HELD_MEMBERS, "rr_held/data.txt": b"stale"}
     predicted = form in ("child", "pivots-own-process")
-    archive = root / "lib.zip"
+    archive, beside = root / "lib.zip", root / "other.zip"
     archive.write_bytes(
-        replacement_rows._helper_stored(
-            standing if predicted or form == "before" else _HELD_MEMBERS
-        )
+        replacement_rows._helper_stored(_HELD_MEMBERS if form == "ran" else _HELD_STANDING)
+    )
+    beside.write_bytes(
+        replacement_rows._helper_stored(other if form == "ran" and other is not None else _OTHER)
     )
     overlay = None
     if predicted:
-        data = replacement_rows._helper_stored(_HELD_MEMBERS)
-        held = root / "held.zip"
-        held.write_bytes(data)
-        record = restored_records.record(
-            0o100444, restored_records.file_payload(xxhash.xxh64(data).hexdigest(), str(held))
-        )
+        records = {str(archive): _helper_record(root, _HELD_MEMBERS)}
+        if other is not None:
+            records[str(beside)] = _helper_record(root, other)
         overlay = restored_load.Overlay(
-            restored_records.RecordsBackend({str(archive): record}, path_walk),
+            restored_records.RecordsBackend(records, path_walk),
             path_walk,
             restored_archive,
             importer=view_finder._held_finder if form == "pivots-own-process" else None,
@@ -996,7 +779,7 @@ def _helper_replaced_member_read(
         pytest.param(_EXECUTED_MEMBER_READ, id="run-in-zipimports-namespace"),
     ],
 )
-@pytest.mark.parametrize("process", sorted(_PROCESSES))
+@pytest.mark.parametrize("process", sorted(replacement_rows._PROCESSES))
 def test_a_member_reader_replaced_after_lookup_reads_a_held_loader_as_before_the_run(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, process: str, reader: object
 ) -> None:
@@ -1030,7 +813,7 @@ def _helper_replaced_table_read(loader: Any, patch: pytest.MonkeyPatch) -> bytes
     return loader.get_data(f"{loader.archive}/rr_held/data.txt")
 
 
-@pytest.mark.parametrize("process", sorted(_PROCESSES))
+@pytest.mark.parametrize("process", sorted(replacement_rows._PROCESSES))
 def test_a_table_reader_replaced_after_lookup_reads_a_held_loader_as_before_the_run(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, process: str
 ) -> None:
@@ -1098,7 +881,7 @@ def _helper_replaced_no_code(loader: Any, patch: pytest.MonkeyPatch) -> None:
         ),
     ],
 )
-@pytest.mark.parametrize("process", sorted(_PROCESSES))
+@pytest.mark.parametrize("process", sorted(replacement_rows._PROCESSES))
 def test_a_load_replaced_after_lookup_uses_the_programs_code_on_the_held_loader(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1117,35 +900,643 @@ def test_a_load_replaced_after_lookup_uses_the_programs_code_on_the_held_loader(
     assert predicted == ran == expected
 
 
-def _helper_rebound_held_loader(loader: Any, patch: pytest.MonkeyPatch) -> bytes:
-    """A program that reads data.txt through the held loader, rebinds its `archive` to
-    other.zip, which holds that member elsewhere, and reads the member again."""
+def _helper_rebound_read(
+    loader: Any, patch: pytest.MonkeyPatch, *, read_first: bool, member: str
+) -> object:
+    """A program that reads data.txt through the held loader where `read_first`, rebinds the
+    loader's `archive` to other.zip beside lib.zip, then reads `member` of it through the
+    loader: its bytes, or its error's type and errno."""
     del patch
-    assert loader.get_data(f"{loader.archive}/rr_held/data.txt") == b"fresh, and longer"
-    other = pathlib.Path(loader.archive).with_name("other.zip")
-    other.write_bytes(
-        replacement_rows._helper_stored(
-            {"pad.txt": b"stored first", "rr_held/data.txt": b"other, longer"}
-        )
+    if read_first:
+        loader.get_data(f"{loader.archive}/rr_held/data.txt")
+    loader.archive = str(pathlib.Path(loader.archive).with_name("other.zip"))
+    return _helper_member_answer(lambda: loader.get_data(f"{loader.archive}/{member}"))
+
+
+def _helper_rebound_resource(loader: Any, patch: pytest.MonkeyPatch) -> bytes:
+    """A program that rebinds the held loader's `archive` to other.zip beside lib.zip, then
+    reads data.txt through the loader's resource reader."""
+    del patch
+    loader.archive = str(pathlib.Path(loader.archive).with_name("other.zip"))
+    return loader.get_resource_reader("rr_held").files().joinpath("data.txt").read_bytes()
+
+
+# Each rebinding of a held loader's archive: the program, what other.zip holds once the run's
+# writes restore it (None where they leave it as it stands), and the run's answer
+_REBINDS = {
+    "after-a-read": (
+        functools.partial(_helper_rebound_read, read_first=True, member="rr_held/data.txt"),
+        None,
+        b"other, longer",
+    ),
+    "before-any-read": (
+        functools.partial(_helper_rebound_read, read_first=False, member="rr_held/data.txt"),
+        None,
+        b"other, longer",
+    ),
+    "to-a-member-only-other-holds": (
+        functools.partial(_helper_rebound_read, read_first=True, member="rr_held/other.txt"),
+        None,
+        b"only in other.zip",
+    ),
+    "to-a-member-only-lib-holds": (
+        functools.partial(_helper_rebound_read, read_first=True, member="rr_held_child.py"),
+        None,
+        ("OSError", 0),
+    ),
+    "then-a-resource-read": (_helper_rebound_resource, None, b"other, longer"),
+    "to-a-restored-other": (
+        functools.partial(_helper_rebound_read, read_first=True, member="rr_held/data.txt"),
+        _OTHER_RESTORED,
+        b"other restored, longer",
+    ),
+    "to-a-restored-other-then-a-resource-read": (
+        _helper_rebound_resource,
+        _OTHER_RESTORED,
+        b"other restored, longer",
+    ),
+    "to-a-restored-other-before-a-read": (
+        functools.partial(_helper_rebound_read, read_first=False, member="rr_held/data.txt"),
+        _OTHER_RESTORED,
+        b"other restored, longer",
+    ),
+}
+
+
+@pytest.mark.parametrize("process", sorted(replacement_rows._PROCESSES))
+@pytest.mark.parametrize("rebind", list(_REBINDS))
+def test_a_loader_held_from_lookup_reads_the_archive_the_program_rebinds_it_to_as_the_run(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, process: str, rebind: str
+) -> None:
+    """A prediction's loader held from its lookup, whose `archive` the program rebinds to
+    other.zip after or before its first read (`rebind`), reads other.zip's member with
+    other.zip's own table, as the run's zipimporter does: a member only other.zip holds gives its
+    bytes, one only lib.zip holds the `OSError` of a member the table lacks, and the resource
+    reader reads other.zip. Where the run's writes restore other.zip too, it reads the bytes and
+    table they leave there, in a child and in Pivot's own process."""
+    program, other, expected = _REBINDS[rebind]
+    predicted = _helper_held_loader_answer(
+        tmp_path / process, process, monkeypatch, program, other=other
     )
-    loader.archive = str(other)
-    return loader.get_data(f"{other}/rr_held/data.txt")
+    ran = _helper_held_loader_answer(tmp_path / "ran", "ran", monkeypatch, program, other=other)
+
+    assert predicted == ran == expected
 
 
-@pytest.mark.parametrize("process", sorted(_PROCESSES))
-def test_a_loader_held_from_lookup_pairs_a_rebound_archives_table_with_its_bytes(
+def _helper_respelled(loader: Any, patch: pytest.MonkeyPatch, *, read_first: bool) -> object:
+    """A program that optionally reads data.txt, then rebinds the archive to another spelling
+    of that same path and reads data.txt."""
+    del patch
+    if read_first:
+        loader.get_data(f"{loader.archive}/rr_held/data.txt")
+    parent = pathlib.Path(loader.archive).parent
+    loader.archive = f"{parent}/./lib.zip"
+    return _helper_data(loader)
+
+
+@pytest.mark.parametrize("process", sorted(replacement_rows._PROCESSES))
+@pytest.mark.parametrize("read_first", [False, True], ids=["before-a-read", "after-a-read"])
+def test_a_held_loader_follows_another_spelling_of_its_restored_archive(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process: str,
+    read_first: bool,
+) -> None:
+    program = functools.partial(_helper_respelled, read_first=read_first)
+    predicted = _helper_held_loader_answer(tmp_path / process, process, monkeypatch, program)
+    ran = _helper_held_loader_answer(tmp_path / "ran", "ran", monkeypatch, program)
+
+    assert predicted == ran == b"fresh, and longer"
+
+
+def _helper_spec_without_reading(importer: object, fullname: str, target: object = None) -> object:
+    """A program's finder which hands its loader out without asking it for a filename or code."""
+    del target
+    return importlib.machinery.ModuleSpec(fullname, cast("Any", importer), is_package=True)
+
+
+@pytest.mark.parametrize("process", sorted(replacement_rows._PROCESSES))
+def test_rebinding_a_loader_before_zipimport_first_reads_it_uses_the_new_archive(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, process: str
 ) -> None:
-    """A prediction's loader held from its lookup reads data.txt, then the program rebinds its
-    `archive` to other.zip, which stands on the disk with that member elsewhere in it. In a child,
-    whose served reader opens other.zip's bytes, and in Pivot's own process, whose loader's `_io`
-    opens other.zip on the disk, it reads that member with other.zip's own table, as the run's
-    zipimporter does."""
-    predicted = _helper_held_loader_answer(
-        tmp_path / process, process, monkeypatch, _helper_rebound_held_loader
-    )
-    ran = _helper_held_loader_answer(
-        tmp_path / "ran", "ran", monkeypatch, _helper_rebound_held_loader
-    )
+    """The program's finder gives its loader without reading through it. The program rebinds
+    that loader to other.zip before its first read, so no filename lookup has made the
+    namespace either: the prediction reads other.zip as the run does, not the restored lib.zip
+    bytes under other.zip's name."""
+    monkeypatch.setattr(zipimport.zipimporter, "find_spec", _helper_spec_without_reading)
+    program = functools.partial(_helper_rebound_read, read_first=False, member="rr_held/data.txt")
+    predicted = _helper_held_loader_answer(tmp_path / process, process, monkeypatch, program)
+    ran = _helper_held_loader_answer(tmp_path / "ran", "ran", monkeypatch, program)
 
     assert predicted == ran == b"other, longer"
+
+
+def _helper_other_read_at_the_entry(loader: Any, patch: pytest.MonkeyPatch) -> object:
+    """A program that calls zipimport's member reader with other.zip's path and the held
+    loader's entry of data.txt: what it reads, or its error's type and errno."""
+    del patch
+    other = str(pathlib.Path(loader.archive).with_name("other.zip"))
+    entry = loader._get_files()["rr_held/data.txt"]
+    read = cast("Callable[[str, object], bytes]", vars(zipimport)["_get_data"])
+    return _helper_member_answer(lambda: read(other, entry))
+
+
+@pytest.mark.parametrize("process", sorted(replacement_rows._PROCESSES))
+def test_zipimports_member_reader_reads_another_archive_at_the_offsets_of_the_entry_it_is_given(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, process: str
+) -> None:
+    """The program calls zipimport's member reader with other.zip's path and an entry of the
+    held loader's file table of lib.zip. In a child, whose reader is served, and in Pivot's own
+    process, it reads other.zip at that entry's offsets, as the run's reader does, not at
+    other.zip's own entry of the member."""
+    predicted = _helper_held_loader_answer(
+        tmp_path / process, process, monkeypatch, _helper_other_read_at_the_entry
+    )
+    ran = _helper_held_loader_answer(
+        tmp_path / "ran", "ran", monkeypatch, _helper_other_read_at_the_entry
+    )
+
+    assert predicted == ran
+    assert isinstance(ran, bytes) and ran.startswith(b"stored first")
+
+
+def _helper_code_swapped_after_a_read(loader: Any, patch: pytest.MonkeyPatch) -> bytes:
+    """A program that reads data.txt through the held loader, swaps the code of zipimport's own
+    `zipimporter.get_data` in place for code that reads sig.txt from sig.zip beside lib.zip, and
+    reads through the loader again."""
+    loader.get_data(f"{loader.archive}/rr_held/data.txt")
+    sig = pathlib.Path(loader.archive).with_name("sig.zip")
+    sig.write_bytes(
+        replacement_rows._helper_stored({"pad.txt": b"stored first", "sig.txt": b"sig"})
+    )
+    swapped = _helper_swapped_get_data(str(sig))
+    patch.setattr(vars(zipimport.zipimporter)["get_data"], "__code__", swapped)
+    return loader.get_data(f"{loader.archive}/rr_held/data.txt")
+
+
+@pytest.mark.parametrize("process", sorted(replacement_rows._PROCESSES))
+def test_a_held_loader_runs_the_code_the_program_swaps_in_after_its_first_read(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, process: str
+) -> None:
+    """A prediction's loader held from its lookup reads data.txt, then the program swaps the code
+    of zipimport's own `zipimporter.get_data` in place for code that reads sig.txt from sig.zip,
+    and reads again. In a child and in Pivot's own process, the second read runs the swapped
+    code, as the run's does, not the code the loader's first read ran."""
+    predicted = _helper_held_loader_answer(
+        tmp_path / process, process, monkeypatch, _helper_code_swapped_after_a_read
+    )
+    ran = _helper_held_loader_answer(
+        tmp_path / "ran", "ran", monkeypatch, _helper_code_swapped_after_a_read
+    )
+
+    assert predicted == ran == b"sig"
+
+
+def _helper_directory_cache() -> "dict[str, dict[str, tuple[object, ...]]]":
+    """zipimport's directory cache, by archive path."""
+    return cast("dict[str, dict[str, tuple[object, ...]]]", vars(zipimport)["_zip_directory_cache"])
+
+
+def _helper_data(loader: Any) -> object:
+    """data.txt as the held loader reads it: its bytes, or its error's type and errno."""
+    return _helper_member_answer(lambda: loader.get_data(f"{loader.archive}/rr_held/data.txt"))
+
+
+def _helper_listed(loader: Any) -> list[str]:
+    """The modules `pkgutil` lists through the held loader, which reads zipimport's cache."""
+    listed = cast(
+        "Callable[[object], Iterable[tuple[str, bool]]]", vars(pkgutil)["iter_importer_modules"]
+    )
+    return sorted(name for name, _ in listed(loader))
+
+
+def _helper_entry_shortened(loader: Any, patch: pytest.MonkeyPatch) -> object:
+    """A program that shortens the cached entry of data.txt to 5 bytes, then reads it."""
+    del patch
+    table = _helper_directory_cache()[loader.archive]
+    entry = table["rr_held/data.txt"]
+    table["rr_held/data.txt"] = (*entry[:2], 5, 5, *entry[4:])
+    return _helper_data(loader)
+
+
+def _helper_table_copied(loader: Any, patch: pytest.MonkeyPatch) -> object:
+    """A program that caches other.zip's directory for lib.zip, then reads data.txt."""
+    del patch
+    other = str(pathlib.Path(loader.archive).with_name("other.zip"))
+    read_directory = cast("Callable[[str], dict[str, tuple[object, ...]]]", _OWN_READ_DIRECTORY)
+    _helper_directory_cache()[loader.archive] = dict(read_directory(other))
+    return _helper_data(loader)
+
+
+def _helper_table_invented(loader: Any, patch: pytest.MonkeyPatch) -> object:
+    """A program that caches a directory of its own making for lib.zip, its data.txt entry the
+    first 40 bytes of the file, then reads data.txt."""
+    del patch
+    path = f"{loader.archive}/rr_held/data.txt"
+    _helper_directory_cache()[loader.archive] = {"rr_held/data.txt": (path, 0, 40, 40, 0, 0, 0, 0)}
+    return _helper_data(loader)
+
+
+def _helper_table_read_again(loader: Any, patch: pytest.MonkeyPatch) -> list[str]:
+    """A program that caches lib.zip's directory as zipimport's directory reader reads it, then
+    lists its modules."""
+    del patch
+    read_directory = cast(
+        "Callable[[str], dict[str, tuple[object, ...]]]", vars(zipimport)["_read_directory"]
+    )
+    _helper_directory_cache()[loader.archive] = read_directory(loader.archive)
+    return _helper_listed(loader)
+
+
+def _helper_table_listed(loader: Any, patch: pytest.MonkeyPatch) -> list[str]:
+    """A program that lists lib.zip's modules."""
+    del patch
+    return _helper_listed(loader)
+
+
+def _helper_table_invalidated(loader: Any, patch: pytest.MonkeyPatch) -> list[str]:
+    """A program that invalidates the held loader's caches, then lists lib.zip's modules."""
+    del patch
+    loader.invalidate_caches()
+    return _helper_listed(loader)
+
+
+def _helper_cache_cleared(loader: Any, patch: pytest.MonkeyPatch) -> object:
+    """A program that clears zipimport's directory cache, then reads data.txt."""
+    del patch
+    _helper_directory_cache().clear()
+    return _helper_data(loader)
+
+
+def _helper_table_deleted(loader: Any, patch: pytest.MonkeyPatch) -> object:
+    """A program that deletes lib.zip's cached directory, then reads data.txt."""
+    del patch
+    del _helper_directory_cache()[loader.archive]
+    return _helper_data(loader)
+
+
+@pytest.mark.parametrize(
+    "program",
+    [
+        pytest.param(_helper_entry_shortened, id="entry-shortened"),
+        pytest.param(_helper_table_copied, id="another-archives-directory"),
+        pytest.param(_helper_table_invented, id="directory-of-its-own"),
+        pytest.param(_helper_table_read_again, id="directory-read-again"),
+        pytest.param(_helper_table_listed, id="directory-listed"),
+        pytest.param(_helper_table_invalidated, id="loader-invalidated"),
+        pytest.param(_helper_cache_cleared, id="cache-cleared"),
+        pytest.param(_helper_table_deleted, id="directory-deleted"),
+    ],
+)
+def test_a_programs_edit_of_zipimports_directory_cache_is_followed_in_a_child(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    program: "Callable[[Any, pytest.MonkeyPatch], object]",
+) -> None:
+    """zipimport's loader reads the directory zipimport's cache holds for its archive. A program
+    holding a prediction's loader of lib.zip in a child changes that cache (`program`): it
+    shortens an entry, puts another archive's directory or one of its own making there, reads the
+    directory again, invalidates the loader, clears the cache or deletes the entry, then reads
+    data.txt or lists the archive's modules through the loader. The child's cache holds the
+    directory of the bytes the restore leaves, as the run's holds it, so each read gives the
+    run's answer."""
+    monkeypatch.setattr(
+        zipimport, "_zip_directory_cache", dict(vars(zipimport)["_zip_directory_cache"])
+    )
+    predicted = _helper_held_loader_answer(tmp_path / "child", "child", monkeypatch, program)
+    ran = _helper_held_loader_answer(tmp_path / "ran", "ran", monkeypatch, program)
+
+    assert predicted == ran
+
+
+def _helper_cache_editing_spec(
+    importer: Any,
+    fullname: str,
+    target: object = None,
+    *,
+    edit: str,
+    listed: list[list[str]],
+) -> object:
+    """A program's replacement of zipimport's `find_spec` that makes the edit `edit` of the
+    directory zipimport's cache holds for the archive, or lists the archive's modules through
+    `pkgutil` into `listed`, then asks zipimport's own `find_spec`."""
+    cache = _helper_directory_cache()
+    files = cache[importer.archive]
+    if edit == "delete-member":
+        files.pop("rr_lookup.py", None)
+    elif edit == "shorten-member":
+        entry = files["rr_lookup.py"]
+        files["rr_lookup.py"] = (*entry[:2], 8, 8, *entry[4:])
+    elif edit == "delete-directory":
+        del cache[importer.archive]
+    elif edit == "nested" and fullname == "rr_lookup":
+        files.pop("rr_lookup.py", None)
+        importer.find_spec("rr_extra")
+    elif edit == "pkgutil":
+        listed.append(sorted(item.name for item in pkgutil.iter_modules([importer.archive])))
+    elif edit == "raises":
+        cache.clear()
+        raise RuntimeError("the program refuses the lookup")
+    return replacement_rows._OWN_FIND_SPEC(importer, fullname, target)
+
+
+# lib.zip as an earlier stage's restore leaves it, a longer padding member before its module and
+# a module of its own added, and lib.zip as it stood before that restore.
+_LOOKUP_FRESH = {
+    "pad.txt": b"longer, restored padding",
+    "rr_lookup.py": b"VALUE = 'restored'\n",
+    "rr_extra.py": b"",
+}
+_LOOKUP_STANDING = {"pad.txt": b"pad", "rr_lookup.py": b"VALUE = 'stale'\n"}
+
+
+def _helper_parent_overlay(root: pathlib.Path, archive: pathlib.Path) -> restored_load.Overlay:
+    """A parent's overlay, with no hooks installed, over a restore that leaves `archive` holding
+    `_LOOKUP_FRESH`, its object kept in `root`."""
+    return restored_load.Overlay(
+        restored_records.RecordsBackend(
+            {str(archive): _helper_record(root, _LOOKUP_FRESH)}, path_walk
+        ),
+        path_walk,
+        restored_archive,
+        importer=view_finder._held_finder,
+    )
+
+
+def _helper_lookup_cache_answer(
+    root: pathlib.Path,
+    form: str,
+    monkeypatch: pytest.MonkeyPatch,
+    edit: str,
+) -> tuple[object, bool]:
+    """What zipimport's finder of `root`/lib.zip answers for `rr_lookup` while its `find_spec`
+    makes the edit `edit` (`_helper_cache_editing_spec`), in the run (`form` "ran", the restored
+    archive on the disk) or in a parent's prediction (the archive as it stood on the disk, its
+    restored bytes in the overlay's records); and whether zipimport's cache, its entry for the
+    archive, `pkgutil.get_importer` and `sys.path_importer_cache` are as they were after it,
+    the archive's own loader still loading the code that stood."""
+    root.mkdir()
+    archive = root / "lib.zip"
+    archive.write_bytes(
+        replacement_rows._helper_stored(_LOOKUP_FRESH if form == "ran" else _LOOKUP_STANDING)
+    )
+    native = zipimport.zipimporter(str(archive))
+    cache = _helper_directory_cache()
+    original = cache[str(archive)]
+    original_items = dict(original)
+    old_importer = pkgutil.get_importer
+    listed = list[list[str]]()
+    overlay = _helper_parent_overlay(root, archive)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            zipimport.zipimporter,
+            "find_spec",
+            functools.partialmethod(_helper_cache_editing_spec, edit=edit, listed=listed),
+        )
+        try:
+            found = (
+                native.find_spec("rr_lookup")
+                if form == "ran"
+                else overlay.path_spec("rr_lookup", [str(archive)])
+            )
+            answer: object = (None if found is None else found.origin, listed)
+        except Exception as error:  # noqa: BLE001 - the lookup error is compared with the run
+            answer = (type(error).__name__, str(error)), listed
+    unchanged = (
+        _helper_directory_cache() is cache
+        and cache.get(str(archive)) is original
+        and original == original_items
+        and pkgutil.get_importer is old_importer
+        and str(archive) not in sys.path_importer_cache
+    )
+    if form != "ran":
+        code = native.get_code("rr_lookup")
+        assert code is not None and "stale" in code.co_consts
+    return replacement_rows._helper_rooted(answer, root), unchanged
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        "unchanged",
+        "delete-member",
+        "shorten-member",
+        "delete-directory",
+        "nested",
+        "raises",
+        "pkgutil",
+    ],
+)
+def test_a_parent_lookup_follows_a_finders_cache_edit_only_inside_the_prediction(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, edit: str
+) -> None:
+    """A parent's lookup through lib.zip, whose restore adds `rr_extra` and lengthens the other
+    members, while the program's `find_spec` edits zipimport's cache for it, asks again inside
+    the edit, raises, or lists the archive through `pkgutil`, answers as the run does; zipimport's
+    cache, `pkgutil` and `sys.path_importer_cache` are left as they were, so the archive's loader
+    still reads what stood."""
+    monkeypatch.setattr(zipimport, "_zip_directory_cache", dict(_helper_directory_cache()))
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    predicted, kept = _helper_lookup_cache_answer(tmp_path / "parent", "parent", monkeypatch, edit)
+    ran, _ = _helper_lookup_cache_answer(tmp_path / "ran", "ran", monkeypatch, edit)
+
+    assert predicted == ran
+    assert kept
+
+
+class _ListedFinder:
+    """A third-party importer whose listing is its own, not the archive's."""
+
+    def find_spec(
+        self, fullname: str, target: object = None
+    ) -> importlib.machinery.ModuleSpec | None:
+        del fullname, target
+        return None
+
+    def iter_modules(self, prefix: str = "") -> list[tuple[str, bool]]:
+        return [(prefix + "third_party", False)]
+
+
+@pytest.mark.parametrize("held", ["miss", "none", "zipimporter", "third-party"])
+def test_pkgutil_lists_a_restored_archive_through_the_childs_effective_importer(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, held: str
+) -> None:
+    """In a child whose overlay is installed, `pkgutil.iter_modules` of lib.zip, which the run's
+    writes restore where no archive stood (`held` "miss" or "none" in `sys.path_importer_cache`)
+    or over an older one zipimport's finder holds, lists the restored archive's modules, as the
+    run's new worker does; a third-party importer held for the entry is asked as it is; and
+    `pkgutil.get_importer` is put back as the overlay closes."""
+    archive = tmp_path / "lib.zip"
+    fresh = {"rr/__init__.py": b"", "rr_added.py": b"", "rr_child.py": b""}
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    monkeypatch.setattr(zipimport, "_zip_directory_cache", dict(_helper_directory_cache()))
+    if held == "none":
+        sys.path_importer_cache[str(archive)] = None
+    elif held == "zipimporter":
+        archive.write_bytes(replacement_rows._helper_stored({"rr_old.py": b""}))
+        sys.path_importer_cache[str(archive)] = zipimport.zipimporter(str(archive))
+    elif held == "third-party":
+        sys.path_importer_cache[str(archive)] = _ListedFinder()
+    overlay = _helper_records_overlay({str(archive): _helper_record(tmp_path, fresh)})
+    before_get_importer = pkgutil.get_importer
+    overlay.install(importlib.machinery.PathFinder)
+    try:
+        predicted = sorted(item.name for item in pkgutil.iter_modules([str(archive)]))
+    finally:
+        overlay.close()
+    assert pkgutil.get_importer is before_get_importer
+    if held == "third-party":
+        assert predicted == ["third_party"]
+    else:
+        sys.path_importer_cache.pop(str(archive), None)
+        _helper_directory_cache().pop(str(archive), None)
+        archive.write_bytes(replacement_rows._helper_stored(fresh))
+        ran = sorted(item.name for item in pkgutil.iter_modules([str(archive)]))
+        assert predicted == ran == ["rr", "rr_added", "rr_child"]
+
+
+def _helper_holding_spec(
+    importer: Any,
+    fullname: str,
+    target: object = None,
+    *,
+    held: "dict[str, tuple[threading.Event, threading.Event]]",
+    listed: dict[str, list[str]],
+) -> object:
+    """A program's replacement of zipimport's `find_spec` that, asked of the finder of an archive
+    `held` names, sets that archive's first event and waits for its second, then lists the
+    archive's modules through `pkgutil` into `listed` and asks zipimport's own `find_spec`."""
+    events = held.get(importer.archive)
+    if events is not None:
+        inside, leave = events
+        inside.set()
+        assert leave.wait(10), "the other thread never reached its step"
+        listed[importer.archive] = sorted(
+            item.name for item in pkgutil.iter_modules([importer.archive])
+        )
+    return replacement_rows._OWN_FIND_SPEC(importer, fullname, target)
+
+
+def _helper_ordinary_answer(archive: str) -> object:
+    """What this thread's ordinary reads of `archive` give, outside any prediction: the strings
+    of `rr_lookup`'s code through a new zipimporter of it, the class of the importer `pkgutil`
+    gives for it and the modules `pkgutil` lists there, or the error any of them raises."""
+    try:
+        code = zipimport.zipimporter(archive).get_code("rr_lookup")
+        importer = type(pkgutil.get_importer(archive)).__name__
+        listed = sorted(item.name for item in pkgutil.iter_modules([archive]))
+    except Exception as error:  # noqa: BLE001 - the error is compared with the one outside
+        return type(error).__name__, str(error)
+    return [value for value in code.co_consts if isinstance(value, str)], importer, listed
+
+
+def test_another_threads_reads_during_a_parent_lookup_see_zipimport_and_pkgutil_as_they_stand(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """While a parent's lookup through lib.zip, which an earlier stage's restore lengthens, is
+    held inside the program's `find_spec`, another thread of Pivot's process imports from lib.zip
+    and asks `pkgutil` for its importer and modules: it reads the archive as it stands on the
+    disk, as it does with no lookup running. The lookup's own thread then lists the restored
+    modules through `pkgutil` and finds the restored module."""
+    monkeypatch.setattr(zipimport, "_zip_directory_cache", dict(_helper_directory_cache()))
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    archive = tmp_path / "lib.zip"
+    archive.write_bytes(replacement_rows._helper_stored(_LOOKUP_STANDING))
+    overlay = _helper_parent_overlay(tmp_path, archive)
+    cache = _helper_directory_cache()
+    held = {name: vars(pkgutil)[name] for name in ("get_importer", "extend_path")}
+    outside = _helper_ordinary_answer(str(archive))
+    inside, leave = threading.Event(), threading.Event()
+    during = list[object]()
+    listed = dict[str, list[str]]()
+
+    def other() -> None:
+        try:
+            if inside.wait(10):
+                during.append(_helper_ordinary_answer(str(archive)))
+        finally:
+            leave.set()
+
+    monkeypatch.setattr(
+        zipimport.zipimporter,
+        "find_spec",
+        functools.partialmethod(
+            _helper_holding_spec, held={str(archive): (inside, leave)}, listed=listed
+        ),
+    )
+    thread = threading.Thread(target=other, daemon=True)
+    thread.start()
+    found = overlay.path_spec("rr_lookup", [str(archive)])
+    thread.join(10)
+
+    assert outside == (["stale"], "zipimporter", ["rr_lookup"])
+    assert during == [outside]
+    assert listed == {str(archive): ["rr_extra", "rr_lookup"]}
+    assert found is not None
+    assert found.origin == str(archive / "rr_lookup.py")
+    assert _helper_directory_cache() is cache
+    assert {name: vars(pkgutil)[name] for name in held} == held
+
+
+def test_parent_lookups_overlapping_on_two_threads_leave_zipimport_and_pkgutil_as_they_were(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two parent lookups run on two threads of Pivot's process, each through its own lib.zip an
+    earlier stage's restore lengthens, or, for the second, puts where none stood: the second starts
+    while the first is held inside the program's `find_spec`, and ends after the first. Each lists
+    its restored modules through `pkgutil` and finds its restored module, the second after the
+    first ended, and zipimport's cache, its entries and `pkgutil` are left as they were."""
+    monkeypatch.setattr(zipimport, "_zip_directory_cache", dict(_helper_directory_cache()))
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    cache = _helper_directory_cache()
+    kept = dict(cache)
+    held = {name: vars(pkgutil)[name] for name in ("get_importer", "extend_path")}
+    lookups = dict[str, tuple[restored_load.Overlay, str]]()
+    for side in ("first", "second"):
+        root = tmp_path / side
+        root.mkdir()
+        archive = root / "lib.zip"
+        if side == "first":
+            archive.write_bytes(replacement_rows._helper_stored(_LOOKUP_STANDING))
+        lookups[side] = (_helper_parent_overlay(root, archive), str(archive))
+    listed = dict[str, list[str]]()
+    first_inside, second_inside, first_ended = (threading.Event() for _ in range(3))
+    monkeypatch.setattr(
+        zipimport.zipimporter,
+        "find_spec",
+        functools.partialmethod(
+            _helper_holding_spec,
+            held={
+                lookups["first"][1]: (first_inside, second_inside),
+                lookups["second"][1]: (second_inside, first_ended),
+            },
+            listed=listed,
+        ),
+    )
+    found = dict[str, object]()
+
+    def lookup(side: str) -> None:
+        overlay, archive = lookups[side]
+        try:
+            spec = overlay.path_spec("rr_lookup", [archive])
+            found[side] = None if spec is None else spec.origin
+        except Exception as error:  # noqa: BLE001 - the error is compared with the origin
+            found[side] = type(error).__name__, str(error)
+
+    def second() -> None:
+        if first_inside.wait(10):
+            lookup("second")
+
+    thread = threading.Thread(target=second, daemon=True)
+    thread.start()
+    try:
+        lookup("first")
+    finally:
+        first_ended.set()
+    thread.join(10)
+
+    assert found == {side: archive + "/rr_lookup.py" for side, (_, archive) in lookups.items()}
+    assert listed == {archive: ["rr_extra", "rr_lookup"] for _, archive in lookups.values()}
+    assert _helper_directory_cache() is cache
+    assert cache == kept
+    assert {name: vars(pkgutil)[name] for name in held} == held

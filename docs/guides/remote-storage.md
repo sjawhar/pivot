@@ -509,12 +509,23 @@ No Pivot-specific credential configuration is needed: each cloud's standard chai
 
 If `aws s3 ls` works, `pivot push` works.
 
-An assume-role profile that sets `mfa_serial` makes Pivot ask for the MFA code on the terminal
-that runs the command, once for each remote in a command; Pivot's other S3 requests wait until
-you enter it. At that prompt, one Ctrl-C does not end a command such as `pivot status`: the
-first cancels the command's work while the prompt keeps reading, and a second Ctrl-C ends the
-prompt with the terminal's echo restored. A prompt that a background thread asks for, such as
-during a run's stage settling, gets no Ctrl-C; press Enter to end it.
+An assume-role profile with `mfa_serial` asks for a code when a remote session first resolves
+its credentials. Predictions reuse one successful session per remote; a run opens a new session
+for each run-cache row it fetches and can ask again for each row. If an initial MFA attempt
+leaves no credentials (the prompt is abandoned, reaches EOF, fails or is interrupted, the code
+is refused, or the request is cancelled before STS answers), Pivot replaces that session before
+another client opens, so its next request can ask again. Credentials already obtained keep
+their normal refresh behavior. Other S3 requests in the process wait while the prompt reads
+the code. Pivot shows the prompt on a thread that receives Ctrl-C where one waits for the
+request: a code asked for through a Python API called from a running event loop appears on the
+calling thread, and a `pivot repro` remote-run-cache prompt appears on the run's main thread.
+There, one Ctrl-C ends a `pivot repro` prompt with terminal echo restored and stops the run.
+While that prompt reads, the run starts no stage and shows no event until the code is entered
+or the prompt is ended; stages already running go on. A `--watch`, `--serve` or `--tui` session
+reads no remote run cache, so it shows no such prompt. At a prompt in a command such as
+`pivot status`, or in an API call from an event loop, the first Ctrl-C cancels the work while
+the prompt keeps reading, and the second ends the prompt with terminal echo restored. A prompt
+that no Ctrl-C reaches, such as one on a thread a program started, ends when you press Enter.
 
 **GCS** uses Application Default Credentials:
 

@@ -371,9 +371,11 @@ def report_worker_origins(
     ask's, until this interpreter's report is due at the latest (`report_due`), then fails, as
     does every later own ask (`restored_records.RecordsBackend.bound_asks`), but never for a
     relayed ask's answer, even one nothing reads after the last package, nor holds a relayed ask
-    up. Its report names an own read that failed so, or that the program's code cut short
-    (`restored_records.RecordsBackend.failed_read`), and Pivot takes no answer of it, whatever its
-    code did with the error (`view_finder.named_failure`).
+    up. Its report names the first own read that got no answer (past its bound, or cut short by
+    an exception, a program's signal handler's among them), or else the first such read a
+    package's process named (`restored_records.RecordsBackend.failed_read`, `_Facts.merge`), and
+    Pivot takes no answer of it, whatever its code did with the error
+    (`view_finder.named_failure`).
 
     The paths the run's writes before the stage change, which this interpreter cannot see on
     the disk, are read by its imports as those writes leave them (`restored_load.Overlay`,
@@ -416,11 +418,11 @@ def report_worker_origins(
     Output: `repr` of origins, actual observed answers keyed by operation and path (the bytes a
     read of the disk gave by their hash, `restored_load.read_answer`, which the parent checks
     against its own read), any operations whose answer changed during the imports, the platform
-    limits the imports met (`restored_load.PLATFORM_LIMITS`), and the first of this
-    interpreter's own reads whose answer did not reach it in time, an own ask still out waited
-    for first (`restored_records.RecordsBackend.failed_read`). Empty-overlay disk imports are
-    observed too, so a cached confirmation is checked against the exact facts its interpreter
-    read.
+    limits the imports met (`restored_load.PLATFORM_LIMITS`), and the first read with no answer:
+    this interpreter's own first (every own ask still out waited for before reporting,
+    `restored_records.RecordsBackend.failed_read`), else the first a package's process named.
+    Empty-overlay disk imports are observed too, so a cached confirmation is checked against the
+    exact facts its interpreter read.
     """
     given = _Given.read(records, walk)
     added = restored.pythonpath_back(pythonpath_fields(given.environ()))
@@ -488,8 +490,9 @@ def report_worker_origins(
                 )
     finally:
         changed.close()
+    own = given.changes.failed_read()
     with os.fdopen(report_fd, "w", encoding="utf-8") as written:
-        written.write(repr(facts.report(results, given.changes.failed_read())))
+        written.write(repr(facts.report(results, facts.slow_read if own is None else own)))
 
 
 class _Bounds(NamedTuple):
@@ -544,9 +547,9 @@ class _Given(NamedTuple):
 
 class Report(TypedDict):
     """An interpreter's report (`_Facts.report`): the origins of its names, its facts, the
-    operations whose answer changed, the platform limits met and its own read whose answer did
-    not reach it in time (`restored_records.SLOW_READ`); also as a process that imported one
-    package wrote it, read back (`origin_processes`)."""
+    operations whose answer changed, the platform limits met and the first read with no answer,
+    its own first, else a package's process's (`restored_records.UNANSWERED_READ`); also as a
+    process that imported one package wrote it, read back (`origin_processes`)."""
 
     origins: dict[str, tuple[Origin | None, bool]]
     observed: tuple[tuple[str, str, object], ...]
@@ -557,13 +560,14 @@ class Report(TypedDict):
 
 class _Facts:
     """The facts an interpreter's imports read, as it reports them (`report_worker_origins`):
-    each answer by operation and path, the operations whose answer changed, and the platform
-    limits met."""
+    each answer by operation and path, the operations whose answer changed, the platform limits
+    met, and the first read with no answer a package's process named (`merge`)."""
 
     def __init__(self, restored: types.ModuleType) -> None:
         self.observed: dict[tuple[str, str], object] = {}
         self.conflicts: set[tuple[str, str]] = set()
         self.limits: list[str] = restored.PLATFORM_LIMITS
+        self.slow_read: str | None = None
         self._answer: Callable[[bytes], object] = restored.read_answer
 
     def observe(self, op: str, found: str, answer: object) -> None:
@@ -580,9 +584,10 @@ class _Facts:
         self.observed.clear()
         self.conflicts.clear()
         self.limits.clear()
+        self.slow_read = None
 
     def report(
-        self, origins: dict[str, tuple[Origin | None, bool]], slow_read: str | None = None
+        self, origins: dict[str, tuple[Origin | None, bool]], slow_read: str | None
     ) -> Report:
         return Report(
             origins=origins,
@@ -595,12 +600,14 @@ class _Facts:
         )
 
     def merge(self, answer: Report) -> dict[str, tuple[Origin | None, bool]]:
-        """Take in the facts of `answer`, the report of a process that imported one package;
-        its origins."""
+        """Take in the facts of `answer`, the report of a process that imported one package, and
+        its read with no answer where none is kept yet; its origins."""
         for op, found, seen in answer["observed"]:
             self._keep((op, found), seen)
         self.conflicts.update(answer["conflicts"])
         self.limits.extend(answer["platform_limits"])
+        if self.slow_read is None:
+            self.slow_read = answer["slow_read"]
         return answer["origins"]
 
 
@@ -648,12 +655,19 @@ def _answered(
 
 
 def _copied(
-    facts: _Facts, changed: restored_load.Overlay, path: list[str], package: str, group: list[str]
+    facts: _Facts,
+    asking: restored_records.RecordsBackend,
+    changed: restored_load.Overlay,
+    path: list[str],
+    package: str,
+    group: list[str],
 ) -> str:
     """The report of `group` a forked copy of this interpreter writes, of only what its own
-    package's import reads."""
+    package's import reads, the first of its own reads through `asking` that got no answer
+    among them."""
     facts.clear()
-    return repr(facts.report(_answered(changed, path, package, group)))
+    origins = _answered(changed, path, package, group)
+    return repr(facts.report(origins, asking.failed_read()))
 
 
 def _apart(
@@ -688,6 +702,7 @@ def _apart(
             relay,
             _copied,
             facts,
+            given.changes,
             changed,
             given.path,
             package,

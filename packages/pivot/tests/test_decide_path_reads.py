@@ -109,6 +109,7 @@ NAMES = frozenset(
     {
         "_get_data",
         "_get_files",
+        "_read_directory",
         "access",
         "create_dynamic",
         "create_module",
@@ -124,6 +125,7 @@ NAMES = frozenset(
         "getctime",
         "getmtime",
         "getsize",
+        "get_resource_reader",
         "getxattr",
         "glob",
         "group",
@@ -339,15 +341,19 @@ THIRD_PARTY_FINDER = (
     + "and zipimport's own where the program replaced zipimport code on the data path "
     + "(``restored_archive.data_path_replaced``: the accepted file-read case), "
     + "which the shared import overlay (``restored_load.Overlay.finder_spec``, ``entry_spec``, "
-    + "``_hooked_spec``, ``extend_path``, over a prediction's view or the records an interpreter "
+    + "``_hooked_spec``, ``extend_path``, and ``get_importer``, ``pkgutil``'s importer of an "
+    + "entry, over a prediction's view or the records an interpreter "
     + "Pivot starts is given) asks only after it notes the ask (``Overlay._as_it_is``), for a "
     + "finder Pivot does not resolve through it: setuptools' editable finder is resolved through "
     + "the overlay where Pivot reads its table (``restored_load.editable_mapping``); "
     + "``editables``' finder answers from its in-memory table and checks no file; the overlay's "
-    + "own reads go through its backend. Any other finder or hook (one that wraps Python's own "
-    + "finder ahead of it included, and setuptools' finder with a table Pivot does not "
-    + "recognise) runs user code, which reads the disk as it stands before the run: a listed "
-    + "difference (``docs/concepts/caching.md``)."
+    + "own reads go through its backend. ``get_importer`` also calls Python's filesystem hook on "
+    + "an entry the backend shows as a directory, which makes a finder that reads nothing as it "
+    + "is made, and hands that finder back: ``pkgutil``'s listing of that directory reads the "
+    + "disk as it stood before the run (``os.listdir``), the accepted file-read case. Any other "
+    + "finder or hook (one that wraps Python's own finder ahead of it included, and setuptools' "
+    + "finder with a table Pivot does not recognise) runs user code, which reads the disk as it "
+    + "stands before the run: a listed difference (``docs/concepts/caching.md``)."
 )
 NATIVE_ARCHIVE = (
     "It delegates an unchanged archive to Python's native zipimporter so its loader remains "
@@ -405,39 +411,43 @@ INTERPRETER_INSTALL = (
     + "it reads only the interpreter's install."
 )
 PATCH_KEPT = (
-    "It keeps an import function it replaces, only to set it back, or to tell its frame: "
-    + "setuptools' editable finder's ``find_spec``, which the shared import overlay answers in "
-    + "its place while it is installed (``restored_load._EditableFind``) and sets back when it "
-    + "closes (``Overlay._patches``, ``Overlay.close``), and zipimport's own member reader "
-    + "``_get_data``, which the served reader stands for while a child's overlay is installed "
-    + "and which ``restored_archive.serve_data``'s ``unserve`` sets back, and whose code object "
-    + "``restored_archive._GET_DATA_CODE`` holds to tell a frame of it (``_Entry.__iter__``): "
-    + "it calls it nowhere, so holding it reads nothing."
+    "It keeps an import callable without calling it: setuptools' editable finder's "
+    + "``find_spec``, which the shared import overlay answers while installed and sets back "
+    + "when it closes (``Overlay._patches``, ``Overlay.close``); zipimport's member and directory "
+    + "readers, which ``restored_archive.serve_data`` replaces and its ``unserve`` sets back; "
+    + "zipimport's member reader whose code object ``restored_archive._GET_DATA_CODE`` holds "
+    + "to identify its frame (``_Entry.__iter__``); or ``_io.open_code`` captured as "
+    + "``restored_archive._OPEN_CODE`` only to detect a later replacement. Holding or comparing "
+    + "these callables reads no file."
 )
 RESTORED_TABLE = (
-    "It asks zipimport's own finder code for a module of an archive the run's writes restore "
-    + "(``restored_archive.Loader``, a ``zipimporter`` whose file table, ``_get_files``, is built "
-    + "from the archive's bytes as the overlay's backend reads them): the lookup reads that "
-    + "table, and the member it selects from those bytes, which it compiles for the module's "
-    + "file name, as the run's zipimport does with the archive the writes leave. "
-    + "``_Namespace.read_member`` gives zipimport's own ``_get_data`` the restored namespace "
-    + "for an entry from the restored table; for an entry from the disk's table it calls that "
-    + "reader unchanged, so the table's offsets reach the same file's bytes. Where the "
-    + "program replaced zipimport code on the data path (``restored_archive.data_path_replaced``: "
-    + "its ``_io``, a module-level reader, or a ``zipimporter`` method that reads or hands out "
-    + "the table or bytes), the importer reads the archive as the disk stood before the run, "
-    + "a replaced ``_get_files`` as the program wrote it and otherwise the disk's table, which "
-    + "Pivot reads itself through zipimport's own ``_get_files`` "
-    + "(``restored_archive._disk_files``), so that no read pairs the restored table with the "
-    + "bytes of the file that stood. A program may rebind ``Loader.archive`` or replace "
-    + "zipimport code to open another archive: ``_RestoredIo.open_code`` opens that path on "
-    + "the disk and ``_Entry`` supplies that file's own table for its member reads. zipimport's "
-    + "own ``_get_data``, where it opens an archive on the disk itself (called by program code "
-    + "in Pivot's own process, which serves no member reader, or over a program's own ``_io``), "
-    + "unpacks that table's entry (``restored_archive._Entry``) alike, and where that table lacks "
-    + "the member fails as zipimport's own read does: with the open's error where no archive "
-    + "stands (``_Entry.__iter__`` opens it through zipimport's ``_io``), else with the lookup's "
-    + "``KeyError``: a listed difference (``docs/concepts/caching.md``)."
+    "It reads an archive through zipimport's own code with matching table and bytes "
+    + "(``restored_archive``). ``table``, ``Loader._get_files`` and the served directory reader "
+    + "bind zipimport's directory reader to a ``_Namespace`` whose ``_io`` serves the bytes "
+    + "the view-backed callback supplies; the member readers bind zipimport's member reader "
+    + "to that namespace for entries read from those bytes. In a parent's lookup "
+    + "(``spec_from_table``), ``Loader._get_files`` binds zipimport's ``_get_files`` itself to "
+    + "such a namespace, and zipimport's directory cache reads, on that thread alone, as a view "
+    + "(``_ThreadView``) holding the table the program's earlier edits in the prediction left, "
+    + "else the restored one, so the lookup follows an edit of that cache as the run's does, "
+    + "while other threads see the cache that stood. A child's ``Loader._get_files`` "
+    + "uses zipimport's shared directory cache, refreshed through the callback for archives "
+    + "the run's writes touch, so program edits of that cache remain visible. A rebound "
+    + "``Loader.archive`` also asks the callback first; an untouched archive falls back to "
+    + "zipimport's own disk table, member reader or resource reader. Resource readers of "
+    + "restored archives read an in-memory ZipFile built from the callback's bytes. "
+    + "Where the program replaces zipimport code on its data path "
+    + "(``data_path_replaced``: its ``_io``, the C ``open_code`` attribute, a module-level "
+    + "reader, or a loader method that reads or hands out a table or bytes), the importer "
+    + "reads the disk as it stood before the run, table and bytes alike. ``data_path_replaced`` "
+    + "replaces modeled tables in zipimport's cache with the disk's; ``_disk_files`` bypasses "
+    + "the served directory reader when it needs that disk table. These disk reads are a "
+    + "listed difference (``docs/concepts/caching.md``). A read through ``_RestoredIo.open_code`` "
+    + "of another path asks the callback first and otherwise opens that path on disk. "
+    + "``_Entry`` keeps supplied offsets when zipimport opens another archive or restored "
+    + "bytes; for a same-archive disk read it supplies that disk file's own table entry, "
+    + "raising the open's error when no archive stands and the lookup's ``KeyError`` when "
+    + "the member is absent."
 )
 MANIFEST_ROW = (
     "It resolves each loaded project module's file for the row the manifest cache keeps of a "
@@ -1488,7 +1498,7 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         "_answered": {"_origins_of(changed, path, package, group)": WORKER_CONFIRM},
         "_apart": {
             "_copied": WORKER_CONFIRM,
-            "processes.forked(deadline, given.changes, relay, _copied, facts, changed, given.path, package, group)": CONFIRM_PROCESS,
+            "processes.forked(deadline, given.changes, relay, _copied, facts, given.changes, changed, given.path, package, group)": CONFIRM_PROCESS,
             "processes.spawned(deadline, given.changes, relay, report_fd, environ, handed)": CONFIRM_PROCESS,
         },
         "_copied": {"_answered(changed, path, package, group)": WORKER_CONFIRM},
@@ -1606,20 +1616,52 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         },
         "Overlay.extend_path": {"finder.find_loader(final)": THIRD_PARTY_FINDER},
         "Overlay.finder_spec": {"finder.find_spec(name, search)": THIRD_PARTY_FINDER},
+        "Overlay.get_importer": {"hook(entry)": THIRD_PARTY_FINDER},
         "Overlay.patch_finders": {"held": PATCH_KEPT, "held #2": PATCH_KEPT},
         "Overlay.patch_lookups.<locals>.finding": {"find_spec(name, path, target)": PROBE_DISK},
     },
     "restored_archive.py": {
-        "<module>": {"_OWN['_get_data']": PATCH_KEPT},
+        "<module>": {"_IO.open_code": PATCH_KEPT, "_OWN['_get_data']": PATCH_KEPT},
         "_Entry.__iter__": {"frame.f_globals['_io'].open_code(archive)": RESTORED_TABLE},
+        "Loader._get_files": {
+            "_OWN['zipimporter._get_files'](self)": RESTORED_TABLE,
+            "_OWN['zipimporter._get_files'](self) #2": RESTORED_TABLE,
+            "_OWN['_read_directory']": RESTORED_TABLE,
+            "_OWN['zipimporter._get_files']": RESTORED_TABLE,
+        },
+        "Loader.get_resource_reader": {
+            "_OWN['zipimporter.get_resource_reader'](self, fullname)": RESTORED_TABLE,
+            "_OWN['zipimporter.get_resource_reader'](self, fullname) #2": RESTORED_TABLE,
+        },
         "_Namespace.read_member": {
             "_OWN['_get_data']": RESTORED_TABLE,
             "_OWN['_get_data'](archive, toc_entry)": RESTORED_TABLE,
         },
         "_RestoredIo.open_code": {"_IO.open_code(path)": RESTORED_TABLE},
-        "_disk_files": {"_OWN['zipimporter._get_files'](_Archive(archive))": RESTORED_TABLE},
-        "serve_data.<locals>.unserve": {"_OWN['_get_data']": PATCH_KEPT},
-        "spec_from_table": {"loader.find_spec(name)": RESTORED_TABLE},
+        "_disk_files": {
+            "_OWN['_read_directory'](archive)": RESTORED_TABLE,
+            "_OWN['zipimporter._get_files'](_Archive(archive))": RESTORED_TABLE,
+        },
+        "_served_directory.<locals>._read_directory": {
+            "own(archive)": RESTORED_TABLE,
+            "own(archive) #2": RESTORED_TABLE,
+            "own": RESTORED_TABLE,
+        },
+        "_served_reader.<locals>._get_data": {
+            "own": RESTORED_TABLE,
+            "own #2": RESTORED_TABLE,
+            "own(archive, toc_entry)": RESTORED_TABLE,
+        },
+        "data_path_replaced": {"_OWN['_read_directory'](archive)": RESTORED_TABLE},
+        "serve_data.<locals>.unserve": {
+            "_OWN['_get_data']": PATCH_KEPT,
+            "_OWN['_read_directory']": PATCH_KEPT,
+        },
+        "spec_from_table": {
+            "loader.find_spec(name)": RESTORED_TABLE,
+            "loader.find_spec(name) #2": RESTORED_TABLE,
+        },
+        "table": {"_OWN['_read_directory']": RESTORED_TABLE},
     },
     "restored_records.py": {
         "RecordsBackend._projection": {"_os.lstat(path)": VIEW, "_os.lstat(path) #2": VIEW},
@@ -1808,13 +1850,30 @@ EXCEPTIONS: dict[str, dict[str, tuple[str, ...]]] = {
     "read_warnings.py": {"mtime_ns": ("os.stat(path)",)},
     "remote/run_cache.py": {"_unreadable_lock": ("open(path)",)},
     "restored_archive.py": {
-        "<module>": ("_OWN['_get_data']",),
+        "<module>": ("_IO.open_code", "_OWN['_get_data']"),
         "_Entry.__iter__": ("frame.f_globals['_io'].open_code(archive)",),
+        "Loader._get_files": (
+            "_OWN['zipimporter._get_files'](self)",
+            "_OWN['zipimporter._get_files'](self) #2",
+            "_OWN['_read_directory']",
+            "_OWN['zipimporter._get_files']",
+        ),
+        "Loader.get_resource_reader": (
+            "_OWN['zipimporter.get_resource_reader'](self, fullname)",
+            "_OWN['zipimporter.get_resource_reader'](self, fullname) #2",
+        ),
         "_Namespace.read_member": ("_OWN['_get_data']", "_OWN['_get_data'](archive, toc_entry)"),
         "_RestoredIo.open_code": ("_IO.open_code(path)",),
-        "_disk_files": ("_OWN['zipimporter._get_files'](_Archive(archive))",),
-        "serve_data.<locals>.unserve": ("_OWN['_get_data']",),
-        "spec_from_table": ("loader.find_spec(name)",),
+        "_disk_files": (
+            "_OWN['_read_directory'](archive)",
+            "_OWN['zipimporter._get_files'](_Archive(archive))",
+        ),
+        "_served_directory.<locals>._read_directory": ("own(archive)", "own(archive) #2", "own"),
+        "_served_reader.<locals>._get_data": ("own", "own #2", "own(archive, toc_entry)"),
+        "data_path_replaced": ("_OWN['_read_directory'](archive)",),
+        "serve_data.<locals>.unserve": ("_OWN['_get_data']", "_OWN['_read_directory']"),
+        "spec_from_table": ("loader.find_spec(name)", "loader.find_spec(name) #2"),
+        "table": ("_OWN['_read_directory']",),
     },
     "restored_load.py": {
         "Overlay._hooked_spec": ("hook(entry)", "finder.find_spec(name, target)"),
@@ -1825,6 +1884,7 @@ EXCEPTIONS: dict[str, dict[str, tuple[str, ...]]] = {
         ),
         "Overlay.extend_path": ("finder.find_loader(final)",),
         "Overlay.finder_spec": ("finder.find_spec(name, search)",),
+        "Overlay.get_importer": ("hook(entry)",),
         "Overlay.patch_finders": ("held", "held #2"),
         "Overlay.patch_lookups.<locals>.finding": ("find_spec(name, path, target)",),
     },
@@ -6192,9 +6252,20 @@ def test_a_function_that_calls_a_reader_without_the_view_is_one(bound: str) -> N
     ],
 )
 def test_a_workers_queue_annotation_makes_no_reader(
-    function: str, read_contexts: dict[str, ReadContext]
+    function: str, sources: dict[str, ast.Module], read_contexts: dict[str, ReadContext]
 ) -> None:
-    """Worker logging functions only name the imported queue starter in their signatures."""
+    """A worker's logging function whose signature names the queue class imported from
+    ``multiprocessing`` only as a type is no reader: the row holds only while the function is
+    there and its signature names ``Queue``."""
+    node = decide_path_resolution.definitions(sources).get(("executor/worker.py", function))
+    assert isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef), (
+        f"executor/worker.py defines {function}"
+    )
+    assert any(
+        isinstance(part, ast.Name) and part.id == "Queue"
+        for annotation in decide_path_resolution.signature_annotations(node)
+        for part in ast.walk(annotation)
+    ), f"{function}'s signature names Queue"
     readers = next(iter(read_contexts.values())).readers
 
     assert readers is not None
@@ -6875,16 +6946,56 @@ def test_a_name_a_module_binds_at_its_top_to_a_module_starts_its_process(
             {},
             id="control-a-name-used-after-its-rebinding",
         ),
+        pytest.param(
+            "import subprocess\n\n\ndef f():\n    import json as sp\n"
+            + "    start = lambda: sp.run()\n    import subprocess as sp\n    start()\n",
+            {"f": ["sp.run"]},
+            id="a-lambda-called-after-a-name-is-imported-again",
+        ),
+        pytest.param(
+            "import subprocess\n\n\ndef f():\n    import json as sp\n"
+            + "    started = (sp.run() for _ in items)\n    import subprocess as sp\n"
+            + "    list(started)\n",
+            {"f": ["sp.run"]},
+            id="a-generator-iterated-after-a-name-is-imported-again",
+        ),
+        pytest.param(
+            "import subprocess\n\n\ndef f():\n    import json as sp\n"
+            + "    found = [sp.run() for _ in items]\n    import subprocess as sp\n",
+            {},
+            id="control-a-list-made-before-a-name-is-imported-again",
+        ),
+        pytest.param(
+            "import subprocess\n\n\ndef f():\n    sp = None\n    start = lambda: sp.run()\n"
+            + "    start()\n",
+            {},
+            id="control-a-lambda-whose-name-is-bound-to-no-module",
+        ),
+        pytest.param(
+            "import subprocess\n\n\ndef f():\n    sp = None\n"
+            + "    return (sp := subprocess) and sp.run()\n",
+            {"f": ["sp.run"]},
+            id="a-use-after-a-walrus-in-the-same-statement",
+        ),
+        pytest.param(
+            "import subprocess\n\n\ndef f():\n    sp = None\n    while sp.run():\n"
+            + "        sp = subprocess\n",
+            {"f": ["sp.run"]},
+            id="a-while-test-after-its-body-rebinds",
+        ),
     ],
 )
 def test_a_use_is_judged_by_the_bindings_where_it_stands(
     source: str, reported: dict[str, list[str]]
 ) -> None:
     """A use of a name bound to a module of ``decide_path_scan.MODULE_READS`` is judged by what
-    the name may be bound to where the use stands, not where its block ends: a call made before
-    the name is bound to something else starts that module's process. A function's body runs
-    from every binding its module's top holds from the ``def`` on, since a call can come at any
-    of them."""
+    the name may be bound to where the use is evaluated, not where its block ends: what the
+    statement around it runs from, with what each ``:=`` in that statement binds (a use before
+    the name is bound to something else starts that module's process), a ``while`` test by what
+    the loop's body binds too, since it runs again after each pass. A function's body, a
+    lambda's and the parts of a generator expression its iteration runs see every binding the
+    body around holds from their statement on, since they run where they are called; a list made
+    in place runs where it stands."""
     tree = ast.parse(source)
     context = _helper_context(sources={"m.py": tree}, imports=decide_path_resolution.imported(tree))
     found = decide_path_scan.module_reads(context, tree)
@@ -6892,6 +7003,131 @@ def test_a_use_is_judged_by_the_bindings_where_it_stands(
     assert {
         function: [call.call for call in calls] for function, calls in found.raw.items()
     } == reported, "the guard judges each use by the bindings where it stands"
+
+
+@pytest.mark.parametrize(
+    ("body", "reported"),
+    [
+        pytest.param(
+            "    try:\n        sp = subprocess\n        g()\n        sp = None\n"
+            + "    except OSError:\n        sp.run()\n",
+            ["sp.run"],
+            id="a-use-in-a-handler",
+        ),
+        pytest.param(
+            "    try:\n        sp = subprocess\n        g()\n        sp = None\n"
+            + "    finally:\n        sp.run()\n",
+            ["sp.run"],
+            id="a-use-in-a-finally",
+        ),
+        pytest.param(
+            "    for item in items:\n        sp = subprocess\n        if item:\n            break\n"
+            + "        sp = None\n    sp.run()\n",
+            ["sp.run"],
+            id="a-use-after-a-break",
+        ),
+        pytest.param(
+            "    with contextlib.suppress(OSError):\n        sp = subprocess\n        g()\n"
+            + "        sp = None\n    sp.run()\n",
+            ["sp.run"],
+            id="a-use-after-a-with-whose-manager-may-suppress",
+        ),
+        pytest.param(
+            "    a = b = None\n    for item in items:\n        b.run()\n        b = a\n"
+            + "        a = subprocess\n",
+            ["b.run"],
+            id="a-use-through-a-chain-of-two-assignments-in-a-loop",
+        ),
+        pytest.param(
+            "    a = b = c = None\n    for item in items:\n        c.run()\n        c = b\n"
+            + "        b = a\n        a = subprocess\n",
+            ["c.run"],
+            id="a-use-through-a-chain-of-three-assignments-in-a-loop",
+        ),
+        pytest.param(
+            "    try:\n        sp = subprocess\n        sp = None\n    except OSError:\n"
+            + "        sp = None\n    sp.run()\n",
+            [],
+            id="control-a-use-after-a-try-each-of-whose-ends-rebinds",
+        ),
+    ],
+)
+def test_a_use_sees_each_binding_a_block_left_in_its_middle_holds(
+    body: str, reported: list[str]
+) -> None:
+    """A block can be left in its middle: a handler or a ``finally`` can start after any
+    statement of its ``try``, the code after a ``with`` after any statement of its body (its
+    manager may suppress an exception), and a loop's pass where an earlier pass, or a
+    ``break``, left off. A use there sees every binding the block held at any of those
+    statements."""
+    tree = ast.parse(f"import contextlib\nimport subprocess\n\n\ndef f():\n{body}")
+    context = _helper_context(sources={"m.py": tree}, imports=decide_path_resolution.imported(tree))
+    found = decide_path_scan.module_reads(context, tree)
+
+    assert [call.call for call in found.raw.get("f", [])] == reported, (
+        "the guard sees each binding a block left in its middle holds"
+    )
+
+
+@pytest.mark.parametrize(
+    ("loop", "depth"),
+    [
+        pytest.param("for item{level} in items:", 24, id="for-loops-nested-24-deep"),
+        pytest.param("while flag{level}:", 24, id="while-loops-nested-24-deep"),
+        pytest.param("for item{level} in items:", 1, id="control-one-loop"),
+    ],
+)
+def test_a_flow_takes_each_loop_body_a_bounded_number_of_times(loop: str, depth: int) -> None:
+    """Each loop's body is taken a number of times bounded by the bindings it can give, not
+    once more for each loop around it, so loops nested deep cost little more than loops side
+    by side."""
+    source = "".join("    " * level + loop.format(level=level) + "\n" for level in range(depth)) + (
+        "    " * depth + "held = subprocess\n"
+    )
+    budget = 20 * depth
+
+    def counted(node: ast.AST, state: dict[str, frozenset[str]]) -> dict[str, frozenset[str]]:
+        nonlocal budget
+        budget -= 1
+        assert budget > 0, "a flow takes each loop body a bounded number of times"
+        if isinstance(node, ast.Assign):
+            return decide_path_resolution.rebound(state, ["held"], frozenset({"subprocess"}))
+        return state
+
+    ended = decide_path_resolution.flow_bound(ast.parse(source).body, {}, counted)
+
+    assert ended == {"held": frozenset({"subprocess"})}, "the loops' binding holds after them"
+
+
+@pytest.mark.parametrize(
+    ("body", "reported"),
+    [
+        pytest.param("    held = lstat\n", ["lstat"], id="a-read-imported-by-its-name"),
+        pytest.param(
+            "    held = getattr(os, 'lstat')\n", ["getattr(os, 'lstat')"], id="a-read-taken-by-text"
+        ),
+        pytest.param(
+            "    held = vars(os)['lstat']\n", ["vars(os)['lstat']"], id="a-namespaces-item"
+        ),
+        pytest.param("    found = taken(PATH)\n", ["taken"], id="a-module-alias-called"),
+        pytest.param("    held = os.lstat\n", ["os.lstat"], id="control-an-attribute-of-a-module"),
+    ],
+)
+def test_a_read_bound_to_a_name_in_a_class_body_is_held_there(
+    body: str, reported: list[str]
+) -> None:
+    """A read a class body binds to a name is held where it is bound, since a call through the
+    class's attribute is not followed, and a class body sees the names its module binds to a
+    read (``taken = getattr(os, 'lstat')``, ``from os import lstat``)."""
+    tree = ast.parse(
+        f"import os\nfrom os import lstat\n\ntaken = getattr(os, 'lstat')\n\n\nclass C:\n{body}"
+    )
+    context = _helper_context(sources={"m.py": tree}, imports=decide_path_resolution.imported(tree))
+    found = decide_path_scan.module_reads(context, tree)
+
+    assert [call.call for call in found.raw.get("C", [])] == reported, (
+        "the guard holds a read a class body binds to a name"
+    )
 
 
 @pytest.mark.parametrize(
@@ -7016,6 +7252,18 @@ def test_an_annotation_holds_a_read_only_where_python_evaluates_it(
             id="a-member-reader-taken-from-a-dict-its-module-builds",
         ),
         pytest.param(
+            "_OWN = {'_read_directory': zipimport._read_directory}\n",
+            "_OWN['_read_directory'](archive)",
+            ["_OWN['_read_directory']"],
+            id="a-directory-reader-taken-from-a-dict-its-module-builds",
+        ),
+        pytest.param(
+            "_OWN = {'zipimporter.get_resource_reader': zipimport.zipimporter.get_resource_reader}\n",
+            "_OWN['zipimporter.get_resource_reader'](loader, fullname)",
+            ["_OWN['zipimporter.get_resource_reader']"],
+            id="a-resource-reader-taken-from-a-dict-its-module-builds",
+        ),
+        pytest.param(
             "_OWN = {}\n",
             "_OWN['zipimporter.get_filename'](archive)",
             [],
@@ -7037,6 +7285,61 @@ def test_a_read_taken_from_a_mapping_its_module_builds_is_a_read(
     assert [read.call for read in found.raw.get("f", [])] == reported, (
         "the guard reads a function its module keeps in a mapping by the key it is taken by"
     )
+
+
+@pytest.mark.parametrize(
+    ("body", "reported"),
+    [
+        pytest.param(
+            "    own = _OWN['_get_data']\n"
+            + "    def reader(archive, entry):\n        return own(archive, entry)\n"
+            + "    return reader\n",
+            {"outer.<locals>.reader": ["own"]},
+            id="a-member-reader-in-an-enclosing-function",
+        ),
+        pytest.param(
+            "    own = _OWN['_get_data']\n"
+            + "    def wrapped():\n        def reader(archive, entry):\n"
+            + "            return own(archive, entry)\n        return reader\n"
+            + "    return wrapped\n",
+            {"outer.<locals>.wrapped.<locals>.reader": ["own"]},
+            id="a-member-reader-two-functions-out",
+        ),
+        pytest.param(
+            "    own = _OWN['_get_data']\n"
+            + "    def reader(own, archive, entry):\n        return own(archive, entry)\n"
+            + "    return reader\n",
+            {},
+            id="control-a-parameter-hides-the-enclosing-reader",
+        ),
+        pytest.param(
+            "    own = _OWN['_get_data']\n"
+            + "    def reader(archive, entry):\n        own = supplied\n"
+            + "        return own(archive, entry)\n    return reader\n",
+            {},
+            id="control-a-local-binding-hides-the-enclosing-reader",
+        ),
+        pytest.param(
+            "    def first():\n        own = _OWN['_get_data']\n"
+            + "    def reader(archive, entry):\n        return own(archive, entry)\n"
+            + "    return reader\n",
+            {},
+            id="control-a-siblings-reader-is-not-in-scope",
+        ),
+    ],
+)
+def test_an_archive_reader_alias_is_followed_from_its_enclosing_function(
+    body: str, reported: dict[str, list[str]]
+) -> None:
+    """A nested archive reader calls a callable the enclosing function took from its module's
+    table, unless its own parameter or binding hides that callable."""
+    tree = ast.parse(f"_OWN = {{}}\n\n\ndef outer():\n{body}")
+    context = _helper_context(sources={"m.py": tree})
+    found = decide_path_scan.module_reads(context, tree)
+
+    assert {
+        function: [call.call for call in calls] for function, calls in found.raw.items()
+    } == reported, "a nested archive reader retains its enclosing callable alias"
 
 
 @pytest.mark.parametrize(

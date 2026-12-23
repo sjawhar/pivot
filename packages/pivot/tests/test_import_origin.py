@@ -455,6 +455,27 @@ def test_a_module_read_that_reaches_the_recursion_bound_is_read_again_at_a_fixed
     assert found == "served.py"
 
 
+def test_the_interpreter_keeps_the_first_read_with_no_answer_its_packages_processes_name() -> None:
+    """Three package processes report, the second and third each naming a read that got no
+    answer: the interpreter keeps the second's, for its own report to name where it named none
+    of its own (`import_origin.report_worker_origins`); a forked copy, which forgets every fact
+    first, starts with none."""
+    restored = types.ModuleType("vr_restored")
+    vars(restored).update(PLATFORM_LIMITS=list[str](), read_answer=restored_load.read_answer)
+    facts = import_origin._Facts(restored)
+
+    for slow_read in (None, "the second's", "the third's"):
+        facts.merge(
+            import_origin.Report(
+                origins={}, observed=(), conflicts=(), platform_limits=[], slow_read=slow_read
+            )
+        )
+    kept = facts.slow_read
+    facts.clear()
+
+    assert (kept, facts.slow_read) == ("the second's", None)
+
+
 @pytest.mark.parametrize(
     "noted",
     [

@@ -1778,7 +1778,6 @@ async def test_s3_remote_reuses_session_across_methods(
     test_file.write_text("content")
     await r.upload_file(test_file, "abc123def4567890")
 
-    # Session created once in __init__; both methods share it via self._session.client()
     assert mock_session_class.call_count == 1
 
 

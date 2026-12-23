@@ -76,7 +76,7 @@ from pivot.engine.types import (
 )
 from pivot.executor import core as executor_core
 from pivot.executor import settle, worker
-from pivot.remote import protocol, run_cache
+from pivot.remote import protocol, run_cache, s3_loop
 from pivot.storage import artifact_lock, cache, disk, lock, run_writes
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
@@ -3334,9 +3334,11 @@ class Engine:
         Whatever happens, a handle no worker took is let go, the stage stops counting as
         settling, and the main loop's wait is woken (``_notify_progress``); unless the task ends
         the run, the next ready stages are started. The settle runs on one of the run's own
-        threads (``_RunScope.settle_limiter``). A stage the settle caches records its decided
-        result for the stages that read its outputs (``_RunScope.decided_results``), which each
-        settle takes its dependency hashes from.
+        threads (``_RunScope.settle_limiter``), and an MFA prompt its remote read asks shows on
+        the run's loop where that loop runs on the main thread, whose first Ctrl-C ends it
+        (``s3_loop.prompts_on_the_main_loop``), as it did in a worker. A stage the settle caches
+        records its decided result for the stages that read its outputs
+        (``_RunScope.decided_results``), which each settle takes its dependency hashes from.
 
         With ``ahead``, the stage settles ahead of its start (``_settle_ahead``): what its settle
         decided, or its error, waits for that start (``_take_turn``). A stage that never starts
@@ -3347,21 +3349,22 @@ class Engine:
         settled: settle.Settled | None = None
         try:
             try:
-                settled = await anyio.to_thread.run_sync(
-                    functools.partial(
-                        settle.settle_stage,
-                        stage_name,
-                        request,
-                        scope.cache_dir,
-                        remote=self._run_remote_run_cache,
-                        remote_unreachable=self._remote_unreachable,
-                        producers=scope.decided_results(),
-                        on_lock_status=self._lock_waiter(stage_name, ahead),
-                        read_dbs=scope.state_dbs,
-                        stop=self._settle_stop,
-                    ),
-                    limiter=scope.settle_limiter,
-                )
+                with s3_loop.prompts_on_the_main_loop():
+                    settled = await anyio.to_thread.run_sync(
+                        functools.partial(
+                            settle.settle_stage,
+                            stage_name,
+                            request,
+                            scope.cache_dir,
+                            remote=self._run_remote_run_cache,
+                            remote_unreachable=self._remote_unreachable,
+                            producers=scope.decided_results(),
+                            on_lock_status=self._lock_waiter(stage_name, ahead),
+                            read_dbs=scope.state_dbs,
+                            stop=self._settle_stop,
+                        ),
+                        limiter=scope.settle_limiter,
+                    )
                 # Its settle's read of the remote happened, and a remote found unreachable is not
                 # read again in this run, whether or not a stage settled ahead starts
                 self._report_remote_read(settled)

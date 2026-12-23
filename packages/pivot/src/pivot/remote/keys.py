@@ -16,6 +16,7 @@ import contextvars
 import functools
 import io
 import os
+import queue
 import re
 import tempfile
 import threading
@@ -250,24 +251,73 @@ def check_digest(expected_hash: str, actual_hash: str, location: str) -> None:
         )
 
 
+class _Steps:
+    """A daemon thread that runs blocking calls one after another, in the order given, each in
+    the context that gave it, until it is ended."""
+
+    def __init__(self) -> None:
+        self._calls: queue.SimpleQueue[Callable[[], None] | None] = queue.SimpleQueue()
+        threading.Thread(target=self._serve, name="pivot-blocking-io", daemon=True).start()
+
+    def _serve(self) -> None:
+        while (call := self._calls.get()) is not None:
+            call()
+
+    def run[T](self, call: Callable[[], T]) -> concurrent.futures.Future[T]:
+        """What ``call`` returns or raises, once the thread ran it after the calls given before."""
+        done = concurrent.futures.Future[T]()
+        context = contextvars.copy_context()
+
+        def ran() -> None:
+            try:
+                done.set_result(context.run(call))
+            except BaseException as error:  # noqa: BLE001 - the awaiting task gets it
+                done.set_exception(error)
+
+        self._calls.put(ran)
+        return done
+
+    def end(self) -> None:
+        """End the thread once it ran the calls given before."""
+        self._calls.put(None)
+
+
+_transfer: contextvars.ContextVar[_Steps | None] = contextvars.ContextVar(
+    "pivot_transfer_steps", default=None
+)
+
+
+@contextlib.contextmanager
+def transfer_thread() -> Iterator[None]:
+    """Run each blocking step awaited in this block (``to_its_end``) on one daemon thread,
+    started here, so a transfer starts one thread however many reads or writes it makes, and the
+    cleanup of a transfer that failed needs no thread the system could refuse, whose error would
+    take the place of the transfer's own. ``RuntimeError`` where the thread cannot start."""
+    steps = _Steps()
+    token = _transfer.set(steps)
+    try:
+        yield
+    finally:
+        _transfer.reset(token)
+        steps.end()
+
+
 async def to_its_end[T](call: Callable[[], T]) -> T:
-    """What ``call`` returns, run on a daemon thread of its own, so a blocking call holds up no
-    other task of the loop, nor waits behind other calls (as on the loop's shared pool of fixed
-    size), and awaited to its end even where the awaiting task is cancelled meanwhile, whose
-    cancellation then goes on: a thread the task stopped waiting for would go on holding what
-    ``call`` takes (a lock, a staged file) past the task's end. The end of the process waits for
-    no such thread, as it waits for the loop of S3 requests only up to its close limit
-    (``s3_loop``): a call still blocked then ends with the process, as a killed one does."""
-    done = concurrent.futures.Future[T]()
-    context = contextvars.copy_context()
-
-    def run() -> None:
-        try:
-            done.set_result(context.run(call))
-        except BaseException as error:  # noqa: BLE001 - the awaiting task gets it
-            done.set_exception(error)
-
-    threading.Thread(target=run, name="pivot-blocking-io", daemon=True).start()
+    """What ``call`` returns, run on the daemon thread of the transfer under way
+    (``transfer_thread``), else on one of its own, so a blocking call holds up no other task of
+    the loop, nor waits behind other calls (as on the loop's shared pool of fixed size), and
+    awaited to its end even where the awaiting task is cancelled meanwhile, whose cancellation
+    then goes on: a thread the task stopped waiting for would go on holding what ``call`` takes
+    (a lock, a staged file) past the task's end. The end of the process waits for no such
+    thread, as it waits for the loop of S3 requests only up to its close limit (``s3_loop``): a
+    call still blocked then ends with the process, as a killed one does."""
+    steps = _transfer.get()
+    if steps is None:
+        steps = _Steps()
+        done = steps.run(call)
+        steps.end()
+    else:
+        done = steps.run(call)
     running = asyncio.wrap_future(done)
     cancelled: asyncio.CancelledError | None = None
     while not running.done():
@@ -321,11 +371,14 @@ async def atomic_download(
     ``download_verified`` writes the object into the existing temporary file it is given and
     raises unless the bytes match their expected hash; only then does the file reach
     ``local_path``, so a failed or corrupt download leaves nothing behind. The staging, a wait
-    for the cache prefix's lock included, the placing and the cleanup each run on a daemon
-    thread of their own (``to_its_end``), so a download waiting for that lock holds up no other
-    request of the loop, and a cancelled download ends only once its staged file and lock are
-    let go; at the end of the process nothing waits for them, and a staged file left then is
-    swept as a killed download's is.
+    for the cache prefix's lock included, each write of ``download_verified``
+    (``stream_to_fd``), the placing and the cleanup run on one daemon thread the download starts
+    (``transfer_thread``), so a download waiting for that lock holds up no other request of the
+    loop, a cancelled download ends only once its staged file and lock are let go, and the
+    cleanup of a failed one starts no thread whose refusal would hide why it failed. At the end
+    of the process nothing waits for them: a cache object's staged file left then is swept as a
+    killed download's is (``cache.staged_cache_file``), but the ``.pivot_download_*`` file
+    staged beside any other ``local_path`` stays, as nothing sweeps that directory.
 
     Args:
         overwrite: Replace an existing file at local_path. When False, local_path is a cache
@@ -333,14 +386,17 @@ async def atomic_download(
             download is staged so a killed one is swept (``cache.staged_cache_file``).
         readonly: If True, set file permissions to 0o444 (for cache files).
     """
-    stack = contextlib.ExitStack()
-    try:
-        tmp_path = await to_its_end(
-            functools.partial(_staged, stack, local_path, overwrite=overwrite)
-        )
-        await download_verified(tmp_path)
-        await to_its_end(
-            functools.partial(_placed, tmp_path, local_path, overwrite=overwrite, readonly=readonly)
-        )
-    finally:
-        await to_its_end(stack.close)
+    with transfer_thread():
+        stack = contextlib.ExitStack()
+        try:
+            tmp_path = await to_its_end(
+                functools.partial(_staged, stack, local_path, overwrite=overwrite)
+            )
+            await download_verified(tmp_path)
+            await to_its_end(
+                functools.partial(
+                    _placed, tmp_path, local_path, overwrite=overwrite, readonly=readonly
+                )
+            )
+        finally:
+            await to_its_end(stack.close)

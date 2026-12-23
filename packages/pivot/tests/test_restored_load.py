@@ -20,7 +20,7 @@ import sys
 import types
 import zipfile
 import zipimport
-from typing import TYPE_CHECKING, cast, override
+from typing import TYPE_CHECKING, NamedTuple, cast, override
 
 import pytest
 import xxhash
@@ -1002,11 +1002,11 @@ def _helper_loader(name: str) -> type:
     return cast("type", namespace[name])
 
 
-def _helper_named(module: str, loader: str, read: str) -> str:
-    """The words of a child's note of `module` that name its loader class `vr_loaders.<loader>`
+def _helper_named(module: str, loader: str, read: str, owner: str = "vr_loaders") -> str:
+    """The words of a child's note of `module` that name its loader class `<owner>.<loader>`
     and the read of its own the child cannot serve: `get_data` or `path_stats`, read from the
     class, or `get_code`, judged at the load."""
-    return f"module '{module}' loads through vr_loaders.{loader}, whose {read} "
+    return f"module '{module}' loads through {owner}.{loader}, whose {read} "
 
 
 # The import hook a `sitecustomize` puts first in the rows that start interpreters: a table that
@@ -1898,43 +1898,53 @@ def _vr_late_import():
 threading.Thread(target=_vr_late_import, daemon=True).start()
 """
 
-# By case: what the `sitecustomize` adds to `_PLAIN_NOTED_HOOK`, the module that waits for a
-# thread that imports `MODULE`, and whether the note of that import counts in a probe child and
-# in the confirming interpreter: a thread the module starts that runs only C code, whose stack
-# shows no frame but the import system's; one whose target is `importlib.import_module`, code of
-# no module startup's end held in either child; one whose target is startup's own code; and a
-# thread startup starts on `importlib.import_module` where startup imports `importlib.abc`,
-# which makes `importlib` startup's in a probe child but not in the confirming interpreter,
-# whose program imported `importlib` before startup: the gap `Overlay.run_startup` names.
-_PLAIN_THREAD_NOTES: dict[str, tuple[str, str, bool, bool]] = {
-    "a-thread-that-runs-only-c-code": (
+
+class _PlainThreadNote(NamedTuple):
+    """What the `sitecustomize` adds to `_PLAIN_NOTED_HOOK`, the module that waits for a thread
+    that imports `MODULE`, and whether the note of that import counts in a probe child and in
+    the confirming interpreter."""
+
+    added: str
+    waiting: str
+    counts_in_a_probe: bool
+    counts_in_the_confirming_interpreter: bool
+
+
+# By case: a thread the module starts that runs only C code, whose stack shows no frame but the
+# import system's; one whose target is `importlib.import_module`, code of no module startup's end
+# held in either child; one whose target is startup's own code; and a thread startup starts on
+# `importlib.import_module` where startup imports `importlib.abc`, which makes `importlib`
+# startup's in a probe child but not in the confirming interpreter, whose program imported
+# `importlib` before startup: the gap `Overlay.run_startup` names.
+_PLAIN_THREAD_NOTES = {
+    "a-thread-that-runs-only-c-code": _PlainThreadNote(
         "",
         "import _thread\nimport functools\n\n"
         + "_thread.start_joinable_thread(functools.partial(__import__, 'MODULE')).join()\n",
-        True,
-        True,
+        counts_in_a_probe=True,
+        counts_in_the_confirming_interpreter=True,
     ),
-    "a-thread-whose-target-is-importlib-import-module": (
+    "a-thread-whose-target-is-importlib-import-module": _PlainThreadNote(
         "",
         "import importlib\nimport threading\n\n"
         + "_vr = threading.Thread(target=importlib.import_module, args=('MODULE',))\n"
         + "_vr.start()\n_vr.join()\n",
-        True,
-        True,
+        counts_in_a_probe=True,
+        counts_in_the_confirming_interpreter=True,
     ),
-    "a-thread-whose-target-is-startups-code": (
+    "a-thread-whose-target-is-startups-code": _PlainThreadNote(
         "",
         "import sitecustomize\nimport threading\n\n"
         + "_vr = threading.Thread(target=sitecustomize._vr_startups_import)\n"
         + "_vr.start()\n_vr.join()\n",
-        False,
-        False,
+        counts_in_a_probe=False,
+        counts_in_the_confirming_interpreter=False,
     ),
-    "a-startup-thread-on-import-module-where-startup-imports-importlib": (
+    "a-startup-thread-on-import-module-where-startup-imports-importlib": _PlainThreadNote(
         _STARTUP_IMPORTLIB_THREAD,
         "import sitecustomize\n\nsitecustomize.VR_DONE.wait(60)\n",
-        False,
-        True,
+        counts_in_a_probe=False,
+        counts_in_the_confirming_interpreter=True,
     ),
 }
 
@@ -1963,16 +1973,16 @@ def test_a_probe_judges_a_threads_note_by_the_frames_its_stack_shows(
     root = _helper_probe_project(tmp_path, monkeypatch, "colorsys")
     library = tmp_path.resolve() / "library"
     (library / "vr_threaded.py").write_text("VALUE = 1\n")
-    added, waiting, counts, _counts_in_confirming = _PLAIN_THREAD_NOTES[case]
+    note = _PLAIN_THREAD_NOTES[case]
     startup = tmp_path / "startup"
     startup.mkdir()
     (startup / "sitecustomize.py").write_text(
-        _helper_plain_noted_hook(library, "vr_threaded", "vr_wrap", added)
+        _helper_plain_noted_hook(library, "vr_threaded", "vr_wrap", note.added)
     )
     monkeypatch.setenv("PYTHONPATH", str(startup))
     plain = tmp_path.resolve() / "plain"
     plain.mkdir()
-    (plain / "vr_wrap.py").write_text(waiting.replace("MODULE", "vr_threaded"))
+    (plain / "vr_wrap.py").write_text(note.waiting.replace("MODULE", "vr_threaded"))
     monkeypatch.syspath_prepend(str(plain))
     children = {
         "worker": admission.ChildModules(
@@ -1985,8 +1995,8 @@ def test_a_probe_judges_a_threads_note_by_the_frames_its_stack_shows(
         root,
         children,
         stores,
-        "module 'vr_threaded' loads through sitecustomize.OwnData, whose get_data "
-        if counts
+        _helper_named("vr_threaded", "OwnData", "get_data", owner="sitecustomize")
+        if note.counts_in_a_probe
         else None,
     )
 
@@ -2450,16 +2460,32 @@ def test_a_broken_extension_is_not_named_as_a_scratch_location_limit(
     assert restored_load.PLATFORM_LIMITS == []
 
 
+class _RefusingStream(io.StringIO):
+    """A standard error the program closed the descriptor beneath: each write fails."""
+
+    @override
+    def write(self, s: str) -> int:
+        raise OSError(errno.EBADF, "Bad file descriptor")
+
+
+_SCRATCH_REFUSED = (
+    "/proc/self/fd/5: failed to map segment from shared object: Operation not permitted"
+)
+
+
 @pytest.mark.parametrize(
-    ("message", "limited"),
+    ("message", "stderr_refuses", "limited"),
     [
+        pytest.param(_SCRATCH_REFUSED, False, True, id="the-scratch-copy-refused"),
         pytest.param(
-            "/proc/self/fd/5: failed to map segment from shared object: Operation not permitted",
+            _SCRATCH_REFUSED,
             True,
-            id="the-scratch-copy-refused",
+            True,
+            id="the-scratch-copy-refused-where-standard-error-refuses-the-line",
         ),
         pytest.param(
             "dynamic module does not define module export function (PyInit__native)",
+            False,
             False,
             id="a-broken-extension",
         ),
@@ -2470,6 +2496,7 @@ def test_the_confirming_interpreter_reports_the_platform_limit_its_imports_meet(
     monkeypatch: pytest.MonkeyPatch,
     mocker: "MockerFixture",
     message: str,
+    stderr_refuses: bool,
     limited: bool,
 ) -> None:
     """`import_origin.report_worker_origins`, made in this process and importing there
@@ -2477,7 +2504,8 @@ def test_the_confirming_interpreter_reports_the_platform_limit_its_imports_meet(
     `vr_px`, whose `__init__` imports the restored extension `vr_px._native`, created from its
     private copy. Where the platform refuses that copy, the report names the limit whatever the
     origin it reports, so the parent names it whatever the interpreter's exit status
-    (`view_finder.named_failure`); a broken extension names none."""
+    (`view_finder.named_failure`), also where the program closed standard error, so the line
+    naming the limit there cannot be written; a broken extension names none."""
     root = tmp_path.resolve()
     package = root / "a" / "vr_px"
     package.mkdir(parents=True)
@@ -2491,6 +2519,8 @@ def test_the_confirming_interpreter_reports_the_platform_limit_its_imports_meet(
     }
     mocker.patch("_imp.create_dynamic", autospec=True, side_effect=ImportError(message))
     monkeypatch.setattr(restored_load, "PLATFORM_LIMITS", list[str]())
+    if stderr_refuses:
+        monkeypatch.setattr(sys, "stderr", _RefusingStream())
     stdin = "\0".join(
         [
             import_origin.HERE,
@@ -2523,7 +2553,7 @@ def test_the_confirming_interpreter_reports_the_platform_limit_its_imports_meet(
         envelope = cast("dict[str, object]", ast.literal_eval(report.read()))
 
     origin = cast("dict[str, tuple[tuple[str, ...], bool]]", envelope["origins"])["vr_px.sub"][0]
-    assert origin[0] == "unknown", origin
+    assert origin == ("unknown", f"ImportError: {message}"), origin
     named = view_finder.named_failure(envelope, b"")
     assert (named is not None) is limited, envelope
     if limited:
@@ -2707,6 +2737,12 @@ _SLOW = restored_records.SLOW_READ.format("/p/vr_slow.py")
             b"started a line" + f"\n{_SLOW}\n".encode() + b"Traceback\n",
             _SLOW,
             id="a-slow-read-on-stderr-where-no-report-was-read",
+        ),
+        pytest.param(
+            None,
+            f"{_SLOW}\nPivot prediction platform limit: three\n".encode(),
+            "Pivot prediction platform limit: three",
+            id="a-platform-limit-after-a-slow-read-on-stderr-where-no-report-was-read",
         ),
         pytest.param(
             {"platform_limits": [], "slow_read": None},

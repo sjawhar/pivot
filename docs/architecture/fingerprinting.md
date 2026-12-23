@@ -1204,30 +1204,35 @@ Limits of the comparison:
   writes each answer on a thread of its own, so they and the relayed asks wait for no answer of the
   other's, even a relayed answer nothing reads once the last package ended. An own ask whose answer
   has not come when the interpreter's report is due fails then, as does every later own ask
-  (`restored_records.RecordsBackend.bound_asks`). An own ask whose wait the program's code cut
-  short (a signal handler that raised) also fails, as does every later own ask. The interpreter's
-  report names the first such read (`restored_records.RecordsBackend.failed_read`). Before
-  reporting, it waits for an own ask still out on another thread, including a daemon thread, to
-  end, no later than the report's due time. It also writes the read on a line of its own on
-  standard error, for an end with no report. Pivot takes no answer of that child, whatever its
-  code did with the failed read: site's startup goes on past a `sitecustomize` or `.pth` line that
-  raised, and a thread's code can catch the error. The check places each name by its own lookup,
-  naming that read once (`view_finder.named_failure`). A probe child of the pool's check bounds its
-  own asks by the time its report is due too (`import_origin.report_due`: Pivot ends it 120 s
-  after it starts it, its report due 10 s before). It names such a read in its report the same
-  way, and the check refuses every suspect, naming the read once. A child that also met a
-  platform limit is refused naming the limit; one Pivot ends at its timeout is refused naming
-  that. Neither names the read. A slow read never holds confirmation past its time, and Pivot
+  (`restored_records.RecordsBackend.bound_asks`). An own ask an exception cuts short (a signal
+  handler that raised while the ask waited for its answer or for the pipes another own ask held, or
+  a pipe that ended mid-answer) also fails, and after a cut answer every later own ask fails at
+  once. The interpreter's report names the first such read, and the exception unless Pivot's answer
+  deadline expired (`restored_records.RecordsBackend.failed_read`, `restored_records.UNANSWERED_READ`).
+  Before reporting, it waits for every own ask still out, on any thread, a daemon thread's
+  included, each of which ends by the report's due time; it writes the read on a line of its own on
+  standard error too, once that ask let the pipes go, for an end with no report. A package's
+  process, a forked copy or a new interpreter, names such a read in its report as well, and the
+  confirming interpreter keeps the first one a package's process names, which its report names
+  where it names none of its own (`import_origin._Facts.merge`). Pivot takes no answer of that
+  child, whatever its code did with the failed read: site's startup goes on past a `sitecustomize`
+  or `.pth` line that raised, and a thread's code can catch the error. The worker-import check
+  places each name by its own lookup, refusing only where that place differs from the module this
+  process holds (`view_finder.named_failure`). A probe child of the pool's check bounds its own
+  asks by the time its report is due too (`import_origin.report_due`: Pivot ends it 120 s after it
+  starts it, its report due 10 s before). It names such a read in its report the same way, and the
+  check refuses every suspect, naming the read once. A child that also met a platform limit names
+  the limit instead, and one Pivot ends at its timeout is named by that timeout, not by the program
+  it ran; neither names the read. A slow read never holds confirmation past its time, and Pivot
   takes no answer computed without the file of a read the child names. A process its import forks
   without exec asks nothing, and an interrupt as a process starts kills its group too. So a name's
-  origin and
-  note do not depend on the other names it is asked with, except where the time runs out. For a note
-  that startup's code did not make, the pool probe refuses every suspect and names the module,
-  loader and reason, even if user code catches the first refusal. A note counts for nothing in
-  either child when startup's code made it (`restored_load.Overlay.of_startup`): while site's
-  startup runs, or later on a thread other than the one that ran startup whose stack, outside the
-  import system and Pivot's own lookup, shows code of modules whose code is startup's and of no
-  other, however that thread started (`threading`, `_thread.start_new_thread`, C code calling back),
+  origin and note do not depend on the other names it is asked with, except where the time runs
+  out. For a note that startup's code did not make, the pool probe refuses every suspect and names
+  the module, loader and reason, even if user code catches the first refusal. A note counts for
+  nothing in either child when startup's code made it (`restored_load.Overlay.of_startup`): while
+  site's startup runs, or later on a thread other than the one that ran startup whose stack,
+  outside the import system and Pivot's own lookup, shows only startup code besides those systems,
+  however that thread started (`threading`, `_thread.start_new_thread`, C code calling back),
   since the start a child models takes startup's imports as they are. The modules whose code is
   startup's are those the child holds once it has imported `io`, `os` and `site`, before its program
   imports anything else (`restored_load.start_imports`), and those that site's startup first loads
@@ -1240,17 +1245,16 @@ Limits of the comparison:
   startup did not first load `importlib`, and always in the confirming interpreter, whose program
   loads `importlib` before startup. A package a startup thread starts importing near the end of
   startup is startup's where its import began before startup ended and not where it began after,
-  so whether a later note
-  of that import counts depends on that timing. A module the confirming interpreter's program loaded
-  before startup that startup also imports is startup's in a probe child, whose program loads none,
-  but not in the confirming interpreter, which then counts a note the probe child drops: it refuses
-  more, never less. A class-read note is made at lookup, so an `importlib.util.find_spec` for an
-  optional module can refuse without loading that module. A conflicting answer invalidates the
-  attempt; a cached fingerprint is checked again when any recorded answer changes, and a run
-  confirms again after each of its writes. Files the package's own code reads at import other than
-  through its loader (an `__init__` that opens a data file) are not import lookups and are not
-  recorded: through a prediction's view, the confirming interpreter reads them from the disk, not as
-  the run's earlier writes leave them.
+  so whether a later note of that import counts depends on that timing. A module the confirming
+  interpreter's program loaded before startup that startup also imports is startup's in a probe
+  child, whose program loads none, but not in the confirming interpreter, which then counts a note
+  the probe child drops: it refuses more, never less. A class-read note is made at lookup, so an
+  `importlib.util.find_spec` for an optional module can refuse without loading that module. A
+  conflicting answer invalidates the attempt; a cached fingerprint is checked again when any
+  recorded answer changes, and a run confirms again after each of its writes. Files the package's
+  own code reads at import other than through its loader (an `__init__` that opens a data file)
+  are not recorded: through a prediction's view, the confirming interpreter reads them from the
+  disk, not as the run's earlier writes leave them.
 - A worker of a warm pool keeps the `sys.path` it started with, while the check reads the current
   one; the two differ only when the program changes `sys.path` between runs and loky reuses the
   pool. In the same way, a pipeline object's fingerprints are kept (`ensure_fingerprint`), so
@@ -1278,53 +1282,76 @@ Limits of the comparison:
   know that reads the disk itself reads it as it stands before the run's writes. Of the path
   entries, one the run's writes remove has no finder. A zip archive a restore leaves is read as
   zipimport reads it, from the cache object the restore checks it out of. Its modules are named
-  under the archive's path as the search entry spells it, relative for a relative entry. Its
-  finder and loader is a zipimporter (`restored_archive.Loader`) whose table and member reads
-  come from those bytes. zipimport's own code runs over a namespace whose `_io` opens that
-  archive's restored bytes.
+  under the archive's path as the search entry spells it, relative for a relative entry. Its finder
+  and loader is a zipimporter (`restored_archive.Loader`). Its namespace stays tied to the archive
+  it was made for; its table, member reads and resource reader follow its current `archive`.
+  Overlay-created loaders receive the required `restored` callback, so a program's rebind before or
+  after a read follows another restored archive or another spelling of the same archive in Pivot's
+  own process as well as in a child. An untouched other archive uses zipimport's own disk reads.
 
   `restored_archive._DATA_PATH` contains `_io`, `_read_directory`, `_get_data`, `_get_module_code`,
   `_unmarshal_code`, `_get_pyc_source`, and `zipimporter`'s `__init__`, `_get_files`, `get_data`,
-  `get_code`, `get_source`, `get_filename`, `load_module` and `get_resource_reader`. A name
-  belongs here when its own code, called through a reference the program captured, opens the
-  archive's file, itself or through `_get_data`, `_read_directory` or `_io`, or when its
-  replacement can supply a table or bytes not from the restored archive. When the program
-  replaces one of these names, including with a pass-through, the importer reads the archive as
-  the disk stood before the run, table and bytes alike (`restored_archive.data_path_replaced`).
-  Pivot asks the path hook and a held zipimport finder as they are, and a restored loader
-  supplies the disk's own table.
+  `get_code`, `get_source`, `get_filename`, `load_module` and `get_resource_reader`. A name belongs
+  here when its own code, called through a captured reference, opens the archive's file, itself or
+  through `_get_data`, `_read_directory` or `_io`, or when its replacement can supply a table or
+  bytes not from the restored archive. A replacement of the C `_io` module's `open_code` counts too,
+  even where the module itself was not replaced. When the program replaces one of these names,
+  including with a pass-through, the importer reads the archive as the disk stood before the run,
+  table and bytes alike (`restored_archive.data_path_replaced`). Pivot asks the path hook and a held
+  zipimport finder as they are; a restored loader supplies the disk's table, and child tables
+  supplied from restored bytes give way to disk tables.
 
   Off the data path are `_unpack_uint16`/`32`/`64`, `_get_decompress_func`, `_compile_source`,
   `_normalize_line_endings`, `_get_mtime_and_size_of_source`, `find_spec`, `is_package`,
-  `exec_module`, and every unlisted name, including the search order. Their replacements keep
-  the run's answer where they leave archive reads with zipimport's modeled code. An off-path
-  replacement that opens the archive file itself at offsets it was handed, as one of
-  `exec_module` can through `self._get_files()`, reads the disk with the restored table. A
-  data-path function whose `__code__` the program changes in place can do the same: the identity
-  check detects no replacement. Both are accepted file-read cases. Program edits to
-  `_zip_directory_cache` remain unfollowed.
+  `exec_module`, and every unlisted name, including the search order. Their replacements keep the
+  run's answer where they leave archive reads with zipimport's modeled code. An off-path replacement
+  that opens the archive file itself at offsets it was handed, as one of `exec_module` can through
+  `self._get_files()`, reads the disk with the restored table. An in-place `__code__` change is not
+  classified as a data-path identity replacement and can itself open a file at those offsets too.
+  Those are the program's own file reads, the accepted file-read case. Pivot refreshes a copied
+  zipimport function when its code or defaults change, so a later call runs the current code.
 
-  While a child's overlay is installed, zipimport's own member reader (`zipimport._get_data`, a
-  function as in a worker) reads an entry of the restored table from its restored bytes and an
-  entry read from the disk's table from the disk. A served reader counts as zipimport's own for
-  the data-path check. In Pivot's own process no reader is served, so a direct program call of
-  zipimport's own `_get_data` reads the disk as it stood before the run. A missing archive
-  produces the open's error; a missing member produces the table lookup's `KeyError`, which a
-  start before the run encounters. A direct program call of `_read_directory` reads the disk too.
+  While a child's overlay is installed, zipimport's own directory reader and member reader are
+  served over the bytes the run's writes leave. Its directory cache therefore holds the restored
+  directory of an archive those writes touch. The loader follows a program's clear, deletion,
+  replacement or in-place edit of that cache; a missing entry is re-read from the restored archive.
+  Plain entries the program places there read restored bytes at the offsets it supplied, as
+  zipimport reads the run's file at those offsets. A direct member-reader call with another
+  archive's path keeps its given offsets; rebinding a loader instead gets the new archive's own
+  table. An entry a program's own reader read off disk and did not put into that cache reads disk
+  bytes. Served readers count as zipimport's own for the data-path check. In Pivot's own process no
+  reader is served, so a direct call of `_get_data` or `_read_directory` reads the disk as it stood
+  before the run. A missing file meets its open's error; a same-archive disk pairing whose table
+  lacks the member meets that table lookup's `KeyError`.
 
-  When program code rebinds a Pivot loader's archive after a read, or changes zipimport code to
-  open another archive, a member read through zipimport's own reader uses the table of the
-  archive whose bytes it opens rather than the original restored offsets. zipimport's warnings
-  use its current registry: the namespace receives that registry before `_warnings.warn` is
-  looked up and called. A program's warning hook therefore runs, and warnings from modules run
-  by `load_module` at a higher stack level share the registry. None of these is noted or refused.
-  A prediction keeps an archive's digest and directory for its view and reads only the members a
-  lookup selects. Where
-  only a download of the run publishes that object, its bytes are read from the remote and looked up
-  in memory by zipimport's own reading code run over those bytes (`restored_archive.spec`), not
-  `zipfile`'s, and no file is written, so each check and error is zipimport's own: no member's CRC
-  is checked, and a member of any other compression method than stored is inflated as deflate (so
-  bzip2 and lzma raise `zlib.error`). Of the path entry finders, only one whose `find_spec` is
+  In Pivot's own process, while a lookup of a restored archive runs, zipimport's cache reads, on
+  that lookup's thread alone, as the restored table over the cache that stood, so a program's edit
+  of it during the lookup (a replaced `find_spec` that deletes or shortens an entry, then hands on
+  to zipimport's own) is followed as the run's zipimport follows it and kept for the next lookup of
+  that archive in the prediction; every other thread reads and edits the cache that stood, which
+  zipimport holds again once no lookup runs (`restored_archive._LookupCache`). `pkgutil.get_importer`
+  likewise gives, on that thread alone, the importer the run's writes leave
+  (`restored_load.Overlay.get_importer`), as it does while a child's overlay is installed, so
+  `pkgutil.iter_modules` lists an archive the run restores where none stood, or one zipimport's
+  finder already holds; a third-party importer held for the entry is asked as it is. A program
+  that rebinds `zipimport._zip_directory_cache` or `pkgutil.get_importer` itself during such a
+  lookup rebinds it for every thread, and its value is left in place. `pkgutil`'s listing of a
+  plain directory reads the disk as it stood before the run: it lists a `FileFinder`'s directory
+  with `os.listdir`, the accepted file-read case. A table a program builds from its own read of
+  the archive file is the accepted direct-file-read case.
+
+  At the `_warnings` lookup, the namespace receives zipimport's current warning registry and returns
+  the exact `_warnings` value zipimport holds. There is no stand-in warning frame or altered
+  argument list. A program's warning hook runs with zipimport's caller and arguments, a replacement
+  of the whole `_warnings` value shares the registry too, and warnings from modules run by
+  `load_module` at a higher stack level use that registry. Quiet directory parsing creates none.
+  None of these supported reads is noted or refused. A prediction keeps an archive's digest and
+  directory for its view and reads only the members a lookup selects. Where only a download of the
+  run publishes that object, its bytes are read from the remote and looked up in memory by
+  zipimport's own reading code run over those bytes (`restored_archive.spec`), not `zipfile`'s, and
+  no file is written, so each check and error is zipimport's own: no member's CRC is checked, and a
+  member of any other compression method than stored is inflated as deflate (so bzip2 and lzma
+  raise `zlib.error`). Of the path entry finders, only one whose `find_spec` is
   Python's `FileFinder.find_spec`, whichever hook made it, reads a directory through the view, with
   its own suffixes in its order (the default suffixes read when used, so one a program adds counts);
   zipimport's reads an archive the run's writes change through the view as above and answers as it

@@ -45,6 +45,8 @@ from pivot.executor import admission
 from pivot.executor import core as executor_core
 from pivot.storage import cache, listing, lock, restore_record, workspace
 from tests import conftest, editable_finders, helpers, installed_dists
+from tests import test_import_origin as origins
+from tests import test_import_origin_relay as relay_rows
 from tests import test_import_origin_site as site_startup
 
 if TYPE_CHECKING:
@@ -4640,30 +4642,6 @@ def test_a_module_a_restore_leaves_on_pythonpath_replaces_no_start_of_a_probe(
 # root first on the search path (`_PUTS_ROOT_FIRST`); and the modules the child imports on its
 # start path, after startup.
 _PUTS_ROOT_FIRST = "import sys\n\nsys.path.insert(0, ROOT)\n"
-# A `sitecustomize` that first does what its case does to standard error, then imports `vr_slow`,
-# catching `OSError`, so that site writes nothing there of the failed read.
-_SLOW_AFTER = "import os\n\n{}\ntry:\n    import vr_slow\nexcept OSError:\n    pass\n"
-# A `sitecustomize` whose daemon thread, which the end of the program does not wait for, imports
-# `vr_late`; startup goes on once that import ended or Pivot started reading its file (`reading`).
-_DAEMON_ASK = """\
-import os
-import threading
-import time
-
-_vr_done = threading.Event()
-
-
-def _vr_late():
-    try:
-        import vr_late
-    finally:
-        _vr_done.set()
-
-
-threading.Thread(target=_vr_late, daemon=True).start()
-while not (_vr_done.is_set() or os.path.exists(READING)):
-    time.sleep(0.02)
-"""
 _SLOW_PROBE_CASES = {
     "sitecustomize": (dict[str, str](), "startup/sitecustomize.py", ("colorsys",)),
     "pth-line-module": (
@@ -4681,7 +4659,7 @@ _SLOW_PROBE_CASES = {
     ),
     "stderr-on-dev-null": (
         {
-            "startup/sitecustomize.py": _SLOW_AFTER.format(
+            "startup/sitecustomize.py": relay_rows._SLOW_AFTER.format(
                 "os.dup2(os.open(os.devnull, os.O_WRONLY), 2)"
             )
         },
@@ -4689,17 +4667,21 @@ _SLOW_PROBE_CASES = {
         ("colorsys",),
     ),
     "stderr-closed": (
-        {"startup/sitecustomize.py": _SLOW_AFTER.format("os.close(2)")},
+        {"startup/sitecustomize.py": relay_rows._SLOW_AFTER.format("os.close(2)")},
         "startup/vr_slow.py",
         ("colorsys",),
     ),
     "stderr-mid-line": (
-        {"startup/sitecustomize.py": _SLOW_AFTER.format("os.write(2, b'a line not ended')")},
+        {
+            "startup/sitecustomize.py": relay_rows._SLOW_AFTER.format(
+                "os.write(2, b'a line not ended')"
+            )
+        },
         "startup/vr_slow.py",
         ("colorsys",),
     ),
     "daemon-thread": (
-        {"startup/sitecustomize.py": _DAEMON_ASK},
+        {"startup/sitecustomize.py": relay_rows._DAEMON_ASK},
         "startup/vr_late.py",
         ("colorsys",),
     ),
@@ -4736,11 +4718,11 @@ def test_a_probe_whose_own_read_outlasts_its_bound_gives_no_answer(
     imports, catching `OSError`, a module the `sitecustomize` imports, catching `OSError`, once
     it moved standard error to `/dev/null`, closed it or wrote part of a line there, or a module
     a daemon thread of startup imports, which the end of the program does not wait for. Pivot
-    gives the probe child 20 s, its report due 10 s before. Where Pivot's read of the object
-    outlasts that time, the code that imported it goes on without the file and the child
-    computes its answer so, but its report names the read: the check refuses every suspect,
-    naming that read once, by the time the child's report was due, where it would allow
-    colorsys.py. A read that ends within it refuses as the run does."""
+    gives the probe child 12 s (20 s where the read ends in time), its report due 10 s before.
+    Where Pivot's read of the object outlasts that time, the code that imported it goes on
+    without the file and the child computes its answer so, but its report names the read: the
+    check refuses every suspect, naming that read once, by the time the child's report was due,
+    where it would allow colorsys.py. A read that ends within it refuses as the run does."""
     item = f"colorsys.py would replace module 'colorsys' ({_hidden_description('colorsys')})"
     files, restored_name, start = _SLOW_PROBE_CASES[case]
     root = _hidden_project(tmp_path, monkeypatch, {"colorsys.py": ""}, cwd="sub")
@@ -4777,7 +4759,9 @@ def test_a_probe_whose_own_read_outlasts_its_bound_gives_no_answer(
         )
     }
     monkeypatch.setenv("PYTHONPATH", str(tmp_path / "startup"))
-    monkeypatch.setattr(view_finder, "CHILD_TIMEOUT_S", 20)
+    # A read that outlasts the bound need hold the child only until its report is due,
+    # `import_origin._REPORT_MARGIN_S` before Pivot would end it.
+    monkeypatch.setattr(view_finder, "CHILD_TIMEOUT_S", 12 if slow else 20)
     started = time.monotonic()
     try:
         with pytest.raises(exceptions.HiddenDependencyError) as predicted:
@@ -4798,7 +4782,83 @@ def test_a_probe_whose_own_read_outlasts_its_bound_gives_no_answer(
         [item],
         f"starting: {restored_records.SLOW_READ.format(restored)}" if slow else None,
     )
-    assert elapsed < 20, elapsed
+    assert elapsed < view_finder.CHILD_TIMEOUT_S, elapsed
+
+
+# A start module that meets a note of a loader Pivot cannot measure, the `sitecustomize`'s
+# `OwnData` for `noted`, and catches the `SystemExit` it raises; and one that runs the selected
+# loader of the root's `vr_target` itself, without the import system, so no spec attributes that
+# load.
+_AFTER_A_SLOW_READ = {
+    "an-unmodelled-loader-note": "try:\n    import vr_noted\nexcept SystemExit:\n    pass\n",
+    "an-unattributed-load": (
+        "import importlib.util\nimport types\n\n"
+        + "spec = importlib.util.find_spec('vr_target')\n"
+        + "spec.loader.exec_module(types.ModuleType('vr_target'))\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("other", list(_AFTER_A_SLOW_READ))
+def test_a_probe_names_its_slow_read_ahead_of_another_failure(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture", other: str
+) -> None:
+    """A prediction's earlier writes restore `vr_slow`, from an object only the run's download
+    publishes, which the probe child's `sitecustomize` imports, catching `OSError`, once it moved
+    standard error to `/dev/null`; Pivot's read of it outlasts the time the child's report is
+    due. After startup the child meets another failure too: a note of a loader Pivot cannot
+    measure, which the module that met it catches, or a load of a selected candidate's loader
+    that no spec attributes. The child's answer is unknown either way, and the slow read is what
+    leaves it so: the check refuses every suspect naming that read, which only the report
+    carries, not the other failure."""
+    root = _hidden_project(
+        tmp_path, monkeypatch, {"colorsys.py": "", "vr_target.py": "VALUE = 'project'\n"}
+    )
+    startup, noted, library = (tmp_path / name for name in ("startup", "noted", "library"))
+    for directory in (startup, noted, library):
+        directory.mkdir()
+    (startup / "sitecustomize.py").write_text(
+        origins._NOTED_HOOK.format(taken=str(noted))
+        + f"sys.path.append({str(noted)!r})\nsys.path.insert(0, {str(root)!r})\n"
+        + relay_rows._SLOW_AFTER.format("os.dup2(os.open(os.devnull, os.O_WRONLY), 2)")
+    )
+    (startup / "vr_after.py").write_text(_AFTER_A_SLOW_READ[other])
+    (noted / "vr_noted.py").write_text("VALUE = 'noted'\n")
+    (library / "vr_target.py").write_text("VALUE = 'library'\n")
+    monkeypatch.syspath_prepend(str(library))
+    restored = startup / "vr_slow.py"
+    data = b"VALUE = 'slow'\n"
+    key = "0123456789abcdef"
+    released = threading.Event()
+
+    def read_slowly(_key: str) -> bytes:
+        released.wait(60)
+        return data
+
+    published = cache.Published(tmp_path / "cache", read_object=read_slowly)
+    published.add_row([key], {})
+    view = workspace.Foreseen.empty()
+    view.restore(
+        restored,
+        restore_record.Restored(pivot_types.FileHash(hash=key, isexec=False), None, size=len(data)),
+    )
+    children = {
+        "starting": admission.ChildModules(
+            start=("vr_after",), other=(), environment=admission.ChildEnvironment.PYTHON
+        )
+    }
+    monkeypatch.setenv("PYTHONPATH", str(startup))
+    monkeypatch.setattr(view_finder, "CHILD_TIMEOUT_S", 12)
+    spy = mocker.spy(admission, "_probe_children")
+    try:
+        with pytest.raises(exceptions.HiddenDependencyError):
+            admission.refuse_hidden_dependencies(
+                root, (), children, lock.ForeseenStores(published, view)
+            )
+    finally:
+        released.set()
+
+    assert _probe_reason(spy) == f"starting: {restored_records.SLOW_READ.format(restored)}"
 
 
 @final
@@ -5991,7 +6051,8 @@ def test_a_failed_child_probe_refuses_every_suspect(
     program: str,
     reason_text: str | None,
 ) -> None:
-    """Row 31: exit, timeout and a malformed report refuse every suspect, not just child imports."""
+    """Row 31: exit, timeout and a malformed report refuse every suspect, not just child imports;
+    a probe Pivot ended at its timeout is named by that, without the program it ran."""
     items = [
         f"{shown} would replace module '{name}' ({_hidden_description(name)})"
         for shown, name in (("html/", "html"), ("yaml/", "yaml"))
@@ -6015,6 +6076,7 @@ def test_a_failed_child_probe_refuses_every_suspect(
                 word in reason.lower()
                 for word in ("timeout", "timed out", "deadline", "time limit")
             ), reason
+            assert program not in reason, reason
         _assert_hidden_details(str(caught.value), items, reason)
     assert spy.call_count == 2, "a failed probe must not be cached"
     assert time.monotonic() - started < 15, "the one-second probe deadline was not enforced"
