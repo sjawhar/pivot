@@ -816,7 +816,10 @@ class Foreseen:
     def _touched_target(self, path: str | os.PathLike[str]) -> tuple[str, pathlib.Path] | None:
         """``path``'s text, and the file a read of it reaches through the record: the entry its
         resolution ends at on the disk, or the cache object a restore checks out there; None
-        where the read meets nothing the record holds (``untouched``), the disk's own."""
+        where the read meets nothing the record holds (``untouched``), the disk's own. Raises the
+        ``OSError`` the read meets before it reaches a file: its spelling's (``_spelling_problem``),
+        the kernel's lookup error where the walk stops (``Resolution.looked``), and
+        ``FileNotFoundError`` where the restore there leaves no file."""
         if not self._entries and not self._restores:
             return None
         text = os.fspath(path)

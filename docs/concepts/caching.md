@@ -479,8 +479,16 @@ through Python's own finder that it calls, and whose lookup Pivot does not model
 does not recognise its table); and a file that the code a prediction's child
 interpreter runs reads itself, outside the import system, the interpreter's
 startup code included (`sitecustomize`, `usercustomize` and the import lines of
-`.pth` files; the reads of `site` and of Pivot's own code in the child stay
-strict).
+`.pth` files). The reads `site` makes in the startup Pivot runs through the
+run's earlier writes (`site.main()`'s directory listings, `.pth` reads and
+`pyvenv.cfg`) and the reads of Pivot's own code in the child stay strict; a
+`site.addsitedir` that the child's own code calls after that startup is code the
+child runs, so its reads are this accepted case, as is the read of a zip archive
+through a program's own replacement of one of zipimport's readers (`_get_data`,
+`_io`, `_read_directory`, `zipimporter.__init__`, `_get_files` or
+`get_resource_reader`), through zipimport's own `_get_data` as the program held
+it from before the prediction, and through zipimport's own `_read_directory` that
+the program calls directly.
 
 One foresight follows the prediction from its start into its stage walk. Its workspace view
 records restored entries, removals and write bits in the run's order. A restored entry keeps its
@@ -614,8 +622,14 @@ A prediction looks up a module a stage imports in its body as the run does, with
 Python's own finder reading through its view: each path entry's finder whose
 lookup is Python's `FileFinder`, whichever path hook made it, tries the suffixes
 its hook gave it there, and a zip archive on the path that the run restores or
-removes is read from the restored bytes, or has no finder. A path entry whose
-finder looks up in code of its own is asked as the disk stands before the run.
+removes is read from the restored bytes, or has no finder. A program's
+replacement of zipimport's functions or of its loader's methods runs on such an
+archive as the run's zipimport runs it, and zipimport's own member reader reads
+it from the restored bytes; a program's replacement of one of zipimport's
+readers, or one of zipimport's own readers that the program holds from before
+the prediction or calls directly, reads the archive itself, the accepted
+file-read case. A path entry whose finder looks up in code of its own is asked
+as the disk stands before the run.
 Where Python's own finder does not find the module's top-level name, the
 prediction asks the other finders on `sys.meta_path`. It reads the table of
 setuptools' editable finder and resolves the files that finder would try through
@@ -688,9 +702,18 @@ imports a module, and each probe interpreter of the worker pool's check, start
 without site's startup and run it through those writes: site's checks of each
 path, its listing of each site directory, its read of the venv's `pyvenv.cfg`
 and its read of each `.pth` file go through them too, in the run and every
-prediction alike. A file that startup's own code reads itself, outside the
-import system, is the exception: it is the case the next paragraph names. Where
-an earlier stage's output changes which file
+prediction alike. Its `os.lstat` of a `.pth` file gives the file's flags as those
+writes leave them: a file a restore copies or hard-links out of the cache carries
+its object's, which `site` reads on macOS and BSD to skip a hidden file, and an
+entry the run makes new carries none. A loader note that startup's code makes,
+also on a thread it started, refuses nothing, whenever it is made. Pivot's own
+code in those interpreters loads with the working directory and the entries
+`PYTHONPATH` adds off the path, so no file there replaces a module it imports;
+where frozen modules are off, that includes `os` and `site`, which a worker
+started that way would take from such a directory: a limit of how closely the
+child reproduces a worker. A file that startup's own code reads itself, outside
+the import system, is the exception: it is the case the next paragraph names.
+Where an earlier stage's output changes which file
 startup imports, so that the module Pivot holds differs from the one such a
 worker holds, the run and each prediction refuse the stage, naming the module,
 the file startup imports and that cause. They refuse whether or not the run's
@@ -699,7 +722,10 @@ depends on when its process started, which no read before the run fixes. Code
 that runs in those child interpreters, startup's included, reads `sys.flags`
 with `no_site` as a worker has it. C code that reads the interpreter's startup
 configuration, and a subinterpreter that code creates, still see the start
-without site: a limit of how closely the child reproduces a worker.
+without site, and the confirming interpreter and the interpreters it starts for
+packages keep `-S` in `sys.orig_argv`, which they need to start one another:
+limits of how closely the child reproduces a worker, the same in the run and
+every prediction.
 
 A prediction runs code in two child interpreters: the
 probe interpreters of that check, and the interpreter that confirms where a

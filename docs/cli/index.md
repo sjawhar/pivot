@@ -395,7 +395,7 @@ pivot run STAGES... [OPTIONS]
 | `--fail-fast` | Stop on first failure. Refused (exit 2) with `--keep-going` |
 | `--keep-going` / `-k` | Continue running stages after failures |
 | `--allow-uncached-incremental` | Allow running stages with incremental output files not in cache |
-| `--checkout-missing` | Restore tracked files from cache before running. `--dry-run` and `--explain` restore nothing and decide each stage as if each tracked file that the restore brings back were present, as for `pivot repro`, with the same two exceptions, for import finders and for files that a stage's own code reads in a child interpreter |
+| `--checkout-missing` | Restore tracked files from cache before running. `--dry-run` and `--explain` restore nothing and decide each stage as if each tracked file that the restore brings back were present, as for `pivot repro`, with the same two exceptions, for import finders and for files that the code a child interpreter runs reads itself, its startup code included |
 | `--all` | Run stages across all pipelines in the project. A failed pipeline load is reported on stderr and makes an otherwise successful command exit 1. |
 
 `run` always considers eligible local run-cache rows and never reads remote

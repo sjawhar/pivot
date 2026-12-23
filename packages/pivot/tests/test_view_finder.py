@@ -4,6 +4,7 @@ of an object only a download publishes, which it gives each ask of the child (`O
 `asked`) until the child ended, and its own lookups through a prediction's view."""
 
 import contextlib
+import errno
 import importlib.machinery
 import logging
 import os
@@ -250,7 +251,7 @@ def test_a_copy_of_a_childs_ask_end_left_open_does_not_hold_the_block(
 def test_a_block_whose_end_of_the_serve_is_interrupted_still_closes_its_ends_and_the_serve(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Ctrl-C reaches the block while it ends the serve (`restored_records.end`): the block
+    """Ctrl-C reaches the block while it ends the serve (`view_finder._end_serve`): the block
     still closes its own ends of the pipes, so the serve, whose asks then end, ends and closes
     its ends too, and the interrupt goes on."""
     root = tmp_path.resolve()
@@ -262,7 +263,7 @@ def test_a_block_whose_end_of_the_serve_is_interrupted_still_closes_its_ends_and
         del asked, answer
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(restored_records, "end", interrupted)
+    monkeypatch.setattr(view_finder, "_end_serve", interrupted)
     with pytest.raises(KeyboardInterrupt), view_finder.asked(objects) as ask:
         assert ask is not None
         held.extend(ask)
@@ -274,6 +275,50 @@ def test_a_block_whose_end_of_the_serve_is_interrupted_still_closes_its_ends_and
     for fd in held:
         with pytest.raises(OSError, match="Bad file descriptor"):
             os.fstat(fd)
+
+
+@pytest.mark.parametrize("refused", ["second-pipe", "serve-thread"])
+def test_a_child_whose_asks_cannot_be_served_gives_no_report_and_leaves_no_descriptor_open(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, refused: str
+) -> None:
+    """The system refuses the second pipe of a child's asks, or the thread that answers them
+    (`asked`): the child is not started, its report is none, with why, and no descriptor made
+    for it stays open."""
+    root = tmp_path.resolve()
+    objects = view_finder.ObjectBytes(_helper_downloaded(root, {_KEY: _DATA}), frozenset({_KEY}))
+    pipe, start = os.pipe, threading.Thread.start
+    made = list[int]()
+
+    def refusing_pipe() -> tuple[int, int]:
+        if made:
+            raise OSError(errno.EMFILE, "Too many open files")
+        pair = pipe()
+        made.extend(pair)
+        return pair
+
+    def refusing_start(thread: threading.Thread) -> None:
+        if thread.name == "pivot-object-bytes":
+            raise RuntimeError("can't start new thread")
+        start(thread)
+
+    opened = sorted(os.listdir("/proc/self/fd"))
+    if refused == "second-pipe":
+        monkeypatch.setattr(os, "pipe", refusing_pipe)
+    else:
+        monkeypatch.setattr(threading.Thread, "start", refusing_start)
+    try:
+        report, why = view_finder.overlay_child(
+            [sys.executable, "-c", "raise SystemExit(5)"],
+            view_finder.OverlayRecords({}, (), objects),
+            [],
+            [],
+            env=dict(os.environ),
+        )
+    finally:
+        monkeypatch.undo()
+
+    assert (report, sorted(os.listdir("/proc/self/fd"))) == (None, opened)
+    assert why is not None and why.startswith("OSError: "), why
 
 
 def test_archive_byte_checks_reuse_a_digest_without_retaining_the_archive_bytes(

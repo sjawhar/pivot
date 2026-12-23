@@ -29,6 +29,13 @@ _DIGEST_LENGTH = 16
 # The line a child writes to stop waiting for the answer to its last ask (`serve`): no digest, so
 # it is answered as failed in turn.
 _CANCEL = b"-\n"
+# The names of the pairs of descriptors in the ask field (`_ask_field`): a child's own asks and
+# those of the processes it starts, which it relays.
+_OWN = "own"
+_RELAYED = "relayed"
+# What the parent writes on a child's asks to end its serve (`serve`) once the child ended: a
+# newline that ends an ask the child left unfinished, then the empty line the serve ends at.
+END = b"\n\n"
 
 
 def record(mode: int, payload: str = "", link: str = "", alias: bool = False) -> str:
@@ -72,9 +79,10 @@ def fields(
     relayed: "tuple[int, int] | None" = None,
 ) -> list[str]:
     """The stdin section of `records`, by path: their count, then each path and its record, in
-    sorted path order; then the descriptors a child asks the parent for an object's bytes on and
-    reads its answer from (`serve`), empty where it has none, followed by those it passes on the
-    asks of the processes it starts on (`RecordsBackend.relay`), where it relays them."""
+    sorted path order; then the ask field (`_ask_field`): the descriptors a child asks the parent
+    for an object's bytes on and reads its answer from (`serve`), and those it passes on the asks
+    of the processes it starts on (`RecordsBackend.relay`), each pair named, either left out
+    where None."""
     section = [str(len(records))]
     for path in sorted(records):
         section.extend((path, records[path]))
@@ -89,7 +97,18 @@ def asking(section: list[str], ask: "tuple[int, int] | None") -> list[str]:
 
 
 def _ask_field(ask: "tuple[int, int] | None", relayed: "tuple[int, int] | None") -> str:
-    return ",".join(str(fd) for pair in (ask, relayed) if pair is not None for fd in pair)
+    pairs = ((_OWN, ask), (_RELAYED, relayed))
+    return ";".join(f"{name}={pair[0]},{pair[1]}" for name, pair in pairs if pair is not None)
+
+
+def _ask_pairs(field: str) -> "dict[str, tuple[int, int]]":
+    """The pairs of descriptors of the ask field `field` (`_ask_field`), by name."""
+    pairs = dict[str, tuple[int, int]]()
+    for named in field.split(";") if field else ():
+        name, _, fds = named.partition("=")
+        asks, answers = fds.split(",")
+        pairs[name] = (int(asks), int(answers))
+    return pairs
 
 
 def serve(asked: int, answer: int, bytes_of: "Callable[[str, Give], None]") -> None:
@@ -100,7 +119,7 @@ def serve(asked: int, answer: int, bytes_of: "Callable[[str, Give], None]") -> N
     that is no text included, as failed. A line that comes while the answer to the one before it
     is still to come ends that ask: it is answered as failed at once, its read going on apart. So
     a child stops waiting for an answer by writing another line (`_CANCEL`), and no ask waits for
-    the read of an earlier one. Serve until the parent's end line (`end`) or the end of either
+    the read of an earlier one. Serve until the parent's end line (`END`) or the end of either
     pipe; then close both, so an ask still waiting fails."""
     asks = _Reader(asked)
     answers = _Answers(answer)
@@ -185,32 +204,6 @@ class Give:
         return self._answers.due(self)
 
 
-def end(asked: int, answer: int) -> None:
-    """End the serve (`serve`) of a child that ended, from the parent's own ends of its pipes:
-    `asked`, the write end of the asks, and `answer`, the read end of the answers. A process the
-    child started and left running can hold a copy of the child's ends, so the asks never end by
-    themselves. The end line follows a newline that ends an ask the child left unfinished. It is
-    written on a thread of its own while each answer is read off `answer` and dropped, until the
-    serve closes its end: the serve can wait to write an answer while a process the child left
-    fills the asks' pipe, so neither write may wait for the other."""
-    written = _thread.allocate_lock()
-    written.acquire()
-
-    def write_end() -> None:
-        try:
-            _write(asked, b"\n\n")
-        except OSError:
-            # The serve already ended, its end closed.
-            pass
-        finally:
-            written.release()
-
-    _thread.start_new_thread(write_end, ())
-    while _os.read(answer, _CHUNK):
-        pass
-    written.acquire()
-
-
 def _write(fd: int, data: bytes) -> None:
     view = memoryview(data)
     while view:
@@ -231,11 +224,19 @@ def _size_of(line: bytes | None) -> int | None:
 
 class _Reader:
     """The reads of the read end `fd` of a pipe, a line or a count of bytes at a time, each read
-    taking what the pipe holds, what it took past that kept for the next."""
+    taking what the pipe holds, what it took past that kept for the next. Where `ready` is set,
+    each read waits only as long as it does: it waits for `fd` to be readable, and a read it
+    finds still unready fails with `TimeoutError`."""
 
     def __init__(self, fd: int) -> None:
         self.fd: int = fd
+        self.ready: Callable[[int], bool] | None = None
         self._held: bytearray = bytearray()
+
+    def _read(self, size: int) -> bytes:
+        if self.ready is not None and not self.ready(self.fd):
+            raise TimeoutError(errno.ETIMEDOUT, "the parent's answer did not come in time")
+        return _os.read(self.fd, size)
 
     def line(self, *, limit: int | None = None) -> bytes | None:
         """The next line, without its newline; None where the pipe ends first. Discard an
@@ -255,7 +256,7 @@ class _Reader:
                 self._held.clear()
                 overlong = True
             start = len(self._held)
-            chunk = _os.read(self.fd, _CHUNK)
+            chunk = self._read(_CHUNK)
             if not chunk:
                 return None
             self._held += chunk
@@ -263,7 +264,7 @@ class _Reader:
     def exactly(self, size: int) -> bytes:
         """The next `size` bytes; an `OSError` where the pipe ends first."""
         while len(self._held) < size:
-            chunk = _os.read(self.fd, size - len(self._held))
+            chunk = self._read(size - len(self._held))
             if not chunk:
                 raise OSError(errno.EIO, "the parent's answer ended early")
             self._held += chunk
@@ -281,6 +282,22 @@ class _ParentPipes:
         self.asks: int = asks
         self.answers: _Reader = _Reader(answers)
         self.lock: LockType = _thread.allocate_lock()
+        # An ask that left before its answer was read whole (an exception raised out of a read,
+        # such as a program's signal handler's) leaves the rest of that answer where a later ask
+        # would take it as its own, so no later ask is made.
+        self._cut: bool = False
+
+    def answer(self, digest: str) -> bytes | None:
+        """The parent's answer to an ask for the bytes of object `digest`, None where it gives
+        none, and at once once an ask was cut short. Called holding `lock`."""
+        if self._cut:
+            return None
+        self._cut = True
+        _write(self.asks, (digest + "\n").encode())
+        size = _size_of(self.answers.line())
+        data = None if size is None else self.answers.exactly(size)
+        self._cut = False
+        return data
 
 
 class Relay:
@@ -290,8 +307,8 @@ class Relay:
     for an answer: each is read whole as the parent's pipe `answers` gives it (`read`, while
     `busy`), and passed on to the process that asked while that process takes it. An answer
     whose asker left is ended (`leave`) and dropped, so the pipes stay in step whatever becomes
-    of that process. The child's own asks go on other pipes, so neither waits for the other's
-    answer."""
+    of that process. The child's own asks go on other pipes, and Pivot writes each answer apart
+    (`view_finder.ObjectBytes`), so neither waits for the other's answer."""
 
     def __init__(self, asks: int, answers: int) -> None:
         self.answers: int = answers
@@ -442,12 +459,8 @@ class RecordsBackend:
         """The records, by path, and the descriptors of the section of `fields` that `section`
         yields next, each of its fields consumed."""
         records = {next(section): next(section) for _ in range(int(next(section)))}
-        ask = next(section)
-        if not ask:
-            return cls(records, walk)
-        fds = [int(fd) for fd in ask.split(",")]
-        relayed = (fds[2], fds[3]) if len(fds) == 4 else None
-        return cls(records, walk, (fds[0], fds[1]), relayed)
+        pairs = _ask_pairs(next(section))
+        return cls(records, walk, pairs.get(_OWN), pairs.get(_RELAYED))
 
     def __bool__(self) -> bool:
         return bool(self.records)
@@ -499,6 +512,22 @@ class RecordsBackend:
             return _os.lstat(path).st_mode, False, False
         except FileNotFoundError:
             return None, False, False
+
+    def flags(self, path: str) -> int:
+        """The flags (`st_flags`, macOS and BSD) of the entry at `path`: where the records decide
+        it, those of the cache's object a file's payload names (`file_payload`), which a copy
+        restore copies and a hard link shares, else none, as on an entry the run makes new (a
+        symlink, a directory, an object a download publishes); the disk's where they leave it
+        to the disk."""
+        projected = self._projection(path)
+        if projected is None:
+            return _os.lstat(path).st_flags
+        mode, payload, _link = projected
+        # An extension module's payload names its private copy, not its object, so it gets
+        # none: only `site` asks flags, of a `.pth` file, which is never an extension module.
+        if mode & self.walk.S_IFMT != self.walk.S_IFREG or not payload.startswith(_FILE):
+            return 0
+        return _os.lstat(payload[1:].partition(":")[2]).st_flags
 
     def link(self, path: str) -> str:
         projected = self._projection(path)
@@ -571,6 +600,15 @@ class RecordsBackend:
 
         return data, read, len(data), directory
 
+    def bound_asks(self, ready: "Callable[[int], bool]") -> None:
+        """Wait for the parent's answers to this child's own asks only as long as `ready` waits
+        for the answers' pipe to be readable and finds it so: a child that must report by a time
+        (`import_origin.report_worker_origins`) gives a `ready` that waits no later. An answer
+        that does not come by then fails its ask, and every later one (`_ParentPipes.answer`), so
+        no read Pivot is slow to give holds this child past that time."""
+        if self._parent is not None:
+            self._parent.answers.ready = ready
+
     def relay(self) -> "Relay | None":
         """The relay of the asks of the processes this child starts to its parent (`Relay`), on
         the pipes the parent gave for them, apart from this child's own asks, so neither waits for
@@ -578,8 +616,7 @@ class RecordsBackend:
         the relay, so it is given none of the parent's pipes."""
         if self._relayed is None:
             return None
-        held = () if self._parent is None else (self._parent.asks, self._parent.answers.fd)
-        for fd in (*held, *self._relayed):
+        for fd in self._pipes():
             _os.set_inheritable(fd, False)
         return Relay(*self._relayed)
 
@@ -588,32 +625,37 @@ class RecordsBackend:
         which passes each ask on (`Relay`); close the ones this child asked and relayed on before.
         This process is a fork of the one that held them, whose lock of them it may hold as
         held."""
-        held = () if self._parent is None else (self._parent.asks, self._parent.answers.fd)
-        for fd in (*held, *(self._relayed or ())):
+        for fd in self._pipes():
             _os.close(fd)
         self._parent = _ParentPipes(*ask)
         self._relayed = None
         self._pid = _os.getpid()
+
+    def _pipes(self) -> "tuple[int, ...]":
+        """The descriptors of the pipes this child asks the parent on, for itself and for the
+        processes it starts."""
+        own = () if self._parent is None else (self._parent.asks, self._parent.answers.fd)
+        return (*own, *(self._relayed or ()))
 
     def _asked(self, digest: str, path: str) -> bytes:
         """The bytes of object `digest`, of the restored file at `path`, the parent answers this
         child's ask with (`serve`). Where it gives none (it has no bytes of the object, its answer
         ends early, or it is gone), or there is no parent to ask, the read fails; so it does in a
         process this child forked, whose ask and the child's would share the pipes, so that
-        either could take the other's answer."""
+        either could take the other's answer, and after an ask of this child's that left before
+        its answer was read whole (`_ParentPipes.answer`)."""
         failed = OSError(errno.EIO, "Pivot could not read the restored file", path)
         parent = self._parent
         if parent is None or _os.getpid() != self._pid:
             raise failed
         try:
             with parent.lock:
-                _write(parent.asks, (digest + "\n").encode())
-                size = _size_of(parent.answers.line())
-                if size is not None:
-                    return parent.answers.exactly(size)
+                data = parent.answer(digest)
         except OSError as error:
             raise failed from error
-        raise failed
+        if data is None:
+            raise failed
+        return data
 
     def extension(self, path: str) -> str | None:
         payload = self._payload(path)

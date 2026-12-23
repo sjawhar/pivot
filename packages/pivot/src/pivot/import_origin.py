@@ -301,6 +301,7 @@ def report_worker_origins(
     processes: types.ModuleType,
     worker_imports: Sequence[str] = (),
     first: Sequence[str] = (),
+    added: Sequence[str] = (),
 ) -> None:
     """Write to file descriptor `report_fd` the origin of each module named on stdin, in an
     interpreter started as a Pivot worker starts, once given the worker's `sys.path` (also on
@@ -326,9 +327,11 @@ def report_worker_origins(
     those asks alone, and the relay reads each answer as it comes: an answer slow to come holds
     up no deadline of those processes, and the ask of a process that ends first is ended, so no
     later process's ask waits for its answer. This interpreter's own asks, its startup's among
-    them, go on pipes of their own: each waits for its own answer, and for an earlier own ask's,
-    bounded only by the time Pivot gives this interpreter, but never for a relayed ask's answer,
-    nor holds a relayed ask up.
+    them, go on pipes of their own, and Pivot writes each answer apart
+    (`view_finder.ObjectBytes`): an own ask waits for its own answer, and for an earlier own
+    ask's, until this interpreter's report is due at the latest, then fails, as does every later
+    own ask (`restored_records.RecordsBackend.bound_asks`), but never for a relayed ask's
+    answer, even one nothing reads after the last package, nor holds a relayed ask up.
 
     The paths the run's writes before the stage change, which this interpreter cannot see on
     the disk, are read by its imports as those writes leave them (`restored_load.Overlay`,
@@ -341,9 +344,10 @@ def report_worker_origins(
     (`docs/concepts/caching.md`). A name has the origin `("unmodelled", <why>)` where a module
     is looked up or loaded through a loader the overlay cannot measure
     (`restored_load.Overlay.unmodelled`) while its package is answered: by that package's
-    import, or by a module `LazyLoader` deferred, startup's included, which its answer runs. The
-    same overlay serves the hidden-dependency probe. The report has its own descriptor because
-    startup code may write to stdout.
+    import, or by a module `LazyLoader` deferred, startup's included, which its answer runs; a
+    note the code of startup makes, on a thread it started too, whenever it is made, counts for
+    no name (`restored_load.Overlay.of_startup`). The same overlay serves the hidden-dependency
+    probe. The report has its own descriptor because startup code may write to stdout.
 
     An interpreter started without site's startup (`-S`), as Pivot starts this one and the
     hidden-dependency probe's children, runs it here through the overlay
@@ -352,7 +356,8 @@ def report_worker_origins(
     run's earlier writes leave the disk, in the run and every prediction alike. Then it imports
     `worker_imports` through the overlay, as a worker's start does before `prepare()`, with
     `first`, the search path entry the program took off before it loaded its helpers, back in
-    front. A name startup imported is marked so only where site's startup imported it.
+    front, and `added`, the entries the environment adds that it took off too, back from before
+    startup on. A name startup imported is marked so only where site's startup imported it.
 
     Input: NUL-separated fields, encoded with `os.fsencode`: the number of names, the names,
     the bounds of the imports (`deadline_fields`), the environment this interpreter started in
@@ -367,6 +372,8 @@ def report_worker_origins(
     interpreter read.
     """
     given = _Given.read(records, walk)
+    if given.bounds is not None:
+        given.changes.bound_asks(processes.readable_by(given.bounds.ends))
     facts = _Facts(restored)
     changed = restored.Overlay(given.changes, walk, archive, observe=facts.observe)
     site_imported = frozenset[str]()
@@ -379,10 +386,10 @@ def report_worker_origins(
         # this stays out of the start the two share (`restored_load.run_site`).
         sys.dont_write_bytecode = True
         site_imported = restored.run_site(
-            changed, importlib.machinery.PathFinder, first, worker_imports
+            changed, importlib.machinery.PathFinder, first, added, worker_imports
         )
     else:
-        sys.path[:0] = first
+        sys.path[:0] = [*first, *added]
         for name in worker_imports:
             importlib.import_module(name)
     sys.path = given.path
@@ -390,11 +397,8 @@ def report_worker_origins(
     results = dict[str, tuple[Origin | None, bool]]()
     packages = dict[str, list[str]]()
     changed.install(importlib.machinery.PathFinder)
-    apart = (
-        None
-        if given.bounds is None
-        else _Apart(given, given.bounds, facts, changed, report_fd, given.changes.relay())
-    )
+    bounds = given.bounds
+    relay = None if bounds is None else given.changes.relay()
     try:
         for name in given.names:
             module = started.get(name)
@@ -403,12 +407,23 @@ def report_worker_origins(
                 results[name] = (origin, name in site_imported)
             else:
                 packages.setdefault(name.rpartition(".")[0], []).append(name)
-        if apart is None:
+        if bounds is None:
             for package, group in packages.items():
                 results.update(_answered(changed, given.path, package, group))
         else:
             for package, group in packages.items():
-                answer, why = _apart(apart, records, processes, package, group)
+                answer, why = _apart(
+                    given,
+                    bounds,
+                    relay,
+                    facts,
+                    changed,
+                    report_fd,
+                    records,
+                    processes,
+                    package,
+                    group,
+                )
                 results.update(
                     dict.fromkeys(group, (("unanswered", why), False))
                     if answer is None
@@ -470,7 +485,7 @@ class _Given(NamedTuple):
         return dict(entry.split("=", 1) for entry in self.environment[1:])
 
 
-class _Report(TypedDict):
+class Report(TypedDict):
     """An interpreter's report (`_Facts.report`): the origins of its names, its facts, the
     operations whose answer changed and the platform limits met; also as a process that
     imported one package wrote it, read back (`origin_processes`)."""
@@ -507,17 +522,17 @@ class _Facts:
         self.conflicts.clear()
         self.limits.clear()
 
-    def report(self, origins: dict[str, tuple[Origin | None, bool]]) -> _Report:
-        return {
-            "origins": origins,
-            "observed": tuple(
+    def report(self, origins: dict[str, tuple[Origin | None, bool]]) -> Report:
+        return Report(
+            origins=origins,
+            observed=tuple(
                 (op, found, answer) for (op, found), answer in sorted(self.observed.items())
             ),
-            "conflicts": tuple(sorted(self.conflicts)),
-            "platform_limits": list(self.limits),
-        }
+            conflicts=tuple(sorted(self.conflicts)),
+            platform_limits=list(self.limits),
+        )
 
-    def merge(self, answer: _Report) -> dict[str, tuple[Origin | None, bool]]:
+    def merge(self, answer: Report) -> dict[str, tuple[Origin | None, bool]]:
         """Take in the facts of `answer`, the report of a process that imported one package;
         its origins."""
         for op, found, seen in answer["observed"]:
@@ -579,36 +594,28 @@ def _copied(
     return repr(facts.report(_answered(changed, path, package, group)))
 
 
-class _Apart(NamedTuple):
-    """What the import of each package in a process of its own is given (`_apart`): the input,
-    the bounds of the imports, the facts this interpreter keeps, its overlay, the descriptor of
-    its report, and the relay of those processes' asks (`restored_records.Relay`, None where
-    Pivot answers no ask)."""
-
-    given: _Given
-    bounds: _Bounds
-    facts: _Facts
-    changed: restored_load.Overlay
-    report_fd: int
-    relay: restored_records.Relay | None
-
-
 def _apart(
-    apart: _Apart,
+    given: _Given,
+    bounds: _Bounds,
+    relay: restored_records.Relay | None,
+    facts: _Facts,
+    changed: restored_load.Overlay,
+    report_fd: int,
     records: types.ModuleType,
     processes: types.ModuleType,
     package: str,
     group: list[str],
-) -> tuple[_Report | None, str]:
-    """The report of `group`'s names, of `package`, from its import in a process of its own
-    (`processes`, `origin_processes`), a forked copy of this interpreter or, where another thread
-    may run here, a new interpreter started as this one was and given the input of one that
-    imports every package itself (`HERE`), which asks for an object's bytes through
-    `apart.relay`; None, with why, where no time was left, the process could not start, or it
-    gave no report by its deadline."""
-    given = apart.given
+) -> tuple[Report | None, str]:
+    """The report of `group`'s names, of `package`, from its import within `bounds` in a process
+    of its own (`processes`, `origin_processes`): a forked copy of this interpreter, which
+    imports through `changed` and reports only the facts its own import adds to `facts`, or,
+    where another thread may run here, a new interpreter started as this one was, given the
+    input of one that imports every package itself (`HERE`), which writes its report on its
+    descriptor `report_fd`. Either asks for an object's bytes through `relay`
+    (`restored_records.Relay`, None where Pivot answers no ask). None, with why, where no time
+    was left, the process could not start, or it gave no report by its deadline."""
     now = time.monotonic()
-    until = min(apart.bounds.ends, now + apart.bounds.group_s)
+    until = min(bounds.ends, now + bounds.group_s)
     if until <= now:
         return None, "Pivot had no time left to import this package"
     deadline = processes.Deadline(until, until - now)
@@ -616,10 +623,10 @@ def _apart(
         return processes.forked(
             deadline,
             given.changes,
-            apart.relay,
+            relay,
             _copied,
-            apart.facts,
-            apart.changed,
+            facts,
+            changed,
             given.path,
             package,
             group,
@@ -631,9 +638,7 @@ def _apart(
 
     # A fork copies a lock another thread holds as held, which its copy never frees; where the
     # threads cannot be counted, a native thread may hold one.
-    return processes.spawned(
-        deadline, given.changes, apart.relay, apart.report_fd, given.environ(), handed
-    )
+    return processes.spawned(deadline, given.changes, relay, report_fd, given.environ(), handed)
 
 
 def _unknown(error: BaseException) -> Origin:

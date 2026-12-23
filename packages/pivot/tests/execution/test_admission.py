@@ -45,6 +45,7 @@ from pivot.executor import admission
 from pivot.executor import core as executor_core
 from pivot.storage import cache, listing, lock, restore_record, workspace
 from tests import conftest, editable_finders, helpers, installed_dists
+from tests import test_import_origin_site as site_startup
 
 if TYPE_CHECKING:
     from unittest.mock import MagicMock
@@ -4444,24 +4445,6 @@ def test_a_later_change_of_the_inherited_environment_is_probed(
     assert set(spy.call_args.args[0]) == set(executor_core.POOL_CHILDREN), "every child again"
 
 
-# Appended to `mark`, a line from each code that runs it: what it reads of the interpreter's flags,
-# and whether a Python child it starts through `subprocess` or `multiprocessing` gets `-S`.
-_FLAGS_WRITTEN = """
-import json
-import multiprocessing.spawn
-import subprocess
-import sys
-
-with open({mark!r}, "a") as marked:
-    marked.write(json.dumps({{
-        "no_site": sys.flags.no_site,
-        "optimize": sys.flags.optimize,
-        "subprocess": "-S" in subprocess._args_from_interpreter_flags(),
-        "multiprocessing": "-S" in multiprocessing.spawn.get_command_line(),
-    }}) + "\\n")
-"""
-
-
 def test_each_probe_child_reads_a_workers_flags_from_startup_on(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -4472,7 +4455,7 @@ def test_each_probe_child_reads_a_workers_flags_from_startup_on(
     check and a prediction's: `no_site` 0, `optimize` 1, and no `-S` for a child started
     through `subprocess` or `multiprocessing`."""
     mark = tmp_path / "mark"
-    written = _FLAGS_WRITTEN.format(mark=str(mark))
+    written = site_startup.FLAGS_WRITTEN.format(mark=str(mark))
     root = _hidden_project(tmp_path, monkeypatch, {"colorsys.py": ""})
     startup, library = tmp_path / "startup", tmp_path / "library"
     for directory in (startup, library):
@@ -4569,6 +4552,38 @@ def test_startup_reads_the_flags_of_the_child_each_probe_models(
     )
 
 
+@pytest.mark.parametrize(
+    "no_site",
+    [
+        pytest.param(1, id="pivot-started-with-no-site-startup"),
+        pytest.param(0, id="pivot-started-with-site-startup"),
+    ],
+)
+def test_the_managers_main_reads_no_site_as_its_launcher_starts_the_manager(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, no_site: int
+) -> None:
+    """Main writes to `mark` what `sys.flags.no_site` reads. multiprocessing's launcher gives
+    the manager this process's interpreter flags, `-S` among them where Pivot itself started
+    with `-S` (`no_site` 1 here). The manager's probe, launched with those flags, then runs no
+    site startup and its main reads `no_site` 1, as the manager's does; without it, startup runs
+    with a worker's flags and main reads 0."""
+    mark = tmp_path / "mark"
+    main = tmp_path / "main.py"
+    main.write_text(
+        f"import sys\n\nwith open({str(mark)!r}, 'a') as marked:\n"
+        + "    marked.write(f'{sys.flags.no_site}\\n')\n"
+    )
+    monkeypatch.setattr(admission, "_main_preparation", lambda: {"init_main_from_path": str(main)})
+    root = _hidden_project(tmp_path, monkeypatch, {"colorsys.py": ""})
+    monkeypatch.setattr(sys, "flags", sys.flags.__replace__(no_site=no_site))
+
+    checked = admission.refuse_hidden_dependencies(
+        root, (), {"manager": executor_core.CHILD_MODULES["manager"]}, None
+    )
+
+    assert (checked, mark.read_text().splitlines()) == (None, [str(no_site)])
+
+
 def test_a_site_module_in_the_working_directory_replaces_no_startup_of_a_probe(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -4583,6 +4598,31 @@ def test_a_site_module_in_the_working_directory_replaces_no_startup_of_a_probe(
     )
     monkeypatch.setenv("PYTHON_FROZEN_MODULES", "off")
     assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
+
+
+def test_a_site_module_a_restore_leaves_on_pythonpath_replaces_no_startup_of_a_probe(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The run's earlier writes restore a `site.py` into `src`, which `PYTHONPATH` names, and
+    frozen modules are off, so `site` is a file the import system looks up. Each probe child
+    loads its helpers and imports `os` and `site` before it puts the entries its environment adds
+    back on its path, then runs site's startup: the run's check, where the file stands, and a
+    prediction's, where only the view holds it, both allow the root's colorsys.py, which no child
+    imports."""
+    root = _hidden_project(tmp_path, monkeypatch, {"colorsys.py": ""})
+    src = tmp_path / "src"
+    src.mkdir()
+    replaced = "raise RuntimeError('replaced')\n"
+    stores = lock.ForeseenStores(cache.Published(tmp_path / "cache"), workspace.Foreseen.empty())
+    _restore_probe_source(stores, src / "site.py", replaced, "0123456789abcdef")
+    monkeypatch.setenv("PYTHONPATH", str(src))
+    monkeypatch.setenv("PYTHON_FROZEN_MODULES", "off")
+
+    predicted = admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, stores)
+    (src / "site.py").write_text(replaced)
+    ran = admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None)
+
+    assert (predicted, ran) == (None, None)
 
 
 @final

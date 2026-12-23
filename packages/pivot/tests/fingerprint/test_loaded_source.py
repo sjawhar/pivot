@@ -26,7 +26,7 @@ import zipfile
 import zipimport
 from collections.abc import Callable, Mapping, Sequence
 from importlib import _bootstrap_external
-from typing import cast, final, override
+from typing import Any, cast, final, override
 
 import psutil
 import pytest
@@ -531,6 +531,66 @@ def test_judging_a_preloaded_module_repeats_none_of_its_syntax_warnings(
 
     assert loaded_source.digests()[module.__name__] == _text(path, data)
     assert [str(item.message) for item in caught if item.category is SyntaxWarning] == []
+
+
+@final
+class _ReportingLock:
+    """A lock that sets `blocked` when a thread finds it held, before that thread waits for it."""
+
+    def __init__(self, blocked: threading.Event) -> None:
+        self._lock = threading.Lock()
+        self._blocked = blocked
+
+    def __enter__(self) -> None:
+        if not self._lock.acquire(blocking=False):
+            self._blocked.set()
+            self._lock.acquire()
+
+    def __exit__(self, *_exc: object) -> None:
+        self._lock.release()
+
+
+def test_a_compile_and_a_parse_on_two_threads_at_once_leave_the_warning_filters_as_they_were(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pivot compiles a module's bytes (`_compiled_source`) and parses them (`_parsed_source`)
+    with warnings ignored, which `warnings.catch_warnings` does by saving the process's filters
+    and putting them back after. A compile and a parse on two threads, the compile ending once
+    the parse has begun, leave the filters as they were before both, with no ignore-all filter
+    left to lose a user thread's warnings: the parse waits for the compile to end."""
+    settled, compiled_inside = threading.Event(), threading.Event()
+    compile_on, parse_on = threading.Event(), threading.Event()
+    monkeypatch.setattr(loaded_source, "_IGNORING_WARNINGS", _ReportingLock(settled))
+    real = warnings.simplefilter
+
+    def pausing(*arguments: Any, **keywords: Any) -> None:
+        real(*arguments, **keywords)
+        if threading.current_thread() is compiling:
+            compiled_inside.set()
+            compile_on.wait(timeout=60)
+        elif threading.current_thread() is parsing:
+            settled.set()
+            parse_on.wait(timeout=60)
+
+    compiling = threading.Thread(target=loaded_source._compiled_source, args=(b"x = 1\n", "x.py"))
+    parsing = threading.Thread(target=loaded_source._parsed_source, args=(b"y = 2\n",))
+    loaded_source._parsed_source.cache_clear()
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        before = list(warnings.filters)
+        monkeypatch.setattr(warnings, "simplefilter", pausing)
+        compiling.start()
+        assert compiled_inside.wait(timeout=60)
+        parsing.start()
+        # The parse has begun once it ignores warnings itself or waits for the compile's lock.
+        assert settled.wait(timeout=60)
+        compile_on.set()
+        compiling.join(timeout=60)
+        parse_on.set()
+        parsing.join(timeout=60)
+        after = list(warnings.filters)
+
+    assert after == before
 
 
 def test_an_unchanged_preloaded_file_does_not_authorize_a_function_compiled_from_other_text(

@@ -416,11 +416,15 @@ def _search_locations(
 # need no evaluation of the parent's input.
 _CHILD_PROBE_PROGRAM = """\
 import sys
-# The program's own search path entry, the check's working directory under `-c`, stays off the
-# path until site's startup ran, whose imports a file there (a restored `site.py`, where frozen
-# modules are off) would replace (`restored_load.run_site`).
+# The program's own search path entry, the check's working directory under `-c`, and the entries
+# the environment adds after it (`PYTHONPATH`), stay off the path until site's startup runs, whose
+# imports a file there (a restored `site.py`, where frozen modules are off) would replace
+# (`restored_load.run_site`).
 first = [] if sys.flags.safe_path else sys.path[:1]
 del sys.path[: len(first)]
+named = b"" if sys.flags.ignore_environment else sys.modules["posix"].environ.get(b"PYTHONPATH")
+added = sys.path[: len(named.split(b":"))] if named else []
+del sys.path[: len(added)]
 # Kept apart first: the coordinator's main, which the manager's probe runs, may change sys.argv.
 report_fd = int(sys.argv[1])
 
@@ -519,13 +523,14 @@ for _ in range(11):
 ) = sections
 
 def refuse_unmodelled(why):
-    # Site's startup gives this no note (`restored_load.run_site`). After it, a class note stops
-    # the probe before its loader runs; a note on a loader's own get_code comes once that load ran
-    # (`restored_load.Overlay.run_deferred` runs a deferred one). The held note is checked again
-    # after the imports because user code can catch SystemExit.
+    # A class note stops the probe before its loader runs; a note on a loader's own get_code
+    # comes once that load ran (`restored_load.Overlay.run_deferred` runs a deferred one). The
+    # held note is checked again after the imports because user code can catch SystemExit.
     raise SystemExit(why)
 
-# The run supplies no changes; predictions supply records of its earlier writes.
+# The run supplies no changes; predictions supply records of its earlier writes. A note
+# startup's code makes is no note here (`restored_load.Overlay.of_startup`), as in the
+# confirming interpreter, so the two children answer one startup alike.
 overlay = restored_load.Overlay(
     restored_records.RecordsBackend.read(fields, path_walk),
     path_walk,
@@ -541,12 +546,9 @@ if runs_site:
     # The child this models starts without `-S`; code it runs, the coordinator's main among it,
     # may read its arguments.
     sys.orig_argv.remove("-S")
-    restored_load.run_site(overlay, path_finder, first)
+    restored_load.run_site(overlay, path_finder, first, added)
 else:
-    sys.path[:0] = first
-# Startup's notes count for no answer, as in the confirming interpreter
-# (`import_origin._origins_of`), so the two children answer one startup alike.
-startup_notes = len(overlay.unmodelled)
+    sys.path[:0] = [*first, *added]
 start_path = list(sys.path)
 held = {name.split(".", 1)[0] for name in sys.modules}
 sys.path[:] = path
@@ -1134,7 +1136,7 @@ if tool is not None:
 overlay.close()
 if tool is not None:
     monitoring.free_tool_id(tool)
-notes = overlay.unmodelled[startup_notes:]
+notes = overlay.unmodelled
 if notes:
     raise SystemExit(notes[0][1])
 if attribution_failures:

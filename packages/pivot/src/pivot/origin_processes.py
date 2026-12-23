@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from types import FrameType
     from typing import Any
 
-    from pivot import restored_records
+    from pivot import import_origin, restored_records
 
     type _Handler = Callable[[int, FrameType | None], Any] | int | signal.Handlers | None
 
@@ -51,6 +51,19 @@ def threads() -> int | None:
         return None
 
 
+def readable_by(until: float) -> Callable[[int], bool]:
+    """A wait for a descriptor to be readable until `until` (`time.monotonic`), which says
+    whether it is: this interpreter's own asks for an object's bytes wait for Pivot's answer no
+    later than its report is due (`restored_records.RecordsBackend.bound_asks`)."""
+
+    def readable(fd: int) -> bool:
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        return bool(poller.poll(max(0.0, until - time.monotonic()) * 1000))
+
+    return readable
+
+
 def forked[**P](
     deadline: Deadline,
     backend: restored_records.RecordsBackend,
@@ -58,7 +71,7 @@ def forked[**P](
     work: Callable[P, str],
     *args: P.args,
     **kwargs: P.kwargs,
-) -> tuple[dict[str, Any] | None, str]:
+) -> tuple[import_origin.Report | None, str]:
     """The report whose text `work(*args, **kwargs)` gives in a forked copy of this process, in
     its own process group, so nothing it imports or changes reaches this one (`_awaited`); it
     asks for an object's bytes through `relay` where that is not None, on pipes of its own. None,
@@ -121,7 +134,7 @@ def spawned(
     report_fd: int,
     environ: dict[str, str],
     given: Callable[[tuple[int, int] | None], bytes],
-) -> tuple[dict[str, Any] | None, str]:
+) -> tuple[import_origin.Report | None, str]:
     """The report a new interpreter writes, started as this one was (`sys.orig_argv`) in the
     environment `environ` and in its own process group, its descriptor `report_fd` a pipe of
     this one, its standard output discarded and its errors written where this one's go
@@ -357,7 +370,7 @@ class _Awaited(NamedTuple):
     ended: bool
     allowed: float
 
-    def report(self, status: int, kind: str) -> tuple[dict[str, Any] | None, str]:
+    def report(self, status: int, kind: str) -> tuple[import_origin.Report | None, str]:
         """The `repr` of a report's dict read; None, with why, where no whole report came.
         `status` is the process's wait status, `kind` names it."""
         try:
@@ -365,7 +378,8 @@ class _Awaited(NamedTuple):
         except (ValueError, SyntaxError, UnicodeDecodeError, MemoryError, RecursionError):
             answer = None
         if isinstance(answer, dict):
-            return cast("dict[str, Any]", answer), ""
+            # What a process of this interpreter's own wrote (`import_origin._Facts.report`).
+            return cast("import_origin.Report", cast("object", answer)), ""
         if not self.ended:
             return None, f"Pivot ended this package's import, unfinished after {self.allowed:.1f} s"
         code = os.waitstatus_to_exitcode(status)
@@ -386,7 +400,9 @@ def _awaited(
     object's bytes answered through `pipes`: whole once the pipe ends or the process ended (a
     process it forked can hold the pipe open), else what came by `deadline`. Pivot's answers are
     read as they come, so no answer holds the wait past it; one still coming when it ends is
-    ended, then read and dropped (`restored_records.Relay.leave`)."""
+    ended (`restored_records.Relay.leave`), and the rest of it is read and dropped while a later
+    package's process waits, or, after the last package, by Pivot once this interpreter ended
+    (`view_finder.asked`)."""
     chunks = list[bytes]()
     left = bytearray()
     ended = False

@@ -245,8 +245,10 @@ VIEW = (
     + "touched nothing on that path, so the disk answers as the run's read does. An interpreter "
     + "Pivot starts for a prediction reads by the same rule through the records of that view's "
     + "final entries it is given (``restored_records.RecordsBackend``, of "
-    + "``view_finder.overlay_records``), and where a restore's symlink names a cache path, the "
-    + "cache's own entry there answers where it stands, as the run reads it through that link."
+    + "``view_finder.overlay_records``); where a restore's symlink names a cache path, the "
+    + "cache's own entry there answers where it stands, as the run reads it through that link, "
+    + "and an open of a file a restore leaves opens the cache object the restore checks it out "
+    + "of (``RestoredAt.cache_object``), whose bytes the run's open of that file reads."
 )
 NAMED_READ = (
     "It is itself a read of ``NAMES`` (``state_dir.effective_access``, the one access read): the "
@@ -327,6 +329,8 @@ THIRD_PARTY_FINDER = (
     + "``sys.meta_path`` other than Python's own (``find_spec``), or a search path entry's hook "
     + "or finder other than Python's filesystem finder and zipimport's (the hook called on the "
     + "entry, its finder's ``find_spec``, or ``find_loader`` of a finder with no ``find_spec``), "
+    + "and zipimport's own where the program replaced a reader its path hook calls as it makes a "
+    + "finder (``restored_archive.finder_reader_replaced``: the accepted file-read case), "
     + "which the shared import overlay (``restored_load.Overlay.finder_spec``, ``entry_spec``, "
     + "``_hooked_spec``, ``extend_path``, over a prediction's view or the records an interpreter "
     + "Pivot starts is given) asks only after it notes the ask (``Overlay._as_it_is``), for a "
@@ -384,6 +388,12 @@ PATCH_KEPT = (
     + "``restored_load._EditableFind``), only to set it back when the overlay closes "
     + "(``Overlay._patches``, ``Overlay.close``): it calls it nowhere, so holding it reads "
     + "nothing."
+)
+RESTORED_TABLE = (
+    "It asks zipimport's own finder code for a module of an archive the run's writes restore "
+    + "(``restored_archive.Loader``, a ``zipimporter`` whose file table, ``_get_files``, is built "
+    + "from the archive's bytes as the overlay's backend reads them): the lookup reads that "
+    + "table, and no path on the disk."
 )
 MANIFEST_ROW = (
     "It resolves each loaded project module's file for the row the manifest cache keeps of a "
@@ -529,6 +539,7 @@ REASONS: tuple[str, ...] = (
     PROBE_DISK,
     INTERPRETER,
     PATCH_KEPT,
+    RESTORED_TABLE,
     MANIFEST_ROW,
     FINGERPRINT_SCOPE,
     DISK_FINGERPRINT,
@@ -1425,15 +1436,15 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         },
         "report_worker_origins": {
             "_answered(changed, given.path, package, group)": WORKER_CONFIRM,
-            "_apart(apart, records, processes, package, group)": CONFIRM_PROCESS,
+            "_apart(given, bounds, relay, facts, changed, report_fd, records, processes, package, group)": CONFIRM_PROCESS,
             "of_module(module, realpath=changed.realpath)": WORKER_CONFIRM,
             "changed.realpath": WORKER_CONFIRM,
         },
         "_answered": {"_origins_of(changed, path, package, group)": WORKER_CONFIRM},
         "_apart": {
             "_copied": WORKER_CONFIRM,
-            "processes.forked(deadline, given.changes, apart.relay, _copied, apart.facts, apart.changed, given.path, package, group)": CONFIRM_PROCESS,
-            "processes.spawned(deadline, given.changes, apart.relay, apart.report_fd, given.environ(), handed)": CONFIRM_PROCESS,
+            "processes.forked(deadline, given.changes, relay, _copied, facts, changed, given.path, package, group)": CONFIRM_PROCESS,
+            "processes.spawned(deadline, given.changes, relay, report_fd, given.environ(), handed)": CONFIRM_PROCESS,
         },
         "_copied": {"_answered(changed, path, package, group)": WORKER_CONFIRM},
         "_origins_of": {
@@ -1460,6 +1471,7 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         "unknown": {"os.path.realpath(filename)": LOADED_SOURCE},
     },
     "view_finder.py": {
+        "ViewBackend.flags": {"os.lstat(path)": VIEW, "os.lstat(held)": CACHE_OBJECTS},
         "ViewBackend.read_bytes": {"open(path, 'rb')": PAST_VIEW},
         "_Extensions.place": {"open(fd, 'wb', closefd=False)": MEMORY_FILE},
         "overlay_child": {
@@ -1545,14 +1557,21 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         "Overlay.entry_spec": {
             "finder.find_spec(name, target)": NATIVE_ARCHIVE,
             "finder.find_spec(name, target) #2": THIRD_PARTY_FINDER,
+            "finder.find_spec(name, target) #3": THIRD_PARTY_FINDER,
         },
         "Overlay.extend_path": {"finder.find_loader(final)": THIRD_PARTY_FINDER},
         "Overlay.finder_spec": {"finder.find_spec(name, search)": THIRD_PARTY_FINDER},
-        "Overlay._flags": {"_external._os.lstat(path)": PROBE_DISK},
         "Overlay.patch_finders": {"held": PATCH_KEPT, "held #2": PATCH_KEPT},
+    },
+    "restored_archive.py": {
+        "spec_from_table": {"loader.find_spec(name)": RESTORED_TABLE},
     },
     "restored_records.py": {
         "RecordsBackend._projection": {"_os.lstat(path)": VIEW, "_os.lstat(path) #2": VIEW},
+        "RecordsBackend.flags": {
+            "_os.lstat(path)": VIEW,
+            "_os.lstat(payload[1:].partition(':')[2])": CACHE_OBJECTS,
+        },
         "RecordsBackend.create_dynamic": {"_imp.create_dynamic(spec)": VIEW},
         "RecordsBackend.entry": {"_os.lstat(path)": VIEW},
         "RecordsBackend.link": {"_os.readlink(path)": VIEW},
@@ -1582,6 +1601,7 @@ NOT_CONTENT = frozenset(
         MEMORY_FILE,
         INTERPRETER,
         PATCH_KEPT,
+        RESTORED_TABLE,
         FLOCK_SUPPORT,
         LOCK_PROBE,
         SAME_FILE,
@@ -1725,15 +1745,16 @@ EXCEPTIONS: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "read_warnings.py": {"mtime_ns": ("os.stat(path)",)},
     "remote/run_cache.py": {"_unreadable_lock": ("open(path)",)},
+    "restored_archive.py": {"spec_from_table": ("loader.find_spec(name)",)},
     "restored_load.py": {
         "Overlay._hooked_spec": ("hook(entry)", "finder.find_spec(name, target)"),
         "Overlay.entry_spec": (
             "finder.find_spec(name, target)",
             "finder.find_spec(name, target) #2",
+            "finder.find_spec(name, target) #3",
         ),
         "Overlay.extend_path": ("finder.find_loader(final)",),
         "Overlay.finder_spec": ("finder.find_spec(name, search)",),
-        "Overlay._flags": ("_external._os.lstat(path)",),
         "Overlay.patch_finders": ("held", "held #2"),
     },
     "source_provenance.py": {
@@ -2220,6 +2241,8 @@ CHECKS: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "view_finder.py": {
         "ViewBackend._restored": ("_left_to_disk", "self.view.restored"),
+        "ViewBackend.entry": ("self.foresee.view.import_entry",),
+        "ViewBackend.flags": ("self._restored", "self.entry"),
         "ViewBackend.read_bytes": ("self._restored", "self.foresee.published.file_bytes"),
     },
     "restored_load.py": {
@@ -2233,6 +2256,7 @@ CHECKS: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "restored_records.py": {
         "RecordsBackend.entry": ("self._projection",),
+        "RecordsBackend.flags": ("self._projection",),
         "RecordsBackend.link": ("self._projection",),
         "RecordsBackend.listdir": ("self._projection",),
         "RecordsBackend.path_stats": ("self._projection",),
@@ -6516,6 +6540,43 @@ def test_write_helpers_resolve_imports_inside_the_calling_function(
             {"_open": ["os.open"]},
             id="flags-its-caller-gives-beside-bits-it-cannot-read",
         ),
+        pytest.param(
+            "def _open(path, flags):\n    return os.open(path, flags)\n\n\n"
+            + "def writes(path, rest):\n    return _open(path, *rest)\n",
+            {"writes": ["_open"]},
+            id="flags-its-caller-gives-where-the-scan-cannot-tell-them",
+        ),
+        pytest.param(
+            "def _open(path, flags, more):\n    os.open(path, flags)\n    return os.open(path, more)\n\n\n"
+            + "def writes(path):\n    return _open(path, os.O_WRONLY, os.O_RDONLY)\n",
+            {"writes": ["_open"]},
+            id="flags-its-caller-gives-in-the-first-of-two-parameters",
+        ),
+        pytest.param(
+            "def _open(path, flags):\n    return os.open(path, flags)\n\n\n"
+            + "def writes(path):\n    opener = _open\n    return opener(path, os.O_WRONLY)\n",
+            {"writes": ["_open"]},
+            id="flags-its-caller-gives-through-a-local-alias",
+        ),
+        pytest.param(
+            "def _open(path, flags):\n    return os.open(path, flags)\n\n\n"
+            + "def writes(path, run):\n    return run(_open, path)\n",
+            {"writes": ["_open"]},
+            id="flags-its-caller-gives-through-a-callback",
+        ),
+        pytest.param(
+            "from functools import partial as bind\n\n\n"
+            + "def _open(path, flags):\n    return os.open(path, flags)\n\n\n"
+            + "def writes(path):\n    return bind(_open, flags=os.O_WRONLY)(path)\n",
+            {"writes": ["_open"]},
+            id="flags-its-caller-gives-through-a-partial-imported-under-another-name",
+        ),
+        pytest.param(
+            "def _open(path, flags):\n    return os.open(path, flags | ~flags)\n\n\n"
+            + "def reads(path):\n    return _open(path, os.O_RDONLY)\n",
+            {"_open": ["os.open"]},
+            id="flags-its-caller-gives-beside-their-own-inverse",
+        ),
     ],
 )
 def test_an_os_open_writes_by_the_flags_its_module_binds(
@@ -6525,8 +6586,11 @@ def test_an_os_open_writes_by_the_flags_its_module_binds(
     name binds, and one whose flags hold bits the scan cannot read counts as writing
     (``decide_path_scan.open_flags``' unread parts, the lock probe's rule too): a call's, a name
     it cannot follow, a number other than 0; a conditional's test only chooses between flags.
-    Flags a function takes whole from its caller are that caller's: each call writes by the flags
-    it gives, its caller's own included, unless the function changes them or is a method."""
+    Flags a function takes whole from its caller are that caller's: a direct call, a call through
+    a name its module binds to the function or through a ``functools.partial`` of it, writes by
+    the flags it gives (its caller's own, or none the scan can tell, included), unless the
+    function changes them or is a method; the function held any other way (a local alias, a
+    callback, a partial under another name) is a write where it is held."""
     tree = ast.parse(source)
     found = decide_path_scan.module_writes(_helper_write_context(tree), tree)
 
@@ -6545,6 +6609,9 @@ def test_an_os_open_writes_by_the_flags_its_module_binds(
             ["o.fork"],
             id="a-module-bound-by-a-walrus-in-a-test-at-the-top",
         ),
+        pytest.param(
+            "import os as o\nimport json as o\n", [], id="the-last-import-of-a-name-at-the-top"
+        ),
         pytest.param("o = len\n", [], id="control-another-object-bound-at-the-top"),
     ],
 )
@@ -6561,6 +6628,37 @@ def test_a_name_a_module_binds_at_its_top_to_a_module_starts_its_process(
     assert [call.call for call in found.raw.get("f", [])] == reported, (
         "the guard follows a module through each name its module binds to it at its top"
     )
+
+
+@pytest.mark.parametrize(
+    ("body", "reported"),
+    [
+        pytest.param(
+            "def f(queue: mp.Queue | None = None) -> mp.Process:\n"
+            + "    held: mp.Queue = queue\n    return held\n",
+            {},
+            id="a-starter-class-named-in-annotations",
+        ),
+        pytest.param(
+            "def f():\n    return mp.Process\n",
+            {"f": ["mp.Process"]},
+            id="a-starter-class-held-as-a-value",
+        ),
+    ],
+)
+def test_a_starter_class_named_in_an_annotation_is_no_read(
+    body: str, reported: dict[str, list[str]]
+) -> None:
+    """A starter class its module lists by name (``multiprocessing.Process``) held as a value is
+    a read, but named in an annotation, which names a type and runs nothing, it is none
+    (``engine.worker_pool.WorkerPool``'s ``_output_queue: mp.Queue[OutputMessage] | None``)."""
+    tree = ast.parse(f"import multiprocessing as mp\n\n\n{body}")
+    context = _helper_context(sources={"m.py": tree}, imports=decide_path_resolution.imported(tree))
+    found = decide_path_scan.module_reads(context, tree)
+
+    assert {
+        function: [call.call for call in calls] for function, calls in found.raw.items()
+    } == reported, "the guard holds a starter class held as a value, and none named in a type"
 
 
 @pytest.mark.parametrize(
@@ -7435,7 +7533,7 @@ def test_a_fingerprint_read_taken_back_to_the_disk_fails_the_guard(
                     + "    if finder is None or is_zipimporter(finder):\n",
                 )
             ],
-            ["unlisted: finder.find_spec(name, target) #3"],
+            ["unlisted: finder.find_spec(name, target) #4"],
             id="an-entrys-finder-asked-before-the-overlay-models-its-lookup",
         ),
         pytest.param(
@@ -7618,6 +7716,11 @@ _STARTERS = (
     ("multiprocessing.managers", "SharedMemoryManager"),
     ("multiprocessing.managers", "SyncManager"),
     ("multiprocessing.pool", "Pool"),
+    ("multiprocessing", "Array"),
+    ("multiprocessing", "Value"),
+    ("multiprocessing.popen_fork", "Popen"),
+    ("multiprocessing.popen_forkserver", "Popen"),
+    ("multiprocessing.popen_spawn_posix", "Popen"),
     *(
         ("multiprocessing.resource_tracker", name)
         for name in ("ensure_running", "getfd", "register", "unregister")
@@ -8481,6 +8584,67 @@ which a mutation calls."""
                     "vars(os).get('fspath')(output_path)",
                     False,
                     "control-another-name-taken-from-vars-by-get",
+                ),
+                (
+                    "getattr(vars(os), 'get')('lstat')(output_path)",
+                    True,
+                    "a-read-taken-by-a-namespaces-get-taken-by-getattr",
+                ),
+                (
+                    "operator.methodcaller('get', 'lstat')(vars(os))(output_path)",
+                    True,
+                    "a-read-taken-by-a-method-caller-of-a-namespaces-get",
+                ),
+                (
+                    "dict.get(vars(os), 'lstat')(output_path)",
+                    True,
+                    "a-read-taken-by-the-get-of-dict-on-a-namespace",
+                ),
+                (
+                    "functools.reduce(getattr, ['path', 'realpath'], os)(output_path)",
+                    True,
+                    "a-read-taken-by-reducing-getattr-over-its-dotted-name",
+                ),
+                (
+                    "functools.partial(subprocess.Popen, ['true'])()",
+                    True,
+                    "a-process-start-held-in-a-partial",
+                ),
+                (
+                    "list(map(multiprocessing.Process, []))",
+                    True,
+                    "a-starter-class-held-as-a-value",
+                ),
+                (
+                    "list(map(subprocess.CompletedProcess, []))",
+                    False,
+                    "control-a-class-of-subprocess-that-starts-none-held-as-a-value",
+                ),
+                (
+                    "globals().get('os').fork()",
+                    True,
+                    "a-process-started-through-os-got-from-the-modules-namespace",
+                ),
+                (
+                    "start = multiprocessing.get_context\n"
+                    + "    start('spawn').Process(target=len).start()",
+                    True,
+                    "a-process-started-through-a-name-bound-to-the-context-maker",
+                ),
+                (
+                    "multiprocessing.context.DefaultContext(None).Process(target=len).start()",
+                    True,
+                    "a-process-started-through-a-default-context-made-by-its-class",
+                ),
+                (
+                    "multiprocessing.context.ForkContext().Process(target=len).start()",
+                    True,
+                    "a-process-started-through-a-fork-context-made-by-its-class",
+                ),
+                (
+                    "multiprocessing.context.ForkServerContext().Process(target=len).start()",
+                    True,
+                    "a-process-started-through-a-fork-server-context-made-by-its-class",
                 ),
                 ("vars()['lstat'](output_path)", True, "a-read-taken-from-the-scopes-namespace"),
                 (

@@ -4,8 +4,8 @@ directory) to a tracked file the workspace lacks, its `.pvt` and its cache objec
 finds no file at data, as the kernel's lookup meets `ENOTDIR` there: in leave-out mode (`pivot
 repro --all --keep-going`) the run leaves the stage that reads data out and runs the other, and
 `pivot repro` and `pivot run` of that stage refuse it before any stage. Each prediction of each of
-those runs, its `--dry-run` and its `--explain`, and the RPC's explain inside a session's run,
-decides as that run does."""
+those runs, its `--dry-run` and its `--explain`, and the RPC's explain inside a one-shot engine
+run, decides as that run does."""
 
 from __future__ import annotations
 
@@ -57,21 +57,26 @@ _TREE = checkout_missing._Tree(
     ("data/raw/raw",),
 )
 
+# Each prediction of `_surfaces`, and `pivot run --explain` of the stage that reads data
+_SURFACES = {
+    **checkout_missing._surfaces(_READER),
+    "run_explain": checkout_missing._Surface(
+        ("run", _READER, "--explain"), ("run", _READER, "--json"), text=True
+    ),
+}
 
-@pytest.mark.parametrize(
-    "surface_name",
-    ["leave_out_dry_run", "leave_out_explain", "dry_run", "explain", "run_dry_run"],
-)
+
+@pytest.mark.parametrize("surface_name", sorted(_SURFACES))
 def test_a_slashed_link_to_a_restored_file_breaks_its_reader_as_the_run_finds_it(
     tmp_path: pathlib.Path, initialized: pathlib.Path, surface_name: str
 ) -> None:
-    """test/read reads data/raw/data, test/keep reads nothing. The leave-out run with
-    `--checkout-missing` restores data/raw/raw, leaves test/read out and runs test/keep; `pivot
-    repro` and `pivot run test/read` with it refuse test/read before any stage. The prediction
-    ``surface_name`` of its run, on a copy of the project, leaves each entry of the workspace as
-    it was and agrees with that run (``checkout_missing._assert_agree``): the same refusal, or
-    none, with the same `Skipping:` lines and test/keep's outcome."""
-    surface = checkout_missing._surfaces(_READER)[surface_name]
+    """test/read reads data/raw/data, test/keep reads nothing. The run with `--checkout-missing`
+    restores data/raw/raw as a file; in leave-out mode it leaves test/read out and runs
+    test/keep, and `pivot repro` and `pivot run test/read` with it refuse test/read before any
+    stage. The prediction ``surface_name`` of its run, on a copy of the project, leaves each
+    entry of the workspace as it was and agrees with that run (``checkout_missing._assert_agree``):
+    the same refusal, or none, with the same `Skipping:` lines and test/keep's outcome."""
+    surface = _SURFACES[surface_name]
     (predicting, home), (root, run_home) = checkout_missing._projects(
         initialized, tmp_path, _TREE, 1
     )
@@ -87,6 +92,7 @@ def test_a_slashed_link_to_a_restored_file_breaks_its_reader_as_the_run_finds_it
     leave_out = surface_name.startswith("leave_out")
     completed = sorted(helpers.completed_stages(ran.stdout))
     assert (ran.returncode, completed) == ((0, [_KEEP]) if leave_out else (1, [])), shown
+    assert (root / "data/raw/raw").is_file(), shown
 
 
 async def _explain_inside_run(
@@ -119,13 +125,13 @@ async def _explain_inside_run(
         return cast("dict[str, Any]", cast("object", explained)), await collector.get_results()
 
 
-def test_a_slashed_link_to_a_restored_file_is_explained_inside_a_session_as_its_run_finds_it(
+def test_a_slashed_link_to_a_restored_file_is_explained_inside_a_one_shot_run_as_it_finds_it(
     tmp_path: pathlib.Path, initialized: pathlib.Path
 ) -> None:
-    """Inside a session's one-shot leave-out run with `--checkout-missing`, the RPC's explain of
-    test/read, which reads data/raw/data, decides `cannot_run`, as the run's start finds no file
-    at data once it restored data/raw/raw, and the run then leaves test/read out and runs
-    test/keep."""
+    """Inside a one-shot engine's leave-out run with `--checkout-missing`, the RPC's explain of
+    test/read, which reads data/raw/data, decides `cannot_run` for data's unreadable dependency
+    (not a missing one), as the run's start finds no file at data once it restored data/raw/raw,
+    and the run then leaves test/read out and runs test/keep."""
     (root, _home), *_ = checkout_missing._projects(initialized, tmp_path, _TREE, 0)
     assert os.readlink(root / "data/raw/data") == "raw/"
 
@@ -133,4 +139,6 @@ def test_a_slashed_link_to_a_restored_file_is_explained_inside_a_session_as_its_
         explained, results = anyio.run(_explain_inside_run, pipeline, _READER)
 
     assert explained.get("outcome") == "cannot_run", explained
+    assert str(explained.get("reason")).startswith("Unreadable deps: "), explained
     assert sorted(results) == [_KEEP], results
+    assert (root / "data/raw/raw").is_file()

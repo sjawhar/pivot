@@ -4,9 +4,7 @@ where a worker imports each module make (`import_origin.report_worker_origins`, 
 (`view_finder.ObjectBytes`)."""
 
 import ast
-import asyncio
 import contextlib
-import datetime
 import os
 import pathlib
 import sys
@@ -14,11 +12,8 @@ import threading
 import time
 from typing import TYPE_CHECKING, cast
 
-import aiobotocore.credentials
-import aiobotocore.session
 import pytest
 import xxhash
-from botocore import exceptions as botocore_exc
 
 from pivot import (
     import_origin,
@@ -28,13 +23,12 @@ from pivot import (
     restored_records,
     view_finder,
 )
-from pivot.remote import storage
 from pivot.storage import cache
 from tests import test_import_origin as origins
 from tests import test_import_origin_processes as processes
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import Callable, Iterator
 
 
 @pytest.mark.parametrize("path", ["copy", "new-interpreter"])
@@ -213,22 +207,48 @@ else:
 """
 
 
+# `vr_od`'s `__init__`, for a row whose startup thread asks once Pivot started reading the object
+# `vr_od`'s import asked for: it writes its process's id to `mark`, then ends its process with no
+# report once that read started (`reading`), while it waits for the answer.
+_ENDS_ONCE_READ = """\
+import os
+import threading
+import time
+
+
+def _end():
+    while not os.path.exists({reading!r}):
+        time.sleep(0.02)
+    os._exit(3)
+
+
+with open({mark!r}, "w") as marked:
+    marked.write(str(os.getpid()))
+threading.Thread(target=_end, daemon=True).start()
+from vr_od import x
+"""
+
+
 def test_a_startup_thread_asking_behind_the_last_packages_ended_ask_gets_its_own_answer(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A prediction's earlier writes restore `vr_od/x.py`, whose bytes Pivot gives 1.5 s after it
     starts reading them, and `vr_st.py`, whose bytes it gives at once, each from an object only
     the run's download publishes. `vr_od`, the last package asked (in a new interpreter, as a
-    startup thread runs), asks for `vr_od/x.py` and ends its process before the answer comes; a
-    startup thread of the confirming interpreter that is no daemon imports `vr_st` once Pivot
-    started that read, so its ask comes while `vr_od`'s is out, or after. The thread's ask goes
-    on the interpreter's own pipes, apart from the relayed one, so it gets `vr_st`'s own bytes,
-    the interpreter ends and its report is kept, in that prediction as in the run."""
+    startup thread runs), asks for `vr_od/x.py` and ends its process once Pivot started that
+    read, before the answer comes; a startup thread of the confirming interpreter that is no
+    daemon imports `vr_st` once that read started too, so its ask comes while `vr_od`'s is out,
+    or after. The thread's ask goes on the interpreter's own pipes, apart from the relayed one, so
+    it gets `vr_st`'s own bytes, the interpreter ends and its report is kept, in that prediction
+    as in the run."""
     root = tmp_path.resolve()
     mark, asked, claim = root / "mark", root / "asked", root / "claim"
     reading = root / "reading"
     processes._helper_positions(
-        root, _ENDS_MID_ASK.format(mark=str(mark)), "new-interpreter", monkeypatch
+        root,
+        _ENDS_ONCE_READ.format(mark=str(mark), reading=str(reading)),
+        "new-interpreter",
+        monkeypatch,
     )
     library = root / "library"
     (library / "vr_st.py").write_text("VALUE = 'st'\n")
@@ -270,6 +290,65 @@ def test_a_startup_thread_asking_behind_the_last_packages_ended_ask_gets_its_own
         False,
     )
     assert run["vr_od.x"][0] is not None
+    assert elapsed < 15, elapsed
+
+
+# Appended to the startup file: in the first interpreter to start, the confirming one, startup
+# itself imports `vr_st`, from the startup directory, going on where that import fails.
+_STARTUP_STUCK_ASK = """
+try:
+    os.close(os.open({claim!r}, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+except FileExistsError:
+    pass
+else:
+    try:
+        import vr_st
+    except OSError:
+        pass
+"""
+
+
+def test_a_startup_ask_whose_read_never_ends_leaves_its_packages_unanswered_by_the_due_time(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prediction's earlier writes restore `startup/vr_st.py` from an object only the run's
+    download publishes, whose read does not end while the test runs, and the confirming
+    interpreter's startup imports `vr_st`. Pivot gives that interpreter 15 s, its report due
+    10 s before: its own ask fails once the report is due, so it reports `vr_oz.m` unanswered,
+    with no time left for its import, for Pivot to place by its own lookup, where a wait with no
+    bound would run until Pivot ends the interpreter and leave no report."""
+    root = tmp_path.resolve()
+    claim = root / "claim"
+    processes._helper_positions(root, "", "copy", monkeypatch)
+    startup = root / "startup"
+    (startup / "vr_st.py").write_text("VALUE = 'st'\n")
+    with (startup / "sitecustomize.py").open("a") as sitecustomize:
+        sitecustomize.write(_STARTUP_STUCK_ASK.format(claim=str(claim)))
+    released = threading.Event()
+
+    def read_never() -> None:
+        released.wait(60)
+
+    predicted = origins._helper_restored(
+        root,
+        {
+            startup / "vr_st.py": read_never,
+            root / "library" / "vr_oz" / "__init__.py": lambda: None,
+        },
+    )
+    monkeypatch.setattr(view_finder, "CHILD_TIMEOUT_S", 15)
+    started = time.monotonic()
+    try:
+        prediction, failure = loaded_source._confirm(["vr_oz.m"], predicted, None)
+    finally:
+        released.set()
+    elapsed = time.monotonic() - started
+
+    assert failure is None
+    assert prediction["vr_oz.m"] == (
+        ("unanswered", "Pivot had no time left to import this package"),
+        False,
+    )
     assert elapsed < 15, elapsed
 
 
@@ -569,71 +648,3 @@ def test_a_relayed_ask_is_answered_while_the_confirming_interpreters_own_ask_wai
 
     assert reported == ({"read": relayed.decode()}, "")
     assert (waiting, got) == ([], [own])
-
-
-def test_two_remote_reads_at_once_each_refresh_credentials_of_their_own(
-    moto_services: "Mapping[str, str]", monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Pivot reads two objects from an S3 remote at once, each on a thread and event loop of its
-    own, as `view_finder.ObjectBytes` reads them, with credentials that must be refreshed before
-    a request is signed, a refresh that takes 1 s: each read refreshes credentials of its own and
-    ends, where credentials both shared would leave one read waiting on the other loop's lock."""
-    monkeypatch.setenv("AWS_ENDPOINT_URL", moto_services["s3"])
-    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
-    now = datetime.datetime.now(datetime.UTC)
-
-    async def refreshed() -> dict[str, str]:
-        await asyncio.sleep(1.0)
-        expiry = datetime.datetime.now(datetime.UTC) + datetime.timedelta(hours=1)
-        return {
-            "access_key": "a",
-            "secret_key": "b",
-            "token": "c",
-            "expiry_time": expiry.isoformat(),
-        }
-
-    made = dict[aiobotocore.session.AioSession, aiobotocore.credentials.AioRefreshableCredentials]()
-
-    async def get_credentials(
-        session: aiobotocore.session.AioSession,
-    ) -> aiobotocore.credentials.AioRefreshableCredentials:
-        if session not in made:
-            expired = (now - datetime.timedelta(minutes=1)).isoformat()
-            made[session] = aiobotocore.credentials.AioRefreshableCredentials.create_from_metadata(
-                {"access_key": "a", "secret_key": "b", "token": "c", "expiry_time": expired},
-                refreshed,
-                "stand-in",
-            )
-        return made[session]
-
-    monkeypatch.setattr(aiobotocore.session.AioSession, "get_credentials", get_credentials)
-    remote = storage.S3Remote("s3://vr-relay-bucket/prefix")
-    loops = list[asyncio.AbstractEventLoop]()
-    ended = list[str]()
-
-    async def one() -> str:
-        loops.append(asyncio.get_running_loop())
-        async with remote._client() as s3:
-            try:
-                await s3.head_bucket(Bucket="vr-relay-bucket")
-            except botocore_exc.ClientError as error:
-                return str(error.response.get("Error", {}).get("Code"))
-        return "found"
-
-    readers = [
-        threading.Thread(target=lambda: ended.append(asyncio.run(one())), daemon=True)
-        for _ in range(2)
-    ]
-    for reader in readers:
-        reader.start()
-    for reader in readers:
-        reader.join(10)
-    waiting = [reader.is_alive() for reader in readers]
-    for loop in loops:
-        if not loop.is_closed():
-            loop.call_soon_threadsafe(lambda: None)
-    for reader in readers:
-        reader.join(10)
-
-    assert waiting == [False, False]
-    assert ended == ["404", "404"]

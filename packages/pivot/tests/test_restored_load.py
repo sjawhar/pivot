@@ -1683,6 +1683,74 @@ def test_a_probe_refuses_at_a_note_after_startup_through_the_loader_startup_used
     assert "vr_start" not in message, message
 
 
+# Appended to a `sitecustomize`: a thread that imports `{module}`, at once while startup waits for
+# it, or once `{after}` is imported, whose import waits for it (`_STARTUP_THREAD_WAITER`).
+_STARTUP_THREAD_IMPORT = """
+import threading
+import time
+
+VR_DONE = threading.Event()
+
+
+def _vr_thread_import():
+    try:
+        while {after!r} and {after!r} not in sys.modules:
+            time.sleep(0.01)
+        import {module}
+    finally:
+        VR_DONE.set()
+
+
+threading.Thread(target=_vr_thread_import, daemon=True).start()
+if not {after!r}:
+    VR_DONE.wait(60)
+"""
+
+# A module whose import waits for the import of `_STARTUP_THREAD_IMPORT`'s thread.
+_STARTUP_THREAD_WAITER = "import sitecustomize\n\nsitecustomize.VR_DONE.wait(60)\n"
+
+
+@pytest.mark.parametrize(
+    "after",
+    [
+        pytest.param("", id="while-startup-waits-for-it"),
+        pytest.param("vr_wrap", id="while-a-workers-module-waits-for-it"),
+    ],
+)
+def test_a_probe_drops_the_note_of_a_thread_startup_started_whenever_it_is_made(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, after: str
+) -> None:
+    """Every child's `sitecustomize` starts a thread that imports `vr_threaded` from `library`
+    through a loader whose class takes `get_data` from elsewhere: while startup waits for it, or
+    once a worker's loader module `vr_wrap` is imported, which waits for it. The note is the
+    code of startup's either way, whose imports the start a child models takes as they are: the
+    run's check and a prediction's allow the pool's start, the project's colorsys.py, which no
+    child imports, refused by neither."""
+    root = _helper_probe_project(tmp_path, monkeypatch, "colorsys")
+    library = tmp_path.resolve() / "library"
+    (library / "vr_threaded.py").write_text("VALUE = 1\n")
+    _helper_loader_startup(monkeypatch, tmp_path, "OwnData")
+    with (tmp_path / "startup" / "sitecustomize.py").open("a") as startup:
+        startup.write(
+            f"sys.path.append({str(library)!r})\n"
+            + _STARTUP_THREAD_IMPORT.format(module="vr_threaded", after=after)
+        )
+    plain = tmp_path.resolve() / "plain"
+    plain.mkdir()
+    (plain / "vr_wrap.py").write_text(_STARTUP_THREAD_WAITER)
+    monkeypatch.syspath_prepend(str(plain))
+    stores = lock.ForeseenStores(cache.Published(tmp_path / "cache"), workspace.Foreseen.empty())
+
+    predicted = admission.refuse_hidden_dependencies(
+        root, ("vr_wrap",), executor_core.POOL_CHILDREN, stores
+    )
+    ran = admission.refuse_hidden_dependencies(
+        root, ("vr_wrap",), executor_core.POOL_CHILDREN, None
+    )
+
+    assert (predicted, ran) == (None, None)
+
+
 @pytest.mark.parametrize(
     ("loader", "bypassed", "old"),
     [

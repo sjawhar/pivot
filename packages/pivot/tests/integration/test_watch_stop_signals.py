@@ -573,8 +573,10 @@ def _helper_note(what: str) -> None:
 def _helper_observe_stop(signum: int, frame: object) -> None:
     global stop_delivered, raised_exception, deferred_exception
     if not stop_delivered:
-        stop_delivered = True
+        # The file first: a second stop signal before the flag is set records it again rather
+        # than leaving the flag set with no file.
         (gate / "stop-delivered").write_text(signal.Signals(signum).name)
+        stop_delivered = True
         if worker_faults is not None:
             faulthandler.dump_traceback_later(5, file=worker_faults)
     _helper_note(f"signal {{signal.Signals(signum).name}}")

@@ -684,8 +684,8 @@ class View(typing.Protocol):
     def unrestored_bytes(self, path: str | os.PathLike[str]) -> bytes:
         """The bytes a read of the file ``path`` gets where no restore of the writes leaves it
         (``restored`` None), raising the ``OSError`` that read meets: the disk's own read of
-        ``path`` as spelled; where the writes leave something on its way, the regular file the
-        read reaches through them, as ``open_regular`` opens it."""
+        ``path`` as spelled; where the writes leave something on its way, the disk's own read of
+        the file the read reaches through them, a device or FIFO read as the run reads it."""
         ...
 
     def writes_inside(self, directory: pathlib.Path) -> "Written":

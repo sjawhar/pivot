@@ -1079,7 +1079,7 @@ def _helper_strict(
 
 def _helper_open_answer(
     call: Callable[[], object],
-) -> tuple[object, ...] | str:
+) -> tuple[object, ...]:
     """The error ``call`` raises, by type, errno and name; else "read" with what it returns: of a
     status, its file type and, for a regular file, its size and owner execute bit, the fields a
     check reads that the run's writes decide; a descriptor's bytes for a descriptor (which is
@@ -1608,6 +1608,46 @@ def test_a_stat_through_a_record_the_disk_fails_names_the_path_it_was_given(
 
     ran = _helper_open_answer(lambda: os.stat(path))
     assert predicted == ran == (OSError, errno.EIO, os.fspath(path))
+
+
+@pytest.mark.parametrize("read", ["open_regular", "read_bytes"])
+@pytest.mark.parametrize(
+    "spelled",
+    ["{root}//d/x", "{root}/./d/x", "./d/x"],
+    ids=["doubled-slash", "dot-component", "leading-dot"],
+)
+@pytest.mark.parametrize("write", ["removed", "restored-a-file"])
+def test_a_read_through_a_record_names_the_path_as_spelled_in_the_lookup_error_it_meets(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    read: str,
+    spelled: str,
+    write: str,
+) -> None:
+    """root/d is a directory holding x, and root is the working directory. Through a view whose
+    record removes d, or restores a file at d, an open of d/x spelled with a doubled slash, a
+    `.` component or a leading `./` meets the kernel's lookup error, ``ENOENT`` or ``ENOTDIR``,
+    naming the path as spelled, which the run's own open of that text names once the writes
+    ran."""
+    root = tmp_path / "root"
+    (root / "d").mkdir(parents=True)
+    (root / "d" / "x").write_text("x")
+    monkeypatch.chdir(root)
+    text = spelled.format(root=root)
+    view = workspace.Foreseen.empty()
+    if write == "removed":
+        view.remove([root / "d"])
+    else:
+        view.restore(root / "d", _helper_file_restored(tmp_path / "source", "x"))
+
+    predicted = _helper_open_answer(lambda: _READS[read](view, text))
+    removal.clear_path(root / "d")
+    if write != "removed":
+        (root / "d").write_text("x")
+    ran = _helper_open_answer(lambda: _READS[read](disk.DISK, text))
+
+    assert ran[2] == text
+    assert predicted == ran
 
 
 def _helper_fifo_answer(read: Callable[[], object], fifo: pathlib.Path) -> object:

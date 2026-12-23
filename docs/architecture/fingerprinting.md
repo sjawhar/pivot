@@ -1162,7 +1162,7 @@ Limits of the comparison:
   the digest alone (`h`), whose bytes the interpreter asks the parent for over a pipe of its own
   when a read needs them (`view_finder.asked`, `restored_records.serve`). A read the parent does
   not answer fails, and the parent ends its answers once the interpreter ends, also where a
-  process the interpreter started still holds a copy of the pipe (`restored_records.end`). In
+  process the interpreter started still holds a copy of the pipe (`view_finder.asked`). In
   the interpreter each finder keeps its own spec and loader, except zipimport's for an archive
   the writes change, whose loader is a `zipimporter` subclass (`restored_archive.Loader`) that
   reads the recorded bytes, so code that tests for a zipimporter takes the branch it takes in
@@ -1204,15 +1204,21 @@ Limits of the comparison:
   an answer is still due by failing that ask at once (`restored_records.serve`): the ask of a
   process that ends mid-ask is ended and its answer dropped (`restored_records.Relay.leave`), so
   no later process's ask waits for that object's read. The confirming interpreter's own asks go
-  on pipes of their own, so they and the relayed asks wait for no answer of the other's. A process
-  its import forks without exec asks nothing, and
-  an interrupt as a process starts kills its group too. So a name's origin and note do not depend
-  on the other names it is asked with, except where the time runs out. For a note made after
-  site's startup, the pool probe refuses every suspect and names the module, loader and reason,
-  even if user code catches the first refusal; it drops a note that startup's own loads make, as
-  the confirming interpreter does (`restored_load.run_site`). A class-read note is made at
-  lookup, so an `importlib.util.find_spec` for an optional module can refuse without loading that
-  module.
+  on pipes of their own, and Pivot writes each answer on a thread of its own, so they and the
+  relayed asks wait for no answer of the other's, even a relayed answer nothing reads once the
+  last package ended. An own ask whose answer has not come when the interpreter's report is due
+  fails then, as does every later own ask (`restored_records.RecordsBackend.bound_asks`), so a
+  read Pivot is slow to give leaves the packages unanswered, never the confirmation without a
+  report. A process its import forks without exec asks nothing, and an interrupt as a process
+  starts kills its group too. So a name's origin and note do not depend on the other names it is
+  asked with, except where the time runs out. For a note that startup's code did not make, the
+  pool probe refuses every suspect and names the module, loader and reason, even if user code
+  catches the first refusal. A note that startup's code makes counts for nothing in either child,
+  whenever it is made: while site's startup runs, or later on a thread that code started through
+  `threading`, or one such a thread started (`restored_load.Overlay.of_startup`), since the start a
+  child models takes startup's imports as they are. A thread started by `_thread.start_new_thread`
+  directly is not followed. A class-read note is made at lookup, so an `importlib.util.find_spec`
+  for an optional module can refuse without loading that module.
   A conflicting answer invalidates the attempt; a cached fingerprint is checked again when any
   recorded answer changes, and a run confirms again after each of its writes. Files the
   package's own code reads at import other than through its loader (an `__init__` that opens a
@@ -1247,31 +1253,33 @@ Limits of the comparison:
   entries, one the run's writes remove has no finder, and a zip archive a restore of them leaves
   is read as zipimport reads it, from the cache object the restore checks it out of, its modules
   named under the archive's path as the search path entry spells it (relative for a relative
-  entry), as zipimport names them. A program's replacement of zipimport's module lookup
-  (`zipimport._get_module_code`) runs for each module the prediction finds and loads in such an
-  archive, as often as the run's zipimport calls it, asked of an archive with no member: where it
-  looks the module up there the archive's own code runs, where it gives code without looking that
-  code runs, and any other answer is noted unmodelled and refuses the import. Every other value of
-  zipimport that its lookups and loads read and Pivot models with its own code (the search order,
-  the module path, the directory and member reads, the bytecode checks, and the constants, modules
-  and types they use), and every method of zipimport's finder and loader (`zipimporter`) that the
-  run's import calls and Pivot's loader models (all but `load_module`, which runs as above), is
-  compared with zipimport's own at each lookup and load: a program's replacement of one is noted
-  unmodelled and refuses the import, through `load_module` as on an ordinary import. A prediction
-  keeps an archive's digest and directory for
-  its view and reads only the members a lookup selects. Where only a download of the run
-  publishes that object, its bytes are read from the remote and looked up in memory by the
-  shared `restored_archive.spec` implementation of zipimport's reads, not `zipfile`'s, and no
-  file is written: no
-  member's CRC is checked, a member of any compression method is inflated as deflate (so bzip2
-  and lzma raise `zlib.error`), a member with no local header gives the module no file, and
-  every other error zipimport raises is raised. Of the path entry finders, only one whose
-  `find_spec` is Python's `FileFinder.find_spec`, whichever hook made it, reads a directory
-  through the view,
-  with its own suffixes in its order (the default suffixes read when used, so one a program adds
-  counts); zipimport's reads an archive the run's writes change through the view as above and
-  answers as it is for one they leave alone; any other (a subclass with a `find_spec` of its
-  own, a third-party hook's) is asked as the disk stands.
+  entry), as zipimport names them. Its finder and loader is a zipimporter
+  (`restored_archive.Loader`) whose file table and member reads come from those bytes; every other
+  answer comes from zipimport's own code, run over a namespace in which zipimport's reads of that
+  archive open the restored bytes, so a program's replacement of any of zipimport's functions or
+  of a `zipimporter` method runs where the run's zipimport calls it and gets what zipimport's own
+  loader of that archive gives. While a child's overlay is installed, zipimport's own member
+  reader (`zipimport._get_data`) reads such an archive from its restored bytes and any other from
+  the disk, so program code that hands a read to zipimport's own code gets the run's bytes. Where
+  the program's own code reads the archive itself, it reads it from the disk as it stands before
+  the run, the accepted file-read case: a program's replacement of one of zipimport's readers
+  (`_io`, `_get_data`, `_read_directory`, `zipimporter.__init__`, `_get_files` or
+  `get_resource_reader`), run as it is (a replaced `_io`, `_read_directory` or
+  `zipimporter.__init__`, which zipimport's path hook calls as it makes a finder, has that finder
+  made and asked as it is); zipimport's own `_get_data` as the program held it from before a
+  prediction began; zipimport's own `_read_directory` that the program calls directly; and
+  zipimport's own member reader given an entry of a table read off the disk. None of these is
+  noted or refused. A prediction keeps an archive's digest and directory for its view and reads
+  only the members a lookup selects. Where only a download of the run publishes that object, its
+  bytes are read from the remote and looked up in memory by zipimport's own reading code run over
+  those bytes (`restored_archive.spec`), not `zipfile`'s, and no file is written, so each check and
+  error is zipimport's own: no member's CRC is checked, and a member of any other compression
+  method than stored is inflated as deflate (so bzip2 and lzma raise `zlib.error`). Of the path
+  entry finders, only one whose `find_spec` is Python's `FileFinder.find_spec`, whichever hook
+  made it, reads a directory through the view, with its own suffixes in its order (the default
+  suffixes read when used, so one a program adds counts); zipimport's reads an archive the run's
+  writes change through the view as above and answers as it is for one they leave alone; any other
+  (a subclass with a `find_spec` of its own, a third-party hook's) is asked as the disk stands.
 
 A worker imports some user modules itself, from their files: a stage's module discovery does not
 send by value (outside the root, or under it in a `src` layout), a module outside the root that

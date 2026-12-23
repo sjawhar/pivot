@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import contextlib
 import contextvars
 import errno
@@ -11,6 +12,7 @@ import importlib.machinery
 import logging
 import os
 import pathlib
+import select
 import stat
 import subprocess
 import sys
@@ -57,6 +59,19 @@ class ViewBackend:
         if self.foresee is None:
             return resolution.disk_entry(path)
         return self.foresee.view.import_entry(pathlib.Path(path))
+
+    def flags(self, path: str) -> int:
+        """The flags (`st_flags`, macOS and BSD) of the entry at `path` as the view's writes
+        leave them, as a child reads them from their records (`restored_records.RecordsBackend`):
+        a file a restore leaves has those of the cache's object it checks out, which a copy
+        copies and a hard link shares, and any other entry the writes decide none."""
+        mode, _removed, decided = self.entry(path)
+        if self.foresee is None or not decided:
+            return os.lstat(path).st_flags
+        restored = None if mode is None or not stat.S_ISREG(mode) else self._restored(path)
+        record = None if restored is None else restored.file()
+        held = None if record is None else _object_file(self.foresee.published, record["hash"])
+        return 0 if held is None else os.lstat(held).st_flags
 
     def link(self, path: str) -> str:
         return (
@@ -629,9 +644,11 @@ class ObjectBytes:
     (`restored_records.digest_payload`): those a download of the run publishes, or a lock read
     stores, which the cache lacks now (`cache.Published.file_bytes`), each read once, when a
     child first asks for them (`asked`), on a daemon thread of its own, so a slow read holds up no
-    ask for another object. Nothing waits for a read whose asker is gone: it runs on, and where
-    it finds the remote unreachable, the command's later reads skip the remote from whatever time
-    it ends (`status._read_failed`)."""
+    ask for another object. Each answer its read gives is written on a thread of its own, so an
+    asker that stops reading its answers (a relay after its last package) holds up no other
+    asker's. Nothing waits for a read whose asker is gone: it runs on, and where it finds the
+    remote unreachable, the command's later reads skip the remote from whatever time it ends
+    (`status._read_failed`)."""
 
     def __init__(self, published: cache.Published, digests: frozenset[str]) -> None:
         self._published: cache.Published = published
@@ -684,16 +701,39 @@ class ObjectBytes:
         return True
 
     def _read_apart(self, digest: str) -> None:
+        """Read `digest`, then give its bytes to each ask that waits for them, each on a thread of
+        its own (`_given_apart`); an asker whose thread cannot start is answered as failed here,
+        once every other's thread started."""
         data = self._read_once(digest)
         with self._lock:
             self._read[digest] = data
             waiting = self._waiting.pop(digest)
-        for give in waiting:
-            give(data)
+        unstarted = [give for give in waiting if not self._given_apart(digest, give, data)]
+        for give in unstarted:
+            give(None)
+
+    def _given_apart(self, digest: str, give: restored_records.Give, data: bytes | None) -> bool:
+        """Give `give` `data` on a thread of its own, so the write of no other answer waits for
+        it; False, logged, where that thread cannot start."""
+        try:
+            threading.Thread(
+                target=give, args=(data,), name="pivot-object-answer", daemon=True
+            ).start()
+        except RuntimeError as error:
+            logger.warning(
+                "Pivot could not start the answer of object %s to an interpreter it started: %s",
+                digest,
+                error,
+            )
+            return False
+        return True
 
     def _read_once(self, digest: str) -> bytes | None:
         try:
             return _object_bytes(self._published, digest)
+        except asyncio.CancelledError:
+            # The process ends, which stops its remote reads (`remote.storage._ObjectReads`).
+            return None
         except Exception as error:  # noqa: BLE001 - the thread that reads an object a child asked for goes on
             logger.warning(
                 "Pivot could not read object %s, which an interpreter it started asked for: %s",
@@ -719,38 +759,72 @@ def asked(objects: ObjectBytes | None) -> Iterator[tuple[int, int] | None]:
     """The descriptors one child asks this process for the bytes of an object on and reads the
     answer from, which a thread of this process gives (`restored_records.serve`) until the block
     ends; None for records that name no object by digest alone. Pass both to the child, and leave
-    this block once it ended: the block ends the serve (`restored_records.end`), which a process
-    the child left running with copies of its ends would otherwise keep waiting."""
+    this block once it ended: the block ends the serve (`_end_serve`), which a process the child
+    left running with copies of its ends would otherwise keep waiting. Where the pipes or the
+    serve's thread cannot be made, an `OSError`, none of them left open."""
     if objects is None:
         yield None
         return
-    asked_read, asked_write = os.pipe()
-    answer_read, answer_write = os.pipe()
-    # In a copy of this context, so a remote read's warning is held back where this context holds
-    # back a stage's warnings (`read_warnings.held_back_in_context`).
-    server = threading.Thread(
-        target=contextvars.copy_context().run,
-        args=(restored_records.serve, asked_read, answer_write, objects.bytes_of),
-        name="pivot-object-bytes",
-        daemon=True,
-    )
+    made = list[int]()
     try:
-        server.start()
+        made.extend(os.pipe())
+        made.extend(os.pipe())
+        asked_read, asked_write, answer_read, answer_write = made
+        # In a copy of this context, so a remote read's warning is held back where this context
+        # holds back a stage's warnings (`read_warnings.held_back_in_context`).
+        server = threading.Thread(
+            target=contextvars.copy_context().run,
+            args=(restored_records.serve, asked_read, answer_write, objects.bytes_of),
+            name="pivot-object-bytes",
+            daemon=True,
+        )
+        try:
+            server.start()
+        except RuntimeError as error:
+            raise OSError(
+                f"Pivot could not start the answers to a child's asks: {error}"
+            ) from error
     except BaseException:
-        for fd in (asked_read, asked_write, answer_read, answer_write):
+        for fd in made:
             os.close(fd)
         raise
     try:
         yield asked_write, answer_read
     finally:
         try:
-            restored_records.end(asked_write, answer_read)
+            _end_serve(asked_write, answer_read)
         finally:
             try:
                 os.close(asked_write)
             finally:
                 os.close(answer_read)
         server.join()
+
+
+def _end_serve(asked_write: int, answer_read: int) -> None:
+    """End the serve (`restored_records.serve`) of a child that ended, from this process's ends
+    of its pipes: `asked_write`, the write end of the asks, and `answer_read`, the read end of the
+    answers. A process the child started and left running can hold a copy of the child's ends,
+    so the asks never end by themselves. The end line (`restored_records.END`) is written once
+    poll finds room for it, while each answer is read off and dropped until the serve closes its
+    end: the serve can wait to write an answer, so the end line may not wait for it. The line is
+    shorter than `PIPE_BUF`, so a write poll found room for takes it whole at once."""
+    poller = select.poll()
+    poller.register(answer_read, select.POLLIN)
+    poller.register(asked_write, select.POLLOUT)
+    while True:
+        for fd, _event in poller.poll():
+            if fd == asked_write:
+                poller.unregister(asked_write)
+                # A serve that already ended closed its end.
+                with contextlib.suppress(BrokenPipeError):
+                    os.write(asked_write, restored_records.END)
+            elif not os.read(answer_read, _ANSWER_CHUNK):
+                return
+
+
+# The most of a child's answers `_end_serve` drops at once: what a pipe holds by default.
+_ANSWER_CHUNK = 65536
 
 
 # How long a child Pivot starts to import through the run's earlier writes may run.
@@ -785,8 +859,9 @@ def overlay_child(
     `restored_records`, `path_walk`, `restored_archive`), in the environment `env`; on
     stdin it is given the NUL-separated fields `before`, the records of `changes` with the
     descriptors it asks this process for an object's bytes on (`asked`), then `after`. A child
-    that `relays` the asks of the processes it starts is given other descriptors for those, so
-    its own asks and theirs wait for no answer of the other's."""
+    that `relays` the asks of the processes it starts is given other descriptors for those, and
+    each answer is written apart (`ObjectBytes`), so its own asks and theirs wait for no answer of
+    the other's."""
     try:
         with (
             tempfile.TemporaryFile() as report,

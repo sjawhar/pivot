@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import contextlib
 import logging
 import os
@@ -12,11 +13,13 @@ from pivot.remote import batch, keys
 from pivot.remote import config as remote_config
 
 if TYPE_CHECKING:
+    import concurrent.futures
     from collections.abc import (
         AsyncGenerator,
         AsyncIterator,
         Awaitable,
         Callable,
+        Coroutine,
         Mapping,
         Sequence,
     )
@@ -40,6 +43,74 @@ logger = logging.getLogger(__name__)
 # Constants for S3 operations
 STREAM_CHUNK_SIZE = 8 * 1024 * 1024  # 8MB chunks for streaming
 STREAM_READ_TIMEOUT = 60  # Seconds to wait for each chunk read
+# How long the end of the process waits for its object reads to stop (`_ObjectReads.close`).
+_OBJECT_READS_CLOSE_S = 1.0
+
+
+class _ObjectReads:
+    """The event loop, on a daemon thread of its own, that every S3 object read of this process
+    runs on (`S3Remote.read_batch`), each read a task of its own, whichever thread asks for it:
+    a remote's session there is made once and resolves its credentials once for all of them,
+    where a session for each asking thread would resolve them again (an STS call, a
+    `credential_process` run or an MFA prompt each), and the lock refreshable credentials take
+    stays on this one loop, while a slow read holds up no other."""
+
+    def __init__(self) -> None:
+        self.pid: int = os.getpid()
+        self.loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
+        self._thread: threading.Thread = threading.Thread(
+            target=self.loop.run_forever, name="pivot-object-reads", daemon=True
+        )
+        self._thread.start()
+
+    def run[T](self, work: Coroutine[object, object, T]) -> concurrent.futures.Future[T]:
+        return asyncio.run_coroutine_threadsafe(work, self.loop)
+
+    def close(self) -> None:
+        """Cancel each read still running, then stop the loop, waiting for each at most
+        `_OBJECT_READS_CLOSE_S`: a read its cancel does not reach holds up no end of the
+        process."""
+        if self.pid != os.getpid() or self.loop.is_closed():
+            return
+
+        async def cancelled() -> None:
+            running = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
+            for task in running:
+                task.cancel()
+            await asyncio.gather(*running, return_exceptions=True)
+
+        with contextlib.suppress(TimeoutError):
+            self.run(cancelled()).result(_OBJECT_READS_CLOSE_S)
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self._thread.join(_OBJECT_READS_CLOSE_S)
+        if not self._thread.is_alive():
+            self.loop.close()
+
+
+_object_reads: _ObjectReads | None = None
+_object_reads_lock = threading.Lock()
+
+
+def _object_reads_here() -> _ObjectReads:
+    """This process's loop of object reads (`_ObjectReads`), made at its first read, and stopped
+    as the process ends."""
+    global _object_reads
+    with _object_reads_lock:
+        if _object_reads is None:
+            _object_reads = _ObjectReads()
+            atexit.register(_object_reads.close)
+        return _object_reads
+
+
+def _forget_object_reads() -> None:
+    """In a forked child: no loop of object reads yet, as the thread that ran the parent's is not
+    in the fork, and its lock free, whichever thread of the parent held it."""
+    global _object_reads, _object_reads_lock
+    _object_reads = None
+    _object_reads_lock = threading.Lock()
+
+
+os.register_at_fork(after_in_child=_forget_object_reads)
 
 
 class _MultipartPart(TypedDict):
@@ -339,14 +410,15 @@ async def _stream_upload(
 class S3Remote:
     """Async S3 remote storage backend.
 
-    Each thread reads through an aioboto3 session of its own (the thread that makes the remote
-    through the one made at init time), reused across all methods: refreshable credentials hold
-    an ``asyncio.Lock`` that only the event loop which took it can wait on, and Pivot reads
-    objects on several threads at once, each running its own loop
-    (``view_finder.ObjectBytes``). Each method creates its own S3 client via
-    ``async with self._client()``, which is lightweight (reuses the session's credential chain)
-    but gets a fresh connection pool. Batch methods share a single client across concurrent
-    tasks.
+    Each thread uses an aioboto3 session of its own (the thread that makes the remote the one
+    made at init time), reused across all methods: refreshable credentials hold an
+    ``asyncio.Lock`` that only the event loop which took it can wait on. Object reads
+    (``read_batch``), which Pivot asks for on several threads at once
+    (``view_finder.ObjectBytes``), all run on one thread, the process's loop of object reads
+    (``_ObjectReads``), so its session resolves credentials once for all of them. Each method
+    creates its own S3 client via ``async with self._client()``, with a fresh connection pool: a
+    session's first client also resolves its credentials and loads the service's description,
+    which a later one reuses. Batch methods share a single client across concurrent tasks.
     """
 
     _bucket: str
@@ -675,8 +747,9 @@ class S3Remote:
     ) -> tuple[list[TransferResult], dict[str, T]]:
         """Give each cache object of ``readings`` to its reading as its bytes come, in parallel,
         each checked against its hash before its reading's result is taken; a failed read is
-        reported in its result, never raised (``batch.read_batch``)."""
-        return await batch.read_batch(
+        reported in its result, never raised (``batch.read_batch``). It runs on the process's loop
+        of object reads (``_ObjectReads``), whichever loop awaits it."""
+        read = batch.read_batch(
             readings,
             concurrency,
             open_client=self._client,
@@ -685,6 +758,7 @@ class S3Remote:
             ),
             metric="storage.read_batch",
         )
+        return await asyncio.wrap_future(_object_reads_here().run(read))
 
     async def _write_row(
         self, key: str, put: Callable[[S3Client], Awaitable[object]], refusals: frozenset[str]

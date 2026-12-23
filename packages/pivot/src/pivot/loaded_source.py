@@ -1741,11 +1741,15 @@ def find_worker_spec(
 _CONFIRM_PROGRAM = """\
 import sys
 
-# The program's own search path entry, Pivot's working directory under `-c`, stays off the path
-# while the program loads its helpers, whose imports a file there (a restored `types.py`) would
-# replace; site's startup puts it back (`restored_load.run_site`).
+# The program's own search path entry, Pivot's working directory under `-c`, and the entries the
+# environment adds after it (`PYTHONPATH`), stay off the path while the program loads its
+# helpers, whose imports a file there (a restored `types.py`) would replace; site's startup puts
+# them back (`restored_load.run_site`).
 first = [] if sys.flags.safe_path else sys.path[:1]
 del sys.path[: len(first)]
+named = b"" if sys.flags.ignore_environment else sys.modules["posix"].environ.get(b"PYTHONPATH")
+added = sys.path[: len(named.split(b":"))] if named else []
+del sys.path[: len(added)]
 import importlib.util
 
 def loaded(name, path):
@@ -1769,6 +1773,7 @@ origins.report_worker_origins(
     processes,
     ("argparse", "loky.backend.popen_loky_posix"),
     first,
+    added,
 )
 """
 
@@ -2093,6 +2098,21 @@ type _Definitions = Mapping[tuple[int, str], ast.arguments]
 
 _NO_DEFINITIONS: _Definitions = types.MappingProxyType({})
 
+# `warnings.catch_warnings` saves the process's warning filters and puts them back after: of two
+# threads inside it at once, the one that ends last can put back filters that hold the other's
+# ignore-all filter, which then loses a user thread's warnings.
+_IGNORING_WARNINGS = threading.Lock()
+
+
+@contextlib.contextmanager
+def _syntax_warnings_ignored() -> Iterator[None]:
+    """Warnings ignored in the block, which compiles or parses a module's bytes: it must not repeat
+    the module's SyntaxWarnings, which its import showed. One thread at a time
+    (`_IGNORING_WARNINGS`)."""
+    with _IGNORING_WARNINGS, warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        yield
+
 
 @functools.lru_cache(maxsize=16)
 def _parsed_source(data: bytes) -> tuple[_Definitions, frozenset[int]]:
@@ -2100,9 +2120,7 @@ def _parsed_source(data: bytes) -> tuple[_Definitions, frozenset[int]]:
     (`_first_line`) and its name, and the first lines of its classes; neither when the bytes do
     not parse. Kept by the bytes: a module no recorder saw compile is claimed again, with the
     same bytes, at each discovery (`record_unseen_modules`)."""
-    # Parsing here must not repeat the module's SyntaxWarnings: its import showed them.
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
+    with _syntax_warnings_ignored():
         try:
             tree = ast.parse(data)
         except (SyntaxError, ValueError, UnicodeDecodeError):
@@ -3118,9 +3136,7 @@ def _verified_file(
 def _compiled_source(data: bytes, filename: str) -> types.CodeType | None:
     """The code CPython's source file loader compiles `data` to for `filename`
     (`SourceLoader.source_to_code`), or None when it does not compile."""
-    # Compiling here must not repeat the module's SyntaxWarnings: its import showed them.
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
+    with _syntax_warnings_ignored():
         try:
             return compile(data, filename, "exec", dont_inherit=True)
         except (SyntaxError, ValueError):

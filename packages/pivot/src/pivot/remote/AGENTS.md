@@ -13,8 +13,10 @@ Tests: `uv run pytest packages/pivot/tests/remote -n auto`.
   `aiohttp.ClientSession`; the functions in `import_artifact.py` take it as `session=`.
 - HTTP goes through `aiohttp`, a direct dependency. `httpx` and `requests` are not dependencies,
   and `urllib.request` blocks the event loop.
-- S3 (`storage.S3Remote`, aioboto3): one `aioboto3.Session()` per instance, one client per method
-  call (`async with self._client()`), shared by a batch's concurrent tasks. Type the client as
+- S3 (`storage.S3Remote`, aioboto3): one `aioboto3.Session()` per thread that uses an instance,
+  every object read (`read_batch`) on the process's one loop of them (`storage._ObjectReads`), so
+  its credentials resolve once; one client per method call (`async with self._client()`), shared
+  by a batch's concurrent tasks. Type the client as
   `types_aiobotocore_s3.S3Client`, imported under `TYPE_CHECKING` (stubs: `types-aioboto3[all]`,
   a dev dependency), not `Any`.
 - GCS (`gcs.GCSRemote`, gcloud-aio-storage on aiohttp): one `aiohttp.ClientSession` per method

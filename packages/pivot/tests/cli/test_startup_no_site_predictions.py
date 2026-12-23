@@ -114,7 +114,7 @@ def _helper_surfaces(
     command run by `command`; what `api.stage_decisions`, in a new interpreter of `env`, gives
     each stage, its outcome, run key and the stages it waits on; then what the run shows."""
     shown = {
-        surface: _helper_shown(surface, command(root, *args), root)
+        surface: _helper_shown(surface, command(root, env, *args), root)
         for surface, args in _PREDICTIONS
     }
     decided = startup_imports._helper_decisions(root, env)
@@ -123,16 +123,18 @@ def _helper_surfaces(
         None,
         {stage: agreement.Seen(row[0], row[1], row[3]) for stage, row in decided.items()},
     )
-    shown["run"] = _helper_shown("run", command(root, "repro", "--json"), root)
+    shown["run"] = _helper_shown("run", command(root, env, "repro", "--json"), root)
     return shown
 
 
-def _helper_project(base: pathlib.Path, command: Command, files: dict[str, str]) -> pathlib.Path:
+def _helper_project(
+    base: pathlib.Path, command: Command, env: dict[str, str | None], files: dict[str, str]
+) -> pathlib.Path:
     """The project `base/project`, initialised by `command`, holding `_PIPELINE` and `files`."""
     root = base / "project"
     root.mkdir(parents=True)
     subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-    helpers.ok(command(root, "init"))
+    helpers.ok(command(root, env, "init"))
     (root / "pipeline.py").write_text(_PIPELINE)
     for name, text in files.items():
         (root / name).write_text(text)
@@ -140,19 +142,13 @@ def _helper_project(base: pathlib.Path, command: Command, files: dict[str, str])
 
 
 def _helper_driven(
-    driver: pathlib.Path, env: dict[str, str | None], root: pathlib.Path, *args: str
+    driver: pathlib.Path, root: pathlib.Path, env: dict[str, str | None], *args: str
 ) -> subprocess.CompletedProcess[str]:
     """`python driver ARGS` in project `root`, `driver` a program that runs Pivot's command line
     (`pivot.api.main`)."""
     return helpers.run_cli(
         root, root.parent / "home", sys.executable, str(driver), *args, extra_env=env
     )
-
-
-def _helper_pivot(
-    env: dict[str, str | None], root: pathlib.Path, *args: str
-) -> subprocess.CompletedProcess[str]:
-    return helpers.run_pivot(root, root.parent / "home", *args, extra_env=env)
 
 
 def _helper_library(base: pathlib.Path) -> pathlib.Path:
@@ -181,8 +177,8 @@ def test_a_main_that_reads_no_site_is_decided_as_one_that_takes_a_workers_branch
         driver.parent.mkdir(parents=True)
         driver.write_text(_DRIVER.format(imported=imported))
         env: dict[str, str | None] = {"PYTHONPATH": str(_helper_library(base))}
-        command = functools.partial(_helper_driven, driver, env)
-        root = _helper_project(base, command, {"wave.py": "VALUE = 'project'\n"})
+        command = functools.partial(_helper_driven, driver)
+        root = _helper_project(base, command, env, {"wave.py": "VALUE = 'project'\n"})
         shown[name] = _helper_surfaces(root, command, env)
 
     assert shown["branching"] == shown["control"], shown
@@ -209,8 +205,8 @@ def test_a_sitecustomize_that_reads_no_site_is_decided_as_one_that_takes_a_worke
         env: dict[str, str | None] = {
             "PYTHONPATH": os.pathsep.join((str(startup), str(_helper_library(base))))
         }
-        command = functools.partial(_helper_pivot, env)
-        root = _helper_project(base, command, {"hidlib.py": "VALUE = 'project'\n"})
+        command = startup_imports._helper_pivot
+        root = _helper_project(base, command, env, {"hidlib.py": "VALUE = 'project'\n"})
         shown[name] = _helper_surfaces(root, command, env)
 
     assert shown["branching"] == shown["control"], shown
