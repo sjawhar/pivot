@@ -1,7 +1,7 @@
 """The relay of the asks for an object's bytes that the processes of the interpreter that confirms
 where a worker imports each module make (`import_origin.report_worker_origins`, through
 `restored_records.Relay` and `origin_processes`), and Pivot's reads of those objects
-(`view_finder.ObjectBytes`)."""
+(`object_answers.ObjectBytes`)."""
 
 import ast
 import contextlib
@@ -18,6 +18,7 @@ import xxhash
 from pivot import (
     import_origin,
     loaded_source,
+    object_answers,
     origin_processes,
     path_walk,
     restored_records,
@@ -541,17 +542,17 @@ def test_a_new_interpreter_holds_none_of_pivots_ask_pipes(
         root, _LISTS_ITS_FILES.format(mark=str(mark)), "new-interpreter", monkeypatch
     )
     pivots = list[tuple[int, int]]()
-    asked = view_finder.asked
+    asked = object_answers.asked
 
     @contextlib.contextmanager
-    def spied(objects: view_finder.ObjectBytes | None) -> "Iterator[tuple[int, int] | None]":
+    def spied(objects: object_answers.ObjectBytes | None) -> "Iterator[tuple[int, int] | None]":
         with asked(objects) as ask:
             for fd in ask or ():
                 status = os.fstat(fd)
                 pivots.append((status.st_dev, status.st_ino))
             yield ask
 
-    monkeypatch.setattr(view_finder, "asked", spied)
+    monkeypatch.setattr(object_answers, "asked", spied)
 
     prediction = origins._helper_confirmed(["vr_od.x"], processes._helper_predicted(root))
 
@@ -608,7 +609,7 @@ def test_a_relayed_ask_is_answered_while_the_confirming_interpreters_own_ask_wai
 
     published = cache.Published(tmp_path / "cache", read_object=read_object)
     published.add_row([relayed_key, own_key], {})
-    objects = view_finder.ObjectBytes(published, frozenset({relayed_key, own_key}))
+    objects = object_answers.ObjectBytes(published, frozenset({relayed_key, own_key}))
     relayed_record = restored_records.record(0o100444, restored_records.digest_payload(relayed_key))
     records = {
         str(own_path): restored_records.record(0o100444, restored_records.digest_payload(own_key))
@@ -622,7 +623,7 @@ def test_a_relayed_ask_is_answered_while_the_confirming_interpreters_own_ask_wai
 
     monkeypatch.setattr(sys, "orig_argv", [sys.executable, "-c", _RELAYED_ASKER])
     monkeypatch.setattr(sys, "argv", ["-c"])
-    with view_finder.asked(objects) as ask, view_finder.asked(objects) as relaying:
+    with object_answers.asked(objects) as ask, object_answers.asked(objects) as relaying:
         assert ask is not None
         backend = restored_records.RecordsBackend(records, path_walk, ask, relaying)
         relay = backend.relay()

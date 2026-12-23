@@ -13,12 +13,14 @@ Tests: `uv run pytest packages/pivot/tests/remote -n auto`.
   `aiohttp.ClientSession`; the functions in `import_artifact.py` take it as `session=`.
 - HTTP goes through `aiohttp`, a direct dependency. `httpx` and `requests` are not dependencies,
   and `urllib.request` blocks the event loop.
-- S3 (`storage.S3Remote`, aioboto3): one `aioboto3.Session()` per thread that uses an instance,
-  every object read (`read_batch`) on the process's one loop of them (`storage._ObjectReads`), so
-  its credentials resolve once; one client per method call (`async with self._client()`), shared
-  by a batch's concurrent tasks. Type the client as
-  `types_aiobotocore_s3.S3Client`, imported under `TYPE_CHECKING` (stubs: `types-aioboto3[all]`,
-  a dev dependency), not `Any`.
+- S3 (`storage.S3Remote`, aioboto3): one `aioboto3.Session()` per remote instance, and every
+  method that opens a client runs on the process's one loop of S3 requests (`storage._S3Loop`,
+  through `@_on_the_s3_loop`), whichever thread or loop calls it. So each instance's session
+  resolves its credentials once in a process, for all its calls; two instances of one remote
+  resolve them once each. A new method that opens a client takes the decorator too. One client
+  per method call (`async with self._client()`), shared by a batch's concurrent tasks. Type the
+  client as `types_aiobotocore_s3.S3Client`, imported under `TYPE_CHECKING` (stubs:
+  `types-aioboto3[all]`, a dev dependency), not `Any`.
 - GCS (`gcs.GCSRemote`, gcloud-aio-storage on aiohttp): one `aiohttp.ClientSession` per method
   call, and Pivot's own `aiohttp.ClientTimeout` on every storage request, because gcloud-aio's
   defaults are whole-request deadlines too short for large objects. Read the module docstring and

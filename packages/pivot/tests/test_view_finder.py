@@ -1,7 +1,8 @@
 """The parent's side of a child that imports through the run's earlier writes (`view_finder`):
 the records it gives the child of each path those writes change (`overlay_records`), the bytes
-of an object only a download publishes, which it gives each ask of the child (`ObjectBytes`,
-`asked`) until the child ended, and its own lookups through a prediction's view."""
+of an object only a download publishes, which it gives each ask of the child
+(`object_answers.ObjectBytes`, `object_answers.asked`) until the child ended, and its own lookups
+through a prediction's view."""
 
 import contextlib
 import errno
@@ -22,6 +23,7 @@ import xxhash
 from pivot import (
     config,
     fingerprint,
+    object_answers,
     path_walk,
     read_warnings,
     restored_archive,
@@ -167,7 +169,9 @@ def test_an_ask_whose_read_raises_is_answered_as_failed_and_the_next_ask_served(
     )
     published.add_row([broken, kept], {})
 
-    with view_finder.asked(view_finder.ObjectBytes(published, frozenset({broken, kept}))) as ask:
+    with object_answers.asked(
+        object_answers.ObjectBytes(published, frozenset({broken, kept}))
+    ) as ask:
         child = _helper_child(root, [broken, kept], ask)
         with pytest.raises(OSError, match="could not read"):
             child.read_bytes(str(root / "proj" / f"{broken}.bin"))
@@ -205,9 +209,9 @@ def test_a_childs_ask_warns_in_the_context_that_made_the_child(
     caplog.set_level(logging.WARNING, logger=_HELD_LOGGER.name)
 
     with read_warnings.held_back_in_context() if held else contextlib.nullcontext():
-        objects = view_finder.ObjectBytes(published, frozenset({_KEY}))
+        objects = object_answers.ObjectBytes(published, frozenset({_KEY}))
         with (
-            view_finder.asked(objects) as ask,
+            object_answers.asked(objects) as ask,
             pytest.raises(OSError, match="could not read"),
         ):
             _helper_child(root, [_KEY], ask).read_bytes(str(root / "proj" / f"{_KEY}.bin"))
@@ -222,13 +226,13 @@ def test_a_copy_of_a_childs_ask_end_left_open_does_not_hold_the_block(
     the pipe it asks on, which nothing closes until that process exits. The child asks once and
     ends; the block ends then, its serve with it, without waiting for the copy to close."""
     root = tmp_path.resolve()
-    objects = view_finder.ObjectBytes(_helper_downloaded(root, {_KEY: _DATA}), frozenset({_KEY}))
+    objects = object_answers.ObjectBytes(_helper_downloaded(root, {_KEY: _DATA}), frozenset({_KEY}))
     copies = list[int]()
     reads = list[bytes]()
     ended = threading.Event()
 
     def child_ends() -> None:
-        with view_finder.asked(objects) as ask:
+        with object_answers.asked(objects) as ask:
             assert ask is not None
             copies.append(os.dup(ask[0]))
             reads.append(
@@ -251,11 +255,11 @@ def test_a_copy_of_a_childs_ask_end_left_open_does_not_hold_the_block(
 def test_a_block_whose_end_of_the_serve_is_interrupted_still_closes_its_ends_and_the_serve(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Ctrl-C reaches the block while it ends the serve (`view_finder._end_serve`): the block
+    """Ctrl-C reaches the block while it ends the serve (`object_answers._end_serve`): the block
     still closes its own ends of the pipes, so the serve, whose asks then end, ends and closes
     its ends too, and the interrupt goes on."""
     root = tmp_path.resolve()
-    objects = view_finder.ObjectBytes(_helper_downloaded(root, {_KEY: _DATA}), frozenset({_KEY}))
+    objects = object_answers.ObjectBytes(_helper_downloaded(root, {_KEY: _DATA}), frozenset({_KEY}))
     running = set(threading.enumerate())
     held = list[int]()
 
@@ -263,8 +267,8 @@ def test_a_block_whose_end_of_the_serve_is_interrupted_still_closes_its_ends_and
         del asked, answer
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(view_finder, "_end_serve", interrupted)
-    with pytest.raises(KeyboardInterrupt), view_finder.asked(objects) as ask:
+    monkeypatch.setattr(object_answers, "_end_serve", interrupted)
+    with pytest.raises(KeyboardInterrupt), object_answers.asked(objects) as ask:
         assert ask is not None
         held.extend(ask)
     serves = [thread for thread in threading.enumerate() if thread not in running]
@@ -285,7 +289,7 @@ def test_a_child_whose_asks_cannot_be_served_gives_no_report_and_leaves_no_descr
     (`asked`): the child is not started, its report is none, with why, and no descriptor made
     for it stays open."""
     root = tmp_path.resolve()
-    objects = view_finder.ObjectBytes(_helper_downloaded(root, {_KEY: _DATA}), frozenset({_KEY}))
+    objects = object_answers.ObjectBytes(_helper_downloaded(root, {_KEY: _DATA}), frozenset({_KEY}))
     pipe, start = os.pipe, threading.Thread.start
     made = list[int]()
 

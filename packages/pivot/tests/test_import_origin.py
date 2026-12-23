@@ -28,6 +28,7 @@ from pivot import (
     fingerprint,
     import_origin,
     loaded_source,
+    object_answers,
     origin_processes,
     path_walk,
     restored_archive,
@@ -125,7 +126,7 @@ def _helper_restored(
             for file, digest in digests.items()
         },
         (),
-        view_finder.ObjectBytes(published, frozenset(objects)),
+        object_answers.ObjectBytes(published, frozenset(objects)),
     )
 
 

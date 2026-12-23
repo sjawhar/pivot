@@ -626,24 +626,26 @@ removes is read from the restored bytes, or has no finder. A program's
 replacement of zipimport's functions or of its loader's methods runs on such an
 archive as the run's zipimport runs it, and zipimport's own member reader reads
 it from the restored bytes; a program's replacement of one of zipimport's
-readers, or one of zipimport's own readers that the program holds from before
-the prediction or calls directly, reads the archive itself, the accepted
-file-read case. A path entry whose finder looks up in code of its own is asked
-as the disk stands before the run.
-Where Python's own finder does not find the module's top-level name, the
-prediction asks the other finders on `sys.meta_path`. It reads the table of
-setuptools' editable finder and resolves the files that finder would try through
-its view. It asks setuptools' namespace path hook and the `editables` finder,
-which answer from their own tables and check no file, as the run does. Any other
-finder that checks the disk in its own code, and setuptools' finder where the
-table is not in a form the prediction reads, is outside this rule too: the
-prediction asks it as the disk stands before the run. Where the run restores or
-removes, before the stage, a file such a finder would try, the prediction decides
-with that file as it stood: for a module the restore brings back, it gives the
-outcome it would give with the module absent (`run`, or `skip`, `restore` or
-`run_cache` where a lock or a row recorded it absent), while the run refuses the
-stage. A difference in a stage's outcome or run key, or in what a prediction
-says the run removes or leaves, that follows from this case is part of it.
+readers, zipimport's own member reader that the program held from before the
+prediction, or zipimport's own `_read_directory` that the program calls, reads
+the archive itself as the disk stands before the run, table and bytes alike;
+zipimport's own `_get_data` that the program calls as zipimport holds it reads
+the restored bytes, the accepted file-read case. A path entry whose finder looks
+up in code of its own is asked as the disk stands before the run. Where Python's
+own finder does not find the module's top-level name, the prediction asks the
+other finders on `sys.meta_path`. It reads the table of setuptools' editable
+finder and resolves the files that finder would try through its view. It asks
+setuptools' namespace path hook and the `editables` finder, which answer from
+their own tables and check no file, as the run does. Any other finder that
+checks the disk in its own code, and setuptools' finder where the table is not
+in a form the prediction reads, is outside this rule too: the prediction asks it
+as the disk stands before the run. Where the run restores or removes, before the
+stage, a file such a finder would try, the prediction decides with that file as
+it stood: for a module the restore brings back, it gives the outcome it would
+give with the module absent (`run`, or `skip`, `restore` or `run_cache` where a
+lock or a row recorded it absent), while the run refuses the stage. A difference
+in a stage's outcome or run key, or in what a prediction says the run removes or
+leaves, that follows from this case is part of it.
 
 The first stage a run sends to a worker starts its worker pool, which first
 refuses a project file that would hide a module its workers import. A prediction
@@ -653,12 +655,16 @@ writes and the settles of the stages before that one. Its probe interpreters
 read each changed entry from that view: each starts as the confirming
 interpreter does, running site's startup through that view, so a module a `.pth`
 line or `sitecustomize` imports is the one a child started after those writes
-holds; restored modules run their cached bytes
-in the child, and removed names are absent. Python's filesystem finder uses
-each search entry's own suffixes, including entries added by a static `.pth`
-file or `PYTHONPATH`, and follows links inside regular packages and namespace
-portions through those changes. Setuptools' recognized editable finder reads
-the same changes. Unchanged files and untouched ZIP archives keep their native
+holds; restored modules run their cached bytes in the child, and removed names
+are absent. Python's filesystem finder uses each search entry's own suffixes,
+including entries added by a static `.pth` file or `PYTHONPATH`, and follows
+links inside regular packages and namespace portions through those changes.
+Setuptools' recognized editable finder reads the same changes. One that startup
+installs (by a `.pth` line, `sitecustomize` or `usercustomize`) reads them
+before each lookup startup makes, through `importlib` too
+(`importlib.import_module`, `importlib.util.find_spec`,
+`importlib.resources.files`, an entry point's `load`), as well as through an
+`import` statement. Unchanged files and untouched ZIP archives keep their native
 loaders. A ZIP archive changed by the run's earlier writes runs the member
 Python's ZIP importer would select from the archive's bytes read through the
 view, and reads members (`pkgutil.get_data`, `importlib.resources`) from those
@@ -675,57 +681,67 @@ that reads only another file, or reads the module's file with `open()`, is not
 measured. Python's `importlib.util.LazyLoader` is checked through the loader it
 wraps: the probe runs each module it defers before its imports end, and judges
 that load then, so a wrapped `get_code` that reads its file with `open()` is
-refused too. When Pivot cannot measure the
-loader's reads in an import after interpreter startup, the probe ends at its
-module and the pool refuses every suspected file, naming the module, loader
-class and reason. This also applies when user code catches the first refusal. A
-class read is checked at lookup, so `importlib.util.find_spec` for an optional
-module can refuse even if the module never loads. A load that site's startup
-makes through such a loader (in a `.pth` import line, `sitecustomize` or
-`usercustomize`) refuses nothing: each probe drops that note, as the confirming
-interpreter does. The confirming interpreter leaves a module whose package used such
-a loader at the place the check's own lookup gives. Custom finders keep the
-boundary described above, and a file that code in the probe interpreters reads
-itself keeps the boundary described below. The overlay in a probe interpreter
-shares that interpreter's one monitoring tool when import attribution needs it,
-and uses none when it records no observations. The prediction refuses with the
-run's error. A watch session's run fails each such stage instead, so its
-prediction does not refuse.
+refused too. When Pivot cannot measure the loader's reads in an import after
+interpreter startup, the probe ends at its module and the pool refuses every
+suspected file, naming the module, loader class and reason. This also applies
+when user code catches the first refusal. A class read is checked at lookup, so
+`importlib.util.find_spec` for an optional module can refuse even if the module
+never loads. A load that startup's code makes through such a loader refuses
+nothing: one made while site's startup runs (in a `.pth` import line,
+`sitecustomize` or `usercustomize`), and one made later on a thread other than
+the one that ran startup whose stack runs only code of modules startup's end
+held (startup's own, the standard library's); each probe drops that note, as the
+confirming interpreter does. A note made on a thread that runs code of a module
+imported after startup (a task of a package's on an executor a `sitecustomize`
+made, a thread a package started) counts, however that thread was started. Two
+limits: a module that a startup thread first imports after startup is not one
+startup's end held, so a note made in its body counts; and a thread running only
+C code shows no Python code, so its note counts. A task made of standard-library
+code alone, with no frame of a package's, is judged startup's. The confirming
+interpreter leaves a module whose package used such a loader at the place the
+check's own lookup gives. Custom finders keep the boundary described above, and
+a file that code in the probe interpreters reads itself keeps the boundary
+described below. The overlay in a probe interpreter shares that interpreter's
+one monitoring tool when import attribution needs it, and uses none when it
+records no observations. The prediction refuses with the run's error. A watch
+session's run fails each such stage instead, so its prediction does not refuse.
 A watch session fingerprints every stage before its first run and waits, with
 its pipeline invalid, where one fails; its prediction refuses with the errors
 the session shows.
 
-A module that interpreter startup imports (a `.pth` import line,
-`sitecustomize` or `usercustomize`) is placed as a worker started after the
-run's earlier writes imports it. The interpreter that confirms where a worker
-imports a module, and each probe interpreter of the worker pool's check, start
-without site's startup and run it through those writes: site's checks of each
-path, its listing of each site directory, its read of the venv's `pyvenv.cfg`
-and its read of each `.pth` file go through them too, in the run and every
-prediction alike. Its `os.lstat` of a `.pth` file gives the file's flags as those
-writes leave them: a file a restore copies or hard-links out of the cache carries
-its object's, which `site` reads on macOS and BSD to skip a hidden file, and an
-entry the run makes new carries none. A loader note that startup's code makes,
-also on a thread it started, refuses nothing, whenever it is made. Pivot's own
-code in those interpreters loads with the working directory and the entries
-`PYTHONPATH` adds off the path, so no file there replaces a module it imports;
-where frozen modules are off, that includes `os` and `site`, which a worker
-started that way would take from such a directory: a limit of how closely the
-child reproduces a worker. A file that startup's own code reads itself, outside
-the import system, is the exception: it is the case the next paragraph names.
-Where an earlier stage's output changes which file
-startup imports, so that the module Pivot holds differs from the one such a
-worker holds, the run and each prediction refuse the stage, naming the module,
-the file startup imports and that cause. They refuse whether or not the run's
-worker pool started before that output was written: which file a worker holds
-depends on when its process started, which no read before the run fixes. Code
-that runs in those child interpreters, startup's included, reads `sys.flags`
-with `no_site` as a worker has it. C code that reads the interpreter's startup
-configuration, and a subinterpreter that code creates, still see the start
-without site, and the confirming interpreter and the interpreters it starts for
-packages keep `-S` in `sys.orig_argv`, which they need to start one another:
-limits of how closely the child reproduces a worker, the same in the run and
-every prediction.
+A module that interpreter startup imports (a `.pth` import line, `sitecustomize`
+or `usercustomize`) is placed as a worker started after the run's earlier writes
+imports it. The interpreter that confirms where a worker imports a module, and
+each probe interpreter of the worker pool's check, start without site's startup
+and run it through those writes: site's checks of each path, its listing of each
+site directory, its read of the venv's `pyvenv.cfg` and its read of each `.pth`
+file go through them too, in the run and every prediction alike. Its `os.lstat`
+of a `.pth` file gives the file's flags as those writes leave them: a file a
+restore copies or hard-links out of the cache carries its object's, which `site`
+reads on macOS and BSD to skip a hidden file, and an entry the run makes new
+carries none. A loader note that startup's code makes refuses nothing, whenever
+it is made, as the paragraph above says. Those interpreters start without
+`PYTHONPATH`; their program puts it back in the environment, and the entries it
+adds on the path before site's startup runs, and Pivot's own code in them loads
+with the working directory off the path. So no file of either replaces a module
+Pivot's code imports, or one the interpreter's own start imports (`encodings`),
+in the run and every prediction alike. A worker takes such a module from a
+`PYTHONPATH` directory (and `os` and `site` too, where frozen modules are off),
+and fails to start where that module raises: a limit of how closely the child
+reproduces a worker. A file that startup's own code reads itself, outside the
+import system, is the exception: it is the case the next paragraph names. Where
+an earlier stage's output changes which file startup imports, so that the module
+Pivot holds differs from the one such a worker holds, the run and each
+prediction refuse the stage, naming the module, the file startup imports and
+that cause. They refuse whether or not the run's worker pool started before that
+output was written: which file a worker holds depends on when its process
+started, which no read before the run fixes. Code that runs in those child
+interpreters, startup's included, reads `sys.flags` with `no_site` as a worker
+has it. C code that reads the interpreter's startup configuration, and a
+subinterpreter that code creates, still see the start without site, and the
+confirming interpreter and the interpreters it starts for packages keep `-S` in
+`sys.orig_argv`, which they need to start one another: limits of how closely the
+child reproduces a worker, the same in the run and every prediction.
 
 A prediction runs code in two child interpreters: the
 probe interpreters of that check, and the interpreter that confirms where a

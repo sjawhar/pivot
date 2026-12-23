@@ -684,7 +684,9 @@ def _module_names(
     subprocess as sp``, ``from concurrent import futures``), or by an assignment, an annotated one
     or ``:=`` of a module of ``MODULE_READS`` as ``_module_of`` reads it (``runner = subprocess``,
     ``o = sys.modules['os']``, ``restored_records._os``, ``ctx = multiprocessing.get_context(
-    'spawn')``), one name assigned another so bound included, ``outer``'s too (``m = mp``)."""
+    'spawn')``) or of a function or class whose call makes an object read as such a module
+    (``_MADE_BY``: ``start = multiprocessing.get_context``), one name assigned another so bound
+    included, ``outer``'s too (``m = mp``)."""
     found = dict[str, str]()
     assigned = list[tuple[str, ast.expr]]()
     for node in statements:
@@ -774,7 +776,7 @@ def _module_of(receiver: ast.expr, modules: Mapping[str, str]) -> str | None:
             return _module_of(value, modules)
         case ast.Name(id=name):
             named = modules.get(name, name)
-        case _ if (item := _namespace_item(receiver)) is not None and item[0] is None:
+        case _ if (item := _namespace_item(receiver, modules)) is not None and item[0] is None:
             named = modules.get(item[1], item[1])
         case ast.Attribute(value=held, attr=name):
             module = _module_of(held, modules)
@@ -1020,54 +1022,98 @@ def _namespace(node: ast.expr) -> tuple[bool, ast.expr | None]:
             return False, None
 
 
-def _namespace_item(node: ast.expr) -> tuple[ast.expr | None, str] | None:
+_ITEM_METHODS = frozenset({"get", "__getitem__", "setdefault"})
+"""The methods of a mapping that give an item by its key."""
+
+
+def _names(func: ast.expr, dotted: str, modules: Mapping[str, str] | None) -> bool:
+    """Whether ``func`` names the function ``dotted`` (``operator.methodcaller``): as written,
+    by its own name as an import binds it (``methodcaller``), or under another name an import
+    binds to it (``modules``: ``from operator import methodcaller as call``)."""
+    module, _, name = dotted.rpartition(".")
+    bound: Mapping[str, str] = {} if modules is None else modules
+    match func:
+        case ast.Attribute(value=ast.Name(id=head), attr=attr):
+            return attr == name and bound.get(head, head) == module
+        case ast.Name(id=held):
+            return held == name or bound.get(held) == dotted
+        case _:
+            return False
+
+
+def _namespace_item(
+    node: ast.expr, modules: Mapping[str, str] | None = None
+) -> tuple[ast.expr | None, str] | None:
     """The object whose namespace's mapping (``_namespace``) ``node`` takes an item of by its
     name as text, and that name, however the item is taken: by subscript (``vars(os)['lstat']``),
-    by ``get`` (``vars(finder).get('find_spec')``), ``getattr(vars(os), 'get')('lstat')``,
-    ``dict.get(vars(os), 'lstat')`` or ``operator.methodcaller('get', 'lstat')(vars(os))``."""
+    by a method that gives an item (``_ITEM_METHODS``: ``vars(finder).get('find_spec')``,
+    ``vars(os).__getitem__('lstat')``, ``vars(os).setdefault('lstat')``), such a method taken
+    by ``getattr`` (``getattr(vars(os), 'get', None)('lstat')``) or of ``dict``
+    (``dict.get(vars(os), 'lstat')``), ``operator.getitem(vars(os), 'lstat')``,
+    ``operator.itemgetter('lstat')(vars(os))`` or ``operator.methodcaller('get', 'lstat')(
+    vars(os))``, each of ``operator``'s also under another name an import binds to it
+    (``modules``)."""
     match node:
-        case (
-            ast.Subscript(value=mapping, slice=ast.Constant(value=str(name)), ctx=ast.Load())
-            | ast.Call(
-                func=ast.Attribute(value=mapping, attr="get")
-                | ast.Call(func=ast.Name(id="getattr"), args=[mapping, ast.Constant(value="get")]),
-                args=[ast.Constant(value=str(name)), *_],
-            )
-            | ast.Call(
-                func=ast.Attribute(value=ast.Name(id="dict"), attr="get"),
-                args=[mapping, ast.Constant(value=str(name)), *_],
-            )
-            | ast.Call(
-                func=ast.Call(
-                    func=ast.Attribute(value=ast.Name(id="operator"), attr="methodcaller")
-                    | ast.Name(id="methodcaller"),
-                    args=[ast.Constant(value="get"), ast.Constant(value=str(name)), *_],
-                ),
-                args=[mapping],
-            )
+        case ast.Subscript(value=mapping, slice=ast.Constant(value=str(name)), ctx=ast.Load()):
+            pass
+        case ast.Call(
+            func=ast.Attribute(value=mapping, attr=method), args=[ast.Constant(value=str(name)), *_]
+        ) if method in _ITEM_METHODS:
+            pass
+        case ast.Call(
+            func=ast.Call(func=getter, args=[mapping, ast.Constant(value=str(method)), *_]),
+            args=[ast.Constant(value=str(name)), *_],
+        ) if method in _ITEM_METHODS and _names(getter, "builtins.getattr", modules):
+            pass
+        case ast.Call(func=func, args=[mapping, ast.Constant(value=str(name)), *_]) if _names(
+            func, "operator.getitem", modules
+        ) or (
+            isinstance(func, ast.Attribute)
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "dict"
+            and func.attr in _ITEM_METHODS
         ):
-            found, held = _namespace(mapping)
-            return (held, name) if found else None
+            pass
+        case ast.Call(
+            func=ast.Call(
+                func=maker,
+                args=[ast.Constant(value=str(method)), ast.Constant(value=str(name)), *_],
+            ),
+            args=[mapping],
+        ) if method in _ITEM_METHODS and _names(maker, "operator.methodcaller", modules):
+            pass
+        case ast.Call(
+            func=ast.Call(func=maker, args=[ast.Constant(value=str(name))]), args=[mapping]
+        ) if _names(maker, "operator.itemgetter", modules):
+            pass
         case _:
             return None
+    found, held = _namespace(mapping)
+    return (held, name) if found else None
 
 
-def _taken(node: ast.expr) -> tuple[ast.expr | None, str] | None:
+def _taken(
+    node: ast.expr, modules: Mapping[str, str] | None = None
+) -> tuple[ast.expr | None, str] | None:
     """What ``node`` takes an attribute of by its name as text, and that name, where it takes
     one: an item of a namespace's mapping (``_namespace_item``: ``vars(os)['lstat']``,
     ``os.__dict__.get('lstat')``, or, from no object, a namespace of the scope it stands in,
     ``globals().get('lstat')``), or an attribute taken by its name (``getattr(os, 'lstat')``,
-    ``getattr(path, 'is_file')``, ``os.__getattribute__('lstat')``,
+    a default given too, ``getattr(path, 'is_file')``, ``os.__getattribute__('lstat')``,
     ``object.__getattribute__(os, 'lstat')``, ``operator.attrgetter('lstat')(os)``, a dotted name
     as given: ``operator.attrgetter('path.isfile')(os)``,
-    ``functools.reduce(getattr, ['path', 'isfile'], os)``)."""
-    item = _namespace_item(node)
+    ``functools.reduce(getattr, ['path', 'isfile'], os)``), each of ``operator``'s and
+    ``functools``' also under another name an import binds to it (``modules``)."""
+    item = _namespace_item(node, modules)
     if item is not None:
         return item
     match node:
+        case ast.Call(func=func, args=[held, ast.Constant(value=str(name)), *_]) if _names(
+            func, "builtins.getattr", modules
+        ):
+            return held, name
         case (
-            ast.Call(func=ast.Name(id="getattr"), args=[held, ast.Constant(value=str(name)), *_])
-            | ast.Call(
+            ast.Call(
                 func=ast.Attribute(value=held, attr="__getattribute__"),
                 args=[ast.Constant(value=str(name))],
             )
@@ -1075,22 +1121,22 @@ def _taken(node: ast.expr) -> tuple[ast.expr | None, str] | None:
                 func=ast.Attribute(attr="__getattribute__"),
                 args=[held, ast.Constant(value=str(name))],
             )
-            | ast.Call(
-                func=ast.Call(
-                    func=ast.Attribute(value=ast.Name(id="operator"), attr="attrgetter")
-                    | ast.Name(id="attrgetter"),
-                    args=[ast.Constant(value=str(name))],
-                ),
-                args=[held],
-            )
         ):
             return held, name
         case ast.Call(
-            func=ast.Attribute(value=ast.Name(id="functools"), attr="reduce")
-            | ast.Name(id="reduce"),
-            args=[ast.Name(id="getattr"), ast.List(elts=parts) | ast.Tuple(elts=parts), held],
-        ) if parts and all(
-            isinstance(part, ast.Constant) and isinstance(part.value, str) for part in parts
+            func=ast.Call(func=maker, args=[ast.Constant(value=str(name))]), args=[held]
+        ) if _names(maker, "operator.attrgetter", modules):
+            return held, name
+        case ast.Call(
+            func=func,
+            args=[getter, ast.List(elts=parts) | ast.Tuple(elts=parts), held],
+        ) if (
+            _names(func, "functools.reduce", modules)
+            and _names(getter, "builtins.getattr", modules)
+            and parts
+            and all(
+                isinstance(part, ast.Constant) and isinstance(part.value, str) for part in parts
+            )
         ):
             return held, ".".join(
                 part.value
@@ -1106,7 +1152,7 @@ def _takes_read(node: ast.expr, names: frozenset[str], modules: Mapping[str, str
     any receiver, or, where ``modules`` gives the names bound to modules (``_module_names``), a
     function of ``MODULE_READS`` of the module it takes it from (``getattr(os, 'fork')``,
     ``getattr(inspect, 'getsource')``, ``getattr(__import__('subprocess'), 'run')``)."""
-    taken = _taken(node)
+    taken = _taken(node, modules)
     if taken is None:
         return False
     held, dotted = taken
@@ -1122,22 +1168,16 @@ def _read_by_text(node: ast.Call, names: frozenset[str], modules: Mapping[str, s
     ``getattr(os, 'lstat')(path)``, ``vars(os)['fork']()``), or makes a caller of a method of
     its name (``operator.methodcaller('is_file')``, whose call on a path is that read), or
     applies one to a module of whose functions ``MODULE_READS`` holds it
-    (``operator.methodcaller('fork')(os)``)."""
+    (``operator.methodcaller('fork')(os)``), ``methodcaller`` also under another name an import
+    binds to it (``modules``)."""
     match node:
-        case ast.Call(
-            func=ast.Attribute(value=ast.Name(id="operator"), attr="methodcaller")
-            | ast.Name(id="methodcaller"),
-            args=[ast.Constant(value=str(name)), *_],
+        case ast.Call(func=maker, args=[ast.Constant(value=str(name)), *_]) if _names(
+            maker, "operator.methodcaller", modules
         ):
             return name in names
         case ast.Call(
-            func=ast.Call(
-                func=ast.Attribute(value=ast.Name(id="operator"), attr="methodcaller")
-                | ast.Name(id="methodcaller"),
-                args=[ast.Constant(value=str(name)), *_],
-            ),
-            args=[held],
-        ):
+            func=ast.Call(func=maker, args=[ast.Constant(value=str(name)), *_]), args=[held]
+        ) if _names(maker, "operator.methodcaller", modules):
             return _is_module_read(held, name, modules)
         case _:
             return _takes_read(node.func, names, modules)
@@ -1520,7 +1560,7 @@ class _ReadScan:
                 else ()
             )
             if annotation is not None
-            for part in ast.walk(annotation)
+            for part in _type_names(annotation)
         }
 
     def enter(self, function: Function, qualname: str, scope: Scope) -> Scope:
@@ -1781,7 +1821,10 @@ class _ReadScan:
         ``MODULE_READS``: one whose name begins in lower case, as a function's does, where a class
         or a constant's does not (``subprocess.PIPE``), or one its module lists by name, a starter
         class included (``multiprocessing.Process``, ``_HELD_CLASSES``: ``subprocess.Popen``); but
-        none in an annotation, which names a type and runs nothing (``queue: mp.Queue``)."""
+        none in an annotation where it only names a type (``queue: mp.Queue``, ``_type_names``);
+        a call or ``:=`` in an annotation runs where Python evaluates it, a module's or a class's
+        top, so what it holds is held as anywhere (``Annotated[str, AfterValidator(os.path.isfile
+        )]``, ``X: (h := os.lstat) = None``)."""
         if id(node) in self.annotations:
             return False
         receiver, name = node.value, node.attr
@@ -2156,8 +2199,9 @@ class OpenFlags(NamedTuple):
     alone or beside a known flag (``os.O_RDWR | extra``), a name it cannot follow, an attribute of
     no flag, a number other than 0."""
     whole: frozenset[str]
-    """Each name of ``unread`` that is the flags, or an operand of the ``|`` they are, by itself
-    (``flags`` in ``flags | os.O_NOFOLLOW``, not in ``choose(flags)``)."""
+    """Each name of ``unread`` that is the flags, or an operand of the ``|`` they are, by itself,
+    and nowhere else in them (``flags`` in ``flags | os.O_NOFOLLOW``, not in ``choose(flags)``
+    nor in ``flags | ~flags``)."""
 
 
 def open_flags(call: ast.Call, bound: Mapping[str, ast.expr]) -> OpenFlags:
@@ -2248,8 +2292,8 @@ def caller_flags(
 def openers(sources: Mapping[str, ast.Module]) -> dict[Key, tuple[tuple[int | None, str], ...]]:
     """Each function of ``sources`` with an ``os.open`` whose flags its caller gives
     (``caller_flags``), by key, with each such parameter: its position among the positional ones
-    (None for a keyword-only one) and its name; and each name a module binds at its top to one
-    (``decide_path_resolution.aliases``), with that function's."""
+    (None for a keyword-only one) and its name; and each name a module binds to one at its top,
+    in an ``if`` or a ``try`` there too (``_top_aliases``), with that function's."""
     constants = {module: decide_path_resolution.constants(tree) for module, tree in sources.items()}
     found: dict[Key, tuple[tuple[int | None, str], ...]] = {}
     for key, node in decide_path_resolution.definitions(sources).items():
@@ -2267,10 +2311,47 @@ def openers(sources: Mapping[str, ast.Module]) -> dict[Key, tuple[tuple[int | No
                 (positional.index(name) if name in positional else None, name)
                 for name in sorted(passed)
             )
-    for alias, target in decide_path_resolution.aliases(sources).items():
+    for alias, target in _top_aliases(sources).items():
         if target in found:
             found[alias] = found[target]
     return found
+
+
+def _top_aliases(sources: Mapping[str, ast.Module]) -> dict[Key, Key]:
+    """Each name a module of ``sources`` binds at its top to another name, an assignment in an
+    ``if``, a ``try`` or a ``with`` there included (``_top_nodes``), with that name, by module:
+    each one the write scan leaves to its target's (``_WriteScan.visit``)."""
+    return {
+        (module, target.id): (module, value.id)
+        for module, tree in sources.items()
+        for node in _top_nodes(tree.body)
+        if isinstance(node, ast.Assign) and isinstance(value := node.value, ast.Name)
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
+
+
+def _type_names(annotation: ast.expr) -> Iterator[ast.AST]:
+    """Each node of ``annotation`` that names a type: a name, an attribute, a subscript, a
+    union or a tuple of them, a literal (``mp.Queue[OutputMessage] | None``); a call or a
+    ``:=`` in it runs, so neither it nor what it holds is one."""
+    pending: list[ast.AST] = [annotation]
+    while pending:
+        node = pending.pop()
+        if isinstance(
+            node,
+            ast.Name
+            | ast.Attribute
+            | ast.Subscript
+            | ast.Tuple
+            | ast.List
+            | ast.BinOp
+            | ast.Constant,
+        ):
+            yield node
+            pending.extend(
+                child for child in ast.iter_child_nodes(node) if isinstance(child, ast.expr)
+            )
 
 
 def _argument(call: ast.Call, position: int | None, name: str) -> ast.expr | None:

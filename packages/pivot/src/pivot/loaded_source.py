@@ -1731,25 +1731,29 @@ def find_worker_spec(
 
 # A new interpreter started as a loky worker starts (`python -m loky.backend.popen_loky_posix`,
 # in a worker's environment, `view_finder.worker_environment`, and this process's working
-# directory), but without site's startup (`-S`), which its report runs through the shared lookup
-# (`import_origin.report_worker_origins`): it imports what that module imports before
-# `prepare()` gives it the worker's `sys.path`, then reports from `import_origin`. The process
-# supervision it imports each package apart with, the shared lookup, its record codec, path walk
-# and archive reader are loaded by file before the report's startup snapshot, so none imports
-# pivot. The report goes to its own file descriptor in `sys.argv[3]`, since startup code may
-# write to stdout.
+# directory), but without site's startup (`-S`) or `PYTHONPATH`, which its report runs and puts
+# back through the shared lookup (`import_origin.report_worker_origins`): it imports what that
+# module imports before `prepare()` gives it the worker's `sys.path`, then reports from
+# `import_origin`. The process supervision it imports each package apart with, the shared
+# lookup, its record codec, path walk and archive reader are loaded by file before the report's
+# startup snapshot, so none imports pivot. The report goes to its own file descriptor in
+# `sys.argv[3]`, since startup code may write to stdout.
 _CONFIRM_PROGRAM = """\
 import sys
 
-# The program's own search path entry, Pivot's working directory under `-c`, and the entries the
-# environment adds after it (`PYTHONPATH`), stay off the path while the program loads its
-# helpers, whose imports a file there (a restored `types.py`) would replace; site's startup puts
-# them back (`restored_load.run_site`).
-first = [] if sys.flags.safe_path else sys.path[:1]
-del sys.path[: len(first)]
-named = b"" if sys.flags.ignore_environment else sys.modules["posix"].environ.get(b"PYTHONPATH")
-added = sys.path[: len(named.split(b":"))] if named else []
-del sys.path[: len(added)]
+
+def run_file(name, file):
+    module = type(sys)(name)
+    with open(file, encoding="utf-8") as source:
+        exec(compile(source.read(), file, "exec"), vars(module))
+    return module
+
+
+# Loaded first, by a read that imports nothing: it takes the program's own search path entry off
+# the path while the program loads its other helpers, whose imports a file there (a restored
+# `types.py`) would replace; site's startup puts it back (`restored_load.run_site`).
+restored = run_file("_pivot_restored_load", sys.argv[4])
+first = restored.start_path_off()
 import importlib.util
 
 def loaded(name, path):
@@ -1760,7 +1764,6 @@ def loaded(name, path):
 
 processes = loaded("_pivot_origin_processes", sys.argv[1])
 origins = loaded("_pivot_import_origin", sys.argv[2])
-restored = loaded("_pivot_restored_load", sys.argv[4])
 records = loaded("_pivot_restored_records", sys.argv[5])
 walk = loaded("_pivot_path_walk", sys.argv[6])
 archive = loaded("_pivot_restored_archive", sys.argv[7])
@@ -1773,7 +1776,6 @@ origins.report_worker_origins(
     processes,
     ("argparse", "loky.backend.popen_loky_posix"),
     first,
-    added,
 )
 """
 

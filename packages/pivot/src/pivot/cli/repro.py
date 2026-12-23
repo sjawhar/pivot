@@ -1041,7 +1041,8 @@ def _run_oneshot_mode(
     + "finder that is neither Python's nor Pivot's own other than setuptools' editable finder, "
     + "and that finder where they do not recognise its table; and a file that the code a child "
     + "interpreter they start runs reads itself, outside the import system, its startup code "
-    + "included (but not site's or Pivot's own reads), is read as the disk stands.",
+    + "included (but not the reads site makes in the startup Pivot runs through the run's "
+    + "writes, or Pivot's own reads), is read as the disk stands.",
 )
 @click.option(
     "--allow-missing",

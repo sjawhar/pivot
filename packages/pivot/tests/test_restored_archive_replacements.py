@@ -4,6 +4,8 @@ run's answer, except that a program's own reader of the archive reads it as the 
 before those writes (the accepted file-read case)."""
 
 import importlib.machinery
+import importlib.util
+import inspect
 import io
 import operator
 import pathlib
@@ -164,6 +166,15 @@ def _helper_lookup_held_apart(importer: Any, fullname: str) -> object:
     relpath, package, source = _HELD_APART[fullname]
     path = f"{importer.archive}/{relpath}"
     return compile(source, path, "exec"), package, path
+
+
+def _helper_module_code_falling_back(importer: object, fullname: str) -> object:
+    """A program's own `zipimport._get_module_code`, which hands each lookup to zipimport's and
+    gives code of its own where zipimport's finds nothing."""
+    try:
+        return _OWN_MODULE_CODE(importer, fullname)
+    except zipimport.ZipImportError:
+        return compile("VALUE = 'fallback'\n", "<fallback>", "exec"), False, "<fallback>"
 
 
 def _helper_lookup_renaming(importer: object, fullname: str) -> object:
@@ -486,16 +497,22 @@ def _helper_answer(
     reads: tuple[str, ...],
     *,
     standing: dict[str, bytes] | None = None,
+    outside: dict[str, bytes] | None = None,
 ) -> tuple[object, list[str]]:
     """`name` imported from `root`/lib.zip holding `members`, as the run imports it from the
     disk (`disk`) or as a prediction does through the archive the run's writes restore
-    (`restored`), over lib.zip holding `standing` where it stands on the disk before the run:
-    the module's values `reads` names, or else the error its import raises (its type and
-    message), with `<root>` for `root`, and the notes the prediction makes."""
+    (`restored`), over lib.zip holding `standing` where it stands on the disk before the run,
+    with the files `outside` beside lib.zip in `root`, on the search path after it: the
+    module's values `reads` names, or else the error its import raises (its type and message),
+    with `<root>` for `root`, and the notes the prediction makes."""
     root.mkdir()
     data = _helper_stored(members)
     if form == "restored" and standing is not None:
         (root / "lib.zip").write_bytes(_helper_stored(standing))
+    for file, body in (outside or {}).items():
+        (root / file).write_bytes(body)
+    if outside:
+        monkeypatch.syspath_prepend(str(root))
     notes = list[str]()
     try:
         module = archive_rows._helper_import(root, data, name, form, monkeypatch, notes.append)
@@ -568,6 +585,7 @@ class _AskedLookup:
             "elsewhere",
             id="finding-the-code-elsewhere",
         ),
+        pytest.param(_helper_module_code_falling_back, "loaded", id="falling-back-on-its-own-code"),
     ],
 )
 def test_a_programs_module_lookup_runs_as_often_as_in_the_run(
@@ -785,6 +803,101 @@ def test_a_childs_overlay_sets_zipimports_member_reader_back_as_it_closes(
     assert vars(zipimport)["_get_data"] is _helper_member_read_handing_on
 
 
+def test_a_childs_served_member_reader_is_a_function_named_as_zipimports_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The member reader a child's overlay puts in zipimport's place is a function with the name,
+    qualified name, module and docstring of zipimport's own, so code that inspects
+    `zipimport._get_data` sees what it sees in a worker."""
+    monkeypatch.setattr(zipimport, "_get_data", _OWN_MEMBER_READ)
+    overlay = _helper_records_overlay({})
+
+    overlay.install(importlib.machinery.PathFinder)
+    try:
+        served = vars(zipimport)["_get_data"]
+    finally:
+        overlay.close()
+
+    shown = ("__name__", "__qualname__", "__module__", "__doc__")
+    assert inspect.isfunction(served)
+    assert [getattr(served, name, None) for name in shown] == [
+        getattr(_OWN_MEMBER_READ, name) for name in shown
+    ]
+
+
+def test_the_served_member_reader_reads_a_relative_archive_against_each_reads_directory(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """zipimport's member reader in a child, called with the relative path lib.zip and an entry
+    of a prediction's loader's table, reads, as zipimport's open of that path does, the lib.zip
+    of the working directory of each read: in `restored`, the one an earlier stage's restore
+    leaves; in `other`, after a change of directory, the one standing there."""
+    fresh = _helper_stored({"m.txt": b"fresh"})
+    held = tmp_path / "held.zip"
+    held.write_bytes(fresh)
+    restored, other = tmp_path / "restored", tmp_path / "other"
+    restored.mkdir()
+    other.mkdir()
+    (other / "lib.zip").write_bytes(_helper_stored({"m.txt": b"other"}))
+    record = restored_records.record(
+        0o100444, restored_records.file_payload(xxhash.xxh64(fresh).hexdigest(), str(held))
+    )
+    entry = _helper_loader_entry(fresh, "lib.zip", "m.txt")
+    monkeypatch.setattr(zipimport, "_get_data", _OWN_MEMBER_READ)
+    overlay = _helper_records_overlay({str(restored / "lib.zip"): record})
+    read = dict[str, bytes]()
+
+    overlay.install(importlib.machinery.PathFinder)
+    try:
+        served = cast("Callable[[str, object], bytes]", vars(zipimport)["_get_data"])
+        for directory in (restored, other):
+            monkeypatch.chdir(directory)
+            read[directory.name] = served("lib.zip", entry)
+    finally:
+        overlay.close()
+
+    assert read == {"restored": b"fresh", "other": b"other"}
+
+
+# A package that loads two modules through the deprecated `load_module` of two loaders of one
+# archive, its own and that of the search path entry for the archive's sub directory, under a
+# filter that shows a warning once for each place it is issued from, counting the warnings shown
+_WARNING_TWICE_INIT = b"""\
+import importlib
+import warnings
+
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("default")
+    __spec__.loader.load_module("rr_warn_top")
+    importlib.import_module("rr_warn_sub").__loader__.load_module("rr_warn_sub_loaded")
+SHOWN = len(caught)
+"""
+
+
+def test_zipimports_warnings_are_shown_once_for_both_loaders_of_an_archive_as_in_the_run(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`rr_warn`'s code loads a module through each of two loaders of lib.zip, which an earlier
+    stage's restore leaves: zipimport's `load_module` warns from one place in its code, so a
+    filter that shows a warning once for each place shows it once in the run, where zipimport's
+    module holds the record of the warnings shown, and once in a prediction too."""
+    members = {
+        "rr_warn/__init__.py": _WARNING_TWICE_INIT,
+        "rr_warn_top.py": b"",
+        "sub/rr_warn_sub.py": b"",
+        "sub/rr_warn_sub_loaded.py": b"",
+    }
+    found = dict[str, tuple[object, list[str]]]()
+    for form in ("restored", "disk"):
+        monkeypatch.setitem(vars(zipimport), "__warningregistry__", {})
+        monkeypatch.syspath_prepend(str(tmp_path / form / "lib.zip" / "sub"))
+        found[form] = _helper_answer(
+            tmp_path / form, form, monkeypatch, members, "rr_warn", ("SHOWN",)
+        )
+
+    assert found == {"restored": ((1,), []), "disk": ((1,), [])}
+
+
 # A package that reads its resource data.txt through its loader's `get_data` and through its
 # resource reader
 _READ_TWICE_INIT = b"""\
@@ -807,19 +920,22 @@ _READERS = {
 }
 
 
-@pytest.mark.parametrize("standing", [b"fresh", b"stale"], ids=["same-bytes", "changed-bytes"])
+@pytest.mark.parametrize(
+    "standing", [b"fresh, and longer", b"stale"], ids=["same-bytes", "changed-bytes"]
+)
 @pytest.mark.parametrize("reader", sorted(_READERS))
 def test_a_programs_own_reader_of_zipimport_reads_a_restored_archive_as_the_disk_stands(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, reader: str, standing: bytes
 ) -> None:
     """The program replaced one of zipimport's readers of an archive (`reader`) with one handing
     each read to zipimport's own, so its code reads the archive from the disk itself: the
-    accepted file-read case. `rr_twice` reads its data.txt through its loader's `get_data` and
-    through its resource reader. An earlier stage's restore leaves lib.zip holding `fresh`,
-    where one holding `standing` stood: the run reads `fresh` twice. A prediction, with no note,
-    gives each read that replacement makes from the disk as it stands before the run
-    (`standing`), and every other read the run's: where the restore leaves the bytes that stood,
-    the run's answer."""
+    accepted file-read case. `rr_twice` reads its data.txt, stored before the package code,
+    through its loader's `get_data` and through its resource reader. An earlier stage's restore
+    leaves lib.zip holding a longer data.txt than the `standing` one that stood, so each member
+    lies elsewhere in it: the run reads the restored one twice. A prediction, with no note,
+    gives each read that replacement makes from the disk as it stands before the run, with the
+    disk's own table, and every other read the run's: where the restore leaves the bytes that
+    stood, the run's answer."""
     replacement, on_the_disk = _READERS[reader]
     _helper_replace(monkeypatch, reader, replacement)
 
@@ -828,16 +944,261 @@ def test_a_programs_own_reader_of_zipimport_reads_a_restored_archive_as_the_disk
             tmp_path / form,
             form,
             monkeypatch,
-            {"rr_twice/__init__.py": _READ_TWICE_INIT, "rr_twice/data.txt": b"fresh"},
+            {"rr_twice/data.txt": b"fresh, and longer", "rr_twice/__init__.py": _READ_TWICE_INIT},
             "rr_twice",
             ("DATA", "RESOURCE"),
-            standing={"rr_twice/__init__.py": _READ_TWICE_INIT, "rr_twice/data.txt": standing},
+            standing={"rr_twice/data.txt": standing, "rr_twice/__init__.py": _READ_TWICE_INIT},
         )
         for form in ("restored", "disk")
     }
 
-    predicted = tuple(standing if disk else b"fresh" for disk in on_the_disk)
-    assert found == {"restored": (predicted, []), "disk": ((b"fresh", b"fresh"), [])}
+    predicted = tuple(standing if disk else b"fresh, and longer" for disk in on_the_disk)
+    ran = (b"fresh, and longer", b"fresh, and longer")
+    assert found == {"restored": (predicted, []), "disk": (ran, [])}
+
+
+# A package that reads its data.txt, stored before its code, through its loader's `get_data`
+_READING_INIT = b'DATA = __loader__.get_data(__file__.rpartition("/")[0] + "/data.txt")\n'
+
+# The same, through zipimport's own member reader as a module of the program held it before a
+# prediction's overlay was installed
+_HELD_READ_INIT = b"""\
+import pivot_test_held_reader as held
+
+ENTRY = __loader__._get_files()["rr_one/data.txt"]
+DATA = held.READ(__loader__.archive, ENTRY)
+"""
+
+# What stood before an earlier stage's restore: lib.zip with the member it restores holding the
+# same bytes, shorter bytes, or no such member, or no lib.zip
+_STOOD = ("same-bytes", "changed-bytes", "member-added", "no-archive")
+
+
+def _helper_stood(
+    members: dict[str, bytes], member: str, shorter: bytes, stood: str
+) -> dict[str, bytes] | None:
+    """The members of lib.zip as `stood` (`_STOOD`) gives them before a restore leaves
+    `members`: `member` holding the same bytes, `shorter` ones or none, each other member as it
+    is and where it is; None where no lib.zip stood."""
+    if stood == "no-archive":
+        return None
+    held = dict(members)
+    if stood == "changed-bytes":
+        held[member] = shorter
+    elif stood == "member-added":
+        del held[member]
+    return held
+
+
+# A module the import system finds in no archive that stands
+_NOT_FOUND = ("ModuleNotFoundError", "No module named 'rr_one'")
+
+
+# Each way a program's code reads an archive from the disk itself: the program's replacement of
+# one of zipimport's readers, handing each read to zipimport's own, or zipimport's own member
+# reader as the program held it before a prediction's overlay was installed; and what a
+# prediction gives where no archive stood before the run
+_DISK_READERS = {
+    "_get_data": (_helper_member_read_handing_on, _READING_INIT, _NOT_FOUND),
+    "_io": (_HandingIo(), _READING_INIT, _NOT_FOUND),
+    "_read_directory": (_helper_directory_read_handing_on, _READING_INIT, _NOT_FOUND),
+    "zipimporter.__init__": (_helper_init_handing_on, _READING_INIT, _NOT_FOUND),
+    "zipimporter._get_files": (_helper_files_handing_on, _READING_INIT, _NOT_FOUND),
+    "held-reader": (None, _HELD_READ_INIT, ("KeyError", "'rr_one/data.txt'")),
+}
+
+
+def _helper_disk_reader(monkeypatch: pytest.MonkeyPatch, reader: str) -> bytes:
+    """Set `reader` of `_DISK_READERS` in place until the test ends; the code of `rr_one`."""
+    replacement, init, _no_archive = _DISK_READERS[reader]
+    if replacement is None:
+        monkeypatch.setitem(
+            sys.modules, "pivot_test_held_reader", types.SimpleNamespace(READ=_OWN_MEMBER_READ)
+        )
+    else:
+        _helper_replace(monkeypatch, reader, replacement)
+    return init
+
+
+@pytest.mark.parametrize("stood", _STOOD)
+@pytest.mark.parametrize("reader", sorted(_DISK_READERS))
+def test_a_program_reading_a_restored_archive_itself_reads_it_as_a_start_before_the_run_does(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, reader: str, stood: str
+) -> None:
+    """`rr_one` reads its data.txt through code of the program's that reads the archive from the
+    disk itself (`reader`): the accepted file-read case. An earlier stage's restore leaves
+    lib.zip with a data.txt, stored before the package's code, where one with shorter bytes
+    stood, so each member lies elsewhere in it, or none, or no lib.zip. A prediction from the
+    archive the run's writes restore gives, with no note, what an import from what stood before
+    the run gives, its table and bytes alike: where no lib.zip stood, no module, except that
+    zipimport's own reader held from before reads the package's code from the restored bytes
+    and the program's read then meets no member. Where the restore leaves the bytes that stood,
+    the run's answer."""
+    init = _helper_disk_reader(monkeypatch, reader)
+    restored = {"rr_one/data.txt": b"fresh, and longer", "rr_one/__init__.py": init}
+    standing = _helper_stood(restored, "rr_one/data.txt", b"stale", stood)
+
+    found = _helper_answer(
+        tmp_path / "restored",
+        "restored",
+        monkeypatch,
+        restored,
+        "rr_one",
+        ("DATA",),
+        standing=standing,
+    )
+    ran = _helper_answer(tmp_path / "ran", "disk", monkeypatch, restored, "rr_one", ("DATA",))
+    before = (
+        (_DISK_READERS[reader][2], [])
+        if standing is None
+        else _helper_answer(tmp_path / "before", "disk", monkeypatch, standing, "rr_one", ("DATA",))
+    )
+
+    assert found == before
+    assert (before == ran) == (stood == "same-bytes")
+
+
+# A module of the program's, outside the archive, that replaces zipimport's member reader with
+# one of its own that opens the archive's file and reads a stored member at the offset and size
+# its table entry gives, then imports `rr_one`
+_FILE_READER_SETTER = b"""\
+import zipimport
+
+
+def _read(archive, toc_entry):
+    offset, size = toc_entry[4], toc_entry[2]
+    with open(archive, "rb") as opened:
+        opened.seek(offset + 26)
+        names = int.from_bytes(opened.read(2), "little") + int.from_bytes(opened.read(2), "little")
+        opened.seek(offset + 30 + names)
+        return opened.read(size)
+
+
+zipimport._get_data = _read
+import rr_one
+
+DATA = rr_one.DATA
+"""
+
+# A module of the program's, outside the archive, that replaces zipimport's member reader with
+# one handing each read on to the reader zipimport held as the module ran, then imports `rr_one`
+_HANDING_ON_SETTER = b"""\
+import zipimport
+
+held = zipimport._get_data
+zipimport._get_data = lambda archive, toc_entry: held(archive, toc_entry)
+import rr_one
+
+DATA = rr_one.DATA
+"""
+
+
+@pytest.mark.parametrize("stood", _STOOD)
+@pytest.mark.parametrize(
+    "setter",
+    [
+        pytest.param(_FILE_READER_SETTER, id="opening-the-file"),
+        pytest.param(_HANDING_ON_SETTER, id="handing-on-to-the-reader-it-held"),
+    ],
+)
+def test_a_member_reader_a_program_sets_while_a_prediction_runs_reads_as_a_start_before_the_run(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, setter: bytes, stood: str
+) -> None:
+    """`rr_setter`, a module of the program's beside lib.zip, replaces zipimport's member reader,
+    in a prediction once its overlay is installed, with one of its own (the accepted file-read
+    case): one that opens the archive's file itself, or one that hands each read on to the
+    reader zipimport held then, in a prediction the reader the overlay serves. It then imports
+    `rr_one` from lib.zip, which an earlier stage's restore leaves with a longer data.txt,
+    stored first, than the one that stood, or one where none stood, or where no lib.zip stood. A
+    prediction gives, with no note, what a start before the run gives, its table and bytes
+    alike, never one side's table with the other side's bytes: where no lib.zip stood, no
+    module. Where the restore leaves the bytes that stood, the run's answer."""
+    restored = {"rr_one/data.txt": b"fresh, and longer", "rr_one/__init__.py": _READING_INIT}
+    standing = _helper_stood(restored, "rr_one/data.txt", b"stale", stood)
+    outside = {"rr_setter.py": setter}
+    answers = dict[str, tuple[object, list[str]]]()
+    for form, members, given in (
+        ("restored", restored, standing),
+        ("ran", restored, None),
+        ("before", standing, None),
+    ):
+        if members is None:
+            continue
+        monkeypatch.setattr(zipimport, "_get_data", _OWN_MEMBER_READ)
+        answers[form] = _helper_answer(
+            tmp_path / form,
+            "restored" if form == "restored" else "disk",
+            monkeypatch,
+            members,
+            "rr_setter",
+            ("DATA",),
+            standing=given,
+            outside=outside,
+        )
+
+    before = answers.get("before", (_NOT_FOUND, []))
+    assert answers["restored"] == before
+    assert (before == answers["ran"]) == (stood == "same-bytes")
+
+
+def _helper_own_process_answer(
+    root: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    members: dict[str, bytes],
+    standing: dict[str, bytes] | None,
+    name: str,
+    reads: tuple[str, ...],
+) -> tuple[object, list[str]]:
+    """`name` looked up and run in Pivot's own process, with no overlay installed, by a
+    prediction's loader of `root`/lib.zip that the run's writes restore holding `members`
+    (`restored_archive.spec`), where lib.zip holding `standing` stands on the disk, or none: as
+    `_helper_answer` gives it, a lookup that finds no module as the import system's error."""
+    root.mkdir()
+    archive = root / "lib.zip"
+    if standing is not None:
+        archive.write_bytes(_helper_stored(standing))
+    found = restored_archive.spec(_helper_stored(members), str(archive), "", name)
+    if found is None or found.loader is None:
+        return ("ModuleNotFoundError", f"No module named {name!r}"), []
+    module = importlib.util.module_from_spec(found)
+    monkeypatch.setitem(sys.modules, name, module)
+    try:
+        found.loader.exec_module(module)
+        answer: object = tuple(vars(module)[key] for key in reads)
+    except Exception as error:  # noqa: BLE001 - the error is the answer compared
+        answer = (type(error).__name__, str(error))
+    return _helper_rooted(answer, root), []
+
+
+@pytest.mark.parametrize("stood", _STOOD)
+@pytest.mark.parametrize("reader", ["_get_data", "zipimporter._get_files"])
+def test_a_program_reading_a_restored_archive_itself_in_pivots_own_process_reads_it_as_it_stands(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, reader: str, stood: str
+) -> None:
+    """In Pivot's own process, where no overlay serves zipimport's member reader, a prediction's
+    loader of an archive the run's writes restore (`restored_archive.spec`) runs `rr_one`, whose
+    data.txt is read by the program's own member reader with that loader's table
+    (`_get_data`), or by zipimport's own reader with the program's own table
+    (`zipimporter._get_files`), each reading the archive from the disk. It gives, with no note,
+    what an import from what stood before the run gives, never one side's table with the other
+    side's bytes: where no lib.zip stood, no module. Where the restore leaves the bytes that
+    stood, the run's answer."""
+    init = _helper_disk_reader(monkeypatch, reader)
+    restored = {"rr_one/data.txt": b"fresh, and longer", "rr_one/__init__.py": init}
+    standing = _helper_stood(restored, "rr_one/data.txt", b"stale", stood)
+
+    found = _helper_own_process_answer(
+        tmp_path / "restored", monkeypatch, restored, standing, "rr_one", ("DATA",)
+    )
+    ran = _helper_answer(tmp_path / "ran", "disk", monkeypatch, restored, "rr_one", ("DATA",))
+    before = (
+        (_NOT_FOUND, [])
+        if standing is None
+        else _helper_answer(tmp_path / "before", "disk", monkeypatch, standing, "rr_one", ("DATA",))
+    )
+
+    assert found == before
+    assert (before == ran) == (stood == "same-bytes")
 
 
 # A package that replaces zipimport's `_io` with one handing each open to the `io` module, then
@@ -862,71 +1223,45 @@ with warnings.catch_warnings():
 """
 
 
-@pytest.mark.parametrize("standing", ["fresh", "stale"], ids=["same-bytes", "changed-bytes"])
+@pytest.mark.parametrize("stood", _STOOD)
 def test_a_programs_own_io_set_during_an_import_reads_a_restored_archive_as_the_disk_stands(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, standing: str
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, stood: str
 ) -> None:
     """`rr_late`'s package code, loaded from an archive an earlier stage's restore leaves, replaces
-    zipimport's `_io`, then loads `rr_late_loaded` through its loader's `load_module`, which
-    zipimport's own code reads through that `_io`: the program's own reader, which reads the
-    archive from the disk itself. The run loads `fresh`. A prediction, with no note, loads it as
-    the disk stands before the run (`standing`): where the restore leaves the bytes that stood,
-    the run's answer."""
+    zipimport's `_io`, then loads `rr_late_loaded`, stored before it, through its loader's
+    `load_module`, which zipimport's own code reads through that `_io`: the program's own
+    reader, which reads the archive from the disk itself. The restore leaves a longer
+    `rr_late_loaded` than the one that stood, or one where none stood, or where no lib.zip
+    stood. A prediction, with no note, loads it as an import from what stood before the run
+    does, its table and bytes alike: where no lib.zip stood, zipimport finds no such module in
+    the archive the package was read from. Where the restore leaves the bytes that stood, the
+    run's answer."""
     held_io = vars(zipimport)["_io"]
-    found = dict[str, tuple[object, list[str]]]()
-    for form in ("restored", "disk"):
+    restored = {
+        "rr_late_loaded.py": b"VALUE = 'fresh, and longer'\n",
+        "rr_late/__init__.py": _LATE_IO_INIT,
+    }
+    standing = _helper_stood(restored, "rr_late_loaded.py", b"VALUE = 'stale'\n", stood)
+    answers = dict[str, tuple[object, list[str]]]()
+    for form, members, given in (
+        ("restored", restored, standing),
+        ("ran", restored, None),
+        ("before", standing, None),
+    ):
+        if members is None:
+            continue
         monkeypatch.setattr(zipimport, "_io", held_io)
-        found[form] = _helper_answer(
+        answers[form] = _helper_answer(
             tmp_path / form,
-            form,
+            "restored" if form == "restored" else "disk",
             monkeypatch,
-            {"rr_late/__init__.py": _LATE_IO_INIT, "rr_late_loaded.py": b"VALUE = 'fresh'\n"},
+            members,
             "rr_late",
             ("LOADED",),
-            standing={
-                "rr_late/__init__.py": _LATE_IO_INIT,
-                "rr_late_loaded.py": f"VALUE = {standing!r}\n".encode(),
-            },
+            standing=given,
         )
 
-    assert found == {"restored": ((standing,), []), "disk": (("fresh",), [])}
-
-
-# A package that reads its resource data.txt through zipimport's own member reader as a module
-# of the program held it before a prediction's overlay was installed
-_HELD_READ_INIT = b"""\
-import pivot_test_held_reader as held
-
-ENTRY = __loader__._get_files()["rr_held/data.txt"]
-DATA = held.READ(__loader__.archive, ENTRY)
-"""
-
-
-@pytest.mark.parametrize("standing", [b"fresh", b"stale"], ids=["same-bytes", "changed-bytes"])
-def test_a_member_read_through_zipimports_own_reader_held_from_before_reads_the_disk_as_it_stands(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, standing: bytes
-) -> None:
-    """`rr_held`'s code reads data.txt through zipimport's own member reader as the program held
-    it before a prediction's overlay was installed, so no reader of the prediction's stands in
-    its place: program code reading the archive file itself, the accepted file-read case. An
-    earlier stage's restore leaves lib.zip holding `fresh`, where one holding `standing` stood:
-    the run reads `fresh`. A prediction, with no note, reads it as the disk stands before the
-    run (`standing`): where the restore leaves the bytes that stood, the run's answer."""
-    monkeypatch.setitem(
-        sys.modules, "pivot_test_held_reader", types.SimpleNamespace(READ=_OWN_MEMBER_READ)
-    )
-
-    found = {
-        form: _helper_answer(
-            tmp_path / form,
-            form,
-            monkeypatch,
-            {"rr_held/__init__.py": _HELD_READ_INIT, "rr_held/data.txt": b"fresh"},
-            "rr_held",
-            ("DATA",),
-            standing={"rr_held/__init__.py": _HELD_READ_INIT, "rr_held/data.txt": standing},
-        )
-        for form in ("restored", "disk")
-    }
-
-    assert found == {"restored": ((standing,), []), "disk": ((b"fresh",), [])}
+    absent = ("ZipImportError", "can't find module 'rr_late_loaded'")
+    before = answers.get("before", (absent, []))
+    assert answers["restored"] == before
+    assert (before == answers["ran"]) == (stood == "same-bytes")

@@ -308,7 +308,7 @@ class Relay:
     `busy`), and passed on to the process that asked while that process takes it. An answer
     whose asker left is ended (`leave`) and dropped, so the pipes stay in step whatever becomes
     of that process. The child's own asks go on other pipes, and Pivot writes each answer apart
-    (`view_finder.ObjectBytes`), so neither waits for the other's answer."""
+    (`object_answers.ObjectBytes`), so neither waits for the other's answer."""
 
     def __init__(self, asks: int, answers: int) -> None:
         self.answers: int = answers
@@ -425,6 +425,14 @@ def _parse(value: str, walk: "restored_load.Walk") -> "tuple[int, str, str, bool
     return mode, payload, bytes.fromhex(link).decode("utf-8", "surrogateescape"), alias == "1"
 
 
+def _payload_fields(payload: str) -> "tuple[str, str]":
+    """The object digest a file's payload names (`file_payload`, `extension_payload`,
+    `digest_payload`), and the path it holds: the cache's file or the private copy, empty for a
+    digest alone."""
+    digest, _colon, held = payload[1:].partition(":")
+    return digest, held
+
+
 class RecordsBackend:
     """A child's records of the entries the run's earlier writes leave, over the disk, with no
     cached path resolutions: `restored_load.Backend` in a child. `walk` is the realpath walk's
@@ -527,7 +535,7 @@ class RecordsBackend:
         # none: only `site` asks flags, of a `.pth` file, which is never an extension module.
         if mode & self.walk.S_IFMT != self.walk.S_IFREG or not payload.startswith(_FILE):
             return 0
-        return _os.lstat(payload[1:].partition(":")[2]).st_flags
+        return _os.lstat(_payload_fields(payload)[1]).st_flags
 
     def link(self, path: str) -> str:
         projected = self._projection(path)
@@ -562,7 +570,7 @@ class RecordsBackend:
 
     def digest(self, path: str) -> str | None:
         payload = self._payload(path)
-        return None if payload is None else payload[1:].partition(":")[0]
+        return None if payload is None else _payload_fields(payload)[0]
 
     def read_bytes(self, path: str) -> bytes:
         projected = self._projection(path)
@@ -572,7 +580,7 @@ class RecordsBackend:
         mode, payload, _link = projected
         if mode & self.walk.S_IFMT == self.walk.S_IFDIR:
             raise IsADirectoryError(errno.EISDIR, "Is a directory", path)
-        kind, (digest, _colon, held) = payload[:1], payload[1:].partition(":")
+        kind, (digest, held) = payload[:1], _payload_fields(payload)
         if kind in (_FILE, _EXTENSION):
             with open(held, "rb") as opened:
                 return opened.read()
@@ -661,7 +669,7 @@ class RecordsBackend:
         payload = self._payload(path)
         if payload is None or not payload.startswith(_EXTENSION):
             return None
-        return payload[1:].partition(":")[2]
+        return _payload_fields(payload)[1]
 
     def path_stats(self, path: str) -> dict[str, float]:
         """`SourceFileLoader.path_stats` of a file the records leave to the disk, which the disk

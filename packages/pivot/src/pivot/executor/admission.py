@@ -118,10 +118,11 @@ def refuse_hidden_dependencies(
     even when they call `super()`; an own `get_code` is judged by whether its load reads the
     module's own file, or the bytecode Python's source loader cached of it, through the patched
     `get_data`. Python's `LazyLoader` is checked through its inner loader, and each module it
-    defers is run before the probe's imports end, its load judged then. A note made after site's
-    startup ends the probe and refuses every suspect, with the module and loader named, even if
-    user code catches the first refusal; one made while startup runs is dropped, as the
-    interpreter that confirms a worker's imports drops it (`restored_load.run_site`)."""
+    defers is run before the probe's imports end, its load judged then. A note ends the probe
+    and refuses every suspect, with the module and loader named, even if user code catches the
+    first refusal, except a note startup's code makes, while site's startup runs or later on a
+    thread that runs only startup's code (`restored_load.Overlay.of_startup`), which the probe
+    drops, as the interpreter that confirms a worker's imports does."""
     view = lock.view_of(foresee)
     if getattr(multiprocessing.process.current_process(), "_inheriting", False):
         raise RuntimeError(
@@ -416,15 +417,6 @@ def _search_locations(
 # need no evaluation of the parent's input.
 _CHILD_PROBE_PROGRAM = """\
 import sys
-# The program's own search path entry, the check's working directory under `-c`, and the entries
-# the environment adds after it (`PYTHONPATH`), stay off the path until site's startup runs, whose
-# imports a file there (a restored `site.py`, where frozen modules are off) would replace
-# (`restored_load.run_site`).
-first = [] if sys.flags.safe_path else sys.path[:1]
-del sys.path[: len(first)]
-named = b"" if sys.flags.ignore_environment else sys.modules["posix"].environ.get(b"PYTHONPATH")
-added = sys.path[: len(named.split(b":"))] if named else []
-del sys.path[: len(added)]
 # Kept apart first: the coordinator's main, which the manager's probe runs, may change sys.argv.
 report_fd = int(sys.argv[1])
 
@@ -434,7 +426,11 @@ def run_file(name, file):
         exec(compile(source.read(), file, "exec"), vars(module))
     return module
 
+# Loaded first, by a read that imports nothing: it takes the program's own search path entry off
+# the path until site's startup runs, whose imports a file there (a restored `site.py`, where
+# frozen modules are off) would replace (`restored_load.run_site`).
 restored_load = run_file("_pivot_restored_load", sys.argv[2])
+first = restored_load.start_path_off()
 restored_records = run_file("_pivot_restored_records", sys.argv[3])
 path_walk = run_file("_pivot_path_walk", sys.argv[4])
 restored_archive = run_file("_pivot_restored_archive", sys.argv[5])
@@ -506,7 +502,7 @@ fields = iter(
     .split("\\0")
 )
 sections = []
-for _ in range(11):
+for _ in range(13):
     sections.append([next(fields) for _ in range(int(next(fields)))])
 (
     path,
@@ -520,7 +516,12 @@ for _ in range(11):
     candidate_folders,
     candidate_kinds,
     runs_site,
+    report_due,
+    pythonpath,
 ) = sections
+# Started without `PYTHONPATH`, so its own start read no directory it names, as the confirming
+# interpreter is (`import_origin.started_environment`).
+added = restored_load.pythonpath_back(pythonpath)
 
 def refuse_unmodelled(why):
     # A class note stops the probe before its loader runs; a note on a loader's own get_code
@@ -528,17 +529,43 @@ def refuse_unmodelled(why):
     # held note is checked again after the imports because user code can catch SystemExit.
     raise SystemExit(why)
 
+external = sys.modules["_frozen_importlib_external"]
+
+def unheld(name):
+    # Made apart from `sys.modules`, so the imports the probe measures do not find it held.
+    machinery = sys.modules["_imp"]
+    if name in sys.builtin_module_names:
+        module = machinery.create_builtin(sys.modules["_frozen_importlib"].ModuleSpec(name, None))
+        machinery.exec_builtin(module)
+        return module
+    loaders = (external.ExtensionFileLoader, external.EXTENSION_SUFFIXES)
+    for entry in sys.path:
+        spec = external.FileFinder(entry, loaders).find_spec(name)
+        if spec is not None:
+            module = machinery.create_dynamic(spec)
+            machinery.exec_dynamic(module)
+            return module
+    raise ImportError(name)
+
+select = unheld("select")
+clock = unheld("time")
+
+# This child's own asks for an object's bytes wait for Pivot's answer no later than its report
+# is due, as the confirming interpreter's do (`import_origin.deadline_fields`).
+def readable(fd):
+    poller = select.poll()
+    poller.register(fd, select.POLLIN)
+    return bool(poller.poll(max(0.0, float(report_due[0]) - clock.monotonic()) * 1000))
+
 # The run supplies no changes; predictions supply records of its earlier writes. A note
 # startup's code makes is no note here (`restored_load.Overlay.of_startup`), as in the
 # confirming interpreter, so the two children answer one startup alike.
+backend = restored_records.RecordsBackend.read(fields, path_walk)
+backend.bound_asks(readable)
 overlay = restored_load.Overlay(
-    restored_records.RecordsBackend.read(fields, path_walk),
-    path_walk,
-    archive=restored_archive,
-    noted=refuse_unmodelled,
+    backend, path_walk, archive=restored_archive, noted=refuse_unmodelled
 )
 main = dict(zip(fields, fields))
-external = sys.modules["_frozen_importlib_external"]
 path_finder = external.PathFinder
 # Started with `-S`, the child runs the site startup its launcher's start runs, through the run's
 # earlier writes, so the modules startup imports are the ones a child started after them holds.
@@ -548,7 +575,7 @@ if runs_site:
     sys.orig_argv.remove("-S")
     restored_load.run_site(overlay, path_finder, first, added)
 else:
-    sys.path[:0] = [*first, *added]
+    restored_load.start_path_back(first, added)
 start_path = list(sys.path)
 held = {name.split(".", 1)[0] for name in sys.modules}
 sys.path[:] = path
@@ -1217,6 +1244,8 @@ def _probe_child(
         tuple(folder for _, folder, _ in context.candidates),
         tuple(kind.value for _, _, kind in context.candidates),
         ("1",) if runs_site else (),
+        import_origin.deadline_fields(view_finder.CHILD_TIMEOUT_S)[:1],
+        import_origin.pythonpath_fields(environment),
     )
     # The flags the child's launcher gives it, and `-S`: the program runs the site startup the
     # child's own start runs through the overlay (`restored_load.run_site`), so a prediction's

@@ -1,5 +1,5 @@
 """A child Pivot starts leaves a process running that holds copies of the ends of the pipes it
-asks the parent for an object's bytes on (`view_finder.overlay_child`, `view_finder.asked`)."""
+asks the parent for an object's bytes on (`view_finder.overlay_child`, `object_answers.asked`)."""
 
 import os
 import pathlib
@@ -9,7 +9,7 @@ import threading
 
 import xxhash
 
-from pivot import restored_records, view_finder
+from pivot import object_answers, restored_records, view_finder
 from pivot.storage import cache
 
 # Starts a process with every descriptor the child holds, its ends of the ask pipes included, as
@@ -54,7 +54,7 @@ def test_a_process_a_child_left_holding_its_ask_end_does_not_hold_the_block(
             )
         },
         (release, going),
-        view_finder.ObjectBytes(published, frozenset({key})),
+        object_answers.ObjectBytes(published, frozenset({key})),
     )
     reports = list[tuple[dict[object, object] | None, str | None]]()
     block = threading.Thread(

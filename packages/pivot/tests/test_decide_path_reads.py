@@ -87,6 +87,7 @@ MODULES = (
     "installed_distribution_io.py",
     "source_provenance.py",
     "view_finder.py",
+    "object_answers.py",
     "storage/run_writes.py",
     "executor/admission.py",
     "engine/worker_pool.py",
@@ -373,10 +374,12 @@ PROBE_DISK = (
     + "(``view_finder.overlay_records``): a probe of the pool's start check, or the interpreter "
     + "that confirms where a worker imports a module (``loaded_source._confirm``). Each import "
     + "lookup there, and the startup of ``site`` it runs itself (``restored_load.run_site``), "
-    + "reads a changed path as they leave it, and the disk where no record covers "
-    + "the path, which is the view's answer there; a finder whose lookup Pivot does not model, "
-    + "and a file that code a child runs reads itself, outside the import system, read the disk "
-    + "as it stands before the run: a listed difference (``docs/concepts/caching.md``)."
+    + "whose lookups of ``sys.meta_path`` go through the import system's own "
+    + "(``Overlay.run_startup``), reads a changed path as they leave it, and the disk where no "
+    + "record covers the path, which is the view's answer there; a finder whose lookup Pivot "
+    + "does not model, and a file that code a child runs reads itself, outside the import "
+    + "system, read the disk as it stands before the run: a listed difference "
+    + "(``docs/concepts/caching.md``)."
 )
 INTERPRETER = (
     "It asks the interpreter for a built-in or frozen module by name (``BuiltinImporter``, "
@@ -393,7 +396,11 @@ RESTORED_TABLE = (
     "It asks zipimport's own finder code for a module of an archive the run's writes restore "
     + "(``restored_archive.Loader``, a ``zipimporter`` whose file table, ``_get_files``, is built "
     + "from the archive's bytes as the overlay's backend reads them): the lookup reads that "
-    + "table, and no path on the disk."
+    + "table, and the member it selects from those bytes, which it compiles for the module's "
+    + "file name, as the run's zipimport does with the archive the writes leave. Where the "
+    + "program replaced zipimport's ``_get_files`` or its member reader, those run as the program "
+    + "wrote them and read the disk as it stands before the run: a listed difference "
+    + "(``docs/concepts/caching.md``)."
 )
 MANIFEST_ROW = (
     "It resolves each loaded project module's file for the row the manifest cache keeps of a "
@@ -1444,7 +1451,7 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         "_apart": {
             "_copied": WORKER_CONFIRM,
             "processes.forked(deadline, given.changes, relay, _copied, facts, changed, given.path, package, group)": CONFIRM_PROCESS,
-            "processes.spawned(deadline, given.changes, relay, report_fd, given.environ(), handed)": CONFIRM_PROCESS,
+            "processes.spawned(deadline, given.changes, relay, report_fd, environ, handed)": CONFIRM_PROCESS,
         },
         "_copied": {"_answered(changed, path, package, group)": WORKER_CONFIRM},
         "_origins_of": {
@@ -1475,7 +1482,7 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         "ViewBackend.read_bytes": {"open(path, 'rb')": PAST_VIEW},
         "_Extensions.place": {"open(fd, 'wb', closefd=False)": MEMORY_FILE},
         "overlay_child": {
-            "subprocess.run([*command, str(report.fileno()), restored_load.__file__, restored_records.__file__, path_walk.__file__, restored_archive.__file__], input=os.fsencode('\\x00'.join(fields)), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, pass_fds=(report.fileno(), *changes.fds, *(ask or ()), *(relayed or ())), env=env, timeout=CHILD_TIMEOUT_S, check=False)": PROBE_DISK
+            "subprocess.run([*command, str(report.fileno()), restored_load.__file__, restored_records.__file__, path_walk.__file__, restored_archive.__file__], input=os.fsencode('\\x00'.join(fields)), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, pass_fds=(report.fileno(), *changes.fds, *(ask or ()), *(relayed or ())), env=import_origin.started_environment(env), timeout=CHILD_TIMEOUT_S, check=False)": PROBE_DISK
         },
         "find_spec": {
             "import_origin.find_spec(name, path, path_finder=reads.path_spec, ask=reads.finder_spec, package_path=package_path, seen=None if facts is None else facts.meta_path)": VIEW_CALLABLE,
@@ -1562,6 +1569,7 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         "Overlay.extend_path": {"finder.find_loader(final)": THIRD_PARTY_FINDER},
         "Overlay.finder_spec": {"finder.find_spec(name, search)": THIRD_PARTY_FINDER},
         "Overlay.patch_finders": {"held": PATCH_KEPT, "held #2": PATCH_KEPT},
+        "Overlay.run_startup.<locals>.finding": {"find_spec(name, path, target)": PROBE_DISK},
     },
     "restored_archive.py": {
         "spec_from_table": {"loader.find_spec(name)": RESTORED_TABLE},
@@ -1570,7 +1578,7 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         "RecordsBackend._projection": {"_os.lstat(path)": VIEW, "_os.lstat(path) #2": VIEW},
         "RecordsBackend.flags": {
             "_os.lstat(path)": VIEW,
-            "_os.lstat(payload[1:].partition(':')[2])": CACHE_OBJECTS,
+            "_os.lstat(_payload_fields(payload)[1])": CACHE_OBJECTS,
         },
         "RecordsBackend.create_dynamic": {"_imp.create_dynamic(spec)": VIEW},
         "RecordsBackend.entry": {"_os.lstat(path)": VIEW},
@@ -1628,7 +1636,8 @@ holds a lock, whether another path names a hashed file, a file's change time for
 path's resolution outside the project, the name a code object holds, the one access read, held
 where it is called, a replaced method kept to set back), a read through the view's callables
 (``VIEW_CALLABLE``) or a default that reads only where a caller leaves it out, which that caller
-answers for (``DISK_DEFAULT``), and an interpreter's or a third-party finder's lookup, which the
+answers for (``DISK_DEFAULT``), a lookup over the bytes the shared import overlay's backend
+gives (``RESTORED_TABLE``), and an interpreter's or a third-party finder's lookup, which the
 run's earlier writes reach only as a listed difference (``docs/concepts/caching.md``). A reason
 lets no call read by itself: each exception names its call. Every other reason (a read of
 workspace or cache content, or a use of the disk whose callers answer for it) rests no
@@ -1756,6 +1765,7 @@ EXCEPTIONS: dict[str, dict[str, tuple[str, ...]]] = {
         "Overlay.extend_path": ("finder.find_loader(final)",),
         "Overlay.finder_spec": ("finder.find_spec(name, search)",),
         "Overlay.patch_finders": ("held", "held #2"),
+        "Overlay.run_startup.<locals>.finding": ("find_spec(name, path, target)",),
     },
     "source_provenance.py": {
         "code_witness": ("os.path.realpath(filename)",),
@@ -1921,7 +1931,7 @@ EXCEPTIONS: dict[str, dict[str, tuple[str, ...]]] = {
             "import_origin.find_spec(name, path, path_finder=reads.path_spec, ask=reads.finder_spec, package_path=package_path, seen=None if facts is None else facts.meta_path)",
         ),
         "overlay_child": (
-            "subprocess.run([*command, str(report.fileno()), restored_load.__file__, restored_records.__file__, path_walk.__file__, restored_archive.__file__], input=os.fsencode('\\x00'.join(fields)), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, pass_fds=(report.fileno(), *changes.fds, *(ask or ()), *(relayed or ())), env=env, timeout=CHILD_TIMEOUT_S, check=False)",
+            "subprocess.run([*command, str(report.fileno()), restored_load.__file__, restored_records.__file__, path_walk.__file__, restored_archive.__file__], input=os.fsencode('\\x00'.join(fields)), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, pass_fds=(report.fileno(), *changes.fds, *(ask or ()), *(relayed or ())), env=import_origin.started_environment(env), timeout=CHILD_TIMEOUT_S, check=False)",
         ),
     },
 }
@@ -6522,6 +6532,13 @@ def test_write_helpers_resolve_imports_inside_the_calling_function(
             id="flags-its-caller-gives-through-a-name-its-module-binds",
         ),
         pytest.param(
+            "def _open(path, flags):\n    return os.open(path, flags)\n\n\n"
+            + "if True:\n    open_flagged = _open\n\n\n"
+            + "def writes(path):\n    return open_flagged(path, os.O_WRONLY)\n",
+            {"writes": ["open_flagged"]},
+            id="flags-its-caller-gives-through-a-name-bound-in-a-block-at-the-top",
+        ),
+        pytest.param(
             "def _open(path, flags):\n    def more():\n        nonlocal flags\n"
             + "        flags |= os.O_CREAT\n\n    more()\n    return os.open(path, flags)\n\n\n"
             + "def reads(path):\n    return _open(path, os.O_RDONLY)\n",
@@ -6644,15 +6661,27 @@ def test_a_name_a_module_binds_at_its_top_to_a_module_starts_its_process(
             {"f": ["mp.Process"]},
             id="a-starter-class-held-as-a-value",
         ),
+        pytest.param(
+            "class Model:\n    path: Annotated[str, AfterValidator(os.path.isfile)] = ''\n",
+            {"Model": ["os.path.isfile"]},
+            id="a-read-given-to-a-call-in-an-annotation",
+        ),
+        pytest.param(
+            "X: (held := os.lstat) = None\n",
+            {"<module>": ["os.lstat"]},
+            id="a-read-bound-in-place-in-an-annotation",
+        ),
     ],
 )
 def test_a_starter_class_named_in_an_annotation_is_no_read(
     body: str, reported: dict[str, list[str]]
 ) -> None:
     """A starter class its module lists by name (``multiprocessing.Process``) held as a value is
-    a read, but named in an annotation, which names a type and runs nothing, it is none
-    (``engine.worker_pool.WorkerPool``'s ``_output_queue: mp.Queue[OutputMessage] | None``)."""
-    tree = ast.parse(f"import multiprocessing as mp\n\n\n{body}")
+    a read, but named in an annotation that only names a type it is none
+    (``engine.worker_pool.WorkerPool``'s ``_output_queue: mp.Queue[OutputMessage] | None``); a
+    call or a ``:=`` in an annotation runs where Python evaluates it, and what it holds is held
+    as anywhere (a validator given ``os.path.isfile`` in a class's ``Annotated``)."""
+    tree = ast.parse(f"import multiprocessing as mp\nimport os\n\n\n{body}")
     context = _helper_context(sources={"m.py": tree}, imports=decide_path_resolution.imported(tree))
     found = decide_path_scan.module_reads(context, tree)
 
@@ -8589,6 +8618,43 @@ which a mutation calls."""
                     "getattr(vars(os), 'get')('lstat')(output_path)",
                     True,
                     "a-read-taken-by-a-namespaces-get-taken-by-getattr",
+                ),
+                (
+                    "getattr(vars(os), 'get', None)('lstat')(output_path)",
+                    True,
+                    "a-read-taken-by-a-namespaces-get-taken-by-getattr-with-a-default",
+                ),
+                (
+                    "operator.getitem(vars(os), 'lstat')(output_path)",
+                    True,
+                    "a-read-taken-by-getitem-of-a-namespace",
+                ),
+                (
+                    "operator.itemgetter('lstat')(vars(os))(output_path)",
+                    True,
+                    "a-read-taken-by-an-item-getter-of-a-namespace",
+                ),
+                (
+                    "vars(os).__getitem__('lstat')(output_path)",
+                    True,
+                    "a-read-taken-by-a-namespaces-getitem",
+                ),
+                (
+                    "vars(os).setdefault('lstat')(output_path)",
+                    True,
+                    "a-read-taken-by-a-namespaces-setdefault",
+                ),
+                (
+                    "from functools import reduce as fold\n"
+                    + "    fold(getattr, ['path', 'realpath'], os)(output_path)",
+                    True,
+                    "a-read-taken-by-reducing-getattr-imported-under-another-name",
+                ),
+                (
+                    "from operator import methodcaller as call_method\n"
+                    + "    call_method('fork')(os)()",
+                    True,
+                    "a-process-start-made-by-a-method-caller-imported-under-another-name",
                 ),
                 (
                     "operator.methodcaller('get', 'lstat')(vars(os))(output_path)",

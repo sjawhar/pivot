@@ -286,10 +286,31 @@ def deadline_fields(timeout_s: float) -> list[str]:
 
 
 def environment_fields(environ: Mapping[str, str]) -> list[str]:
-    """The input fields of `environ`, the environment Pivot starts the confirming interpreter
-    in, which that interpreter starts each new interpreter in (`report_worker_origins`): their
-    count, then each as `name=value`."""
+    """The input fields of `environ`, a worker's environment, which Pivot starts the confirming
+    interpreter in, and that interpreter each new interpreter (`report_worker_origins`), both
+    without `PYTHONPATH` (`started_environment`): their count, then each as `name=value`."""
     return [str(len(environ)), *(f"{name}={value}" for name, value in environ.items())]
+
+
+def started_environment(environ: Mapping[str, str]) -> dict[str, str]:
+    """`environ` without `PYTHONPATH`, as Pivot starts each child interpreter in it, so that the
+    interpreter's own start, which runs before any of Pivot's code, reads no directory it names
+    (a restored `encodings` there would stop it); the child's program puts it back
+    (`pythonpath_fields`, `restored_load.pythonpath_back`)."""
+    return {name: value for name, value in environ.items() if name != "PYTHONPATH"}
+
+
+def pythonpath_fields(environ: Mapping[str, str]) -> list[str]:
+    """The input fields of `environ`'s `PYTHONPATH`, for a child started without it
+    (`started_environment`): none where it is unset, else its value, then the search path
+    entries it adds as the interpreter's start makes them (none for an empty value), each
+    absolute under this process's working directory, which the child shares."""
+    value = environ.get("PYTHONPATH")
+    if value is None:
+        return []
+    if not value:
+        return [value]
+    return [value, *(os.path.abspath(entry) for entry in value.split(":"))]
 
 
 def report_worker_origins(
@@ -301,7 +322,6 @@ def report_worker_origins(
     processes: types.ModuleType,
     worker_imports: Sequence[str] = (),
     first: Sequence[str] = (),
-    added: Sequence[str] = (),
 ) -> None:
     """Write to file descriptor `report_fd` the origin of each module named on stdin, in an
     interpreter started as a Pivot worker starts, once given the worker's `sys.path` (also on
@@ -345,8 +365,9 @@ def report_worker_origins(
     is looked up or loaded through a loader the overlay cannot measure
     (`restored_load.Overlay.unmodelled`) while its package is answered: by that package's
     import, or by a module `LazyLoader` deferred, startup's included, which its answer runs; a
-    note the code of startup makes, on a thread it started too, whenever it is made, counts for
-    no name (`restored_load.Overlay.of_startup`). The same overlay serves the hidden-dependency
+    note made while site's startup runs, or later on a thread that runs only startup's code (no
+    code of the program's or of a module imported after startup), counts for no name
+    (`restored_load.Overlay.of_startup`). The same overlay serves the hidden-dependency
     probe. The report has its own descriptor because startup code may write to stdout.
 
     An interpreter started without site's startup (`-S`), as Pivot starts this one and the
@@ -356,14 +377,16 @@ def report_worker_origins(
     run's earlier writes leave the disk, in the run and every prediction alike. Then it imports
     `worker_imports` through the overlay, as a worker's start does before `prepare()`, with
     `first`, the search path entry the program took off before it loaded its helpers, back in
-    front, and `added`, the entries the environment adds that it took off too, back from before
-    startup on. A name startup imported is marked so only where site's startup imported it.
+    front, and the entries `PYTHONPATH` adds, which Pivot started it without, on from before
+    startup (`restored_load.pythonpath_back`). A name startup imported is marked so only where
+    site's startup imported it.
 
     Input: NUL-separated fields, encoded with `os.fsencode`: the number of names, the names,
-    the bounds of the imports (`deadline_fields`), the environment this interpreter started in
-    (`environment_fields`), the changed entries (`restored_records.fields`), then the worker's
-    search-path entries. An interpreter that imports every package itself, as a new one this
-    one starts does, is given `HERE` first and no bounds.
+    the bounds of the imports (`deadline_fields`), the worker's environment, which this
+    interpreter started in without `PYTHONPATH` (`environment_fields`), the changed entries
+    (`restored_records.fields`), then the worker's search-path entries. An interpreter that
+    imports every package itself, as a new one this one starts does, is given `HERE` first and
+    no bounds.
     Output: `repr` of origins, actual observed answers keyed by operation and path (the bytes a
     read of the disk gave by their hash, `restored_load.read_answer`, which the parent checks
     against its own read), any operations whose answer changed during the imports, and the
@@ -372,6 +395,7 @@ def report_worker_origins(
     interpreter read.
     """
     given = _Given.read(records, walk)
+    added = restored.pythonpath_back(pythonpath_fields(given.environ()))
     if given.bounds is not None:
         given.changes.bound_asks(processes.readable_by(given.bounds.ends))
     facts = _Facts(restored)
@@ -389,7 +413,7 @@ def report_worker_origins(
             changed, importlib.machinery.PathFinder, first, added, worker_imports
         )
     else:
-        sys.path[:0] = [*first, *added]
+        restored.start_path_back(first, added)
         for name in worker_imports:
             importlib.import_module(name)
     sys.path = given.path
@@ -638,7 +662,8 @@ def _apart(
 
     # A fork copies a lock another thread holds as held, which its copy never frees; where the
     # threads cannot be counted, a native thread may hold one.
-    return processes.spawned(deadline, given.changes, relay, report_fd, given.environ(), handed)
+    environ = started_environment(given.environ())
+    return processes.spawned(deadline, given.changes, relay, report_fd, environ, handed)
 
 
 def _unknown(error: BaseException) -> Origin:

@@ -4600,29 +4600,79 @@ def test_a_site_module_in_the_working_directory_replaces_no_startup_of_a_probe(
     assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
 
 
-def test_a_site_module_a_restore_leaves_on_pythonpath_replaces_no_startup_of_a_probe(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("restored", "frozen"),
+    [
+        pytest.param("site.py", "off", id="site-where-frozen-modules-are-off"),
+        pytest.param("encodings/__init__.py", None, id="encodings-the-interpreters-start-imports"),
+    ],
+)
+def test_a_module_a_restore_leaves_on_pythonpath_replaces_no_start_of_a_probe(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, restored: str, frozen: str | None
 ) -> None:
-    """The run's earlier writes restore a `site.py` into `src`, which `PYTHONPATH` names, and
-    frozen modules are off, so `site` is a file the import system looks up. Each probe child
-    loads its helpers and imports `os` and `site` before it puts the entries its environment adds
-    back on its path, then runs site's startup: the run's check, where the file stands, and a
-    prediction's, where only the view holds it, both allow the root's colorsys.py, which no child
-    imports."""
+    """The run's earlier writes restore a module that raises into `src`, which `PYTHONPATH`
+    names: `site`, a file the import system looks up where frozen modules are off, or
+    `encodings`, which the interpreter's own start imports. Each probe child starts without
+    `PYTHONPATH`, loads its helpers and imports `os` and `site`, then puts the entries
+    `PYTHONPATH` adds on its path and runs site's startup: the run's check, where the file
+    stands, and a prediction's, where only the view holds it, both allow the root's colorsys.py,
+    which no child imports."""
     root = _hidden_project(tmp_path, monkeypatch, {"colorsys.py": ""})
     src = tmp_path / "src"
-    src.mkdir()
+    module = src / restored
+    module.parent.mkdir(parents=True)
     replaced = "raise RuntimeError('replaced')\n"
     stores = lock.ForeseenStores(cache.Published(tmp_path / "cache"), workspace.Foreseen.empty())
-    _restore_probe_source(stores, src / "site.py", replaced, "0123456789abcdef")
+    _restore_probe_source(stores, module, replaced, "0123456789abcdef")
     monkeypatch.setenv("PYTHONPATH", str(src))
-    monkeypatch.setenv("PYTHON_FROZEN_MODULES", "off")
+    if frozen is not None:
+        monkeypatch.setenv("PYTHON_FROZEN_MODULES", frozen)
 
     predicted = admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, stores)
-    (src / "site.py").write_text(replaced)
+    module.write_text(replaced)
     ran = admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None)
 
     assert (predicted, ran) == (None, None)
+
+
+def test_a_probes_own_ask_whose_read_never_ends_fails_by_the_due_time(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prediction's earlier writes restore the trackers' `sitecustomize` from an object only
+    the run's download publishes, whose read never ends. Pivot gives the trackers' probe child
+    20 s, its report due 10 s before: the child's own ask for those bytes fails once the report
+    is due, startup goes on without that `sitecustomize`, and the check allows the root's
+    colorsys.py, which no child imports, where a wait with no bound would run until Pivot ended
+    the child and refuse every suspect."""
+    root = _hidden_project(tmp_path, monkeypatch, {"colorsys.py": ""})
+    startup = tmp_path / "startup"
+    startup.mkdir()
+    key = "0123456789abcdef"
+    released = threading.Event()
+
+    def read_never(_key: str) -> bytes:
+        released.wait(60)
+        return b"VALUE = 1\n"
+
+    published = cache.Published(tmp_path / "cache", read_object=read_never)
+    published.add_row([key], {})
+    view = workspace.Foreseen.empty()
+    view.restore(
+        startup / "sitecustomize.py",
+        restore_record.Restored(pivot_types.FileHash(hash=key, isexec=False), None, size=10),
+    )
+    monkeypatch.setenv("PYTHONPATH", str(startup))
+    monkeypatch.setattr(view_finder, "CHILD_TIMEOUT_S", 20)
+    started = time.monotonic()
+    try:
+        predicted = admission.refuse_hidden_dependencies(
+            root, (), executor_core.TRACKER_CHILDREN, lock.ForeseenStores(published, view)
+        )
+    finally:
+        released.set()
+
+    assert predicted is None
+    assert time.monotonic() - started < 20
 
 
 @final

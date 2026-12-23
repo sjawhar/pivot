@@ -402,7 +402,7 @@ def _awaited(
     read as they come, so no answer holds the wait past it; one still coming when it ends is
     ended (`restored_records.Relay.leave`), and the rest of it is read and dropped while a later
     package's process waits, or, after the last package, by Pivot once this interpreter ended
-    (`view_finder.asked`)."""
+    (`object_answers.asked`)."""
     chunks = list[bytes]()
     left = bytearray()
     ended = False

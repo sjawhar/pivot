@@ -31,6 +31,7 @@ from pivot import (
     fingerprint,
     import_origin,
     loaded_source,
+    object_answers,
     origin_processes,
     path_walk,
     restored_archive,
@@ -405,7 +406,7 @@ def _helper_child_import(changes: view_finder.OverlayRecords, name: str) -> type
     """Module `name` as a child given `changes` imports it, each of its asks for an object's
     bytes answered by this process."""
     with (
-        view_finder.asked(changes.objects) as ask,
+        object_answers.asked(changes.objects) as ask,
         _helper_installed(_helper_overlay(changes.records, ask=ask)),
     ):
         return importlib.import_module(name)
@@ -447,7 +448,7 @@ def test_a_file_only_a_download_publishes_is_read_by_asking_the_parent(
 
     with contextlib.ExitStack() as scratch:
         changes = view_finder.overlay_records(lock.ForeseenStores(published, view), scratch)
-        with view_finder.asked(changes.objects) as ask:
+        with object_answers.asked(changes.objects) as ask:
             read = _helper_overlay(changes.records, ask=ask).read_bytes(str(placed))
         with pytest.raises(OSError, match="could not read"):
             _helper_overlay(changes.records).read_bytes(str(placed))
@@ -467,7 +468,7 @@ def test_a_restore_whose_object_the_cache_holds_makes_no_pipe_to_ask_on(
 
     with contextlib.ExitStack() as scratch:
         changes = view_finder.overlay_records(lock.ForeseenStores(published, view), scratch)
-        with view_finder.asked(changes.objects) as ask:
+        with object_answers.asked(changes.objects) as ask:
             assert ask is None
 
     assert changes.objects is None
@@ -481,7 +482,7 @@ def _helper_unreadable_object(
     published = cache.Published(cache_dir, read_object=lambda _key: None)
     published.add_row([key], {})
     ask = scratch.enter_context(
-        view_finder.asked(view_finder.ObjectBytes(published, frozenset({key})))
+        object_answers.asked(object_answers.ObjectBytes(published, frozenset({key})))
     )
     assert ask is not None
     return ask
@@ -1683,8 +1684,9 @@ def test_a_probe_refuses_at_a_note_after_startup_through_the_loader_startup_used
     assert "vr_start" not in message, message
 
 
-# Appended to a `sitecustomize`: a thread that imports `{module}`, at once while startup waits for
-# it, or once `{after}` is imported, whose import waits for it (`_STARTUP_THREAD_WAITER`).
+# Appended to a `sitecustomize`: a thread that imports `MODULE`, at once while startup waits for
+# it, or once `{after}` is imported, whose import waits for it (`_STARTUP_THREAD_WAITER`); `{start}`
+# starts it (`_STARTUP_THREAD_STARTS`).
 _STARTUP_THREAD_IMPORT = """
 import threading
 import time
@@ -1696,59 +1698,129 @@ def _vr_thread_import():
     try:
         while {after!r} and {after!r} not in sys.modules:
             time.sleep(0.01)
-        import {module}
+        import MODULE
     finally:
         VR_DONE.set()
 
 
-threading.Thread(target=_vr_thread_import, daemon=True).start()
+{start}
 if not {after!r}:
     VR_DONE.wait(60)
 """
 
+# How `_STARTUP_THREAD_IMPORT`'s thread starts: through `threading`, through `_thread` alone, or
+# from a thread of `threading`'s that startup started.
+_STARTUP_THREAD_STARTS = {
+    "threading": "threading.Thread(target=_vr_thread_import, daemon=True).start()",
+    "raw": "import _thread\n\n_thread.start_new_thread(_vr_thread_import, ())",
+    "nested": "threading.Thread(\n    target=lambda: threading.Thread(target=_vr_thread_import, "
+    + "daemon=True).start(),\n    daemon=True,\n).start()",
+}
+
 # A module whose import waits for the import of `_STARTUP_THREAD_IMPORT`'s thread.
 _STARTUP_THREAD_WAITER = "import sitecustomize\n\nsitecustomize.VR_DONE.wait(60)\n"
 
-
-@pytest.mark.parametrize(
-    "after",
-    [
-        pytest.param("", id="while-startup-waits-for-it"),
-        pytest.param("vr_wrap", id="while-a-workers-module-waits-for-it"),
-    ],
+# Appended to a `sitecustomize`: an executor whose one thread starts while startup runs.
+_STARTUP_EXECUTOR = (
+    "import concurrent.futures\n\n"
+    + "VR_POOL = concurrent.futures.ThreadPoolExecutor(1)\nVR_POOL.submit(int).result()\n"
 )
-def test_a_probe_drops_the_note_of_a_thread_startup_started_whenever_it_is_made(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, after: str
+
+# The code of a note made on a thread other than the main one, each case's: what the
+# `sitecustomize` adds, the module `WAITER` whose import leads to the import of `MODULE` that
+# makes the note, and whether the note counts. A thread startup started, through `threading`,
+# through `_thread` alone or from such a thread, imports `MODULE` itself, startup's code; a
+# thread `WAITER` starts, or a task of `WAITER`'s on startup's executor, runs `WAITER`'s code.
+_THREAD_NOTES: dict[str, tuple[str, str, bool]] = {
+    "a-startup-thread-while-startup-waits-for-it": (
+        _STARTUP_THREAD_IMPORT.format(after="", start=_STARTUP_THREAD_STARTS["threading"]),
+        _STARTUP_THREAD_WAITER,
+        False,
+    ),
+    "a-startup-thread-while-the-module-waits-for-it": (
+        _STARTUP_THREAD_IMPORT.format(after="WAITER", start=_STARTUP_THREAD_STARTS["threading"]),
+        _STARTUP_THREAD_WAITER,
+        False,
+    ),
+    "a-thread-startup-starts-through-thread-alone": (
+        _STARTUP_THREAD_IMPORT.format(after="WAITER", start=_STARTUP_THREAD_STARTS["raw"]),
+        _STARTUP_THREAD_WAITER,
+        False,
+    ),
+    "a-thread-a-startup-thread-starts": (
+        _STARTUP_THREAD_IMPORT.format(after="WAITER", start=_STARTUP_THREAD_STARTS["nested"]),
+        _STARTUP_THREAD_WAITER,
+        False,
+    ),
+    "a-thread-the-module-starts": (
+        "",
+        "import threading\n\n\ndef _vr_import():\n    import MODULE\n\n\n"
+        + "_vr = threading.Thread(target=_vr_import)\n_vr.start()\n_vr.join()\n",
+        True,
+    ),
+    "a-task-the-module-gives-startups-executor": (
+        _STARTUP_EXECUTOR,
+        "import sitecustomize\n\n\ndef _vr_import():\n    import MODULE\n\n\n"
+        + "sitecustomize.VR_POOL.submit(_vr_import).result()\n",
+        True,
+    ),
+}
+
+
+def _helper_thread_note(case: str, module: str, waiter: str) -> tuple[str, str, bool]:
+    """`_THREAD_NOTES[case]` for the noted module `module` and the module `waiter`."""
+    startup, waiting, counts = _THREAD_NOTES[case]
+    return (
+        startup.replace("MODULE", module).replace("WAITER", waiter),
+        waiting.replace("MODULE", module),
+        counts,
+    )
+
+
+@pytest.mark.parametrize("case", list(_THREAD_NOTES))
+def test_a_probe_judges_a_threads_note_by_the_code_that_thread_runs(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    """Every child's `sitecustomize` starts a thread that imports `vr_threaded` from `library`
-    through a loader whose class takes `get_data` from elsewhere: while startup waits for it, or
-    once a worker's loader module `vr_wrap` is imported, which waits for it. The note is the
-    code of startup's either way, whose imports the start a child models takes as they are: the
-    run's check and a prediction's allow the pool's start, the project's colorsys.py, which no
-    child imports, refused by neither."""
+    """A worker's loader module `vr_wrap` leads to an import of `vr_threaded` from `library`,
+    through a loader whose class takes `get_data` from elsewhere, on a thread of its own: a
+    thread every child's `sitecustomize` started (through `threading`, through `_thread` alone,
+    or from a thread it started), while startup or `vr_wrap` waits for it, or a thread `vr_wrap`
+    starts, or a task of `vr_wrap`'s that it gives the executor the `sitecustomize` made. Where
+    that thread runs startup's code alone, the note is startup's, whose imports the start a
+    child models takes as they are: the run's check and a prediction's allow the pool's start,
+    the project's colorsys.py, which no child imports, refused by neither. Where it runs
+    `vr_wrap`'s code, the note refuses every suspect, naming `vr_threaded`, in both alike."""
     root = _helper_probe_project(tmp_path, monkeypatch, "colorsys")
     library = tmp_path.resolve() / "library"
     (library / "vr_threaded.py").write_text("VALUE = 1\n")
     _helper_loader_startup(monkeypatch, tmp_path, "OwnData")
-    with (tmp_path / "startup" / "sitecustomize.py").open("a") as startup:
-        startup.write(
-            f"sys.path.append({str(library)!r})\n"
-            + _STARTUP_THREAD_IMPORT.format(module="vr_threaded", after=after)
-        )
+    startup, waiting, counts = _helper_thread_note(case, "vr_threaded", "vr_wrap")
+    with (tmp_path / "startup" / "sitecustomize.py").open("a") as written:
+        written.write(f"sys.path.append({str(library)!r})\n" + startup)
     plain = tmp_path.resolve() / "plain"
     plain.mkdir()
-    (plain / "vr_wrap.py").write_text(_STARTUP_THREAD_WAITER)
+    (plain / "vr_wrap.py").write_text(waiting)
     monkeypatch.syspath_prepend(str(plain))
     stores = lock.ForeseenStores(cache.Published(tmp_path / "cache"), workspace.Foreseen.empty())
 
-    predicted = admission.refuse_hidden_dependencies(
-        root, ("vr_wrap",), executor_core.POOL_CHILDREN, stores
-    )
-    ran = admission.refuse_hidden_dependencies(
-        root, ("vr_wrap",), executor_core.POOL_CHILDREN, None
-    )
+    checks = list[str | None]()
+    for foresee in (stores, None):
+        try:
+            admission.refuse_hidden_dependencies(
+                root, ("vr_wrap",), executor_core.POOL_CHILDREN, foresee
+            )
+        except exceptions.HiddenDependencyError as refused:
+            checks.append(str(refused))
+        else:
+            checks.append(None)
 
-    assert (predicted, ran) == (None, None)
+    predicted, ran = checks
+    assert predicted == ran
+    if counts:
+        assert ran is not None
+        assert ": exit 1: " + _helper_named("vr_threaded", "OwnData", "get_data") in ran, ran
+    else:
+        assert ran is None
 
 
 @pytest.mark.parametrize(
