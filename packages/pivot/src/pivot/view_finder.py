@@ -648,6 +648,24 @@ class OverlayRecords(NamedTuple):
 CHILD_TIMEOUT_S = 120
 
 
+# The first lines of the program of each child `overlay_child` starts: `run_file` loads a file of
+# Pivot's by reading and running it, which imports nothing, so the child loads the shared lookup
+# before any import of its own, which a file of the working directory could replace
+# (`restored_load.start_path_off`).
+RUN_FILE = """\
+import sys
+
+
+def run_file(name, file):
+    module = type(sys)(name)
+    with open(file, encoding="utf-8") as source:
+        exec(compile(source.read(), file, "exec"), vars(module))
+    return module
+
+
+"""
+
+
 # The hash seed Pivot's workers start with where the user set none.
 WORKER_HASH_SEED = "0"
 
@@ -715,9 +733,11 @@ def child_report(
     text: bytes, proc: subprocess.CompletedProcess[bytes]
 ) -> tuple[dict[object, object] | None, str | None]:
     """The report `text` a child Pivot starts wrote (`overlay_child`), the `repr` of a dict, run
-    as `proc`; else None and why it is none: the platform limit the child met, named whether or
-    not it exited cleanly (the code it runs can catch the import the limit failed), its exit
-    status with the last line of its stderr, or a report that is no dict."""
+    as `proc`; else None and why it is none: the platform limit the child met, or its own read
+    that did not end before its report was due (`restored_records.RecordsBackend.bound_asks`),
+    each named whether or not it exited cleanly (the code it runs can catch the import that
+    failed, and compute its report without the file), its exit status with the last line of its
+    stderr, or a report that is no dict."""
     try:
         parsed = cast("object", ast.literal_eval(text.decode()))
     except (ValueError, SyntaxError, UnicodeDecodeError) as exc:
@@ -726,8 +746,11 @@ def child_report(
     limit = restored_load.named_limit(cast("Mapping[str, object] | None", values), proc.stderr)
     if limit is not None:
         return None, limit
+    lines = proc.stderr.decode(errors="replace").strip().splitlines()
+    slow = next((line for line in lines if line.startswith(restored_records.SLOW_READ)), None)
+    if slow is not None:
+        return None, slow
     if proc.returncode != 0:
-        lines = proc.stderr.decode(errors="replace").strip().splitlines()
         return None, f"exit {proc.returncode}: {lines[-1] if lines else 'no output'}"
     if values is None:
         return None, f"unreadable report: {parsed}"
@@ -825,7 +848,7 @@ def _payload(
     suffixes = tuple(importlib.machinery.EXTENSION_SUFFIXES)
     extension = next((name for name in names if name.endswith(suffixes)), None)
     if extension is not None and not (alias and _left_to_disk(foresee.view, path)):
-        data = object_answers.object_bytes(published, digest)
+        data = object_answers.bytes_the_run_reads(published, digest)
         if data is not None:
             return restored_records.extension_payload(digest, extensions.place(extension, data))
     location = _object_file(published, digest)

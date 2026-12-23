@@ -141,6 +141,7 @@ NAMES = frozenset(
         "listxattr",
         "lstat",
         "open",
+        "open_code",
         "open_regular",
         "owner",
         "path_stats",
@@ -330,8 +331,8 @@ THIRD_PARTY_FINDER = (
     + "``sys.meta_path`` other than Python's own (``find_spec``), or a search path entry's hook "
     + "or finder other than Python's filesystem finder and zipimport's (the hook called on the "
     + "entry, its finder's ``find_spec``, or ``find_loader`` of a finder with no ``find_spec``), "
-    + "and zipimport's own where the program replaced a reader its path hook calls as it makes a "
-    + "finder (``restored_archive.finder_reader_replaced``: the accepted file-read case), "
+    + "and zipimport's own where the program replaced zipimport code on the data path "
+    + "(``restored_archive.data_path_replaced``: the accepted file-read case), "
     + "which the shared import overlay (``restored_load.Overlay.finder_spec``, ``entry_spec``, "
     + "``_hooked_spec``, ``extend_path``, over a prediction's view or the records an interpreter "
     + "Pivot starts is given) asks only after it notes the ask (``Overlay._as_it_is``), for a "
@@ -373,17 +374,30 @@ PROBE_DISK = (
     + "writes make, as those writes and the run's downloads leave each path "
     + "(``view_finder.overlay_records``): a probe of the pool's start check, or the interpreter "
     + "that confirms where a worker imports a module (``loaded_source._confirm``). Each import "
-    + "lookup there, and the startup of ``site`` it runs itself (``restored_load.run_site``), "
-    + "whose lookups of ``sys.meta_path`` go through the import system's own "
-    + "(``Overlay.run_startup``), reads a changed path as they leave it, and the disk where no "
-    + "record covers the path, which is the view's answer there; a finder whose lookup Pivot "
-    + "does not model, and a file that code a child runs reads itself, outside the import "
-    + "system, read the disk as it stands before the run: a listed difference "
+    + "lookup there reads a changed path as they leave it, and the disk where no record covers "
+    + "the path, which is the view's answer there; so does the startup of ``site`` the child "
+    + "runs itself (``restored_load.run_site``), each lookup of ``sys.meta_path`` startup makes "
+    + "included: ``Overlay.patch_lookups`` patches each setuptools editable finder startup "
+    + "installed, so that the overlay answers it, then hands the lookup to the import system's "
+    + "own (``Overlay.patch_lookups.<locals>.finding``), which asks the overlay's path finder, "
+    + "Python's built-in and frozen importers and each other finder in turn. A finder whose "
+    + "lookup Pivot does not model, and a file that code a child runs reads itself, outside the "
+    + "import system, read the disk as it stands before the run: a listed difference "
     + "(``docs/concepts/caching.md``)."
 )
 INTERPRETER = (
     "It asks the interpreter for a built-in or frozen module by name (``BuiltinImporter``, "
     + "``FrozenImporter``), which no file holds: it reads no path."
+)
+INTERPRETER_INSTALL = (
+    "It makes the interpreter's own ``select`` and ``time`` apart from ``sys.modules`` in a child "
+    + "Pivot starts (``restored_records._readable_by``, which ``RecordsBackend.bound_asks`` calls "
+    + "before the child's program imports anything it measures), while the search path holds "
+    + "only the interpreter's library entries: the child took its own entry off first "
+    + "(``restored_load.start_path_off``) and starts with ``-S`` and without ``PYTHONPATH``, "
+    + "whose entries ``restored_load.run_site`` adds later. A built-in module comes from the "
+    + "interpreter and an extension module from its install, where no write of the run lands: "
+    + "it reads only the interpreter's install."
 )
 PATCH_KEPT = (
     "It keeps a finder's method it replaces while the shared import overlay is installed "
@@ -398,9 +412,19 @@ RESTORED_TABLE = (
     + "from the archive's bytes as the overlay's backend reads them): the lookup reads that "
     + "table, and the member it selects from those bytes, which it compiles for the module's "
     + "file name, as the run's zipimport does with the archive the writes leave. Where the "
-    + "program replaced zipimport's ``_get_files`` or its member reader, those run as the program "
-    + "wrote them and read the disk as it stands before the run: a listed difference "
-    + "(``docs/concepts/caching.md``)."
+    + "program replaced zipimport code on the data path (``restored_archive.data_path_replaced``: "
+    + "its ``_io``, a module-level reader, or a ``zipimporter`` method that reads or hands out "
+    + "the table or bytes), the importer reads the archive as the disk stood before the run, "
+    + "a replaced ``_get_files`` as the program wrote it and otherwise the disk's table, which "
+    + "Pivot reads itself through zipimport's own ``_get_files`` "
+    + "(``restored_archive._disk_files``), so that no read pairs the restored table with the "
+    + "bytes of the file that stood; zipimport's own ``_get_data``, where it opens the archive "
+    + "on the disk itself (called by program code in Pivot's own process, which serves no "
+    + "member reader, or over a program's own ``_io``), unpacks that table's entry "
+    + "(``restored_archive._Entry``) alike, and where that table lacks the member fails as "
+    + "zipimport's own read does: with the open's error where no archive stands "
+    + "(``_Entry.__iter__`` opens it through zipimport's ``_io``), else with the lookup's "
+    + "``KeyError``: a listed difference (``docs/concepts/caching.md``)."
 )
 MANIFEST_ROW = (
     "It resolves each loaded project module's file for the row the manifest cache keeps of a "
@@ -545,6 +569,7 @@ REASONS: tuple[str, ...] = (
     VIEW_CALLABLE,
     PROBE_DISK,
     INTERPRETER,
+    INTERPRETER_INSTALL,
     PATCH_KEPT,
     RESTORED_TABLE,
     MANIFEST_ROW,
@@ -1569,9 +1594,11 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         "Overlay.extend_path": {"finder.find_loader(final)": THIRD_PARTY_FINDER},
         "Overlay.finder_spec": {"finder.find_spec(name, search)": THIRD_PARTY_FINDER},
         "Overlay.patch_finders": {"held": PATCH_KEPT, "held #2": PATCH_KEPT},
-        "Overlay.run_startup.<locals>.finding": {"find_spec(name, path, target)": PROBE_DISK},
+        "Overlay.patch_lookups.<locals>.finding": {"find_spec(name, path, target)": PROBE_DISK},
     },
     "restored_archive.py": {
+        "_Entry.__iter__": {"frame.f_globals['_io'].open_code(archive)": RESTORED_TABLE},
+        "_disk_files": {"_OWN['zipimporter._get_files'](_Archive(archive))": RESTORED_TABLE},
         "spec_from_table": {"loader.find_spec(name)": RESTORED_TABLE},
     },
     "restored_records.py": {
@@ -1587,6 +1614,10 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         "RecordsBackend.path_stats": {"_os.stat(path)": VIEW},
         "RecordsBackend.read_bytes": {"open(held, 'rb')": VIEW, "open(path, 'rb')": VIEW},
         "RecordsBackend.searchable": {"_os.access(path, 1, effective_ids=True)": VIEW},
+        "_apart": {
+            "external.FileFinder(entry, loaders).find_spec(name)": INTERPRETER_INSTALL,
+            "_imp.create_dynamic(spec)": INTERPRETER_INSTALL,
+        },
     },
 }
 """Each read outside the view, by module, the qualified name of the function that makes it, and
@@ -1608,6 +1639,7 @@ NOT_CONTENT = frozenset(
         KERNEL,
         MEMORY_FILE,
         INTERPRETER,
+        INTERPRETER_INSTALL,
         PATCH_KEPT,
         RESTORED_TABLE,
         FLOCK_SUPPORT,
@@ -1630,19 +1662,20 @@ NOT_CONTENT = frozenset(
 cache content that the run's earlier writes change on a prediction's way: a read on no such way
 (``NOT_PREDICTED``, ``RECORD_END``; ``MANIFEST_ROW``, a row kept only of the disk's own
 fingerprint), of a path no write of the run reaches (the control paths, the cache's trees, a
-library's or a loaded module's files, the kernel's tables, an anonymous memory file, a module no
-file holds), of no path's content (whether a filesystem refuses ``flock()`` or another process
-holds a lock, whether another path names a hashed file, a file's change time for a warning, a
-path's resolution outside the project, the name a code object holds, the one access read, held
-where it is called, a replaced method kept to set back), a read through the view's callables
-(``VIEW_CALLABLE``) or a default that reads only where a caller leaves it out, which that caller
-answers for (``DISK_DEFAULT``), a lookup over the bytes the shared import overlay's backend
-gives (``RESTORED_TABLE``), and an interpreter's or a third-party finder's lookup, which the
-run's earlier writes reach only as a listed difference (``docs/concepts/caching.md``). A reason
-lets no call read by itself: each exception names its call. Every other reason (a read of
-workspace or cache content, or a use of the disk whose callers answer for it) rests no
-exception, nor does a reason the guard gains until this names it; only the one native call
-``DELEGATED_CONTENT`` names is excepted under one."""
+library's or a loaded module's files, the interpreter's install, the kernel's tables, an
+anonymous memory file, a module no file holds), of no path's content (whether a filesystem
+refuses ``flock()`` or another process holds a lock, whether another path names a hashed file,
+a file's change time for a warning, a path's resolution outside the project, the name a code
+object holds, the one access read, held where it is called, a replaced method kept to set back),
+a read through the view's callables (``VIEW_CALLABLE``) or a default that reads only where a
+caller leaves it out, which that caller answers for (``DISK_DEFAULT``), a lookup over the bytes
+the shared import overlay's backend gives, or over the disk's table of an archive where the
+program replaced zipimport code on the data path (``RESTORED_TABLE``), and an interpreter's or a
+third-party finder's lookup, which the run's earlier writes reach only as a listed difference
+(``docs/concepts/caching.md``). A reason lets no call read by itself: each exception names its
+call. Every other reason (a read of workspace or cache content, or a use of the disk whose
+callers answer for it) rests no exception, nor does a reason the guard gains until this names
+it; only the one native call ``DELEGATED_CONTENT`` names is excepted under one."""
 
 DELEGATED_CONTENT = {
     ("restored_load.py", "Overlay.entry_spec", "finder.find_spec(name, target)"): NATIVE_ARCHIVE,
@@ -1754,7 +1787,11 @@ EXCEPTIONS: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "read_warnings.py": {"mtime_ns": ("os.stat(path)",)},
     "remote/run_cache.py": {"_unreadable_lock": ("open(path)",)},
-    "restored_archive.py": {"spec_from_table": ("loader.find_spec(name)",)},
+    "restored_archive.py": {
+        "_Entry.__iter__": ("frame.f_globals['_io'].open_code(archive)",),
+        "_disk_files": ("_OWN['zipimporter._get_files'](_Archive(archive))",),
+        "spec_from_table": ("loader.find_spec(name)",),
+    },
     "restored_load.py": {
         "Overlay._hooked_spec": ("hook(entry)", "finder.find_spec(name, target)"),
         "Overlay.entry_spec": (
@@ -1765,7 +1802,13 @@ EXCEPTIONS: dict[str, dict[str, tuple[str, ...]]] = {
         "Overlay.extend_path": ("finder.find_loader(final)",),
         "Overlay.finder_spec": ("finder.find_spec(name, search)",),
         "Overlay.patch_finders": ("held", "held #2"),
-        "Overlay.run_startup.<locals>.finding": ("find_spec(name, path, target)",),
+        "Overlay.patch_lookups.<locals>.finding": ("find_spec(name, path, target)",),
+    },
+    "restored_records.py": {
+        "_apart": (
+            "external.FileFinder(entry, loaders).find_spec(name)",
+            "_imp.create_dynamic(spec)",
+        ),
     },
     "source_provenance.py": {
         "code_witness": ("os.path.realpath(filename)",),
@@ -4071,9 +4114,7 @@ def _helper_making_opens(
                 continue
             tree = trees[module]
             node = _helper_function(tree, function)
-            held = decide_path_scan.os_names(tree.body) | decide_path_scan.os_names(
-                decide_path_resolution.own_nodes(node)
-            )
+            held = decide_path_scan.os_names(tree.body) | decide_path_scan.os_names(node.body)
             bound = _helper_bound_flags(tree, node)
             for call in ast.walk(node):
                 if not (
@@ -4370,6 +4411,12 @@ def test_a_raw_call_outside_a_views_code_fails_the_guard_but_a_named_exception(
         pytest.param("os.walk(path)", ["os.walk"], id="walk"),
         pytest.param("os.lstat(path)", ["os.lstat"], id="lstat"),
         pytest.param("open(path)", ["open"], id="open"),
+        pytest.param("io.open_code(path)", ["io.open_code"], id="open_code"),
+        pytest.param(
+            "frame.f_globals['_io'].open_code(path).close()",
+            ["frame.f_globals['_io'].open_code"],
+            id="open_code-of-a-modules-io-taken-from-its-frame",
+        ),
         pytest.param("path.read_bytes()", ["path.read_bytes"], id="read_bytes"),
         pytest.param("path.read_text()", ["path.read_text"], id="read_text"),
         pytest.param("os.statvfs(path)", ["os.statvfs"], id="statvfs"),
@@ -6058,19 +6105,30 @@ def test_a_call_of_a_reader_counts_through_each_import_and_instance(
     ] == (outside), "the guard holds each call of a reader it can tell"
 
 
-def test_a_function_that_calls_a_reader_without_the_view_is_one() -> None:
+@pytest.mark.parametrize(
+    "bound",
+    [
+        pytest.param("outside = located\n", id="a-name-its-module-binds-at-its-top"),
+        pytest.param(
+            "if CHOICE:\n    outside = located\nelse:\n    outside = plain\n",
+            id="a-name-bound-to-one-of-two-functions-in-two-branches",
+        ),
+    ],
+)
+def test_a_function_that_calls_a_reader_without_the_view_is_one(bound: str) -> None:
     """In a module outside the guarded ones, a function that reads outside the view, or calls a
     reader without giving it a view, through any number of calls, is a reader, and so is a name
-    bound to one; in a guarded module only a function listed with a reason that holds where it is
-    called is one, so its callers answer for that reason, and one listed with any other reason
-    is not."""
+    its module binds at its top that may be bound to one (one branch binding it to a reader and
+    the other to another function included); in a guarded module only a function listed with a
+    reason that holds where it is called is one, so its callers answer for that reason, and one
+    listed with any other reason is not."""
     sources = {
         "project.py": ast.parse(
             "def real_location_outside(path, root):\n    return os.path.realpath(path)\n\n\n"
             + "def located(path, root):\n    return real_location_outside(path, root)\n\n\n"
             + "def plain(path):\n    return path\n\n\n"
             + "def given(view: View, path):\n    return real_location_outside(view, path)\n\n\n"
-            + "outside = located\n"
+            + bound
         ),
         "m.py": ast.parse(
             "def after_a_view_read(path):\n    return os.lstat(path)\n\n\n"
@@ -6364,10 +6422,26 @@ def test_a_write_added_to_a_decide_path_function_fails_the_guard(
     )
 
 
-def test_a_function_that_calls_a_write_helper_is_one_at_any_depth() -> None:
+@pytest.mark.parametrize(
+    "bound",
+    [
+        pytest.param("remove = top\n", id="a-name-its-module-binds-at-its-top"),
+        pytest.param("if True:\n    remove = top\n", id="a-name-bound-in-an-if-at-its-top"),
+        pytest.param(
+            "try:\n    pass\nexcept ImportError:\n    remove = top\n",
+            id="a-name-bound-in-a-handler-at-its-top",
+        ),
+        pytest.param(
+            "if CHOICE:\n    remove = top\nelse:\n    remove = reads\n",
+            id="a-name-bound-to-one-of-two-functions-in-two-branches",
+        ),
+    ],
+)
+def test_a_function_that_calls_a_write_helper_is_one_at_any_depth(bound: str) -> None:
     """A function whose only write is a call of a function that writes, through any number of
-    calls, is a write helper, and so is a name bound to one; a function that makes that call only
-    in the run's branch of a write switch, or makes none, is not."""
+    calls, is a write helper, and so is a name its module binds to one at its top, in a block
+    there too (``decide_path_resolution.aliases``); a function that makes that call only in the
+    run's branch of a write switch, or makes none, is not."""
     tree = ast.parse(
         "def write(path):\n    os.unlink(path)\n\n\n"
         + "def middle(path):\n    write(path)\n\n\n"
@@ -6375,7 +6449,7 @@ def test_a_function_that_calls_a_write_helper_is_one_at_any_depth() -> None:
         + "def foreseen(path, foresee: Foreseen | None):\n"
         + "    if foresee is None:\n        top(path)\n\n\n"
         + "def reads(path):\n    return len(path)\n\n\n"
-        + "remove = top\n"
+        + bound
     )
     context = _helper_write_context(tree)._replace(helpers=None)
 
@@ -6539,6 +6613,14 @@ def test_write_helpers_resolve_imports_inside_the_calling_function(
             id="flags-its-caller-gives-through-a-name-bound-in-a-block-at-the-top",
         ),
         pytest.param(
+            "def _open(path, flags):\n    return os.open(path, flags)\n\n\n"
+            + "def _named(path, flags):\n    return path\n\n\n"
+            + "if CHOICE:\n    open_flagged = _open\nelse:\n    open_flagged = _named\n\n\n"
+            + "def writes(path):\n    return open_flagged(path, os.O_WRONLY)\n",
+            {"writes": ["open_flagged"]},
+            id="flags-its-caller-gives-through-a-name-bound-to-one-of-two-functions",
+        ),
+        pytest.param(
             "def _open(path, flags):\n    def more():\n        nonlocal flags\n"
             + "        flags |= os.O_CREAT\n\n    more()\n    return os.open(path, flags)\n\n\n"
             + "def reads(path):\n    return _open(path, os.O_RDONLY)\n",
@@ -6629,6 +6711,16 @@ def test_an_os_open_writes_by_the_flags_its_module_binds(
         pytest.param(
             "import os as o\nimport json as o\n", [], id="the-last-import-of-a-name-at-the-top"
         ),
+        pytest.param(
+            "if CHOICE:\n    import os as o\nelse:\n    import json as o\n",
+            ["o.fork"],
+            id="a-name-bound-to-one-of-two-modules-in-two-branches-at-the-top",
+        ),
+        pytest.param(
+            "try:\n    import os as o\nexcept ImportError:\n    import json as o\n",
+            ["o.fork"],
+            id="a-name-bound-to-another-module-in-a-handler-at-the-top",
+        ),
         pytest.param("o = len\n", [], id="control-another-object-bound-at-the-top"),
     ],
 )
@@ -6637,7 +6729,9 @@ def test_a_name_a_module_binds_at_its_top_to_a_module_starts_its_process(
 ) -> None:
     """A name a module binds at its top to a module of ``decide_path_scan.MODULE_READS``, by an
     assignment or by ``:=`` in any expression there, starts that module's process where a
-    function calls through it."""
+    function calls through it: a later binding in the same run of statements replaces an earlier
+    one, and a binding in either branch of an ``if`` or a ``try`` counts, so a name one branch
+    binds to ``os`` and the other to ``json`` may start a process."""
     tree = ast.parse(f"import os\n\n{top}\n\ndef f():\n    return o.fork()\n")
     context = _helper_context(sources={"m.py": tree}, imports=decide_path_resolution.imported(tree))
     found = decide_path_scan.module_reads(context, tree)
@@ -6671,23 +6765,86 @@ def test_a_name_a_module_binds_at_its_top_to_a_module_starts_its_process(
             {"<module>": ["os.lstat"]},
             id="a-read-bound-in-place-in-an-annotation",
         ),
+        pytest.param(
+            "def f(path: Annotated[str, AfterValidator(os.path.isfile)]) -> None:\n    pass\n",
+            {"f": ["os.path.isfile"]},
+            id="a-read-given-to-a-call-in-a-parameters-annotation",
+        ),
+        pytest.param(
+            "def f() -> Annotated[str, AfterValidator(os.path.isfile)]:\n    pass\n",
+            {"f": ["os.path.isfile"]},
+            id="a-read-given-to-a-call-in-a-return-annotation",
+        ),
+        pytest.param(
+            "def f():\n    path: Annotated[str, AfterValidator(os.path.isfile)] = ''\n"
+            + "    return path\n",
+            {},
+            id="a-read-given-to-a-call-in-a-local-variables-annotation",
+        ),
     ],
 )
-def test_a_starter_class_named_in_an_annotation_is_no_read(
+def test_an_annotation_holds_a_read_only_where_python_evaluates_it(
     body: str, reported: dict[str, list[str]]
 ) -> None:
-    """A starter class its module lists by name (``multiprocessing.Process``) held as a value is
-    a read, but named in an annotation that only names a type it is none
-    (``engine.worker_pool.WorkerPool``'s ``_output_queue: mp.Queue[OutputMessage] | None``); a
-    call or a ``:=`` in an annotation runs where Python evaluates it, and what it holds is held
-    as anywhere (a validator given ``os.path.isfile`` in a class's ``Annotated``)."""
+    """Python evaluates the annotations at a module's or a class's top and those of a function's
+    parameters and return (as the ``def`` runs, or as code that reads ``__annotations__`` does),
+    and never a local variable's, which it stores nowhere. A starter class its module lists by
+    name (``multiprocessing.Process``) held as a value is a read, but named in an evaluated
+    annotation that only names a type it is none (``engine.worker_pool.WorkerPool``'s
+    ``_output_queue: mp.Queue[OutputMessage] | None``); a call or a ``:=`` in one runs, and what
+    it holds is held as anywhere (a validator given ``os.path.isfile`` in an ``Annotated``)."""
     tree = ast.parse(f"import multiprocessing as mp\nimport os\n\n\n{body}")
     context = _helper_context(sources={"m.py": tree}, imports=decide_path_resolution.imported(tree))
     found = decide_path_scan.module_reads(context, tree)
 
     assert {
         function: [call.call for call in calls] for function, calls in found.raw.items()
-    } == reported, "the guard holds a starter class held as a value, and none named in a type"
+    } == reported, "the guard reads an annotation only where Python evaluates it, past type names"
+
+
+@pytest.mark.parametrize(
+    ("top", "call", "reported"),
+    [
+        pytest.param(
+            "_OWN = {'zipimporter._get_files': zipimport.zipimporter._get_files}\n",
+            "_OWN['zipimporter._get_files'](archive)",
+            ["_OWN['zipimporter._get_files']"],
+            id="a-read-taken-from-a-dict-its-module-builds",
+        ),
+        pytest.param(
+            "_OWN: dict[str, object] = {name: name for name in NAMES}\n",
+            "_OWN.get('zipimporter._get_files')(archive)",
+            ["_OWN.get('zipimporter._get_files')"],
+            id="a-read-taken-by-get-from-a-comprehension-its-module-builds",
+        ),
+        pytest.param(
+            "if True:\n    _OWN = {}\n",
+            "_OWN['zipimporter._get_files'](archive)",
+            ["_OWN['zipimporter._get_files']"],
+            id="a-read-taken-from-a-dict-its-module-builds-in-a-block",
+        ),
+        pytest.param(
+            "_OWN = {}\n",
+            "_OWN['zipimporter.get_filename'](archive)",
+            [],
+            id="control-an-item-of-a-dict-its-module-builds-that-names-no-read",
+        ),
+    ],
+)
+def test_a_read_taken_from_a_mapping_its_module_builds_is_a_read(
+    top: str, call: str, reported: list[str]
+) -> None:
+    """A function its module keeps in a mapping it builds at its top (``restored_archive._OWN``)
+    and takes out by a key as text is what the key's last dotted part names: a read where that
+    names one (``_OWN['zipimporter._get_files'](archive)``, zipimport's own reader of an
+    archive's file table, as ``zipimporter._get_files(archive)`` is)."""
+    tree = ast.parse(f"import zipimport\n\n{top}\n\ndef f(archive):\n    return {call}\n")
+    context = _helper_context(sources={"m.py": tree}, imports=decide_path_resolution.imported(tree))
+    found = decide_path_scan.module_reads(context, tree)
+
+    assert [read.call for read in found.raw.get("f", [])] == reported, (
+        "the guard reads a function its module keeps in a mapping by the key it is taken by"
+    )
 
 
 @pytest.mark.parametrize(

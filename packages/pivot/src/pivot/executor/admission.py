@@ -121,8 +121,12 @@ def refuse_hidden_dependencies(
     defers is run before the probe's imports end, its load judged then. A note ends the probe
     and refuses every suspect, with the module and loader named, even if user code catches the
     first refusal, except a note startup's code makes, while site's startup runs or later on a
-    thread that runs only startup's code (`restored_load.Overlay.of_startup`), which the probe
-    drops, as the interpreter that confirms a worker's imports does."""
+    thread other than the one that ran startup whose stack shows code only of modules whose code
+    is startup's (`restored_load.Overlay.of_startup`), which the probe drops, as the interpreter
+    that confirms a worker's imports does; a note made on the thread that runs the probe's
+    program always counts. A probe child whose own read of a restored file outlasts the time its
+    report is due gives no answer (`view_finder.child_report`), and the check refuses every
+    suspect, naming that read."""
     view = lock.view_of(foresee)
     if getattr(multiprocessing.process.current_process(), "_inheriting", False):
         raise RuntimeError(
@@ -415,16 +419,11 @@ def _search_locations(
 # (`restored_load.run_site`). Importing report helpers (even json) before the snapshot would
 # exempt real child imports, or after it count support imports. Counted NUL-separated sections
 # need no evaluation of the parent's input.
-_CHILD_PROBE_PROGRAM = """\
-import sys
+_CHILD_PROBE_PROGRAM = (
+    view_finder.RUN_FILE
+    + """\
 # Kept apart first: the coordinator's main, which the manager's probe runs, may change sys.argv.
 report_fd = int(sys.argv[1])
-
-def run_file(name, file):
-    module = type(sys)(name)
-    with open(file, encoding="utf-8") as source:
-        exec(compile(source.read(), file, "exec"), vars(module))
-    return module
 
 # Loaded first, by a read that imports nothing: it takes the program's own search path entry off
 # the path until site's startup runs, whose imports a file there (a restored `site.py`, where
@@ -531,37 +530,14 @@ def refuse_unmodelled(why):
 
 external = sys.modules["_frozen_importlib_external"]
 
-def unheld(name):
-    # Made apart from `sys.modules`, so the imports the probe measures do not find it held.
-    machinery = sys.modules["_imp"]
-    if name in sys.builtin_module_names:
-        module = machinery.create_builtin(sys.modules["_frozen_importlib"].ModuleSpec(name, None))
-        machinery.exec_builtin(module)
-        return module
-    loaders = (external.ExtensionFileLoader, external.EXTENSION_SUFFIXES)
-    for entry in sys.path:
-        spec = external.FileFinder(entry, loaders).find_spec(name)
-        if spec is not None:
-            module = machinery.create_dynamic(spec)
-            machinery.exec_dynamic(module)
-            return module
-    raise ImportError(name)
-
-select = unheld("select")
-clock = unheld("time")
-
-# This child's own asks for an object's bytes wait for Pivot's answer no later than its report
-# is due, as the confirming interpreter's do (`import_origin.deadline_fields`).
-def readable(fd):
-    poller = select.poll()
-    poller.register(fd, select.POLLIN)
-    return bool(poller.poll(max(0.0, float(report_due[0]) - clock.monotonic()) * 1000))
-
-# The run supplies no changes; predictions supply records of its earlier writes. A note
-# startup's code makes is no note here (`restored_load.Overlay.of_startup`), as in the
-# confirming interpreter, so the two children answer one startup alike.
+# The run supplies no changes; predictions supply records of its earlier writes. This child's own
+# asks for an object's bytes wait no later than its report is due, as the confirming
+# interpreter's do. A note made on the thread that runs this program always counts, and one that
+# startup's code makes is no note here (`restored_load.Overlay.of_startup`), as in the confirming
+# interpreter, so the two children answer one startup alike, but for the gap
+# `restored_load.Overlay.run_startup` names.
 backend = restored_records.RecordsBackend.read(fields, path_walk)
-backend.bound_asks(readable)
+backend.bound_asks(float(report_due[0]))
 overlay = restored_load.Overlay(
     backend, path_walk, archive=restored_archive, noted=refuse_unmodelled
 )
@@ -573,7 +549,9 @@ if runs_site:
     # The child this models starts without `-S`; code it runs, the coordinator's main among it,
     # may read its arguments.
     sys.orig_argv.remove("-S")
-    restored_load.run_site(overlay, path_finder, first, added)
+    restored_load.run_site(
+        overlay, path_finder, first, added, start_held=restored_load.start_imports()
+    )
 else:
     restored_load.start_path_back(first, added)
 start_path = list(sys.path)
@@ -1185,6 +1163,7 @@ for name, (module, spec, winner) in imported.items():
 with open(report_fd, "w", encoding="utf-8") as report:
     report.write(repr(reported))
 """
+)
 
 
 def _probe_children(
@@ -1244,7 +1223,7 @@ def _probe_child(
         tuple(folder for _, folder, _ in context.candidates),
         tuple(kind.value for _, _, kind in context.candidates),
         ("1",) if runs_site else (),
-        import_origin.deadline_fields(view_finder.CHILD_TIMEOUT_S)[:1],
+        (repr(import_origin.report_due(view_finder.CHILD_TIMEOUT_S)),),
         import_origin.pythonpath_fields(environment),
     )
     # The flags the child's launcher gives it, and `-S`: the program runs the site startup the

@@ -1,6 +1,7 @@
 """Pivot's answers to a child's asks for the bytes of an object its records name by digest alone
-(`object_answers`): each object read once on a thread of its own (`ObjectBytes`), each answer
-written apart, and the parent's end of the serve once the child ended (`_end_serve`)."""
+(`object_answers`): each object read once on a thread of its own (`ObjectBytes`), a read that
+raises or warns, each answer written apart, and the block that serves the child (`asked`) and
+its end once the child ended (`_end_serve`)."""
 
 import _thread
 import contextlib
@@ -14,7 +15,7 @@ from typing import NoReturn, cast, override
 import pytest
 import xxhash
 
-from pivot import object_answers, restored_records
+from pivot import object_answers, path_walk, read_warnings, restored_records
 from pivot.storage import cache
 from tests import test_restored_records as records
 
@@ -107,14 +108,21 @@ def test_a_read_that_cannot_start_is_logged_while_other_asks_are_answered(
 
 
 def test_asks_again_for_an_object_while_it_is_read_keep_one_waiting(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A child asks 50 times for an object whose read does not end while the test runs, each ask
     ending the one before, then for an object no record names: each ended ask is answered as
-    failed, and only the ask still due waited for the read, not one for each ask."""
+    failed, and once the read ends, only the ask still due when the last ask came is given its
+    bytes (on a thread of its own), not one for each ask."""
     data = b"VALUE = 1\n"
     key = xxhash.xxh64(data).hexdigest()
     released = threading.Event()
+    start = threading.Thread.start
+    started = list[threading.Thread]()
+
+    def counted(thread: threading.Thread) -> None:
+        started.append(thread)
+        start(thread)
 
     def read_object(_key: str) -> bytes:
         released.wait(30)
@@ -123,6 +131,7 @@ def test_asks_again_for_an_object_while_it_is_read_keep_one_waiting(
     published = cache.Published(tmp_path / "cache", read_object=read_object)
     published.add_row([key], {})
     objects = object_answers.ObjectBytes(published, frozenset({key}))
+    monkeypatch.setattr(threading.Thread, "start", counted)
 
     with object_answers.asked(objects) as ask:
         try:
@@ -130,14 +139,16 @@ def test_asks_again_for_an_object_while_it_is_read_keep_one_waiting(
             reader = restored_records._Reader(ask[1])
             os.write(ask[0], (key + "\n").encode() * 50)
             ended = [_helper_answer(reader) for _ in range(49)]
-            waiting = len(objects._waiting[key])
             os.write(ask[0], b"0" * 16 + b"\n")
             ended += [_helper_answer(reader) for _ in range(2)]
         finally:
             released.set()
+    for thread in started:
+        thread.join(10)
+    given = [thread.name for thread in started if thread.name == "pivot-object-answer"]
 
     assert ended == [b"-\n"] * 51
-    assert waiting == 1, waiting
+    assert given == ["pivot-object-answer"], len(given)
 
 
 @pytest.mark.parametrize("refused", [False, True], ids=["threads-start", "no-thread-starts"])
@@ -202,9 +213,11 @@ def test_the_end_of_a_serve_waits_for_no_room_a_left_process_took_after_poll_fou
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A process the child left fills the pipe of the asks between poll finding room for the end
-    line and its write (here: poll answers that a full pipe has room): the end writes nothing
-    then and polls again, so it ends once the serve closes the answers, where a write that waits
-    would wait for room that no reader of the asks makes."""
+    line and its write (here: poll answers that a full pipe has room). The end writes nothing
+    then and polls again; once the serve (here a stand-in, which ends its answers at the end line)
+    reads the asks off, the end writes its line and ends with the serve. A write that waits
+    would wait for room that no reader of the asks makes, and an end that gave up its line after
+    that refused write would leave the serve waiting for it."""
     asked_read, asked_write = os.pipe()
     answer_read, answer_write = os.pipe()
     os.set_blocking(asked_write, False)
@@ -213,6 +226,7 @@ def test_the_end_of_a_serve_waits_for_no_room_a_left_process_took_after_poll_fou
             os.write(asked_write, b"x\n" * 4096)
     os.set_blocking(asked_write, True)
     poll = select.poll
+    lied, polled_again = threading.Event(), threading.Event()
 
     class RoomOnTheAsks:
         def __init__(self) -> None:
@@ -228,29 +242,43 @@ def test_the_end_of_a_serve_waits_for_no_room_a_left_process_took_after_poll_fou
             self._polled.unregister(fd)
 
         def poll(self, _timeout: float | None = None) -> list[tuple[int, int]]:
+            if lied.is_set():
+                polled_again.set()
             ready = self._polled.poll(50)
             if self._writes and all(fd != asked_write for fd, _event in ready):
                 ready.append((asked_write, select.POLLOUT))
+                lied.set()
             return ready
 
+    def serve() -> None:
+        polled_again.wait(10)
+        asks = b""
+        while not asks.endswith(restored_records.END):
+            asks += os.read(asked_read, 65536)
+        os.close(answer_write)
+
     monkeypatch.setattr(select, "poll", RoomOnTheAsks)
+    serving = threading.Thread(target=serve, daemon=True)
     ending = threading.Thread(
         target=object_answers._end_serve, args=(asked_write, answer_read), daemon=True
     )
     try:
+        serving.start()
         ending.start()
-        threading.Timer(0.5, os.close, (answer_write,)).start()
         ending.join(5)
         ended = not ending.is_alive()
     finally:
         monkeypatch.undo()
         if ending.is_alive():
-            os.read(asked_read, 65536)
+            polled_again.set()
+            with contextlib.suppress(BlockingIOError):
+                os.write(asked_write, restored_records.END)
+        serving.join(10)
         ending.join(10)
         for fd in (asked_read, asked_write, answer_read):
             os.close(fd)
 
-    assert ended, "the end waited for room in the pipe of the asks"
+    assert ended, "the end waited for room in the pipe of the asks, or never wrote its line"
 
 
 @pytest.mark.parametrize("refused", [False, True], ids=["answers-start", "relayed-answer-refused"])
@@ -313,3 +341,158 @@ def test_an_own_ask_is_answered_while_nothing_reads_a_relayed_answer_of_that_obj
     assert answered == [large]
     assert bytes(into) == (b"-\n" if refused else records._helper_framed(large))
     assert refusals == (["pivot-object-answer"] if refused else [])
+
+
+_DATA = b"VALUE = 1\n"
+_KEY = xxhash.xxh64(_DATA).hexdigest()
+
+
+def _helper_child(
+    root: pathlib.Path, keys: list[str], ask: tuple[int, int] | None
+) -> restored_records.RecordsBackend:
+    """A child's records of `proj/<key>.bin` for each of `keys`, a file of that object named by
+    its digest alone, asking this process for its bytes on `ask`."""
+    entries = {
+        str(root / "proj" / f"{key}.bin"): restored_records.record(
+            0o100444, restored_records.digest_payload(key)
+        )
+        for key in keys
+    }
+    return restored_records.RecordsBackend(entries, path_walk, ask)
+
+
+def _helper_failing_reads(
+    objects: dict[str, bytes], error: type[Exception]
+) -> "cache.ObjectReader":
+    def read(key: str) -> bytes | None:
+        if key not in objects:
+            raise error(f"no reader for {key}")
+        return objects[key]
+
+    return read
+
+
+@pytest.mark.parametrize("error", [ValueError, OSError], ids=["value-error", "os-error"])
+def test_an_ask_whose_read_raises_is_answered_as_failed_and_the_next_ask_served(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture, error: type[Exception]
+) -> None:
+    """A child asks for the bytes of two objects only a download of the run publishes. The
+    remote read of the first raises. Pivot logs the error and answers that ask as failed, then
+    serves the second ask."""
+    root = tmp_path.resolve()
+    broken, kept = "0123456789abcdef", xxhash.xxh64(b"kept\n").hexdigest()
+    published = cache.Published(
+        root / "cache", read_object=_helper_failing_reads({kept: b"kept\n"}, error)
+    )
+    published.add_row([broken, kept], {})
+
+    with object_answers.asked(
+        object_answers.ObjectBytes(published, frozenset({broken, kept}))
+    ) as ask:
+        child = _helper_child(root, [broken, kept], ask)
+        with pytest.raises(OSError, match="could not read"):
+            child.read_bytes(str(root / "proj" / f"{broken}.bin"))
+        read = child.read_bytes(str(root / "proj" / f"{kept}.bin"))
+
+    assert read == b"kept\n"
+    assert f"no reader for {broken}" in caplog.text
+
+
+_HELD_LOGGER = read_warnings.holdable_logger("tests.test_object_answers.remote")
+
+
+def _helper_warned_reads(key: str) -> bytes | None:
+    _HELD_LOGGER.warning("Could not read object %s from the remote", key)
+    return None
+
+
+@pytest.mark.parametrize(
+    ("held", "warned"),
+    [
+        pytest.param(True, False, id="a-context-that-holds-warnings-back"),
+        pytest.param(False, True, id="a-context-that-shows-them"),
+    ],
+)
+def test_a_childs_ask_warns_in_the_context_that_made_the_child(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture, held: bool, warned: bool
+) -> None:
+    """A child asks for the bytes of an object whose remote read fails and warns. Made where the
+    command holds back the warnings of a stage it does not show (`pivot status` of a target, RPC
+    `explain`), the ask's read warns nothing, as the same read in that context does; made where
+    warnings show, it warns."""
+    root = tmp_path.resolve()
+    published = cache.Published(root / "cache", read_object=_helper_warned_reads)
+    published.add_row([_KEY], {})
+    caplog.set_level(logging.WARNING, logger=_HELD_LOGGER.name)
+
+    with read_warnings.held_back_in_context() if held else contextlib.nullcontext():
+        objects = object_answers.ObjectBytes(published, frozenset({_KEY}))
+        with (
+            object_answers.asked(objects) as ask,
+            pytest.raises(OSError, match="could not read"),
+        ):
+            _helper_child(root, [_KEY], ask).read_bytes(str(root / "proj" / f"{_KEY}.bin"))
+
+    assert (f"Could not read object {_KEY}" in caplog.text) is warned
+
+
+def test_a_copy_of_a_childs_ask_end_left_open_does_not_hold_the_block(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A process a child's import started and left running holds a copy of the child's end of
+    the pipe it asks on, which nothing closes until that process exits. The child asks once and
+    ends; the block ends then, its serve with it, without waiting for the copy to close."""
+    root = tmp_path.resolve()
+    objects = records._helper_objects(root, {_KEY: _DATA})
+    copies = list[int]()
+    reads = list[bytes]()
+    ended = threading.Event()
+
+    def child_ends() -> None:
+        with object_answers.asked(objects) as ask:
+            assert ask is not None
+            copies.append(os.dup(ask[0]))
+            reads.append(
+                _helper_child(root, [_KEY], ask).read_bytes(str(root / "proj" / f"{_KEY}.bin"))
+            )
+        ended.set()
+
+    block = threading.Thread(target=child_ends, daemon=True)
+    block.start()
+    try:
+        assert ended.wait(5), "the block waited for the copy of the child's end to close"
+    finally:
+        for fd in copies:
+            os.close(fd)
+        block.join(5)
+
+    assert reads == [_DATA]
+
+
+def test_a_block_whose_end_of_the_serve_is_interrupted_still_closes_its_ends_and_the_serve(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ctrl-C reaches the block while it ends the serve (`object_answers._end_serve`): the block
+    still closes its own ends of the pipes, so the serve, whose asks then end, ends and closes
+    its ends too, and the interrupt goes on."""
+    root = tmp_path.resolve()
+    objects = records._helper_objects(root, {_KEY: _DATA})
+    running = set(threading.enumerate())
+    held = list[int]()
+
+    def interrupted(asked: int, answer: int) -> None:
+        del asked, answer
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(object_answers, "_end_serve", interrupted)
+    with pytest.raises(KeyboardInterrupt), object_answers.asked(objects) as ask:
+        assert ask is not None
+        held.extend(ask)
+    serves = [thread for thread in threading.enumerate() if thread not in running]
+    for thread in serves:
+        thread.join(5)
+
+    assert [thread.name for thread in serves if thread.is_alive()] == []
+    for fd in held:
+        with pytest.raises(OSError, match="Bad file descriptor"):
+            os.fstat(fd)

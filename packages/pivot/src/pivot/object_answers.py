@@ -52,45 +52,41 @@ class ObjectBytes:
         raised read, and one whose thread cannot start, is logged and given as None; the child's
         later asks are answered, and an ask again of an object whose read could not start reads
         it then."""
-        refused = None
-        with self._lock:
-            if digest in self._digests and digest not in self._read:
-                refused = self._wait(digest, give)
-                if refused is None:
+        try:
+            with self._lock:
+                if digest in self._digests and digest not in self._read:
+                    self._wait(digest, give)
                     return
-            data = self._read.get(digest)
-        if refused is not None:
+                data = self._read.get(digest)
+        except RuntimeError as refused:
             logger.warning(
                 "Pivot could not start the read of object %s, which an interpreter it started "
                 + "asked for: %s",
                 digest,
                 refused,
             )
+            data = None
         give(data)
 
-    def _wait(self, digest: str, give: restored_records.Give) -> RuntimeError | None:
-        """Have `give` wait for the read of `digest`, which starts now where none runs; why not,
-        where its thread cannot start. Only the gives still due wait: each serve has one ask due
-        at a time (`restored_records.serve`), so an object's asks again while it is read keep one
-        each. Called holding the lock."""
+    def _wait(self, digest: str, give: restored_records.Give) -> None:
+        """Have `give` wait for the read of `digest`, which starts now where none runs; the
+        `RuntimeError` of its thread where that cannot start. Only the gives still due wait: each
+        serve has one ask due at a time (`restored_records.serve`), so an object's asks again
+        while it is read keep one each. Called holding the lock."""
         waiting = self._waiting.get(digest)
         if waiting is not None:
             waiting[:] = [held for held in waiting if held.due]
             waiting.append(give)
-            return None
-        try:
-            # In a copy of this context, so a remote read's warning is held back where the
-            # serve's context holds back a stage's warnings (`asked`).
-            threading.Thread(
-                target=contextvars.copy_context().run,
-                args=(self._read_apart, digest),
-                name="pivot-object-read",
-                daemon=True,
-            ).start()
-        except RuntimeError as error:
-            return error
+            return
+        # In a copy of this context, so a remote read's warning is held back where the serve's
+        # context holds back a stage's warnings (`asked`).
+        threading.Thread(
+            target=contextvars.copy_context().run,
+            args=(self._read_apart, digest),
+            name="pivot-object-read",
+            daemon=True,
+        ).start()
         self._waiting[digest] = [give]
-        return None
 
     def _read_apart(self, digest: str) -> None:
         """Read `digest`, then give its bytes to each ask that waits for them, each on a thread of
@@ -122,7 +118,7 @@ class ObjectBytes:
 
     def _read_once(self, digest: str) -> bytes | None:
         try:
-            return object_bytes(self._published, digest)
+            return bytes_the_run_reads(self._published, digest)
         except asyncio.CancelledError:
             # The process ends, which cancels its S3 requests.
             return None
@@ -135,9 +131,10 @@ class ObjectBytes:
             return None
 
 
-def object_bytes(published: cache.Published, digest: str) -> bytes | None:
-    """The bytes of object `digest` once the run's downloads ran; None where the object is
-    missing. Other read errors propagate so `ObjectBytes` can name them."""
+def bytes_the_run_reads(published: cache.Published, digest: str) -> bytes | None:
+    """The bytes of object `digest` once the run's downloads ran, as the run reads them
+    (`cache.Published.file_bytes`): a download's, a listing's or the cache's own; None where the
+    object is missing. Other read errors propagate so `ObjectBytes` can name them."""
     try:
         return published.file_bytes(digest)
     except FileNotFoundError:

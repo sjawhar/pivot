@@ -1738,22 +1738,17 @@ def find_worker_spec(
 # lookup, its record codec, path walk and archive reader are loaded by file before the report's
 # startup snapshot, so none imports pivot. The report goes to its own file descriptor in
 # `sys.argv[3]`, since startup code may write to stdout.
-_CONFIRM_PROGRAM = """\
-import sys
-
-
-def run_file(name, file):
-    module = type(sys)(name)
-    with open(file, encoding="utf-8") as source:
-        exec(compile(source.read(), file, "exec"), vars(module))
-    return module
-
-
+_CONFIRM_PROGRAM = (
+    view_finder.RUN_FILE
+    + """\
 # Loaded first, by a read that imports nothing: it takes the program's own search path entry off
 # the path while the program loads its other helpers, whose imports a file there (a restored
 # `types.py`) would replace; site's startup puts it back (`restored_load.run_site`).
 restored = run_file("_pivot_restored_load", sys.argv[4])
 first = restored.start_path_off()
+# Before the helpers' imports, as a normal start imports these before anything else: the modules
+# whose code is startup's are those it leaves and those startup loads (`Overlay.run_startup`).
+start_held = restored.start_imports()
 import importlib.util
 
 def loaded(name, path):
@@ -1776,8 +1771,10 @@ origins.report_worker_origins(
     processes,
     ("argparse", "loky.backend.popen_loky_posix"),
     first,
+    start_held,
 )
 """
+)
 
 
 def _confirm(

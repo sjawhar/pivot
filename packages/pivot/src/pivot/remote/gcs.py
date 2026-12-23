@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import functools
 import hashlib
 import json
 import logging
@@ -454,7 +455,7 @@ class GCSRemote:
         key = keys.hash_to_key(self._prefix, hash_)
         with keys.open_upload(source) as opened:
             size, sent = opened.size, opened.described
-            md5 = await asyncio.to_thread(_md5_base64, opened.body)
+            md5 = await keys.to_its_end(functools.partial(_md5_base64, opened.body))
 
         async def send() -> object:
             with keys.open_upload(source) as opened:

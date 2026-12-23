@@ -7,7 +7,7 @@ if TYPE_CHECKING:
     import importlib.resources.abc
     import types
     import zipfile
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterator, Mapping
     from typing import Any
 
     # The bytes of a file by offset and size, fewer at its end, as its reads give them.
@@ -20,6 +20,7 @@ _external = sys.modules["_frozen_importlib_external"]
 _zipimport = sys.modules["zipimport"]
 _ZIPIMPORTER = _zipimport.zipimporter
 _IO = sys.modules["_io"]
+_WARNINGS = sys.modules["_warnings"]
 # Held where zipimport's value was already replaced as this module was imported: equal to none
 _REPLACED = object()
 
@@ -35,11 +36,24 @@ def _own(value: object, name: str) -> "Any":
 
 
 # zipimport's own value of each name the model reads, as zipimport defined it when this module
-# was imported: a name of the module, or `zipimporter.<method>` for its finder and loader's
+# was imported: each function of the module by its name, `_io`, the number readers it takes from
+# Python's import code, and `zipimporter.<method>` for each method of its finder and loader the
+# model reads
 _OWN: "dict[str, Any]" = {
+    **{
+        name: _own(value, name)
+        for name, value in vars(_zipimport).items()
+        if isinstance(value, type(_own))
+    },
     "_io": _IO,
     "_get_data": _own(vars(_zipimport)["_get_data"], "_get_data"),
     "_read_directory": _own(vars(_zipimport)["_read_directory"], "_read_directory"),
+    **{
+        name: getattr(_external, name)
+        if vars(_zipimport).get(name) is getattr(_external, name)
+        else _REPLACED
+        for name in ("_unpack_uint16", "_unpack_uint32", "_unpack_uint64")
+    },
     **{
         f"zipimporter.{name}": _own(getattr(_ZIPIMPORTER, name), f"zipimporter.{name}")
         for name in (
@@ -58,13 +72,44 @@ _OWN: "dict[str, Any]" = {
 _GET_DATA_CODE = getattr(_OWN["_get_data"], "__code__", None)
 # The member readers `serve_data` installed and has not taken back: each stands for zipimport's
 _SERVED: "list[Callable[[str, tuple[object, ...]], bytes]]" = []
+# zipimport's names on the data path, each listed because it reads the archive's file, its table
+# or a member's bytes, decodes them, or hands one of them out (a module's code made from a member
+# included). Where the program replaced any, the importer reads the archive as the disk stood
+# before the run, its table and bytes alike (`data_path_replaced`). The names left out only find
+# a module (`find_spec`, `is_package`, `_get_module_info`, `_get_module_path`, `_is_dir`),
+# convert or compare times (`_parse_dostime`, `_eq_mtime`), drop a directory
+# (`invalidate_caches`) or name the finder (`__repr__`).
+_DATA_PATH = (
+    "_io",  # opens the archive's file
+    "_read_directory",  # reads its table
+    "_unpack_uint16",  # decodes the table's and a member header's numbers
+    "_unpack_uint32",  # as above
+    "_unpack_uint64",  # as above, for a zip64 table
+    "_get_data",  # reads a member's bytes
+    "_get_decompress_func",  # inflates them
+    "_get_module_code",  # reads a module's member and hands out its code
+    "_unmarshal_code",  # makes a bytecode member's code from its bytes
+    "_compile_source",  # makes a source member's code from its bytes
+    "_normalize_line_endings",  # makes a source member's text from its bytes
+    "_get_pyc_source",  # reads the source member a bytecode member is checked against
+    "_get_mtime_and_size_of_source",  # reads that source member's table entry
+    "zipimporter.__init__",  # reads the table as the path hook makes a finder
+    "zipimporter._get_files",  # hands out the table
+    "zipimporter.get_data",  # hands out a member's bytes
+    "zipimporter.get_code",  # hands out a module's code
+    "zipimporter.get_source",  # hands out a source member's text
+    "zipimporter.get_filename",  # reads a module's code to name its file
+    "zipimporter.load_module",  # reads a module's code and runs it
+    "zipimporter.get_resource_reader",  # hands out a reader of the archive's bytes
+)
 
 
 def _holds_own(name: str) -> bool:
-    """Whether zipimport holds its own value of `name` (`_OWN`)."""
+    """Whether zipimport holds its own value of `name` (`_OWN`); never for a name it defined
+    none of, or whose value was already replaced as this module was imported."""
     owner, _, attribute = name.rpartition(".")
     value = getattr(_ZIPIMPORTER, attribute) if owner else vars(_zipimport).get(attribute)
-    return value is _OWN[name]
+    return value is _OWN.get(name, _REPLACED)
 
 
 def serve_data(restored: "Callable[[str], tuple[Read, int] | None]") -> "Callable[[], None] | None":
@@ -177,22 +222,37 @@ def spec_from_table(
     return loader.find_spec(name)
 
 
-def finder_reader_replaced() -> bool:
-    """Whether the program replaced a reader of an archive that the run's path hook calls as it
-    makes zipimport's finder (`_io`, `_read_directory`, `zipimporter.__init__`): that finder is
-    then made and asked as it is, its directory read by the program's code from the disk as it
-    stands (the accepted file-read case)."""
-    return not all(map(_holds_own, ("_io", "_read_directory", "zipimporter.__init__")))
+# zipimport's finder class's own names, as the program's replacement of a method sets them
+_ZIPIMPORTER_NAMES: "Mapping[str, object]" = _ZIPIMPORTER.__dict__
 
 
-def _member_reader_reads_disk() -> bool:
-    """Whether the member reader zipimport's code calls reads the disk itself: the program
-    replaced zipimport's `_io`, or its `_get_data` with a reader other than the one `serve_data`
-    installed."""
-    reader = vars(_zipimport).get("_get_data")
-    return not _holds_own("_io") or not (
-        _holds_own("_get_data") or any(reader is served for served in _SERVED)
+def _held(name: str) -> "tuple[Mapping[str, object], str, object]":
+    """zipimport's name `name` as zipimport holds it: the namespace holding it (zipimport's, or
+    its finder class's), its name there, and zipimport's own value (`_OWN`)."""
+    owner, _, attribute = name.rpartition(".")
+    return (
+        _ZIPIMPORTER_NAMES if owner else vars(_zipimport),
+        attribute,
+        _OWN.get(name, _REPLACED),
     )
+
+
+_DATA_PATH_HELD = tuple(map(_held, _DATA_PATH))
+
+
+def data_path_replaced() -> bool:
+    """Whether the program replaced zipimport code on the data path (`_DATA_PATH`): the importer
+    then reads an archive the run's writes change as the disk stood before the run, its table
+    and bytes alike, through zipimport as it is (the accepted file-read case), even where the
+    replacement hands its reads on to zipimport's own, which Pivot cannot tell from code that
+    opens the file itself. The member reader `serve_data` installed stands for zipimport's own."""
+    for names, name, own in _DATA_PATH_HELD:
+        held = names.get(name)
+        if held is not own and not (
+            name == "_get_data" and any(held is served for served in _SERVED)
+        ):
+            return True
+    return False
 
 
 def _disk_files(archive: str) -> "dict[str, tuple[object, ...]]":
@@ -225,7 +285,9 @@ class _Members(dict[str, "tuple[object, ...]"]):
 
 class Loader(_ZIPIMPORTER):
     """zipimport's finder and loader of an archive the run's writes restore, read from the
-    restored bytes as `read` reads them, without opening the disk.
+    restored bytes as `read` reads them, or, where the program replaced zipimport code on the data
+    path (`data_path_replaced`), from the archive on the disk as it stood before the run, its
+    table and bytes alike.
 
     A zipimporter, so the import system, code that tests a module's loader for one, and a
     program's replacement of zipimport's functions or methods ask it what they ask zipimport's
@@ -281,12 +343,13 @@ class Loader(_ZIPIMPORTER):
 
     def _get_files(self) -> "dict[str, tuple[object, ...]]":
         """zipimport's file table of this archive (`zipimporter._get_files`), from its bytes; the
-        table a program's replacement gives, run as it is; or, where zipimport's member reader
-        reads the disk itself (the accepted file-read case), the disk's own table, so that reader
-        never meets this table's offsets in the file that stood before the run."""
+        table a program's replacement gives, run as it is; or, where the program replaced other
+        zipimport code on the data path (`data_path_replaced`, the accepted file-read case), the
+        disk's own table, so that no read pairs this table with the bytes of the file that stood
+        before the run."""
         if not _holds_own("zipimporter._get_files"):
             return self._through("_get_files")
-        if _member_reader_reads_disk():
+        if data_path_replaced():
             return _disk_files(self.archive)
         if self._toc is None:
             toc = dict[str, tuple[object, ...]]()
@@ -299,10 +362,13 @@ class Loader(_ZIPIMPORTER):
 
     def get_resource_reader(self, fullname: str) -> "importlib.resources.abc.TraversableResources":
         """zipimport's resource reader (`zipimporter.get_resource_reader`), its files read from
-        the archive's bytes as this loader reads them, or a program's replacement, run as it
-        is."""
+        the archive's bytes as this loader reads them; a program's replacement, run as it is; or,
+        where the program replaced other zipimport code on the data path (`data_path_replaced`),
+        zipimport's own, which reads the archive on the disk as it stood before the run."""
         if not _holds_own("zipimporter.get_resource_reader"):
             return self._through("get_resource_reader", fullname)
+        if data_path_replaced():
+            return _OWN["zipimporter.get_resource_reader"](self, fullname)
         # Imported where zipimport imports its reader, so the child imports what the run imports.
         import io
         import zipfile
@@ -336,20 +402,17 @@ class _Namespace(dict[str, object]):
     zipimport's own functions are copies over this namespace, so the functions they call are
     looked up here too, zipimport's own `_io` opens that archive's restored bytes
     (`_RestoredIo`), and zipimport's own member reader reads those bytes only for an entry of
-    their table (`read_member`). Its warnings are zipimport's: they share zipimport's registry,
-    so a warning shown once is shown once whichever archive's code issues it."""
+    their table (`read_member`). A warning its code issues is recorded in zipimport's registry
+    as zipimport holds it then (`_ZipimportWarnings`), so a warning shown once is shown once
+    whichever archive's code issues it."""
 
     __slots__: "tuple[str, ...]" = ("_copies", "_io")
 
     def __init__(self, archive: str, read: "Read", size: int) -> None:
         names = vars(_zipimport)
         # Python reads these past any lookup of this class: a function's builtins as it is
-        # made, the module a warning filter matches, and the registry of the warnings shown.
-        super().__init__(
-            __builtins__=names["__builtins__"],
-            __name__=names["__name__"],
-            __warningregistry__=names.setdefault("__warningregistry__", {}),
-        )
+        # made, and the module a warning names.
+        super().__init__(__builtins__=names["__builtins__"], __name__=names["__name__"])
         self._io: _RestoredIo = _RestoredIo(archive, read, size)
         self._copies: dict[object, types.FunctionType] = {}
 
@@ -360,9 +423,11 @@ class _Namespace(dict[str, object]):
         value = names[name]
         if name == "_io":
             return self._io if _holds_own("_io") else value
+        if name == "_warnings" and value is _WARNINGS:
+            return _ZIPIMPORT_WARNINGS
         if name == "_get_data" and _holds_own("_get_data"):
             return self.read_member
-        if getattr(value, "__globals__", None) is names:
+        if getattr(value, "__globals__", None) is names and _holds_own(name):
             return self.own(value)
         return value
 
@@ -404,8 +469,9 @@ class _Namespace(dict[str, object]):
 
 class _RestoredIo:
     """zipimport's `_io` for one archive the run's writes restore: `open_code` of that archive's
-    path opens its restored bytes (`_RestoredFile`), and of any other path opens the disk, as
-    zipimport's own `_io` does."""
+    path, spelled as the namespace was made with it, opens its restored bytes (`_RestoredFile`).
+    zipimport's own code run over a namespace opens no other path: it opens a file only in
+    `_read_directory` and `_get_data`, each given the archive the namespace was made for."""
 
     __slots__: "tuple[str, ...]" = ("_archive", "_read", "_size")
 
@@ -415,9 +481,12 @@ class _RestoredIo:
         self._size: int = size
 
     def open_code(self, path: str) -> object:
-        if path == self._archive:
-            return _RestoredFile(self._read, self._size)
-        return _IO.open_code(path)
+        if path != self._archive:
+            # A zipimport that opened another file here would read past the restored bytes.
+            raise AssertionError(
+                "zipimport's own code opened " + repr(path) + ", not " + repr(self._archive)
+            )
+        return _RestoredFile(self._read, self._size)
 
     def __getattr__(self, name: str) -> object:
         return getattr(_IO, name)
@@ -461,20 +530,71 @@ class _RestoredFile:
         return data
 
 
+class _ZipimportWarnings:
+    """zipimport's `_warnings` for its code run over a `_Namespace`: a warning that code issues
+    is recorded in zipimport's registry as zipimport holds it as the warning is issued, made
+    there where it holds none, as the run's zipimport records it, never in the namespace, where
+    Python's `warn` would keep it apart and a program's new registry would never be read. Every
+    other name is Python's `_warnings`'s."""
+
+    __slots__: "tuple[str, ...]" = ()
+
+    def warn(
+        self,
+        message: object,
+        category: "type[Warning] | None" = None,
+        stacklevel: int = 1,
+        source: object = None,
+    ) -> None:
+        frame = sys._getframe(stacklevel)  # pyright: ignore[reportPrivateUsage] - the warning names the frame that issues it, as Python's `warn` does
+        names = frame.f_globals
+        if isinstance(names, _Namespace):
+            names = vars(_zipimport)
+        registry = names.get("__warningregistry__")
+        if registry is None:
+            registry = names["__warningregistry__"] = {}
+        _WARNINGS.warn_explicit(
+            message,
+            UserWarning if category is None else category,
+            frame.f_code.co_filename,
+            frame.f_lineno,
+            names.get("__name__", "<string>"),
+            registry,
+            names,
+            source,
+        )
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(_WARNINGS, name)
+
+
+_ZIPIMPORT_WARNINGS = _ZipimportWarnings()
+
+
 class _Entry(tuple[object, ...]):
     """A member's entry in the file table of an archive the run's writes restore
     (`Loader._get_files`), for the member `member`, which the served reader (`_served_reader`)
     reads from the bytes those writes leave. zipimport's own `_get_data`, where it opens the
-    archive's path on the disk itself (as program code that held it from before the overlay was
-    installed calls it, or over a program's own `_io`), reads it as the disk stands before the
-    run (the accepted file-read case), so it unpacks the disk table's entry for that member: the
-    restored table's offsets never meet the file that stood. A member that file lacks raises
-    the `KeyError` its lookup in that table raises."""
+    archive's path on the disk itself (as program code calls it in Pivot's own process, which
+    serves no reader, or over a program's own `_io`), reads it as the disk stood before the run
+    (the accepted file-read case), so it unpacks the disk table's entry for that member: the
+    restored table's offsets never meet the file that stood. Where that file lacks the member,
+    the read fails as zipimport's own does: with the open's error where no file stands, else
+    with the `KeyError` of the member's lookup in the disk's table, which a start before the run
+    meets as it looks the member up.
+
+    Each unpacking reads its caller's frame, an accepted cost: zipimport's `_get_data` is given
+    an entry and no table, so only the entry, as it is unpacked, can tell a read of the disk from
+    one of the restored bytes, and the cost falls only on member reads of a restored archive."""
 
     member: str
 
     def __iter__(self) -> "Iterator[object]":  # pyright: ignore[reportImplicitOverride] - this module imports only sys, so no typing.override
         frame = sys._getframe(1)  # pyright: ignore[reportPrivateUsage] - the reading frame decides whether the read opens the disk
         if frame.f_code is _GET_DATA_CODE and not isinstance(frame.f_globals["_io"], _RestoredIo):
-            return iter(_disk_files(frame.f_locals["archive"])[self.member])
+            archive = frame.f_locals["archive"]
+            files = _disk_files(archive)
+            if self.member not in files:
+                frame.f_globals["_io"].open_code(archive).close()
+            return iter(files[self.member])
         return super().__iter__()

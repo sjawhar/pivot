@@ -691,7 +691,9 @@ async def fetch_row(
 
 async def _until_stopped[T](work: Coroutine[object, object, T], stop: threading.Event) -> T:
     """What ``work`` returns, or ``exceptions.RunStopped`` once ``stop`` is set, ``work``
-    cancelled and ended first."""
+    cancelled and ended first, its remote requests with it (an S3 request on the process's loop
+    of them ends before its caller's cancellation goes on, ``storage._run_on_s3_loop``): no
+    object it downloads is published after the ``RunStopped``."""
     task = asyncio.ensure_future(work)
     while not stop.is_set():
         done, _ = await asyncio.wait({task}, timeout=_STOP_POLL_SECONDS)

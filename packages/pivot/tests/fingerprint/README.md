@@ -203,10 +203,7 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
 - **`../test_view_finder.py`** - The parent's side of a child that imports through the run's earlier
   writes: an object only a download publishes, linked under an extension module's name and under
   another name from a shallower restore, is an extension under either (one-name control); an
-  extension linked to an object that stands gets no private copy; a child's ask whose remote read
-  raises fails, the error named, and the next ask is served; an ask's remote read warns in the
-  context that made the child, held back where it holds warnings back; a copy of the child's ask end
-  left open does not hold the parent's block once the child ended; a child whose asks cannot be
+  extension linked to an object that stands gets no private copy; a child whose asks cannot be
   served (its second pipe or the serve's thread refused) gives no report, with why, and leaves no
   descriptor open; a search path archive no finder of the process holds is read through the view,
   once for every lookup through one prediction's view, with no path hook asked; later lookups
@@ -238,9 +235,12 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   nothing); a startup through an overlay of no writes leaves what a normal one does and holds no
   module of the working directory's that a normal start lacks; a note made on a thread is judged by
   the code that thread runs (a startup thread through `threading`, `_thread` alone or from such a
-  thread: startup's; a thread or an executor task of the package's: the package's); and it marks
-  only modules `site.main()` added as startup's, as does the reporter that imports each package
-  itself (`HERE`).
+  thread: startup's; a thread or an executor task of the package's: the package's), and by the
+  frames its stack shows (a thread running only C code, or one whose target is
+  `importlib.import_module`, which the confirming program imported before startup and startup did
+  not: the package's, as in a probe child; one running the `sitecustomize`'s function: startup's);
+  and it marks only modules `site.main()` added as startup's, as does the reporter that imports each
+  package itself (`HERE`).
 - **`../test_run_site.py`** - Site's startup run through the overlay in a plain `-S` child
   (`restored_load.run_site`). Startup's path checks, `.pth` stat results (flags included, and the
   flags a restore leaves, the same in Pivot and a child) and site directories answer as `os` does;
@@ -249,8 +249,14 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   interpreter with no venv; an editable finder startup installs is patched before each lookup
   startup makes, through `importlib` too (`import_module` in a later `.pth` line or in the
   `sitecustomize` that installed it with no path entry to list first, `EntryPoint.load`,
-  `util.find_spec`, `resources.files`); `addpackage` takes keywords; `pyvenv.cfg` is read through
-  the overlay and recorded; and `sys.flags` is a worker's, of the real type.
+  `util.find_spec`, `resources.files`, and `util.find_spec` where the child held `importlib.util`
+  from before startup, as the confirming interpreter does), and before the start's own imports after
+  startup, where the `sitecustomize` installed it as its last act; the entries `PYTHONPATH` adds are
+  given as CPython's own start makes them (a leading `..` kept, a leading `./` dropped, an empty
+  entry, an absolute entry normalized); `addpackage` takes keywords; `pyvenv.cfg` is read through
+  the overlay and recorded; and `sys.flags` is a worker's, of the real type. The child runs the
+  product's own start (`view_finder.RUN_FILE`, `restored_load.start_path_off`,
+  `restored_load.start_imports`).
 - **`../test_import_origin_processes.py`** - The processes the confirming interpreter starts. A
   package whose `__init__` starts a thread gives the same answers: with one thread after startup
   each package is imported in a forked copy, and with a thread startup left running, or threads it
@@ -280,19 +286,35 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   leaves no process running; a restored file larger than a pipe holds is read whole; a relayed ask
   is answered within its package's time while a thread of the confirming interpreter waits for an
   object slower than that time, and so is a package's import where that thread runs in the
-  confirming interpreter alone. A startup ask whose read never ends fails once the interpreter's
-  report is due, which reports its packages unanswered. A process a package's import forks without
-  exec takes no answer meant for that import, and a new interpreter holds none of Pivot's ask pipes.
+  confirming interpreter alone. A confirming interpreter whose own read outlasts the time its report
+  is due (a restored `sitecustomize`, a `.pth` line's module, or a module a startup thread imports
+  after startup and whose error it catches) gives no answer by that time, naming that read once,
+  whatever site or the thread did with the error; a read that ends within that time gives the run's
+  answer. A process a package's import forks without exec takes no answer meant for that import, and
+  a new interpreter holds none of Pivot's ask pipes.
 - **`../remote/test_s3_object_reads.py`** - Pivot's S3 requests, each run on the process's one loop
   of them: two calls of one remote from two event loops (two object reads, or a size read and a row
   read) that meet a refresh of credentials at once both end, the remote's credentials resolved once;
   the profile's `credential_process` runs once for a command's S3 calls, whether object reads asked
   on many threads, a row read before them, calls made under a running loop, a push repairing a row
-  or a dry run reading a listing; a slow read or download holds up no read of another object; a
-  listing longer than one hand-over gives every hash in order; a forked child's calls run on a loop
-  of its own and resolve credentials once; the end of the process waits for no stuck request; and a
-  request with no loop to run on (its thread refused, or after the process ended) is a `RemoteError`
-  and leaves no descriptor open.
+  or a dry run reading a listing; a read or download waiting for its object, a download waiting for
+  another process's lock on its cache prefix, or an upload waiting for its file's read, holds up no
+  read of another object; a listing longer than one hand-over gives every hash in order; a row read
+  and then calls in a forked child run the process once; the end of the process waits for no stuck
+  request, and a request that held the loop past that wait is cancelled once it lets go, the loop
+  closed, so none is left pending; and a request with no loop to run on (its thread refused, or
+  after the process ended) is a `RemoteError` and leaves no descriptor open; and an assume-role
+  profile's MFA code is asked on the thread that asked for the request, not on the loop of S3
+  requests, so an interrupt at the prompt ends there and the loop takes a later request; four
+  concurrent first calls of one remote resolve its credentials once (one `credential_process` run;
+  one MFA prompt over a source `credential_process`, the control); a listing's consumer cancelled
+  during a hand-over ends cancelled, the listing closed; a cancelled download ends, its staged file
+  removed, before its caller's cancellation goes on; each method that opens a client raises off the
+  loop of S3 requests without its decorator and runs with it; after a refused thread a later request
+  runs, after the end it fails alike; a download cancelled while it waits for its cache prefix's
+  lock leaves no staged file and no hold of the lock; a download cancelled mid-write finishes its
+  write before its file is closed; a listing's client opened off the loop of S3 requests raises, so
+  a listing run on the caller's loop fails.
 - **`../test_held_module_origin.py`** - A module Pivot holds is read where it comes from, as the
   plain module of its file is, through `view_finder.held_origin` and `fingerprint._held_module`: a
   forwarding module, whose `__getattr__` serves its target's `__file__`, by that file; a module
@@ -314,23 +336,29 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   answer to a later ask, which fails without asking; a relay whose parent's pipes end (the answers
   before a size line or mid-answer, or the asks) fails each ask waiting; the ask field gives a child
   each pair of descriptors by its name; and an own ask whose answer does not come by its bound fails
-  then, and the next at once. A source the run's writes replace with bytes of the same size, at the
-  mtime the cached bytecode beside it names: the parent's lookup places the module at the source and
-  reads none of that bytecode, the confirming child compiles the restored source, and the run's
-  restore, in each checkout mode, removes that bytecode, so a new interpreter that imports it as a
-  worker does compiles it too; each control, a source no write changes, loads the bytecode. Where
-  that bytecode lies in a `__pycache__` this user cannot search, the run's restore writes the source
-  and fails on the bytecode with `EACCES`, and its prediction (`cache.restore_problem`) gives the
-  same error and reads the restored source. A source whose name leaves a bytecode name longer than
-  the kernel takes restores beside an existing `__pycache__` in the run and a prediction (a 236-byte
-  control), a directory standing at a bytecode path is left as it stands, a prediction reads the
-  bytecode a restore removes as the run leaves it in each checkout mode, and a directory restore
-  removes its members' bytecode under `sys.pycache_prefix`.
+  then, naming its file once on standard error, and the next at once. A source the run's writes
+  replace with bytes of the same size, at the mtime the cached bytecode beside it names: the
+  parent's lookup places the module at the source and reads none of that bytecode, the confirming
+  child compiles the restored source, and the run's restore, in each checkout mode, removes that
+  bytecode, so a new interpreter that imports it as a worker does compiles it too; each control, a
+  source no write changes, loads the bytecode. Where that bytecode lies in a `__pycache__` this user
+  cannot search, the run's restore writes the source and fails on the bytecode with `EACCES`, and
+  its prediction (`cache.restore_problem`) gives the same error and reads the restored source. A
+  source whose name leaves a bytecode name longer than the kernel takes restores beside an existing
+  `__pycache__` in the run and a prediction (a 236-byte control), a directory standing at a bytecode
+  path is left as it stands, a prediction reads the bytecode a restore removes as the run leaves it
+  in each checkout mode, and a directory restore removes its members' bytecode under
+  `sys.pycache_prefix`.
 - **`../test_object_answers.py`** - Pivot's answers to a child's asks: a read whose thread cannot
-  start is answered as failed and logged while other asks are answered; asks again keep one waiting;
-  the end of a serve waits for no write of the serve, needs no thread, and waits for no room a left
-  process took after poll found it; an own ask is answered while nothing reads a relayed answer of
-  that object.
+  start is answered as failed and logged while other asks are answered; asks again keep one waiting,
+  only the ask still due given the bytes once the read ends; the end of a serve waits for no write
+  of the serve, needs no thread, and waits for no room a left process took after poll found it,
+  writing its end line once the serve reads the asks off; an own ask is answered while nothing reads
+  a relayed answer of that object; a child's ask whose remote read raises fails, the error named,
+  and the next ask is served; an ask's remote read warns in the context that made the child, held
+  back where it holds warnings back; a copy of the child's ask end left open does not hold the
+  parent's block; and an interrupt while the block ends the serve still closes its ends and the
+  serve.
 - **`test_source_changed_near_start.py`** - A module whose file changed less than 2 s before
   the process started (0.3 s and 1 s), imported with no recorder, is refused with that cause
   named and no import-location fix, both where it was imported before Pivot's recorder and
@@ -361,39 +389,45 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   Loading the child helper imports only `sys`. Under a filter on module `zipimport`, `load_module`'s
   warning raises in the run and a prediction alike. A child's lookup in an untouched archive reads
   no directory of it. A held lookup and then a hooked one read an untouched archive once. A
-  program's replacement of zipimport's code is in `test_restored_archive_replacements.py`. A
+  program's replacement of zipimport's code is in `test_restored_archive_replacements.py` and `test_restored_archive_member_reads.py`. A
   relative search entry names the archive, a module's file and its loader's prefix relative, as
   zipimport's path hook does, and `get_data` and the resource reader read the restored bytes, not
   the archive that stands before the run. A held finder whose archive cannot be reached finds
   nothing, and each fact a held finder's lookup records gives the same answer when asked again.
 - **`../test_restored_archive_replacements.py`** - A program's replacement of zipimport's functions
-  or of its loader's methods, each import run beside the run's zipimport: replacements of
-  `load_module`, the module lookup, the module path, the module info, the search order and
-  `get_data` that read nothing of the archive themselves, a lookup that indexes the loader's file
-  table and reads through its `get_data`, a lookup finding code elsewhere for a member that does not
-  compile, a `load_module` that makes its own module, a module the archive lacks, and a module
-  loaded through `load_module` that reads its package's data through `pkgutil` and tests its loader
-  for zipimport's, give the prediction the run's answer, as do pass-throughs of `load_module`,
-  `get_data` and the module lookup to zipimport's own code, ones that rename, refuse or drop what
-  that finds, and a package that reads a member through zipimport's own member reader. Program code
-  that reads the archive itself, the accepted file-read case, reads it as the disk stands before the
-  run, its table and bytes alike, with no note: a program's own replacement of one of zipimport's
-  readers (`_get_data`, `_io`, `_read_directory`, `zipimporter.__init__`, `_get_files`,
-  `get_resource_reader`), a file-opening member reader that a module of the program's sets once a
-  prediction runs, or one that hands each read on to the reader it held then (in a prediction the
-  served one), a program's `_io` set during an import, zipimport's own member reader as the program
-  held it from before a prediction began, and a member entry of a table a program's reader read off
-  the disk; with members of other lengths than those that stood, a member that did not stand, or no
-  archive (no module where the lookup reads the disk), in a child and in Pivot's own process. Where
-  the restore leaves the bytes that stood, each gives the run's answer. A module path asking its
-  loader for another table under `load_module`, and a search order emptied before a `load_module`,
-  give the run's answer. A program's lookup runs as often as in the run, and a search order a
-  package changes before a `load_module` is read as the run reads it. A child's overlay serves
-  zipimport's member reader for an archive the run's writes restore, remove or replace with a
-  directory, and the disk's for one they leave, and sets zipimport's own back as it closes. A module
-  lookup that falls back on its own code gives the run's answer. A child's served member reader is a
-  function named as zipimport's own, reads a relative archive against each read's working directory,
-  and shares zipimport's warning registry.
+  or of its loader's methods, each import run beside the run's zipimport. Off the data path,
+  replacements of the module path, the module info, the search order, `find_spec` and
+  `invalidate_caches`, and pass-throughs of `find_spec` and the module path, give the prediction the
+  run's answer, as does a package that reads a member through zipimport's own member reader. On the
+  data path, replacements of `load_module`, the module lookup, `get_data` and zipimport's number
+  reader read the archive as the disk stood before the run (no module where none stood); so do
+  pass-throughs to zipimport's own code and ones that rename, refuse or drop what that finds. A path
+  hook refusing every archive makes no finder in a prediction, and a finder held from before it
+  finds the module. A module path asking its loader for another table under `load_module`, and a
+  search order emptied before a `load_module`, give the run's answer. A program's lookup runs as
+  often as in the run, one falling back on its own code where zipimport's refuses a module's
+  bytecode included, and a search order a package changes before a `load_module` is read as the run
+  reads it. zipimport's warnings are shown as often as in the run, through two loaders and where a
+  package gives zipimport a new record between two loads, and a prediction in Pivot's own process
+  where nothing warns gives zipimport no record.
+- **`../test_restored_archive_member_reads.py`** - zipimport's member reader and program code that
+  reads an archive itself. A child's overlay serves zipimport's member reader for an archive the
+  run's writes restore, remove or replace with a directory, and the disk's for one they leave, reads
+  an entry of a table a program's reader read off the disk from the disk, and sets zipimport's own
+  back as it closes; its served reader is a function named as zipimport's own and reads a relative
+  archive against each read's working directory. Code of the program's on the data path reads an
+  archive as the disk stood before the run, its table and bytes alike, with no note, in a child and
+  in Pivot's own process (looked up as the parent's lookup asks, then run): replacements handing
+  each read on to zipimport's own (`_get_data`, one made from its code or run in zipimport's
+  namespace, `_io`, `_read_directory`, `zipimporter.__init__`, `_get_files`, `get_filename`,
+  `get_resource_reader`), and a `_get_module_code` or `get_data` that opens the file itself with its
+  loader's table; with members of other lengths than those that stood, a member that did not stand,
+  or no archive (no module). So do a file-opening member reader a module of the program's sets once
+  a prediction runs, one handing each read on to the reader it held then, and, set by a package as
+  it runs, an `_io` read by `load_module` and a member reader read through `importlib.resources`.
+  zipimport's member reader held once a prediction runs reads the restored bytes in a child, and in
+  Pivot's own process the disk as it stood, with zipimport's own errors. Where the restore leaves
+  the bytes that stood, each gives the run's answer.
 - **`../test_restored_load.py`** - The shared import lookup of predictions (`restored_load.Overlay`)
   over a child's records (`restored_records`) and the parent's view (`view_finder`): restored source
   runs and inspects itself as the same file's import does, an invalid one fails alike; a package
@@ -427,7 +461,10 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   run; a hook-made one for the archive itself answers as a new worker's hooks do (control). A probe
   judges a note made on a thread by the code that thread runs: startup's threads (through
   `threading`, `_thread` alone, or from such a thread), while startup or a worker's module waits,
-  drop it; a thread or an executor task of the worker's module refuses.
+  drop it; a thread or an executor task of the worker's module refuses. A note's thread is judged by
+  the frames its stack shows: a thread that runs only C code refuses, and so does one whose target
+  is `importlib.import_module`, which startup did not import; one whose target is the
+  `sitecustomize`'s own function drops it.
 - **`../test_editable_probe_order.py`** - The children's overlay asks setuptools' editable
   finders in `sys.meta_path` order, each keeping its own answer: an unrecognised finder first, a
   first one's removed file falling through to the second, a second one's restored file.
@@ -607,8 +644,11 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   that branch on `no_site` take the worker's branch, and a root `site.py` with frozen modules off
   replaces no startup. A `site.py` (with frozen modules off) or an `encodings` package that raises,
   a restore leaves in a `PYTHONPATH` directory, replaces no probe's start; under a Pivot started
-  with `-S` the manager's probe runs main with `no_site` 1; a probe's own ask whose read never ends
-  fails by the time its report is due, and the check still answers.
+  with `-S` the manager's probe runs main with `no_site` 1; a probe whose own read outlasts the time
+  its report is due (a restored `sitecustomize`, a `.pth` line's module, or a module whose error
+  code the child runs after startup catches) refuses every suspect by that time, naming that read
+  once, where the child would answer without that file; a read that ends within that time refuses as
+  the run does.
 
   The direct-load root refusal also covers a plain module that sets its loaded spec's search locations to `[]`, as six does. Its physical module file remains a candidate. Its mutated package metadata does not exempt it.
 - **`../integration/test_project_module_hides_dependency.py`** - The pre-start import check through real CLI commands, including an earlier library `argparse.py` whose own imports expose a winning project `calendar.py` without refusing the later project `argparse.py`; a startup argparse query that leaves calendar unimported, followed by a worker-path pandas import that must refuse root `calendar.py` in a YAML-output pipeline; a guarded main supplied by a setuptools editable mapping whose finder follows `PathFinder`; and a plain-module alias whose importer creates a dotted module such as `six.moves`

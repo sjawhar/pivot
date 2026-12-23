@@ -348,6 +348,46 @@ def test_a_threads_note_is_judged_by_the_code_that_thread_runs(
         assert origin == ("file", str(module))
 
 
+@pytest.mark.parametrize("case", list(restored_rows._PLAIN_THREAD_NOTES))
+def test_a_threads_note_is_judged_by_the_frames_its_stack_shows(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """`vr_pk`'s `__init__` starts a thread that imports `vr_tn` from `noted`, which the
+    `sitecustomize` loads through `OwnData`, a loader Pivot cannot measure, and waits for it
+    (`test_restored_load._PLAIN_THREAD_NOTES`): a thread that runs only C code, or whose target is
+    `importlib.import_module`, which this interpreter's program imported before startup and
+    startup did not, makes a note that counts, so `vr_pk.m` is unmodelled, naming `vr_tn`'s
+    loader, as in a probe child; a thread whose target is the `sitecustomize`'s function makes
+    startup's note, and `vr_pk.m` is its file; in a prediction and in the run alike."""
+    root = tmp_path.resolve()
+    module = root / "library" / "vr_pk" / "m.py"
+    waiting, counts = restored_rows._PLAIN_THREAD_NOTES[case]
+    origins._helper_tree(
+        root,
+        {
+            "noted/vr_tn.py": "VALUE = 1\n",
+            "library/vr_pk/__init__.py": waiting.replace("MODULE", "vr_tn"),
+            "library/vr_pk/m.py": "VALUE = 1\n",
+        },
+        monkeypatch,
+    )
+    (root / "startup" / "sitecustomize.py").write_text(
+        restored_rows._helper_plain_noted_hook(root / "noted", "vr_tn")
+    )
+    predicted = origins._helper_restored(root, {module: lambda: None})
+
+    prediction = origins._helper_confirmed(["vr_pk.m"], predicted)
+    run = origins._helper_confirmed(["vr_pk.m"])
+
+    assert prediction == run, (prediction, run)
+    origin = run["vr_pk.m"]
+    if counts:
+        assert origin is not None and origin[0] == "unmodelled", origin
+        assert "module 'vr_tn' loads through sitecustomize.OwnData" in str(origin[1]), origin
+    else:
+        assert origin == ("file", str(module))
+
+
 def test_only_a_module_sites_startup_imported_is_marked_as_startups(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -417,16 +457,16 @@ def test_the_reporter_that_imports_each_package_itself_marks_only_what_sites_sta
 
 
 # The `usercustomize` of the parity row below, the last code site's startup runs: what that
-# startup left, as JSON, in the file `VR_SHOWN` names, with the modules held before startup ran:
-# those `sys.modules` lists up to `site`, the last module `restored_load.run_site` imports before
-# it runs startup (a normal start runs it inside `site`'s import).
+# startup left, as JSON, in the file `VR_SHOWN` names, with the modules held before the
+# `sitecustomize` ran (`sys.vr_held`, which it lists first): the confirming program imports
+# `io`, `os` and `site`, then its own helpers' modules, before startup runs, so no module of
+# startup's own marks where its imports end.
 _STARTUP_SHOWN = """\
 import json
 import os
 import site
 import sys
 
-held = list(sys.modules)
 with open(os.environ["VR_SHOWN"], "w") as shown:
     json.dump({
         "path": sys.path,
@@ -436,7 +476,7 @@ with open(os.environ["VR_SHOWN"], "w") as shown:
             name: module.__file__ for name, module in list(sys.modules.items())
             if isinstance(getattr(module, "__file__", None), str)
         },
-        "before_site": held[: held.index("site") + 1],
+        "before_sitecustomize": sys.vr_held[: sys.vr_held.index("sitecustomize")],
     }, shown)
 """
 
@@ -478,8 +518,8 @@ def test_site_startup_through_an_overlay_of_no_writes_leaves_what_a_normal_one_d
     interpreter `loaded_source._confirm` starts (`-S`, then site's startup through the overlay)
     leaves what a normal interpreter of this environment leaves: the same `sys.path` and user
     site settings, each module a normal startup imports, from the same file, no other module but
-    those it held before startup ran, and no module of the root's but a normal start's; and it
-    marks `vr_sc` and `vr_pp` as startup's."""
+    those it held before the `sitecustomize` ran, and no module of the root's but a normal
+    start's; and it marks `vr_sc` and `vr_pp` as startup's."""
     root = tmp_path.resolve()
     startup, sites, extra, locked = (
         root / name for name in ("startup", "sites", "extra", "locked")
@@ -489,8 +529,8 @@ def test_site_startup_through_an_overlay_of_no_writes_leaves_what_a_normal_one_d
     lines, entries = _PARITY_CASES[case]
     named = {"extra": extra, "long": root / ("x" * 300), "locked": locked / "inner"}
     (startup / "sitecustomize.py").write_text(
-        "import site\n\nsite.ENABLE_USER_SITE = True\n"
-        + f"site.addsitedir({str(sites)!r})\nimport vr_sc\n"
+        "import sys\n\nsys.vr_held = list(sys.modules)\nimport site\n\n"
+        + f"site.ENABLE_USER_SITE = True\nsite.addsitedir({str(sites)!r})\nimport vr_sc\n"
     )
     (startup / "usercustomize.py").write_text(_STARTUP_SHOWN)
     (startup / "vr_sc.py").write_text("VALUE = 1\n")
@@ -531,9 +571,10 @@ def test_site_startup_through_an_overlay_of_no_writes_leaves_what_a_normal_one_d
     }
     assert {name: through["modules"].get(name) for name in normal["modules"]} == normal["modules"]
     # The confirming program and Pivot's own files, which a worker's start does not load, import
-    # their modules before startup runs: those are set aside, and every other module the
-    # confirming interpreter holds is one a normal start holds, from the same file.
-    aside = set(through["before_site"])
+    # their modules before startup runs: the modules held before the `sitecustomize` ran are set
+    # aside, and every other module the confirming interpreter holds is one a normal start holds,
+    # from the same file.
+    aside = set(through["before_sitecustomize"])
     assert {name: file for name, file in through["modules"].items() if name not in aside} == {
         name: file for name, file in normal["modules"].items() if name not in aside
     }

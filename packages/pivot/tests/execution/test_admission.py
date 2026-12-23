@@ -4635,44 +4635,110 @@ def test_a_module_a_restore_leaves_on_pythonpath_replaces_no_start_of_a_probe(
     assert (predicted, ran) == (None, None)
 
 
-def test_a_probes_own_ask_whose_read_never_ends_fails_by_the_due_time(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+# The startup directory a probe child's `PYTHONPATH` names, by case: the files the disk holds
+# below the test's directory; the file the run's earlier writes restore, which puts the project's
+# root first on the search path (`_PUTS_ROOT_FIRST`); and the modules the child imports on its
+# start path, after startup.
+_PUTS_ROOT_FIRST = "import sys\n\nsys.path.insert(0, ROOT)\n"
+_SLOW_PROBE_CASES = {
+    "sitecustomize": (dict[str, str](), "startup/sitecustomize.py", ("colorsys",)),
+    "pth-line-module": (
+        {
+            "startup/sitecustomize.py": "import site\n\nsite.addsitedir(SITES)\n",
+            "sites/vr.pth": "import vr_pth\n",
+        },
+        "sites/vr_pth.py",
+        ("colorsys",),
+    ),
+    "caught-after-startup": (
+        {"startup/vr_catch.py": "try:\n    import vr_late\nexcept OSError:\n    pass\n"},
+        "startup/vr_late.py",
+        ("vr_catch", "colorsys"),
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("case", "wait_s", "slow"),
+    [
+        pytest.param("sitecustomize", 60.0, True, id="a-restored-sitecustomize-outlasting-it"),
+        pytest.param("pth-line-module", 60.0, True, id="a-pth-lines-module-outlasting-it"),
+        pytest.param(
+            "caught-after-startup",
+            60.0,
+            True,
+            id="a-module-code-catches-after-startup-outlasting-it",
+        ),
+        pytest.param("sitecustomize", 0.5, False, id="a-restored-sitecustomize-within-it"),
+        pytest.param("pth-line-module", 0.5, False, id="a-pth-lines-module-within-it"),
+    ],
+)
+def test_a_probe_whose_own_read_outlasts_its_bound_gives_no_answer(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, case: str, wait_s: float, slow: bool
 ) -> None:
-    """A prediction's earlier writes restore the trackers' `sitecustomize` from an object only
-    the run's download publishes, whose read never ends. Pivot gives the trackers' probe child
-    20 s, its report due 10 s before: the child's own ask for those bytes fails once the report
-    is due, startup goes on without that `sitecustomize`, and the check allows the root's
-    colorsys.py, which no child imports, where a wait with no bound would run until Pivot ended
-    the child and refuse every suspect."""
-    root = _hidden_project(tmp_path, monkeypatch, {"colorsys.py": ""})
-    startup = tmp_path / "startup"
-    startup.mkdir()
+    """A prediction's earlier writes restore, from an object only the run's download publishes,
+    a file that puts the project's root first on the search path, so the child the run starts
+    then imports the root's colorsys.py, which the run refuses: the child's `sitecustomize`, the
+    module a `.pth` line imports, or a module that a module the child imports after startup
+    imports, catching `OSError`. Pivot gives the probe child 20 s, its report due 10 s before.
+    Where Pivot's read of the object outlasts that time, site or the module catches the failed
+    read and the child computes its report without the file, but it names the read on stderr:
+    the check refuses every suspect, naming that read once, by the time the child's report was
+    due, where it would allow colorsys.py. A read that ends within it refuses as the run does."""
+    item = f"colorsys.py would replace module 'colorsys' ({_hidden_description('colorsys')})"
+    files, restored_name, start = _SLOW_PROBE_CASES[case]
+    root = _hidden_project(tmp_path, monkeypatch, {"colorsys.py": ""}, cwd="sub")
+    (tmp_path / "startup").mkdir()
+    for relative, text in files.items():
+        path = tmp_path / relative
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(text.replace("SITES", repr(str(tmp_path / "sites"))))
+    restored = tmp_path / restored_name
+    data = _PUTS_ROOT_FIRST.replace("ROOT", repr(str(root))).encode()
     key = "0123456789abcdef"
     released = threading.Event()
 
-    def read_never(_key: str) -> bytes:
-        released.wait(60)
-        return b"VALUE = 1\n"
+    def read_slowly(_key: str) -> bytes:
+        released.wait(wait_s)
+        return data
 
-    published = cache.Published(tmp_path / "cache", read_object=read_never)
+    published = cache.Published(tmp_path / "cache", read_object=read_slowly)
     published.add_row([key], {})
     view = workspace.Foreseen.empty()
     view.restore(
-        startup / "sitecustomize.py",
-        restore_record.Restored(pivot_types.FileHash(hash=key, isexec=False), None, size=10),
+        restored,
+        restore_record.Restored(pivot_types.FileHash(hash=key, isexec=False), None, size=len(data)),
     )
-    monkeypatch.setenv("PYTHONPATH", str(startup))
+    children = {
+        "starting": admission.ChildModules(
+            start=start, other=(), environment=admission.ChildEnvironment.PYTHON
+        )
+    }
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "startup"))
     monkeypatch.setattr(view_finder, "CHILD_TIMEOUT_S", 20)
     started = time.monotonic()
     try:
-        predicted = admission.refuse_hidden_dependencies(
-            root, (), executor_core.TRACKER_CHILDREN, lock.ForeseenStores(published, view)
-        )
+        with pytest.raises(exceptions.HiddenDependencyError) as predicted:
+            admission.refuse_hidden_dependencies(
+                root, (), children, lock.ForeseenStores(published, view)
+            )
     finally:
         released.set()
+    elapsed = time.monotonic() - started
+    restored.write_bytes(data)
+    with pytest.raises(exceptions.HiddenDependencyError) as ran:
+        admission.refuse_hidden_dependencies(root, (), children, None)
 
-    assert predicted is None
-    assert time.monotonic() - started < 20
+    _assert_hidden_details(str(ran.value), [item])
+    _assert_hidden_details(
+        str(predicted.value),
+        [item],
+        f"starting: Pivot's read of the restored file {restored} did not end before the "
+        + "interpreter's report was due"
+        if slow
+        else None,
+    )
+    assert elapsed < 20, elapsed
 
 
 @final

@@ -1442,23 +1442,169 @@ def constants(tree: ast.Module) -> dict[str, ast.expr]:
     }
 
 
-def aliases(sources: Mapping[str, ast.Module]) -> dict[Key, Key]:
-    """Each name a module of ``sources`` binds at its top to another name of it, with that name,
-    each by module."""
+def top_nodes(statements: Iterable[ast.stmt]) -> Iterator[ast.AST]:
+    """Each node of ``statements``, a module's top, in source order, outside the functions,
+    lambdas and classes they define: a statement in any block there (an ``if``, a ``try``, a
+    ``with``, a ``match`` or a loop) included, and a ``:=`` in an expression (``(o := os)``)."""
+    pending = list[ast.AST](reversed(list(statements)))
+    while pending:
+        node = pending.pop()
+        yield node
+        if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | ast.Lambda):
+            pending.extend(reversed(list(ast.iter_child_nodes(node))))
+
+
+def top_alias_values(tree: ast.Module) -> Iterator[tuple[str, ast.Name]]:
+    """Each name ``tree`` binds at its top (``top_nodes``: in a block there too) by an assignment
+    to another name, with that other name as written."""
+    for node in top_nodes(tree.body):
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    yield target.id, node.value
+
+
+type Bound = dict[str, frozenset[str]]
+"""Names, each with every value it may hold where a run of statements ends (``flow_bound``)."""
+
+
+def flow_bound(block: Iterable[ast.stmt], state: Bound, bind: Binder) -> Bound:
+    """The bindings after ``block`` runs from ``state``, each name with every value it may hold
+    as the block ends: ``bind`` gives the state after a statement that holds no block (an
+    import, an assignment, a definition) or a ``:=``. A later binding of a name in the same run
+    of statements replaces an earlier one; the branches of an ``if``, a ``try``, a ``match`` or
+    a loop each add theirs (a name one branch binds to one value and the other to another may
+    hold either)."""
+    for statement in block:
+        state = _flow_after(statement, state, bind)
+    return state
+
+
+class Binder(Protocol):
+    """What gives the bindings (``Bound``) after a statement that holds no block, or a ``:=``."""
+
+    def __call__(self, node: ast.AST, state: Bound, /) -> Bound:
+        """The bindings after ``node`` runs from ``state``."""
+        ...
+
+
+def merged(*states: Mapping[str, frozenset[str]]) -> Bound:
+    """Each name any of ``states`` binds, with every value one of them binds it to."""
+    found = dict[str, frozenset[str]]()
+    for state in states:
+        for name, values in state.items():
+            found[name] = found.get(name, frozenset()) | values
+    return found
+
+
+def _flow_after(statement: ast.stmt, state: Bound, bind: Binder) -> Bound:
+    """The bindings (``flow_bound``) after ``statement`` runs from ``state``."""
+    match statement:
+        case ast.If(test=test, body=body, orelse=orelse):
+            state = _walrus_bound(test, state, bind)
+            return merged(flow_bound(body, state, bind), flow_bound(orelse, state, bind))
+        case (
+            ast.For(iter=head, body=body, orelse=orelse)
+            | ast.AsyncFor(iter=head, body=body, orelse=orelse)
+            | ast.While(test=head, body=body, orelse=orelse)
+        ):
+            state = _walrus_bound(head, state, bind)
+            looped = merged(state, flow_bound(body, state, bind))
+            return merged(looped, flow_bound(orelse, looped, bind))
+        case (
+            ast.Try(body=body, handlers=handlers, orelse=orelse, finalbody=final)
+            | ast.TryStar(body=body, handlers=handlers, orelse=orelse, finalbody=final)
+        ):
+            tried = flow_bound(body, state, bind)
+            reached = merged(state, tried)
+            ends = [flow_bound(orelse, tried, bind)] + [
+                flow_bound(handler.body, reached, bind) for handler in handlers
+            ]
+            return flow_bound(final, merged(*ends), bind)
+        case ast.With(items=items, body=body) | ast.AsyncWith(items=items, body=body):
+            for item in items:
+                state = _walrus_bound(item.context_expr, state, bind)
+            return flow_bound(body, state, bind)
+        case ast.Match(subject=subject, cases=cases):
+            state = _walrus_bound(subject, state, bind)
+            return merged(state, *(flow_bound(case.body, state, bind) for case in cases))
+        case ast.FunctionDef() | ast.AsyncFunctionDef() | ast.ClassDef():
+            return bind(statement, state)
+        case _:
+            return bind(statement, _walrus_bound(statement, state, bind))
+
+
+def _walrus_bound(node: ast.AST, state: Bound, bind: Binder) -> Bound:
+    """The bindings (``flow_bound``) after each ``:=`` in ``node``, outside a lambda in it."""
+    pending: list[ast.AST] = [node]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, ast.NamedExpr):
+            state = bind(current, state)
+        if not isinstance(current, ast.Lambda):
+            pending.extend(reversed(list(ast.iter_child_nodes(current))))
+    return state
+
+
+def rebound(
+    state: Mapping[str, frozenset[str]], names: Iterable[str], values: frozenset[str]
+) -> Bound:
+    """``state`` with each of ``names`` bound to ``values``, or to nothing where they are none."""
+    found = dict(state)
+    for name in names:
+        if values:
+            found[name] = values
+        else:
+            _ = found.pop(name, None)
+    return found
+
+
+def _alias_binding(node: ast.AST, state: Bound) -> Bound:
+    """The aliases (``aliases``) after ``node`` runs from ``state``: an assignment of a name
+    binds each name it assigns to that name; any other binding of a name (another assignment, an
+    import, a definition) leaves it none."""
+    match node:
+        case ast.Assign(targets=targets, value=value):
+            return rebound(
+                state,
+                (target.id for target in targets if isinstance(target, ast.Name)),
+                frozenset({value.id}) if isinstance(value, ast.Name) else frozenset(),
+            )
+        case (
+            ast.AnnAssign(target=ast.Name(id=name), value=ast.expr())
+            | ast.NamedExpr(target=ast.Name(id=name))
+        ):
+            return rebound(state, [name], frozenset())
+        case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name) | ast.ClassDef(name=name):
+            return rebound(state, [name], frozenset())
+        case ast.Import(names=names) | ast.ImportFrom(names=names):
+            return rebound(
+                state,
+                (alias.asname or alias.name.partition(".")[0] for alias in names),
+                frozenset(),
+            )
+        case _:
+            return state
+
+
+def aliases(sources: Mapping[str, ast.Module]) -> dict[Key, frozenset[Key]]:
+    """Each name a module of ``sources`` binds at its top to another name of it, with every name
+    it may be bound to as the module's top ends (``flow_bound``: ``remove = top`` in an ``if``
+    and ``remove = middle`` in its ``else`` give both), each by module: the one rule each scan,
+    the helpers of each and the openers of the write scan follow a module's aliases by."""
     return {
-        (module, name): (module, value.id)
+        (module, name): frozenset((module, target) for target in targets)
         for module, tree in sources.items()
-        for name, value in constants(tree).items()
-        if isinstance(value, ast.Name)
+        for name, targets in flow_bound(tree.body, {}, _alias_binding).items()
     }
 
 
 def reaching(
-    calls: Mapping[Key, list[Call]], bound: Mapping[Key, Key], stops: frozenset[Key]
+    calls: Mapping[Key, list[Call]], bound: Mapping[Key, frozenset[Key]], stops: frozenset[Key]
 ) -> frozenset[Key]:
     """Each function of ``calls``, but those of ``stops``, that makes a call it holds of no
     function or of the disk (a read or a write itself), or of a function this gives, and each
-    name of ``bound`` (``aliases``) bound to one."""
+    name of ``bound`` (``aliases``) that may be bound to one."""
     found = {
         key
         for key, made in calls.items()
@@ -1466,7 +1612,7 @@ def reaching(
     }
     while True:
         known = frozenset(found)
-        found.update(alias for alias, target in bound.items() if target in known)
+        found.update(alias for alias, targets in bound.items() if targets & known)
         found.update(
             key
             for key, made in calls.items()
@@ -1531,12 +1677,33 @@ def defaults(function: Function) -> list[ast.expr]:
     ]
 
 
+def signature_annotations(function: Function) -> list[ast.expr]:
+    """The annotations of ``function``'s parameters and of its return, which Python evaluates as
+    the ``def`` runs, or, under ``from __future__ import annotations``, whatever code reads its
+    ``__annotations__`` does (``typing.get_type_hints``, pydantic)."""
+    arguments = function.args
+    return [
+        annotation
+        for parameter in (
+            *arguments.posonlyargs,
+            *arguments.args,
+            *([] if arguments.vararg is None else [arguments.vararg]),
+            *arguments.kwonlyargs,
+            *([] if arguments.kwarg is None else [arguments.kwarg]),
+        )
+        if (annotation := parameter.annotation) is not None
+    ] + ([] if function.returns is None else [function.returns])
+
+
 def walk(node: ast.AST, scope: Scope, visitor: Visitor) -> None:
     """Take ``visitor`` through ``node``, which is in ``scope`` (the module's docstring): a
     definition's decorators, and a class's bases, in ``scope``; a class's body in a scope of its
-    own, where ``self`` and ``cls`` reach its methods; a function's defaults and body in the
-    scope ``visitor`` gives it; and each branch of a conditional expression that is a write
-    switch with whether the run alone takes it."""
+    own, where ``self`` and ``cls`` reach its methods; a function's defaults, the annotations of
+    its parameters and its return (``signature_annotations``) and its body in the scope
+    ``visitor`` gives it; an annotated assignment in a function's body without its annotation,
+    which Python neither evaluates nor stores anywhere code could evaluate it later; and each
+    branch of a conditional expression that is a write switch with whether the run alone takes
+    it."""
     match node:
         case ast.FunctionDef() | ast.AsyncFunctionDef() | ast.ClassDef():
             for outer in _evaluated_outside(node):
@@ -1550,11 +1717,16 @@ def walk(node: ast.AST, scope: Scope, visitor: Visitor) -> None:
                 )
                 return
             inner = visitor.enter(node, qualname, scope)
-            for default in defaults(node):
+            for default in (*defaults(node), *signature_annotations(node)):
                 walk(default, inner, visitor)
             walk_block(node.body, inner, visitor)
             return
         case _ if visitor.visit(node, scope):
+            return
+        case ast.AnnAssign(target=target, value=value) if scope.in_function:
+            walk(target, scope, visitor)
+            if value is not None:
+                walk(value, scope, visitor)
             return
         case ast.IfExp(test=test, body=body, orelse=orelse):
             branch = run_branch(test, scope, visitor.resolution)

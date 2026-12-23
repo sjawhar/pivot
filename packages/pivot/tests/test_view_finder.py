@@ -1,13 +1,10 @@
 """The parent's side of a child that imports through the run's earlier writes (`view_finder`):
-the records it gives the child of each path those writes change (`overlay_records`), the bytes
-of an object only a download publishes, which it gives each ask of the child
-(`object_answers.ObjectBytes`, `object_answers.asked`) until the child ended, and its own lookups
-through a prediction's view."""
+the records it gives the child of each path those writes change (`overlay_records`), the child
+it starts with them (`overlay_child`), and its own lookups through a prediction's view."""
 
 import contextlib
 import errno
 import importlib.machinery
-import logging
 import os
 import pathlib
 import sys
@@ -25,7 +22,6 @@ from pivot import (
     fingerprint,
     object_answers,
     path_walk,
-    read_warnings,
     restored_archive,
     restored_records,
     view_finder,
@@ -130,164 +126,13 @@ def test_an_extension_linked_to_an_object_that_stands_gets_no_private_copy(
     )
 
 
-def _helper_child(
-    root: pathlib.Path, keys: list[str], ask: tuple[int, int] | None
-) -> restored_records.RecordsBackend:
-    """A child's records of `proj/<key>.bin` for each of `keys`, a file of that object named by
-    its digest alone, asking this process for its bytes on `ask`."""
-    records = {
-        str(root / "proj" / f"{key}.bin"): restored_records.record(
-            0o100444, restored_records.digest_payload(key)
-        )
-        for key in keys
-    }
-    return restored_records.RecordsBackend(records, path_walk, ask)
-
-
-def _helper_failing_reads(
-    objects: dict[str, bytes], error: type[Exception]
-) -> "cache.ObjectReader":
-    def read(key: str) -> bytes | None:
-        if key not in objects:
-            raise error(f"no reader for {key}")
-        return objects[key]
-
-    return read
-
-
-@pytest.mark.parametrize("error", [ValueError, OSError], ids=["value-error", "os-error"])
-def test_an_ask_whose_read_raises_is_answered_as_failed_and_the_next_ask_served(
-    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture, error: type[Exception]
-) -> None:
-    """A child asks for the bytes of two objects only a download of the run publishes. The
-    remote read of the first raises. Pivot logs the error and answers that ask as failed, then
-    serves the second ask."""
-    root = tmp_path.resolve()
-    broken, kept = "0123456789abcdef", xxhash.xxh64(b"kept\n").hexdigest()
-    published = cache.Published(
-        root / "cache", read_object=_helper_failing_reads({kept: b"kept\n"}, error)
-    )
-    published.add_row([broken, kept], {})
-
-    with object_answers.asked(
-        object_answers.ObjectBytes(published, frozenset({broken, kept}))
-    ) as ask:
-        child = _helper_child(root, [broken, kept], ask)
-        with pytest.raises(OSError, match="could not read"):
-            child.read_bytes(str(root / "proj" / f"{broken}.bin"))
-        read = child.read_bytes(str(root / "proj" / f"{kept}.bin"))
-
-    assert read == b"kept\n"
-    assert f"no reader for {broken}" in caplog.text
-
-
-_HELD_LOGGER = read_warnings.holdable_logger("tests.test_view_finder.remote")
-
-
-def _helper_warned_reads(key: str) -> bytes | None:
-    _HELD_LOGGER.warning("Could not read object %s from the remote", key)
-    return None
-
-
-@pytest.mark.parametrize(
-    ("held", "warned"),
-    [
-        pytest.param(True, False, id="a-context-that-holds-warnings-back"),
-        pytest.param(False, True, id="a-context-that-shows-them"),
-    ],
-)
-def test_a_childs_ask_warns_in_the_context_that_made_the_child(
-    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture, held: bool, warned: bool
-) -> None:
-    """A child asks for the bytes of an object whose remote read fails and warns. Made where the
-    command holds back the warnings of a stage it does not show (`pivot status` of a target, RPC
-    `explain`), the ask's read warns nothing, as the same read in that context does; made where
-    warnings show, it warns."""
-    root = tmp_path.resolve()
-    published = cache.Published(root / "cache", read_object=_helper_warned_reads)
-    published.add_row([_KEY], {})
-    caplog.set_level(logging.WARNING, logger=_HELD_LOGGER.name)
-
-    with read_warnings.held_back_in_context() if held else contextlib.nullcontext():
-        objects = object_answers.ObjectBytes(published, frozenset({_KEY}))
-        with (
-            object_answers.asked(objects) as ask,
-            pytest.raises(OSError, match="could not read"),
-        ):
-            _helper_child(root, [_KEY], ask).read_bytes(str(root / "proj" / f"{_KEY}.bin"))
-
-    assert (f"Could not read object {_KEY}" in caplog.text) is warned
-
-
-def test_a_copy_of_a_childs_ask_end_left_open_does_not_hold_the_block(
-    tmp_path: pathlib.Path,
-) -> None:
-    """A process a child's import started and left running holds a copy of the child's end of
-    the pipe it asks on, which nothing closes until that process exits. The child asks once and
-    ends; the block ends then, its serve with it, without waiting for the copy to close."""
-    root = tmp_path.resolve()
-    objects = object_answers.ObjectBytes(_helper_downloaded(root, {_KEY: _DATA}), frozenset({_KEY}))
-    copies = list[int]()
-    reads = list[bytes]()
-    ended = threading.Event()
-
-    def child_ends() -> None:
-        with object_answers.asked(objects) as ask:
-            assert ask is not None
-            copies.append(os.dup(ask[0]))
-            reads.append(
-                _helper_child(root, [_KEY], ask).read_bytes(str(root / "proj" / f"{_KEY}.bin"))
-            )
-        ended.set()
-
-    block = threading.Thread(target=child_ends, daemon=True)
-    block.start()
-    try:
-        assert ended.wait(5), "the block waited for the copy of the child's end to close"
-    finally:
-        for fd in copies:
-            os.close(fd)
-        block.join(5)
-
-    assert reads == [_DATA]
-
-
-def test_a_block_whose_end_of_the_serve_is_interrupted_still_closes_its_ends_and_the_serve(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Ctrl-C reaches the block while it ends the serve (`object_answers._end_serve`): the block
-    still closes its own ends of the pipes, so the serve, whose asks then end, ends and closes
-    its ends too, and the interrupt goes on."""
-    root = tmp_path.resolve()
-    objects = object_answers.ObjectBytes(_helper_downloaded(root, {_KEY: _DATA}), frozenset({_KEY}))
-    running = set(threading.enumerate())
-    held = list[int]()
-
-    def interrupted(asked: int, answer: int) -> None:
-        del asked, answer
-        raise KeyboardInterrupt
-
-    monkeypatch.setattr(object_answers, "_end_serve", interrupted)
-    with pytest.raises(KeyboardInterrupt), object_answers.asked(objects) as ask:
-        assert ask is not None
-        held.extend(ask)
-    serves = [thread for thread in threading.enumerate() if thread not in running]
-    for thread in serves:
-        thread.join(5)
-
-    assert [thread.name for thread in serves if thread.is_alive()] == []
-    for fd in held:
-        with pytest.raises(OSError, match="Bad file descriptor"):
-            os.fstat(fd)
-
-
 @pytest.mark.parametrize("refused", ["second-pipe", "serve-thread"])
 def test_a_child_whose_asks_cannot_be_served_gives_no_report_and_leaves_no_descriptor_open(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, refused: str
 ) -> None:
     """The system refuses the second pipe of a child's asks, or the thread that answers them
-    (`asked`): the child is not started, its report is none, with why, and no descriptor made
-    for it stays open."""
+    (`object_answers.asked`): the child is not started (`overlay_child`), its report is none,
+    with why, and no descriptor made for it stays open."""
     root = tmp_path.resolve()
     objects = object_answers.ObjectBytes(_helper_downloaded(root, {_KEY: _DATA}), frozenset({_KEY}))
     pipe, start = os.pipe, threading.Thread.start

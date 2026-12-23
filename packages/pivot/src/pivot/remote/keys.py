@@ -137,10 +137,12 @@ class RowVersion(NamedTuple):
 
 
 async def _write_all_async(fd: int, data: bytes) -> None:
-    """Write all bytes to fd asynchronously, handling partial writes."""
+    """Write all bytes to fd on a thread, handling partial writes; a cancel waits for the write
+    under way (``to_its_end``), so the caller's ``finally`` closes no descriptor a write still
+    uses, whose number a later open could take."""
     written = 0
     while written < len(data):
-        n = await asyncio.to_thread(os.write, fd, data[written:])
+        n = await to_its_end(functools.partial(os.write, fd, data[written:]))
         if n == 0:
             raise OSError("os.write returned 0")
         written += n
@@ -245,6 +247,52 @@ def check_digest(expected_hash: str, actual_hash: str, location: str) -> None:
         )
 
 
+async def to_its_end[T](call: Callable[[], T]) -> T:
+    """What ``call`` returns, run on a thread of its own (``asyncio.to_thread``) so a blocking
+    call holds up no other task of the loop, and awaited to its end even where the awaiting task
+    is cancelled meanwhile, whose cancellation then goes on: a thread the task stopped waiting
+    for would go on holding what ``call`` takes (a lock, a staged file) past the task's end."""
+    running = asyncio.ensure_future(asyncio.to_thread(call))
+    cancelled: asyncio.CancelledError | None = None
+    while not running.done():
+        try:
+            await asyncio.wait([running])
+        except asyncio.CancelledError as error:
+            cancelled = error
+    if cancelled is not None:
+        if not running.cancelled():
+            _ = running.exception()
+        raise cancelled
+    return running.result()
+
+
+def _staged(stack: contextlib.ExitStack, local_path: Path, *, overwrite: bool) -> Path:
+    """The empty temporary file ``atomic_download`` writes the object into, removed as ``stack``
+    closes; for a cache object, staged under its prefix's lock (``cache.staged_cache_file``)."""
+    if not overwrite:
+        return stack.enter_context(cache.staged_cache_file(local_path))
+    config.make_dirs(local_path.parent)
+    # A directory another process removed after this run made it is made again
+    fd, name = config.again_in_made_dir(
+        local_path.parent,
+        functools.partial(tempfile.mkstemp, dir=local_path.parent, prefix=".pivot_download_"),
+    )
+    os.close(fd)
+    tmp_path = local_path.with_name(os.path.basename(name))
+    stack.callback(tmp_path.unlink, missing_ok=True)
+    return tmp_path
+
+
+def _placed(tmp_path: Path, local_path: Path, *, overwrite: bool, readonly: bool) -> None:
+    """The verified download at ``tmp_path`` placed at ``local_path``."""
+    if readonly:
+        os.chmod(tmp_path, 0o444)
+    if overwrite:
+        os.replace(tmp_path, local_path)
+    else:
+        _ = cache.publish_cache_object(tmp_path, local_path)
+
+
 async def atomic_download(
     local_path: Path,
     download_verified: Callable[[Path], Awaitable[None]],
@@ -256,7 +304,10 @@ async def atomic_download(
 
     ``download_verified`` writes the object into the existing temporary file it is given and
     raises unless the bytes match their expected hash; only then does the file reach
-    ``local_path``, so a failed or corrupt download leaves nothing behind.
+    ``local_path``, so a failed or corrupt download leaves nothing behind. The staging, a wait
+    for the cache prefix's lock included, the placing and the cleanup each run on a thread of
+    their own (``to_its_end``), so a download waiting for that lock holds up no other request of
+    the loop, and a cancelled download ends only once its staged file and lock are let go.
 
     Args:
         overwrite: Replace an existing file at local_path. When False, local_path is a cache
@@ -264,25 +315,14 @@ async def atomic_download(
             download is staged so a killed one is swept (``cache.staged_cache_file``).
         readonly: If True, set file permissions to 0o444 (for cache files).
     """
-    with contextlib.ExitStack() as stack:
-        if overwrite:
-            config.make_dirs(local_path.parent)
-            # A directory another process removed after this run made it is made again
-            fd, name = config.again_in_made_dir(
-                local_path.parent,
-                functools.partial(
-                    tempfile.mkstemp, dir=local_path.parent, prefix=".pivot_download_"
-                ),
-            )
-            os.close(fd)
-            tmp_path = local_path.with_name(os.path.basename(name))
-            stack.callback(tmp_path.unlink, missing_ok=True)
-        else:
-            tmp_path = stack.enter_context(cache.staged_cache_file(local_path))
+    stack = contextlib.ExitStack()
+    try:
+        tmp_path = await to_its_end(
+            functools.partial(_staged, stack, local_path, overwrite=overwrite)
+        )
         await download_verified(tmp_path)
-        if readonly:
-            os.chmod(tmp_path, 0o444)
-        if overwrite:
-            os.replace(tmp_path, local_path)
-        else:
-            _ = cache.publish_cache_object(tmp_path, local_path)
+        await to_its_end(
+            functools.partial(_placed, tmp_path, local_path, overwrite=overwrite, readonly=readonly)
+        )
+    finally:
+        await to_its_end(stack.close)

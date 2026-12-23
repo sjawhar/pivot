@@ -51,19 +51,6 @@ def threads() -> int | None:
         return None
 
 
-def readable_by(until: float) -> Callable[[int], bool]:
-    """A wait for a descriptor to be readable until `until` (`time.monotonic`), which says
-    whether it is: this interpreter's own asks for an object's bytes wait for Pivot's answer no
-    later than its report is due (`restored_records.RecordsBackend.bound_asks`)."""
-
-    def readable(fd: int) -> bool:
-        poller = select.poll()
-        poller.register(fd, select.POLLIN)
-        return bool(poller.poll(max(0.0, until - time.monotonic()) * 1000))
-
-    return readable
-
-
 def forked[**P](
     deadline: Deadline,
     backend: restored_records.RecordsBackend,

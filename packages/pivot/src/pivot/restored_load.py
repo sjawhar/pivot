@@ -79,8 +79,8 @@ if TYPE_CHECKING:
     class Archives(Protocol):
         """zipimport's reads of an archive (`restored_archive`): its directory, a module's spec
         from it, each reading only what it needs, zipimport's member reader served from the
-        bytes of the archives the run's writes change, and whether the program replaced a
-        reader zipimport's path hook calls as it makes a finder."""
+        bytes of the archives the run's writes change, and whether the program replaced zipimport
+        code on the data path, which then reads each archive as the disk stood before the run."""
 
         def table(self, read: Read, size: int) -> Members | None: ...
         def spec_from_table(
@@ -89,7 +89,7 @@ if TYPE_CHECKING:
         def serve_data(
             self, restored: Callable[[str], tuple[Read, int] | None]
         ) -> Callable[[], None] | None: ...
-        def finder_reader_replaced(self) -> bool: ...
+        def data_path_replaced(self) -> bool: ...
 
 
 PLATFORM_LIMIT_PREFIX = "Pivot prediction platform limit:"
@@ -293,8 +293,8 @@ class Overlay:
         self._patches: list[tuple[Any, str, Any]] = []
         self.unmodelled: list[tuple[str, str]] = []
         self.noted: Callable[[str], None] | None = noted
-        # Owned by `run_startup`: whether site's startup runs now, the modules held once it
-        # ended (None before it ran), and the thread that ran it (`of_startup`).
+        # Owned by `run_startup`: whether site's startup runs now, the modules whose code is
+        # startup's once it ended (None before it ran), and the thread that ran it (`of_startup`).
         self._starting: bool = False
         self._startup_held: frozenset[str] | None = None
         self._program_thread: int | None = None
@@ -548,55 +548,82 @@ class Overlay:
     def of_startup(self) -> bool:
         """Whether the code that runs now is startup's (`run_startup`): site's startup itself,
         while it runs; after it, code on a thread other than the one that ran startup (where
-        Pivot's program imports what it measures) whose stack runs no code of a module that
-        startup's end did not hold, so code only of startup's modules, the import system's and
-        Pivot's (`__main__` included: a finder Pivot's program adds runs on every thread's
-        lookups): a thread startup started, running startup's code or the standard library's
-        alone. A child Pivot starts takes the imports of startup's code as they are, as the start
-        it models does, so a note their loads make is no note of the imports it measures,
-        whenever it is made; a task of a package's on such a thread runs code of the package's,
-        and its note counts."""
+        Pivot's program imports what it measures, so a note made there always counts) whose
+        stack, outside the import system's code and Pivot's lookup (`__main__` included: a finder
+        Pivot's program adds runs on every thread's lookups), shows code of modules whose code is
+        startup's (`run_startup`) and of no other: a thread startup started, running startup's
+        code alone. A thread whose stack shows no such frame, as where only C code runs, is no
+        thread of startup's, and its note counts, as does that of a task of a package's on a
+        thread startup started, which runs code of the package's. A child Pivot starts takes the
+        imports of startup's code as they are, as the start it models does, so a note their loads
+        make is no note of the imports it measures, whenever it is made."""
         if self._starting:
             return True
         held = self._startup_held
         if held is None or _thread.get_ident() == self._program_thread:
             return False
+        shown = False
         frame = sys._getframe(1)  # pyright: ignore[reportPrivateUsage]
         while frame is not None:
             if id(frame.f_globals) not in self._lookup_code:
                 name = frame.f_globals.get("__name__")
-                if name != "__main__" and name not in held:
-                    return False
+                if name != "__main__":
+                    if name not in held:
+                        return False
+                    shown = True
             frame = frame.f_back
-        return True
+        return shown
 
-    def run_startup(self, main: "Callable[[], object]") -> None:
-        """Run site's startup `main` as startup's code (`of_startup`), with each setuptools
-        editable finder patched before each lookup of `sys.meta_path` it makes."""
+    def run_startup(
+        self, main: "Callable[[], object]", start_held: frozenset[str]
+    ) -> frozenset[str]:
+        """Run site's startup `main` as startup's code (`of_startup`); the modules it first
+        loaded. Once it ended, the modules whose code is startup's are those, with `start_held`,
+        the modules this interpreter held once it imported `io`, `os` and `site`
+        (`start_imports`), before its program imported anything else, as a normal start does: so
+        both children Pivot starts judge a stack by one set, whatever their programs imported
+        before startup. One gap stays: a module the confirming interpreter's program loaded
+        before startup that startup imports too is startup's in a probe child, whose program
+        loads none, but not in that interpreter, which so counts a note the probe child drops: it
+        refuses more, never less."""
+        self._program_thread = _thread.get_ident()
+        before = frozenset(sys.modules)
+        self._starting = True
+        try:
+            main()
+        finally:
+            self._starting = False
+            loaded = frozenset(sys.modules) - before
+            self._startup_held = start_held | loaded
+        return loaded
+
+    def patch_lookups(self) -> "Callable[[], None]":
+        """Have each lookup of `sys.meta_path` patch each setuptools editable finder first
+        (`patch_finders`), until the call this gives undoes it, on every exit."""
         find_spec: Callable[..., object] = _bootstrap._find_spec
+        patching = [True]
 
         # Each lookup of `sys.meta_path` goes through `_find_spec`: the import system's own, which
         # `__import__` and `importlib.import_module` call (so `importlib.resources.files` and an
-        # entry point's `load` too), and `importlib.util.find_spec`'s copy of it; none of them
-        # raises an audit event before it asks the finders.
+        # entry point's `load` too), and `importlib.util.find_spec`'s copy of it. Only
+        # `__import__` raises an audit event before it asks the finders, so a hook on that event
+        # would miss the others.
         def finding(name: str, path: object, target: object = None) -> object:
-            if self._starting:
+            if patching:
                 self.patch_finders()
             return find_spec(name, path, target)
 
         for module in (_bootstrap, sys.modules.get("importlib.util")):
             if module is not None:
                 vars(module)["_find_spec"] = finding
-        self._program_thread = _thread.get_ident()
-        self._starting = True
-        try:
-            main()
-        finally:
-            self._starting = False
-            self._startup_held = frozenset(sys.modules)
+
+        def undo() -> None:
+            patching.clear()
             for module in (_bootstrap, sys.modules.get("importlib.util")):
                 if module is not None and vars(module).get("_find_spec") is finding:
                     vars(module)["_find_spec"] = find_spec
+
+        return undo
 
     def _class_reads(self, loader: type) -> "tuple[str | None, bool]":
         """The first of `get_data` and `path_stats` that the class `loader` resolves to another
@@ -777,12 +804,12 @@ class Overlay:
     ) -> "importlib.machinery.ModuleSpec | None":
         """The spec the entry `entry`'s finder `finder` gives `name`: zipimport's own finder and
         loader for an archive that stands and the writes leave untouched, which package readers
-        identify by class, and for any archive where the program replaced a reader zipimport's
-        path hook calls as it makes a finder, whose code then reads the archive from the disk as
-        it stands (the accepted file-read case); for an archive the writes change or one that no
-        longer stands, the answer of a held zipimport finder no path hook makes for `entry` read
-        through the backend (`_held_archive_spec`), and for no finder or another zipimport
-        finder, the finder a new worker's path hooks make, read through the backend
+        identify by class, and for any archive where the program replaced zipimport code on the
+        data path (`Archives.data_path_replaced`), which then reads the archive from the disk as
+        it stood before the run (the accepted file-read case); for an archive the writes change
+        or one that no longer stands, the answer of a held zipimport finder no path hook makes
+        for `entry` read through the backend (`_held_archive_spec`), and for no finder or another
+        zipimport finder, the finder a new worker's path hooks make, read through the backend
         (`_hooked_spec`); Python's filesystem finder's lookup read through the backend; and any
         other finder asked as it is."""
         if is_zipimporter(finder):
@@ -799,7 +826,7 @@ class Overlay:
                     except OSError:
                         pass
                 return finder.find_spec(name, target)
-            if self._archives.finder_reader_replaced():
+            if self._archives.data_path_replaced():
                 self._as_it_is("zipimporter", finder, name)
                 return finder.find_spec(name, target)
             if not hooks_make_archive_finder(finder, entry):
@@ -842,11 +869,11 @@ class Overlay:
         leave it, answers: the first hook in `sys.path_hooks` that takes it, as the import system
         asks them; zipimport's where a file stands at or above it (`_archive`) and
         `FileFinder.path_hook`'s where it is a directory, each read through the backend, any
-        other asked as it is, zipimport's too where the program replaced a reader it calls as
-        it makes a finder (`Archives.finder_reader_replaced`)."""
+        other asked as it is, zipimport's too where the program replaced zipimport code on the
+        data path (`Archives.data_path_replaced`)."""
         directory = self._absolute(entry)
         for hook in tuple(sys.path_hooks):
-            if hook is _zipimport.zipimporter and not self._archives.finder_reader_replaced():
+            if hook is _zipimport.zipimporter and not self._archives.data_path_replaced():
                 archive = self._archive(entry)
                 if archive is None:
                     continue
@@ -1321,12 +1348,21 @@ class _EditableFind:
 def start_path_off() -> "list[str]":
     """Take the program's own search path entry (none in safe-path mode) off `sys.path`, as a
     child Pivot starts with `-S` does before it imports anything but `sys` and this file, so that
-    no file of Pivot's working directory under `-c` replaces a module it or `run_site` imports:
-    `os` and `site` too, where frozen modules are off. The entry, which `run_site` puts back
-    (`start_path_back` where no startup runs)."""
+    no file of Pivot's working directory under `-c` replaces a module it or `run_site` imports
+    (`os` and `site` among them, where frozen modules are off). The entry, which `run_site` puts
+    back (`start_path_back` where no startup runs)."""
     first = [] if sys.flags.safe_path else sys.path[:1]
     del sys.path[: len(first)]
     return first
+
+
+def start_imports() -> frozenset[str]:
+    """Import `io`, `os` and `site`, as a normal start does before anything else, and give the
+    modules this interpreter holds then (`Overlay.run_startup`). Each child Pivot starts that
+    runs site's startup calls it before any import of its own loads a module from a file."""
+    for name in ("io", "os", "site"):
+        __import__(name)
+    return frozenset(sys.modules)
 
 
 def pythonpath_back(fields: "Sequence[str]") -> "list[str]":
@@ -1360,19 +1396,22 @@ def run_site(
     first: "Sequence[str]",
     added: "Sequence[str]",
     imports: "Sequence[str]" = (),
+    *,
+    start_held: frozenset[str],
 ) -> frozenset[str]:
     """Run site's startup (`site.main()`), which an interpreter Pivot starts with `-S` skipped,
     then import `imports`, through `overlay`, installed for them with `path_finder`: their
-    imports go through its lookup, each editable finder startup installs is patched before each
-    lookup of `sys.meta_path` startup makes (`Overlay.run_startup`), and `site`'s own checks of
-    each path, listing of each site directory, `os.lstat` and read of each `.pth` file, and
-    `venv`'s read of the venv's `pyvenv.cfg` with the builtin `open`, which bypass the import
-    system, go through its reads, each recorded where it records facts. A `.pth` line runs
-    with `site`'s `exec` and `open` the builtins, but the `os`, `io` and `venv` of `site`'s
-    namespace are Pivot's while startup runs, which a line that uses them without importing them
-    meets. A loader note startup's code makes is startup's (`Overlay.of_startup`). The modules
-    site's startup imported. A normal start imports `os`, `io` and `site` before its startup; so
-    does this.
+    imports go through its lookup, each editable finder startup or those imports install is
+    patched before each lookup of `sys.meta_path` they make (`Overlay.patch_lookups`), and
+    `site`'s own checks of each path, listing of each site directory, `os.lstat` and read of
+    each `.pth` file, and `venv`'s read of the venv's `pyvenv.cfg` with the builtin `open`, which
+    bypass the import system, go through its reads, each recorded where it records facts. A
+    `.pth` line runs with `site`'s `exec` and `open` the builtins, but the `os`, `io` and `venv`
+    of `site`'s namespace are Pivot's while startup runs, which a line that uses them without
+    importing them meets. A loader note startup's code makes is startup's
+    (`Overlay.of_startup`), and `start_held`, what `start_imports` gave the caller, is the rest
+    of the modules whose code is startup's (`Overlay.run_startup`). The modules site's startup
+    imported.
 
     `first` is the entry `start_path_off` took off, and `added` the entries `PYTHONPATH` adds
     (`pythonpath_back`). A normal start has the entries of its environment on its path as its
@@ -1415,17 +1454,19 @@ def run_site(
     try:
         through = {"os": _SiteOs(overlay, os), "io": site_io, "venv": venv_through}
         namespace.update(through)
-        before = frozenset(sys.modules)
         sys.path[:0] = added
+        undo = overlay.patch_lookups()
         try:
-            overlay.run_startup(site.main)
+            try:
+                imported = overlay.run_startup(site.main, start_held)
+            finally:
+                sys.path[:0] = first
+                for name in held:
+                    put_back(name)
+            for name in imports:
+                __import__(name)
         finally:
-            sys.path[:0] = first
-            for name in held:
-                put_back(name)
-        imported = frozenset(sys.modules) - before
-        for name in imports:
-            __import__(name)
+            undo()
     finally:
         # The caller installs the overlay again for its own imports, from what startup left.
         overlay.close()

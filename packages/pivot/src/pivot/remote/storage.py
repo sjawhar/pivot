@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import concurrent.futures
 import contextlib
+import contextvars
 import functools
+import getpass
 import logging
 import os
 import threading
@@ -14,7 +17,6 @@ from pivot.remote import batch, keys
 from pivot.remote import config as remote_config
 
 if TYPE_CHECKING:
-    import concurrent.futures
     from collections.abc import (
         AsyncGenerator,
         AsyncIterator,
@@ -31,6 +33,7 @@ if TYPE_CHECKING:
     import aioboto3
     import aiohttp
     from aiobotocore.config import AioConfig
+    from aiobotocore.session import AioSession
     from botocore.exceptions import BotoCoreError, ClientError
     from types_aiobotocore_s3 import S3Client
     from types_aiobotocore_s3.type_defs import (
@@ -47,18 +50,19 @@ logger = logging.getLogger(__name__)
 STREAM_CHUNK_SIZE = 8 * 1024 * 1024  # 8MB chunks for streaming
 STREAM_READ_TIMEOUT = 60  # Seconds to wait for each chunk read
 # How long the end of the process waits for its S3 requests to stop (`_S3Loop.close`).
-_S3_LOOP_CLOSE_S = 1.0
+_S3_LOOP_CLOSE_S = 2.0
 # The most cache hashes a listing gives the loop that awaits it at once (`S3Remote.iter_hashes`).
 _HASHES_AT_ONCE = 1000
 
 
 class _S3Loop:
     """The event loop, on a daemon thread of its own, that every S3 request of this process runs
-    on (`_on_s3_loop`), each call a task of its own, whichever thread or loop asks for it: a
-    remote's one session resolves its credentials there once for all its calls, where a session
-    for each asking thread would resolve them again (an STS call, a `credential_process` run or
-    an MFA prompt each), and the lock refreshable credentials take stays on this one loop, while a
-    slow request holds up no other. Once it ended, as the process ends, it takes no request."""
+    on (`_run_on_s3_loop`), each call a task of its own, whichever thread or loop asks for it: a
+    remote's one session resolves its credentials there, once for all its calls (its clients are
+    opened under a lock, `S3Remote._client`), where a session for each asking thread would resolve
+    them again (an STS call, a `credential_process` run or an MFA prompt each), and the lock
+    refreshable credentials take stays on this one loop, while a slow request holds up no other.
+    Once it ended, as the process ends, it takes no request."""
 
     def __init__(self) -> None:
         self.pid: int = os.getpid()
@@ -66,7 +70,7 @@ class _S3Loop:
         self._lock: threading.Lock = threading.Lock()
         self._ended: bool = False
         self._thread: threading.Thread = threading.Thread(
-            target=self.loop.run_forever, name="pivot-s3", daemon=True
+            target=self._serve, name="pivot-s3", daemon=True
         )
         try:
             self._thread.start()
@@ -74,37 +78,76 @@ class _S3Loop:
             self.loop.close()
             raise
 
-    def run[T](self, work: Coroutine[object, object, T]) -> concurrent.futures.Future[T]:
-        """`work`, scheduled on the loop; a `RemoteError`, with `work` closed, once it ended."""
+    def run[T](self, work: Coroutine[object, object, T]) -> _Request[T]:
+        """`work`, run as a task on the loop; a `RemoteError`, with `work` closed, once it
+        ended."""
         with self._lock:
             if self._ended:
                 work.close()
                 raise exceptions.RemoteError("Pivot's S3 requests have ended: the process ends")
-            return asyncio.run_coroutine_threadsafe(work, self.loop)
+            return _Request(self.loop, work)
+
+    def _serve(self) -> None:
+        """Run the loop until it is stopped (`close`); then, on this same thread, cancel each
+        request still running, close its asynchronous generators and close it: a request that
+        held the loop past the wait of `close` is cancelled once it lets go, and no task is left
+        pending in a loop that ended."""
+        self.loop.run_forever()
+        running = asyncio.all_tasks(self.loop)
+        for task in running:
+            task.cancel()
+        if running:
+            self.loop.run_until_complete(asyncio.gather(*running, return_exceptions=True))
+        self.loop.run_until_complete(self.loop.shutdown_asyncgens())
+        self.loop.close()
 
     def close(self) -> None:
-        """Cancel each request still running, then stop the loop, waiting for each at most
-        `_S3_LOOP_CLOSE_S`: a request its cancel does not reach holds up no end of the
-        process."""
+        """Take no request more, and stop the loop, whose thread cancels each request still
+        running and closes the loop (`_serve`), waiting for that at most `_S3_LOOP_CLOSE_S`: a
+        request that holds the loop, which no cancel reaches, holds up no end of the process."""
         if self.pid != os.getpid():
             return
         with self._lock:
             if self._ended:
                 return
             self._ended = True
-
-        async def cancelled() -> None:
-            running = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
-            for task in running:
-                task.cancel()
-            await asyncio.gather(*running, return_exceptions=True)
-
-        with contextlib.suppress(TimeoutError):
-            asyncio.run_coroutine_threadsafe(cancelled(), self.loop).result(_S3_LOOP_CLOSE_S)
         self.loop.call_soon_threadsafe(self.loop.stop)
         self._thread.join(_S3_LOOP_CLOSE_S)
-        if not self._thread.is_alive():
-            self.loop.close()
+
+
+class _Request[T]:
+    """An S3 request's task on the loop of S3 requests (`_S3Loop.run`), asked for from another
+    thread: its outcome, set once the task ended, and its cancel, after which that outcome still
+    comes only once the task ended, so the caller can wait for what the request does as it is
+    cancelled (`_run_on_s3_loop`)."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, work: Coroutine[object, object, T]) -> None:
+        self.outcome: concurrent.futures.Future[T] = concurrent.futures.Future()
+        self._loop: asyncio.AbstractEventLoop = loop
+        self._task: asyncio.Task[T] | None = None
+        loop.call_soon_threadsafe(self._start, work)
+
+    def _start(self, work: Coroutine[object, object, T]) -> None:
+        self._task = self._loop.create_task(work)
+        self._task.add_done_callback(self._ended)
+
+    def _ended(self, task: asyncio.Task[T]) -> None:
+        if task.cancelled():
+            self.outcome.cancel()
+        elif (error := task.exception()) is not None:
+            self.outcome.set_exception(error)
+        else:
+            self.outcome.set_result(task.result())
+
+    def cancel(self) -> None:
+        """Cancel the task, from any thread; a loop that already closed cancelled it as it
+        ended (`_S3Loop._serve`)."""
+        with contextlib.suppress(RuntimeError):
+            self._loop.call_soon_threadsafe(self._cancel)
+
+    def _cancel(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
 
 
 _s3_loop: _S3Loop | None = None
@@ -139,25 +182,118 @@ def _forget_s3_loop() -> None:
 os.register_at_fork(after_in_child=_forget_s3_loop)
 
 
-async def _on_s3_loop[T](make: Callable[[], Coroutine[object, object, T]]) -> T:
+class _Asking:
+    """The loop that asked for an S3 request the loop of S3 requests runs, which asks the MFA
+    code the request's credentials need on its own thread (`_prompted`): an interrupt there ends
+    the prompt as `getpass` ends it, with the terminal's echo restored, where a prompt on the
+    daemon thread of the loop of S3 requests would be left reading with echo off as the process
+    ends. The loop of S3 requests waits for the code; once the asking loop gave the request up,
+    no code is waited for."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.loop: asyncio.AbstractEventLoop = loop
+        self._lock: threading.Lock = threading.Lock()
+        self._answers: list[concurrent.futures.Future[str]] = []
+        self._ended: bool = False
+
+    def ask(self, prompt: str) -> str:
+        """The code `prompt` asks for, asked on the asking loop's thread (`_prompt_for`)."""
+        answer = concurrent.futures.Future[str]()
+        with self._lock:
+            if self._ended:
+                raise EOFError("the S3 request that needs an MFA code was given up")
+            self._answers.append(answer)
+        try:
+            self.loop.call_soon_threadsafe(_prompt_for, answer, prompt)
+        except RuntimeError as error:
+            raise EOFError("the loop that asked for the S3 request has ended") from error
+        return answer.result()
+
+    def end(self, _request: object) -> None:
+        """The asking loop has the request's outcome, or gave it up: no code is waited for."""
+        with self._lock:
+            self._ended = True
+            answers = list(self._answers)
+        for answer in answers:
+            answer.cancel()
+
+
+_asking: contextvars.ContextVar[_Asking | None] = contextvars.ContextVar(
+    "pivot_s3_asking", default=None
+)
+
+
+def _prompt_for(answer: concurrent.futures.Future[str], prompt: str) -> None:
+    """On the asking loop's thread: give `answer` the code `getpass` reads for `prompt`; where
+    the prompt ends with none (an interrupt), fail `answer` and let the interrupt go on there."""
+    if answer.done():
+        return
+    try:
+        code = getpass.getpass(prompt)
+    except BaseException:
+        with contextlib.suppress(concurrent.futures.InvalidStateError):
+            answer.set_exception(EOFError("the MFA prompt ended with no code"))
+        raise
+    with contextlib.suppress(concurrent.futures.InvalidStateError):
+        answer.set_result(code)
+
+
+def _prompted(prompt: str) -> str:
+    """The MFA code an assume-role profile's credentials need, botocore's prompter for each
+    remote's session (`_asked_on_the_asking_thread`): asked on the thread of the loop that asked
+    for the S3 request (`_Asking`), here where none did."""
+    asking = _asking.get()
+    return getpass.getpass(prompt) if asking is None else asking.ask(prompt)
+
+
+def _asked_on_the_asking_thread(session: AioSession) -> None:
+    """Have `session` ask the MFA code of an assume-role profile through `_prompted`. botocore
+    takes a prompter only as it makes the provider, which aiobotocore makes with none, so the
+    provider's own is replaced before the session first resolves credentials."""
+    resolver = session.get_component("credential_provider")
+    assume_role = resolver.get_provider("assume-role")
+    assume_role._prompter = _prompted
+
+
+async def _run_on_s3_loop[T](make: Callable[[], Coroutine[object, object, T]]) -> T:
     """What the coroutine `make` makes gives, made only once this process's loop of S3 requests
-    stands (`_s3_loop_here`) and run on it, whichever loop awaits it; a `RemoteError` where that
-    loop cannot start or ended."""
+    stands (`_s3_loop_here`) and run on it, whichever loop awaits it, which asks any MFA code the
+    request needs (`_Asking`); a `RemoteError` where the loop of S3 requests cannot start or
+    ended. A caller cancelled while it waits cancels the request, and its cancellation goes on
+    only once the request ended: a download's staged file is removed, and no progress callback
+    or result of the request comes, after it."""
     s3_loop = _s3_loop_here()
-    if asyncio.get_running_loop() is s3_loop.loop:
+    caller = asyncio.get_running_loop()
+    if caller is s3_loop.loop:
         return await make()
-    return await asyncio.wrap_future(s3_loop.run(make()))
+    asking = _Asking(caller)
+    token = _asking.set(asking)
+    try:
+        request = s3_loop.run(make())
+    finally:
+        _asking.reset(token)
+    request.outcome.add_done_callback(asking.end)
+    outcome = asyncio.wrap_future(request.outcome)
+    try:
+        return await asyncio.shield(outcome)
+    except asyncio.CancelledError:
+        asking.end(None)
+        request.cancel()
+        while not outcome.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait([outcome])
+        raise
 
 
-def _on_the_s3_loop[**P, T](
+def _s3_client_method[**P, T](
     method: Callable[P, Coroutine[object, object, T]],
 ) -> Callable[P, CoroutineType[Any, Any, T]]:
     """`method`, an `S3Remote` call that opens a client, run on the loop of S3 requests
-    (`_on_s3_loop`)."""
+    (`_run_on_s3_loop`), the one loop where a client opens (`S3Remote._client`)."""
 
     @functools.wraps(method)
     async def on_loop(*args: P.args, **kwargs: P.kwargs) -> T:
-        return await _on_s3_loop(lambda: method(*args, **kwargs))
+        return await _run_on_s3_loop(lambda: method(*args, **kwargs))
 
     return on_loop
 
@@ -428,10 +564,14 @@ async def _stream_upload(
     source: Path | bytes,
 ) -> None:
     """Upload a local file, or bytes held in memory, to S3: one ``put_object`` up to
-    ``STREAM_CHUNK_SIZE``, a multipart upload above it, so a large file is never read whole."""
+    ``STREAM_CHUNK_SIZE``, a multipart upload above it, so a large file is never read whole.
+    Each read of the file runs on a thread of its own (``keys.to_its_end``), so a slow disk
+    holds up no other request on the loop of S3 requests, and a cancel waits for the read under
+    way before the file is closed."""
     with keys.open_upload(source) as opened:
         if opened.size <= STREAM_CHUNK_SIZE:
-            await s3.put_object(Bucket=bucket, Key=key, Body=opened.body.read())
+            body = await keys.to_its_end(opened.body.read)
+            await s3.put_object(Bucket=bucket, Key=key, Body=body)
             return
 
         # For large files, use multipart upload
@@ -440,8 +580,11 @@ async def _stream_upload(
         parts = list[_MultipartPart]()
 
         try:
-            chunks = iter(lambda: opened.body.read(STREAM_CHUNK_SIZE), b"")
-            for part_number, chunk in enumerate(chunks, start=1):
+            part_number = 0
+            while chunk := await keys.to_its_end(
+                functools.partial(opened.body.read, STREAM_CHUNK_SIZE)
+            ):
+                part_number += 1
                 part_response = await s3.upload_part(
                     Bucket=bucket,
                     Key=key,
@@ -471,17 +614,19 @@ class S3Remote:
 
     One aioboto3 session, reused across all methods, each of which runs on the process's loop of
     S3 requests (``_S3Loop``), whichever thread or loop calls it: refreshable credentials hold an
-    ``asyncio.Lock`` that only the event loop which took it can wait on, and one session on one
-    loop resolves the remote's credentials once for every call, the object reads Pivot asks for
-    on several threads at once (``object_answers.ObjectBytes``) included. Each method creates its
-    own S3 client via ``async with self._client()``, with a fresh connection pool: a session's
-    first client also resolves its credentials and loads the service's description, which a
-    later one reuses. Batch methods share a single client across concurrent tasks.
+    ``asyncio.Lock`` that only the event loop which took it can wait on. Each method creates its
+    own S3 client via ``async with self._client()``, with a fresh connection pool; clients are
+    opened one at a time, so the first, which resolves the session's credentials and loads the
+    service's description, ends before a later one, which reuses both: the remote resolves its
+    credentials once in a process for every call, concurrent first calls and the object reads
+    Pivot asks for on several threads at once (``object_answers.ObjectBytes``) included. Batch
+    methods share a single client across concurrent tasks.
     """
 
     _bucket: str
     _prefix: str
     _session: aioboto3.Session
+    _opening: tuple[asyncio.AbstractEventLoop, asyncio.Lock] | None
 
     def __init__(self, url: str) -> None:
         """Initialize S3 remote from s3://bucket/prefix URL."""
@@ -498,10 +643,15 @@ class S3Remote:
                 f"Not an S3 URL: {url}. Expected format: s3://bucket/prefix"
             )
         self._bucket = bucket
+        self._opening = None
         self._prefix = prefix.rstrip("/") + "/" if prefix else ""
         try:
+            import aiobotocore.session
+
+            botocore_session = aiobotocore.session.get_session()
             # Reads the AWS profile, so AWS_PROFILE naming a missing profile fails here
-            self._session = aioboto3.Session()
+            _asked_on_the_asking_thread(botocore_session)
+            self._session = aioboto3.Session(botocore_session=botocore_session)
         except Exception as e:  # no session means no S3 access at all
             raise exceptions.RemoteConnectionError(
                 f"Cannot set up S3 access for {self.url}: {e}"
@@ -524,18 +674,32 @@ class S3Remote:
 
     @contextlib.asynccontextmanager
     async def _client(self) -> AsyncIterator[S3Client]:
-        """An S3 client from the instance's session, for one method call.
+        """An S3 client from the instance's session, for one method call, opened only on the loop
+        of S3 requests (a method that opens one is an ``_s3_client_method``; anywhere else this
+        raises ``RuntimeError``) and under the instance's lock there: aiobotocore keeps the
+        credentials a session resolves only once their resolution returned, so clients opened at
+        once would each resolve them (a ``credential_process`` run or an MFA prompt each).
 
         A client that cannot start (an invalid AWS_ENDPOINT_URL, for example) raises
         ``RemoteConnectionError``, as the GCS backend does, so a caller that reports each file's
         result keeps reporting them.
         """
+        loop = asyncio.get_running_loop()
+        if _s3_loop is None or loop is not _s3_loop.loop:
+            raise RuntimeError(
+                "An S3 client opened off the loop of S3 requests (_s3_client_method)"
+            )
+        # A forked child's loop is another, where the parent's lock may be held by a task the
+        # child lacks
+        if self._opening is None or self._opening[0] is not loop:
+            self._opening = (loop, asyncio.Lock())
         client_config = _get_s3_config()
         async with contextlib.AsyncExitStack() as stack:
             try:
-                s3 = await stack.enter_async_context(
-                    self._session.client("s3", config=client_config)
-                )
+                async with self._opening[1]:
+                    s3 = await stack.enter_async_context(
+                        self._session.client("s3", config=client_config)
+                    )
             except Exception as e:  # no client means no S3 access at all
                 raise exceptions.RemoteConnectionError(
                     f"Cannot set up S3 access for {self.url}: {e}"
@@ -625,14 +789,14 @@ class S3Remote:
                 if key is not None:
                     yield key, None if obj.get("StorageClass") in _HEADED_CLASSES else True
 
-    @_on_the_s3_loop
+    @_s3_client_method
     async def exists(self, cache_hash: str) -> bool:
         """Check if hash exists on remote via HEAD request."""
         keys.validate_hash(cache_hash)
         async with self._client() as s3:
             return await self._head_exists(s3, cache_hash, "error")
 
-    @_on_the_s3_loop
+    @_s3_client_method
     async def bulk_exists(
         self, hashes: list[str], concurrency: int = batch.DEFAULT_CONCURRENCY
     ) -> dict[str, bool]:
@@ -652,7 +816,7 @@ class S3Remote:
             metric="storage.bulk_exists",
         )
 
-    @_on_the_s3_loop
+    @_s3_client_method
     async def bulk_readable(
         self, hashes: list[str], concurrency: int = batch.DEFAULT_CONCURRENCY
     ) -> dict[str, batch.Held]:
@@ -672,7 +836,7 @@ class S3Remote:
             metric="storage.bulk_readable",
         )
 
-    @_on_the_s3_loop
+    @_s3_client_method
     async def object_sizes(
         self, hashes: list[str], concurrency: int = batch.DEFAULT_CONCURRENCY
     ) -> tuple[list[TransferResult], dict[str, int | None]]:
@@ -693,11 +857,11 @@ class S3Remote:
         `_HASHES_AT_ONCE` at a time."""
         hashes = self._listed_hashes()
         try:
-            while taken := await _on_s3_loop(lambda: _taken(hashes, _HASHES_AT_ONCE)):
+            while taken := await _run_on_s3_loop(lambda: _taken(hashes, _HASHES_AT_ONCE)):
                 for hash_ in taken:
                     yield hash_
         finally:
-            await _on_s3_loop(hashes.aclose)
+            await _run_on_s3_loop(hashes.aclose)
 
     async def _listed_hashes(self) -> AsyncGenerator[str]:
         async with self._client() as s3:
@@ -705,12 +869,12 @@ class S3Remote:
             async for hash_ in batch.cache_hashes(names, self._prefix):
                 yield hash_
 
-    @_on_the_s3_loop
+    @_s3_client_method
     async def list_hashes(self) -> set[str]:
         """List all cache hashes on remote (collects into memory)."""
         return await batch.collect_hashes(self.iter_hashes(), "storage.list_hashes")
 
-    @_on_the_s3_loop
+    @_s3_client_method
     async def upload_file(self, local_path: Path, cache_hash: str) -> None:
         """Upload a single file to remote with streaming for large files."""
         from botocore import exceptions as botocore_exc
@@ -728,7 +892,7 @@ class S3Remote:
         except botocore_exc.NoCredentialsError as e:
             raise exceptions.RemoteConnectionError(_AUTH_ERROR_MESSAGE) from e
 
-    @_on_the_s3_loop
+    @_s3_client_method
     async def download_file(
         self, cache_hash: str, local_path: Path, *, readonly: bool = False
     ) -> None:
@@ -755,7 +919,7 @@ class S3Remote:
     async def _upload_one(self, s3: S3Client, hash_: str, source: Path | bytes) -> None:
         await _stream_upload(s3, self._bucket, keys.hash_to_key(self._prefix, hash_), source)
 
-    @_on_the_s3_loop
+    @_s3_client_method
     async def upload_batch(
         self,
         items: Sequence[tuple[Path | bytes, str]],
@@ -773,7 +937,7 @@ class S3Remote:
             metric="storage.upload_batch",
         )
 
-    @_on_the_s3_loop
+    @_s3_client_method
     async def download_batch(
         self,
         items: list[tuple[str, Path]],
@@ -809,14 +973,14 @@ class S3Remote:
             metric="storage.download_batch",
         )
 
-    @_on_the_s3_loop
+    @_s3_client_method
     async def read_batch[T](
         self, readings: Mapping[str, keys.Reading[T]], concurrency: int = batch.DEFAULT_CONCURRENCY
     ) -> tuple[list[TransferResult], dict[str, T]]:
         """Give each cache object of ``readings`` to its reading as its bytes come, in parallel,
         each checked against its hash before its reading's result is taken; a failed read is
         reported in its result (``batch.read_batch``). A request that fails before any read, one
-        with no loop of S3 requests to run on (``_on_s3_loop``) included, raises its
+        with no loop of S3 requests to run on (``_run_on_s3_loop``) included, raises its
         ``RemoteError``."""
         return await batch.read_batch(
             readings,
@@ -858,7 +1022,7 @@ class S3Remote:
         except (botocore_exc.BotoCoreError, botocore_exc.ClientError) as e:
             raise _row_error(e, "write", f"s3://{self._bucket}/{key}") from e
 
-    @_on_the_s3_loop
+    @_s3_client_method
     async def put_run_cache_entry(self, stage_name: str, run_key: str, body: bytes) -> bool:
         """Create the row with ``body`` in one ``put_object`` with ``If-None-Match: *``: True
         when created, False on 412 ``PreconditionFailed`` (a row is already there)."""
@@ -869,7 +1033,7 @@ class S3Remote:
             _CREATE_REFUSALS,
         )
 
-    @_on_the_s3_loop
+    @_s3_client_method
     async def get_run_cache_entry(self, stage_name: str, run_key: str) -> keys.RowVersion | None:
         """The row's bytes and the ETag S3 returned with them, from one ``get_object``; None on
         404 (no row). A row whose ``ContentLength`` is over ``keys.MAX_ROW_BYTES`` is refused
@@ -924,7 +1088,7 @@ class S3Remote:
         row = await self.get_run_cache_entry(stage_name, run_key)
         return None if row is None else row.body
 
-    @_on_the_s3_loop
+    @_s3_client_method
     async def replace_run_cache_entry(
         self, stage_name: str, run_key: str, body: bytes, version: str
     ) -> bool:

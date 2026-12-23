@@ -30,7 +30,6 @@ from pivot import (
     config,
     loaded_source,
     object_answers,
-    origin_processes,
     path_walk,
     restored_archive,
     restored_load,
@@ -571,11 +570,12 @@ def test_the_ask_field_gives_a_child_each_pair_of_descriptors_by_its_name(
 
 
 def test_an_own_ask_whose_answer_does_not_come_by_its_bound_fails_then_and_the_next_at_once(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, capfd: pytest.CaptureFixture[str]
 ) -> None:
-    """A child whose report is due in 1 s bounds its own asks by that time (`bound_asks`,
-    `origin_processes.readable_by`): its ask for an object whose read does not end while the test
-    runs fails once that time passed, and its next ask fails at once."""
+    """A child whose report is due in 1 s bounds its own asks by that time (`bound_asks`): its
+    ask for an object whose read does not end while the test runs fails once that time passed,
+    and its next ask fails at once. The first names the file on standard error, once, for the
+    parent to take no answer of the child."""
     placed, records = _helper_placed(tmp_path, _OWN_KEY)
     released = threading.Event()
     objects = _helper_objects(tmp_path, {_OWN_KEY: _OWN}, lambda _key: released.wait(30))
@@ -593,7 +593,7 @@ def test_an_own_ask_whose_answer_does_not_come_by_its_bound_fails_then_and_the_n
         backend = restored_records.RecordsBackend(records, path_walk, ask)
         thread = threading.Thread(target=asks, args=(backend,), daemon=True)
         started = time.monotonic()
-        backend.bound_asks(origin_processes.readable_by(started + 1))
+        backend.bound_asks(started + 1)
         try:
             thread.start()
             thread.join(5)
@@ -606,6 +606,10 @@ def test_an_own_ask_whose_answer_does_not_come_by_its_bound_fails_then_and_the_n
     first, second = (at - started for at, _got in answered)
     assert 0.9 < first < 3, first
     assert second - first < 0.5, second - first
+    assert capfd.readouterr().err == (
+        f"Pivot's read of the restored file {placed} did not end before the interpreter's report "
+        + "was due\n"
+    )
 
 
 # Three sources of one size: the disk's before the run, the restore's, and the one the cached

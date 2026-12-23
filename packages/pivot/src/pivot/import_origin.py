@@ -21,7 +21,7 @@ import types
 from typing import TYPE_CHECKING, NamedTuple, TypedDict, cast
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
     from pivot import restored_load, restored_records
 
@@ -277,12 +277,20 @@ def _namespace(
     return ("namespace", *sorted(realpath(directory) for directory in directories))
 
 
+def report_due(timeout_s: float) -> float:
+    """The time (`time.monotonic`, which every process of this system reads alike) by which a
+    child Pivot ends `timeout_s` after it starts it, the confirming interpreter or a probe child
+    of the pool's check, must give its report: `_REPORT_MARGIN_S` before that end, however long
+    its startup took. Its own asks for an object's bytes wait no later
+    (`restored_records.RecordsBackend.bound_asks`)."""
+    return time.monotonic() + timeout_s - _REPORT_MARGIN_S
+
+
 def deadline_fields(timeout_s: float) -> list[str]:
     """The input fields that bound the confirming interpreter's imports, which Pivot ends
-    `timeout_s` after it starts it: the time its report is due (`time.monotonic`, which every
-    process of this system reads alike), `_REPORT_MARGIN_S` before that end, however long its
-    startup took; then how long each package's import may run (`GROUP_S`)."""
-    return [repr(time.monotonic() + timeout_s - _REPORT_MARGIN_S), repr(GROUP_S)]
+    `timeout_s` after it starts it: the time its report is due (`report_due`), then how long each
+    package's import may run (`GROUP_S`)."""
+    return [repr(report_due(timeout_s)), repr(GROUP_S)]
 
 
 def environment_fields(environ: Mapping[str, str]) -> list[str]:
@@ -302,15 +310,25 @@ def started_environment(environ: Mapping[str, str]) -> dict[str, str]:
 
 def pythonpath_fields(environ: Mapping[str, str]) -> list[str]:
     """The input fields of `environ`'s `PYTHONPATH`, for a child started without it
-    (`started_environment`): none where it is unset, else its value, then the search path
-    entries it adds as the interpreter's start makes them (none for an empty value), each
-    absolute under this process's working directory, which the child shares."""
+    (`started_environment`), which shares this process's working directory: none where it is
+    unset, else its value, then the search path entries it adds (none for an empty value), each
+    as CPython's own start makes it (`_start_entry`)."""
     value = environ.get("PYTHONPATH")
     if value is None:
         return []
     if not value:
         return [value]
-    return [value, *(os.path.abspath(entry) for entry in value.split(":"))]
+    return [value, *(_start_entry(entry) for entry in value.split(":"))]
+
+
+def _start_entry(entry: str) -> str:
+    """The search path entry CPython's start makes of the `PYTHONPATH` entry `entry`: normalized
+    first, then made absolute by joining it to the working directory, so a leading `..` stays."""
+    normal = os.path.normpath(entry)
+    if os.path.isabs(normal):
+        return normal
+    cwd = os.path.abspath(os.curdir)
+    return cwd if normal == os.curdir else f"{cwd}/{normal}"
 
 
 def report_worker_origins(
@@ -322,6 +340,7 @@ def report_worker_origins(
     processes: types.ModuleType,
     worker_imports: Sequence[str] = (),
     first: Sequence[str] = (),
+    start_held: Collection[str] = (),
 ) -> None:
     """Write to file descriptor `report_fd` the origin of each module named on stdin, in an
     interpreter started as a Pivot worker starts, once given the worker's `sys.path` (also on
@@ -348,10 +367,12 @@ def report_worker_origins(
     up no deadline of those processes, and the ask of a process that ends first is ended, so no
     later process's ask waits for its answer. This interpreter's own asks, its startup's among
     them, go on pipes of their own, and Pivot writes each answer apart
-    (`view_finder.ObjectBytes`): an own ask waits for its own answer, and for an earlier own
-    ask's, until this interpreter's report is due at the latest, then fails, as does every later
-    own ask (`restored_records.RecordsBackend.bound_asks`), but never for a relayed ask's
-    answer, even one nothing reads after the last package, nor holds a relayed ask up.
+    (`object_answers.ObjectBytes`): an own ask waits for its own answer, and for an earlier own
+    ask's, until this interpreter's report is due at the latest (`report_due`), then fails, as
+    does every later own ask (`restored_records.RecordsBackend.bound_asks`), but never for a
+    relayed ask's answer, even one nothing reads after the last package, nor holds a relayed ask
+    up. Pivot takes no report of an interpreter whose own ask failed so, whatever its code did
+    with the error, and names that read (`view_finder.child_report`).
 
     The paths the run's writes before the stage change, which this interpreter cannot see on
     the disk, are read by its imports as those writes leave them (`restored_load.Overlay`,
@@ -364,11 +385,13 @@ def report_worker_origins(
     (`docs/concepts/caching.md`). A name has the origin `("unmodelled", <why>)` where a module
     is looked up or loaded through a loader the overlay cannot measure
     (`restored_load.Overlay.unmodelled`) while its package is answered: by that package's
-    import, or by a module `LazyLoader` deferred, startup's included, which its answer runs; a
-    note made while site's startup runs, or later on a thread that runs only startup's code (no
-    code of the program's or of a module imported after startup), counts for no name
-    (`restored_load.Overlay.of_startup`). The same overlay serves the hidden-dependency
-    probe. The report has its own descriptor because startup code may write to stdout.
+    import, or by a module `LazyLoader` deferred, startup's included, which its answer runs. A
+    note made while site's startup runs, or later on a thread other than the one that ran
+    startup whose stack shows code only of modules whose code is startup's, counts for no name
+    (`restored_load.Overlay.of_startup`); one made on the thread that ran startup, where this
+    interpreter imports what it measures, always counts. The same overlay serves the
+    hidden-dependency probe. The report has its own descriptor because startup code may write to
+    stdout.
 
     An interpreter started without site's startup (`-S`), as Pivot starts this one and the
     hidden-dependency probe's children, runs it here through the overlay
@@ -378,8 +401,10 @@ def report_worker_origins(
     `worker_imports` through the overlay, as a worker's start does before `prepare()`, with
     `first`, the search path entry the program took off before it loaded its helpers, back in
     front, and the entries `PYTHONPATH` adds, which Pivot started it without, on from before
-    startup (`restored_load.pythonpath_back`). A name startup imported is marked so only where
-    site's startup imported it.
+    startup (`restored_load.pythonpath_back`). `start_held` is what the program's
+    `restored_load.start_imports` gave, the modules it held once it imported `io`, `os` and
+    `site`, before it loaded its helpers. A name startup imported is marked so only where site's
+    startup imported it.
 
     Input: NUL-separated fields, encoded with `os.fsencode`: the number of names, the names,
     the bounds of the imports (`deadline_fields`), the worker's environment, which this
@@ -397,7 +422,7 @@ def report_worker_origins(
     given = _Given.read(records, walk)
     added = restored.pythonpath_back(pythonpath_fields(given.environ()))
     if given.bounds is not None:
-        given.changes.bound_asks(processes.readable_by(given.bounds.ends))
+        given.changes.bound_asks(given.bounds.ends)
     facts = _Facts(restored)
     changed = restored.Overlay(given.changes, walk, archive, observe=facts.observe)
     site_imported = frozenset[str]()
@@ -410,7 +435,12 @@ def report_worker_origins(
         # this stays out of the start the two share (`restored_load.run_site`).
         sys.dont_write_bytecode = True
         site_imported = restored.run_site(
-            changed, importlib.machinery.PathFinder, first, added, worker_imports
+            changed,
+            importlib.machinery.PathFinder,
+            first,
+            added,
+            worker_imports,
+            start_held=frozenset(start_held),
         )
     else:
         restored.start_path_back(first, added)

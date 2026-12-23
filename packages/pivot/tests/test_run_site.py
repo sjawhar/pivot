@@ -20,6 +20,7 @@ from typing import cast
 import pytest
 
 from pivot import (
+    import_origin,
     path_walk,
     restored_archive,
     restored_load,
@@ -228,25 +229,19 @@ def test_a_pth_file_a_restore_leaves_has_the_flags_that_restore_leaves_it(
     assert (parent, child[1]) == (child, flags)
 
 
-# A child started with `-S` that loads the shared lookup by its files, as Pivot's children do,
-# with its own search path entry off the path (the entries its environment adds stay on), and
-# runs site's startup through an overlay of the records `RECORDS` (`restored_load.run_site`),
-# which records each fact it reads in `FACTS`; the lines `test_...` add follow.
-_SITE_CHILD = """\
-import sys
-
-first = [] if sys.flags.safe_path else sys.path[:1]
-del sys.path[: len(first)]
-
-
-def run_file(name, file):
-    module = type(sys)(name)
-    with open(file, encoding="utf-8") as source:
-        exec(compile(source.read(), file, "exec"), vars(module))
-    return module
-
-
+# A child started with `-S` that loads the shared lookup by its files, as Pivot's children do
+# (`view_finder.RUN_FILE`), takes its own search path entry off the path (the entries its
+# environment adds stay on) and imports `io`, `os` and `site` as they do, runs the lines `BEFORE`
+# gives, then runs site's startup through an overlay of the records `RECORDS`
+# (`restored_load.run_site`), which records each fact it reads in `FACTS`; the lines `test_...`
+# add follow.
+_SITE_CHILD = (
+    view_finder.RUN_FILE
+    + """\
 restored = run_file("_pivot_restored_load", sys.argv[1])
+first = restored.start_path_off()
+start_held = restored.start_imports()
+BEFORE
 records = run_file("_pivot_restored_records", sys.argv[2])
 walk = run_file("_pivot_path_walk", sys.argv[3])
 archive = run_file("_pivot_restored_archive", sys.argv[4])
@@ -258,8 +253,16 @@ overlay = restored.Overlay(
     archive,
     observe=lambda op, path, answer: FACTS.append((op, path, answer)),
 )
-restored.run_site(overlay, sys.modules["_frozen_importlib_external"].PathFinder, first, [])
+restored.run_site(
+    overlay,
+    sys.modules["_frozen_importlib_external"].PathFinder,
+    first,
+    [],
+    IMPORTS,
+    start_held=start_held,
+)
 """
+)
 
 
 def _helper_site_child(
@@ -269,11 +272,18 @@ def _helper_site_child(
     executable: str = "",
     startup: pathlib.Path | None = None,
     python: str = sys.executable,
+    *,
+    before: str = "",
+    imports: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
-    """`_SITE_CHILD` of `records`, its `sys.executable` set to `executable` where given, then
-    `after`, run by `python` in `tmp_path`, with `startup` (where given) on `PYTHONPATH`."""
-    program = _SITE_CHILD.replace("RECORDS", repr(records or {})).replace(
-        "EXECUTABLE", f"sys.executable = {executable!r}" if executable else ""
+    """`_SITE_CHILD` of `records`, its `sys.executable` set to `executable` where given, `before`
+    run before site's startup and `imports` imported after it, then `after`, run by `python` in
+    `tmp_path`, with `startup` (where given) on `PYTHONPATH`."""
+    program = (
+        _SITE_CHILD.replace("RECORDS", repr(records or {}))
+        .replace("EXECUTABLE", f"sys.executable = {executable!r}" if executable else "")
+        .replace("BEFORE", before)
+        .replace("IMPORTS", repr(imports))
     )
     return subprocess.run(
         [
@@ -377,28 +387,30 @@ def test_a_pth_line_runs_through_the_overlay_as_in_a_normal_start(
     ), proc.stderr
 
 
-def test_a_pth_line_of_the_venvs_site_packages_opens_files_as_in_a_normal_start(
-    tmp_path: pathlib.Path,
+def _helper_assert_pth_opens_as_in_a_normal_start(
+    root: pathlib.Path,
+    sites: pathlib.Path,
+    normal_python: str,
+    child_python: str,
+    *,
+    executable: str = "",
+    startup: pathlib.Path | None = None,
 ) -> None:
-    """A venv's site-packages holds `vr.pth`, whose import line opens a file in binary mode.
-    `site`'s `venv` reads the venv's `pyvenv.cfg`, then runs that line (its `addsitepackages`,
-    once for each time site reaches the directory): started in the venv through the overlay, the
-    line opens the file as often as a normal start of the venv runs it, with the builtin `open`,
-    and no run of it fails."""
-    root = tmp_path.resolve()
-    venv = root / "venv"
-    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True)
-    version = f"python{sys.version_info.major}.{sys.version_info.minor}"
-    packages = venv / "lib" / version / "site-packages"
-    (packages / "vr_data").write_bytes(b"data")
-    (packages / "vr.pth").write_text(
+    """Give the site directory `sites` `vr.pth`, whose import line opens `vr_data` beside it in
+    binary mode, and assert that startup through the overlay, run by `child_python` (its
+    `sys.executable` set to `executable` where given), opens the file as often as a normal start
+    of `normal_python` does, with the builtin `open`, and that no run of the line fails."""
+    (sites / "vr_data").write_bytes(b"data")
+    (sites / "vr.pth").write_text(
         "import sys; sys.vr_reads = [*getattr(sys, 'vr_reads', []),"
-        + f" open({str(packages / 'vr_data')!r}, 'rb').read()]\n"
+        + f" open({str(sites / 'vr_data')!r}, 'rb').read()]\n"
     )
     shown = "print(sys.vr_reads)"
-    normal = _helper_normal_start(root, shown, python=str(venv / "bin" / "python"))
+    normal = _helper_normal_start(root, shown, python=normal_python, startup=startup)
 
-    proc = _helper_site_child(root, shown, executable=str(venv / "bin" / "python"))
+    proc = _helper_site_child(
+        root, shown, executable=executable, startup=startup, python=child_python
+    )
 
     assert normal.returncode == 0, normal.stderr
     assert "b'data'" in normal.stdout.splitlines()[-1], normal.stdout
@@ -411,6 +423,24 @@ def test_a_pth_line_of_the_venvs_site_packages_opens_files_as_in_a_normal_start(
         normal.stdout.splitlines()[-1:],
         False,
     ), proc.stderr
+
+
+def test_a_pth_line_of_the_venvs_site_packages_opens_files_as_in_a_normal_start(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A venv's site-packages holds `vr.pth`, whose import line opens a file in binary mode.
+    `site`'s `venv` reads the venv's `pyvenv.cfg`, then runs that line (its `addsitepackages`,
+    once for each time site reaches the directory): started in the venv through the overlay, the
+    line opens the file as often as a normal start of the venv runs it, with the builtin `open`,
+    and no run of it fails."""
+    root = tmp_path.resolve()
+    venv = root / "venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True)
+    version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    python = str(venv / "bin" / "python")
+    _helper_assert_pth_opens_as_in_a_normal_start(
+        root, venv / "lib" / version / "site-packages", python, sys.executable, executable=python
+    )
 
 
 def test_a_pth_line_opens_files_as_in_a_normal_start_of_an_interpreter_with_no_venv(
@@ -425,29 +455,9 @@ def test_a_pth_line_opens_files_as_in_a_normal_start_of_an_interpreter_with_no_v
     sites, startup = root / "sites", root / "startup"
     for directory in (sites, startup):
         directory.mkdir()
-    (sites / "vr_data").write_bytes(b"data")
-    (sites / "vr.pth").write_text(
-        "import sys; sys.vr_reads = [*getattr(sys, 'vr_reads', []),"
-        + f" open({str(sites / 'vr_data')!r}, 'rb').read()]\n"
-    )
     (startup / "sitecustomize.py").write_text(f"import site\nsite.addsitedir({str(sites)!r})\n")
     python: str = vars(sys)["_base_executable"]
-    shown = "print(sys.vr_reads)"
-    normal = _helper_normal_start(root, shown, python=python, startup=startup)
-
-    proc = _helper_site_child(root, shown, startup=startup, python=python)
-
-    assert normal.returncode == 0, normal.stderr
-    assert "b'data'" in normal.stdout.splitlines()[-1], normal.stdout
-    assert (
-        proc.returncode,
-        proc.stdout.splitlines()[-1:],
-        "Error processing line" in proc.stderr,
-    ) == (
-        0,
-        normal.stdout.splitlines()[-1:],
-        False,
-    ), proc.stderr
+    _helper_assert_pth_opens_as_in_a_normal_start(root, sites, python, python, startup=startup)
 
 
 @pytest.mark.parametrize(
@@ -507,6 +517,57 @@ def test_a_module_sitecustomize_imports_through_a_finder_it_installed_reads_the_
         "print(getattr(sys.modules.get('vr_ed'), 'VALUE', None))\n",
         records,
         startup=root / "startup",
+    )
+
+    assert (proc.returncode, proc.stdout.splitlines()[-1:]) == (0, ["restored"]), proc.stderr
+
+
+@pytest.mark.parametrize(
+    ("disk", "restored"),
+    [
+        pytest.param({}, ("mapped/vr_ed/__init__.py",), id="a-prediction-whose-writes-restore-it"),
+        pytest.param(
+            {"mapped/vr_ed/__init__.py": "VALUE = 'restored'\n"}, (), id="the-run-once-they-ran"
+        ),
+    ],
+)
+def test_a_start_import_through_a_finder_startup_installed_last_reads_the_runs_writes(
+    tmp_path: pathlib.Path, disk: dict[str, str], restored: tuple[str, ...]
+) -> None:
+    """The `sitecustomize`'s last act installs setuptools' editable finder, which maps `vr_ed` to
+    `mapped/vr_ed`, whose `__init__.py` the run's earlier writes restore, and a module the child
+    imports after site's startup, as a worker's start imports `argparse` and loky's launcher,
+    is `vr_ed`. A prediction's start, through the overlay of their records, imports it as those
+    writes leave it, as the run's does once they ran: the finder looks through the overlay before
+    the start's imports too."""
+    root = tmp_path.resolve()
+    (root / "mapped" / "vr_ed").mkdir(parents=True)
+    (root / "editable").mkdir()
+    (root / "startup").mkdir()
+    module = editable_finders.setuptools_module("vr-ed")
+    (root / "editable" / f"{module}.py").write_text(
+        editable_finders.setuptools_text("vr-ed", {"vr_ed": str(root / "mapped" / "vr_ed")})
+    )
+    (root / "startup" / "sitecustomize.py").write_text(
+        f"import sys\nsys.path.append({str(root / 'editable')!r})\n"
+        + f"import {module}\n{module}.install()\n"
+    )
+    for relative, text in disk.items():
+        (root / relative).write_text(text)
+    (root / "object").write_text("VALUE = 'restored'\n")
+    records = {
+        str(root / relative): restored_records.record(
+            0o100444, restored_records.file_payload("0" * 16, str(root / "object"))
+        )
+        for relative in restored
+    }
+
+    proc = _helper_site_child(
+        root,
+        "print(sys.modules['vr_ed'].VALUE)\n",
+        records,
+        startup=root / "startup",
+        imports=("vr_ed",),
     )
 
     assert (proc.returncode, proc.stdout.splitlines()[-1:]) == (0, ["restored"]), proc.stderr
@@ -654,6 +715,49 @@ def test_a_later_pth_lookup_through_importlib_reads_the_runs_writes(
 
 
 @pytest.mark.parametrize(
+    "restored",
+    [
+        pytest.param(True, id="a-prediction-whose-writes-restore-it"),
+        pytest.param(False, id="the-run-once-they-ran"),
+    ],
+)
+def test_a_pth_lookup_through_importlib_util_held_from_before_startup_reads_the_runs_writes(
+    tmp_path: pathlib.Path, restored: bool
+) -> None:
+    """The child imports `importlib.util` before site's startup, as the confirming interpreter's
+    program does, so that module's copy of the import system's lookup is bound before startup
+    runs. A `.pth` file's first line installs setuptools' editable finder, which maps `vr_ed` to
+    `mapped/vr_ed`, and its next line looks `vr_ed` up through `importlib.util.find_spec`. The
+    run's earlier writes add the package's `__init__.py`: startup through the overlay of their
+    records finds it as the run's startup does once they ran."""
+    root = tmp_path.resolve()
+    init = root / "mapped" / "vr_ed" / "__init__.py"
+    init.parent.mkdir(parents=True)
+    (root / "startup").mkdir()
+    (root / "startup" / "sitecustomize.py").write_text(
+        editable_finders.setuptools_site(root / "editable", "vr-ed", {"vr_ed": str(init.parent)})
+    )
+    (pth,) = (root / "editable").glob("*.pth")
+    with pth.open("a") as written:
+        written.write(f"import sys; sys.vr_shown = {_IMPORTLIB_LINES['find-spec']}\n")
+    (root / "object").write_text("VALUE = 'restored'\n")
+    payload = restored_records.file_payload("0" * 16, str(root / "object"))
+    records = {str(init): restored_records.record(0o100444, payload)} if restored else {}
+    if not restored:
+        init.write_text("VALUE = 'restored'\n")
+
+    proc = _helper_site_child(
+        root,
+        "print(getattr(sys, 'vr_shown', None))\n",
+        records,
+        startup=root / "startup",
+        before="import importlib.util",
+    )
+
+    assert (proc.returncode, proc.stdout.splitlines()[-1:]) == (0, [str(init)]), proc.stderr
+
+
+@pytest.mark.parametrize(
     "disk",
     [
         pytest.param({}, id="a-restore-adds-it"),
@@ -794,3 +898,39 @@ def test_a_pth_file_read_through_the_overlay_is_taken_where_stat_results_carry_f
     site.addpackage(str(sites), pth.name, set())
 
     assert sys.path[-1] == str(extra)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param("../vr_up", id="an-entry-that-starts-with-dot-dot"),
+        pytest.param("./vr_here", id="an-entry-that-starts-with-dot"),
+        pytest.param(":vr_after", id="an-empty-entry"),
+        pytest.param("ABSOLUTE//vr_abs/", id="an-absolute-entry"),
+    ],
+)
+def test_the_entries_pythonpath_adds_are_given_as_cpythons_own_start_makes_them(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    """A child Pivot starts without `PYTHONPATH` is given the entries it adds
+    (`import_origin.pythonpath_fields`), which its program puts on its search path before
+    startup, as CPython's own start makes them in the same working directory: a leading `..`
+    kept as written, a leading `./` dropped, an empty entry the working directory, and an
+    absolute entry normalized."""
+    work = tmp_path.resolve() / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    value = value.replace("ABSOLUTE", str(tmp_path.resolve()))
+    environ = {name: given for name, given in os.environ.items() if name != "PYTHONSAFEPATH"}
+    started = subprocess.run(
+        [sys.executable, "-S", "-c", "import sys; print(repr(sys.path))"],
+        cwd=work,
+        env={**environ, "PYTHONPATH": value},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    made = cast("list[str]", ast.literal_eval(started.stdout))[1 : 1 + len(value.split(":"))]
+
+    assert import_origin.pythonpath_fields({"PYTHONPATH": value}) == [value, *made]

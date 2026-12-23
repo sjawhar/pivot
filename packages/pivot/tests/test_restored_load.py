@@ -1823,6 +1823,123 @@ def test_a_probe_judges_a_threads_note_by_the_code_that_thread_runs(
         assert ran is None
 
 
+# A `sitecustomize` that loads the `.py` files of the directory `taken` through `OwnData`, whose
+# `get_data` is its own, so the overlay notes each module it loads there, puts that directory on
+# the search path, and imports `threading` but no `importlib`, whose code is so startup's in
+# neither child; `_vr_startups_import` is startup's code that imports `module`.
+_PLAIN_NOTED_HOOK = """\
+import os
+import sys
+import threading
+
+_external = sys.modules["_frozen_importlib_external"]
+
+
+class OwnData(_external.SourceFileLoader):
+    def get_data(self, path):
+        with open(path, "rb") as opened:
+            return opened.read()
+
+
+_table = _external.FileFinder.path_hook((OwnData, [".py"]))
+_TAKEN = os.path.realpath({taken!r})
+
+
+def _taken(path):
+    if os.path.realpath(path) != _TAKEN:
+        raise ImportError("a path entry this hook does not take", path=path)
+    return _table(path)
+
+
+def _vr_startups_import():
+    import {module}
+
+
+sys.path_hooks.insert(0, _taken)
+sys.path_importer_cache.pop({taken!r}, None)
+sys.path.append({taken!r})
+"""
+
+# The module that waits for a thread it starts, which imports `MODULE`, by case, and whether the
+# note of that import counts: a thread that runs only C code, whose stack shows no frame but the
+# import system's; one whose target is `importlib.import_module`, code of no module startup's
+# end held in either child; and one whose target is startup's own code.
+_PLAIN_THREAD_NOTES: dict[str, tuple[str, bool]] = {
+    "a-thread-that-runs-only-c-code": (
+        "import _thread\nimport functools\n\n"
+        + "_thread.start_joinable_thread(functools.partial(__import__, 'MODULE')).join()\n",
+        True,
+    ),
+    "a-thread-whose-target-is-importlib-import-module": (
+        "import importlib\nimport threading\n\n"
+        + "_vr = threading.Thread(target=importlib.import_module, args=('MODULE',))\n"
+        + "_vr.start()\n_vr.join()\n",
+        True,
+    ),
+    "a-thread-whose-target-is-startups-code": (
+        "import sitecustomize\nimport threading\n\n"
+        + "_vr = threading.Thread(target=sitecustomize._vr_startups_import)\n"
+        + "_vr.start()\n_vr.join()\n",
+        False,
+    ),
+}
+
+
+def _helper_plain_noted_hook(taken: pathlib.Path, module: str) -> str:
+    """`_PLAIN_NOTED_HOOK` taking the directory `taken`, its startup code importing `module`."""
+    return _PLAIN_NOTED_HOOK.format(taken=str(taken), module=module)
+
+
+@pytest.mark.parametrize("case", list(_PLAIN_THREAD_NOTES))
+def test_a_probe_judges_a_threads_note_by_the_frames_its_stack_shows(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """A worker's loader module `vr_wrap` starts a thread that imports `vr_threaded` from
+    `library`, which the `sitecustomize` loads through `OwnData`, a loader Pivot cannot measure
+    (`_PLAIN_NOTED_HOOK`), and waits for it. The thread runs only C code, so its stack shows no
+    frame of startup's: the note counts. Its target is `importlib.import_module`, code of no
+    module startup's end held, as in the confirming interpreter, whose program imported
+    `importlib` before startup: the note counts. Its target is the `sitecustomize`'s function: the
+    note is startup's. A note that counts refuses every suspect, naming `vr_threaded`, and one of
+    startup's allows the pool's start, in the run's check and a prediction's alike."""
+    root = _helper_probe_project(tmp_path, monkeypatch, "colorsys")
+    library = tmp_path.resolve() / "library"
+    (library / "vr_threaded.py").write_text("VALUE = 1\n")
+    startup = tmp_path / "startup"
+    startup.mkdir()
+    (startup / "sitecustomize.py").write_text(_helper_plain_noted_hook(library, "vr_threaded"))
+    monkeypatch.setenv("PYTHONPATH", str(startup))
+    waiting, counts = _PLAIN_THREAD_NOTES[case]
+    plain = tmp_path.resolve() / "plain"
+    plain.mkdir()
+    (plain / "vr_wrap.py").write_text(waiting.replace("MODULE", "vr_threaded"))
+    monkeypatch.syspath_prepend(str(plain))
+    children = {
+        "worker": admission.ChildModules(
+            start=(), other=(), environment=admission.ChildEnvironment.PYTHON, loaders=True
+        )
+    }
+    stores = lock.ForeseenStores(cache.Published(tmp_path / "cache"), workspace.Foreseen.empty())
+
+    checks = list[str | None]()
+    for foresee in (stores, None):
+        try:
+            admission.refuse_hidden_dependencies(root, ("vr_wrap",), children, foresee)
+        except exceptions.HiddenDependencyError as refused:
+            checks.append(str(refused))
+        else:
+            checks.append(None)
+
+    predicted, ran = checks
+    assert predicted == ran
+    if counts:
+        assert ran is not None
+        named = "module 'vr_threaded' loads through sitecustomize.OwnData, whose get_data "
+        assert ": exit 1: " + named in ran, ran
+    else:
+        assert ran is None
+
+
 @pytest.mark.parametrize(
     ("loader", "bypassed", "old"),
     [

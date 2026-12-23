@@ -294,63 +294,119 @@ def test_a_startup_thread_asking_behind_the_last_packages_ended_ask_gets_its_own
     assert elapsed < 15, elapsed
 
 
-# Appended to the startup file: in the first interpreter to start, the confirming one, startup
-# itself imports `vr_st`, from the startup directory, going on where that import fails.
-_STARTUP_STUCK_ASK = """
-try:
-    os.close(os.open({claim!r}, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-except FileExistsError:
-    pass
-else:
+# Appended to the startup file: a thread that is no daemon imports `vr_late`, from the startup
+# directory, going on where that import fails; startup goes on once Pivot started reading that
+# module's file (`reading`), so the thread's ask waits on past startup.
+_CAUGHT_BY_A_THREAD = """
+import threading
+import time
+
+
+def _late():
     try:
-        import vr_st
+        import vr_late
     except OSError:
         pass
+
+
+threading.Thread(target=_late).start()
+while not os.path.exists(READING):
+    time.sleep(0.02)
 """
 
+# The confirming interpreter's startup, by case: what the startup file has appended, the files
+# the disk holds below the root, the one of them the prediction's earlier writes restore, and the
+# name the interpreter is asked, with the file startup imports it from.
+_SLOW_STARTUP_CASES = {
+    "sitecustomize": (
+        "VALUE = 'sc'\n",
+        dict[str, str](),
+        "startup/sitecustomize.py",
+        ("sitecustomize", "startup/sitecustomize.py"),
+    ),
+    "pth-line-module": (
+        "import site\n\nsite.addsitedir(SITES)\n",
+        {"sites/vr.pth": "import vr_pth\n", "sites/vr_pth.py": "VALUE = 'pth'\n"},
+        "sites/vr_pth.py",
+        ("vr_pth", "sites/vr_pth.py"),
+    ),
+    "caught-after-startup": (
+        _CAUGHT_BY_A_THREAD,
+        {"startup/vr_late.py": "VALUE = 'late'\n"},
+        "startup/vr_late.py",
+        ("sitecustomize", "startup/sitecustomize.py"),
+    ),
+}
 
-def test_a_startup_ask_whose_read_never_ends_leaves_its_packages_unanswered_by_the_due_time(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+
+@pytest.mark.parametrize(
+    ("case", "wait_s", "slow"),
+    [
+        pytest.param("sitecustomize", 60.0, True, id="a-restored-sitecustomize-outlasting-it"),
+        pytest.param("pth-line-module", 60.0, True, id="a-pth-lines-module-outlasting-it"),
+        pytest.param(
+            "caught-after-startup", 60.0, True, id="a-module-a-thread-catches-after-startup"
+        ),
+        pytest.param("sitecustomize", 0.5, False, id="a-restored-sitecustomize-within-it"),
+        pytest.param("pth-line-module", 0.5, False, id="a-pth-lines-module-within-it"),
+    ],
+)
+def test_a_confirming_interpreter_whose_own_read_outlasts_its_bound_gives_no_answer(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, case: str, wait_s: float, slow: bool
 ) -> None:
-    """A prediction's earlier writes restore `startup/vr_st.py` from an object only the run's
-    download publishes, whose read does not end while the test runs, and the confirming
-    interpreter's startup imports `vr_st`. Pivot gives that interpreter 15 s, its report due
-    10 s before: its own ask fails once the report is due, so it reports `vr_oz.m` unanswered,
-    with no time left for its import, for Pivot to place by its own lookup, where a wait with no
-    bound would run until Pivot ends the interpreter and leave no report."""
+    """A prediction's earlier writes restore, from an object only the run's download publishes,
+    a file the confirming interpreter's startup reads: its `sitecustomize`, the module a `.pth`
+    line imports, or a module a startup thread imports, catching `OSError`, whose ask waits on
+    past startup. Pivot gives that interpreter 20 s, its report due 10 s before. Where Pivot's
+    read of the object outlasts that time, site or the thread catches the failed read and the
+    interpreter computes its report without the file, but it names the read on stderr: the
+    confirmation gives no answer, naming that read once, by the time the report was due, where
+    it would give the name the answer of a startup without that file. A read that ends within it
+    gives the run's answer: the asked module is the file startup imports it from."""
+    appended, files, restored_name, (name, file) = _SLOW_STARTUP_CASES[case]
     root = tmp_path.resolve()
-    claim = root / "claim"
-    processes._helper_positions(root, "", "copy", monkeypatch)
-    startup = root / "startup"
-    (startup / "vr_st.py").write_text("VALUE = 'st'\n")
-    with (startup / "sitecustomize.py").open("a") as sitecustomize:
-        sitecustomize.write(_STARTUP_STUCK_ASK.format(claim=str(claim)))
+    reading = root / "reading"
+    origins._helper_tree(root, files, monkeypatch)
+    with (root / "startup" / "sitecustomize.py").open("a") as startup:
+        startup.write(
+            appended.replace("SITES", repr(str(root / "sites"))).replace(
+                "READING", repr(str(reading))
+            )
+        )
+    restored = root / restored_name
     released = threading.Event()
 
-    def read_never() -> None:
-        released.wait(60)
+    def read_slowly() -> None:
+        reading.touch()
+        released.wait(wait_s)
 
-    predicted = origins._helper_restored(
-        root,
-        {
-            startup / "vr_st.py": read_never,
-            root / "library" / "vr_oz" / "__init__.py": lambda: None,
-        },
+    predicted = origins._helper_restored(root, {restored: read_slowly})
+    monkeypatch.setattr(view_finder, "CHILD_TIMEOUT_S", 20)
+    # The run reads no object from Pivot: its startup thread asks the disk at once.
+    reading.touch()
+
+    run, run_failure = loaded_source._confirm(
+        [name], view_finder.OverlayRecords({}, (), None), None
     )
-    monkeypatch.setattr(view_finder, "CHILD_TIMEOUT_S", 15)
+    reading.unlink()
     started = time.monotonic()
     try:
-        prediction, failure = loaded_source._confirm(["vr_oz.m"], predicted, None)
+        prediction, failure = loaded_source._confirm([name], predicted, None)
     finally:
         released.set()
     elapsed = time.monotonic() - started
 
-    assert failure is None
-    assert prediction["vr_oz.m"] == (
-        ("unanswered", "Pivot had no time left to import this package"),
-        False,
+    assert (run, run_failure) == ({name: (("file", str(root / file)), True)}, None)
+    assert (prediction, failure) == (
+        (
+            {},
+            f"Pivot's read of the restored file {restored} did not end before the "
+            + "interpreter's report was due",
+        )
+        if slow
+        else (run, None)
     )
-    assert elapsed < 15, elapsed
+    assert elapsed < 20, elapsed
 
 
 # Appended to the startup file: in the first interpreter to start, the confirming one, a thread

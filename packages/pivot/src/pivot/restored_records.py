@@ -36,6 +36,10 @@ _RELAYED = "relayed"
 # What the parent writes on a child's asks to end its serve (`serve`) once the child ended: a
 # newline that ends an ask the child left unfinished, then the empty line the serve ends at.
 END = b"\n\n"
+# How the line starts that a child writes on its standard error where an own ask's answer did not
+# come by its bound (`RecordsBackend.bound_asks`): the parent takes no answer of that child
+# (`view_finder.child_report`), whatever the child's code did with the failed read.
+SLOW_READ = "Pivot's read of the restored file "
 
 
 def record(mode: int, payload: str = "", link: str = "", alias: bool = False) -> str:
@@ -273,6 +277,38 @@ class _Reader:
         return data
 
 
+def _readable_by(due: float) -> "Callable[[int], bool]":
+    """A wait for a descriptor to be readable until `due` (`time.monotonic`), which says whether
+    it is (`_Reader.ready`)."""
+    select = _apart("select")
+    clock = _apart("time")
+
+    def readable(fd: int) -> bool:
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        return bool(poller.poll(max(0.0, due - clock.monotonic()) * 1000))
+
+    return readable
+
+
+def _apart(name: str) -> "types.ModuleType":
+    """The built-in or extension module `name`, made apart from `sys.modules`, so that the
+    imports a probe child measures do not find it held."""
+    if name in sys.builtin_module_names:
+        module = _imp.create_builtin(sys.modules["_frozen_importlib"].ModuleSpec(name, None))
+        _imp.exec_builtin(module)
+        return module
+    external = sys.modules["_frozen_importlib_external"]
+    loaders = (external.ExtensionFileLoader, external.EXTENSION_SUFFIXES)
+    for entry in sys.path:
+        spec = external.FileFinder(entry, loaders).find_spec(name)
+        if spec is not None:
+            module = _imp.create_dynamic(spec)
+            _imp.exec_dynamic(module)
+            return module
+    raise ImportError(name)
+
+
 class _ParentPipes:
     """The pipes a child asks its parent for an object's bytes on for itself (`serve`,
     `RecordsBackend._asked`): the write end of the asks, the reads of the answers, and the lock
@@ -289,7 +325,7 @@ class _ParentPipes:
 
     def answer(self, digest: str) -> bytes | None:
         """The parent's answer to an ask for the bytes of object `digest`, None where it gives
-        none, and at once once an ask was cut short. Called holding `lock`."""
+        none, or without asking where an earlier ask was cut short. Called holding `lock`."""
         if self._cut:
             return None
         self._cut = True
@@ -608,14 +644,15 @@ class RecordsBackend:
 
         return data, read, len(data), directory
 
-    def bound_asks(self, ready: "Callable[[int], bool]") -> None:
-        """Wait for the parent's answers to this child's own asks only as long as `ready` waits
-        for the answers' pipe to be readable and finds it so: a child that must report by a time
-        (`import_origin.report_worker_origins`) gives a `ready` that waits no later. An answer
+    def bound_asks(self, due: float) -> None:
+        """Wait for the parent's answers to this child's own asks no later than `due`
+        (`time.monotonic`), the time its report is due (`import_origin.report_due`). An answer
         that does not come by then fails its ask, and every later one (`_ParentPipes.answer`), so
-        no read Pivot is slow to give holds this child past that time."""
+        no read Pivot is slow to give holds this child past that time; the ask that waited writes
+        a line naming its file on standard error (`SLOW_READ`), so the parent takes no answer of
+        this child, which code it runs can compute without that file once it caught the error."""
         if self._parent is not None:
-            self._parent.answers.ready = ready
+            self._parent.answers.ready = _readable_by(due)
 
     def relay(self) -> "Relay | None":
         """The relay of the asks of the processes this child starts to its parent (`Relay`), on
@@ -648,10 +685,10 @@ class RecordsBackend:
     def _asked(self, digest: str, path: str) -> bytes:
         """The bytes of object `digest`, of the restored file at `path`, the parent answers this
         child's ask with (`serve`). Where it gives none (it has no bytes of the object, its answer
-        ends early, or it is gone), or there is no parent to ask, the read fails; so it does in a
-        process this child forked, whose ask and the child's would share the pipes, so that
-        either could take the other's answer, and after an ask of this child's that left before
-        its answer was read whole (`_ParentPipes.answer`)."""
+        ends early or past its bound, or it is gone), or there is no parent to ask, the read
+        fails; so it does in a process this child forked, whose ask and the child's would share
+        the pipes, so that either could take the other's answer, and after an ask of this child's
+        that left before its answer was read whole (`_ParentPipes.answer`)."""
         failed = OSError(errno.EIO, "Pivot could not read the restored file", path)
         parent = self._parent
         if parent is None or _os.getpid() != self._pid:
@@ -659,6 +696,10 @@ class RecordsBackend:
         try:
             with parent.lock:
                 data = parent.answer(digest)
+        except TimeoutError as error:
+            line = f"{SLOW_READ}{path} did not end before the interpreter's report was due\n"
+            _write(2, line.encode("utf-8", "surrogateescape"))
+            raise failed from error
         except OSError as error:
             raise failed from error
         if data is None:
