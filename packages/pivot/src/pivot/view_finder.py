@@ -628,40 +628,60 @@ class ObjectBytes:
     """The bytes of each object a child's records name by digest alone
     (`restored_records.digest_payload`): those a download of the run publishes, or a lock read
     stores, which the cache lacks now (`cache.Published.file_bytes`), each read once, when a
-    child first asks for them (`asked`), on a thread of its own, so a slow read holds up no ask
-    for another object."""
+    child first asks for them (`asked`), on a daemon thread of its own, so a slow read holds up no
+    ask for another object. Nothing waits for a read whose asker is gone: it runs on, and where
+    it finds the remote unreachable, the command's later reads skip the remote from whatever time
+    it ends (`status._read_failed`)."""
 
     def __init__(self, published: cache.Published, digests: frozenset[str]) -> None:
         self._published: cache.Published = published
         self._digests: frozenset[str] = digests
         self._read: dict[str, bytes | None] = {}
         # What each read still running gives its bytes to.
-        self._waiting: dict[str, list[Callable[[bytes | None], None]]] = {}
+        self._waiting: dict[str, list[restored_records.Give]] = {}
         self._lock: threading.Lock = threading.Lock()
 
-    def bytes_of(self, digest: str, give: Callable[[bytes | None], None]) -> None:
+    def bytes_of(self, digest: str, give: restored_records.Give) -> None:
         """Give `give` the bytes of object `digest`, one the records name; None for any other,
         and where none gives them: at once where they were read, else once their read ends. A
-        raised read is logged by `_read_once` and given as None; the child's later asks are
-        answered."""
+        raised read, and one whose thread cannot start, is logged and given as None; the child's
+        later asks are answered, and an ask again of an object whose read could not start reads
+        it then."""
         with self._lock:
-            if digest in self._digests and digest not in self._read:
-                waiting = self._waiting.get(digest)
-                if waiting is None:
-                    self._waiting[digest] = [give]
-                    # In a copy of this context, so a remote read's warning is held back where
-                    # the serve's context holds back a stage's warnings (`asked`).
-                    threading.Thread(
-                        target=contextvars.copy_context().run,
-                        args=(self._read_apart, digest),
-                        name="pivot-object-read",
-                        daemon=True,
-                    ).start()
-                else:
-                    waiting.append(give)
+            if digest in self._digests and digest not in self._read and self._wait(digest, give):
                 return
             data = self._read.get(digest)
         give(data)
+
+    def _wait(self, digest: str, give: restored_records.Give) -> bool:
+        """Have `give` wait for the read of `digest`, which starts now where none runs; False
+        where its thread cannot start. Only the gives still due wait: each serve has one ask due
+        at a time (`restored_records.serve`), so an object's asks again while it is read keep one
+        each. Called holding the lock."""
+        waiting = self._waiting.get(digest)
+        if waiting is not None:
+            waiting[:] = [held for held in waiting if held.due]
+            waiting.append(give)
+            return True
+        try:
+            # In a copy of this context, so a remote read's warning is held back where the
+            # serve's context holds back a stage's warnings (`asked`).
+            threading.Thread(
+                target=contextvars.copy_context().run,
+                args=(self._read_apart, digest),
+                name="pivot-object-read",
+                daemon=True,
+            ).start()
+        except RuntimeError as error:
+            logger.warning(
+                "Pivot could not start the read of object %s, which an interpreter it started "
+                + "asked for: %s",
+                digest,
+                error,
+            )
+            return False
+        self._waiting[digest] = [give]
+        return True
 
     def _read_apart(self, digest: str) -> None:
         data = self._read_once(digest)
@@ -756,6 +776,7 @@ def overlay_child(
     after: Sequence[str],
     *,
     env: Mapping[str, str],
+    relays: bool = False,
 ) -> tuple[dict[object, object] | None, str | None]:
     """The report of a child interpreter that imports through the run's earlier writes as
     `changes` gives them (the interpreter that confirms where a worker imports a module, a probe
@@ -763,10 +784,16 @@ def overlay_child(
     the descriptor of its report and the files of the shared lookup it loads (`restored_load`,
     `restored_records`, `path_walk`, `restored_archive`), in the environment `env`; on
     stdin it is given the NUL-separated fields `before`, the records of `changes` with the
-    descriptors it asks this process for an object's bytes on (`asked`), then `after`."""
+    descriptors it asks this process for an object's bytes on (`asked`), then `after`. A child
+    that `relays` the asks of the processes it starts is given other descriptors for those, so
+    its own asks and theirs wait for no answer of the other's."""
     try:
-        with tempfile.TemporaryFile() as report, asked(changes.objects) as ask:
-            fields = [*before, *restored_records.fields(changes.records, ask), *after]
+        with (
+            tempfile.TemporaryFile() as report,
+            asked(changes.objects) as ask,
+            asked(changes.objects if relays else None) as relayed,
+        ):
+            fields = [*before, *restored_records.fields(changes.records, ask, relayed), *after]
             proc = subprocess.run(
                 [
                     *command,
@@ -779,7 +806,7 @@ def overlay_child(
                 input=os.fsencode("\0".join(fields)),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
-                pass_fds=(report.fileno(), *changes.fds, *(ask or ())),
+                pass_fds=(report.fileno(), *changes.fds, *(ask or ()), *(relayed or ())),
                 env=env,
                 timeout=CHILD_TIMEOUT_S,
                 check=False,

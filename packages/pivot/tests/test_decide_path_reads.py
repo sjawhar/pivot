@@ -378,6 +378,13 @@ INTERPRETER = (
     "It asks the interpreter for a built-in or frozen module by name (``BuiltinImporter``, "
     + "``FrozenImporter``), which no file holds: it reads no path."
 )
+PATCH_KEPT = (
+    "It keeps a finder's method it replaces while the shared import overlay is installed "
+    + "(setuptools' editable finder's ``find_spec``, which the overlay answers in its place, "
+    + "``restored_load._EditableFind``), only to set it back when the overlay closes "
+    + "(``Overlay._patches``, ``Overlay.close``): it calls it nowhere, so holding it reads "
+    + "nothing."
+)
 MANIFEST_ROW = (
     "It resolves each loaded project module's file for the row the manifest cache keeps of a "
     + "fingerprint computed on the disk (``fingerprint._cached_stage_manifest`` queues none "
@@ -521,6 +528,7 @@ REASONS: tuple[str, ...] = (
     VIEW_CALLABLE,
     PROBE_DISK,
     INTERPRETER,
+    PATCH_KEPT,
     MANIFEST_ROW,
     FINGERPRINT_SCOPE,
     DISK_FINGERPRINT,
@@ -1126,12 +1134,10 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         },
         "Foreseen._copied_after": {"os.stat(checkout.target)": CACHE_OBJECTS},
         "Foreseen.lexists": {"os.path.lexists(path)": VIEW, "os.path.lexists(path) #2": VIEW},
-        "Foreseen.open_regular": {"regular_file.open_regular_file(path)": VIEW},
-        "Foreseen._open_touched": {
-            "regular_file.open_regular_file(held)": CACHE_OBJECTS,
-            "regular_file.open_regular_file(resolved.path)": VIEW,
+        "Foreseen.open_regular": {
+            "regular_file.open_regular_file(path)": VIEW,
+            "regular_file.open_regular_file(touched[1])": VIEW,
         },
-        "Foreseen.unrestored_bytes": {"open(self._open_touched(path, *touched), 'rb')": VIEW},
         "Foreseen._lstat": {"os.lstat(path)": VIEW, "self.bit_kept": VIEW_HELPER},
         "Foreseen._stat": {
             "os.stat(path)": VIEW,
@@ -1419,15 +1425,15 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         },
         "report_worker_origins": {
             "_answered(changed, given.path, package, group)": WORKER_CONFIRM,
-            "_apart(given, bounds, records, processes, facts, changed, package, group, report_fd, relay)": CONFIRM_PROCESS,
+            "_apart(apart, records, processes, package, group)": CONFIRM_PROCESS,
             "of_module(module, realpath=changed.realpath)": WORKER_CONFIRM,
             "changed.realpath": WORKER_CONFIRM,
         },
         "_answered": {"_origins_of(changed, path, package, group)": WORKER_CONFIRM},
         "_apart": {
             "_copied": WORKER_CONFIRM,
-            "processes.forked(deadline, given.changes, relay, _copied, facts, changed, given.path, package, group)": CONFIRM_PROCESS,
-            "processes.spawned(deadline, given.changes, relay, report_fd, given.environ(), handed)": CONFIRM_PROCESS,
+            "processes.forked(deadline, given.changes, apart.relay, _copied, apart.facts, apart.changed, given.path, package, group)": CONFIRM_PROCESS,
+            "processes.spawned(deadline, given.changes, apart.relay, apart.report_fd, given.environ(), handed)": CONFIRM_PROCESS,
         },
         "_copied": {"_answered(changed, path, package, group)": WORKER_CONFIRM},
         "_origins_of": {
@@ -1457,7 +1463,7 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         "ViewBackend.read_bytes": {"open(path, 'rb')": PAST_VIEW},
         "_Extensions.place": {"open(fd, 'wb', closefd=False)": MEMORY_FILE},
         "overlay_child": {
-            "subprocess.run([*command, str(report.fileno()), restored_load.__file__, restored_records.__file__, path_walk.__file__, restored_archive.__file__], input=os.fsencode('\\x00'.join(fields)), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, pass_fds=(report.fileno(), *changes.fds, *(ask or ())), env=env, timeout=CHILD_TIMEOUT_S, check=False)": PROBE_DISK
+            "subprocess.run([*command, str(report.fileno()), restored_load.__file__, restored_records.__file__, path_walk.__file__, restored_archive.__file__], input=os.fsencode('\\x00'.join(fields)), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, pass_fds=(report.fileno(), *changes.fds, *(ask or ()), *(relayed or ())), env=env, timeout=CHILD_TIMEOUT_S, check=False)": PROBE_DISK
         },
         "find_spec": {
             "import_origin.find_spec(name, path, path_finder=reads.path_spec, ask=reads.finder_spec, package_path=package_path, seen=None if facts is None else facts.meta_path)": VIEW_CALLABLE,
@@ -1542,7 +1548,8 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         },
         "Overlay.extend_path": {"finder.find_loader(final)": THIRD_PARTY_FINDER},
         "Overlay.finder_spec": {"finder.find_spec(name, search)": THIRD_PARTY_FINDER},
-        "_SiteOs.lstat": {"os.lstat(entry)": PROBE_DISK},
+        "Overlay._flags": {"_external._os.lstat(path)": PROBE_DISK},
+        "Overlay.patch_finders": {"held": PATCH_KEPT, "held #2": PATCH_KEPT},
     },
     "restored_records.py": {
         "RecordsBackend._projection": {"_os.lstat(path)": VIEW, "_os.lstat(path) #2": VIEW},
@@ -1574,6 +1581,7 @@ NOT_CONTENT = frozenset(
         KERNEL,
         MEMORY_FILE,
         INTERPRETER,
+        PATCH_KEPT,
         FLOCK_SUPPORT,
         LOCK_PROBE,
         SAME_FILE,
@@ -1725,7 +1733,8 @@ EXCEPTIONS: dict[str, dict[str, tuple[str, ...]]] = {
         ),
         "Overlay.extend_path": ("finder.find_loader(final)",),
         "Overlay.finder_spec": ("finder.find_spec(name, search)",),
-        "_SiteOs.lstat": ("os.lstat(entry)",),
+        "Overlay._flags": ("_external._os.lstat(path)",),
+        "Overlay.patch_finders": ("held", "held #2"),
     },
     "source_provenance.py": {
         "code_witness": ("os.path.realpath(filename)",),
@@ -1891,7 +1900,7 @@ EXCEPTIONS: dict[str, dict[str, tuple[str, ...]]] = {
             "import_origin.find_spec(name, path, path_finder=reads.path_spec, ask=reads.finder_spec, package_path=package_path, seen=None if facts is None else facts.meta_path)",
         ),
         "overlay_child": (
-            "subprocess.run([*command, str(report.fileno()), restored_load.__file__, restored_records.__file__, path_walk.__file__, restored_archive.__file__], input=os.fsencode('\\x00'.join(fields)), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, pass_fds=(report.fileno(), *changes.fds, *(ask or ())), env=env, timeout=CHILD_TIMEOUT_S, check=False)",
+            "subprocess.run([*command, str(report.fileno()), restored_load.__file__, restored_records.__file__, path_walk.__file__, restored_archive.__file__], input=os.fsencode('\\x00'.join(fields)), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, pass_fds=(report.fileno(), *changes.fds, *(ask or ()), *(relayed or ())), env=env, timeout=CHILD_TIMEOUT_S, check=False)",
         ),
     },
 }
@@ -2165,7 +2174,6 @@ CHECKS: dict[str, dict[str, tuple[str, ...]]] = {
             "found.made",
             "found.made",
             "found.path",
-            "found.reached",
             "found.removed",
             "found.touched",
         ),
@@ -2186,13 +2194,17 @@ CHECKS: dict[str, dict[str, tuple[str, ...]]] = {
         "Foreseen.untouched": ("self._walk",),
         "Foreseen._recorded_lstat": ("self._deletes_entry", "self._stat", "self._walk"),
         "Foreseen.keep_write_bit": ("self._add_bit",),
-        "Foreseen.open_regular": ("self._open_touched", "self._touched_forms"),
-        "Foreseen._touched_forms": ("self.untouched",),
-        "Foreseen._open_touched": ("_spelling_problem", "self._restored_at", "self._walk"),
+        "Foreseen.open_regular": ("self._touched_target",),
+        "Foreseen._touched_target": (
+            "_spelling_problem",
+            "self._restored_at",
+            "self._walk",
+            "self.untouched",
+        ),
         "Foreseen.unrestored_bytes": (
             "disk.DISK.unrestored_bytes",
-            "self._open_touched",
-            "self._touched_forms",
+            "disk.DISK.unrestored_bytes",
+            "self._touched_target",
         ),
         "Foreseen.writes_inside": ("self._walk", "self._writes_inside"),
         "Foreseen.read_only": ("disk.DISK.read_only", "self._walk"),
@@ -6460,6 +6472,50 @@ def test_write_helpers_resolve_imports_inside_the_calling_function(
             {},
             id="read-flags-a-conditional-chooses-between",
         ),
+        pytest.param(
+            "def g(path, flags):\n    opener = lambda: os.open(path, flags)\n    return opener()\n\n\n"
+            + "def reads(path):\n    return g(path, os.O_RDONLY)\n",
+            {"g": ["os.open"]},
+            id="flags-of-an-open-in-a-lambda-stay-its-functions",
+        ),
+        pytest.param(
+            "def _open(path, flags, more):\n    os.open(path, flags)\n    return os.open(path, more)\n\n\n"
+            + "def writes(path):\n    return _open(path, os.O_RDONLY, os.O_WRONLY)\n",
+            {"writes": ["_open"]},
+            id="flags-its-caller-gives-in-a-second-parameter",
+        ),
+        pytest.param(
+            "def _open(path, flags):\n    return os.open(path, flags)\n\n\n"
+            + "def reads(path):\n    return functools.partial(_open, flags=os.O_RDONLY)(path)\n\n\n"
+            + "def writes(path):\n    return functools.partial(_open, flags=os.O_WRONLY)(path)\n",
+            {"writes": ["functools.partial"]},
+            id="flags-its-caller-gives-through-a-partial",
+        ),
+        pytest.param(
+            "def _open(path, flags):\n    return os.open(path, flags)\n\n\nopen_flagged = _open\n\n\n"
+            + "def writes(path):\n    return open_flagged(path, os.O_WRONLY)\n",
+            {"writes": ["open_flagged"]},
+            id="flags-its-caller-gives-through-a-name-its-module-binds",
+        ),
+        pytest.param(
+            "def _open(path, flags):\n    def more():\n        nonlocal flags\n"
+            + "        flags |= os.O_CREAT\n\n    more()\n    return os.open(path, flags)\n\n\n"
+            + "def reads(path):\n    return _open(path, os.O_RDONLY)\n",
+            {"_open": ["os.open"]},
+            id="flags-its-caller-gives-and-a-function-in-it-adds-to",
+        ),
+        pytest.param(
+            "def _open(path, flags):\n    return os.open(path, flags | os.O_CREAT)\n\n\n"
+            + "def reads(path):\n    return _open(path, os.O_RDONLY)\n",
+            {"_open": ["os.open"]},
+            id="flags-its-caller-gives-beside-a-flag-that-writes",
+        ),
+        pytest.param(
+            "def _open(path, flags):\n    return os.open(path, flags | EXTRA)\n\n\n"
+            + "def reads(path):\n    return _open(path, os.O_RDONLY)\n",
+            {"_open": ["os.open"]},
+            id="flags-its-caller-gives-beside-bits-it-cannot-read",
+        ),
     ],
 )
 def test_an_os_open_writes_by_the_flags_its_module_binds(
@@ -6477,6 +6533,34 @@ def test_an_os_open_writes_by_the_flags_its_module_binds(
     assert {function: [write.call for write in calls] for function, calls in found.raw.items()} == (
         writes
     ), "the guard reads an os.open's flags through the names its module binds"
+
+
+@pytest.mark.parametrize(
+    ("top", "reported"),
+    [
+        pytest.param("o = os\n", ["o.fork"], id="a-module-bound-by-an-assignment-at-the-top"),
+        pytest.param("(o := os)\n", ["o.fork"], id="a-module-bound-by-a-walrus-at-the-top"),
+        pytest.param(
+            "if (o := os):\n    pass\n",
+            ["o.fork"],
+            id="a-module-bound-by-a-walrus-in-a-test-at-the-top",
+        ),
+        pytest.param("o = len\n", [], id="control-another-object-bound-at-the-top"),
+    ],
+)
+def test_a_name_a_module_binds_at_its_top_to_a_module_starts_its_process(
+    top: str, reported: list[str]
+) -> None:
+    """A name a module binds at its top to a module of ``decide_path_scan.MODULE_READS``, by an
+    assignment or by ``:=`` in any expression there, starts that module's process where a
+    function calls through it."""
+    tree = ast.parse(f"import os\n\n{top}\n\ndef f():\n    return o.fork()\n")
+    context = _helper_context(sources={"m.py": tree}, imports=decide_path_resolution.imported(tree))
+    found = decide_path_scan.module_reads(context, tree)
+
+    assert [call.call for call in found.raw.get("f", [])] == reported, (
+        "the guard follows a module through each name its module binds to it at its top"
+    )
 
 
 @pytest.mark.parametrize(
@@ -7495,13 +7579,39 @@ _STARTERS = (
     ("loky.backend.fork_exec", "fork_exec"),
     *(
         ("loky.backend.resource_tracker", name)
-        for name in ("ensure_running", "getfd", "maybe_unlink", "register", "unregister")
+        for name in (
+            "ensure_running",
+            "getfd",
+            "maybe_unlink",
+            "register",
+            "spawnv_passfds",
+            "unregister",
+        )
     ),
     ("loky.process_executor", "ProcessPoolExecutor"),
     ("loky.reusable_executor", "get_reusable_executor"),
-    ("multiprocessing", "Manager"),
-    ("multiprocessing", "Pool"),
-    ("multiprocessing", "Process"),
+    *(
+        ("multiprocessing", name)
+        for name in (
+            "Barrier",
+            "BoundedSemaphore",
+            "Condition",
+            "Event",
+            "JoinableQueue",
+            "Lock",
+            "Manager",
+            "Pool",
+            "Process",
+            "Queue",
+            "RLock",
+            "Semaphore",
+            "SimpleQueue",
+        )
+    ),
+    *(
+        ("multiprocessing.context", name)
+        for name in ("ForkProcess", "ForkServerProcess", "Process", "SpawnProcess")
+    ),
     ("multiprocessing.forkserver", "connect_to_new_process"),
     ("multiprocessing.forkserver", "ensure_running"),
     ("multiprocessing.managers", "BaseManager"),
@@ -7512,6 +7622,9 @@ _STARTERS = (
         ("multiprocessing.resource_tracker", name)
         for name in ("ensure_running", "getfd", "register", "unregister")
     ),
+    ("multiprocessing.shared_memory", "ShareableList"),
+    ("multiprocessing.shared_memory", "SharedMemory"),
+    ("multiprocessing.util", "spawnv_passfds"),
     *(
         ("os", name)
         for name in (
@@ -8323,6 +8436,51 @@ which a mutation calls."""
                     "multiprocessing.resource_tracker.ResourceTracker()",
                     False,
                     "control-a-tracker-made-and-not-started",
+                ),
+                (
+                    "multiprocessing.context._default_context.Process(target=len).start()",
+                    True,
+                    "a-process-started-through-the-default-context",
+                ),
+                (
+                    "multiprocessing.context.SpawnContext().Process(target=len).start()",
+                    True,
+                    "a-process-started-through-a-context-made-by-its-class",
+                ),
+                (
+                    "multiprocessing.forkserver._forkserver.connect_to_new_process([])",
+                    True,
+                    "a-fork-server-started-through-its-object",
+                ),
+                (
+                    "multiprocessing.forkserver.ForkServer().ensure_running()",
+                    True,
+                    "a-fork-server-started-through-a-new-one",
+                ),
+                (
+                    "multiprocessing.get_context('spawn').Lock()",
+                    True,
+                    "a-tracker-started-by-a-spawn-contexts-lock",
+                ),
+                (
+                    "vars(os).get('lstat')(output_path)",
+                    True,
+                    "a-read-taken-from-vars-by-get",
+                ),
+                (
+                    "os.__dict__.get('lstat')(output_path)",
+                    True,
+                    "a-read-taken-from-a-modules-dict-by-get",
+                ),
+                (
+                    "globals().get('lstat')(output_path)",
+                    True,
+                    "a-read-taken-from-the-modules-namespace-by-get",
+                ),
+                (
+                    "vars(os).get('fspath')(output_path)",
+                    False,
+                    "control-another-name-taken-from-vars-by-get",
                 ),
                 ("vars()['lstat'](output_path)", True, "a-read-taken-from-the-scopes-namespace"),
                 (

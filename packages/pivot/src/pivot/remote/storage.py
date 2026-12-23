@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import threading
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
 from pivot import config, exceptions
@@ -338,15 +339,19 @@ async def _stream_upload(
 class S3Remote:
     """Async S3 remote storage backend.
 
-    Creates one aioboto3 session at init time and reuses it across all methods.
-    Each method creates its own S3 client via ``async with self._client()``,
-    which is lightweight (reuses the session's credential chain) but gets a fresh
-    connection pool. Batch methods share a single client across concurrent tasks.
+    Each thread reads through an aioboto3 session of its own (the thread that makes the remote
+    through the one made at init time), reused across all methods: refreshable credentials hold
+    an ``asyncio.Lock`` that only the event loop which took it can wait on, and Pivot reads
+    objects on several threads at once, each running its own loop
+    (``view_finder.ObjectBytes``). Each method creates its own S3 client via
+    ``async with self._client()``, which is lightweight (reuses the session's credential chain)
+    but gets a fresh connection pool. Batch methods share a single client across concurrent
+    tasks.
     """
 
     _bucket: str
     _prefix: str
-    _session: aioboto3.Session
+    _sessions: threading.local
 
     def __init__(self, url: str) -> None:
         """Initialize S3 remote from s3://bucket/prefix URL."""
@@ -364,13 +369,24 @@ class S3Remote:
             )
         self._bucket = bucket
         self._prefix = prefix.rstrip("/") + "/" if prefix else ""
+        self._sessions = threading.local()
         try:
             # Reads the AWS profile, so AWS_PROFILE naming a missing profile fails here
-            self._session = aioboto3.Session()
+            self._sessions.held = aioboto3.Session()
         except Exception as e:  # no session means no S3 access at all
             raise exceptions.RemoteConnectionError(
                 f"Cannot set up S3 access for {self.url}: {e}"
             ) from e
+
+    @property
+    def _session(self) -> aioboto3.Session:
+        """This thread's session, made at its first use of the remote."""
+        held: aioboto3.Session | None = getattr(self._sessions, "held", None)
+        if held is None:
+            import aioboto3
+
+            held = self._sessions.held = aioboto3.Session()
+        return held
 
     @property
     def bucket(self) -> str:

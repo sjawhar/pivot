@@ -159,22 +159,6 @@ def spawned(
     return awaited.report(group.status, "new interpreter")
 
 
-def drain_relay(relay: restored_records.Relay | None, until: float) -> None:
-    """Once no process of this interpreter asks through `relay` any more: read each answer
-    still to come to the end, so a later ask of this interpreter's own, a startup thread's
-    included, finds Pivot's pipes free; where they did not all come by `until`, the time the
-    report is due, read them no more (`restored_records.Relay.abandon`)."""
-    if relay is None:
-        return
-    poller = select.poll()
-    poller.register(relay.answers, select.POLLIN)
-    while relay.busy and (wait := until - time.monotonic()) > 0:
-        if poller.poll(wait * 1000):
-            relay.read()
-    if relay.busy:
-        relay.abandon()
-
-
 def _pipes(count: int) -> list[tuple[int, int]]:
     """`count` new pipes, each a read end and a write end; none left open where one fails."""
     made = list[tuple[int, int]]()
@@ -276,9 +260,8 @@ class _AskPipes:
         poller.register(self._asks, select.POLLIN)
 
     def step(self) -> None:
-        """Before each poll: the first ask waiting passed on where it can be now, the relay's pipe
-        polled while an answer is read, and the process's answers pipe while bytes wait for it."""
-        self.relay.pass_on()
+        """Before each poll: the relay's pipe polled while an answer is read, and the process's
+        answers pipe while bytes wait for it."""
         if self.relay.busy != self._reading:
             self._reading = self.relay.busy
             self._watch(self.relay.answers, select.POLLIN, watched=self._reading)
@@ -328,8 +311,10 @@ class _InterruptHeld:
             signal.raise_signal(signal.SIGINT)
 
     def restore(self) -> None:
-        """Take an interrupt as before the block, in a forked copy too."""
-        signal.signal(signal.SIGINT, self._held)
+        """Take an interrupt as before the block, in a forked copy too; where the handler before
+        it was not set from Python (`signal.signal` gave None), none can be set back."""
+        if self._held is not None:
+            signal.signal(signal.SIGINT, self._held)
 
     def _hold(self, _signum: int, _frame: object) -> None:
         self._came = True

@@ -258,7 +258,8 @@ class Overlay:
     they stand, outside recorded facts. Once installed, `unmodelled` holds notes about loaders
     from `FileFinder` tables: class-read notes at lookup, own-`get_code` notes after loads that
     read no bytes of the module's file through the patched `get_data` (a load `LazyLoader` defers,
-    once `run_deferred` ran it). `noted` receives each reason."""
+    once `run_deferred` ran it). `noted` receives each reason, but none made while site's startup
+    runs through it (`run_site`)."""
 
     def __init__(
         self,
@@ -285,7 +286,7 @@ class Overlay:
         self._loading: tuple[Callable[..., Any], Callable[..., Any]] | None = None
         self._patches: list[tuple[Any, str, Any]] = []
         self.unmodelled: list[tuple[str, str]] = []
-        self._noted: Callable[[str], None] | None = noted
+        self.noted: Callable[[str], None] | None = noted
         # The overlay's own `get_data` and `path_stats` while installed, and what each loader
         # class's reads give, by class (`_class_reads`).
         self._reads: tuple[object, object] | None = None
@@ -373,6 +374,8 @@ class Overlay:
                 self._read("listing", key, self.backend.listdir)
             case "bytes":
                 self.read_bytes(key)
+            case "flags":
+                self._flags(key, self.backend.entry(key)[2])
             case _:
                 raise ValueError("not an import fact: " + op)
 
@@ -431,6 +434,28 @@ class Overlay:
     def read_bytes(self, path: str) -> bytes:
         _mode, reached = self._status(path)
         return self._bytes(reached)
+
+    def entry_flags(self, path: str) -> "tuple[int | None, int | None]":
+        """The mode of the entry `path`, reached, as `_entry` records it, None where nothing
+        stands there; and its flags (`st_flags`, which `site` reads to skip a hidden `.pth`
+        file), recorded too (`_flags`), where this platform's stat results carry them, else
+        None."""
+        mode, _removed, decided = self._entry(path)
+        if mode is None or not hasattr(_external._os.stat_result, "st_flags"):
+            return mode, None
+        return mode, self._flags(path, decided)
+
+    def _flags(self, path: str, decided: bool) -> int:
+        """The flags of the entry `path`, recorded: none where the run's writes decide it, as a
+        restore leaves a file, else the disk's, which the backend leaves it to and gives no
+        flags of."""
+        try:
+            answer: int = 0 if decided else _external._os.lstat(path).st_flags
+        except OSError as error:
+            self._seen("flags", path, _error(error))
+            raise
+        self._seen("flags", path, answer)
+        return answer
 
     def listdir(self, path: str) -> list[str]:
         mode, reached = self._status(path)
@@ -508,8 +533,8 @@ class Overlay:
     def _note(self, name: str, why: str) -> None:
         self.unmodelled.append((name, why))
         self._seen("unmodelled", "loader", True)
-        if self._noted is not None:
-            self._noted(why)
+        if self.noted is not None:
+            self.noted(why)
 
     def _class_reads(self, loader: type) -> "tuple[str | None, bool]":
         """The first of `get_data` and `path_stats` that the class `loader` resolves to another
@@ -607,9 +632,12 @@ class Overlay:
     def _archive(self, entry: str) -> "tuple[str, str, Read, int, Members] | None":
         """The archive zipimport's path hook takes for search path entry `entry`, as the run's
         earlier writes leave it: the first path at or above `entry` that stands, where that is a
-        file whose directory zipimport reads; with the path below it `entry` names, its reads,
-        its size and its directory (`_archive_reads`). None where the hook refuses the entry."""
+        file whose directory zipimport reads; with that path as `entry` spells it (relative for a
+        relative entry, as zipimport's `archive` names it), the path below it `entry` names, its
+        reads, its size and its directory (`_archive_reads`). None where the hook refuses the
+        entry."""
         candidate = self._absolute(entry)
+        spelled = entry
         inside: list[str] = []
         while True:
             try:
@@ -621,11 +649,12 @@ class Overlay:
                     return None
                 inside.append(candidate.rpartition("/")[2])
                 candidate = parent
+                spelled = spelled.rpartition("/")[0]
         found = self._zip_table(mode, reached)
         if found is None:
             return None
         read, size, members = found
-        return candidate, "/".join(reversed(inside)), read, size, members
+        return spelled, "/".join(reversed(inside)), read, size, members
 
     def _zip_table(self, mode: int, path: str) -> "tuple[Read, int, Members] | None":
         """The reads, the size and the directory of the archive at `path`, reached, whose mode is
@@ -732,9 +761,9 @@ class Overlay:
                 archive = self._archive(entry)
                 if archive is None:
                     continue
-                path, inside, read, size, members = archive
+                spelled, inside, read, size, members = archive
                 return self._archives.spec_from_table(
-                    read, size, members, path, inside, name, noted=self._note
+                    read, size, members, spelled, inside, name, noted=self._note
                 )
             loaders = path_hook_loaders(hook)
             if loaders is not None:
@@ -1196,51 +1225,133 @@ class _EditableFind:
         return self.overlay.editable_spec(self.mapping, fullname)
 
 
-def run_site(overlay: Overlay, path_finder: "Any", imports: "Sequence[str]" = ()) -> frozenset[str]:
+def run_site(
+    overlay: Overlay, path_finder: "Any", first: "Sequence[str]", imports: "Sequence[str]" = ()
+) -> frozenset[str]:
     """Run site's startup (`site.main()`), which an interpreter Pivot starts with `-S` skipped,
     then import `imports`, through `overlay`, installed for them with `path_finder`: their
-    imports go through its lookup, each editable finder a `.pth` file installs is patched as it
-    is installed, and `site`'s own checks of each path, listing of each site directory and read
-    of each `.pth` file, which bypass the import system, go through its reads. Only the venv's
-    `pyvenv.cfg`, which `site` reads with the builtin `open`, is read from the disk (no write
-    reaches it but one whose output is Pivot's own venv). The modules site's startup imported.
-    A normal start imports `os`, `io` and `site` before its startup; so does this."""
+    imports go through its lookup, each editable finder a `.pth` file's import line installs is
+    patched as soon as that line ran (`site`'s `exec` of it), before the file's next line, and
+    `site`'s own checks of each path, listing of each site directory, `os.lstat` and read of
+    each `.pth` file, and read of the venv's `pyvenv.cfg` with the builtin `open`, which bypass
+    the import system, go through its reads, each recorded where it records facts. The modules
+    site's startup imported. A normal start imports `os`, `io` and `site` before its startup;
+    so does this.
+
+    `first` is the program's own search path entry (none in safe-path mode), which its program
+    took off `sys.path` before any import but `sys`, so that no file of its directory (Pivot's
+    working directory, under `-c`) replaces a module the program or this startup imports. A
+    normal start runs site's startup before it puts that entry first, so site, which makes each
+    entry it holds absolute, leaves it as given: it is put back once startup ran, before
+    `imports`.
+
+    A note the overlay makes meanwhile is kept in `unmodelled`, not given to its `noted`: each
+    child that runs startup through it (the confirming interpreter, the pool's probes) judges
+    only the loads after startup, so the two answer one startup alike. Before startup runs,
+    `sys.flags` is rebound to a worker's (`_flags_of_a_worker`)."""
     import io
     import os
     import site
 
-    held = {name: getattr(site, name) for name in ("os", "io", "addpackage")}
-    adding = held["addpackage"]
+    _flags_of_a_worker()
+    namespace = site.__dict__
+    held = {name: namespace.get(name, _MISSING) for name in ("os", "io", "exec", "open")}
 
-    def addpackage(*args: object) -> object:
+    def run_line(line: str) -> None:
+        # The namespaces the builtin `exec` runs `site`'s call in: its function's globals and a
+        # snapshot of its locals, as Python 3.13 gives an optimized scope.
+        caller = sys._getframe(1)  # pyright: ignore[reportPrivateUsage] - site's own call
+        scopes = (caller.f_globals, dict(caller.f_locals))
+        del caller
         try:
-            return adding(*args)
+            exec(line, *scopes)
         finally:
             overlay.patch_finders()
 
     overlay.install(path_finder)
+    noted, overlay.noted = overlay.noted, None
     try:
-        through = {"os": _SiteOs(overlay, os), "io": _SiteIo(overlay, io), "addpackage": addpackage}
-        for name, value in through.items():
-            setattr(site, name, value)
-        # A normal start runs site's startup before it puts the program's directory first on
-        # `sys.path`, so site, which makes each entry it holds absolute, leaves that one as given.
-        first = [] if sys.flags.safe_path else sys.path[:1]
-        del sys.path[: len(first)]
+        site_io = _SiteIo(overlay, io)
+        through = {
+            "os": _SiteOs(overlay, os),
+            "io": site_io,
+            "exec": run_line,
+            "open": site_io.open,
+        }
+        namespace.update(through)
         before = frozenset(sys.modules)
         try:
             site.main()
         finally:
             sys.path[:0] = first
             for name, value in held.items():
-                setattr(site, name, value)
+                if value is _MISSING:
+                    namespace.pop(name, None)
+                else:
+                    namespace[name] = value
         imported = frozenset(sys.modules) - before
         for name in imports:
             __import__(name)
     finally:
+        overlay.noted = noted
         # The caller installs the overlay again for its own imports, from what startup left.
         overlay.close()
     return imported
+
+
+def _flags_of_a_worker() -> None:
+    """Rebind `sys.flags` to flags of this interpreter's own fields, in their order, with its
+    values and field counts, in a type named and shown as `sys.flags`, but with `no_site` 0:
+    `run_site` runs only where the child Pivot's `-S` start models starts without `-S` (a child
+    whose launcher gives it `-S` runs no startup here). So `.pth` lines, `sitecustomize`,
+    `usercustomize` and the code the child runs after them read a worker's flags, and so do
+    `subprocess` and `multiprocessing` for each Python child they start
+    (`_args_from_interpreter_flags`). C code that reads the interpreter's own configuration
+    still sees `-S`. `site` reads `no_site` only as it is imported, which is before this."""
+    held = sys.flags
+    kind = type(held)
+    sequence = kind.__match_args__
+    shown = f"{kind.__module__}.{kind.__name__}"
+    member: type[object] = type(vars(kind)[sequence[0]])  # pyright: ignore[reportUnknownVariableType] - a field's descriptor, which typeshed leaves untyped
+
+    def field(index: int) -> property:
+        def read(self: tuple[object, ...]) -> object:
+            return self[index]
+
+        return property(read)
+
+    def constant(value: object) -> property:
+        def read(self: tuple[object, ...]) -> object:
+            del self
+            return value
+
+        return property(read)
+
+    def show(self: tuple[object, ...]) -> str:
+        values = ", ".join(f"{name}={value!r}" for name, value in zip(sequence, self, strict=True))
+        return f"{shown}({values})"
+
+    namespace: dict[str, object] = {
+        "__slots__": (),
+        "__module__": kind.__module__,
+        "__qualname__": kind.__qualname__,
+        "__doc__": kind.__doc__,
+        "__match_args__": sequence,
+        "__repr__": show,
+        "n_fields": kind.n_fields,
+        "n_sequence_fields": kind.n_sequence_fields,
+        "n_unnamed_fields": kind.n_unnamed_fields,
+    }
+    for index, name in enumerate(sequence):
+        namespace[name] = field(index)
+    # A field past the sequence (`gil`) is read by name only.
+    for name, value in vars(kind).items():
+        if type(value) is member and name not in sequence:
+            namespace[name] = constant(getattr(held, name))
+    flags = type(kind.__name__, (tuple,), namespace)
+    sys.__dict__["flags"] = flags(
+        0 if name == "no_site" else value for name, value in zip(sequence, held, strict=True)
+    )
 
 
 class _SitePath:
@@ -1270,8 +1381,8 @@ class _SitePath:
 
 class _SiteOs:
     """`os` as `site` reads it while its startup runs through the overlay (`run_site`): each
-    directory listed, and each `.pth` file's entry, as the overlay finds them: the disk's own
-    stat result for an entry the disk holds, else one `site` can read on every platform."""
+    directory listed, and each `.pth` file's entry and flags (`Overlay.entry_flags`), as the
+    overlay finds them, in a stat result `site` can read on every platform."""
 
     def __init__(self, overlay: Overlay, os_module: "types.ModuleType") -> None:
         self._overlay: Overlay = overlay
@@ -1291,23 +1402,23 @@ class _SiteOs:
         if not parent.reached:
             looked = parent.looked or errno.ENOENT
             raise OSError(looked, os.strerror(looked), text)
-        entry: str = os.path.join(parent.path, os.path.basename(text))
-        mode, _removed, decided = self._overlay.backend.entry(entry)
+        mode, flags = self._overlay.entry_flags(os.path.join(parent.path, os.path.basename(text)))
         if mode is None:
             raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), text)
-        if not decided:
-            return os.lstat(entry)
         # A field a ten-item result leaves out reads None, which `site` cannot test for a
         # flag; the ones it reads are given where this platform's results carry them.
-        unset = {
+        given = {
             name: 0 for name in ("st_flags", "st_file_attributes") if hasattr(os.stat_result, name)
         }
-        return os.stat_result((mode, 0, 0, 1, 0, 0, 0, 0, 0, 0), unset)
+        if flags is not None:
+            given["st_flags"] = flags
+        return os.stat_result((mode, 0, 0, 1, 0, 0, 0, 0, 0, 0), given)
 
 
 class _SiteIo:
     """`io` as `site` reads it while its startup runs through the overlay (`run_site`): each
-    `.pth` file's bytes as the overlay reads them."""
+    `.pth` file's bytes as the overlay reads them; and the builtin `open` as `site` calls it,
+    for the venv's `pyvenv.cfg` alone, as text."""
 
     def __init__(self, overlay: Overlay, io_module: "types.ModuleType") -> None:
         self._overlay: Overlay = overlay
@@ -1318,6 +1429,11 @@ class _SiteIo:
 
     def open_code(self, path: str) -> object:
         return self._io.BytesIO(self._overlay.read_bytes(path))
+
+    def open(self, path: str, *, encoding: str | None = None) -> object:
+        return self._io.TextIOWrapper(
+            self._io.BytesIO(self._overlay.read_bytes(path)), encoding=encoding
+        )
 
 
 def named_limit(envelope: "Mapping[str, object] | None", stderr: bytes) -> str | None:

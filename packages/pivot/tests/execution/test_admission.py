@@ -4444,6 +4444,147 @@ def test_a_later_change_of_the_inherited_environment_is_probed(
     assert set(spy.call_args.args[0]) == set(executor_core.POOL_CHILDREN), "every child again"
 
 
+# Appended to `mark`, a line from each code that runs it: what it reads of the interpreter's flags,
+# and whether a Python child it starts through `subprocess` or `multiprocessing` gets `-S`.
+_FLAGS_WRITTEN = """
+import json
+import multiprocessing.spawn
+import subprocess
+import sys
+
+with open({mark!r}, "a") as marked:
+    marked.write(json.dumps({{
+        "no_site": sys.flags.no_site,
+        "optimize": sys.flags.optimize,
+        "subprocess": "-S" in subprocess._args_from_interpreter_flags(),
+        "multiprocessing": "-S" in multiprocessing.spawn.get_command_line(),
+    }}) + "\\n")
+"""
+
+
+def test_each_probe_child_reads_a_workers_flags_from_startup_on(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every child's `sitecustomize`, and `vr_fl`, a loader module a worker imports, each write
+    to `mark` what they read of the interpreter's flags, and whether a Python child they start
+    gets `-S`. Every interpreter starts with `PYTHONOPTIMIZE=1`. Each probe child, which starts
+    with `-S`, reads the flags the child it models starts with, from startup on, in the run's
+    check and a prediction's: `no_site` 0, `optimize` 1, and no `-S` for a child started
+    through `subprocess` or `multiprocessing`."""
+    mark = tmp_path / "mark"
+    written = _FLAGS_WRITTEN.format(mark=str(mark))
+    root = _hidden_project(tmp_path, monkeypatch, {"colorsys.py": ""})
+    startup, library = tmp_path / "startup", tmp_path / "library"
+    for directory in (startup, library):
+        directory.mkdir()
+    (startup / "sitecustomize.py").write_text(written)
+    (library / "vr_fl.py").write_text(written)
+    monkeypatch.setenv("PYTHONPATH", str(startup))
+    monkeypatch.setenv("PYTHONOPTIMIZE", "1")
+    monkeypatch.syspath_prepend(library)
+    stores = lock.ForeseenStores(cache.Published(tmp_path / "cache"), workspace.Foreseen.empty())
+
+    predicted = admission.refuse_hidden_dependencies(
+        root, ("vr_fl",), executor_core.POOL_CHILDREN, stores
+    )
+    ran = admission.refuse_hidden_dependencies(root, ("vr_fl",), executor_core.POOL_CHILDREN, None)
+
+    assert (predicted, ran) == (None, None)
+    worker = {"no_site": 0, "optimize": 1, "subprocess": False, "multiprocessing": False}
+    lines = [json.loads(line) for line in mark.read_text().splitlines()]
+    probes = 2 * len(executor_core.POOL_CHILDREN)
+    assert (len(lines), [line for line in lines if line != worker]) == (probes + 2, []), lines
+
+
+def test_the_managers_main_sees_the_arguments_its_manager_starts_with(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Main imports `html` unless `-S` is among the interpreter's arguments (`sys.orig_argv`),
+    which no manager starts with. The manager's probe, started with `-S` to run site's startup
+    itself, runs main without it there, so main imports `html` as the manager does, and the
+    check refuses the root's html.py."""
+    item = f"html.py would replace module 'html' ({_hidden_description('html')})"
+    main = tmp_path / "main.py"
+    main.write_text('import sys\nif "-S" not in sys.orig_argv:\n    import html\n')
+    monkeypatch.setattr(admission, "_main_preparation", lambda: {"init_main_from_path": str(main)})
+    root = _hidden_project(tmp_path, monkeypatch, {"html.py": ""})
+    _assert_hidden(root, (), [item])
+
+
+@pytest.mark.parametrize(
+    "imported",
+    [
+        pytest.param(
+            "if sys.flags.no_site:\n    import html\nelse:\n    import colorsys\n",
+            id="main-branches-on-no-site",
+        ),
+        pytest.param("import colorsys\n", id="main-imports-the-modules-of-a-start-with-site"),
+    ],
+)
+def test_the_managers_main_reads_the_flags_its_manager_starts_with(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, imported: str
+) -> None:
+    """Main imports `colorsys` where `sys.flags.no_site` reads 0, as in a manager, and `html`
+    where it reads 1; or `colorsys` whatever the flags read (control). The manager's probe runs
+    main with the manager's flags, so neither imports `html`, and the check allows the root's
+    html.py, as for the control."""
+    main = tmp_path / "main.py"
+    main.write_text("import sys\n" + imported)
+    monkeypatch.setattr(admission, "_main_preparation", lambda: {"init_main_from_path": str(main)})
+    root = _hidden_project(tmp_path, monkeypatch, {"html.py": ""})
+    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
+
+
+@pytest.mark.parametrize(
+    "imported",
+    [
+        pytest.param(
+            "if sys.flags.no_site:\n    import colorsys\nelse:\n    import hidlib\n",
+            id="startup-branches-on-no-site",
+        ),
+        pytest.param("import hidlib\n", id="startup-imports-the-modules-of-a-start-with-site"),
+    ],
+)
+def test_startup_reads_the_flags_of_the_child_each_probe_models(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, imported: str
+) -> None:
+    """Every child's `sitecustomize` imports the library `hidlib` where `sys.flags.no_site`
+    reads 0, as in a child the pool starts, or whatever the flags read (control). A worker's
+    loader module `bridge` imports `hidlib`, which the root's hidlib.py would replace where
+    startup had not imported the library's. Each probe child runs startup with the flags its
+    child starts with, so startup imports the library's `hidlib`, and the check allows the
+    root's hidlib.py, as for the control."""
+    root = _hidden_project(tmp_path, monkeypatch, {"hidlib.py": "VALUE = 'project'\n"})
+    startup, library = tmp_path / "startup", tmp_path / "library"
+    for directory in (startup, library):
+        directory.mkdir()
+    (startup / "sitecustomize.py").write_text("import sys\n" + imported)
+    (library / "hidlib.py").write_text("VALUE = 'library'\n")
+    (library / "bridge.py").write_text("import hidlib\n")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(startup), str(library))))
+    monkeypatch.setattr(sys, "path", [*sys.path, str(library)])
+    assert (
+        admission.refuse_hidden_dependencies(root, ("bridge",), executor_core.POOL_CHILDREN, None)
+        is None
+    )
+
+
+def test_a_site_module_in_the_working_directory_replaces_no_startup_of_a_probe(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The working directory, each probe child's own search path entry under `-c`, holds a
+    `site.py`, and frozen modules are off, so `site` is a file the import system looks up. A
+    child the pool starts runs site's startup before that entry is on its path, and so does each
+    probe child: the check allows the root's site.py, which no child imports."""
+    root = _hidden_project(
+        tmp_path,
+        monkeypatch,
+        {"site.py": "raise RuntimeError('replaced')\n", "colorsys.py": ""},
+    )
+    monkeypatch.setenv("PYTHON_FROZEN_MODULES", "off")
+    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
+
+
 @final
 class _LateSafePathRun:
     """`subprocess.run`, run once this process has set `PYTHONSAFEPATH=1`: the live environment

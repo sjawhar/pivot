@@ -1525,12 +1525,15 @@ def _helper_restored_library(
     return lock.ForeseenStores(cache.Published(tmp_path / "cache"), view)
 
 
-def _helper_probe_project(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib.Path:
-    """The project whose copy.py hides `copy`, the working directory and first on the search
-    path, with the directory `library` beside it on the search path; the project's root."""
+def _helper_probe_project(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, hiding: str = "copy"
+) -> pathlib.Path:
+    """The project whose `<hiding>.py` hides that library module, the working directory and first
+    on the search path, with the directory `library` beside it on the search path; the project's
+    root."""
     root = tmp_path.resolve() / "project"
     root.mkdir()
-    (root / "copy.py").write_text("")
+    (root / f"{hiding}.py").write_text("")
     monkeypatch.chdir(root)
     monkeypatch.syspath_prepend(str(root))
     library = tmp_path.resolve() / "library"
@@ -1609,6 +1612,75 @@ def test_a_probe_refuses_through_such_a_loader_though_the_users_code_swallows_th
     message = str(ran.value)
     assert str(predicted.value) == message
     assert ": exit 1: " + _helper_named("vr_user", "OwnData", "get_data") in message, message
+
+
+def _helper_startup_loads_through_own_data(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> pathlib.Path:
+    """The probe project whose colorsys.py hides `colorsys`, which no child imports
+    (`_helper_probe_project`), where every child's `sitecustomize` puts `_LOADER_HOOK` first,
+    whose table loads the `.py` files of `library` with `vr_loaders.OwnData`, a class that takes
+    `get_data` from elsewhere, then imports `vr_start` from `library` through it; the project's
+    root."""
+    root = _helper_probe_project(tmp_path, monkeypatch, "colorsys")
+    library = tmp_path.resolve() / "library"
+    (library / "vr_start.py").write_text("VALUE = 1\n")
+    _helper_loader_startup(monkeypatch, tmp_path, "OwnData")
+    with (tmp_path / "startup" / "sitecustomize.py").open("a") as startup:
+        startup.write(f"sys.path.append({str(library)!r})\nimport vr_start\n")
+    return root
+
+
+def test_a_probe_drops_the_note_of_a_loader_site_startup_loads_through(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Site's startup loads `vr_start` in every probe child through a loader whose class takes
+    `get_data` from elsewhere. The probe drops that note, as the confirming interpreter drops
+    startup's notes: no child imports `colorsys`, so the run's check and a prediction's allow
+    the pool's start, the project's colorsys.py refused by neither."""
+    root = _helper_startup_loads_through_own_data(tmp_path, monkeypatch)
+    stores = lock.ForeseenStores(cache.Published(tmp_path / "cache"), workspace.Foreseen.empty())
+
+    predicted = admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, stores)
+    ran = admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None)
+
+    assert (predicted, ran) == (None, None)
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        pytest.param("import vr_late\n", id="the-later-note-ends-the-probe"),
+        pytest.param("try:\n    import vr_late\nexcept:\n    pass\n", id="user-code-swallows-it"),
+    ],
+)
+def test_a_probe_refuses_at_a_note_after_startup_through_the_loader_startup_used(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, wrapper: str
+) -> None:
+    """As the row above, and a worker's loader module `vr_wrap` imports `vr_late` from `library`
+    through the same loader, after site's startup: that note refuses every suspect, naming
+    `vr_late`, not startup's `vr_start`, in the run's check and a prediction's alike, also where
+    user code catches the refusal, which the probe makes again at its end."""
+    root = _helper_startup_loads_through_own_data(tmp_path, monkeypatch)
+    (tmp_path.resolve() / "library" / "vr_late.py").write_text("VALUE = 1\n")
+    plain = tmp_path.resolve() / "plain"
+    plain.mkdir()
+    (plain / "vr_wrap.py").write_text(wrapper)
+    monkeypatch.syspath_prepend(str(plain))
+    stores = lock.ForeseenStores(cache.Published(tmp_path / "cache"), workspace.Foreseen.empty())
+
+    with pytest.raises(exceptions.HiddenDependencyError) as predicted:
+        admission.refuse_hidden_dependencies(
+            root, ("vr_wrap",), executor_core.POOL_CHILDREN, stores
+        )
+    with pytest.raises(exceptions.HiddenDependencyError) as ran:
+        admission.refuse_hidden_dependencies(root, ("vr_wrap",), executor_core.POOL_CHILDREN, None)
+
+    message = str(ran.value)
+    assert str(predicted.value) == message
+    assert "colorsys.py would replace module 'colorsys'" in message, message
+    assert ": exit 1: " + _helper_named("vr_late", "OwnData", "get_data") in message, message
+    assert "vr_start" not in message, message
 
 
 @pytest.mark.parametrize(
@@ -2996,7 +3068,7 @@ def test_an_entry_no_held_finder_takes_is_asked_of_each_hook_in_the_import_syste
     found = reads.entry_spec(entry, "vr_hk", None)
 
     assert found is not None
-    assert found.origin == (origin if origin == "vr-table" else str(tmp_path.resolve() / origin))
+    assert found.origin == origin
     assert (("path hook", hook) in asked) is (origin == "vr-table")
 
 

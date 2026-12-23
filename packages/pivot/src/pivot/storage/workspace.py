@@ -677,10 +677,10 @@ class Foreseen:
                     continue
             elif (
                 not resolved.removed
-                and resolved.made is not None
-                and resolved.made.errno != errno.ENOENT
+                and resolved.looked is not None
+                and resolved.looked.errno != errno.ENOENT
             ):
-                raise resolved.made
+                raise resolved.looked
             if path.parent == path:
                 raise state_dir_mod.os_error(errno.ENOENT, path)
             path = path.parent
@@ -802,26 +802,27 @@ class Foreseen:
         return sorted(kinds.items())
 
     def open_regular(self, path: str | os.PathLike[str]) -> int:
-        if (touched := self._touched_forms(path)) is None:
+        if (touched := self._touched_target(path)) is None:
             return regular_file.open_regular_file(path)
-        return self._open_touched(path, *touched)
+        with _AsGiven(touched[0]):
+            return regular_file.open_regular_file(touched[1])
 
     def unrestored_bytes(self, path: str | os.PathLike[str]) -> bytes:
-        if (touched := self._touched_forms(path)) is None:
+        if (touched := self._touched_target(path)) is None:
             return disk.DISK.unrestored_bytes(path)
-        with open(self._open_touched(path, *touched), "rb") as opened:
-            return opened.read()
+        with _AsGiven(touched[0]):
+            return disk.DISK.unrestored_bytes(touched[1])
 
-    def _touched_forms(self, path: str | os.PathLike[str]) -> tuple[str, pathlib.Path] | None:
-        """``path``'s text and path object; None where its read is the disk's own (``untouched``)."""
+    def _touched_target(self, path: str | os.PathLike[str]) -> tuple[str, pathlib.Path] | None:
+        """``path``'s text, and the file a read of it reaches through the record: the entry its
+        resolution ends at on the disk, or the cache object a restore checks out there; None
+        where the read meets nothing the record holds (``untouched``), the disk's own."""
         if not self._entries and not self._restores:
             return None
         text = os.fspath(path)
         form = path if isinstance(path, pathlib.Path) else pathlib.Path(text)
-        return None if text and self.untouched(form) else (text, form)
-
-    def _open_touched(self, path: str | os.PathLike[str], text: str, form: pathlib.Path) -> int:
-        """``open_regular`` of ``path``, spelled ``text``, read through the record (``form``)."""
+        if text and self.untouched(form):
+            return None
         problem = _spelling_problem(self, text)
         if problem is not None:
             raise problem
@@ -831,11 +832,11 @@ class Foreseen:
                 raise resolved.looked
             restored = self._restored_at(resolved.path) if self._restores else None
             if restored is None:
-                return regular_file.open_regular_file(resolved.path)
+                return text, resolved.path
             held = restored.cache_object() if restored.opened_file(path) is not None else None
             if held is None:
                 raise state_dir_mod.os_error(errno.ENOENT, path)
-            return regular_file.open_regular_file(held)
+            return text, held
 
     def walk(
         self, directory: pathlib.Path, on_error: Callable[[OSError], None] | None = None

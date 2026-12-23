@@ -11,10 +11,11 @@ after the restore imports the output's at startup. The run refuses `p/s2`, and e
 after the restore (``pool-after-the-restore``) or before it, for `p/s0`, whose parameter changes
 while its output does not (``pool-before-the-restore``). Without the `.pth` line nothing imports
 `pthmod` at startup and no surface refuses (``no-pth``), nor does any where the output holds no
-`pthmod.py` and the program puts first on its search path a directory, `shadow`, holding
-another: Pivot holds startup's copy, which a worker's search path does not find, so each
-command asks a confirming interpreter, whose startup imports the copy Pivot holds
-(``startup-module-no-write-touches``)."""
+`pthmod.py`, so no write touches the module startup imports
+(``startup-module-no-write-touches-no-shadow``), and the same where the program also puts first
+on its search path a directory, `shadow`, holding another: Pivot holds startup's copy, which a
+worker's search path does not find, so each command asks a confirming interpreter, whose
+startup imports the copy Pivot holds (``startup-module-no-write-touches``)."""
 
 from __future__ import annotations
 
@@ -169,16 +170,24 @@ def _helper_surfaces(
 
 
 @pytest.mark.parametrize(
-    ("pth", "output_name", "pool_first", "refused"),
+    ("pth", "output_name", "shadow", "pool_first", "refused"),
     [
-        pytest.param(True, "pthmod.py", False, True, id="pool-after-the-restore"),
-        pytest.param(True, "pthmod.py", True, True, id="pool-before-the-restore"),
-        pytest.param(False, "pthmod.py", False, False, id="no-pth"),
-        pytest.param(True, "other.py", False, False, id="startup-module-no-write-touches"),
+        pytest.param(True, "pthmod.py", False, False, True, id="pool-after-the-restore"),
+        pytest.param(True, "pthmod.py", False, True, True, id="pool-before-the-restore"),
+        pytest.param(False, "pthmod.py", False, False, False, id="no-pth"),
+        pytest.param(
+            True, "other.py", False, False, False, id="startup-module-no-write-touches-no-shadow"
+        ),
+        pytest.param(True, "other.py", True, False, False, id="startup-module-no-write-touches"),
     ],
 )
 def test_each_prediction_places_a_module_startup_imports_as_its_run_does(
-    tmp_path: pathlib.Path, pth: bool, output_name: str, pool_first: bool, refused: bool
+    tmp_path: pathlib.Path,
+    pth: bool,
+    output_name: str,
+    shadow: bool,
+    pool_first: bool,
+    refused: bool,
 ) -> None:
     """Each surface gives each stage the run's outcome and run key, but where the pool starts
     before the restore, for `p/s0`, whose parameter changes: there each surface says `p/s1`
@@ -187,9 +196,7 @@ def test_each_prediction_places_a_module_startup_imports_as_its_run_does(
     Where the surfaces wait, a second copy of the project runs each stage `p/s2` waits on
     (`pivot repro`); then `api.stage_decisions` gives `p/s2` the outcome and run key a run of
     that copy gives it."""
-    root = _helper_project(
-        tmp_path, pth=pth, output_name=output_name, shadow=output_name == "other.py"
-    )
+    root = _helper_project(tmp_path, pth=pth, output_name=output_name, shadow=shadow)
     env = _helper_env(root, tmp_path / "startup")
     # With the `.pth` line the seed refuses `p/s2`, whose `pthmod` `p/s1` has just written; the
     # second run starts with that file and settles `p/s2`.

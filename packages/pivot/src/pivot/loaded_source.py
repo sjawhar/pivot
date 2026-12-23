@@ -1538,16 +1538,18 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
                 continue
         if worker is None or worker == held:
             continue
+        placed = (
+            f"module '{name}' is {import_origin.describe(held)} in this process, but a worker's "
+            + "interpreter imports it at startup (a `.pth` file, `sitecustomize` or "
+            + f"`usercustomize`) from {import_origin.describe(worker)}, as the files stand once "
+            + "the run's earlier writes ran; where an earlier stage's output changes which file "
+            + "startup imports, the module a worker holds depends on when its process started"
+            if at_start
+            else f"module '{name}' is {import_origin.describe(held)} in this process, but a "
+            + f"worker would import {import_origin.describe(worker)}"
+        )
         problems.append(
-            f"module '{name}' is {import_origin.describe(held)} in this process, but a worker"
-            + (
-                "'s interpreter imports it at startup (a `.pth` file, `sitecustomize` or "
-                + f"`usercustomize`) from {import_origin.describe(worker)}, as the files stand once "
-                + "the run's earlier writes ran; where an earlier stage's output changes which file "
-                + "startup imports, the module a worker holds depends on when its process started"
-                if at_start
-                else f" would import {import_origin.describe(worker)}"
-            )
+            placed
             + ("" if unconfirmed is None else f" (Pivot could not confirm this: {unconfirmed[1]})")
         )
         unmodelled = unmodelled or (unconfirmed is not None and unconfirmed[0] == "unmodelled")
@@ -1738,6 +1740,12 @@ def find_worker_spec(
 # write to stdout.
 _CONFIRM_PROGRAM = """\
 import sys
+
+# The program's own search path entry, Pivot's working directory under `-c`, stays off the path
+# while the program loads its helpers, whose imports a file there (a restored `types.py`) would
+# replace; site's startup puts it back (`restored_load.run_site`).
+first = [] if sys.flags.safe_path else sys.path[:1]
+del sys.path[: len(first)]
 import importlib.util
 
 def loaded(name, path):
@@ -1760,6 +1768,7 @@ origins.report_worker_origins(
     archive,
     processes,
     ("argparse", "loky.backend.popen_loky_posix"),
+    first,
 )
 """
 
@@ -1831,6 +1840,7 @@ def _confirm(
         ],
         path,
         env=environ,
+        relays=True,
     )
     if values is None:
         return {}, failure
@@ -2090,10 +2100,13 @@ def _parsed_source(data: bytes) -> tuple[_Definitions, frozenset[int]]:
     (`_first_line`) and its name, and the first lines of its classes; neither when the bytes do
     not parse. Kept by the bytes: a module no recorder saw compile is claimed again, with the
     same bytes, at each discovery (`record_unseen_modules`)."""
-    try:
-        tree = ast.parse(data)
-    except (SyntaxError, ValueError, UnicodeDecodeError):
-        return _NO_DEFINITIONS, frozenset()
+    # Parsing here must not repeat the module's SyntaxWarnings: its import showed them.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            tree = ast.parse(data)
+        except (SyntaxError, ValueError, UnicodeDecodeError):
+            return _NO_DEFINITIONS, frozenset()
     table = dict[tuple[int, str], ast.arguments]()
     class_lines = set[int]()
     for node in ast.walk(tree):
@@ -2941,11 +2954,14 @@ def _module_file(module: types.ModuleType) -> str | None:
 
 
 class _Start(NamedTuple):
-    """When this process started, in wall-clock nanoseconds (`_process_start_ns`): a change time
-    stamped at the true start reads at or after `earliest`, and before one clock tick
-    (`_START_TICK_NS`) past `latest`, whether a step of the wall clock since this module's import
-    came before the change or after it. The two are one where the wall clock has not stepped back
-    since."""
+    """When this process started, in wall-clock nanoseconds (`_process_start_ns`), as two bounds,
+    where the wall clock did not step before this module's import. An edit made before the true
+    start reads before one clock tick (`_START_TICK_NS`) past `latest`, whatever the wall clock did
+    since. One made at or after the true start reads at or after `earliest`, which takes off the
+    wall clock's backward step since the import net of forward steps, as the clocks read when the
+    start is asked: a backward step that a later forward step took back goes unseen, and an edit
+    stamped between the two can read before `earliest`. The two bounds are one where the wall
+    clock has not stepped back since the import, net of forward steps."""
 
     earliest: int
     latest: int
@@ -2959,7 +2975,8 @@ def _process_start_ns() -> _Start | None:
     start once added to the wall-clock time of boot. That time as the wall clock read it at this
     module's import gives `latest`; the smaller of it and its value now gives `earliest`, so a
     forward step of the wall clock since the import cannot move the start later, and a change a
-    backward step since stamps early still reads at or after the start. Both are read from one
+    backward step since stamps early still reads at or after the start, unless a later forward
+    step took that step back: the value now holds the net step alone. Both are read from one
     reading of the clocks. A forward step between the start and the import makes both late by
     the step, and a backward step there both early by it: Pivot cannot measure either. psutil
     reads the start elsewhere, where Pivot measures no step.
@@ -3045,8 +3062,9 @@ _CHANGED_BEFORE_START = (
     + "this process started, too close to the start for pivot to tell whether the change came "
     + "before it or while it runs; run again once the file has stayed unchanged that long"
 )
-# How much earlier than the true start each bound of `_process_start_ns` can be: one clock tick
-# on Linux, which counts the start in ticks since boot; elsewhere psutil's microsecond.
+# How much earlier than the true start each bound of `_process_start_ns` can be where the wall
+# clock did not step: one clock tick on Linux, which counts the start in ticks since boot;
+# elsewhere psutil's microsecond.
 _START_TICK_NS = 1_000_000_000 // os.sysconf("SC_CLK_TCK") if sys.platform == "linux" else 1_000
 # A change time from the start's earliest bound to a tick past its latest is also that of an edit
 # made just before the true start. A backward step of the wall clock between the start and this

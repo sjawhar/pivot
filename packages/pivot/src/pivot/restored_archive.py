@@ -20,6 +20,7 @@ _imp = sys.modules["_imp"]
 _marshal = sys.modules["marshal"]
 # Python's path hooks install zipimport at interpreter start, before any child measures imports.
 _zipimport = sys.modules["zipimport"]
+_ZIPIMPORTER = _zipimport.zipimporter
 _CODE_TYPE = type(compile("", "<code type>", "exec"))
 _MODULE_TYPE = type(_zipimport)
 _ArchiveMember = dict[str, int]
@@ -35,6 +36,112 @@ _UNKNOWN_ORIGIN = "<unknown>"
 # zipimport searches the longest comment, the end record, and zip64's end record and locator.
 _ARCHIVE_TAIL = 0xFFFF + 22 + 56 + 20
 _IN_ZIP64_EXTRA = 0xFFFFFFFF
+
+# Each module-level name zipimport defines whose function its lookups and loads call, and which
+# this module's own code models
+_DEFINED = (
+    "_compile_source",
+    "_eq_mtime",
+    "_get_data",
+    "_get_module_info",
+    "_get_module_path",
+    "_get_mtime_and_size_of_source",
+    "_get_pyc_source",
+    "_is_dir",
+    "_normalize_line_endings",
+    "_parse_dostime",
+    "_read_directory",
+    "_unmarshal_code",
+)
+# Each other module-level value zipimport's lookups and loads read, which this module models,
+# as zipimport takes it: the object importlib or the interpreter gives it, or its constant as
+# this module's own code uses it. zipimport's other names are read where zipimport reads them
+# (`_get_module_code`, `cp437_table`, `_get_decompress_func`, `time`, `ZipImportError`), or are
+# its state (`_zip_directory_cache`, `_importing_zlib`).
+_TAKEN: dict[str, object] = {
+    "_bootstrap": _bootstrap,
+    "_bootstrap_external": _external,
+    "_imp": _imp,
+    "_io": sys.modules["_io"],
+    "marshal": _marshal,
+    "sys": sys,
+    "_code_type": _CODE_TYPE,
+    "_module_type": _MODULE_TYPE,
+    "_unpack_uint16": _external._unpack_uint16,
+    "_unpack_uint32": _external._unpack_uint32,
+    "_unpack_uint64": _external._unpack_uint64,
+    "path_sep": _external.path_sep,
+    "alt_path_sep": _external.path_separators[1:],
+    "_zip_searchorder": _ARCHIVE_FORMS,
+    "END_CENTRAL_DIR_SIZE": 22,
+    "END_CENTRAL_DIR_SIZE_64": 56,
+    "END_CENTRAL_DIR_LOCATOR_SIZE_64": 20,
+    "MAX_COMMENT_LEN": 0xFFFF,
+    "MAX_UINT32": _IN_ZIP64_EXTRA,
+    "STRING_END_ARCHIVE": b"PK\x05\x06",
+    "STRING_END_LOCATOR_64": b"PK\x06\x07",
+    "STRING_END_ZIP_64": b"PK\x06\x06",
+    "ZIP64_EXTRA_TAG": 1,
+}
+_MODELLED = (*_DEFINED, *_TAKEN)
+# Each method of zipimport's finder and loader (`zipimporter`) that the run's import calls and
+# `Loader` models, by the class that defines it; `load_module` runs as a program replaces it
+# (`Loader.load_module`)
+_METHODS = {
+    "__init__": "zipimporter",
+    "_get_files": "zipimporter",
+    "create_module": "_LoaderBasics",
+    "exec_module": "_LoaderBasics",
+    "find_spec": "zipimporter",
+    "get_code": "zipimporter",
+    "get_data": "zipimporter",
+    "get_filename": "zipimporter",
+    "get_resource_reader": "zipimporter",
+    "get_source": "zipimporter",
+    "invalidate_caches": "zipimporter",
+    "is_package": "zipimporter",
+}
+_METHOD_NAMES = tuple(_METHODS)
+_ZIPIMPORTERS = (_ZIPIMPORTER,) * len(_METHOD_NAMES)
+# The name of each value `_judged` compares, as its note names it
+_JUDGED = (*_MODELLED, *(f"zipimporter.{name}" for name in _METHOD_NAMES))
+# Held where zipimport's value was already replaced as this module was imported: equal to none
+_REPLACED = object()
+
+
+def _zipimports_own(name: str, value: object) -> bool:
+    """Whether `value` is zipimport's own `name`: the function zipimport defines under that name,
+    or the value it takes (`_TAKEN`)."""
+    if name in _TAKEN:
+        return value == _TAKEN[name]
+    return getattr(value, "__globals__", None) is vars(_zipimport) and (
+        getattr(value, "__name__", None) == name
+    )
+
+
+def _zipimporters_own(name: str, value: object) -> bool:
+    """Whether `value` is zipimport's own method `name` of `zipimporter`: the function
+    `zipimporter` defines, or the one it takes from importlib's `_LoaderBasics` (`_METHODS`)."""
+    owner = _METHODS[name]
+    defined = vars(_zipimport) if owner == "zipimporter" else vars(_external)
+    return getattr(value, "__globals__", None) is defined and (
+        getattr(value, "__qualname__", None) == f"{owner}.{name}"
+    )
+
+
+def _held(name: str, value: object) -> object:
+    """`value`, zipimport's `name` (a method of `zipimporter` for a name of `_METHODS`) as this
+    module is imported, where it is zipimport's own; else `_REPLACED`."""
+    own = _zipimporters_own(name, value) if name in _METHODS else _zipimports_own(name, value)
+    return value if own else _REPLACED
+
+
+# zipimport's own value of each name `_JUDGED` names
+_OWN = (
+    *map(_held, _MODELLED, map(vars(_zipimport).get, _MODELLED)),
+    *map(_held, _METHOD_NAMES, map(getattr, _ZIPIMPORTERS, _METHOD_NAMES)),
+)
+_OWN_MODULE_CODE = _held("_get_module_code", vars(_zipimport)["_get_module_code"])
 
 
 def spec(
@@ -78,7 +185,8 @@ def spec_from_table(
 ) -> "importlib.machinery.ModuleSpec | None":
     """`spec` of an archive of `size` bytes that `read` reads, whose directory is `members`
     (`table`): only the members its code is selected from are read. `noted` receives each load
-    its loader cannot model, by module name and why (`Loader.load_module`)."""
+    its loader cannot model, by module name and why (`Loader.load_module`, `_judged`)."""
+    _judged(noted, name)
     tail = name.rpartition(".")[2]
     module = f"{inside}/{tail}" if inside else tail
     package = _module_info(members, module)
@@ -105,16 +213,65 @@ def _module_info(members: "Members", module: str) -> bool | None:
     )
 
 
-class Loader(_zipimport.zipimporter):
+def _programs_lookup() -> "Callable[[_NoMembers, str], tuple[types.CodeType, bool, str]] | None":
+    """A program's replacement of zipimport's module lookup (`zipimport._get_module_code`),
+    which the run's zipimport calls for each module it finds and loads; None for zipimport's
+    own."""
+    lookup = vars(_zipimport)["_get_module_code"]
+    return None if lookup is _OWN_MODULE_CODE else lookup
+
+
+def _judged(noted: "Callable[[str, str], None] | None", fullname: str) -> None:
+    """Refuse the lookup or load of `fullname` through a note (`_refused`) where the program
+    replaced a value of zipimport that zipimport's lookups and loads read and this module models
+    (`_MODELLED`), or a method of its finder and loader that `Loader` models (`_METHODS`): the
+    run's zipimport reads the replacement, which this module's model does not. One read of each
+    of those values."""
+    found = (
+        *map(vars(_zipimport).get, _MODELLED),
+        *map(getattr, _ZIPIMPORTERS, _METHOD_NAMES),
+    )
+    if found == _OWN:
+        return
+    replaced = next(
+        name for name, value, own in zip(_JUDGED, found, _OWN, strict=True) if value != own
+    )
+    raise _refused(
+        noted,
+        fullname,
+        "is looked up and loaded through zipimport",
+        f"has its {replaced!r} replaced by the program",
+    )
+
+
+def _refused(
+    noted: "Callable[[str, str], None] | None", fullname: str, how: str, differs: str
+) -> ImportError:
+    """The refusal of the load of `fullname` that `how` names, where this Python's zipimport
+    `differs` from the one modelled here: noted unmodelled (`noted`), which in the admission
+    probe's interpreter refuses the stage even where user code catches the `ZipImportError`
+    raised before the module's code runs."""
+    why = (
+        f"module '{fullname}' {how}, and this Python's zipimport {differs}, unlike the "
+        + "zipimport Pivot models, so Pivot cannot load it from the bytes the run's writes "
+        + "restore as the run loads it"
+    )
+    if noted is not None:
+        noted(fullname, why)
+    return _zipimport.ZipImportError(why, name=fullname)
+
+
+class Loader(_ZIPIMPORTER):
     """Load selected code and resources from an archive's bytes as `read` reads them, without
     reopening the disk.
 
     A zipimporter, so code that tests a module's loader for one reads its file table and data
     (`_get_files`, `get_data`) from those bytes, and asks it for any module of the archive as it
     would ask zipimport's (`find_spec`, `get_code`, the deprecated `load_module`). `prefix`
-    follows zipimport's convention. `archive` names the archive as the finder whose lookup this
-    loader stands for names it: absolute for the one a path hook makes, a relative search entry
-    taken against the working directory, and as held for a held finder's."""
+    follows zipimport's convention. `archive` is the path the overlay gives: as held for a held
+    finder's archive; else absolute, a relative search entry taken against the working
+    directory, where zipimport's own path hook keeps it relative, so an origin is compared with
+    the run's once both are resolved."""
 
     name: str
     origin: str
@@ -157,7 +314,15 @@ class Loader(_zipimport.zipimporter):
             # spec_from_file_location suppresses only ImportError from zipimport.get_filename.
             self.selected = None
             self.error = error
-        self.origin = _UNKNOWN_ORIGIN if self.selected is None else self.selected[1]
+        found = self.selected
+        lookup = _programs_lookup()
+        if lookup is not None:
+            # zipimport's spec of a module names its file through the module lookup
+            try:
+                found = self._programs_code(lookup, name)
+            except ImportError:
+                found = None
+        self.origin = _UNKNOWN_ORIGIN if found is None else found[1]
 
     def create_module(self, _spec: "importlib.machinery.ModuleSpec") -> "types.ModuleType | None":
         return None
@@ -166,6 +331,7 @@ class Loader(_zipimport.zipimporter):
         return self._code(fullname)[1]
 
     def is_package(self, fullname: str) -> bool:
+        _judged(self.noted, fullname)
         package = _module_info(self.members, self._module(fullname))
         if package is None:
             raise _zipimport.ZipImportError(f"can't find module {fullname!r}", name=fullname)
@@ -183,6 +349,7 @@ class Loader(_zipimport.zipimporter):
     def get_data(self, pathname: str) -> bytes:
         """The bytes zipimport's `get_data` reads for `pathname`, a member's path below the
         archive's or relative to it, with its error for a member the archive lacks."""
+        _judged(self.noted, self.name)
         key = pathname.removeprefix(self.archive + "/")
         member = self.members.get(key)
         if member is None:
@@ -191,6 +358,7 @@ class Loader(_zipimport.zipimporter):
 
     def _get_files(self) -> dict[str, tuple[str | int, ...]]:
         """zipimport's file table of this archive (`zipimporter._get_files`), from its bytes."""
+        _judged(self.noted, self.name)
         if self._table is None:
             self._table = {
                 name: (_external._path_join(self.archive, name), *member.values())
@@ -206,48 +374,27 @@ class Loader(_zipimport.zipimporter):
 
     def load_module(self, fullname: str) -> "types.ModuleType":
         """zipimport's deprecated `load_module` (`zipimporter.load_module`), the code it runs
-        selected from these bytes. zipimport's own `load_module` gives its warning, asked of an
-        archive with no member (`_NoMembers`). Where the program replaced zipimport's
-        `load_module` or its module lookup (`_get_module_code`), whose code the run's zipimport
-        then runs, or where zipimport asks that archive for anything but its file table, raises
-        `ZipImportError` without looking the module up in it, or returns, its load differs from
-        the one modelled here: the load is noted unmodelled (`noted`), which in the admission
-        probe's interpreter refuses the stage even where user code catches the `ZipImportError`
-        raised before any code of it runs."""
-        replaced = next(
-            (
-                name
-                for name, held in (
-                    ("zipimporter.load_module", _zipimport.zipimporter.load_module),
-                    ("_get_module_code", vars(_zipimport)["_get_module_code"]),
-                )
-                if getattr(held, "__globals__", None) is not vars(_zipimport)
-            ),
-            None,
+        selected from these bytes. zipimport's `load_module` and module lookup
+        (`_get_module_code`), a program's replacement of either included, run first as the run's
+        zipimport would run them, asked of an archive with no member (`_asked_of_no_members`):
+        where they look the module up in its empty file table, the load runs from these bytes;
+        where they load the module without looking in that table, as a lookup that finds the code
+        elsewhere does, that load is the run's too. Otherwise the load is refused through a note
+        (`_refused`)."""
+        made, differs = self._asked_of_no_members(
+            _ZIPIMPORTER.load_module, fullname, "loads the module"
         )
-        if replaced is not None:
-            differs = f"runs the program's own {replaced}"
-        else:
-            stand_in = _NoMembers(self.archive, self.prefix)
-            try:
-                _zipimport.zipimporter.load_module(stand_in, fullname)
-            except _zipimport.ZipImportError:
-                looked = stand_in.asked
-                differs = None if looked else "ends without looking the module up in its table"
-            except _UnmodelledAskError as unmodelled:
-                differs = f"asks its loader for {unmodelled.args[0]!r}"
-            else:
-                differs = "loads the module without finding it in its loader's file table"
         if differs is not None:
-            why = (
-                f"module '{fullname}' loads through zipimport's deprecated load_module, and this "
-                + f"Python's zipimport {differs}, unlike the zipimport Pivot models, so Pivot "
-                + "cannot load it from the bytes the run's writes restore as the run loads it"
+            raise _refused(
+                self.noted, fullname, "loads through zipimport's deprecated load_module", differs
             )
-            if self.noted is not None:
-                self.noted(fullname, why)
-            raise _zipimport.ZipImportError(why, name=fullname)
-        code, origin, package = self._code(fullname)
+        if made is not None:
+            made.__loader__ = self
+            spec = made.__spec__
+            if isinstance(spec, _bootstrap.ModuleSpec) and isinstance(spec.loader, _NoMembers):
+                spec.loader = self
+            return made
+        code, origin, package = self._modelled(fullname)
         module = sys.modules.get(fullname)
         if module is None or not isinstance(module, _MODULE_TYPE):
             module = _MODULE_TYPE(fullname)
@@ -296,7 +443,18 @@ class Loader(_zipimport.zipimporter):
 
     def _code(self, fullname: str) -> "tuple[types.CodeType, str, bool]":
         """zipimport's selection of `fullname`'s code (`zipimport._get_module_code`): the code,
-        its origin, and whether the member it came from is a package's."""
+        its origin, and whether the member it came from is a package's. A program's replacement
+        of that lookup runs as the run's zipimport runs it, for each module it finds and loads
+        (`_programs_code`)."""
+        lookup = _programs_lookup()
+        if lookup is not None:
+            return self._programs_code(lookup, fullname)
+        return self._modelled(fullname)
+
+    def _modelled(self, fullname: str) -> "tuple[types.CodeType, str, bool]":
+        """zipimport's own selection of `fullname`'s code from these bytes (`_code`), where the
+        values of zipimport it reads are zipimport's own (`_judged`)."""
+        _judged(self.noted, fullname)
         if fullname != self.name:
             return _module_code(
                 self.read, self.members, self._module(fullname), fullname, self.archive
@@ -306,23 +464,76 @@ class Loader(_zipimport.zipimporter):
         assert self.selected is not None
         return self.selected
 
+    def _programs_code(
+        self, lookup: "Callable[[_NoMembers, str], tuple[types.CodeType, bool, str]]", fullname: str
+    ) -> "tuple[types.CodeType, str, bool]":
+        """`_code` through a program's replacement `lookup` of zipimport's module lookup, asked
+        of an archive with no member (`_asked_of_no_members`): where it looks the module up in
+        that archive's empty file table, zipimport's own selection from these bytes; where it
+        gives code without looking, as one that finds the code elsewhere does, that code, as the
+        run's lookup gives it. Otherwise the lookup is refused through a note (`_refused`)."""
+        found, differs = self._asked_of_no_members(lookup, fullname, "gives code")
+        if differs is not None:
+            raise _refused(
+                self.noted,
+                fullname,
+                "is looked up through zipimport's module lookup, which this program replaced",
+                differs,
+            )
+        if found is None:
+            return self._modelled(fullname)
+        code, package, origin = found
+        return code, origin, package
+
+    def _asked_of_no_members[T](
+        self, call: "Callable[[_NoMembers, str], T]", fullname: str, gives: str
+    ) -> "tuple[T | None, str | None]":
+        """What `call` (zipimport's `load_module` or module lookup, or a program's replacement
+        of either) gives for `fullname`, asked of an archive with no member (`_NoMembers`):
+        its answer, where it gives one without looking the module up in that archive's file
+        table, which is the run's answer then too; None, where it looks the module up there and
+        finds nothing, so these bytes give the run's answer. Beside it, how `call` differs from
+        the zipimport modelled here, or None: where it asks that archive for anything else,
+        raises `ZipImportError` without looking the module up in it, or `gives` its answer from
+        what that empty table gave."""
+        stand_in = _NoMembers(self.archive, self.prefix, self.is_package)
+        try:
+            answer = call(stand_in, fullname)
+        except _zipimport.ZipImportError:
+            if stand_in.asked:
+                return None, None
+            return None, "ends without looking the module up in its table"
+        except _UnmodelledAskError as unmodelled:
+            return None, f"asks its loader for {unmodelled.args[0]!r}"
+        if stand_in.asked:
+            return None, f"{gives} without finding it in its loader's file table"
+        return answer, None
+
 
 class _NoMembers:
-    """An archive with no member, for zipimport's own `load_module`, which gives its deprecation
-    warning from its own code (so a warning filter meets it as it meets zipimport's), then looks
-    the module up in its empty file table (`asked`), so it reads no file and raises
-    `ZipImportError`. Anything else zipimport asks of it raises `_UnmodelledAskError`."""
+    """An archive with no member, for zipimport's `load_module` and module lookup, a program's
+    replacement of either included (`Loader._asked_of_no_members`). zipimport's `load_module`
+    gives its deprecation warning from zipimport's own code (so a warning filter meets it as it
+    meets zipimport's); its lookup looks the module up in the empty file table (`asked`), so it
+    reads no file and raises `ZipImportError`. A module the load makes without that table, its
+    code found elsewhere, asks whether it is a package (`is_package`), which the archive's own
+    table answers, as the run's zipimporter answers it. Anything else zipimport asks of it raises
+    `_UnmodelledAskError`."""
 
-    __slots__: "tuple[str, ...]" = ("archive", "asked", "prefix")
+    __slots__: "tuple[str, ...]" = ("_package", "archive", "asked", "prefix")
 
-    def __init__(self, archive: str, prefix: str) -> None:
+    def __init__(self, archive: str, prefix: str, package: "Callable[[str], bool]") -> None:
         self.archive: str = archive
         self.prefix: str = prefix
         self.asked: bool = False
+        self._package: Callable[[str], bool] = package
 
     def _get_files(self) -> dict[str, tuple[str | int, ...]]:
         self.asked = True
         return {}
+
+    def is_package(self, fullname: str) -> bool:
+        return self._package(fullname)
 
     def __getattr__(self, name: str) -> object:
         raise _UnmodelledAskError(name)

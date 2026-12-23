@@ -476,8 +476,11 @@ both, as are the other cases below: an import finder that is neither Python's
 nor Pivot's own, that looks for a module's file on the disk in its own code or
 through Python's own finder that it calls, and whose lookup Pivot does not model
 (any such finder but setuptools' editable finder, and that finder where Pivot
-does not recognise its table); and a file that code of a stage's modules reads
-itself, outside the import system, in a child interpreter a prediction starts.
+does not recognise its table); and a file that the code a prediction's child
+interpreter runs reads itself, outside the import system, the interpreter's
+startup code included (`sitecustomize`, `usercustomize` and the import lines of
+`.pth` files; the reads of `site` and of Pivot's own code in the child stay
+strict).
 
 One foresight follows the prediction from its start into its stage walk. Its workspace view
 records restored entries, removals and write bits in the run's order. A restored entry keeps its
@@ -659,11 +662,14 @@ measured. Python's `importlib.util.LazyLoader` is checked through the loader it
 wraps: the probe runs each module it defers before its imports end, and judges
 that load then, so a wrapped `get_code` that reads its file with `open()` is
 refused too. When Pivot cannot measure the
-loader's reads, the probe ends at its module and the pool refuses every
-suspected file, naming the module, loader class and reason. This also applies
-when user code catches the first refusal. A class read is checked at lookup, so
-`importlib.util.find_spec` for an optional module can refuse even if the module
-never loads. The confirming interpreter leaves a module whose package used such
+loader's reads in an import after interpreter startup, the probe ends at its
+module and the pool refuses every suspected file, naming the module, loader
+class and reason. This also applies when user code catches the first refusal. A
+class read is checked at lookup, so `importlib.util.find_spec` for an optional
+module can refuse even if the module never loads. A load that site's startup
+makes through such a loader (in a `.pth` import line, `sitecustomize` or
+`usercustomize`) refuses nothing: each probe drops that note, as the confirming
+interpreter does. The confirming interpreter leaves a module whose package used such
 a loader at the place the check's own lookup gives. Custom finders keep the
 boundary described above, and a file that code in the probe interpreters reads
 itself keeps the boundary described below. The overlay in a probe interpreter
@@ -680,17 +686,22 @@ A module that interpreter startup imports (a `.pth` import line,
 run's earlier writes imports it. The interpreter that confirms where a worker
 imports a module, and each probe interpreter of the worker pool's check, start
 without site's startup and run it through those writes: site's checks of each
-path, its listing of each site directory and its read of each `.pth` file go
-through them too, in the run and every prediction alike; only the venv's
-`pyvenv.cfg`, which site reads with Python's built-in `open`, is read from the
-disk. Where an earlier stage's output changes which file
+path, its listing of each site directory, its read of the venv's `pyvenv.cfg`
+and its read of each `.pth` file go through them too, in the run and every
+prediction alike. A file that startup's own code reads itself, outside the
+import system, is the exception: it is the case the next paragraph names. Where
+an earlier stage's output changes which file
 startup imports, so that the module Pivot holds differs from the one such a
 worker holds, the run and each prediction refuse the stage, naming the module,
 the file startup imports and that cause. They refuse whether or not the run's
 worker pool started before that output was written: which file a worker holds
-depends on when its process started, which no read before the run fixes.
+depends on when its process started, which no read before the run fixes. Code
+that runs in those child interpreters, startup's included, reads `sys.flags`
+with `no_site` as a worker has it. C code that reads the interpreter's startup
+configuration, and a subinterpreter that code creates, still see the start
+without site: a limit of how closely the child reproduces a worker.
 
-A prediction runs code of a stage's modules in two child interpreters: the
+A prediction runs code in two child interpreters: the
 probe interpreters of that check, and the interpreter that confirms where a
 worker would import a module, where the module's packages are imported and
 their `__init__` runs. Each import lookup there reads a path as the run's

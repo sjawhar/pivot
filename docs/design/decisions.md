@@ -35,10 +35,10 @@ only by the maintainer's decision, and the pull request that changes a rule says
   its lookup: a finder on `sys.meta_path` other than setuptools' editable finder, setuptools'
   editable finder where Pivot does not recognise its table, and a path-entry finder that a
   third-party hook makes whose `find_spec` is not `FileFinder`'s. A prediction asks such a finder
-  as the disk stands before the run. A file that code of a stage's modules reads itself, outside
-  the import system, in a child interpreter a prediction starts (the probe of its check for
-  hidden dependencies, or the interpreter that confirms where a worker imports a module) is an
-  accepted exception too: a prediction's child reads it as the disk stands before the run. A
+  as the disk stands before the run. A file that the code a prediction's child interpreter runs reads itself, outside the
+  import system (the probe of its check for hidden dependencies, or the interpreter that confirms
+  where a worker imports a module; the interpreter's startup code included, the reads of `site`
+  and of Pivot's own code in the child excepted) is an accepted exception too: a prediction's child reads it as the disk stands before the run. A
   difference in a stage's outcome or run key, or in what a prediction says the run removes or
   leaves, that follows from either case is part of it
   ([The skip decision](../concepts/caching.md#the-skip-decision)).

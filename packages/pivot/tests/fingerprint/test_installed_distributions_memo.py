@@ -11,7 +11,6 @@ import gc
 import os
 import pathlib
 import sys
-import threading
 import types
 import weakref
 from collections.abc import Callable
@@ -19,7 +18,14 @@ from collections.abc import Callable
 import pytest
 from tests import dist_reads, installed_dists
 
-from pivot import api, fingerprint, installed_distribution_io, installed_distributions, project
+from pivot import (
+    api,
+    fingerprint,
+    installed_distribution_io,
+    installed_distributions,
+    path_walk,
+    project,
+)
 from pivot.storage import cache, lock, run_writes, workspace
 
 # How many linked library modules the lstat-count test classifies.
@@ -798,15 +804,32 @@ def test_a_computation_under_way_when_the_scope_changes_takes_no_answer_of_the_o
     assert own == ["a", ("a", b"flag")]
 
 
+def _helper_bounded_walks_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`path_walk.parent` that raises once asked for the parent of `/` a thousand times: a walk
+    up that repeats `/` never ends, and fails the row instead of hanging it."""
+    real = path_walk.parent
+    asked = list[None]()
+
+    def parent(path: str) -> str:
+        if path == "/":
+            asked.append(None)
+            if len(asked) > 1_000:
+                raise AssertionError("a walk up repeats `/`")
+        return real(path)
+
+    monkeypatch.setattr(path_walk, "parent", parent)
+
+
 def test_a_computation_under_way_when_the_root_changes_takes_no_answer_kept_for_the_new_root(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A prediction under the root `one` restores `one/flag`, to which `two/link`, under the root
     `two`, is a link. While its read of `two/link` is under way (`Reads.held`), the store changes
     to the root `two` and keeps the disk's read of `two/link`, which records `two/link` and no
     path under `one`, so no write of the prediction reaches it. The prediction's own read then
     gives the bytes it restores, not the disk's, and ends: the paths it keeps lie under `one`,
-    the root it read them under, which its walks up stop at."""
+    the root it read them under, which its walks up stop at, never repeating `/`."""
+    _helper_bounded_walks_up(monkeypatch)
     one, two = tmp_path.resolve() / "one", tmp_path.resolve() / "two"
     one.mkdir()
     two.mkdir()
@@ -824,17 +847,9 @@ def test_a_computation_under_way_when_the_root_changes_takes_no_answer_kept_for_
         return reads_one.read(str(link))
 
     reads_one = stores.reads((), frozenset(), one, foresee)
-    found = list[object]()
+    found = reads_one.held(("outer",), on_one, installed_distribution_io.Lifetime.FILES)
 
-    def outer() -> None:
-        found.append(reads_one.held(("outer",), on_one, installed_distribution_io.Lifetime.FILES))
-
-    # On a thread of its own, so a walk up that passes `/` fails the row instead of hanging it.
-    thread = threading.Thread(target=outer, daemon=True)
-    thread.start()
-    thread.join(timeout=60)
-
-    assert [on_two, found] == [[b"disk"], [b"restored"]]
+    assert [on_two, found] == [[b"disk"], b"restored"]
 
 
 def test_a_scope_change_during_distribution_keys_gives_neither_path_the_other_s_answers(

@@ -21,6 +21,7 @@ import threading
 import time
 import types
 import uuid
+import warnings
 import zipfile
 import zipimport
 from collections.abc import Callable, Mapping, Sequence
@@ -507,6 +508,29 @@ def test_a_module_imported_before_the_recorder_is_recorded_from_its_unchanged_fi
 
     assert loaded_source.digests()[module.__name__] == _text(path, data)
     assert '"v1"' in loaded_source.getsource(module.value)
+
+
+def test_judging_a_preloaded_module_repeats_none_of_its_syntax_warnings(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A module imported before the recorder, whose text CPython warns about (an invalid escape
+    sequence), showed that SyntaxWarning at its import. Judging it (`record_unseen_modules`),
+    which compiles its bytes and parses them for its claim, records it from its file and shows
+    no warning again."""
+    path = tmp_path / "preloaded.py"
+    data = b'PATTERN = "\\d"\n'
+    path.write_bytes(data)
+    module = helpers.import_before_recorder(path, monkeypatch)
+    _started_now(monkeypatch)
+    # A parse is kept by the bytes: these may be kept from an earlier test of this process.
+    loaded_source._parsed_source.cache_clear()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        loaded_source.record_unseen_modules()
+
+    assert loaded_source.digests()[module.__name__] == _text(path, data)
+    assert [str(item.message) for item in caught if item.category is SyntaxWarning] == []
 
 
 def test_an_unchanged_preloaded_file_does_not_authorize_a_function_compiled_from_other_text(

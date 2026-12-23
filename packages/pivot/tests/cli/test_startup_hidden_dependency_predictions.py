@@ -19,7 +19,6 @@ import finds the root's `hidlib.py`, and the run and every prediction refuse ali
 
 from __future__ import annotations
 
-import os
 import shutil
 import subprocess
 from typing import TYPE_CHECKING
@@ -28,6 +27,7 @@ import pytest
 
 from tests import helpers
 from tests.cli import test_skip_decision_agreement as agreement
+from tests.cli import test_startup_import_predictions as startup_imports
 
 if TYPE_CHECKING:
     import pathlib
@@ -76,18 +76,6 @@ with Pipeline("p") as pipeline:
 _HIDDEN = "would replace module 'hidlib'"
 
 
-def _helper_env(root: pathlib.Path, startup: pathlib.Path) -> dict[str, str | None]:
-    """The environment each command runs in for the project `root`: `p/s1`'s directory output,
-    then the directory of the `sitecustomize`, first on the search path."""
-    return {"PYTHONPATH": f"{root / 'data' / 'p' / 's1' / 'out'}{os.pathsep}{startup}"}
-
-
-def _helper_pivot(
-    root: pathlib.Path, env: dict[str, str | None], *args: str
-) -> subprocess.CompletedProcess[str]:
-    return helpers.run_pivot(root, root.parent / "home", *args, extra_env=env)
-
-
 def _helper_refused(proc: subprocess.CompletedProcess[str]) -> tuple[bool, bool]:
     """Whether the command names the hidden `hidlib`, and whether it failed."""
     return _HIDDEN in proc.stdout + proc.stderr, proc.returncode != 0
@@ -117,32 +105,34 @@ def test_each_prediction_probes_the_pool_start_with_the_runs_startup_imports(
     root = tmp_path / "project"
     root.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-    env = _helper_env(root, startup)
-    helpers.ok(_helper_pivot(root, env, "init"))
+    env = startup_imports._helper_env(root, startup)
+    helpers.ok(startup_imports._helper_pivot(root, env, "init"))
     (root / "pipeline.py").write_text(_PIPELINE.replace("OUTPUT_NAME", repr(output_name)))
     for _ in range(2):
-        helpers.ok(_helper_pivot(root, env, "repro"))
+        helpers.ok(startup_imports._helper_pivot(root, env, "repro"))
     (root / "hidlib.py").write_text("VALUE = 'project'\n")
     (root / "params.yaml").write_text("p/s2:\n  salt: b\n")
     subprocess.run(["git", "add", "-A"], cwd=root, check=True)
     shutil.rmtree(root / "data" / "p" / "s1" / "out")
     twin = tmp_path / "twin" / "project"
     shutil.copytree(root, twin, symlinks=True, copy_function=agreement._copy_file)
-    twin_env = _helper_env(twin, startup)
+    twin_env = startup_imports._helper_env(twin, startup)
 
     shown = {
-        name: _helper_refused(_helper_pivot(root, env, *args))
+        name: _helper_refused(startup_imports._helper_pivot(root, env, *args))
         for name, args in (
             ("dry_run", ("repro", "--dry-run", "--json")),
             ("dry_run_text", ("repro", "--dry-run")),
             ("explain", ("repro", "--explain")),
         )
     }
-    shown["run"] = _helper_refused(_helper_pivot(root, env, "repro", "--json"))
+    shown["run"] = _helper_refused(startup_imports._helper_pivot(root, env, "repro", "--json"))
     leave_out = ("repro", "--all", "--keep-going")
     shown["leave_out_dry_run"] = _helper_refused(
-        _helper_pivot(twin, twin_env, *leave_out, "--dry-run", "--json")
+        startup_imports._helper_pivot(twin, twin_env, *leave_out, "--dry-run", "--json")
     )
-    shown["leave_out_run"] = _helper_refused(_helper_pivot(twin, twin_env, *leave_out, "--json"))
+    shown["leave_out_run"] = _helper_refused(
+        startup_imports._helper_pivot(twin, twin_env, *leave_out, "--json")
+    )
 
     assert shown == dict.fromkeys(shown, (refused, refused)), shown

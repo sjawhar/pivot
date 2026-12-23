@@ -2086,12 +2086,14 @@ def test_the_confirming_interpreter_imports_the_package_as_a_worker_does(
     portions: tuple[str, ...],
 ) -> None:
     """`import_origin.report_worker_origins`, made in this process and importing there
-    (`import_origin.HERE`): for `vr_pp.ns` it imports
-    `vr_pp` first, as a worker's import does, so an `__init__` that extends its `__path__`
-    (`pkgutil.extend_path`) has `vr_pp.ns` found in both portions, and a plain one in its own;
-    an `__init__` the parent names changed runs from the bytes it gives, or is absent where it
-    names it removed (`vr_pp` is then a namespace package over both directories); one whose
-    bytes the parent could not read fails the import, reported as unknown."""
+    (`import_origin.HERE`): for `vr_pp.ns` it imports `vr_pp` first, as a worker's import does,
+    so an `__init__` that extends its `__path__` (`pkgutil.extend_path`) has `vr_pp.ns` found in
+    both portions, and a plain one in its own; an `__init__` the parent names changed runs from
+    the bytes it gives, or is absent where it names it removed (`vr_pp` is then a namespace
+    package over both directories); one whose bytes the parent could not read fails the import,
+    reported as unknown. `vr_pp.ns` is not marked as startup's: this process started with site's
+    startup, so the reporter runs none (`test_import_origin.py` asks it in a child started with
+    `-S` for a module startup imported)."""
     root = tmp_path.resolve()
     for portion in ("a", "b"):
         (root / portion / "vr_pp" / "ns").mkdir(parents=True)

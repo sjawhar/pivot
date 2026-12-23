@@ -936,9 +936,11 @@ held module does it start an interpreter as loky starts a worker (the same execu
 environment and working directory; `loky.backend.popen_loky_posix` imported before it is given
 the worker's `sys.path`). That interpreter runs what a worker's start runs, `site` with
 `sitecustomize` and the `.pth` files and loky's own imports, so their code runs once more. It
-reports the module its start already imported or else the spec an import would find, and which
-of the two it is, on a file descriptor of its own, since startup code may write to stdout
-(`import_origin.report_worker_origins`). To find a submodule it imports the packages holding it,
+reports, on a file descriptor of its own, since startup code may write to stdout
+(`import_origin.report_worker_origins`), the module its start already imported or else the spec
+an import would find, and whether site's startup (`site`, a `sitecustomize`, a `.pth` import line
+or a `usercustomize`) imported it, which a refusal names as its cause; a module only loky's start
+imports is not marked so. To find a submodule it imports the packages holding it,
 as a worker's import does, so their `__init__` runs there. Every suspect goes to that
 interpreter, also one a prediction's view places elsewhere than the disk does (a module file a
 restore of the run's earlier writes leaves, or one they remove): the interpreter is given every
@@ -1197,18 +1199,20 @@ Limits of the comparison:
   process cannot start, gives no report, runs past its time, or is left no time gives its names no
   answer: the check places them by this process's lookup and keeps no confirmation of them. Each
   forked copy or new interpreter asks Pivot for an object's bytes through the confirming
-  interpreter, one ask at a time, and gets only its own answer. Pivot reads each object once,
-  apart from the others, and answers a line that comes while an answer is still due by failing
-  that ask at once (`restored_records.serve`): the ask of a process that ends mid-ask is ended and
-  its answer dropped (`restored_records.Relay.leave`), so no later ask, the confirming
-  interpreter's own included, waits for that object's read. Once the imports end, an answer still
-  to come is read before the report is written, or Pivot's pipes are given up when the report is
-  due (`origin_processes.drain_relay`). A process its import forks without exec asks nothing, and
-  an interrupt as a process starts kills its group too. So a
-  name's origin and note do not depend on the other names it is asked with, except where the time
-  runs out. The pool probe refuses every suspect and names the module, loader and reason,
-  even if user code catches the first refusal. A class-read note is made at lookup, so an
-  `importlib.util.find_spec` for an optional module can refuse without loading that module.
+  interpreter, on pipes Pivot gives for those asks alone, one ask at a time, and gets only its own
+  answer. Pivot reads each object once, apart from the others, and answers a line that comes while
+  an answer is still due by failing that ask at once (`restored_records.serve`): the ask of a
+  process that ends mid-ask is ended and its answer dropped (`restored_records.Relay.leave`), so
+  no later process's ask waits for that object's read. The confirming interpreter's own asks go
+  on pipes of their own, so they and the relayed asks wait for no answer of the other's. A process
+  its import forks without exec asks nothing, and
+  an interrupt as a process starts kills its group too. So a name's origin and note do not depend
+  on the other names it is asked with, except where the time runs out. For a note made after
+  site's startup, the pool probe refuses every suspect and names the module, loader and reason,
+  even if user code catches the first refusal; it drops a note that startup's own loads make, as
+  the confirming interpreter does (`restored_load.run_site`). A class-read note is made at
+  lookup, so an `importlib.util.find_spec` for an optional module can refuse without loading that
+  module.
   A conflicting answer invalidates the attempt; a cached fingerprint is checked again when any
   recorded answer changes, and a run confirms again after each of its writes. Files the
   package's own code reads at import other than through its loader (an `__init__` that opens a
@@ -1242,7 +1246,19 @@ Limits of the comparison:
   know that reads the disk itself reads it as it stands before the run's writes. Of the path
   entries, one the run's writes remove has no finder, and a zip archive a restore of them leaves
   is read as zipimport reads it, from the cache object the restore checks it out of, its modules
-  named under the archive's own path. A prediction keeps an archive's digest and directory for
+  named under the archive's path as the search path entry spells it (relative for a relative
+  entry), as zipimport names them. A program's replacement of zipimport's module lookup
+  (`zipimport._get_module_code`) runs for each module the prediction finds and loads in such an
+  archive, as often as the run's zipimport calls it, asked of an archive with no member: where it
+  looks the module up there the archive's own code runs, where it gives code without looking that
+  code runs, and any other answer is noted unmodelled and refuses the import. Every other value of
+  zipimport that its lookups and loads read and Pivot models with its own code (the search order,
+  the module path, the directory and member reads, the bytecode checks, and the constants, modules
+  and types they use), and every method of zipimport's finder and loader (`zipimporter`) that the
+  run's import calls and Pivot's loader models (all but `load_module`, which runs as above), is
+  compared with zipimport's own at each lookup and load: a program's replacement of one is noted
+  unmodelled and refuses the import, through `load_module` as on an ordinary import. A prediction
+  keeps an archive's digest and directory for
   its view and reads only the members a lookup selects. Where only a download of the run
   publishes that object, its bytes are read from the remote and looked up in memory by the
   shared `restored_archive.spec` implementation of zipimport's reads, not `zipfile`'s, and no

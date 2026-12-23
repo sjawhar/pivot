@@ -30,9 +30,6 @@ class Resolution(NamedTuple):
     removed: bool
     """Whether a removed entry stops the kernel's lookup of the path (``os.stat``) before
     anything on the disk does."""
-    reached: bool
-    """Whether the kernel's lookup of the path reaches its end, nothing stopping it, so it
-    resolves to ``path``."""
     looked: OSError | None
     """The error the kernel's lookup of the path meets, as a read of it (``os.stat``) raises it;
     None where it reaches its end."""
@@ -42,6 +39,12 @@ class Resolution(NamedTuple):
     touched: bool
     """Whether the walk met anything the view records: a removed entry, or an entry a restore
     writes, a directory it makes on the way or a symlink it makes."""
+
+    @property
+    def reached(self) -> bool:
+        """Whether the kernel's lookup of the path reaches its end, nothing stopping it, so it
+        resolves to ``path``."""
+        return self.looked is None
 
 
 def restored_resolution(
@@ -136,6 +139,4 @@ def resolution(
     )
     looked = None if found.looked is None else state_dir_mod.os_error(found.looked, path)
     made = None if found.made is None else state_dir_mod.os_error(found.made, path)
-    return Resolution(
-        pathlib.Path(found.path), found.removed, found.reached, looked, made, found.touched
-    )
+    return Resolution(pathlib.Path(found.path), found.removed, looked, made, found.touched)

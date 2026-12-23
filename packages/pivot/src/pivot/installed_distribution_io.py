@@ -31,7 +31,7 @@ import os
 import pathlib
 import stat
 import threading
-from typing import TYPE_CHECKING, Any, NamedTuple, final
+from typing import TYPE_CHECKING, Any, NamedTuple, cast, final
 
 import xxhash
 
@@ -350,7 +350,9 @@ class Reads:
         self._stores = stores
         # Made under the store's lock (`Stores.reads`): the era and its process's answers agree.
         self._era = stores.era
-        self._library = stores.library
+        # Every key's answer, each of the type its `held` call gives: typed `Any`, so a hit
+        # returns one without the call `cast` costs.
+        self._library: dict[tuple[object, ...], Any] = stores.library
         self._published: cache.Published | None = None if foresee is None else foresee.published
         written = () if foresee is None else foresee.view.writes_inside(pathlib.Path("/"))
         # The prediction's writes, where it records any: each read resolves its path through them.
@@ -376,10 +378,9 @@ class Reads:
         its error. An answer of the process's, which read no path to keep, is looked up first,
         with no lock. This class's own callers pass the function and `self` among `arguments`:
         `self.method` builds a bound method at every call, a hit's too."""
-        # `Any`, not `cast`, which is a call on every hit.
-        value: Any = self._library.get(key, _MISSING)
-        if value is not _MISSING:
-            return value
+        found = self._library.get(key, _MISSING)
+        if found is not _MISSING:
+            return found
         stores = self._stores
         with stores.lock:
             found = self._lookup(key, lifetime)
@@ -404,7 +405,7 @@ class Reads:
         value, kept, reached = found
         if kept is not None:
             self._merge(kept.read, kept.contents, kept.listed, reached)
-        return value
+        return cast("T", value)
 
     def outside(self, key: tuple[object, ...]) -> bool:
         """Whether the answer kept for `key` read nothing at or below the root."""

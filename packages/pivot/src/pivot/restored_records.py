@@ -66,34 +66,37 @@ def confirmation_key(value: str) -> str:
     return ":".join(fields[:4]) if len(fields) == 5 else value
 
 
-def fields(records: "Mapping[str, str]", ask: "tuple[int, int] | None") -> list[str]:
+def fields(
+    records: "Mapping[str, str]",
+    ask: "tuple[int, int] | None",
+    relayed: "tuple[int, int] | None" = None,
+) -> list[str]:
     """The stdin section of `records`, by path: their count, then each path and its record, in
     sorted path order; then the descriptors a child asks the parent for an object's bytes on and
-    reads its answer from (`serve`), empty where it has none."""
+    reads its answer from (`serve`), empty where it has none, followed by those it passes on the
+    asks of the processes it starts on (`RecordsBackend.relay`), where it relays them."""
     section = [str(len(records))]
     for path in sorted(records):
         section.extend((path, records[path]))
-    section.append(_ask_field(ask))
+    section.append(_ask_field(ask, relayed))
     return section
 
 
 def asking(section: list[str], ask: "tuple[int, int] | None") -> list[str]:
     """The section `fields` gives, with `ask` as the descriptors to ask the parent for an
-    object's bytes on (none where None): its last field."""
-    return [*section[:-1], _ask_field(ask)]
+    object's bytes on (none where None), and none to relay asks on: its last field."""
+    return [*section[:-1], _ask_field(ask, None)]
 
 
-def _ask_field(ask: "tuple[int, int] | None") -> str:
-    return "" if ask is None else f"{ask[0]},{ask[1]}"
+def _ask_field(ask: "tuple[int, int] | None", relayed: "tuple[int, int] | None") -> str:
+    return ",".join(str(fd) for pair in (ask, relayed) if pair is not None for fd in pair)
 
 
-def serve(
-    asked: int, answer: int, bytes_of: "Callable[[str, Callable[[bytes | None], None]], None]"
-) -> None:
+def serve(asked: int, answer: int, bytes_of: "Callable[[str, Give], None]") -> None:
     """Answer each line a child writes on the descriptor `asked` on `answer`, one answer each, in
     their order (`_size_line`): an ask for the bytes of an object its records name by digest
     alone (`RecordsBackend.read_bytes`) with the bytes `bytes_of` gives that object, which it
-    hands the callable it is given at once or once a read of its own ends; any other line, one
+    hands the `Give` it is given at once or once a read of its own ends; any other line, one
     that is no text included, as failed. A line that comes while the answer to the one before it
     is still to come ends that ask: it is answered as failed at once, its read going on apart. So
     a child stops waiting for an answer by writing another line (`_CANCEL`), and no ask waits for
@@ -128,25 +131,27 @@ class _Answers:
         self._fd: int = fd
         self._lock: LockType = _thread.allocate_lock()
         # The ask whose answer is still to be written, None where none is.
-        self._due: object | None = None
+        self._due: Give | None = None
         self.closed: bool = False
 
-    def next(self) -> "Callable[[bytes | None], None]":
+    def next(self) -> "Give":
         """What gives the answer to the line just read; the answer to the one before it, where it
         is still to come, is written now, as failed."""
-        ask = object()
+        give = Give(self)
         with self._lock:
             if self._due is not None:
                 self._write(None)
-            self._due = ask
-
-        def give(data: bytes | None) -> None:
-            with self._lock:
-                if self._due is ask:
-                    self._due = None
-                    self._write(data)
-
+            self._due = give
         return give
+
+    def given(self, give: "Give", data: bytes | None) -> None:
+        with self._lock:
+            if self._due is give:
+                self._due = None
+                self._write(data)
+
+    def due(self, give: "Give") -> bool:
+        return self._due is give and not self.closed
 
     def _write(self, data: bytes | None) -> None:
         if self.closed:
@@ -163,21 +168,47 @@ class _Answers:
             _os.close(self._fd)
 
 
+class Give:
+    """What gives the answer to one ask `serve` read: called with the object's bytes, or None
+    where none are, it writes them while the ask is still `due`, else nothing."""
+
+    def __init__(self, answers: _Answers) -> None:
+        self._answers: _Answers = answers
+
+    def __call__(self, data: bytes | None) -> None:
+        self._answers.given(self, data)
+
+    @property
+    def due(self) -> bool:
+        """Whether the answer is still to be written: no later line ended the ask, and the serve
+        goes on."""
+        return self._answers.due(self)
+
+
 def end(asked: int, answer: int) -> None:
     """End the serve (`serve`) of a child that ended, from the parent's own ends of its pipes:
     `asked`, the write end of the asks, and `answer`, the read end of the answers. A process the
     child started and left running can hold a copy of the child's ends, so the asks never end by
-    themselves. The end line follows a newline that ends an ask the child left unfinished, and
-    each answer is read off `answer` and dropped, so no write of one waits on a full pipe, until
-    the serve closes its end."""
-    # A child loads this module, which imports only `errno` and `sys`: no contextlib.
-    try:  # noqa: SIM105
-        _write(asked, b"\n\n")
-    except OSError:
-        # The serve already ended, its end closed.
-        pass
+    themselves. The end line follows a newline that ends an ask the child left unfinished. It is
+    written on a thread of its own while each answer is read off `answer` and dropped, until the
+    serve closes its end: the serve can wait to write an answer while a process the child left
+    fills the asks' pipe, so neither write may wait for the other."""
+    written = _thread.allocate_lock()
+    written.acquire()
+
+    def write_end() -> None:
+        try:
+            _write(asked, b"\n\n")
+        except OSError:
+            # The serve already ended, its end closed.
+            pass
+        finally:
+            written.release()
+
+    _thread.start_new_thread(write_end, ())
     while _os.read(answer, _CHUNK):
         pass
+    written.acquire()
 
 
 def _write(fd: int, data: bytes) -> None:
@@ -242,32 +273,29 @@ class _Reader:
 
 
 class _ParentPipes:
-    """The pipes a child asks its parent for an object's bytes on (`serve`): the write end of the
-    asks, the reads of the answers, the lock an ask holds from its write to the end of its answer
-    (the child's own, `RecordsBackend._asked`, and the relay's of its processes' asks, `Relay`),
-    and whether they ended for good: once the rest of an answer can no longer be read in step,
-    no ask reads them again (`Relay.abandon`)."""
+    """The pipes a child asks its parent for an object's bytes on for itself (`serve`,
+    `RecordsBackend._asked`): the write end of the asks, the reads of the answers, and the lock
+    an ask holds from its write to the end of its answer."""
 
     def __init__(self, asks: int, answers: int) -> None:
         self.asks: int = asks
         self.answers: _Reader = _Reader(answers)
         self.lock: LockType = _thread.allocate_lock()
-        self.ended: bool = False
 
 
 class Relay:
     """The asks for an object's bytes that the processes a child starts make of it
-    (`RecordsBackend.ask_through`), passed on to the child's parent through `parent` one at a
-    time and answered as `serve` answers them, without waiting for an answer: each is read whole
-    as the parent's pipe `answers` gives it (`read`, while `busy`), and passed on to the process
-    that asked while that process takes it. An answer whose asker left is ended (`leave`) and
-    dropped, so the parent's pipes stay in step whatever becomes of that process. An ask is
-    passed on only while the child's own asks leave the pipes free: the relay holds their lock
-    from an ask's write to the end of the last answer it reads."""
+    (`RecordsBackend.ask_through`), passed on to the child's parent on pipes of their own,
+    `asks` and `answers`, one at a time, and answered as `serve` answers them, without waiting
+    for an answer: each is read whole as the parent's pipe `answers` gives it (`read`, while
+    `busy`), and passed on to the process that asked while that process takes it. An answer
+    whose asker left is ended (`leave`) and dropped, so the pipes stay in step whatever becomes
+    of that process. The child's own asks go on other pipes, so neither waits for the other's
+    answer."""
 
-    def __init__(self, parent: _ParentPipes) -> None:
-        self.answers: int = parent.answers.fd
-        self._parent: _ParentPipes = parent
+    def __init__(self, asks: int, answers: int) -> None:
+        self.answers: int = answers
+        self._asks: int = asks
         self._waiting: list[tuple[bytes, bytearray]] = []
         # How many answers are still to be read whole; the first goes to `_into` (None:
         # nowhere), the rest are those of the lines that ended its asker's wait.
@@ -277,10 +305,11 @@ class Relay:
         # (None until its size line is whole).
         self._line: bytearray = bytearray()
         self._left: int | None = None
+        self._ended: bool = False
 
     @property
     def busy(self) -> bool:
-        """Whether an answer is still to be read, so the relay holds the pipes' lock."""
+        """Whether an answer is still to be read."""
         return self._frames > 0
 
     def ask(self, line: bytes, into: bytearray) -> None:
@@ -290,20 +319,17 @@ class Relay:
         self.pass_on()
 
     def pass_on(self) -> None:
-        """Pass on the first ask waiting, where no answer is being read and the child's own asks
-        leave the pipes free (else call again later); fail each one waiting once the pipe ended."""
+        """Pass on the first ask waiting, where no answer is being read; fail each one waiting
+        once the pipes ended."""
         while self._waiting and not self._frames:
-            if self._parent.ended:
-                self._waiting.pop(0)[1].extend(_size_line(None))
-                continue
-            if not self._parent.lock.acquire(False):
-                return
             line, into = self._waiting.pop(0)
+            if self._ended:
+                into += _size_line(None)
+                continue
             try:
-                _write(self._parent.asks, line + b"\n")
+                _write(self._asks, line + b"\n")
             except OSError:
-                self._parent.ended = True
-                self._parent.lock.release()
+                self._ended = True
                 into += _size_line(None)
             else:
                 self._frames, self._into = 1, into
@@ -317,7 +343,7 @@ class Relay:
             return
         self._into = None
         try:
-            _write(self._parent.asks, _CANCEL)
+            _write(self._asks, _CANCEL)
         except OSError:
             # The parent's serve ended: its answers' end ends the read.
             return
@@ -325,12 +351,14 @@ class Relay:
 
     def read(self) -> None:
         """Take what the parent's pipe holds of the answers being read, once poll finds the pipe
-        readable: this end is the child's too, whose own reads of it wait, so it stays blocking."""
+        readable. Where it ended, an answer whose size line had not come, and each ask after it,
+        fails; one cut short leaves the process that asked waiting for the rest."""
         chunk = _os.read(self.answers, _CHUNK)
         if not chunk:
             if self._left is None:
                 self._give(_size_line(None))
-            self.abandon()
+            self._ended = True
+            self._free()
         while chunk and self._frames:
             if self._left is None:
                 stop = chunk.find(b"\n")
@@ -351,13 +379,6 @@ class Relay:
             if not self._left:
                 self._done()
 
-    def abandon(self) -> None:
-        """Read no more of the parent's answers: the pipes end for good, so each ask, the child's
-        own included, fails without reading the rest of an answer still to come as its own; an
-        answer cut short leaves the process that asked waiting for the rest."""
-        self._parent.ended = True
-        self._free()
-
     def _give(self, data: bytes) -> None:
         if self._into is not None:
             self._into += data
@@ -370,13 +391,9 @@ class Relay:
             self._free()
 
     def _free(self) -> None:
-        """No answer more to read: the pipes' lock, held while one was to come, freed, and each
-        ask waiting passed on where it can be."""
-        held = self._frames > 0
+        """No answer more to read: each ask waiting passed on where it can be."""
         self._frames, self._into, self._left = 0, None, None
         self._line.clear()
-        if held:
-            self._parent.lock.release()
         self.pass_on()
 
 
@@ -395,16 +412,19 @@ class RecordsBackend:
     """A child's records of the entries the run's earlier writes leave, over the disk, with no
     cached path resolutions: `restored_load.Backend` in a child. `walk` is the realpath walk's
     module (`path_walk`); `ask` the descriptors the child asks the parent for an object's bytes
-    on and reads its answer from (`serve`), None where it has none."""
+    on and reads its answer from (`serve`), None where it has none; `relayed` those it passes on
+    the asks of the processes it starts on (`relay`), None where it relays none."""
 
     def __init__(
         self,
         records: "Mapping[str, str]",
         walk: "restored_load.Walk",
         ask: "tuple[int, int] | None" = None,
+        relayed: "tuple[int, int] | None" = None,
     ) -> None:
         self.walk: restored_load.Walk = walk
         self._parent: _ParentPipes | None = None if ask is None else _ParentPipes(*ask)
+        self._relayed: tuple[int, int] | None = relayed
         self._pid: int = _os.getpid()
         self.records: dict[str, tuple[int, str, str, bool]] = {
             path: _parse(value, walk) for path, value in records.items()
@@ -425,8 +445,9 @@ class RecordsBackend:
         ask = next(section)
         if not ask:
             return cls(records, walk)
-        asked, answer = ask.split(",")
-        return cls(records, walk, (int(asked), int(answer)))
+        fds = [int(fd) for fd in ask.split(",")]
+        relayed = (fds[2], fds[3]) if len(fds) == 4 else None
+        return cls(records, walk, (fds[0], fds[1]), relayed)
 
     def __bool__(self) -> bool:
         return bool(self.records)
@@ -551,46 +572,47 @@ class RecordsBackend:
         return data, read, len(data), directory
 
     def relay(self) -> "Relay | None":
-        """The relay of the asks of the processes this child starts to its parent (`Relay`);
-        None where it has no parent to ask (`serve`). The relay and this child's own asks share
-        the parent's pipes and their lock. A process this child starts asks only through the
-        relay, so it is not given the parent's pipes."""
-        parent = self._parent
-        if parent is None:
+        """The relay of the asks of the processes this child starts to its parent (`Relay`), on
+        the pipes the parent gave for them, apart from this child's own asks, so neither waits for
+        the other's answer; None where it gave none. A process this child starts asks only through
+        the relay, so it is given none of the parent's pipes."""
+        if self._relayed is None:
             return None
-        _os.set_inheritable(parent.asks, False)
-        _os.set_inheritable(parent.answers.fd, False)
-        return Relay(parent)
+        held = () if self._parent is None else (self._parent.asks, self._parent.answers.fd)
+        for fd in (*held, *self._relayed):
+            _os.set_inheritable(fd, False)
+        return Relay(*self._relayed)
 
     def ask_through(self, ask: "tuple[int, int]") -> None:
         """Ask on the descriptors `ask` from now on, those of the process that started this one,
-        which passes each ask on (`Relay`); close the ones this child asked on before. This
-        process is a fork of the one that held them, whose lock of them it may hold as held."""
-        if self._parent is not None:
-            _os.close(self._parent.asks)
-            _os.close(self._parent.answers.fd)
+        which passes each ask on (`Relay`); close the ones this child asked and relayed on before.
+        This process is a fork of the one that held them, whose lock of them it may hold as
+        held."""
+        held = () if self._parent is None else (self._parent.asks, self._parent.answers.fd)
+        for fd in (*held, *(self._relayed or ())):
+            _os.close(fd)
         self._parent = _ParentPipes(*ask)
+        self._relayed = None
         self._pid = _os.getpid()
 
     def _asked(self, digest: str, path: str) -> bytes:
         """The bytes of object `digest`, of the restored file at `path`, the parent answers this
         child's ask with (`serve`). Where it gives none (it has no bytes of the object, its answer
-        ends early, or it is gone), there is no parent to ask, or its pipes ended for good, the
-        read fails; so it does in a process this child forked, whose ask and the child's would
-        share the pipes, so that either could take the other's answer."""
+        ends early, or it is gone), or there is no parent to ask, the read fails; so it does in a
+        process this child forked, whose ask and the child's would share the pipes, so that
+        either could take the other's answer."""
         failed = OSError(errno.EIO, "Pivot could not read the restored file", path)
         parent = self._parent
         if parent is None or _os.getpid() != self._pid:
             raise failed
-        with parent.lock:
-            if not parent.ended:
-                try:
-                    _write(parent.asks, (digest + "\n").encode())
-                    size = _size_of(parent.answers.line())
-                    if size is not None:
-                        return parent.answers.exactly(size)
-                except OSError as error:
-                    raise failed from error
+        try:
+            with parent.lock:
+                _write(parent.asks, (digest + "\n").encode())
+                size = _size_of(parent.answers.line())
+                if size is not None:
+                    return parent.answers.exactly(size)
+        except OSError as error:
+            raise failed from error
         raise failed
 
     def extension(self, path: str) -> str | None:

@@ -1,23 +1,32 @@
 """A user's symlink whose target text ends in `/` (`data -> raw/`, as one made while raw was a
 directory) to a tracked file the workspace lacks, its `.pvt` and its cache object kept. With
-`--checkout-missing` the run's start restores raw as a file, so its check of the stages' inputs
-finds no file at data (the kernel's lookup meets `ENOTDIR`): `pivot repro --all --keep-going`
-leaves the stage that reads data out and runs the other. Each prediction of that run, `--dry-run`
-and `--explain`, reads data through the start's record of that restore and decides alike, not
-with the `EISDIR` an open that makes raw would meet."""
+`--checkout-missing` the run's start restores raw as a file, and its check of the stages' inputs
+finds no file at data, as the kernel's lookup meets `ENOTDIR` there: in leave-out mode (`pivot
+repro --all --keep-going`) the run leaves the stage that reads data out and runs the other, and
+`pivot repro` and `pivot run` of that stage refuse it before any stage. Each prediction of each of
+those runs, its `--dry-run` and its `--explain`, and the RPC's explain inside a session's run,
+decides as that run does."""
 
 from __future__ import annotations
 
+import functools
 import os
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
+import anyio
 import pytest
 
+from pivot.engine import agent_rpc, engine, sinks, sources
+from pivot.types import OnError
 from tests import helpers
 from tests.cli import test_checkout_missing_predictions as checkout_missing
+from tests.cli import test_skip_decision_agreement as agreement
 
 if TYPE_CHECKING:
     import pathlib
+
+    from pivot import api
+    from pivot.engine.types import StageCompleted
 
 _READER = "test/read"
 _KEEP = "test/keep"
@@ -41,24 +50,30 @@ def _slashed_link_to_a_missing_tracked_file(root: pathlib.Path, home: pathlib.Pa
     (root / "data/raw/data").symlink_to("raw/")
 
 
-@pytest.mark.parametrize("surface_name", ["leave_out_dry_run", "leave_out_explain"])
-def test_a_slashed_link_to_a_restored_file_leaves_its_reader_out_as_the_run_does(
+_TREE = checkout_missing._Tree(
+    'read(pipeline.input("data", t=str))',
+    _slashed_link_to_a_missing_tracked_file,
+    None,
+    ("data/raw/raw",),
+)
+
+
+@pytest.mark.parametrize(
+    "surface_name",
+    ["leave_out_dry_run", "leave_out_explain", "dry_run", "explain", "run_dry_run"],
+)
+def test_a_slashed_link_to_a_restored_file_breaks_its_reader_as_the_run_finds_it(
     tmp_path: pathlib.Path, initialized: pathlib.Path, surface_name: str
 ) -> None:
     """test/read reads data/raw/data, test/keep reads nothing. The leave-out run with
-    `--checkout-missing` restores data/raw/raw, leaves test/read out and runs test/keep. Its
-    prediction ``surface_name``, on a copy of the project, leaves each entry of the workspace as
-    it was and agrees with it (``checkout_missing._assert_agree``): no refusal, test/read left
-    out, test/keep given the run's outcome."""
-    tree = checkout_missing._Tree(
-        'read(pipeline.input("data", t=str))',
-        _slashed_link_to_a_missing_tracked_file,
-        None,
-        ("data/raw/raw",),
-    )
+    `--checkout-missing` restores data/raw/raw, leaves test/read out and runs test/keep; `pivot
+    repro` and `pivot run test/read` with it refuse test/read before any stage. The prediction
+    ``surface_name`` of its run, on a copy of the project, leaves each entry of the workspace as
+    it was and agrees with that run (``checkout_missing._assert_agree``): the same refusal, or
+    none, with the same `Skipping:` lines and test/keep's outcome."""
     surface = checkout_missing._surfaces(_READER)[surface_name]
     (predicting, home), (root, run_home) = checkout_missing._projects(
-        initialized, tmp_path, tree, 1
+        initialized, tmp_path, _TREE, 1
     )
     assert [os.readlink(made / "data/raw/data") for made in (predicting, root)] == ["raw/"] * 2
     before = checkout_missing._entries(predicting)
@@ -69,5 +84,53 @@ def test_a_slashed_link_to_a_restored_file_leaves_its_reader_out_as_the_run_does
     shown = f"{predicted.stdout}{predicted.stderr}\n--- the run\n{ran.stdout}{ran.stderr}"
     assert checkout_missing._entries(predicting) == before, shown
     checkout_missing._assert_agree(surface_name, predicted, surface, ran, (predicting, root))
-    completed = helpers.completed_stages(ran.stdout)
-    assert (sorted(completed), (root / "data/raw/raw").is_file()) == ([_KEEP], True), shown
+    leave_out = surface_name.startswith("leave_out")
+    completed = sorted(helpers.completed_stages(ran.stdout))
+    assert (ran.returncode, completed) == ((0, [_KEEP]) if leave_out else (1, [])), shown
+
+
+async def _explain_inside_run(
+    pipeline: api.PipelineLike, stage: str
+) -> tuple[dict[str, Any], dict[str, StageCompleted]]:
+    """In one engine: a one-shot run of every stage in leave-out mode with `--checkout-missing`,
+    and, once the engine took that run and before its start writes (it waits for each reader of
+    the registry), the RPC's explain of ``stage``, which predicts that run through a view of its
+    start's restores."""
+    async with engine.Engine(pipeline=pipeline, all_pipelines=True) as eng:
+        collector = sinks.ResultCollectorSink()
+        eng.add_sink(collector)
+        eng.add_source(
+            sources.OneShotSource(
+                stages=None,
+                force=False,
+                reason="test",
+                on_error=OnError.KEEP_GOING,
+                checkout_missing=True,
+            )
+        )
+        handler = agent_rpc.AgentRpcHandler(engine=eng)
+        explained: object = None
+        async with anyio.create_task_group() as group, eng.reading_registry():
+            group.start_soon(functools.partial(eng.run, exit_on_completion=True))
+            with anyio.fail_after(120):
+                while not eng.run_prediction().request["checkout_missing"]:
+                    await anyio.sleep(0.005)
+            explained = await handler.handle_query("explain", {"stage": stage})
+        return cast("dict[str, Any]", cast("object", explained)), await collector.get_results()
+
+
+def test_a_slashed_link_to_a_restored_file_is_explained_inside_a_session_as_its_run_finds_it(
+    tmp_path: pathlib.Path, initialized: pathlib.Path
+) -> None:
+    """Inside a session's one-shot leave-out run with `--checkout-missing`, the RPC's explain of
+    test/read, which reads data/raw/data, decides `cannot_run`, as the run's start finds no file
+    at data once it restored data/raw/raw, and the run then leaves test/read out and runs
+    test/keep."""
+    (root, _home), *_ = checkout_missing._projects(initialized, tmp_path, _TREE, 0)
+    assert os.readlink(root / "data/raw/data") == "raw/"
+
+    with agreement._loaded(root) as pipeline:
+        explained, results = anyio.run(_explain_inside_run, pipeline, _READER)
+
+    assert explained.get("outcome") == "cannot_run", explained
+    assert sorted(results) == [_KEEP], results

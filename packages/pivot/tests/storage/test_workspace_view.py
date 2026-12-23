@@ -6,6 +6,7 @@ import functools
 import os
 import pathlib
 import stat
+import threading
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -1079,15 +1080,19 @@ def _helper_strict(
 def _helper_open_answer(
     call: Callable[[], object],
 ) -> tuple[object, ...] | str:
-    """The error ``call`` raises, by type, errno and name; else "read" for a status it returns,
-    and "read" with what it returns for any other answer, a descriptor's bytes for a descriptor
-    (which is closed)."""
+    """The error ``call`` raises, by type, errno and name; else "read" with what it returns: of a
+    status, its file type and, for a regular file, its size and owner execute bit, the fields a
+    check reads that the run's writes decide; a descriptor's bytes for a descriptor (which is
+    closed); any other answer as it is."""
     try:
         found = call()
     except OSError as error:
         return type(error), error.errno, error.filename
     if isinstance(found, os.stat_result):
-        return "read"
+        kind = stat.S_IFMT(found.st_mode)
+        if kind != stat.S_IFREG:
+            return "read", kind
+        return "read", kind, found.st_size, bool(found.st_mode & stat.S_IXUSR)
     if isinstance(found, int) and not isinstance(found, bool):
         with open(found, "rb") as opened:
             return "read", opened.read()
@@ -1381,6 +1386,15 @@ def _helper_link_past_a_restored_directory(
     return _helper_entry_past_a_restored_directory(root, view, below)
 
 
+def _helper_device_past_a_restored_directory(
+    root: pathlib.Path, view: workspace.Foreseen, below: str
+) -> tuple[pathlib.Path, Callable[[], None]]:
+    """The run restores the directory root/r; root/``below`` is a symlink to the device
+    /dev/null. Returns root/r/../``below`` and the run's write."""
+    (root / below).symlink_to("/dev/null")
+    return _helper_entry_past_a_restored_directory(root, view, below)
+
+
 def _helper_directory_restored_over(
     root: pathlib.Path, view: workspace.Foreseen, below: str
 ) -> tuple[pathlib.Path, Callable[[], None]]:
@@ -1474,10 +1488,12 @@ def _helper_missing_past_a_file_in_a_restored_directory(
 _READS: dict[str, Callable[[state_dir.View, Any], object]] = {
     "entries": lambda view, path: view.entries(path),
     "exists": state_dir.exists,
+    "hash_file_record": lambda view, path: cache.hash_file_record(path, view=view, published=None),
     "is_file": state_dir.is_file_lenient,
     "lstat": lambda view, path: view.lstat(path),
     "open_regular": lambda view, path: view.open_regular(path),
     "read_bytes": lambda view, path: workspace.read_bytes(view, path, None),
+    "read_only": lambda view, path: view.read_only(path),
     "readlink": lambda view, path: view.readlink(path),
     "stat": lambda view, path: view.stat(path),
 }
@@ -1485,7 +1501,9 @@ _READS: dict[str, Callable[[state_dir.View, Any], object]] = {
 the kernel's call, whose open of a file refuses a directory as ``open`` does."""
 
 # A path object alone, as the protocol takes it
-_PATH_ONLY_READS = frozenset({"entries", "exists", "is_file", "readlink"})
+_PATH_ONLY_READS = frozenset(
+    {"entries", "exists", "hash_file_record", "is_file", "read_only", "readlink"}
+)
 
 
 @pytest.mark.parametrize("read", sorted(_READS))
@@ -1501,6 +1519,7 @@ _PATH_ONLY_READS = frozenset({"entries", "exists", "is_file", "readlink"})
         ),
         pytest.param(_helper_entry_past_a_restored_directory, "plain", id="file-past-a-dir"),
         pytest.param(_helper_link_past_a_restored_directory, "dangling", id="link-past-a-dir"),
+        pytest.param(_helper_device_past_a_restored_directory, "null", id="device-past-a-dir"),
         pytest.param(_helper_dot_dot_after_a_made_directory, "made", id="dot-dot-after-a-made-dir"),
         pytest.param(_helper_directory_over_a_link_loop, "x", id="below-a-dir-over-a-link-loop"),
         pytest.param(
@@ -1535,13 +1554,13 @@ def test_a_read_through_a_record_meets_what_the_runs_read_meets(
     one of r/f/../missing where the restored r holds the file f; one of r/../missing or
     r/../missing/.. meets its ``ENOENT``, and one of r/../dangling, a symlink to nothing, the
     ``ENOENT`` of its target, each naming the path as given, whether a path object or its text;
-    one of r/../plain reads plain; one of m/.. reaches root, a directory, which a listing lists,
-    an open of a file refuses and no ``readlink`` reads as a symlink. Where r is restored in place
-    of a symlink to itself or into a directory this user cannot search, one of r/x reads x.
-    Through the link data, whose target text ``raw/`` ends in a slash, a read of data or data/x
-    meets the kernel's lookup error, ``ENOTDIR`` where the run restores the file raw and
-    ``ENOENT`` where it removes raw, not the ``EISDIR`` an open that makes raw would meet. Each
-    answers as the run's read does once the writes ran."""
+    one of r/../plain reads plain, and one of r/../null the device /dev/null its link names; one
+    of m/.. reaches root, a directory, which a listing lists, an open of a file refuses and no
+    ``readlink`` reads as a symlink. Where r is restored in place of a symlink to itself or into
+    a directory this user cannot search, one of r/x reads x. Through the link data, whose target
+    text ``raw/`` ends in a slash, a read of data or data/x meets ``ENOTDIR`` where the run
+    restores the file raw and ``ENOENT`` where it removes raw. Each answer, a status by its file
+    type, size and execute bit, is the run's own read's once the writes ran."""
     root = tmp_path / "root"
     root.mkdir()
     (root / "plain").write_text("p")
@@ -1572,7 +1591,7 @@ def test_a_stat_through_a_record_the_disk_fails_names_the_path_it_was_given(
     (root / "plain").write_text("p")
     view = workspace.Foreseen.empty()
     path, write = _helper_entry_past_a_restored_directory(root, view, "plain")
-    failing = {os.fspath(root / "plain"), os.fspath(path)}
+    failing = {os.fspath(root / "plain")}
     real_stat = os.stat
 
     def faulted(target: Any, *args: Any, **kwargs: Any) -> os.stat_result:
@@ -1584,9 +1603,85 @@ def test_a_stat_through_a_record_the_disk_fails_names_the_path_it_was_given(
     spelled = path if spelling == "path" else os.fspath(path)
     predicted = _helper_open_answer(lambda: view.stat(spelled))
     write()
+    # The run's kernel resolves r/../plain to root/plain once r exists; this fault keys the text.
+    failing.add(os.fspath(path))
 
     ran = _helper_open_answer(lambda: os.stat(path))
     assert predicted == ran == (OSError, errno.EIO, os.fspath(path))
+
+
+def _helper_fifo_answer(read: Callable[[], object], fifo: pathlib.Path) -> object:
+    """``read``'s answer (``_helper_open_answer``) while a writer thread writes w to the FIFO
+    ``fifo`` once a reader opens it, and closes it."""
+
+    def write() -> None:
+        with contextlib.suppress(OSError), open(fifo, "wb") as opened:
+            opened.write(b"w")
+
+    writer = threading.Thread(target=write, daemon=True)
+    writer.start()
+    try:
+        return _helper_open_answer(read)
+    finally:
+        for _ in range(50):
+            if not writer.is_alive():
+                break
+            # A writer's open waits for a reader; one that opens without waiting lets it go
+            os.close(os.open(fifo, os.O_RDONLY | os.O_NONBLOCK))
+            writer.join(0.1)
+
+
+@pytest.mark.parametrize("where", ["run", "prediction"])
+def test_a_byte_read_of_a_fifo_past_a_restored_directory_waits_for_its_writer_as_the_runs_does(
+    tmp_path: pathlib.Path, where: str
+) -> None:
+    """root/fifo is a FIFO, and the run restores the directory root/r. A byte read of
+    r/../fifo opens the FIFO, which waits for a writer, and reads what it writes: through the
+    view, as on the disk once the restore ran."""
+    root = tmp_path / "root"
+    root.mkdir()
+    os.mkfifo(root / "fifo")
+    view = workspace.Foreseen.empty()
+    path, write = _helper_entry_past_a_restored_directory(root, view, "fifo")
+    reader: state_dir.View = view
+    if where == "run":
+        write()
+        reader = disk.DISK
+
+    answer = _helper_fifo_answer(lambda: workspace.read_bytes(reader, path, None), root / "fifo")
+    assert answer == ("read", b"w")
+
+
+@_SKIP_AS_ROOT
+def test_a_status_of_a_relative_path_whose_working_directory_cannot_be_searched_fails_as_the_runs(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The run restores the file root/f, and the working directory root cannot be searched. A
+    ``stat`` of the relative path f through the view, which takes the device of the nearest
+    directory above f the disk can stat, finds none up to f's root, and fails with the error
+    that ``stat`` meets there, naming f, as the run's ``stat`` of f fails, rather than climb for
+    ever."""
+    root = tmp_path / "root"
+    root.mkdir()
+    view = workspace.Foreseen.empty()
+    view.restore(root / "f", _helper_file_restored(tmp_path / "source", "x"))
+    (root / "f").write_text("x")
+    calls = [0]
+    real_stat = disk.Disk.stat
+
+    def counted(self: disk.Disk, path: pathlib.Path) -> os.stat_result:
+        calls[0] += 1
+        if calls[0] > 100:
+            raise RuntimeError("the device's directory is looked up for ever")
+        return real_stat(self, path)
+
+    monkeypatch.setattr(disk.Disk, "stat", counted)
+    monkeypatch.chdir(root)
+    root.chmod(0o600)
+
+    predicted = _helper_open_answer(lambda: view.stat(pathlib.Path("f")))
+    ran = _helper_open_answer(lambda: os.stat("f"))
+    assert predicted == ran == (PermissionError, errno.EACCES, "f")
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root searches a directory whatever its mode")

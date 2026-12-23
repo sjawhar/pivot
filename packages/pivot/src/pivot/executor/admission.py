@@ -118,9 +118,10 @@ def refuse_hidden_dependencies(
     even when they call `super()`; an own `get_code` is judged by whether its load reads the
     module's own file, or the bytecode Python's source loader cached of it, through the patched
     `get_data`. Python's `LazyLoader` is checked through its inner loader, and each module it
-    defers is run before the probe's imports end, its load judged then. A note ends the probe
-    and refuses every suspect, with the module and loader named, even if user code catches the
-    first refusal."""
+    defers is run before the probe's imports end, its load judged then. A note made after site's
+    startup ends the probe and refuses every suspect, with the module and loader named, even if
+    user code catches the first refusal; one made while startup runs is dropped, as the
+    interpreter that confirms a worker's imports drops it (`restored_load.run_site`)."""
     view = lock.view_of(foresee)
     if getattr(multiprocessing.process.current_process(), "_inheriting", False):
         raise RuntimeError(
@@ -408,11 +409,18 @@ def _search_locations(
     return tuple(realpath(location) for location in locations)
 
 
-# The bootstrap imports only sys, already held at interpreter start. Importing report helpers
-# (even json) before the snapshot would exempt real child imports or count support imports.
-# Counted NUL-separated sections need no evaluation of the parent's input.
+# Before its snapshot of the modules held (`held`), the program imports only sys, held at
+# interpreter start, and runs the site startup the child's own start runs
+# (`restored_load.run_site`). Importing report helpers (even json) before the snapshot would
+# exempt real child imports, or after it count support imports. Counted NUL-separated sections
+# need no evaluation of the parent's input.
 _CHILD_PROBE_PROGRAM = """\
 import sys
+# The program's own search path entry, the check's working directory under `-c`, stays off the
+# path until site's startup ran, whose imports a file there (a restored `site.py`, where frozen
+# modules are off) would replace (`restored_load.run_site`).
+first = [] if sys.flags.safe_path else sys.path[:1]
+del sys.path[: len(first)]
 # Kept apart first: the coordinator's main, which the manager's probe runs, may change sys.argv.
 report_fd = int(sys.argv[1])
 
@@ -511,9 +519,10 @@ for _ in range(11):
 ) = sections
 
 def refuse_unmodelled(why):
-    # A class note stops the probe before its loader runs; a note on a loader's own get_code
-    # comes once that load ran (`restored_load.Overlay.run_deferred` runs a deferred one). The
-    # held note is checked again after the imports because user code can catch SystemExit.
+    # Site's startup gives this no note (`restored_load.run_site`). After it, a class note stops
+    # the probe before its loader runs; a note on a loader's own get_code comes once that load ran
+    # (`restored_load.Overlay.run_deferred` runs a deferred one). The held note is checked again
+    # after the imports because user code can catch SystemExit.
     raise SystemExit(why)
 
 # The run supplies no changes; predictions supply records of its earlier writes.
@@ -529,7 +538,15 @@ path_finder = external.PathFinder
 # Started with `-S`, the child runs the site startup its launcher's start runs, through the run's
 # earlier writes, so the modules startup imports are the ones a child started after them holds.
 if runs_site:
-    restored_load.run_site(overlay, path_finder)
+    # The child this models starts without `-S`; code it runs, the coordinator's main among it,
+    # may read its arguments.
+    sys.orig_argv.remove("-S")
+    restored_load.run_site(overlay, path_finder, first)
+else:
+    sys.path[:0] = first
+# Startup's notes count for no answer, as in the confirming interpreter
+# (`import_origin._origins_of`), so the two children answer one startup alike.
+startup_notes = len(overlay.unmodelled)
 start_path = list(sys.path)
 held = {name.split(".", 1)[0] for name in sys.modules}
 sys.path[:] = path
@@ -1117,8 +1134,9 @@ if tool is not None:
 overlay.close()
 if tool is not None:
     monitoring.free_tool_id(tool)
-if overlay.unmodelled:
-    raise SystemExit(overlay.unmodelled[0][1])
+notes = overlay.unmodelled[startup_notes:]
+if notes:
+    raise SystemExit(notes[0][1])
 if attribution_failures:
     # The parent refuses every suspect, with this reason, the last line of stderr.
     raise SystemExit(attribution_failures[0])
@@ -1200,8 +1218,8 @@ def _probe_child(
     )
     # The flags the child's launcher gives it, and `-S`: the program runs the site startup the
     # child's own start runs through the overlay (`restored_load.run_site`), so a prediction's
-    # startup reads the run's earlier writes as the run's does. The program replaces `sys.path`
-    # before it imports any module.
+    # startup reads the run's earlier writes as the run's does, then sets `sys.path` before it
+    # imports any module it measures.
     command = [
         sys.executable,
         *flags,

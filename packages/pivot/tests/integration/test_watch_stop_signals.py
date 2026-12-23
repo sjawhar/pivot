@@ -565,25 +565,26 @@ worker_faults = None
 signal_log = None
 
 def _helper_note(what: str) -> None:
+    # One unbuffered write: a second signal inside a buffered write would raise the
+    # BufferedWriter's reentrant-call RuntimeError in the nested handler.
     if signal_log is not None:
-        signal_log.write(f"{{time.time():.6f}} {{what}}\\n")
-        signal_log.flush()
+        os.write(signal_log.fileno(), f"{{time.time():.6f}} {{what}}\\n".encode())
 
 def _helper_observe_stop(signum: int, frame: object) -> None:
     global stop_delivered, raised_exception, deferred_exception
-    _helper_note(f"signal {{signal.Signals(signum).name}}")
     if not stop_delivered:
         stop_delivered = True
         (gate / "stop-delivered").write_text(signal.Signals(signum).name)
         if worker_faults is not None:
             faulthandler.dump_traceback_later(5, file=worker_faults)
+    _helper_note(f"signal {{signal.Signals(signum).name}}")
     try:
         stop_handlers[signum](signum, frame)
     except BaseException as exc:
-        _helper_note(f"raised {{type(exc).__name__}}")
         raised_exception = exc
         if not (gate / "raised-id").exists():
             (gate / "raised-id").write_text(str(id(exc)))
+        _helper_note(f"raised {{type(exc).__name__}}")
         trace_code = getattr(sys.gettrace(), "__code__", None)
         # CPython unsets a trace function that an exception leaves, so a stop that lands while the
         # trace function runs is raised from the hold loop instead.

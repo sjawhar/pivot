@@ -155,10 +155,11 @@ def _helper_framed(data: bytes) -> bytes:
     return b"%d\n" % len(data) + data
 
 
-def _helper_relay(ask: tuple[int, int] | None) -> restored_records.Relay:
-    """The relay of a child given `ask`, Pivot's pipes, as the child makes it."""
-    assert ask is not None
-    relay = restored_records.RecordsBackend({}, path_walk, ask).relay()
+def _helper_relay(relayed: tuple[int, int] | None) -> restored_records.Relay:
+    """The relay of a child given `relayed`, the pipes Pivot gives for the asks it relays, as the
+    child makes it."""
+    assert relayed is not None
+    relay = restored_records.RecordsBackend({}, path_walk, None, relayed).relay()
     assert relay is not None
     return relay
 
@@ -169,8 +170,7 @@ def test_a_relayed_answer_whose_asker_left_is_read_whole_and_the_next_ask_gets_i
     """A process asks through the relay for an object of 300 KiB, more than one read of a pipe
     takes, and is gone after the first read of its answer: the rest of that answer, and the
     answer to the line that ended its ask, are read and dropped, so the next ask gets its own
-    object's bytes; and the parent's end of the pipe, which the child's own asks read too, stays
-    blocking."""
+    object's bytes."""
     large = bytes(range(256)) * 1200
     small = b"VALUE = 1\n"
     large_key, small_key = (xxhash.xxh64(data).hexdigest() for data in (large, small))
@@ -185,12 +185,10 @@ def test_a_relayed_answer_whose_asker_left_is_read_whole_and_the_next_ask_gets_i
         relay.leave(left)
         relay.ask(small_key.encode(), later)
         _helper_answered(relay)
-        blocking = os.get_blocking(relay.answers)
 
     assert later == _helper_framed(small)
     assert 0 < len(left) < len(large)
     assert _helper_framed(large).startswith(left)
-    assert blocking
 
 
 def test_a_relayed_ask_whose_asker_left_holds_up_no_ask_for_another_object(
@@ -232,12 +230,16 @@ def test_a_relayed_ask_whose_asker_left_holds_up_no_ask_for_another_object(
     assert elapsed < 5, elapsed
 
 
-def test_a_relay_that_gives_up_an_answer_leaves_every_later_ask_failing(
-    tmp_path: pathlib.Path,
+@pytest.mark.parametrize(
+    "written", [False, True], ids=["answer-still-being-read", "answer-written-unread"]
+)
+def test_a_relayed_answer_still_to_come_holds_up_none_of_the_childs_own_asks(
+    tmp_path: pathlib.Path, written: bool
 ) -> None:
-    """The relay gives up an answer still to come (`Relay.abandon`, as it does once the report is
-    due): the parent's pipes end for good, so the child's own later ask fails at once, and so
-    does the relay's, neither reading the rest of that answer, or another's, as its own."""
+    """The relay's ask is out, the parent still reading its object or having written its answer
+    unread, when the child asks for another object itself: the child's own ask goes on pipes of
+    its own (`RecordsBackend.relay`), so it gets its own object's bytes at once, reading none of
+    the relayed answer as its own, and the relayed answer then comes to the relay whole."""
     slow, own = b"VALUE = 'slow'\n", b"VALUE = 'own'\n"
     slow_key, own_key = (xxhash.xxh64(data).hexdigest() for data in (slow, own))
     placed = tmp_path / "proj" / "own.py"
@@ -245,6 +247,8 @@ def test_a_relay_that_gives_up_an_answer_leaves_every_later_ask_failing(
         str(placed): restored_records.record(0o100444, restored_records.digest_payload(own_key))
     }
     released = threading.Event()
+    if written:
+        released.set()
 
     def read_object(key: str) -> bytes:
         if key == slow_key:
@@ -253,29 +257,142 @@ def test_a_relay_that_gives_up_an_answer_leaves_every_later_ask_failing(
 
     published = cache.Published(tmp_path / "cache", read_object=read_object)
     published.add_row([slow_key, own_key], {})
-    left, later = bytearray(), bytearray()
+    objects = view_finder.ObjectBytes(published, frozenset({slow_key, own_key}))
+    into = bytearray()
 
-    with view_finder.asked(
-        view_finder.ObjectBytes(published, frozenset({slow_key, own_key}))
-    ) as ask:
+    with view_finder.asked(objects) as ask, view_finder.asked(objects) as relayed:
         try:
             assert ask is not None
-            backend = restored_records.RecordsBackend(records, path_walk, ask)
+            backend = restored_records.RecordsBackend(records, path_walk, ask, relayed)
             relay = backend.relay()
             assert relay is not None
-            relay.ask(slow_key.encode(), left)
-            relay.abandon()
+            relay.ask(slow_key.encode(), into)
+            if written:
+                assert select.select([relay.answers], [], [], 10)[0]
             started = time.monotonic()
-            with pytest.raises(OSError, match="could not read the restored file"):
-                backend.read_bytes(str(placed))
+            read = backend.read_bytes(str(placed))
             elapsed = time.monotonic() - started
-            relay.ask(own_key.encode(), later)
-            busy = relay.busy
+        finally:
+            released.set()
+        _helper_answered(relay)
+
+    assert (read, bytes(into)) == (own, _helper_framed(slow))
+    assert elapsed < 5, elapsed
+
+
+def _helper_answer(reader: restored_records._Reader) -> bytes | None:
+    """The next answer the parent wrote, as `serve` frames it; None where its pipe ended."""
+    line = reader.line()
+    if line is None:
+        return None
+    size = restored_records._size_of(line)
+    return b"-\n" if size is None else b"%d\n" % size + reader.exactly(size)
+
+
+def test_an_ask_whose_read_cannot_start_is_answered_as_failed_and_the_serve_goes_on(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The system refuses the thread of the parent's read of the object a child asks for, once:
+    that ask is answered as failed, and the child's next ask for the object is read and
+    answered."""
+    data = b"VALUE = 1\n"
+    key = xxhash.xxh64(data).hexdigest()
+    start = threading.Thread.start
+    refused = list[str]()
+
+    def refusing(thread: threading.Thread) -> None:
+        if thread.name == "pivot-object-read" and not refused:
+            refused.append(thread.name)
+            raise RuntimeError("can't start new thread")
+        start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", refusing)
+
+    with view_finder.asked(_helper_objects(tmp_path, {key: data})) as ask:
+        assert ask is not None
+        reader = restored_records._Reader(ask[1])
+        os.write(ask[0], key.encode() + b"\n")
+        first = _helper_answer(reader)
+        os.write(ask[0], key.encode() + b"\n")
+        second = _helper_answer(reader)
+
+    assert (refused, first, second) == (["pivot-object-read"], b"-\n", _helper_framed(data))
+
+
+def test_asks_again_for_an_object_while_it_is_read_keep_one_waiting(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A child asks 50 times for an object whose read does not end while the test runs, each ask
+    ending the one before, then for an object no record names: each ended ask is answered as
+    failed, and only the ask still due waited for the read, not one for each ask."""
+    data = b"VALUE = 1\n"
+    key = xxhash.xxh64(data).hexdigest()
+    released = threading.Event()
+
+    def read_object(_key: str) -> bytes:
+        released.wait(30)
+        return data
+
+    published = cache.Published(tmp_path / "cache", read_object=read_object)
+    published.add_row([key], {})
+    objects = view_finder.ObjectBytes(published, frozenset({key}))
+
+    with view_finder.asked(objects) as ask:
+        try:
+            assert ask is not None
+            reader = restored_records._Reader(ask[1])
+            os.write(ask[0], (key + "\n").encode() * 50)
+            ended = [_helper_answer(reader) for _ in range(49)]
+            waiting = len(objects._waiting[key])
+            os.write(ask[0], b"0" * 16 + b"\n")
+            ended += [_helper_answer(reader) for _ in range(2)]
         finally:
             released.set()
 
-    assert (bytes(left), bytes(later), busy) == (b"", b"-\n", False)
-    assert elapsed < 5, elapsed
+    assert ended == [b"-\n"] * 51
+    assert waiting == 1, waiting
+
+
+def test_the_parents_end_of_a_serve_waits_for_no_write_of_that_serve() -> None:
+    """The serve writes an answer of 300 KiB, more than a pipe holds, to a child that reads none
+    of it, and a process the child left fills the pipe of the asks: the parent's end of the serve
+    (`end`) reads the answers off while it writes its end line, so the serve ends and so does
+    the end, where either write waiting for the other would leave both waiting."""
+    large = bytes(range(256)) * 1200
+    key = xxhash.xxh64(large).hexdigest()
+    asked_read, asked_write = os.pipe()
+    answer_read, answer_write = os.pipe()
+
+    def given_now(digest: str, give: restored_records.Give) -> None:
+        give(large if digest == key else None)
+
+    serving = threading.Thread(
+        target=restored_records.serve, args=(asked_read, answer_write, given_now), daemon=True
+    )
+    ending = threading.Thread(target=restored_records.end, args=(asked_write, answer_read))
+    ending.daemon = True
+    try:
+        serving.start()
+        os.write(asked_write, key.encode() + b"\n")
+        assert select.select([answer_read], [], [], 10)[0]
+        os.set_blocking(asked_write, False)
+        with contextlib.suppress(BlockingIOError):
+            while True:
+                os.write(asked_write, b"x\n" * 4096)
+        os.set_blocking(asked_write, True)
+        ending.start()
+        ending.join(10)
+        ended = not ending.is_alive()
+    finally:
+        if ending.is_alive():
+            while os.read(answer_read, 65536):
+                pass
+        ending.join(10)
+        serving.join(10)
+        os.close(asked_write)
+        os.close(answer_read)
+
+    assert ended
 
 
 @pytest.mark.parametrize(
@@ -299,12 +416,12 @@ def test_a_relayed_answer_is_given_whole_as_the_parent_frames_it(
     assert (busy, into) == (False, _helper_framed(data))
 
 
-def test_a_childs_own_ask_waits_for_a_relayed_ask_out_on_the_same_pipes(
+def test_a_childs_own_ask_is_answered_while_a_relayed_ask_is_out(
     tmp_path: pathlib.Path,
 ) -> None:
     """The relay a child makes (`RecordsBackend.relay`) has passed on a process's ask for
     `relayed`, whose read waits until the child's own thread asks for `own`, or 1 s: the thread's
-    ask waits for the relayed one's answer to be read whole, so each gets its own object's
+    ask, on the child's own pipes, needs no relayed answer, and each gets its own object's
     bytes."""
     relayed, own = b"VALUE = 'relayed'\n", b"VALUE = 'own'\n"
     relayed_key, own_key = (xxhash.xxh64(data).hexdigest() for data in (relayed, own))
@@ -333,9 +450,9 @@ def test_a_childs_own_ask_waits_for_a_relayed_ask_out_on_the_same_pipes(
         except OSError as error:
             got.append(error)
 
-    with view_finder.asked(objects) as ask:
+    with view_finder.asked(objects) as ask, view_finder.asked(objects) as relaying:
         assert ask is not None
-        backend = restored_records.RecordsBackend(records, path_walk, ask)
+        backend = restored_records.RecordsBackend(records, path_walk, ask, relaying)
         relay = backend.relay()
         assert relay is not None
         relay.ask(relayed_key.encode(), into)
@@ -347,13 +464,12 @@ def test_a_childs_own_ask_waits_for_a_relayed_ask_out_on_the_same_pipes(
     assert (bytes(into), got) == (_helper_framed(relayed), [own])
 
 
-def test_the_relay_passes_on_no_ask_while_the_childs_own_ask_holds_the_pipes(
+def test_the_relay_passes_on_an_ask_while_the_childs_own_ask_is_out(
     tmp_path: pathlib.Path,
 ) -> None:
     """A thread of the child asks for `own`, whose read waits until the test lets it end: the
-    relay the child makes (`RecordsBackend.relay`) passes on no ask while that ask holds the
-    parent's pipes, then, once it is answered, passes it on and frees the pipes once its answer
-    is whole."""
+    relay the child makes (`RecordsBackend.relay`) passes a process's ask on at once, on pipes of
+    its own, and its answer is read whole while the child's own ask still waits for its own."""
     relayed, own = b"VALUE = 'relayed'\n", b"VALUE = 'own'\n"
     relayed_key, own_key = (xxhash.xxh64(data).hexdigest() for data in (relayed, own))
     placed = tmp_path / "proj" / "own.py"
@@ -375,9 +491,9 @@ def test_the_relay_passes_on_no_ask_while_the_childs_own_ask_holds_the_pipes(
     into = bytearray()
     got = list[bytes]()
 
-    with view_finder.asked(objects) as ask:
+    with view_finder.asked(objects) as ask, view_finder.asked(objects) as relaying:
         assert ask is not None
-        backend = restored_records.RecordsBackend(records, path_walk, ask)
+        backend = restored_records.RecordsBackend(records, path_walk, ask, relaying)
         relay = backend.relay()
         assert relay is not None
         thread = threading.Thread(
@@ -387,34 +503,36 @@ def test_the_relay_passes_on_no_ask_while_the_childs_own_ask_holds_the_pipes(
         try:
             assert own_asked.wait(10)
             relay.ask(relayed_key.encode(), into)
-            held = relay.busy
+            passed = relay.busy
+            _helper_answered(relay)
+            answered = (bytes(into), list(got))
         finally:
             released.set()
         thread.join(10)
-        relay.pass_on()
-        _helper_answered(relay)
-        busy = relay.busy
 
-    assert (held, got, bytes(into), busy) == (False, [own], _helper_framed(relayed), False)
+    assert (passed, answered, got) == (True, (_helper_framed(relayed), []), [own])
 
 
 def test_a_relaying_child_gives_no_process_it_starts_the_parents_pipes(
     tmp_path: pathlib.Path,
 ) -> None:
-    """The parent hands the child its pipes as inheritable descriptors: once the child relays
-    the asks of the processes it starts, a process it starts no longer inherits them."""
-    asks, answers = os.pipe(), os.pipe()
+    """The parent hands the child its pipes, for its own asks and for those it relays, as
+    inheritable descriptors: once the child relays the asks of the processes it starts, a
+    process it starts no longer inherits any of them."""
+    pipes = [os.pipe() for _ in range(4)]
+    own, relaying = (pipes[0][1], pipes[1][0]), (pipes[2][1], pipes[3][0])
     try:
-        for fd in (asks[1], answers[0]):
+        for fd in (*own, *relaying):
             os.set_inheritable(fd, True)
-        backend = restored_records.RecordsBackend({}, path_walk, (asks[1], answers[0]))
+        backend = restored_records.RecordsBackend({}, path_walk, own, relaying)
         backend.relay()
-        inherited = [os.get_inheritable(fd) for fd in (asks[1], answers[0])]
+        inherited = [os.get_inheritable(fd) for fd in (*own, *relaying)]
     finally:
-        for fd in (*asks, *answers):
-            os.close(fd)
+        for pair in pipes:
+            os.close(pair[0])
+            os.close(pair[1])
 
-    assert inherited == [False, False]
+    assert inherited == [False, False, False, False]
 
 
 def test_a_process_the_child_forked_asks_the_parent_for_nothing(tmp_path: pathlib.Path) -> None:

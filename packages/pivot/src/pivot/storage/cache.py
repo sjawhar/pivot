@@ -325,12 +325,13 @@ def hash_file_record(
     lacks that the run's downloads publish (``published``, ``Published.link_key``) is that object,
     which a download publishes read-only; a caller outside a decision passes None. An entry a
     restore of the run writes there (``View.restored``) gives its record unread; a directory it
-    writes there raises ``IsADirectoryError``, as the open does."""
+    writes there raises ``IsADirectoryError``, as the open does, and one that leaves nothing there
+    the lookup's error (``RestoredAt.missing_errno``)."""
     restored = view.restored(path)
     if restored is not None:
         record = restored.opened_file(path)
         if record is None:
-            raise state_dir_mod.os_error(errno.ENOENT, path)
+            raise state_dir_mod.os_error(restored.missing_errno(), path)
         return FileHash(hash=record["hash"], isexec=bool(record["isexec"]))
     try:
         if view.removed(path):

@@ -393,9 +393,9 @@ class _ExpectedDefaults:
 
 
 # An import fact the shared overlay reads (`restored_load.Overlay.fact`): an entry's kind, a
-# link's target, search permission, a directory's names, and a file's bytes, an archive's on a
-# search path included.
-type _ImportFact = typing.Literal["entry", "link", "search", "listing", "bytes"]
+# link's target, search permission, a directory's names, a file's bytes, an archive's on a
+# search path included, and an entry's flags (`st_flags`, where stat results carry them).
+type _ImportFact = typing.Literal["entry", "link", "search", "listing", "bytes", "flags"]
 _IMPORT_FACTS = frozenset(typing.get_args(_ImportFact.__value__))
 # A fact of this process's import system a module lookup reads (`view_finder._LookupFacts`,
 # `loaded_source.find_worker_spec`): the worker's search path, the working directory, the finders
@@ -1654,7 +1654,7 @@ def _ask(
             return state_dir_mod.is_file_lenient(lock.view_of(foresee), _path_of(argument))
         case "stands":
             return _stands(argument, lock.view_of(foresee))
-        case "entry" | "link" | "search" | "listing" | "bytes":
+        case "entry" | "link" | "search" | "listing" | "bytes" | "flags":
             return import_answer(kind, view_finder.overlay(foresee).fact(kind, argument))
         case "worker-path":
             return tuple(loaded_source.worker_path())
