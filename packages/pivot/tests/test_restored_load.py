@@ -1803,12 +1803,28 @@ def test_a_probe_judges_a_threads_note_by_the_code_that_thread_runs(
     monkeypatch.syspath_prepend(str(plain))
     stores = lock.ForeseenStores(cache.Published(tmp_path / "cache"), workspace.Foreseen.empty())
 
+    _helper_assert_probes_agree(
+        root,
+        executor_core.POOL_CHILDREN,
+        stores,
+        _helper_named("vr_threaded", "OwnData", "get_data") if counts else None,
+    )
+
+
+def _helper_assert_probes_agree(
+    root: pathlib.Path,
+    children: "Mapping[str, admission.ChildModules]",
+    stores: lock.ForeseenStores,
+    named: str | None,
+) -> None:
+    """Run the pool's check of `root`, whose children import the worker's loader module
+    `vr_wrap`, through the prediction's `stores` and in the run, and assert that the two agree:
+    each refuses every suspect, naming the note `named` on the probe's exit, or, where `named` is
+    None, each allows."""
     checks = list[str | None]()
     for foresee in (stores, None):
         try:
-            admission.refuse_hidden_dependencies(
-                root, ("vr_wrap",), executor_core.POOL_CHILDREN, foresee
-            )
+            admission.refuse_hidden_dependencies(root, ("vr_wrap",), children, foresee)
         except exceptions.HiddenDependencyError as refused:
             checks.append(str(refused))
         else:
@@ -1816,11 +1832,11 @@ def test_a_probe_judges_a_threads_note_by_the_code_that_thread_runs(
 
     predicted, ran = checks
     assert predicted == ran
-    if counts:
-        assert ran is not None
-        assert ": exit 1: " + _helper_named("vr_threaded", "OwnData", "get_data") in ran, ran
-    else:
+    if named is None:
         assert ran is None
+    else:
+        assert ran is not None
+        assert ": exit 1: " + named in ran, ran
 
 
 # A `sitecustomize` that loads the `.py` files of the directory `taken` through `OwnData`, whose
@@ -1860,56 +1876,100 @@ sys.path_importer_cache.pop({taken!r}, None)
 sys.path.append({taken!r})
 """
 
-# The module that waits for a thread it starts, which imports `MODULE`, by case, and whether the
-# note of that import counts: a thread that runs only C code, whose stack shows no frame but the
-# import system's; one whose target is `importlib.import_module`, code of no module startup's
-# end held in either child; and one whose target is startup's own code.
-_PLAIN_THREAD_NOTES: dict[str, tuple[str, bool]] = {
+# Appended to `_PLAIN_NOTED_HOOK`: startup imports `importlib.abc`, and a thread it starts imports
+# `module` through `importlib.import_module` once the module `waiter` is held, which a child
+# imports after startup.
+_STARTUP_IMPORTLIB_THREAD = """
+import importlib.abc
+import time
+
+VR_DONE = threading.Event()
+
+
+def _vr_late_import():
+    try:
+        while {waiter!r} not in sys.modules:
+            time.sleep(0.01)
+        importlib.import_module({module!r})
+    finally:
+        VR_DONE.set()
+
+
+threading.Thread(target=_vr_late_import, daemon=True).start()
+"""
+
+# By case: what the `sitecustomize` adds to `_PLAIN_NOTED_HOOK`, the module that waits for a
+# thread that imports `MODULE`, and whether the note of that import counts in a probe child and
+# in the confirming interpreter: a thread the module starts that runs only C code, whose stack
+# shows no frame but the import system's; one whose target is `importlib.import_module`, code of
+# no module startup's end held in either child; one whose target is startup's own code; and a
+# thread startup starts on `importlib.import_module` where startup imports `importlib.abc`,
+# which makes `importlib` startup's in a probe child but not in the confirming interpreter,
+# whose program imported `importlib` before startup: the gap `Overlay.run_startup` names.
+_PLAIN_THREAD_NOTES: dict[str, tuple[str, str, bool, bool]] = {
     "a-thread-that-runs-only-c-code": (
+        "",
         "import _thread\nimport functools\n\n"
         + "_thread.start_joinable_thread(functools.partial(__import__, 'MODULE')).join()\n",
         True,
+        True,
     ),
     "a-thread-whose-target-is-importlib-import-module": (
+        "",
         "import importlib\nimport threading\n\n"
         + "_vr = threading.Thread(target=importlib.import_module, args=('MODULE',))\n"
         + "_vr.start()\n_vr.join()\n",
         True,
+        True,
     ),
     "a-thread-whose-target-is-startups-code": (
+        "",
         "import sitecustomize\nimport threading\n\n"
         + "_vr = threading.Thread(target=sitecustomize._vr_startups_import)\n"
         + "_vr.start()\n_vr.join()\n",
         False,
+        False,
+    ),
+    "a-startup-thread-on-import-module-where-startup-imports-importlib": (
+        _STARTUP_IMPORTLIB_THREAD,
+        "import sitecustomize\n\nsitecustomize.VR_DONE.wait(60)\n",
+        False,
+        True,
     ),
 }
 
 
-def _helper_plain_noted_hook(taken: pathlib.Path, module: str) -> str:
-    """`_PLAIN_NOTED_HOOK` taking the directory `taken`, its startup code importing `module`."""
-    return _PLAIN_NOTED_HOOK.format(taken=str(taken), module=module)
+def _helper_plain_noted_hook(taken: pathlib.Path, module: str, waiter: str, added: str = "") -> str:
+    """`_PLAIN_NOTED_HOOK` with `added` after it, taking the directory `taken`, its startup code
+    importing `module` once the module `waiter` is held."""
+    return (_PLAIN_NOTED_HOOK + added).format(taken=str(taken), module=module, waiter=waiter)
 
 
 @pytest.mark.parametrize("case", list(_PLAIN_THREAD_NOTES))
 def test_a_probe_judges_a_threads_note_by_the_frames_its_stack_shows(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    """A worker's loader module `vr_wrap` starts a thread that imports `vr_threaded` from
+    """A worker's loader module `vr_wrap` waits for a thread that imports `vr_threaded` from
     `library`, which the `sitecustomize` loads through `OwnData`, a loader Pivot cannot measure
-    (`_PLAIN_NOTED_HOOK`), and waits for it. The thread runs only C code, so its stack shows no
-    frame of startup's: the note counts. Its target is `importlib.import_module`, code of no
-    module startup's end held, as in the confirming interpreter, whose program imported
-    `importlib` before startup: the note counts. Its target is the `sitecustomize`'s function: the
-    note is startup's. A note that counts refuses every suspect, naming `vr_threaded`, and one of
-    startup's allows the pool's start, in the run's check and a prediction's alike."""
+    (`_PLAIN_NOTED_HOOK`). A thread `vr_wrap` starts that runs only C code shows no frame of
+    startup's: the note counts. One whose target is `importlib.import_module`, code of no module
+    startup's end held, as in the confirming interpreter, whose program imported `importlib`
+    before startup: the note counts. One whose target is the `sitecustomize`'s function: the note
+    is startup's. A thread startup started on `importlib.import_module`, where startup imports
+    `importlib.abc`: the note is startup's here, though it counts in the confirming interpreter
+    (the gap `restored_load.Overlay.run_startup` names). A note that counts refuses every
+    suspect, naming `vr_threaded`, and one of startup's allows the pool's start, in the run's
+    check and a prediction's alike."""
     root = _helper_probe_project(tmp_path, monkeypatch, "colorsys")
     library = tmp_path.resolve() / "library"
     (library / "vr_threaded.py").write_text("VALUE = 1\n")
+    added, waiting, counts, _counts_in_confirming = _PLAIN_THREAD_NOTES[case]
     startup = tmp_path / "startup"
     startup.mkdir()
-    (startup / "sitecustomize.py").write_text(_helper_plain_noted_hook(library, "vr_threaded"))
+    (startup / "sitecustomize.py").write_text(
+        _helper_plain_noted_hook(library, "vr_threaded", "vr_wrap", added)
+    )
     monkeypatch.setenv("PYTHONPATH", str(startup))
-    waiting, counts = _PLAIN_THREAD_NOTES[case]
     plain = tmp_path.resolve() / "plain"
     plain.mkdir()
     (plain / "vr_wrap.py").write_text(waiting.replace("MODULE", "vr_threaded"))
@@ -1921,23 +1981,14 @@ def test_a_probe_judges_a_threads_note_by_the_frames_its_stack_shows(
     }
     stores = lock.ForeseenStores(cache.Published(tmp_path / "cache"), workspace.Foreseen.empty())
 
-    checks = list[str | None]()
-    for foresee in (stores, None):
-        try:
-            admission.refuse_hidden_dependencies(root, ("vr_wrap",), children, foresee)
-        except exceptions.HiddenDependencyError as refused:
-            checks.append(str(refused))
-        else:
-            checks.append(None)
-
-    predicted, ran = checks
-    assert predicted == ran
-    if counts:
-        assert ran is not None
-        named = "module 'vr_threaded' loads through sitecustomize.OwnData, whose get_data "
-        assert ": exit 1: " + named in ran, ran
-    else:
-        assert ran is None
+    _helper_assert_probes_agree(
+        root,
+        children,
+        stores,
+        "module 'vr_threaded' loads through sitecustomize.OwnData, whose get_data "
+        if counts
+        else None,
+    )
 
 
 @pytest.mark.parametrize(
@@ -2426,7 +2477,7 @@ def test_the_confirming_interpreter_reports_the_platform_limit_its_imports_meet(
     `vr_px`, whose `__init__` imports the restored extension `vr_px._native`, created from its
     private copy. Where the platform refuses that copy, the report names the limit whatever the
     origin it reports, so the parent names it whatever the interpreter's exit status
-    (`restored_load.named_limit`); a broken extension names none."""
+    (`view_finder.named_failure`); a broken extension names none."""
     root = tmp_path.resolve()
     package = root / "a" / "vr_px"
     package.mkdir(parents=True)
@@ -2473,7 +2524,7 @@ def test_the_confirming_interpreter_reports_the_platform_limit_its_imports_meet(
 
     origin = cast("dict[str, tuple[tuple[str, ...], bool]]", envelope["origins"])["vr_px.sub"][0]
     assert origin[0] == "unknown", origin
-    named = restored_load.named_limit(envelope, b"")
+    named = view_finder.named_failure(envelope, b"")
     assert (named is not None) is limited, envelope
     if limited:
         assert named is not None and named.startswith(restored_load.PLATFORM_LIMIT_PREFIX)
@@ -2615,6 +2666,9 @@ def test_a_disk_read_of_a_file_the_runs_writes_change_is_not_vouched_for(
     assert loaded_source._disk_bytes(observed, stores) == ((), (("bytes", str(placed)),))
 
 
+_SLOW = restored_records.SLOW_READ.format("/p/vr_slow.py")
+
+
 @pytest.mark.parametrize(
     ("envelope", "stderr", "named"),
     [
@@ -2636,13 +2690,64 @@ def test_a_disk_read_of_a_file_the_runs_writes_change_is_not_vouched_for(
             "Pivot prediction platform limit: three",
             id="stderr-where-no-report-was-read",
         ),
+        pytest.param(
+            {"platform_limits": [], "slow_read": _SLOW},
+            b"",
+            _SLOW,
+            id="a-slow-read-the-report-names",
+        ),
+        pytest.param(
+            {"platform_limits": ["Pivot prediction platform limit: one"], "slow_read": _SLOW},
+            b"",
+            "Pivot prediction platform limit: one",
+            id="a-platform-limit-before-a-slow-read",
+        ),
+        pytest.param(
+            None,
+            b"started a line" + f"\n{_SLOW}\n".encode() + b"Traceback\n",
+            _SLOW,
+            id="a-slow-read-on-stderr-where-no-report-was-read",
+        ),
+        pytest.param(
+            {"platform_limits": [], "slow_read": None},
+            f"{_SLOW}, the program's own line\n".encode(),
+            None,
+            id="a-programs-own-line-like-a-slow-read-beside-a-report",
+        ),
         pytest.param({"origins": {}}, b"exit\n", None, id="none"),
     ],
 )
-def test_one_parser_names_a_childs_platform_limit(
+def test_one_parser_names_a_childs_platform_limit_or_slow_read(
     envelope: "dict[str, object] | None", stderr: bytes, named: str | None
 ) -> None:
-    assert restored_load.named_limit(envelope, stderr) == named
+    assert view_finder.named_failure(envelope, stderr) == named
+
+
+@pytest.mark.parametrize(
+    ("report", "stderr", "failure"),
+    [
+        pytest.param(
+            {"start": {}, "slow_read": _SLOW}, b"", _SLOW, id="the-report-names-a-slow-read"
+        ),
+        pytest.param(
+            {"start": {}, "slow_read": None},
+            f"{_SLOW}, the program's own line\n".encode(),
+            None,
+            id="the-programs-own-line-like-a-slow-read",
+        ),
+    ],
+)
+def test_a_childs_report_names_its_slow_read_and_its_programs_lines_drop_none(
+    report: "dict[str, object]", stderr: bytes, failure: str | None
+) -> None:
+    """A child that exits cleanly with a report: the read its report names is why Pivot takes no
+    answer of it, and a line its program wrote on stderr that starts as a slow read's does drops
+    no report."""
+    proc = subprocess.CompletedProcess[bytes]([], 0, b"", stderr)
+
+    values, why = view_finder.child_report(repr(report).encode(), proc)
+
+    assert (values, why) == ((None, failure) if failure is not None else (report, None))
 
 
 # --- The shared resolver ---

@@ -371,8 +371,9 @@ def report_worker_origins(
     ask's, until this interpreter's report is due at the latest (`report_due`), then fails, as
     does every later own ask (`restored_records.RecordsBackend.bound_asks`), but never for a
     relayed ask's answer, even one nothing reads after the last package, nor holds a relayed ask
-    up. Pivot takes no report of an interpreter whose own ask failed so, whatever its code did
-    with the error, and names that read (`view_finder.child_report`).
+    up. Its report names an own read that failed so, or that the program's code cut short
+    (`restored_records.RecordsBackend.failed_read`), and Pivot takes no answer of it, whatever its
+    code did with the error (`view_finder.named_failure`).
 
     The paths the run's writes before the stage change, which this interpreter cannot see on
     the disk, are read by its imports as those writes leave them (`restored_load.Overlay`,
@@ -414,10 +415,12 @@ def report_worker_origins(
     no bounds.
     Output: `repr` of origins, actual observed answers keyed by operation and path (the bytes a
     read of the disk gave by their hash, `restored_load.read_answer`, which the parent checks
-    against its own read), any operations whose answer changed during the imports, and the
-    platform limits the imports met (`restored_load.PLATFORM_LIMITS`). Empty-overlay disk imports
-    are observed too, so a cached confirmation is checked against the exact facts its
-    interpreter read.
+    against its own read), any operations whose answer changed during the imports, the platform
+    limits the imports met (`restored_load.PLATFORM_LIMITS`), and the first of this
+    interpreter's own reads whose answer did not reach it in time, an own ask still out waited
+    for first (`restored_records.RecordsBackend.failed_read`). Empty-overlay disk imports are
+    observed too, so a cached confirmation is checked against the exact facts its interpreter
+    read.
     """
     given = _Given.read(records, walk)
     added = restored.pythonpath_back(pythonpath_fields(given.environ()))
@@ -486,7 +489,7 @@ def report_worker_origins(
     finally:
         changed.close()
     with os.fdopen(report_fd, "w", encoding="utf-8") as written:
-        written.write(repr(facts.report(results)))
+        written.write(repr(facts.report(results, given.changes.failed_read())))
 
 
 class _Bounds(NamedTuple):
@@ -541,13 +544,15 @@ class _Given(NamedTuple):
 
 class Report(TypedDict):
     """An interpreter's report (`_Facts.report`): the origins of its names, its facts, the
-    operations whose answer changed and the platform limits met; also as a process that
-    imported one package wrote it, read back (`origin_processes`)."""
+    operations whose answer changed, the platform limits met and its own read whose answer did
+    not reach it in time (`restored_records.SLOW_READ`); also as a process that imported one
+    package wrote it, read back (`origin_processes`)."""
 
     origins: dict[str, tuple[Origin | None, bool]]
     observed: tuple[tuple[str, str, object], ...]
     conflicts: tuple[tuple[str, str], ...]
     platform_limits: list[str]
+    slow_read: str | None
 
 
 class _Facts:
@@ -576,7 +581,9 @@ class _Facts:
         self.conflicts.clear()
         self.limits.clear()
 
-    def report(self, origins: dict[str, tuple[Origin | None, bool]]) -> Report:
+    def report(
+        self, origins: dict[str, tuple[Origin | None, bool]], slow_read: str | None = None
+    ) -> Report:
         return Report(
             origins=origins,
             observed=tuple(
@@ -584,6 +591,7 @@ class _Facts:
             ),
             conflicts=tuple(sorted(self.conflicts)),
             platform_limits=list(self.limits),
+            slow_read=slow_read,
         )
 
     def merge(self, answer: Report) -> dict[str, tuple[Origin | None, bool]]:

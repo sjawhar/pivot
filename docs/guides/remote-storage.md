@@ -509,6 +509,13 @@ No Pivot-specific credential configuration is needed: each cloud's standard chai
 
 If `aws s3 ls` works, `pivot push` works.
 
+An assume-role profile that sets `mfa_serial` makes Pivot ask for the MFA code on the terminal
+that runs the command, once for each remote in a command; Pivot's other S3 requests wait until
+you enter it. At that prompt, one Ctrl-C does not end a command such as `pivot status`: the
+first cancels the command's work while the prompt keeps reading, and a second Ctrl-C ends the
+prompt with the terminal's echo restored. A prompt that a background thread asks for, such as
+during a run's stage settling, gets no Ctrl-C; press Enter to end it.
+
 **GCS** uses Application Default Credentials:
 
 1. A service account key file named by `GOOGLE_APPLICATION_CREDENTIALS`

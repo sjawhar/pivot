@@ -1559,7 +1559,8 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
     checked = (
         "Pivot started an interpreter as it starts a worker to confirm this"
         if failure is None
-        else f"Pivot could not start an interpreter to confirm this ({failure})"
+        else "Pivot got no answer from the interpreter it starts as it starts a worker to confirm "
+        + f"this ({failure})"
     )
     loader_fix = (
         "load the module each note above names through one of Python's own file loaders, "

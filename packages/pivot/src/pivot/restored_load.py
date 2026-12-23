@@ -598,8 +598,10 @@ class Overlay:
         return loaded
 
     def patch_lookups(self) -> "Callable[[], None]":
-        """Have each lookup of `sys.meta_path` patch each setuptools editable finder first
-        (`patch_finders`), until the call this gives undoes it, on every exit."""
+        """Have each lookup of `sys.meta_path` that goes through the import system's
+        `_find_spec`, or through the copy of it `importlib.util` holds (held now, or imported
+        while this lasts), patch each setuptools editable finder first (`patch_finders`), until
+        the call this gives undoes it, which its caller makes on every exit."""
         find_spec: Callable[..., object] = _bootstrap._find_spec
         patching = [True]
 
@@ -1558,20 +1560,6 @@ class _SiteIo:
 
     def open_code(self, path: str) -> object:
         return self._io.BytesIO(self._overlay.read_bytes(path))
-
-
-def named_limit(envelope: "Mapping[str, object] | None", stderr: bytes) -> str | None:
-    """The platform limit a child met: the first its report `envelope` names
-    (`PLATFORM_LIMITS`), else the first line of its `stderr` that names one, else None."""
-    limits = None if envelope is None else envelope.get("platform_limits")
-    if isinstance(limits, list | tuple):
-        first = next(iter(limits), None)  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType] - a child's report
-        if isinstance(first, str):
-            return first
-    for line in stderr.decode(errors="replace").splitlines():
-        if line.startswith(PLATFORM_LIMIT_PREFIX):
-            return line
-    return None
 
 
 def _extension_location_error(error: ImportError) -> bool:

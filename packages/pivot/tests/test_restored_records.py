@@ -474,13 +474,14 @@ class _AlarmError(Exception):
 
 
 @pytest.mark.parametrize("cut", ["before-its-size-line", "mid-answer"])
-def test_an_own_ask_a_programs_signal_cuts_off_leaves_no_answer_to_a_later_ask(
-    tmp_path: pathlib.Path, cut: str
+def test_an_own_ask_a_programs_signal_cuts_off_leaves_no_answer_to_a_later_ask_and_is_named(
+    tmp_path: pathlib.Path, capfd: pytest.CaptureFixture[str], cut: str
 ) -> None:
     """A program's `SIGALRM` handler raises out of the read of the child's own answer, before
     its size line or partway through its bytes: the rest of that answer, still to come, would be
     the next ask's answer, so the child's later asks fail without asking, as a read of a file
-    that cannot be read does."""
+    that cannot be read does. The child names the read cut short, once, in its report and on a
+    line of its own on standard error, since the code it ran may answer without that file."""
     first, second = b"VALUE = 'first'\n", b"VALUE = 'second'\n"
     first_key, second_key = (xxhash.xxh64(data).hexdigest() for data in (first, second))
     paths = [str(tmp_path / "first.py"), str(tmp_path / "second.py")]
@@ -513,7 +514,9 @@ def test_an_own_ask_a_programs_signal_cuts_off_leaves_no_answer_to_a_later_ask(
     with os.fdopen(asks_read, "rb") as asked:
         written = asked.read()
 
+    named = restored_records.SLOW_READ.format(paths[0])
     assert written == first_key.encode() + b"\n"
+    assert (backend.failed_read(), capfd.readouterr().err) == (named, f"\n{named}\n")
 
 
 @pytest.mark.parametrize(
@@ -574,11 +577,17 @@ def test_an_own_ask_whose_answer_does_not_come_by_its_bound_fails_then_and_the_n
 ) -> None:
     """A child whose report is due in 1 s bounds its own asks by that time (`bound_asks`): its
     ask for an object whose read does not end while the test runs fails once that time passed,
-    and its next ask fails at once. The first names the file on standard error, once, for the
-    parent to take no answer of the child."""
+    and its next ask fails at once. The first is named, once, in the child's report and on a line
+    of its own on standard error, for the parent to take no answer of the child; the report,
+    asked for while that ask is still out, waits for it, no later than its bound."""
     placed, records = _helper_placed(tmp_path, _OWN_KEY)
-    released = threading.Event()
-    objects = _helper_objects(tmp_path, {_OWN_KEY: _OWN}, lambda _key: released.wait(30))
+    released, out = threading.Event(), threading.Event()
+
+    def read_never(_key: str) -> None:
+        out.set()
+        released.wait(30)
+
+    objects = _helper_objects(tmp_path, {_OWN_KEY: _OWN}, read_never)
     ended = list[tuple[float, bytes | OSError]]()
 
     def asks(backend: restored_records.RecordsBackend) -> None:
@@ -596,6 +605,9 @@ def test_an_own_ask_whose_answer_does_not_come_by_its_bound_fails_then_and_the_n
         backend.bound_asks(started + 1)
         try:
             thread.start()
+            assert out.wait(5), "the ask never reached Pivot"
+            reported = backend.failed_read()
+            waited = time.monotonic() - started
             thread.join(5)
             answered = list(ended)
         finally:
@@ -606,10 +618,9 @@ def test_an_own_ask_whose_answer_does_not_come_by_its_bound_fails_then_and_the_n
     first, second = (at - started for at, _got in answered)
     assert 0.9 < first < 3, first
     assert second - first < 0.5, second - first
-    assert capfd.readouterr().err == (
-        f"Pivot's read of the restored file {placed} did not end before the interpreter's report "
-        + "was due\n"
-    )
+    named = restored_records.SLOW_READ.format(placed)
+    assert (reported, capfd.readouterr().err) == (named, f"\n{named}\n")
+    assert 0.9 < waited < 3, waited
 
 
 # Three sources of one size: the disk's before the run, the restore's, and the one the cached

@@ -483,12 +483,19 @@ startup code included (`sitecustomize`, `usercustomize` and the import lines of
 run's earlier writes (`site.main()`'s directory listings, `.pth` reads and
 `pyvenv.cfg`) and the reads of Pivot's own code in the child stay strict; a
 `site.addsitedir` that the child's own code calls after that startup is code the
-child runs, so its reads are this accepted case, as is the read of a zip archive
-through a program's own replacement of one of zipimport's readers (`_get_data`,
-`_io`, `_read_directory`, `zipimporter.__init__`, `_get_files` or
-`get_resource_reader`), through zipimport's own `_get_data` that the program
-calls in Pivot's own process, and through zipimport's own `_read_directory` that
-the program calls directly.
+child runs, so its reads are this accepted case. So is a read of a zip archive
+through any replacement of zipimport code on the data path, including one that
+hands each read on to zipimport's own readers. A name belongs to the data path
+when its own code, called through a captured reference, opens the archive's
+file, itself or through zipimport's own readers, or when its replacement can
+supply a table or bytes not from the restored archive. This case also covers
+zipimport's own `_get_data` that program code calls in Pivot's own process, and
+`_read_directory` that program code calls directly. An off-path replacement,
+such as one of `exec_module`, that opens the file itself at offsets it was
+handed reads the disk with the restored table. So can a data-path function whose
+`__code__` the program changes in place: Pivot compares function identity and
+does not detect that change. Those reads are the program's own file reads,
+this accepted case.
 
 One foresight follows the prediction from its start into its stage walk. Its workspace view
 records restored entries, removals and write bits in the run's order. A restored entry keeps its
@@ -623,24 +630,33 @@ Python's own finder reading through its view: each path entry's finder whose
 lookup is Python's `FileFinder`, whichever path hook made it, tries the suffixes
 its hook gave it there, and a zip archive on the path that the run restores or
 removes is read from the restored bytes, or has no finder. A program's
-replacement of zipimport code that only finds a module (`find_spec`,
-`is_package`, the module path and info, the search order) or drops its caches
-runs on such an archive as the run's zipimport runs it, and zipimport's own
-member reader reads it from the restored bytes. Where the program replaced
-zipimport code on the data path, any function or loader method that reads,
-decodes or hands out the archive's table or bytes (`_io`, `_read_directory`,
-`_get_data`, `_get_module_code`, `get_data`, `get_code`, `load_module`,
-`get_resource_reader` and the like), even one that hands each read on to
-zipimport's own, the prediction reads the archive as the disk stood before the
-run, table and bytes alike: Pivot cannot tell such a replacement from code that
-opens the file itself. So does zipimport's own `_read_directory` that the
-program calls. zipimport's own `_get_data` that the program calls, as zipimport
-holds it or as the program held it once the prediction began, reads the restored
-bytes in a worker or probe child, which serves that reader; in Pivot's own
-process, which serves none, it reads the disk as it stood before the run and
-fails as zipimport's own read does where the disk lacks the member. Each disk
-read is the accepted file-read case. A path entry whose finder looks up in code
-of its own is asked as the disk stands before the run. Where Python's own finder
+replacement of zipimport code off the data path runs where the run's zipimport
+calls it. Where it leaves archive reads with zipimport's modeled code, the
+prediction keeps the run's answer. This includes code that decodes what it is
+handed (`_unpack_uint32`, `_compile_source` and the like), finds a module
+(`find_spec`, `is_package`) or reaches the archive through `self.get_code()`
+(`exec_module`). Where the program replaced code on the data path, even with a
+replacement that hands each read on to zipimport's own, the prediction reads
+the archive as the disk stood before the run, table and bytes alike. These are
+names whose own code, called through a captured reference, opens the archive's
+file, itself or through zipimport's own readers, or whose replacement can hand
+Pivot a table or bytes not from the restored archive.
+
+Two limits remain. An off-path replacement, such as one of `exec_module`, that
+opens the archive file itself at offsets it was handed reads the disk with the
+restored table. A data-path function whose `__code__` the program changes in
+place can do the same, because Pivot's identity check sees no replacement.
+These are the program's own file reads, the accepted file-read case.
+
+zipimport's own `_read_directory` that the program calls also reads the disk.
+zipimport's own `_get_data` that program code calls reads the restored bytes in
+the confirming interpreter or a probe child, each of which serves that reader.
+In Pivot's own process, which serves none, it reads the disk as it stood before
+the run. Where no archive stands, the open fails as zipimport's own open does.
+Where the archive lacks the member, the table lookup raises the `KeyError` a
+start before the run encounters. Each disk read is the accepted file-read case.
+A path entry whose finder looks up in code of its own is asked as the disk
+stands before the run. Where Python's own finder
 does not find the module's top-level name, the prediction asks the other finders
 on `sys.meta_path`. It reads the table of setuptools' editable finder and
 resolves the files that finder would try through its view. It asks setuptools'
@@ -709,9 +725,11 @@ thread that runs code of a module imported after startup (a task of a package's
 on an executor a `sitecustomize` made, a thread a package started), however that
 thread was started. A thread that runs only C code shows no frame of startup's
 code, so its note counts too. A task made of standard-library code alone is
-judged startup's only where startup's end held each of its modules: a thread
-whose target is `importlib.import_module` makes a note that counts where startup
-did not import `importlib`. Three limits: a module that a startup thread first
+judged startup's only where each of its modules is one whose code is startup's.
+A thread whose target is `importlib.import_module` makes a note that counts
+where startup did not first load `importlib`, and always in the confirming
+interpreter, whose program loads `importlib` before startup (the third limit
+below). Three limits: a module that a startup thread first
 imports after startup is not startup's, so a note made in its body counts; a
 package that a startup thread starts importing near the end of startup is
 startup's where its import began before startup ended and not where it began
@@ -749,10 +767,15 @@ with the working directory off the path. So no file of either replaces a module
 Pivot's code imports, or one the interpreter's own start imports (`encodings`),
 in the run and every prediction alike. Where the bytes of a file the run's
 earlier writes restore do not come by the time such a child's report is due (an
-object a download publishes, read slowly), that child gives no answer, whatever
-startup or later code did with the failed read: the worker-import check places
-the modules it asked about by Pivot's own lookup, and the pool's check refuses
-every suspect, each naming that read. A worker takes such a module from a
+object a download publishes, read slowly), or the program's own code cuts the
+wait short (a signal handler that raises), the child's report names that read.
+Before reporting, it waits for an own read still out on another thread to end,
+no later than the report's due time. Pivot takes no answer of that child,
+whatever startup or later code did with the failed read: the worker-import
+check places the modules it asked about by Pivot's own lookup, and the pool's
+check refuses every suspect, naming that read once. A child that also met a
+platform limit is refused naming the limit; one Pivot ends at its timeout is
+refused naming that. Neither names the read. A worker takes such a module from a
 `PYTHONPATH` directory (and, where frozen modules are off, the modules a start
 imports before site's startup, `os` and `site` among them), and fails to start
 where that module raises: a limit of how closely the child reproduces a worker.

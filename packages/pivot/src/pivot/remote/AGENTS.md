@@ -13,22 +13,37 @@ Tests: `uv run pytest packages/pivot/tests/remote -n auto`.
   `aiohttp.ClientSession`; the functions in `import_artifact.py` take it as `session=`.
 - HTTP goes through `aiohttp`, a direct dependency. `httpx` and `requests` are not dependencies,
   and `urllib.request` blocks the event loop.
-- S3 (`storage.S3Remote`, aioboto3): one `aioboto3.Session()` per remote instance, and every
-  method that opens a client runs on the process's one loop of S3 requests (`storage._S3Loop`,
-  through `@_s3_client_method`), whichever thread or loop calls it; `_client` raises
-  `RuntimeError` on any other loop, so a new method that opens a client takes the decorator too.
-  Clients are opened one at a time under the instance's lock, so its session resolves its
-  credentials once in a process for all its calls, concurrent first calls included; two
-  instances of one remote resolve them once each. A caller cancelled mid-request waits for the
-  request to end before its cancellation goes on (`storage._run_on_s3_loop`). Blocking work on
-  that loop holds up every S3 request, so a file read or write, and a download's staging in the
-  cache with its prefix lock (`cache.staged_cache_file`), runs through `keys.to_its_end`: on a
-  thread, awaited to its end even on a cancel, so no `finally` closes a file or lets go of a
-  lock that thread still uses. An assume-role profile's MFA prompt is asked on the thread that
-  asked for the request (`storage._prompted`), not on the loop's daemon thread, so Ctrl-C there
-  restores the terminal. One client per method call (`async with self._client()`), shared by a
-  batch's concurrent tasks. Type the client as `types_aiobotocore_s3.S3Client`, imported under
-  `TYPE_CHECKING` (stubs: `types-aioboto3[all]`, a dev dependency), not `Any`.
+- S3 (`storage.S3Remote`, aioboto3): one session per remote instance (an aiobotocore session
+  with Pivot's MFA prompter, wrapped in `aioboto3.Session`; `S3Remote._new_session`), and every
+  method that opens a client runs on the process's one loop of S3 requests (`s3_loop`, through
+  `@storage._s3_client_method`), whichever thread or loop calls it; `_client` raises
+  `RuntimeError` on any other loop (`s3_loop.client_lock`), so a new method that opens a client
+  takes the decorator too. Clients are opened one at a time under a lock that loop keeps for the
+  instance, so its session resolves its credentials once in a process for all its calls,
+  concurrent first calls included; two instances of one remote resolve them once each, and a
+  remote whose MFA prompt never showed (its asker gave the request up first) opens later clients
+  on a new session, as botocore allows one prompt for each resolution. A caller cancelled
+  mid-request waits for the request to end before its cancellation goes on
+  (`s3_loop.run_on_s3_loop`). Blocking work on that loop holds up every S3 request, so a file
+  read or write, and a download's staging in the cache with its prefix lock
+  (`cache.staged_cache_file`), runs through `keys.to_its_end`: on a daemon thread of its own,
+  awaited to its end even on a cancel, so no `finally` closes a file or lets go of a lock that
+  thread still uses; the end of the process waits for none of those threads. An assume-role
+  profile's MFA prompt is asked on the thread that asked for the request
+  (`s3_loop.asked_on_the_asking_thread`), not on the loop's daemon thread, and every S3 request
+  of the process waits while it is asked. Ctrl-C reaches only the main thread: there it ends the
+  prompt with the terminal's echo restored, though under `asyncio.run` only the second Ctrl-C
+  does (the first cancels the main task while `getpass`'s read goes on). A prompt on another
+  thread (the run's settle reads, a child's object read, `reads.run_async`'s pool thread) gets
+  no Ctrl-C; echo comes back once the user presses Enter where the process waits for that
+  thread, and stays off if the process ends at a prompt on a daemon thread. A program whose
+  asking thread blocks on a second S3 request while its first request's MFA prompt waits to run
+  on that thread hangs every S3 request of the process; no Pivot caller does. A botocore whose
+  assume-role provider keeps no `_prompter` refuses every S3 remote. `s3_loop` knows nothing of
+  S3 objects; keep the loop, its fork reset and the prompt relay there. One client per method
+  call (`async with self._client()`), shared by a batch's concurrent tasks. Type the client as
+  `types_aiobotocore_s3.S3Client`, imported under `TYPE_CHECKING` (stubs:
+  `types-aioboto3[all]`, a dev dependency), not `Any`.
 - GCS (`gcs.GCSRemote`, gcloud-aio-storage on aiohttp): one `aiohttp.ClientSession` per method
   call, and Pivot's own `aiohttp.ClientTimeout` on every storage request, because gcloud-aio's
   defaults are whole-request deadlines too short for large objects. Read the module docstring and

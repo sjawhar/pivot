@@ -36,10 +36,12 @@ _RELAYED = "relayed"
 # What the parent writes on a child's asks to end its serve (`serve`) once the child ended: a
 # newline that ends an ask the child left unfinished, then the empty line the serve ends at.
 END = b"\n\n"
-# How the line starts that a child writes on its standard error where an own ask's answer did not
-# come by its bound (`RecordsBackend.bound_asks`): the parent takes no answer of that child
-# (`view_finder.child_report`), whatever the child's code did with the failed read.
-SLOW_READ = "Pivot's read of the restored file "
+# What a child gives its parent where Pivot's answer to one of its own asks did not reach it in
+# time (it came past the ask's bound, or the program's own code cut the wait short), with that
+# file's path: the field `slow_read` of its report (`RecordsBackend.failed_read`), and a line on
+# its standard error for a child that ends with no report. The parent then takes no answer of
+# that child (`view_finder.named_failure`), whatever its code did with the failed read.
+SLOW_READ = "Pivot's answer for the restored file {} did not reach the interpreter in time"
 
 
 def record(mode: int, payload: str = "", link: str = "", alias: bool = False) -> str:
@@ -214,6 +216,16 @@ def _write(fd: int, data: bytes) -> None:
         view = view[_os.write(fd, view) :]
 
 
+def _say_apart(line: str) -> None:
+    """Write `line` on standard error, on a line of its own whatever the program wrote there
+    before; a write the program's handling of its standard error refuses is left out, and changes
+    nothing of the error the caller raises."""
+    try:  # noqa: SIM105 - this module imports no contextlib, as a child loads it before startup
+        _write(2, f"\n{line}\n".encode("utf-8", "surrogateescape"))
+    except OSError:
+        pass
+
+
 def _size_line(size: int | None) -> bytes:
     """The line an answer of `serve` starts with: the count of its bytes, which follow it, or
     `-` where it gives none."""
@@ -318,9 +330,9 @@ class _ParentPipes:
         self.asks: int = asks
         self.answers: _Reader = _Reader(answers)
         self.lock: LockType = _thread.allocate_lock()
-        # An ask that left before its answer was read whole (an exception raised out of a read,
-        # such as a program's signal handler's) leaves the rest of that answer where a later ask
-        # would take it as its own, so no later ask is made.
+        # An ask that left before its answer was read whole (an exception raised out of a read:
+        # one past its bound, or a program's signal handler's) leaves the rest of that answer
+        # where a later ask would take it as its own, so no later ask is made.
         self._cut: bool = False
 
     def answer(self, digest: str) -> bytes | None:
@@ -487,6 +499,8 @@ class RecordsBackend:
         self._parent: _ParentPipes | None = None if ask is None else _ParentPipes(*ask)
         self._relayed: tuple[int, int] | None = relayed
         self._pid: int = _os.getpid()
+        # The message naming the first own read whose answer did not reach this child in time.
+        self._failed: str | None = None
         self.records: dict[str, tuple[int, str, str, bool]] = {
             path: _parse(value, walk) for path, value in records.items()
         }
@@ -648,11 +662,23 @@ class RecordsBackend:
         """Wait for the parent's answers to this child's own asks no later than `due`
         (`time.monotonic`), the time its report is due (`import_origin.report_due`). An answer
         that does not come by then fails its ask, and every later one (`_ParentPipes.answer`), so
-        no read Pivot is slow to give holds this child past that time; the ask that waited writes
-        a line naming its file on standard error (`SLOW_READ`), so the parent takes no answer of
-        this child, which code it runs can compute without that file once it caught the error."""
+        no read Pivot is slow to give holds this child past that time, and the report names it
+        (`failed_read`)."""
         if self._parent is not None:
             self._parent.answers.ready = _readable_by(due)
+
+    def failed_read(self) -> str | None:
+        """What this child's report names (`SLOW_READ`): the first of its own reads whose answer
+        did not reach it in time, past the ask's bound or cut short by the program's code, which
+        it may have computed its answer without. Where its asks are bounded, an own ask still out
+        on another thread is waited for first, no later than its bound, so a thread the end of
+        the program would not wait for leaves no report that lacks its read. None where no read
+        failed so."""
+        parent = self._parent
+        if parent is not None and parent.answers.ready is not None and _os.getpid() == self._pid:
+            with parent.lock:
+                pass
+        return self._failed
 
     def relay(self) -> "Relay | None":
         """The relay of the asks of the processes this child starts to its parent (`Relay`), on
@@ -688,20 +714,23 @@ class RecordsBackend:
         ends early or past its bound, or it is gone), or there is no parent to ask, the read
         fails; so it does in a process this child forked, whose ask and the child's would share
         the pipes, so that either could take the other's answer, and after an ask of this child's
-        that left before its answer was read whole (`_ParentPipes.answer`)."""
+        that left before its answer was read whole (`_ParentPipes.answer`). The first ask that
+        leaves so is the read the report names (`failed_read`), and is named on standard error
+        too, for a child that ends with no report."""
         failed = OSError(errno.EIO, "Pivot could not read the restored file", path)
         parent = self._parent
         if parent is None or _os.getpid() != self._pid:
             raise failed
-        try:
-            with parent.lock:
+        with parent.lock:
+            try:
                 data = parent.answer(digest)
-        except TimeoutError as error:
-            line = f"{SLOW_READ}{path} did not end before the interpreter's report was due\n"
-            _write(2, line.encode("utf-8", "surrogateescape"))
-            raise failed from error
-        except OSError as error:
-            raise failed from error
+            except BaseException as error:
+                if self._failed is None:
+                    self._failed = SLOW_READ.format(path)
+                    _say_apart(self._failed)
+                if isinstance(error, OSError):
+                    raise failed from error
+                raise
         if data is None:
             raise failed
         return data

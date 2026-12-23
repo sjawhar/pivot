@@ -70,8 +70,10 @@ weak reference ``fingerprint._ExpectedDefaults`` holds). A read is also:
   ``multiprocessing as mp``, the import system's own ``os`` that ``restored_records`` binds as
   ``_os``), or takes from a namespace (``globals()['os']``), each module a name may be bound
   to where branches bind it to different ones (``import os as m`` in an ``if``, ``import json as
-  m`` in its ``else``), a later binding in the same run of statements replacing an earlier one;
-  taken by its name as a literal
+  m`` in its ``else``), a later binding in the same run of statements replacing an earlier one,
+  and each use judged by what the name may be bound to where it stands (``sp.run()`` before
+  ``sp = None`` starts ``subprocess``'s process), a function's body by every binding its
+  module's top holds from the ``def`` on; taken by its name as a literal
   (``__import__('os')``, ``importlib.__import__('os')``, ``importlib.import_module('os')``,
   ``sys.modules['os']``, ``sys.modules.get('os')``); or as an object whose methods are its
   starters (``multiprocessing.get_context('spawn').Process``,
@@ -99,9 +101,12 @@ weak reference ``fingerprint._ExpectedDefaults`` holds). A read is also:
   finder as the disk stands;
 - a read held as a value, at the expression that names it (``filter(os.path.isfile, paths)``,
   ``sorted(paths, key=os.path.getmtime)``), but a view's own method and a method or field of a
-  class of pivot the scan can tell; and a call of a name a function, or its module at its top,
-  binds to a read, by ``=`` or ``:=`` (``stat_of = os.lstat``) or by an import from a module
-  outside pivot under any name (``from os import lstat as stat_of``);
+  class of pivot the scan can tell, a raw read a module binds at its top to a name, in any block
+  there or none, included as a function's alias holds it (``x = lstat``: only a function of
+  pivot so bound is followed through its alias instead, ``decide_path_resolution.aliases``); and
+  a call of a name a function, or its module at its top, binds to a read, by ``=`` or ``:=``
+  (``stat_of = os.lstat``) or by an import from a module outside pivot under any name (``from os
+  import lstat as stat_of``);
 - a parameter's default that names a read (``realpath=os.path.realpath``,
   ``path_finder=PathFinder.find_spec``), at the default, in the function that takes it: a call
   that leaves the parameter out reads by it; and the None default of a foresight, or of what the
@@ -215,7 +220,7 @@ from typing import TYPE_CHECKING, NamedTuple, TypeIs
 from tests import decide_path_resolution
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 
     from tests.decide_path_resolution import (
         Call,
@@ -694,7 +699,9 @@ def _is_pivot_function(
 
 
 def _module_names(
-    block: Sequence[ast.stmt], outer: Bindings | None = None
+    block: Sequence[ast.stmt],
+    outer: Bindings | None = None,
+    points: dict[int, dict[str, frozenset[str]]] | None = None,
 ) -> dict[str, frozenset[str]]:
     """The names bound to a module outside pivot under another name than its own, each with every
     module it may be bound to as ``block`` (a module's top, or a function's body) ends, which
@@ -708,9 +715,11 @@ def _module_names(
     flow (``decide_path_resolution.flow_bound``): a later binding of a name in the same run of
     statements replaces an earlier one (``import os as o`` then ``import json as o`` leaves
     ``json``); the branches of an ``if``, a ``try``, a ``match`` or a loop each add theirs
-    (``import os as m`` in one branch and ``import json as m`` in the other leave both)."""
+    (``import os as m`` in one branch and ``import json as m`` in the other leave both).
+    ``points`` gets the bindings each statement runs from (``flow_bound``), which a use there
+    is judged by."""
     return decide_path_resolution.flow_bound(
-        block, dict({} if outer is None else outer), _module_binding
+        block, dict({} if outer is None else outer), _module_binding, points
     )
 
 
@@ -1270,22 +1279,22 @@ def _names_a_read(node: ast.expr, names: frozenset[str], modules: Bindings) -> b
 def _read_aliases(
     nodes: Iterable[ast.AST],
     names: frozenset[str],
-    modules: Bindings | None,
+    modules: Callable[[ast.AST], Bindings] | None,
     tables: frozenset[str],
 ) -> frozenset[str]:
     """The names ``nodes`` (a function's own nodes, or a module's top) bind, by ``=`` or ``:=``,
-    to a read or write taken by its name as text (``_takes_read``, with ``modules`` and
-    ``tables``: ``find = getattr(finder, "find_spec", None)``), each call of which is that read
-    or write."""
+    to a read or write taken by its name as text (``_takes_read``, with the module bindings
+    ``modules`` gives where each is made, and ``tables``: ``find = getattr(finder, "find_spec",
+    None)``), each call of which is that read or write."""
     found = set[str]()
     for node in nodes:
         match node:
             case ast.Assign(targets=targets, value=value) if _takes_read(
-                value, names, modules, tables
+                value, names, None if modules is None else modules(node), tables
             ):
                 found.update(target.id for target in targets if isinstance(target, ast.Name))
             case ast.NamedExpr(target=ast.Name(id=target), value=value) if _takes_read(
-                value, names, modules, tables
+                value, names, None if modules is None else modules(node), tables
             ):
                 found.add(target)
             case _:
@@ -1294,24 +1303,25 @@ def _read_aliases(
 
 
 def _named_aliases(
-    statements: Iterable[ast.AST], names: frozenset[str], modules: Bindings
+    statements: Iterable[ast.AST], names: frozenset[str], modules: Callable[[ast.AST], Bindings]
 ) -> dict[str, ast.Attribute | None]:
     """The names ``statements`` (a function's own nodes, or a module's top) bind to a read held
     as a value, each call of which is that read, with the attribute each is bound to: by ``=`` or
-    ``:=`` to an attribute that names one (``stat_of = os.lstat``, ``start = o.fork`` where
-    ``modules`` binds ``o`` to ``os``), or, with None, by an import from a module outside pivot,
-    under its own name or another (``from os import lstat as stat_of``)."""
+    ``:=`` to an attribute that names one (``stat_of = os.lstat``, ``start = o.fork`` where the
+    module bindings ``modules`` gives there bind ``o`` to ``os``), or, with None, by an import
+    from a module outside pivot, under its own name or another (``from os import lstat as
+    stat_of``)."""
     found = dict[str, ast.Attribute | None]()
     for node in statements:
         match node:
             case ast.Assign(targets=targets, value=ast.Attribute() as value) if _names_a_read(
-                value, names, modules
+                value, names, modules(node)
             ):
                 found.update(
                     (target.id, value) for target in targets if isinstance(target, ast.Name)
                 )
             case ast.NamedExpr(target=ast.Name(id=target), value=ast.Attribute() as value) if (
-                _names_a_read(value, names, modules)
+                _names_a_read(value, names, modules(node))
             ):
                 found[target] = value
             case ast.ImportFrom(module=str(module), names=aliases, level=0) if (
@@ -1599,8 +1609,12 @@ class _ReadScan:
     stands (``_stands_in``)."""
     callees: set[int]
     """The nodes, by identity, that name a function without giving it as a value: the callee of a
-    call, and a name the module binds at its top to another (``decide_path_resolution.aliases``
-    follows those)."""
+    call."""
+    aliased: frozenset[int]
+    """The names, by identity, the module binds at its top to another name, in any block there
+    (``decide_path_resolution.top_alias_values``): a function of pivot so named is followed
+    through its alias (``decide_path_resolution.aliases``), not held where it is named, but a
+    raw read so named is held there, as a function's alias holds it (``stat_of = os.lstat``)."""
     given: set[int]
     """The nodes, by identity, a ``functools.partial`` that gives the view takes as its function."""
     returned: dict[int, ast.Return]
@@ -1608,8 +1622,14 @@ class _ReadScan:
     (``_returned_nones``), by node identity, with the ``return`` around each."""
     modules: dict[str, Bindings]
     """The names each function, with those around it, or its module at its top (under ``""``),
-    binds to a module outside pivot under another name, with every module each may be bound to
-    (``_module_names``), by qualified name."""
+    binds to a module outside pivot under another name as its body or the top ends, with every
+    module each may be bound to (``_module_names``), by qualified name."""
+    points: dict[int, Bindings]
+    """The same bindings as each statement of a function's body or of the module's top runs
+    from, by the statement's identity: what a use in that statement sees (``modules_at``)."""
+    positions: dict[str, list[tuple[tuple[int, int], Bindings]]]
+    """Each statement's bindings (``points``) by its place in the source, by the qualified name
+    of the function whose body it is in (``""`` for the module's top)."""
     tables: frozenset[str]
     """The names the module binds at its top to a mapping it builds there (``_tables``)."""
 
@@ -1622,10 +1642,15 @@ class _ReadScan:
         self.parents = {
             id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)
         }
-        self.callees = {id(value) for _, value in decide_path_resolution.top_alias_values(tree)}
+        self.callees = set[int]()
+        self.aliased = frozenset(
+            id(value) for _, value in decide_path_resolution.top_alias_values(tree)
+        )
         self.given = set()
         self.returned = {}
         self.modules = {}
+        self.points = {}
+        self.positions = {}
         self.tables = _tables(tree)
         self.annotations: set[int] = {
             id(part)
@@ -1670,11 +1695,15 @@ class _ReadScan:
             parameter.arg for parameter in decide_path_resolution.parameters(function)
         )
         bound = _bound_names(nodes)
-        outer = self.module_names(scope)
-        self.modules[qualname] = _module_names(function.body, outer)
+        self.record(qualname, function.body, self._outer(function, scope))
         self.named[qualname] = (
             self.raw_aliases(nodes, inner)
-            | _read_aliases(nodes, self.context.names, self.modules[qualname], self.tables)
+            | _read_aliases(
+                nodes,
+                self.context.names,
+                lambda node: self.modules_at(node, inner),
+                self.tables,
+            )
             | (self.named.get("", frozenset()) - taken - bound.keys())
         )
         self.aliases[qualname] = _path_hooks(nodes) | self.named[qualname]
@@ -1682,7 +1711,7 @@ class _ReadScan:
         named = [
             decide_path_resolution.Call(default.lineno, ast.unparse(default))
             for default in decide_path_resolution.defaults(function)
-            if _names_a_read(default, self.context.names, outer)
+            if _names_a_read(default, self.context.names, self.modules_at(default, scope))
         ] + [
             decide_path_resolution.Call(default.lineno, f"{name}=None", disk=True)
             for name, default in foresight_defaults(function)
@@ -1714,14 +1743,56 @@ class _ReadScan:
         )
 
     def module_names(self, scope: Scope) -> Bindings:
-        """The names bound to a module outside pivot under another name where ``scope`` is: its
-        function's (``modules``), else its module's top's, a class body's included."""
+        """The names bound to a module outside pivot under another name where ``scope`` is, as
+        its body ends: its function's (``modules``), else its module's top's, a class body's
+        included."""
         return self.modules.get(scope.qualname, self.modules[""])
+
+    def modules_at(self, node: ast.AST, scope: Scope) -> Bindings:
+        """The names bound to a module outside pivot under another name where ``node`` stands
+        in ``scope``: those the statement around it runs from (``points``: a use before a
+        rebinding of the name sees what it was bound to before), else ``scope``'s
+        (``module_names``)."""
+        current: ast.AST | None = node
+        while current is not None:
+            found = self.points.get(id(current))
+            if found is not None:
+                return found
+            current = self.parents.get(id(current))
+        return self.module_names(scope)
+
+    def record(self, qualname: str, block: Sequence[ast.stmt], outer: Bindings | None) -> None:
+        """Find the module bindings of ``block``, the body of the function ``qualname`` names
+        (``""``: the module's top), from ``outer``: as it ends, and as each statement runs."""
+        points = dict[int, dict[str, frozenset[str]]]()
+        self.modules[qualname] = _module_names(block, outer, points)
+        self.points.update(points)
+        self.positions[qualname] = [
+            ((node.lineno, node.col_offset), points[id(node)])
+            for node in decide_path_resolution.top_nodes(block)
+            if isinstance(node, ast.stmt) and id(node) in points
+        ]
+
+    def _outer(self, function: Function, scope: Scope) -> Bindings:
+        """The module bindings ``function``'s body runs from: every binding the body around it
+        (the nearest function's, else the module's top) holds from the ``def`` on, since a call
+        can come at any point from there (``import os as o`` before the ``def`` and ``o = None``
+        after it leave ``o`` bound to ``os``)."""
+        around = scope.qualname
+        while around and around not in self.positions:
+            around = around.rpartition(".")[0].removesuffix(".<locals>")
+        start = (function.lineno, function.col_offset)
+        return decide_path_resolution.merged(
+            *(bound for place, bound in self.positions.get(around, []) if place >= start),
+            self.modules.get(around, {}),
+        )
 
     def raw_aliases(self, statements: Iterable[ast.AST], scope: Scope) -> frozenset[str]:
         """The names ``statements``, in ``scope``, bind to a read held as a value that is no
         view's and no code of pivot's (``_named_aliases``, ``_raw_attribute``)."""
-        found = _named_aliases(statements, self.context.names, self.module_names(scope))
+        found = _named_aliases(
+            statements, self.context.names, lambda node: self.modules_at(node, scope)
+        )
         return frozenset(
             name
             for name, value in found.items()
@@ -1767,7 +1838,7 @@ class _ReadScan:
         if (
             isinstance(node, ast.Call)
             and not scope.run
-            and _read_by_text(node, context.names, self.module_names(scope), self.tables)
+            and _read_by_text(node, context.names, self.modules_at(node, scope), self.tables)
         ):
             self.reads.raw.setdefault(scope.qualname or "<module>", []).append(
                 decide_path_resolution.Call(
@@ -1828,7 +1899,7 @@ class _ReadScan:
             ):
                 if scope.run:
                     return True
-                helper = self._reference(node, scope)
+                helper = None if id(node) in self.aliased else self._reference(node, scope)
                 if helper is not None:
                     found = (
                         self.reads.viewed
@@ -1861,11 +1932,14 @@ class _ReadScan:
         """Whether ``node``, held as a value, names a read that is no view's and no code of
         pivot's (``_raw_attribute``), or is a name the function binds to one held as a value
         (``named``); but a receiver of an attribute, an operand of a comparison, which calls
-        nothing (``find is None``, ``os.access in os.supports_effective_ids``), and a parameter's
-        default, which ``enter`` holds."""
+        nothing (``find is None``, ``os.access in os.supports_effective_ids``), a parameter's
+        default, which ``enter`` holds, and a part of an annotation that only names a type
+        (``q: Queue`` after ``from multiprocessing import Queue``, ``_type_names``)."""
         parent = self.parents.get(id(node))
-        if isinstance(parent, ast.arguments | ast.Compare) or (
-            isinstance(parent, ast.Attribute) and parent.value is node
+        if (
+            id(node) in self.annotations
+            or isinstance(parent, ast.arguments | ast.Compare)
+            or (isinstance(parent, ast.Attribute) and parent.value is node)
         ):
             return False
         if isinstance(node, ast.Attribute):
@@ -1879,7 +1953,7 @@ class _ReadScan:
         value (``map(getattr(os, 'lstat'), paths)``): neither the callee of a call, which
         ``_read_by_text`` holds, nor bound to a name, each call of which is the read
         (``_read_aliases``), nor an operand of a comparison, which calls nothing."""
-        if not _takes_read(node, self.context.names, self.module_names(scope), self.tables):
+        if not _takes_read(node, self.context.names, self.modules_at(node, scope), self.tables):
             return False
         match self.parents.get(id(node)):
             case ast.Call(func=func) if func is node:
@@ -1908,7 +1982,7 @@ class _ReadScan:
         if id(node) in self.annotations:
             return False
         receiver, name = node.value, node.attr
-        modules = self.module_names(scope)
+        modules = self.modules_at(node, scope)
         if name in _KEYWORD_ONLY_READS or not (
             name in self.context.names
             or (
@@ -2092,7 +2166,7 @@ class _ReadScan:
             )
         ):
             return decide_path_resolution.Call(line, written, disk=True)
-        if aliased or _is_module_read(receiver, name, self.module_names(scope)):
+        if aliased or _is_module_read(receiver, name, self.modules_at(node, scope)):
             return decide_path_resolution.Call(line, written)
         if (
             name in context.names
@@ -2129,26 +2203,13 @@ def module_reads(context: ReadContext, tree: ast.Module) -> Reads:
         disk_names=frozenset() if context.disk else _disk_names(tree, imports),
     )
     scan = _ReadScan(context, reads, tree)
-    top = _top_statements(tree)
-    scan.modules[""] = _module_names(tree.body)
+    top = tuple(decide_path_resolution.top_nodes(tree.body))
+    scan.record("", tree.body, None)
     scan.aliases[""] = scan.named[""] = scan.raw_aliases(top, scope) | _read_aliases(
-        top, context.names, scan.modules[""], scan.tables
+        top, context.names, lambda node: scan.modules_at(node, scope), scan.tables
     )
     decide_path_resolution.walk_block(tree.body, scope, scan)
     return reads
-
-
-def _top_statements(tree: ast.Module) -> list[ast.stmt]:
-    """The statements at ``tree``'s top, those in its ``if`` blocks included."""
-    found = list[ast.stmt]()
-    pending = list(tree.body)
-    while pending:
-        statement = pending.pop(0)
-        if isinstance(statement, ast.If):
-            pending[:0] = [*statement.body, *statement.orelse]
-        else:
-            found.append(statement)
-    return found
 
 
 def keyed(calls: Iterable[Call]) -> list[tuple[str, Call]]:
@@ -2385,24 +2446,32 @@ def openers(sources: Mapping[str, ast.Module]) -> dict[Key, tuple[tuple[int | No
                 for name in sorted(passed)
             )
     bound = decide_path_resolution.aliases(sources)
-    while True:
-        changed = {
-            alias: parameters
-            for alias, targets in bound.items()
-            if (
-                parameters := tuple(
-                    dict.fromkeys(
-                        parameter
-                        for target in sorted(targets)
-                        for parameter in found.get(target, ())
-                    )
-                )
-            )
-            and found.get(alias) != parameters
-        }
-        if not changed:
-            return found
-        found.update(changed)
+    for alias in bound:
+        pending = [alias]
+        visited: set[Key] = set()
+        parameters = set[tuple[int | None, str]]()
+        while pending:
+            target = pending.pop()
+            if target in visited:
+                continue
+            visited.add(target)
+            parameters.update(found.get(target, ()))
+            pending.extend(bound.get(target, ()))
+        if parameters:
+            found[alias] = _parameters_in_order(parameters)
+    return found
+
+
+def _parameters_in_order(
+    parameters: Iterable[tuple[int | None, str]],
+) -> tuple[tuple[int | None, str], ...]:
+    """``parameters`` in one order: positional ones by place, then keyword-only ones, by name."""
+    return tuple(
+        sorted(
+            set(parameters),
+            key=lambda parameter: (parameter[0] is None, parameter[0] or 0, parameter[1]),
+        )
+    )
 
 
 def _type_names(annotation: ast.expr) -> Iterator[ast.AST]:

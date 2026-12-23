@@ -215,9 +215,9 @@ def test_the_end_of_a_serve_waits_for_no_room_a_left_process_took_after_poll_fou
     """A process the child left fills the pipe of the asks between poll finding room for the end
     line and its write (here: poll answers that a full pipe has room). The end writes nothing
     then and polls again; once the serve (here a stand-in, which ends its answers at the end line)
-    reads the asks off, the end writes its line and ends with the serve. A write that waits
-    would wait for room that no reader of the asks makes, and an end that gave up its line after
-    that refused write would leave the serve waiting for it."""
+    reads the asks off, the end writes its line, the serve reads it, and both end. A write that
+    waits would wait for room that no reader of the asks makes, and an end that gave up its line
+    after that refused write, or failed on it, would leave the serve waiting for it."""
     asked_read, asked_write = os.pipe()
     answer_read, answer_write = os.pipe()
     os.set_blocking(asked_write, False)
@@ -226,7 +226,7 @@ def test_the_end_of_a_serve_waits_for_no_room_a_left_process_took_after_poll_fou
             os.write(asked_write, b"x\n" * 4096)
     os.set_blocking(asked_write, True)
     poll = select.poll
-    lied, polled_again = threading.Event(), threading.Event()
+    lied, polled_again, got_end = threading.Event(), threading.Event(), threading.Event()
 
     class RoomOnTheAsks:
         def __init__(self) -> None:
@@ -255,6 +255,7 @@ def test_the_end_of_a_serve_waits_for_no_room_a_left_process_took_after_poll_fou
         asks = b""
         while not asks.endswith(restored_records.END):
             asks += os.read(asked_read, 65536)
+        got_end.set()
         os.close(answer_write)
 
     monkeypatch.setattr(select, "poll", RoomOnTheAsks)
@@ -267,18 +268,19 @@ def test_the_end_of_a_serve_waits_for_no_room_a_left_process_took_after_poll_fou
         ending.start()
         ending.join(5)
         ended = not ending.is_alive()
+        delivered = got_end.is_set()
     finally:
         monkeypatch.undo()
-        if ending.is_alive():
+        if not got_end.is_set():
             polled_again.set()
-            with contextlib.suppress(BlockingIOError):
-                os.write(asked_write, restored_records.END)
+            os.set_blocking(asked_write, True)
+            os.write(asked_write, restored_records.END)
         serving.join(10)
         ending.join(10)
         for fd in (asked_read, asked_write, answer_read):
             os.close(fd)
 
-    assert ended, "the end waited for room in the pipe of the asks, or never wrote its line"
+    assert (ended, delivered) == (True, True), "the end waited for room, or its line never came"
 
 
 @pytest.mark.parametrize("refused", [False, True], ids=["answers-start", "relayed-answer-refused"])

@@ -1141,16 +1141,21 @@ if tool is not None:
 overlay.close()
 if tool is not None:
     monitoring.free_tool_id(tool)
+# A read whose answer did not reach this child in time leaves its answer unknown, whatever the
+# code it ran did with the failed read, so the report names it in place of any note
+# (`view_finder.named_failure`).
+slow_read = backend.failed_read()
 notes = overlay.unmodelled
-if notes:
+if notes and slow_read is None:
     raise SystemExit(notes[0][1])
-if attribution_failures:
+if attribution_failures and slow_read is None:
     # The parent refuses every suspect, with this reason, the last line of stderr.
     raise SystemExit(attribution_failures[0])
 reported = {
     "start": {name: loaded[2] for name, loaded in after_start.items() if name not in held},
     "other": {},
     "platform_limits": list(restored_load.PLATFORM_LIMITS),
+    "slow_read": slow_read,
 }
 for name, (module, spec, winner) in imported.items():
     previous = after_start.get(name)
@@ -1249,7 +1254,7 @@ def _probe_child(
     )
     if values is None:
         return None, failure
-    if values.keys() != {"start", "other", "platform_limits"}:
+    if values.keys() != {"start", "other", "platform_limits", "slow_read"}:
         return None, "unreadable report: expected both import phases"
     kinds = {kind.value: kind for kind in ChildImportKind}
     phases = list[dict[str, ChildImport]]()

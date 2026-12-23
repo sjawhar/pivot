@@ -508,7 +508,6 @@ _CASES = {
         ("loaded",),
         "_unpack_uint16",
         _helper_unpack_handing_on,
-        on_the_disk=True,
     ),
 }
 
@@ -588,7 +587,7 @@ def _helper_answers(
 
 
 @pytest.mark.parametrize("case", [pytest.param(case, id=name) for name, case in _CASES.items()])
-def test_a_programs_replacement_of_zipimport_gives_the_runs_answer_or_off_the_data_path_a_pre_run_one(
+def test_a_replacement_off_the_data_path_gives_the_runs_answer_and_one_on_it_a_pre_run_one(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, case: _Case
 ) -> None:
     """Each case's import from an archive gives a prediction from the archive the run's writes
@@ -820,12 +819,29 @@ with warnings.catch_warnings(record=True) as caught:
 SHOWN = len(caught)
 """
 
+# The same through two loaders, each loading a module that warns from the frame that imports it
+# (`stacklevel=2`), counting those warnings alone
+_DEEP_WARNING_INIT = b"""\
+import importlib
+import warnings
+
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("default")
+    __spec__.loader.load_module("rr_warn_deep")
+    importlib.import_module("rr_warn_sub").__loader__.load_module("rr_warn_sub_deep")
+SHOWN = len([warning for warning in caught if str(warning.message) == "deep"])
+"""
+
+# A module that warns from the frame that imports it
+_DEEP = b"import warnings\n\nwarnings.warn('deep', stacklevel=2)\n"
+
 
 @pytest.mark.parametrize(
     ("init", "shown"),
     [
         pytest.param(_WARNING_TWICE_INIT, 1, id="through-two-loaders"),
         pytest.param(_REGISTRY_REPLACED_INIT, 2, id="with-the-registry-replaced-between"),
+        pytest.param(_DEEP_WARNING_INIT, 1, id="from-two-loaded-modules-at-stacklevel-2"),
     ],
 )
 def test_zipimports_warnings_are_shown_as_often_as_in_the_run(
@@ -835,14 +851,17 @@ def test_zipimports_warnings_are_shown_as_often_as_in_the_run(
     through zipimport's `load_module`, which warns from one place in its code, under a filter
     that shows a warning once for each place: zipimport's module holds the record of the
     warnings shown, as it holds it as each warning is issued. Through two loaders the run shows
-    the warning once; where the package gives zipimport a new record between the loads, twice.
-    A prediction shows it as often."""
+    the warning once; where the package gives zipimport a new record between the loads, twice;
+    and a warning two loaded modules issue from the frame of `load_module` that runs them, once.
+    A prediction shows each as often."""
     members = {
         "rr_warn/__init__.py": init,
         "rr_warn_top.py": b"",
         "rr_warn_other.py": b"",
+        "rr_warn_deep.py": _DEEP,
         "sub/rr_warn_sub.py": b"",
         "sub/rr_warn_sub_loaded.py": b"",
+        "sub/rr_warn_sub_deep.py": _DEEP,
     }
     found = dict[str, tuple[object, list[str]]]()
     for form in ("restored", "disk"):

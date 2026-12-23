@@ -809,7 +809,7 @@ def test_a_confirmation_that_cannot_run_fails_on_the_prediction(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """When the confirming interpreter fails, the prediction decides, and the error says the
-    confirmation did not run."""
+    confirmation gave no answer."""
     monkeypatch.setattr(loaded_source, "_CONFIRM_PROGRAM", "raise SystemExit(3)\n")
     _held("wi_fail", tmp_path / "program" / "wi_fail.py", monkeypatch)
     pipeline = helpers.discover_project(
@@ -819,7 +819,9 @@ def test_a_confirmation_that_cannot_run_fails_on_the_prediction(
         _pipeline("import wi_fail", "wi_fail.plain()"),
     )
 
-    with pytest.raises(exceptions.PivotError, match=r"could not start an interpreter.+\(exit 3"):
+    with pytest.raises(
+        exceptions.PivotError, match=r"got no answer from the interpreter.+\(exit 3"
+    ):
         pipeline.ensure_fingerprint("p/use")
 
 

@@ -314,6 +314,34 @@ while not os.path.exists(READING):
     time.sleep(0.02)
 """
 
+# Appended to the startup file: what the case does to standard error, then an import of `vr_slow`,
+# from the startup directory, catching `OSError`, so that site writes nothing there of the failed
+# read.
+_SLOW_AFTER = "\nimport os\n\n{}\ntry:\n    import vr_slow\nexcept OSError:\n    pass\n"
+
+# Appended to the startup file: a daemon thread, which the end of the program does not wait for,
+# imports `vr_late`, from the startup directory; startup goes on once that import ended or Pivot
+# started reading that module's file (`reading`).
+_DAEMON_ASK = """
+import os
+import threading
+import time
+
+_vr_done = threading.Event()
+
+
+def _vr_late():
+    try:
+        import vr_late
+    finally:
+        _vr_done.set()
+
+
+threading.Thread(target=_vr_late, daemon=True).start()
+while not (_vr_done.is_set() or os.path.exists(READING)):
+    time.sleep(0.02)
+"""
+
 # The confirming interpreter's startup, by case: what the startup file has appended, the files
 # the disk holds below the root, the one of them the prediction's earlier writes restore, and the
 # name the interpreter is asked, with the file startup imports it from.
@@ -336,6 +364,30 @@ _SLOW_STARTUP_CASES = {
         "startup/vr_late.py",
         ("sitecustomize", "startup/sitecustomize.py"),
     ),
+    "stderr-on-dev-null": (
+        _SLOW_AFTER.format("os.dup2(os.open(os.devnull, os.O_WRONLY), 2)"),
+        {"startup/vr_slow.py": "VALUE = 'slow'\n"},
+        "startup/vr_slow.py",
+        ("vr_slow", "startup/vr_slow.py"),
+    ),
+    "stderr-closed": (
+        _SLOW_AFTER.format("os.close(2)"),
+        {"startup/vr_slow.py": "VALUE = 'slow'\n"},
+        "startup/vr_slow.py",
+        ("vr_slow", "startup/vr_slow.py"),
+    ),
+    "stderr-mid-line": (
+        _SLOW_AFTER.format("os.write(2, b'a line not ended')"),
+        {"startup/vr_slow.py": "VALUE = 'slow'\n"},
+        "startup/vr_slow.py",
+        ("vr_slow", "startup/vr_slow.py"),
+    ),
+    "daemon-thread": (
+        _DAEMON_ASK,
+        {"startup/vr_late.py": "VALUE = 'late'\n"},
+        "startup/vr_late.py",
+        ("sitecustomize", "startup/sitecustomize.py"),
+    ),
 }
 
 
@@ -347,8 +399,13 @@ _SLOW_STARTUP_CASES = {
         pytest.param(
             "caught-after-startup", 60.0, True, id="a-module-a-thread-catches-after-startup"
         ),
+        pytest.param("stderr-on-dev-null", 60.0, True, id="with-stderr-on-dev-null-outlasting-it"),
+        pytest.param("stderr-closed", 60.0, True, id="with-stderr-closed-outlasting-it"),
+        pytest.param("stderr-mid-line", 60.0, True, id="with-stderr-mid-line-outlasting-it"),
+        pytest.param("daemon-thread", 60.0, True, id="a-daemon-threads-ask-outlasting-it"),
         pytest.param("sitecustomize", 0.5, False, id="a-restored-sitecustomize-within-it"),
         pytest.param("pth-line-module", 0.5, False, id="a-pth-lines-module-within-it"),
+        pytest.param("stderr-closed", 0.5, False, id="with-stderr-closed-within-it"),
     ],
 )
 def test_a_confirming_interpreter_whose_own_read_outlasts_its_bound_gives_no_answer(
@@ -356,13 +413,18 @@ def test_a_confirming_interpreter_whose_own_read_outlasts_its_bound_gives_no_ans
 ) -> None:
     """A prediction's earlier writes restore, from an object only the run's download publishes,
     a file the confirming interpreter's startup reads: its `sitecustomize`, the module a `.pth`
-    line imports, or a module a startup thread imports, catching `OSError`, whose ask waits on
-    past startup. Pivot gives that interpreter 20 s, its report due 10 s before. Where Pivot's
-    read of the object outlasts that time, site or the thread catches the failed read and the
-    interpreter computes its report without the file, but it names the read on stderr: the
-    confirmation gives no answer, naming that read once, by the time the report was due, where
-    it would give the name the answer of a startup without that file. A read that ends within it
-    gives the run's answer: the asked module is the file startup imports it from."""
+    line imports, a module the `sitecustomize` imports, catching `OSError`, once it moved
+    standard error to `/dev/null`, closed it or wrote part of a line there, or a module a thread
+    of startup imports, whose ask goes on past startup: a thread that catches `OSError`, or a
+    daemon thread, which the end of the program does not wait for. Pivot gives that interpreter
+    20 s, its report due 10 s before. Where Pivot's read of the object outlasts that time, the
+    code that imported it goes on without the file, but the interpreter's report, which waits for
+    an own ask still out, names the read: the confirmation gives no answer, naming that read once,
+    by the time the report was due. Where the asked module is the restored one, that answer
+    would be a startup's without the file; where it is the `sitecustomize` a thread's import
+    leaves out, its own answer is the same either way, and the row shows only that no answer of
+    such an interpreter is taken. A read that ends within it gives the run's answer: the asked
+    module is the file startup imports it from."""
     appended, files, restored_name, (name, file) = _SLOW_STARTUP_CASES[case]
     root = tmp_path.resolve()
     reading = root / "reading"
@@ -398,13 +460,7 @@ def test_a_confirming_interpreter_whose_own_read_outlasts_its_bound_gives_no_ans
 
     assert (run, run_failure) == ({name: (("file", str(root / file)), True)}, None)
     assert (prediction, failure) == (
-        (
-            {},
-            f"Pivot's read of the restored file {restored} did not end before the "
-            + "interpreter's report was due",
-        )
-        if slow
-        else (run, None)
+        ({}, restored_records.SLOW_READ.format(restored)) if slow else (run, None)
     )
     assert elapsed < 20, elapsed
 

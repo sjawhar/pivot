@@ -733,28 +733,49 @@ def child_report(
     text: bytes, proc: subprocess.CompletedProcess[bytes]
 ) -> tuple[dict[object, object] | None, str | None]:
     """The report `text` a child Pivot starts wrote (`overlay_child`), the `repr` of a dict, run
-    as `proc`; else None and why it is none: the platform limit the child met, or its own read
-    that did not end before its report was due (`restored_records.RecordsBackend.bound_asks`),
-    each named whether or not it exited cleanly (the code it runs can catch the import that
-    failed, and compute its report without the file), its exit status with the last line of its
-    stderr, or a report that is no dict."""
+    as `proc`; else None and why it is none: what the child names (`named_failure`), its exit
+    status with the last line of its stderr, or a report that is no dict."""
     try:
         parsed = cast("object", ast.literal_eval(text.decode()))
     except (ValueError, SyntaxError, UnicodeDecodeError) as exc:
         parsed = exc
     values = cast("dict[object, object]", parsed) if isinstance(parsed, dict) else None
-    limit = restored_load.named_limit(cast("Mapping[str, object] | None", values), proc.stderr)
-    if limit is not None:
-        return None, limit
-    lines = proc.stderr.decode(errors="replace").strip().splitlines()
-    slow = next((line for line in lines if line.startswith(restored_records.SLOW_READ)), None)
-    if slow is not None:
-        return None, slow
+    failure = named_failure(cast("Mapping[str, object] | None", values), proc.stderr)
+    if failure is not None:
+        return None, failure
     if proc.returncode != 0:
+        lines = proc.stderr.decode(errors="replace").strip().splitlines()
         return None, f"exit {proc.returncode}: {lines[-1] if lines else 'no output'}"
     if values is None:
         return None, f"unreadable report: {parsed}"
     return values, None
+
+
+def named_failure(envelope: Mapping[str, object] | None, stderr: bytes) -> str | None:
+    """Why the report `envelope` of a child Pivot starts (None where none was read) is no answer
+    as the child names it, whether or not it exited cleanly, since the code it runs can catch
+    the import that failed and compute its report without that file: the platform limit it met
+    (`restored_load.PLATFORM_LIMITS`), the first its report names, else the first line of its
+    `stderr` that names one; else its own read whose answer did not reach it in time
+    (`restored_records.SLOW_READ`), as its report names it, or, where no report was read, as a
+    line of its `stderr` does, so a line of the program's own that starts as that one does drops
+    no report. None where it names neither."""
+    limits = None if envelope is None else envelope.get("platform_limits")
+    if isinstance(limits, list | tuple):
+        first = next(iter(limits), None)  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType] - a child's report
+        if isinstance(first, str):
+            return first
+    slow = None
+    lead = restored_records.SLOW_READ.partition("{}")[0]
+    for line in stderr.decode(errors="replace").splitlines():
+        if line.startswith(restored_load.PLATFORM_LIMIT_PREFIX):
+            return line
+        if envelope is None and slow is None and line.startswith(lead):
+            slow = line
+    if envelope is not None:
+        reported = envelope.get("slow_read")
+        return reported if isinstance(reported, str) else None
+    return slow
 
 
 def overlay_records(

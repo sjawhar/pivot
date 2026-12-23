@@ -10,12 +10,15 @@ they reach the cache. A run-cache row lives at ``<prefix>ac/<stage name>/<run ke
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
+import contextvars
 import functools
 import io
 import os
 import re
 import tempfile
+import threading
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 import xxhash
@@ -137,7 +140,7 @@ class RowVersion(NamedTuple):
 
 
 async def _write_all_async(fd: int, data: bytes) -> None:
-    """Write all bytes to fd on a thread, handling partial writes; a cancel waits for the write
+    """Write all bytes to fd off the loop, handling partial writes; a cancel waits for the write
     under way (``to_its_end``), so the caller's ``finally`` closes no descriptor a write still
     uses, whose number a later open could take."""
     written = 0
@@ -248,11 +251,24 @@ def check_digest(expected_hash: str, actual_hash: str, location: str) -> None:
 
 
 async def to_its_end[T](call: Callable[[], T]) -> T:
-    """What ``call`` returns, run on a thread of its own (``asyncio.to_thread``) so a blocking
-    call holds up no other task of the loop, and awaited to its end even where the awaiting task
-    is cancelled meanwhile, whose cancellation then goes on: a thread the task stopped waiting
-    for would go on holding what ``call`` takes (a lock, a staged file) past the task's end."""
-    running = asyncio.ensure_future(asyncio.to_thread(call))
+    """What ``call`` returns, run on a daemon thread of its own, so a blocking call holds up no
+    other task of the loop, nor waits behind other calls (as on the loop's shared pool of fixed
+    size), and awaited to its end even where the awaiting task is cancelled meanwhile, whose
+    cancellation then goes on: a thread the task stopped waiting for would go on holding what
+    ``call`` takes (a lock, a staged file) past the task's end. The end of the process waits for
+    no such thread, as it waits for the loop of S3 requests only up to its close limit
+    (``s3_loop``): a call still blocked then ends with the process, as a killed one does."""
+    done = concurrent.futures.Future[T]()
+    context = contextvars.copy_context()
+
+    def run() -> None:
+        try:
+            done.set_result(context.run(call))
+        except BaseException as error:  # noqa: BLE001 - the awaiting task gets it
+            done.set_exception(error)
+
+    threading.Thread(target=run, name="pivot-blocking-io", daemon=True).start()
+    running = asyncio.wrap_future(done)
     cancelled: asyncio.CancelledError | None = None
     while not running.done():
         try:
@@ -305,9 +321,11 @@ async def atomic_download(
     ``download_verified`` writes the object into the existing temporary file it is given and
     raises unless the bytes match their expected hash; only then does the file reach
     ``local_path``, so a failed or corrupt download leaves nothing behind. The staging, a wait
-    for the cache prefix's lock included, the placing and the cleanup each run on a thread of
-    their own (``to_its_end``), so a download waiting for that lock holds up no other request of
-    the loop, and a cancelled download ends only once its staged file and lock are let go.
+    for the cache prefix's lock included, the placing and the cleanup each run on a daemon
+    thread of their own (``to_its_end``), so a download waiting for that lock holds up no other
+    request of the loop, and a cancelled download ends only once its staged file and lock are
+    let go; at the end of the process nothing waits for them, and a staged file left then is
+    swept as a killed download's is.
 
     Args:
         overwrite: Replace an existing file at local_path. When False, local_path is a cache

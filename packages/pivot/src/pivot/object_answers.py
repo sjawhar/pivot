@@ -69,7 +69,7 @@ class ObjectBytes:
         give(data)
 
     def _wait(self, digest: str, give: restored_records.Give) -> None:
-        """Have `give` wait for the read of `digest`, which starts now where none runs; the
+        """Have `give` wait for the read of `digest`, which starts now where none runs; raise the
         `RuntimeError` of its thread where that cannot start. Only the gives still due wait: each
         serve has one ask due at a time (`restored_records.serve`), so an object's asks again
         while it is read keep one each. Called holding the lock."""

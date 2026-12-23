@@ -4640,6 +4640,30 @@ def test_a_module_a_restore_leaves_on_pythonpath_replaces_no_start_of_a_probe(
 # root first on the search path (`_PUTS_ROOT_FIRST`); and the modules the child imports on its
 # start path, after startup.
 _PUTS_ROOT_FIRST = "import sys\n\nsys.path.insert(0, ROOT)\n"
+# A `sitecustomize` that first does what its case does to standard error, then imports `vr_slow`,
+# catching `OSError`, so that site writes nothing there of the failed read.
+_SLOW_AFTER = "import os\n\n{}\ntry:\n    import vr_slow\nexcept OSError:\n    pass\n"
+# A `sitecustomize` whose daemon thread, which the end of the program does not wait for, imports
+# `vr_late`; startup goes on once that import ended or Pivot started reading its file (`reading`).
+_DAEMON_ASK = """\
+import os
+import threading
+import time
+
+_vr_done = threading.Event()
+
+
+def _vr_late():
+    try:
+        import vr_late
+    finally:
+        _vr_done.set()
+
+
+threading.Thread(target=_vr_late, daemon=True).start()
+while not (_vr_done.is_set() or os.path.exists(READING)):
+    time.sleep(0.02)
+"""
 _SLOW_PROBE_CASES = {
     "sitecustomize": (dict[str, str](), "startup/sitecustomize.py", ("colorsys",)),
     "pth-line-module": (
@@ -4655,6 +4679,30 @@ _SLOW_PROBE_CASES = {
         "startup/vr_late.py",
         ("vr_catch", "colorsys"),
     ),
+    "stderr-on-dev-null": (
+        {
+            "startup/sitecustomize.py": _SLOW_AFTER.format(
+                "os.dup2(os.open(os.devnull, os.O_WRONLY), 2)"
+            )
+        },
+        "startup/vr_slow.py",
+        ("colorsys",),
+    ),
+    "stderr-closed": (
+        {"startup/sitecustomize.py": _SLOW_AFTER.format("os.close(2)")},
+        "startup/vr_slow.py",
+        ("colorsys",),
+    ),
+    "stderr-mid-line": (
+        {"startup/sitecustomize.py": _SLOW_AFTER.format("os.write(2, b'a line not ended')")},
+        "startup/vr_slow.py",
+        ("colorsys",),
+    ),
+    "daemon-thread": (
+        {"startup/sitecustomize.py": _DAEMON_ASK},
+        "startup/vr_late.py",
+        ("colorsys",),
+    ),
 }
 
 
@@ -4669,8 +4717,13 @@ _SLOW_PROBE_CASES = {
             True,
             id="a-module-code-catches-after-startup-outlasting-it",
         ),
+        pytest.param("stderr-on-dev-null", 60.0, True, id="with-stderr-on-dev-null-outlasting-it"),
+        pytest.param("stderr-closed", 60.0, True, id="with-stderr-closed-outlasting-it"),
+        pytest.param("stderr-mid-line", 60.0, True, id="with-stderr-mid-line-outlasting-it"),
+        pytest.param("daemon-thread", 60.0, True, id="a-daemon-threads-ask-outlasting-it"),
         pytest.param("sitecustomize", 0.5, False, id="a-restored-sitecustomize-within-it"),
         pytest.param("pth-line-module", 0.5, False, id="a-pth-lines-module-within-it"),
+        pytest.param("stderr-closed", 0.5, False, id="with-stderr-closed-within-it"),
     ],
 )
 def test_a_probe_whose_own_read_outlasts_its_bound_gives_no_answer(
@@ -4679,26 +4732,35 @@ def test_a_probe_whose_own_read_outlasts_its_bound_gives_no_answer(
     """A prediction's earlier writes restore, from an object only the run's download publishes,
     a file that puts the project's root first on the search path, so the child the run starts
     then imports the root's colorsys.py, which the run refuses: the child's `sitecustomize`, the
-    module a `.pth` line imports, or a module that a module the child imports after startup
-    imports, catching `OSError`. Pivot gives the probe child 20 s, its report due 10 s before.
-    Where Pivot's read of the object outlasts that time, site or the module catches the failed
-    read and the child computes its report without the file, but it names the read on stderr:
-    the check refuses every suspect, naming that read once, by the time the child's report was
-    due, where it would allow colorsys.py. A read that ends within it refuses as the run does."""
+    module a `.pth` line imports, a module that a module the child imports after startup
+    imports, catching `OSError`, a module the `sitecustomize` imports, catching `OSError`, once
+    it moved standard error to `/dev/null`, closed it or wrote part of a line there, or a module
+    a daemon thread of startup imports, which the end of the program does not wait for. Pivot
+    gives the probe child 20 s, its report due 10 s before. Where Pivot's read of the object
+    outlasts that time, the code that imported it goes on without the file and the child
+    computes its answer so, but its report names the read: the check refuses every suspect,
+    naming that read once, by the time the child's report was due, where it would allow
+    colorsys.py. A read that ends within it refuses as the run does."""
     item = f"colorsys.py would replace module 'colorsys' ({_hidden_description('colorsys')})"
     files, restored_name, start = _SLOW_PROBE_CASES[case]
     root = _hidden_project(tmp_path, monkeypatch, {"colorsys.py": ""}, cwd="sub")
+    reading = tmp_path / "reading"
     (tmp_path / "startup").mkdir()
     for relative, text in files.items():
         path = tmp_path / relative
         path.parent.mkdir(exist_ok=True)
-        path.write_text(text.replace("SITES", repr(str(tmp_path / "sites"))))
+        path.write_text(
+            text.replace("SITES", repr(str(tmp_path / "sites"))).replace(
+                "READING", repr(str(reading))
+            )
+        )
     restored = tmp_path / restored_name
     data = _PUTS_ROOT_FIRST.replace("ROOT", repr(str(root))).encode()
     key = "0123456789abcdef"
     released = threading.Event()
 
     def read_slowly(_key: str) -> bytes:
+        reading.touch()
         released.wait(wait_s)
         return data
 
@@ -4725,6 +4787,7 @@ def test_a_probe_whose_own_read_outlasts_its_bound_gives_no_answer(
     finally:
         released.set()
     elapsed = time.monotonic() - started
+    reading.unlink(missing_ok=True)
     restored.write_bytes(data)
     with pytest.raises(exceptions.HiddenDependencyError) as ran:
         admission.refuse_hidden_dependencies(root, (), children, None)
@@ -4733,10 +4796,7 @@ def test_a_probe_whose_own_read_outlasts_its_bound_gives_no_answer(
     _assert_hidden_details(
         str(predicted.value),
         [item],
-        f"starting: Pivot's read of the restored file {restored} did not end before the "
-        + "interpreter's report was due"
-        if slow
-        else None,
+        f"starting: {restored_records.SLOW_READ.format(restored)}" if slow else None,
     )
     assert elapsed < 20, elapsed
 

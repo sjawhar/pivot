@@ -1468,15 +1468,20 @@ type Bound = dict[str, frozenset[str]]
 """Names, each with every value it may hold where a run of statements ends (``flow_bound``)."""
 
 
-def flow_bound(block: Iterable[ast.stmt], state: Bound, bind: Binder) -> Bound:
+def flow_bound(
+    block: Iterable[ast.stmt], state: Bound, bind: Binder, points: dict[int, Bound] | None = None
+) -> Bound:
     """The bindings after ``block`` runs from ``state``, each name with every value it may hold
     as the block ends: ``bind`` gives the state after a statement that holds no block (an
     import, an assignment, a definition) or a ``:=``. A later binding of a name in the same run
     of statements replaces an earlier one; the branches of an ``if``, a ``try``, a ``match`` or
     a loop each add theirs (a name one branch binds to one value and the other to another may
-    hold either)."""
+    hold either). ``points`` gets the state each statement of the block, and of each block in
+    it, runs from, by the statement's identity: what a use in that statement sees."""
     for statement in block:
-        state = _flow_after(statement, state, bind)
+        if points is not None:
+            points[id(statement)] = state
+        state = _flow_after(statement, state, bind, points)
     return state
 
 
@@ -1497,37 +1502,43 @@ def merged(*states: Mapping[str, frozenset[str]]) -> Bound:
     return found
 
 
-def _flow_after(statement: ast.stmt, state: Bound, bind: Binder) -> Bound:
+def _flow_after(
+    statement: ast.stmt, state: Bound, bind: Binder, points: dict[int, Bound] | None
+) -> Bound:
     """The bindings (``flow_bound``) after ``statement`` runs from ``state``."""
     match statement:
         case ast.If(test=test, body=body, orelse=orelse):
             state = _walrus_bound(test, state, bind)
-            return merged(flow_bound(body, state, bind), flow_bound(orelse, state, bind))
+            return merged(
+                flow_bound(body, state, bind, points), flow_bound(orelse, state, bind, points)
+            )
         case (
             ast.For(iter=head, body=body, orelse=orelse)
             | ast.AsyncFor(iter=head, body=body, orelse=orelse)
             | ast.While(test=head, body=body, orelse=orelse)
         ):
             state = _walrus_bound(head, state, bind)
+            # Reads before a loop's rebinding may see a value from an earlier pass.
             looped = merged(state, flow_bound(body, state, bind))
-            return merged(looped, flow_bound(orelse, looped, bind))
+            looped = merged(looped, flow_bound(body, looped, bind, points))
+            return merged(looped, flow_bound(orelse, looped, bind, points))
         case (
             ast.Try(body=body, handlers=handlers, orelse=orelse, finalbody=final)
             | ast.TryStar(body=body, handlers=handlers, orelse=orelse, finalbody=final)
         ):
-            tried = flow_bound(body, state, bind)
+            tried = flow_bound(body, state, bind, points)
             reached = merged(state, tried)
-            ends = [flow_bound(orelse, tried, bind)] + [
-                flow_bound(handler.body, reached, bind) for handler in handlers
+            ends = [flow_bound(orelse, tried, bind, points)] + [
+                flow_bound(handler.body, reached, bind, points) for handler in handlers
             ]
-            return flow_bound(final, merged(*ends), bind)
+            return flow_bound(final, merged(*ends), bind, points)
         case ast.With(items=items, body=body) | ast.AsyncWith(items=items, body=body):
             for item in items:
                 state = _walrus_bound(item.context_expr, state, bind)
-            return flow_bound(body, state, bind)
+            return flow_bound(body, state, bind, points)
         case ast.Match(subject=subject, cases=cases):
             state = _walrus_bound(subject, state, bind)
-            return merged(state, *(flow_bound(case.body, state, bind) for case in cases))
+            return merged(state, *(flow_bound(case.body, state, bind, points) for case in cases))
         case ast.FunctionDef() | ast.AsyncFunctionDef() | ast.ClassDef():
             return bind(statement, state)
         case _:
@@ -1589,14 +1600,18 @@ def _alias_binding(node: ast.AST, state: Bound) -> Bound:
 
 def aliases(sources: Mapping[str, ast.Module]) -> dict[Key, frozenset[Key]]:
     """Each name a module of ``sources`` binds at its top to another name of it, with every name
-    it may be bound to as the module's top ends (``flow_bound``: ``remove = top`` in an ``if``
-    and ``remove = middle`` in its ``else`` give both), each by module: the one rule each scan,
-    the helpers of each and the openers of the write scan follow a module's aliases by."""
-    return {
-        (module, name): frozenset((module, target) for target in targets)
-        for module, tree in sources.items()
-        for name, targets in flow_bound(tree.body, {}, _alias_binding).items()
-    }
+    it may be bound to at any point of the module's top (``flow_bound``: ``remove = top`` in an
+    ``if`` and ``remove = middle`` in its ``else`` give both, and so does ``remove = top`` before
+    ``remove = None``), since a call through it, in a function or at the top, can come at any
+    of them; each by module: the one rule each scan, the helpers of each and the openers of the
+    write scan follow a module's aliases by."""
+    found = dict[Key, frozenset[Key]]()
+    for module, tree in sources.items():
+        points = dict[int, Bound]()
+        end = flow_bound(tree.body, {}, _alias_binding, points)
+        for name, targets in merged(end, *points.values()).items():
+            found[module, name] = frozenset((module, target) for target in targets)
+    return found
 
 
 def reaching(

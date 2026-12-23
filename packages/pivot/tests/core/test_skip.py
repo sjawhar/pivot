@@ -1659,18 +1659,25 @@ def test_decide_remote_miss_preserves_the_matching_locks_read_recovery() -> None
     assert decision.explanation["recovery"] is Recovery.PULL_READS
 
 
+@pytest.mark.parametrize(
+    ("document", "expected"),
+    [
+        pytest.param(_NO_BITS_LOCK, ("run", skip.NO_EXECUTABLE_BITS_REASON), id="without-bits"),
+        pytest.param(_BITS_LOCK, ("skip", "unchanged"), id="with-bits"),
+    ],
+)
 @pytest.mark.parametrize("with_dep", [False, True], ids=["no-deps", "with-dep"])
 def test_decide_declines_a_lock_without_executable_bits(
-    tmp_path: pathlib.Path, with_dep: bool
+    tmp_path: pathlib.Path, with_dep: bool, document: dict[str, object], expected: tuple[str, str]
 ) -> None:
-    locked = _helper_read_lock(tmp_path, _NO_BITS_LOCK)
+    locked = _helper_read_lock(tmp_path, document)
     assert locked is not None
     locked["params"] = dict(_PARAMS)
     hashes = _HASHES if with_dep else explain_mod.DependencyHashes({}, [], [])
     locked["dep_hashes"] = hashes.hashes
     stage = _helper_stage(deps={"a": _DEP_REF} if with_dep else {})
     decision = skip.decide(stage, locked, _Observer(hashes), force=False)
-    assert (decision.outcome, decision.reason) == ("run", skip.NO_EXECUTABLE_BITS_REASON)
+    assert (decision.outcome, decision.reason) == expected
 
 
 @pytest.mark.parametrize(
