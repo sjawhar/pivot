@@ -68,11 +68,11 @@ Follow `docs/contributing/style.md` (imports, Python 3.13 types, TypedDict, simp
 
 ## Pull requests and CI
 
-- Before a pull request merges, an agent that did not write it reviews its final head against
+- Before a pull request merges, an agent that did not write it reviews it against
   `docs/design/decisions.md` and this file, and posts the verdict on the pull request as a review
   (`gh pr review <n> --comment --body-file <file>`) whose first line is `Design review: approve` or
   `Design review: changes requested`, so a count over merged pull requests can find it. The pull request
-  merges only when the latest verdict on its final head is `Design review: approve`. Fix each finding; an
+  merges only when the latest verdict is `Design review: approve`. Fix each finding; an
   answer in place of a fix stands only when the reviewer then approves.
 - A draft pull request runs no suite, and a skipped job reads as passed: `draft-marker.yml` sets
   `ci/untested-draft` to failure on a draft's head. Mark it ready (`gh pr ready <n>`) to run Tests. If a ready
