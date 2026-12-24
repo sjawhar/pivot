@@ -206,10 +206,11 @@ def test_archive_byte_checks_reuse_a_digest_without_retaining_the_archive_bytes(
 def test_later_lookups_through_a_view_read_only_the_members_of_a_search_path_archive(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The first lookup through a prediction's view reads a search path archive whole, for the
-    digest its bytes fact answers; each later lookup through that view keeps that digest and the
-    archive's table, and reads only the members it selects: a 16 MiB archive peaks below 1 MiB
-    in each."""
+    """The first lookup through a prediction's view that records its facts reads a search path
+    archive the run's writes leave untouched whole, for the digest its bytes fact answers; each
+    later lookup through that view keeps that digest, and zipimport's own finder reads only the
+    archive's directory and the members it selects: a 16 MiB archive peaks below 1 MiB in
+    each."""
     root = tmp_path.resolve()
     archive = root / "lib.zip"
     with zipfile.ZipFile(archive, "w") as written:
@@ -218,20 +219,26 @@ def test_later_lookups_through_a_view_read_only_the_members_of_a_search_path_arc
     monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
     sys.path_importer_cache.pop(str(archive), None)
     stores = lock.ForeseenStores(cache.Published(root / "cache"), workspace.Foreseen.empty())
-    first = view_finder.find_spec("vr_za", [str(archive)], stores)
+    facts = dict[tuple[str, str], object]()
+
+    def observe(op: str, key: str, answer: object) -> None:
+        facts.setdefault((op, key), answer)
+
+    first = view_finder.find_spec("vr_za", [str(archive)], stores, observe=observe)
     assert first is not None and first.origin == str(archive / "vr_za.py")
     del first
 
     tracemalloc.start()
     try:
         for _ in range(3):
-            found = view_finder.find_spec("vr_za", [str(archive)], stores)
+            found = view_finder.find_spec("vr_za", [str(archive)], stores, observe=observe)
             assert found is not None and found.origin == str(archive / "vr_za.py")
             del found
         _retained, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
 
+    assert facts[("bytes", str(archive))] == xxhash.xxh64(archive.read_bytes()).hexdigest()
     assert peak < 2**20, peak
 
 
@@ -245,7 +252,9 @@ def test_a_held_zipimporters_lookup_keeps_no_directory_a_later_lookup_lacks(
     """A lookup through a prediction's view of `vr_zk` in `lib.zip`, which the run's writes leave
     untouched, asks the zipimporter this process holds for it, which reads the archive's directory
     itself: the lookup records the digest of the archive's bytes and reads no directory. A later
-    lookup through that view, with no finder held, reads the directory and finds the module."""
+    lookup through that view, with no finder held, asks the finder zipimport's own path hook
+    makes, which reads the directory itself too, and finds the module: neither lookup reads the
+    directory through Pivot's table (`restored_archive.table`)."""
     root = tmp_path.resolve()
     archive = root / "lib.zip"
     with zipfile.ZipFile(archive, "w") as written:
@@ -260,15 +269,14 @@ def test_a_held_zipimporters_lookup_keeps_no_directory_a_later_lookup_lacks(
         facts.setdefault((op, key), answer)
 
     held = view_finder.find_spec("vr_zk", [str(archive)], stores, observe=observe)
-    read_by_held = tables.call_count
     del sys.path_importer_cache[str(archive)]
     hooked = view_finder.find_spec("vr_zk", [str(archive)], stores)
 
     assert held is not None and isinstance(held.loader, _HeldArchiveFinder)
     assert facts[("bytes", str(archive))] == xxhash.xxh64(archive.read_bytes()).hexdigest()
-    assert read_by_held == 0
     assert hooked is not None and hooked.origin == str(archive / "vr_zk.py")
-    assert tables.call_count == 1
+    assert type(hooked.loader) is zipimport.zipimporter
+    assert tables.call_count == 0
 
 
 def _helper_directory(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib.Path:

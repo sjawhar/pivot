@@ -1336,30 +1336,36 @@ Limits of the comparison:
   before the run. A missing file meets its open's error; a same-archive disk pairing whose table
   lacks the member meets that table lookup's `KeyError`.
 
-  In Pivot's own process, a lookup of a restored archive runs with a directory cache of its own
-  (`archive_scope`), which zipimport's code over Pivot's namespaces reads, holding a copy of the
-  archive's restored table made for that lookup. The finder handed to the program
+  In Pivot's own process, a lookup of an archive the run's writes touch runs with a directory cache
+  of its own (`restored_archive.LOOKUP`, which `archive_scope` sets), which zipimport's code over
+  Pivot's namespaces reads, holding a copy of the archive's restored table made for that lookup; an
+  archive the writes leave untouched, held or reached through the path hooks, is asked of
+  zipimport's own finder, and nothing is copied for it. The finder handed to the program is a loader
+  made for that lookup, so a rebinding of its `archive` or `prefix` reaches no later lookup; it
   (`importer._get_files()`, `invalidate_caches()`) reads and edits that copy, as the run's finder
   edits the cache its zipimport reads, whatever name of the import system reaches the program's
-  code. No edit reaches another lookup, another stage's prediction or another thread, and
-  zipimport, its cache object and `pkgutil` keep their objects. Each read of the table gives the
-  entries a reader reads then: the disk's while the program's replacement of zipimport code on
-  the data path stands, so its reader never pairs the restored table with the disk's bytes.
-  Program code inside the lookup that reads or edits `zipimport._zip_directory_cache`, or asks
-  `pkgutil`, acts on Pivot's process as it stands (the case of a finder that is not Python's own):
-  it sees the disk's tables or the error their absence gives, the prediction does not follow it, and
-  its edits stay. Afterwards Pivot removes only the keys added while the lookup ran. In a child,
-  `pkgutil.get_importer` gives the importer the run's writes leave, a directory only they make
-  included, and caches it as `pkgutil` does. A `None` the program caches in
-  `sys.path_importer_cache` for an entry is no finder there, as in the run: the child's imports,
-  `pkgutil.get_importer` and `pkgutil.extend_path` skip the entry. A `None` the child's own import
-  system cached, held when the overlay was first installed or cached by its lookups, counts as no
-  entry held, since that system caches one for a directory only the writes make; a `None` the
-  program caches over such a `None` of the same entry is taken for the child's own, the limit of
-  this rule. `pkgutil`'s listing of a plain directory reads the disk
-  as it stood before the run: it lists a `FileFinder`'s directory with `os.listdir`, the accepted
-  file-read case. A table a program builds from its own read of the archive file is the accepted
-  direct-file-read case.
+  code. No edit reaches another lookup, another stage's prediction or another thread, and zipimport,
+  its cache object and `pkgutil` keep their objects. Each read of a table of restored bytes, one
+  zipimport's code reads again after `invalidate_caches()` or after the finder is rebound to another
+  restored archive included, gives the entries a reader reads then: the disk's while the program's
+  replacement of zipimport code on the data path stands, so its reader never pairs the restored
+  table with the disk's bytes. Program code inside the lookup that reads or edits
+  `zipimport._zip_directory_cache`, or asks `pkgutil`, acts on Pivot's process as it stands (the
+  case of a finder that is not Python's own): it sees the disk's tables or the error their absence
+  gives, the prediction does not follow it, and its edits stay. Afterwards Pivot removes only the
+  keys added while the lookup ran. In a child, `pkgutil.get_importer` gives the importer the run's
+  writes leave, a directory only they make included, and caches it as `pkgutil` does. A `None` the
+  program caches in `sys.path_importer_cache` for an entry is no finder there, as in the run: the
+  child's imports, `pkgutil.get_importer` and `pkgutil.extend_path` skip the entry. A `None` the
+  child's own import system cached, held when the overlay was first installed or cached by its
+  lookups since the program last called `importlib.invalidate_caches()`, is not the program's: the
+  child's imports and `pkgutil` then ask the finder the run's path hooks make, since that system
+  caches one for a directory only the writes make. A `None` the program caches over such a `None` of
+  the same entry is taken for the child's own, the limit of this rule. Each `None` is read under the
+  key its reader uses: `PathFinder` keys the entry `''` by the working directory, `pkgutil` keys it
+  as spelled. `pkgutil`'s listing of a plain directory reads the disk as it stood before the run: it
+  lists a `FileFinder`'s directory with `os.listdir`, the accepted file-read case. A table a program
+  builds from its own read of the archive file is the accepted direct-file-read case.
 
   At the `_warnings` lookup, the namespace receives zipimport's current warning registry and returns
   the exact `_warnings` value zipimport holds. There is no stand-in warning frame or altered

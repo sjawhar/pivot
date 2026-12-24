@@ -1,12 +1,15 @@
 """The process's terminal in a test: a pseudo-terminal pair that each open of `/dev/tty` reaches
 (`Terminal`, fixture `terminal`), with a user at its other side, or no terminal at all
-(`without_terminal`). Echo is read from the terminal itself, never from the program that prompts.
+(`without_terminal`), and a bound on each wait for a prompt's answer (`answers_bounded`). Echo is
+read from the terminal itself, never from the program that prompts.
 
-A test module that takes the fixture names it at module level: `terminal = pseudo_terminal.terminal`.
+The tests in `tests/remote/` get the fixture from that directory's `conftest.py`; a module
+elsewhere names it at module level: `terminal = pseudo_terminal.terminal`.
 """
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import errno
 import io
@@ -31,8 +34,26 @@ BOUND_S = 5.0
 # How long a row may read at the terminal of the fixture before each read still there gets the
 # end of input, far past the seconds any row takes
 ROW_BOUND_S = 30.0
+# How long a row lets a thread wait for an answer (`answers_bounded`), past every wait of the
+# user at the terminal
+ANSWER_BOUND_S = 2 * BOUND_S
 # How many reads at once the end of input ends (`Terminal.end_input`), past the most any row has
 _READS_ENDED = 4
+
+
+def answers_bounded(monkeypatch: pytest.MonkeyPatch) -> float:
+    """Bound each wait for a future's result that names no timeout, a request's wait for the
+    answer of its prompt among them (`prompts.Asker.ask`), to `ANSWER_BOUND_S`, and return when
+    the bound starts: a row whose route leaves an answer unsettled fails within seconds, its
+    wait ended with `TimeoutError`, instead of waiting for that answer for ever and keeping the
+    process from exiting."""
+    result = concurrent.futures.Future.result
+
+    def bounded(self: concurrent.futures.Future[object], timeout: float | None = None) -> object:
+        return result(self, ANSWER_BOUND_S if timeout is None else timeout)
+
+    monkeypatch.setattr(concurrent.futures.Future, "result", bounded)
+    return time.monotonic()
 
 
 class Terminal:

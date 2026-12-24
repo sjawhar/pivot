@@ -11,12 +11,7 @@ if TYPE_CHECKING:
     import types
     import zipfile
     from collections.abc import Callable, Iterator
-    from typing import Any, Protocol
-
-    class Scope(Protocol):
-        """A parent's lookup on one thread (`archive_scope`): its own directory cache."""
-
-        cache: dict[str, Any]
+    from typing import Any
 
     # The bytes of a file by offset and size, fewer at its end, as its reads give them.
     type Read = Callable[[int, int], bytes]
@@ -81,7 +76,8 @@ _GET_DATA_CODE = getattr(_OWN["_get_data"], "__code__", None)
 # reader and directory reader as it serves them, by zipimport's name, each standing for
 # zipimport's own
 _SERVED: "list[dict[str, Callable[..., Any]]]" = []
-# This thread's parent lookup, as `scope`, which `archive_scope` sets while the lookup runs
+# The directory cache of this thread's parent lookup, as `cache`, which `archive_scope` sets while
+# the lookup runs
 LOOKUP = _thread._local()
 # zipimport's names on the data path: each whose own code, called through a reference the program
 # captured, opens the archive's file, itself or through zipimport's own `_get_data`,
@@ -254,25 +250,25 @@ def _restored_directory(archive: str, found: "tuple[Read, int]") -> "_Table":
     return _Table(archive, _Namespace(archive, *found).own(_OWN["_read_directory"])(archive))
 
 
-def _view() -> "Scope | None":
-    """This thread's parent lookup (`archive_scope`), else None."""
-    return getattr(LOOKUP, "scope", None)
+def _lookup_cache() -> "dict[str, Any] | None":
+    """The directory cache of this thread's parent lookup (`archive_scope`), else None."""
+    return getattr(LOOKUP, "cache", None)
 
 
 def _cache() -> "Any":
     """The directory cache zipimport's code reads on this thread: the parent lookup's own, else
     zipimport's."""
-    scope = _view()
-    return vars(_zipimport)["_zip_directory_cache"] if scope is None else scope.cache
+    held = _lookup_cache()
+    return vars(_zipimport)["_zip_directory_cache"] if held is None else held
 
 
 def _modeled() -> "Any":
     """The directory cache whose tables the model gives on this thread: the parent lookup's own,
     or zipimport's in a child that serves its readers; None in Pivot's own process outside a
     lookup, whose cache holds the disk's directories."""
-    scope = _view()
-    if scope is not None:
-        return scope.cache
+    held = _lookup_cache()
+    if held is not None:
+        return held
     return vars(_zipimport)["_zip_directory_cache"] if _SERVED else None
 
 
@@ -291,8 +287,12 @@ def _reads_restored(archive: str, toc_entry: object) -> bool:
     modeled = _modeled()
     if modeled is None:
         return False
-    held: dict[str, object] | None = modeled.get(archive)
-    return isinstance(held, dict) and any(entry is toc_entry for entry in held.values())
+    held: object = modeled.get(archive)
+    return isinstance(held, dict) and any(
+        entry is toc_entry
+        # The program may put any object there
+        for entry in held.values()  # pyright: ignore[reportUnknownVariableType]
+    )
 
 
 def spec(
@@ -350,17 +350,21 @@ def spec_from_table(
     `Loader`, which reads only the members a module's code is selected from. `restored` resolves
     another path where program code rebinds the loader's archive, None for standalone bytes.
 
-    While a parent's lookup runs on this thread (`archive_scope`), zipimport's code over the
-    loader reads the lookup's own directory cache (`_cache`), which holds a copy of the restored
-    table of `archive` made for this lookup: program code inside the lookup, whatever name of
-    the import system reaches it, may edit that table through the loader as the run's program
-    edits the cache its zipimport reads, and no edit reaches the loader's own table or another
-    lookup."""
+    While a parent's lookup runs on this thread (`archive_scope`), the finder the program is
+    handed is a loader made for this lookup as Pivot made the kept one, so nothing the program
+    does to it, a rebinding of its `archive` or `prefix` included, reaches a later lookup, as no
+    stage's run asks a finder another stage's program changed. zipimport's code over that loader
+    reads the lookup's own directory cache (`_cache`), which holds a copy of the restored table
+    of `archive` made for this lookup: program code inside the lookup, whatever name of the
+    import system reaches it, may edit that table through the loader as the run's program edits
+    the cache its zipimport reads, and no edit reaches the table the kept loader made, which the
+    lookup's loader reads outside any lookup, or another lookup."""
     loader = _loader(read, size, members, archive, inside, restored=restored)
-    scope = _view()
-    if scope is not None:
-        made = loader._made_table()  # pyright: ignore[reportPrivateUsage] - the loader's own table
-        scope.cache[archive] = made.copied()
+    cache = _lookup_cache()
+    if cache is not None:
+        made = loader._made_table()  # pyright: ignore[reportPrivateUsage] - the kept loader's table
+        loader = Loader(read, size, members, archive, inside, restored=restored, table=made)
+        cache[archive] = made.copied()
     return loader.find_spec(name)
 
 
@@ -594,7 +598,9 @@ class Loader(_ZIPIMPORTER):
     runs as it is, reading what it reads (the accepted file-read case). `prefix` follows
     zipimport's convention. `archive` names the archive as the finder whose lookup this loader
     stands for names it: as the search path entry spells it for the finder zipimport's path hook
-    makes, and as held for a held finder's; a program may rebind it, as it may a zipimporter's."""
+    makes, and as held for a held finder's; a program may rebind it, as it may a zipimporter's.
+    `table`, where given, is its table of the restored bytes, which another loader of that
+    archive made (`spec_from_table`)."""
 
     archive: str
     prefix: str
@@ -616,6 +622,7 @@ class Loader(_ZIPIMPORTER):
         inside: str,
         *,
         restored: "Restored | None",
+        table: "_Table | None" = None,
     ) -> None:
         self.archive = archive
         self.prefix = inside + "/" if inside else ""
@@ -624,7 +631,7 @@ class Loader(_ZIPIMPORTER):
         self._read = read
         self._size = size
         self._members = members
-        self._toc = None
+        self._toc = table
         self._space = None
         self._resources = None
 
@@ -656,10 +663,14 @@ class Loader(_ZIPIMPORTER):
         """zipimport's file table of the archive `archive` names (`zipimporter._get_files`), read
         as the run's zipimport reads it: a program's replacement runs as it is, and zipimport's
         own reads the cache the model gives (`_modeled`), so the program's edits of that cache
-        are followed. In Pivot's own process outside a lookup nothing of Pivot's stands in
-        zipimport's cache, so the loader reads restored bytes of its own. A table of restored
-        bytes gives the entries a reader reads at this call (`_Table.face`), so no reader is
-        handed the restored table while it reads the disk's bytes."""
+        are followed, reading a directory that cache lacks as `_Namespace.read_directory` does.
+        In Pivot's own process outside a lookup nothing of Pivot's stands in zipimport's cache:
+        the loader reads its own table of the archive it was made for; of an archive the program
+        rebound it to, the table of the bytes the run's writes leave there, none where an open of
+        that path fails once they ran, and zipimport's own, read from the disk, where they leave
+        it untouched. A table of restored bytes, however it was read, gives the entries a reader
+        reads at this call (`_Table.face`), so no reader is handed the restored table while it
+        reads the disk's bytes."""
         if not _holds_own("zipimporter._get_files"):
             return self._through("_get_files")
         if _modeled() is not None:
@@ -757,7 +768,8 @@ class _Namespace(dict[str, object]):
     zipimport's code calls it, a program's own reader of the archive included, except that
     zipimport's own functions are copies over this namespace, so the functions they call are
     looked up here too, zipimport's own `_io` opens that archive's restored bytes
-    (`_RestoredIo`), zipimport's own member reader reads those bytes only where
+    (`_RestoredIo`), zipimport's own directory reader gives a directory of restored bytes as a
+    `_Table` (`read_directory`), zipimport's own member reader reads those bytes only where
     `_reads_restored` says so (`read_member`), and the directory cache is the one zipimport's code
     reads on the calling thread (`_cache`), asked at each read so no namespace keeps a parent
     lookup's cache past it. As zipimport's code looks `_warnings` up to warn, zipimport's
@@ -791,6 +803,8 @@ class _Namespace(dict[str, object]):
             return value
         if name == "_get_data" and _holds_own("_get_data"):
             return self.read_member
+        if name == "_read_directory" and _holds_own("_read_directory"):
+            return self.read_directory
         if getattr(value, "__globals__", None) is names and _holds_own(name):
             return self.own(value)
         return value
@@ -801,6 +815,25 @@ class _Namespace(dict[str, object]):
         if _reads_restored(archive, toc_entry):
             return self.own(_OWN["_get_data"])(archive, toc_entry)
         return _OWN["_get_data"](archive, toc_entry)
+
+    def read_directory(self, archive: str) -> "dict[str, tuple[object, ...]]":
+        """zipimport's own directory reader as the code run over this namespace calls it: of
+        restored bytes this namespace's `_io` opens at `archive`, their directory as a `_Table`,
+        as the served reader makes it in a child (`_served_directory`), so that a table
+        zipimport's code reads again, once the program dropped it (`invalidate_caches`) or
+        rebound the loader's `archive`, gives at each read the entries a reader then reads
+        (`_Table.face`); of any other path, the directory as zipimport's own reads it."""
+        try:
+            found = self._io.found(archive)
+        except OSError:
+            # zipimport's own meets the same error at its open, and raises its own for it.
+            found = None
+        if found is None:
+            return self.own(_OWN["_read_directory"])(archive)
+        made = _restored_directory(archive, found)
+        if data_path_replaced():
+            made.disk(raising=True)
+        return made
 
     def own(self, function: "Any") -> "types.FunctionType":
         """`function`, of zipimport's own code, with the functions it calls looked up in this
@@ -855,20 +888,20 @@ class _RestoredIo:
         self._size: int = size
         self._restored: Restored | None = restored
 
+    def found(self, path: str) -> "tuple[Read, int] | None":
+        """The reads and size of the restored bytes `open_code` of `path` opens; None where it
+        opens the disk. Raises the error `restored` raises for `path`."""
+        if path == self._archive:
+            return self._read, self._size
+        return None if self._restored is None else self._restored(path)
+
     def serves(self, path: str) -> bool:
         """Whether `open_code` of `path` opens restored bytes this `_io` serves."""
-        return path == self._archive or (
-            self._restored is not None and self._restored(path) is not None
-        )
+        return self.found(path) is not None
 
     def open_code(self, path: str) -> "Any":
-        if path == self._archive:
-            return _RestoredFile(self._read, self._size)
-        if self._restored is not None:
-            found = self._restored(path)
-            if found is not None:
-                return _RestoredFile(*found)
-        return _IO.open_code(path)
+        found = self.found(path)
+        return _IO.open_code(path) if found is None else _RestoredFile(*found)
 
     def __getattr__(self, name: str) -> object:
         return getattr(_IO, name)

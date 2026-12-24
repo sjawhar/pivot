@@ -3369,11 +3369,11 @@ class Engine:
                 # Its settle's read of the remote happened, and a remote found unreachable is not
                 # read again in this run, whether or not a stage settled ahead starts
                 self._report_remote_read(settled)
-                await self._send_remote_logs(stage_name, settled)
                 if ahead is not None and not await self._take_turn(
                     stage_name, ahead, settled, scope
                 ):
                     return
+                await self._send_remote_logs(stage_name, settled.remote_logs)
                 if settled.file_hash_entries:
                     self._unsaved_file_hashes[stage_name] = (
                         request.state_dir,
@@ -3401,10 +3401,12 @@ class Engine:
                     scope.on_error == OnError.FAIL
                 ):
                     await self._apply_fail_fast(scope.results, scope.run_id)
-            except exceptions.RunStopped:
+            except exceptions.RunStopped as stopped:
                 if ahead is not None and ahead.pending:
                     return
                 if stage_name not in scope.results:
+                    if ahead is None or ahead.started:
+                        await self._send_remote_logs(stage_name, stopped.remote_logs)
                     await self._end_cancelled(stage_name, scope)
             except Exception as exc:
                 await anyio.lowlevel.checkpoint_if_cancelled()
@@ -3909,11 +3911,12 @@ class Engine:
         else:
             _logger.warning("%s", settled.remote_miss)
 
-    async def _send_remote_logs(self, stage_name: str, settled: settle.Settled) -> None:
-        """Send the libraries' warnings the settle's row read logged
-        (``settle.Settled.remote_logs``) as lines of the stage's stderr output, where a stage
-        whose worker reads its row sends them (``executor.worker._queue_logging``)."""
-        for line in settled.remote_logs:
+    async def _send_remote_logs(self, stage_name: str, lines: tuple[str, ...]) -> None:
+        """Send the lines of the libraries' warnings a started stage's settle read logged
+        (``settle.Settled.remote_logs``, or ``exceptions.RunStopped.remote_logs`` for a stopped
+        settle) as lines of the stage's stderr output, the form a stage's worker gives the records
+        its code logs (``executor.worker._queue_logging``)."""
+        for line in lines:
             await self.emit(LogLine(type="log_line", stage=stage_name, line=line, is_stderr=True))
 
     def _name_unreachable_remote(self, line: str) -> None:

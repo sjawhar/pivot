@@ -55,8 +55,10 @@ def test_it():
   absent before the test. This includes joblib first loaded during the test. The fixture does not
   import joblib itself.
 - `restore_zipimport` gives zipimport's namespace back its values after each test: the same
-  directory cache dict, holding the entries it held before the test with the members they held,
-  and no reader of a child's overlay left installed, so an archive a test reads or a child's
+  directory cache dict, holding the entries it held before the test, each plain-`dict` table with
+  the members it held (a table of another type, such as a child's restored table, is put back as
+  the same object, as the test left it), no reader of a child's overlay left installed, and no
+  parent archive lookup left running on the thread, so an archive a test reads or a child's
   overlay caches leaves no directory for a later test.
 
 **Never** manually reset these in individual tests or create duplicate fixtures. For a project of your own, use `set_project_root`, `pipeline_dir`, `mock_discovery`, or `isolated_pivot_dir(runner, tmp_path)` in place of `runner.isolated_filesystem()`.

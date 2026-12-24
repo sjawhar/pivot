@@ -635,8 +635,10 @@ prediction keeps the run's answer. This includes code that decodes what it is
 handed (`_unpack_uint32`, `_compile_source` and the like), finds a module
 (`find_spec`, `is_package`) or reaches the archive through `self.get_code()`
 (`exec_module`). Where the program replaced code on the data path, even with a
-replacement that hands each read on to zipimport's own, the prediction reads
-the archive as the disk stood before the run, table and bytes alike. These are
+replacement that hands each read on to zipimport's own, the prediction reads the
+archive as the disk stood before the run, table and bytes alike, at every read
+of the table, also one zipimport's code reads again after the program
+invalidates the finder or rebinds it to another restored archive. These are
 names whose own code, called through a captured reference, opens the archive's
 file, itself or through zipimport's own readers, or whose replacement can hand
 Pivot a table or bytes not from the restored archive.
@@ -653,43 +655,51 @@ cache holds that table, and a program's clear, deletion, replacement or in-place
 edit of it is followed. A member-reader call keeps its entry's offsets; a loader
 rebound to another archive instead gets that archive's own table and resources.
 In Pivot's own process, a lookup of a restored archive reads a directory cache
-of its own; the finder handed to the program reads and edits that table, so the
-edit is followed as the run follows it, and nothing another thread sees changes.
-Program code inside the lookup that reads or edits zipimport's cache or asks
-`pkgutil` acts on Pivot's process as it stands, and the prediction does not
-follow it. In a child, `pkgutil`'s importer for a path entry follows the run's
-writes, a directory they create included, and so does its listing of a restored
-archive. A path entry the program itself marks as having no finder (`None` in
-`sys.path_importer_cache`) gives none in a child, for its imports and `pkgutil`
-alike, as in the run; where the child's own start had already marked that entry,
-the child cannot tell the two apart and follows the run's writes. Its listing of
-a plain directory, and a direct call of the finder it gives for one, read the
-disk as it stood before the run (`pkgutil` lists that directory with
-`os.listdir`, this accepted file-read case). Program code that opens the archive
-file itself to build a table still reads the pre-run disk, or fails where no
-file stood.
+of its own, and the finder handed to the program is made for that lookup: it
+reads and edits that lookup's table, so the edit is followed as the run follows
+it, nothing another thread sees changes, and nothing the program does to the
+finder, a rebinding of its `archive` or `prefix` included, reaches a later
+stage's lookup. An archive the run leaves untouched is read by zipimport's own
+finder, held or made by its path hook. Program code inside the lookup that reads
+or edits zipimport's cache or asks `pkgutil` acts on Pivot's process as it
+stands, and the prediction does not follow it. In a child, `pkgutil`'s importer
+for a path entry follows the run's writes, a directory they create included, and
+so does its listing of a restored archive. A path entry the program itself marks
+as having no finder (`None` in `sys.path_importer_cache`, under the key each
+reader uses: the working directory for the entry `''` in an import, the entry as
+spelled for `pkgutil`) gives none in a child, for its imports and `pkgutil`
+alike, as in the run; where the child's own import system had already marked
+that entry, at its start or at a lookup since the program last called
+`importlib.invalidate_caches()`, the child cannot tell the two apart and follows
+the run's writes. Its listing of a plain directory, and a direct call of the
+finder it gives for one, read the disk as it stood before the run (`pkgutil`
+lists that directory with `os.listdir`, this accepted file-read case). Program
+code that opens the archive file itself to build a table still reads the pre-run
+disk, or fails where no file stood.
 
 A path entry whose finder looks up in code of its own is asked as the disk
 stands before the run. A zipimport finder whose `find_spec`, or a zipimport
-function its lookup calls, is program code is not such a finder: its lookup
-answers from the restored archive's table, as the run's does. In Pivot's own
-process, that code's reads and edits of zipimport's directory cache, and its
-`pkgutil` calls, are the case the paragraph above accepts: they act on the
-process as it stands, and the lookup answers as with no edit. Where Python's
-own finder does not find the module's top-level name, the prediction asks the
-other finders on `sys.meta_path`. It reads the table of setuptools' editable
-finder and resolves the files that finder would try through its view. It asks
-setuptools' namespace path hook and the `editables` finder, which answer from
-their own tables and check no file, as the run does. Any other finder that
-checks the disk in its own code, and setuptools' finder where the table is not
-in a form the prediction reads, is outside this rule too: the prediction asks it
-as the disk stands before the run. Where the run restores or removes, before the
-stage, a file such a finder would try, the prediction decides with that file as
-it stood: for a module the restore brings back, it gives the outcome it would
-give with the module absent (`run`, or `skip`, `restore` or `run_cache` where a
-lock or a row recorded it absent), while the run refuses the stage. A difference
-in a stage's outcome or run key, or in what a prediction says the run removes or
-leaves, that follows from this case is part of it.
+function off the data path its lookup calls, is program code is not such a
+finder: its lookup answers from the restored archive's table, as the run's does;
+where the program replaced code on the data path, it reads the archive as the
+disk stood before the run, as above. In Pivot's own process, that code's reads
+and edits of zipimport's directory cache, and its `pkgutil` calls, are the case
+the paragraph above accepts: they act on the process as it stands, and the
+lookup answers as with no edit. Where Python's own finder does not find the
+module's top-level name, the prediction asks the other finders on
+`sys.meta_path`. It reads the table of setuptools' editable finder and resolves
+the files that finder would try through its view. It asks setuptools' namespace
+path hook and the `editables` finder, which answer from their own tables and
+check no file, as the run does. Any other finder that checks the disk in its own
+code, and setuptools' finder where the table is not in a form the prediction
+reads, is outside this rule too: the prediction asks it as the disk stands
+before the run. Where the run restores or removes, before the stage, a file such
+a finder would try, the prediction decides with that file as it stood: for a
+module the restore brings back, it gives the outcome it would give with the
+module absent (`run`, or `skip`, `restore` or `run_cache` where a lock or a row
+recorded it absent), while the run refuses the stage. A difference in a stage's
+outcome or run key, or in what a prediction says the run removes or leaves, that
+follows from this case is part of it.
 
 The first stage a run sends to a worker starts its worker pool, which first
 refuses a project file that would hide a module its workers import. A prediction

@@ -435,11 +435,13 @@ RESTORED_TABLE = (
     + "(``_reads_restored``), and give any other entry to zipimport's own reader as it is. A "
     + "child's served directory reader puts such a table (``_Table``) in zipimport's shared "
     + "directory cache for each archive the run's writes touch, so the program's reads and "
-    + "edits of that cache are followed. In a parent's lookup (``spec_from_table``), "
-    + "zipimport's code reads the lookup's own directory cache (``archive_scope``), which holds "
-    + "the restored table, a copy of its own where program code runs inside the lookup, so the "
-    + "lookup follows the program's edit as the run's does and no edit reaches another lookup "
-    + "or thread; outside a lookup, Pivot's own process reads each loader's own table. A "
+    + "edits of that cache are followed. A parent's lookup of an archive the run's writes touch "
+    + "(``spec_from_table``; an untouched one goes to zipimport's own finder) gives zipimport's "
+    + "code a directory cache of the lookup's own (``restored_archive.LOOKUP.cache``, which "
+    + "``archive_scope`` sets while the lookup runs) holding a copy of the restored table made "
+    + "for that lookup, so the lookup follows the program's edit as the run's does and no edit "
+    + "reaches the loader's own table, another lookup or another thread; outside a lookup, "
+    + "Pivot's own process reads each loader's own table. A "
     + "rebound ``Loader.archive`` also asks the callback first; an untouched archive falls back "
     + "to zipimport's own disk table, member reader or resource reader. Resource readers of "
     + "restored archives read an in-memory ZipFile built from the callback's bytes. "
@@ -1636,6 +1638,7 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
             "_OWN['zipimporter.get_resource_reader'](self, fullname)": RESTORED_TABLE,
             "_OWN['zipimporter.get_resource_reader'](self, fullname) #2": RESTORED_TABLE,
         },
+        "_Namespace.read_directory": {"_OWN['_read_directory']": RESTORED_TABLE},
         "_Namespace.read_member": {
             "_OWN['_get_data']": RESTORED_TABLE,
             "_OWN['_get_data'](archive, toc_entry)": RESTORED_TABLE,
@@ -1859,6 +1862,7 @@ EXCEPTIONS: dict[str, dict[str, tuple[str, ...]]] = {
             "_OWN['zipimporter.get_resource_reader'](self, fullname)",
             "_OWN['zipimporter.get_resource_reader'](self, fullname) #2",
         ),
+        "_Namespace.read_directory": ("_OWN['_read_directory']",),
         "_Namespace.read_member": ("_OWN['_get_data']", "_OWN['_get_data'](archive, toc_entry)"),
         "_RestoredIo.open_code": ("_IO.open_code(path)",),
         "_Table.disk": ("_OWN['_read_directory'](self._archive)",),
@@ -5091,6 +5095,45 @@ function that returns a view."""
             id="a-default-that-names-no-read",
         ),
         pytest.param(
+            "from os import lstat as stat_of\n\n\n"
+            + "def f(path):\n    return (lambda reader=stat_of: reader(path))()\n",
+            ["stat_of"],
+            id="a-lambdas-default-that-names-a-read-an-import-binds",
+        ),
+        pytest.param(
+            "def f(path):\n    return (lambda *, reader=os.path.realpath: reader(path))()\n",
+            ["os.path.realpath"],
+            id="a-lambdas-keyword-only-default-that-names-a-read",
+        ),
+        pytest.param(
+            "def f(path):\n    return (lambda key=str.lower: key(path))()\n",
+            [],
+            id="a-lambdas-default-that-names-no-read",
+        ),
+        pytest.param(
+            "def f(path, given):\n    return (lambda realpath: realpath(path))(given)\n",
+            [],
+            id="a-lambdas-parameter-named-like-a-read",
+        ),
+        pytest.param(
+            "from os import lstat as stat_of\n\n\n"
+            + "def f(paths, given):\n"
+            + "    return (lambda stat_of: list(map(stat_of, paths)))(given)\n",
+            [],
+            id="a-lambdas-parameter-hides-a-read-an-import-binds",
+        ),
+        pytest.param(
+            "from os import lstat as stat_of\n\n\n"
+            + "def f(path):\n    return (lambda stat_of=stat_of: stat_of(path))()\n",
+            ["stat_of"],
+            id="a-lambdas-default-is-read-past-its-parameter-of-that-name",
+        ),
+        pytest.param(
+            "def f(view: View, path, other):\n    return (lambda view: view.lstat(path))(other)\n",
+            ["view.lstat"],
+            id="a-lambdas-parameter-hides-a-view-of-its-name",
+        ),
+        pytest.param(
             "def f(held: Held):\n    return held.owner()\n",
             [],
             id="the-owner-field-of-a-class-of-pivot",
@@ -5235,15 +5278,17 @@ def test_a_read_no_name_holds_on_its_own_is_one(source: str, outside: list[str])
     """A call of a function of the standard library that reads files under a name ``NAMES``
     cannot hold on any receiver (``decide_path_scan.MODULE_READS``), a process started, a name
     bound to a read by ``getattr`` (by ``=`` or ``:=``), a path hook called (a name bound to an
-    element of ``sys.path_hooks``) and a parameter's default that names a read, or a name an
-    import binds to one, are reads; so is a read taken by its name from a module's namespace or
-    a method caller, and a read imported under a new name at a module's top. Reads held as
-    values or bound to new names inside a guarded function are mutation cases of
+    element of ``sys.path_hooks``) and a function's or a lambda's parameter default that names a
+    read, or a name an import binds to one, are reads, a lambda's in the function it stands in;
+    so is a read taken by its name from a module's namespace or a method caller, and a read
+    imported under a new name at a module's top. Reads held as values or bound to new names
+    inside a guarded function are mutation cases of
     ``test_a_changed_read_is_reported_and_its_control_is_not``. A function of ``ast``, another
-    callable called or given, a view's own method given as a value, and ``owner`` on an
-    instance of a class of pivot (a value a mapping it declares gives included), are not; a call
-    that returns a view, a callable made around the view and a lambda that reads through it each
-    give a read the view."""
+    callable called or given, a lambda's parameter, a view's own method given as a value, and
+    ``owner`` on an instance of a class of pivot (a value a mapping it declares gives included),
+    are not; a lambda's parameter holds no read nor view the code around binds its name to, so
+    a read on one named like a view is outside the view. A call that returns a view, a callable
+    made around the view and a lambda that reads through it each give a read the view."""
     tree = ast.parse(_EVIDENCE + source)
     found = decide_path_scan.module_reads(_helper_context(sources={"m.py": tree}), tree)
 
@@ -7696,6 +7741,13 @@ def test_a_read_taken_from_a_mapping_its_module_builds_is_a_read(
         ),
         pytest.param(
             "    own = _OWN['_get_data']\n"
+            + "    def reader(archives):\n        held = [None for own in archives]\n"
+            + "        return map(own, archives)\n    return reader\n",
+            {"outer.<locals>.reader": ["own"]},
+            id="a-member-reader-held-as-a-value-past-a-comprehensions-own-variable",
+        ),
+        pytest.param(
+            "    own = _OWN['_get_data']\n"
             + "    def reader(own, archive, entry):\n        return own(archive, entry)\n"
             + "    return reader\n",
             {},
@@ -7707,6 +7759,22 @@ def test_a_read_taken_from_a_mapping_its_module_builds_is_a_read(
             + "        return own(archive, entry)\n    return reader\n",
             {},
             id="control-a-local-binding-hides-the-enclosing-reader",
+        ),
+        pytest.param(
+            "    own = _OWN['_get_data']\n"
+            + "    def reader(archives, entry):\n"
+            + "        return [own(archive, entry) for own, archive in archives]\n"
+            + "    return reader\n",
+            {},
+            id="control-a-comprehensions-own-variable-hides-the-enclosing-reader",
+        ),
+        pytest.param(
+            "    own = _OWN['_get_data']\n"
+            + "    def reader(archives):\n"
+            + "        return [map(own, held) for own, held in archives]\n"
+            + "    return reader\n",
+            {},
+            id="control-a-comprehensions-own-variable-held-as-a-value-hides-the-enclosing-reader",
         ),
         pytest.param(
             "    def first():\n        own = _OWN['_get_data']\n"
@@ -7721,7 +7789,9 @@ def test_an_archive_reader_alias_is_followed_from_its_enclosing_function(
     body: str, reported: dict[str, list[str]]
 ) -> None:
     """A nested archive reader calls a callable the enclosing function took from its module's
-    table, unless its own parameter or binding hides that callable."""
+    table, or holds it as a value, past a comprehension of its own that binds the name; but its
+    own parameter or binding hides that callable, and inside a comprehension so does the
+    comprehension's loop variable."""
     tree = ast.parse(f"_OWN = {{}}\n\n\ndef outer():\n{body}")
     context = _helper_context(sources={"m.py": tree})
     found = decide_path_scan.module_reads(context, tree)
@@ -7758,11 +7828,65 @@ def test_an_archive_reader_alias_is_followed_from_its_enclosing_function(
             id="a-path-hook-a-class-body-binds",
         ),
         pytest.param(
+            "import sys\n\n\nclass C:\n    found = [hook(ENTRY) for hook in sys.path_hooks]\n",
+            {"C": ["hook"]},
+            id="a-path-hook-a-comprehension-in-a-class-body-binds",
+        ),
+        pytest.param(
             "import sys\n\n\ndef outer(entry, other):\n    for hook in sys.path_hooks:\n"
             + "        def made():\n            names = [hook for hook in other]\n"
             + "            return hook(entry)\n        return made\n",
             {"outer.<locals>.made": ["hook"]},
             id="an-enclosing-functions-path-hook-past-a-comprehensions-own-variable",
+        ),
+        pytest.param(
+            "import sys\n\n\ndef outer(entry, other):\n    for hook in sys.path_hooks:\n"
+            + "        def made():\n            return [hook(entry) for hook in other]\n"
+            + "        return made\n",
+            {},
+            id="control-a-comprehensions-own-variable-hides-an-enclosing-functions-path-hook",
+        ),
+        pytest.param(
+            "import sys\n\n\ndef outer(entry, other):\n    for hook in sys.path_hooks:\n"
+            + "        def made():\n            return list(hook(entry) for hook in other)\n"
+            + "        return made\n",
+            {},
+            id="control-a-generator-expressions-own-variable-hides-an-enclosing-functions-hook",
+        ),
+        pytest.param(
+            "import sys\n\n\ndef outer(entry, other):\n    for hook in sys.path_hooks:\n"
+            + "        pass\n    return {hook(entry) for hook in other}\n",
+            {},
+            id="control-a-comprehensions-own-variable-hides-the-functions-path-hook",
+        ),
+        pytest.param(
+            "import sys\n\n\ndef outer(entry):\n    for hook in sys.path_hooks:\n"
+            + "        return [hook for hook in hook(entry)]\n",
+            {"outer": ["hook"]},
+            id="a-comprehensions-first-iterable-sees-the-functions-path-hook",
+        ),
+        pytest.param(
+            "import sys\n\n\ndef f(entry, hook):\n"
+            + "    return {hook: hook(entry) for hook in sys.path_hooks}\n",
+            {"f": ["hook"]},
+            id="a-path-hook-a-comprehension-binds-past-a-parameter-of-its-name",
+        ),
+        pytest.param(
+            "import sys\n\n\ndef f(entry, other):\n    h = other\n"
+            + "    found = [h for h in sys.path_hooks]\n    return h(entry)\n",
+            {},
+            id="control-a-comprehensions-path-hook-holds-only-inside-it",
+        ),
+        pytest.param(
+            "import sys\n\nfound = [hook for hook in sys.path_hooks]\nhook(ENTRY)\n",
+            {},
+            id="control-a-comprehensions-path-hook-at-the-modules-top-holds-only-inside-it",
+        ),
+        pytest.param(
+            "import sys\n\n\ndef outer(entry, other):\n    for hook in sys.path_hooks:\n"
+            + "        return (lambda hook: hook(entry))(other)\n",
+            {},
+            id="control-a-lambdas-parameter-hides-the-functions-path-hook",
         ),
         pytest.param(
             "import sys\n\n\ndef outer(entry):\n    for hook in sys.path_hooks:\n"
@@ -7781,10 +7905,13 @@ def test_an_archive_reader_alias_is_followed_from_its_enclosing_function(
 def test_a_path_hook_is_followed_wherever_its_name_is_seen(
     source: str, reported: dict[str, list[str]]
 ) -> None:
-    """A name bound to an element of ``sys.path_hooks``, by a function, a class body or the
-    module's top, is a path hook, each call of which makes a search path entry's finder as the
-    disk stands, where that code calls it and where a function in it does, unless a parameter or
-    a binding of that function hides it."""
+    """A name bound to an element of ``sys.path_hooks``, by a function's, a class body's or the
+    module's top's loop, is a path hook, each call of which makes a search path entry's finder as
+    the disk stands, where that code calls it and where a function in it does, unless a
+    parameter or a binding of that function hides it, or a lambda's parameter of that name in
+    the lambda's body. A comprehension's loop variable is its own in each part but its first
+    iterable: a path hook there, and there alone, where the comprehension binds it to one, and
+    otherwise no path hook of the code around."""
     tree = ast.parse(source)
     context = _helper_context(sources={"m.py": tree}, imports=decide_path_resolution.imported(tree))
     found = decide_path_scan.module_reads(context, tree)

@@ -205,13 +205,16 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   another name from a shallower restore, is an extension under either (one-name control); an
   extension linked to an object that stands gets no private copy; a child whose asks cannot be
   served (its second pipe or the serve's thread refused) gives no report, with why, and leaves no
-  descriptor open; a search path archive no finder of the process holds is read through the view,
-  once for every lookup through one prediction's view, with no path hook asked; later lookups
-  through that view keep the archive's digest and directory and read only the members they select (a
-  16 MiB archive peaks below 1 MiB in each); and the fact of an entry's finder answers alike before
-  and after the process holds the finder its path hooks make (a held finder no hook makes, loading
-  bytecode alone, is the control). A held zipimporter's lookup keeps no directory that a later
-  lookup lacks.
+  descriptor open; a search path archive the run's writes leave untouched, for which the process
+  holds no finder, is asked of the finder zipimport's own path hook makes, and its bytes fact,
+  checked across stage scopes through one prediction's view, keeps a digest, not the archive's
+  bytes; once the first lookup through that view that records its facts read the archive whole for
+  that digest, later ones keep it while zipimport's finder reads only the directory and the members
+  they select (a 16 MiB archive peaks below 1 MiB in each); and the fact of an entry's finder
+  answers alike before and after the process holds the finder its path hooks make (a held finder no
+  hook makes, loading bytecode alone, is the control). A held zipimporter's lookup, and a later one
+  through the finder zipimport's hook makes, which gives zipimport's own loader, read no directory
+  through Pivot's table.
 - **`../test_view_finder_left_process.py`** - A child whose report comes back once it ended,
   while a process it started keeps copies of the ask pipes open. A release pipe controls that
   process, and EOF on its exit pipe confirms that it ended.
@@ -325,15 +328,17 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   cache prefix's lock leaves no staged file and no hold of the lock; a download cancelled mid-write
   finishes its write before its file is closed; a listing's client opened off the loop of S3
   requests raises, so a listing run on the caller's loop fails; a listing whose loop of S3 requests
-  ends under it fails its caller with the `RemoteError` of S3 requests that ended, its listing
-  closed, not with a `CancelledError`; a run's row read stopped while its work runs, whose work
-  fails as it is cancelled, ends `RunStopped` with that error taken, so asyncio logs no unretrieved
-  exception; each client-opening `S3Remote` method opens its client on the loop of S3 requests' own
-  thread (`pivot-s3`) and raises nothing; a request whose loop of S3 requests cannot start (its
-  thread refused) fails with the `RemoteError` naming the refusal; and a remote's botocore session
-  asks its profile's MFA code through Pivot's prompter (`s3_loop.prompt_through_pivot`), never
-  botocore's own. It also holds the remote, profiles and project the other `tests/remote/` files
-  share.
+  ends under it fails its caller within 5 s with the `RemoteError` of S3 requests that ended, its
+  listing closed, not with a `CancelledError`; a run's row read stopped while its work runs, whose
+  work fails as it is cancelled, ends `RunStopped` within 5 s with that error taken, so asyncio logs
+  no unretrieved exception; each client-opening `S3Remote` method opens its client on the loop of
+  S3 requests' own thread (`pivot-s3`) and raises nothing; and a remote's botocore session, given
+  Pivot's prompter (`s3_loop.prompt_through_pivot`), asks its profile's MFA code through
+  `getpass.getpass` as it stands when asked, never botocore's own, and a profile that asks none
+  resolves its keys asking nothing.
+- **`../remote/moto_remote.py`** - What the S3 files of `tests/remote/` share: an S3 remote on moto,
+  the AWS profiles it reads (one asks an MFA code), a one-stage project that names it, and calls
+  whose `RemoteError` is dropped.
 - **`../remote/test_mfa_commands.py`** - Commands at an S3 remote whose profile asks an MFA code: a
   code `getpass` cannot read (no terminal, stdin at its end) is a row miss naming `EOFError` in
   `pivot status`, the dry run, `stage_decisions` and `pivot repro`; `repro`'s stderr holds before
@@ -350,62 +355,69 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   and INFO records on no stream; with `--verbose`, a restoring `pivot repro`, plain or with
   `--show-output`, prints the lines `main` prints: the libraries' DEBUG lines of opening the remote
   as the command starts and none of the row read, whose credential providers, the IMDS endpoint
-  among them, are built as its client opens.
+  among them, are built as its client opens. A read changes no handler: two settle reads at once
+  each keep their own WARNING's line, though one read's block ends while the other's record is
+  handled, and a program that set up no logging keeps Python's last resort printing every record
+  but a read's library records, Pivot's own inside the read included. A library record whose
+  message cannot take its arguments gives the stage no line and raises into no read, so `pivot
+  repro` runs the stage with the outcome and reason `pivot status` gives it.
 - **`../remote/test_s3_loop.py`** - The process's one loop of S3 requests and where their MFA
   prompts show: a child forked while a parent request holds its remote's client lock opens its own
   client before the parent lets that lock go; the end of the process waits for no stuck request, and
   a request that held the loop past that wait is cancelled once it lets go, the loop closed, so none
   is left pending, and each such request fails its caller with the `RemoteError` of S3 requests that
   ended; a request with no loop to run on (its thread refused, or after the process ended) is a
-  `RemoteError` and leaves no descriptor open and no coroutine unawaited, and after a refused
-  thread a later request runs, after the end it fails alike. An assume-role profile's MFA prompt
-  never shows on the loop of S3 requests; where it shows depends on what waits for the request. Work
-  `reads.run_async` hands to its pool thread from a coroutine under `asyncio.run` on the main thread
-  shows its prompt on the main thread: a code runs the read, and two Ctrl-Cs end it with echo
-  restored, leaving no pool thread and letting a later request prompt. A stage helper's read under
-  `asyncio.run`, with the worker's SIGINT handler, ends its prompt at the first Ctrl-C with echo
-  restored. A run's settle thread under `prompts.on_the_main_loop` reads its prompt at the terminal
-  (fixture `terminal`) on a prompt thread of its own, the thread that opens `/dev/tty`: a code runs
-  the read; one or two Ctrl-Cs at the main thread end the prompt, the terminal's ECHO flag off at
-  the press and on after, cancel the run as a Ctrl-C at no prompt does, leave the program's handler
-  restored and let a later request prompt; two settle threads that need one remote's code share one
-  prompt, typed once both reads were asked, and both reads finish. Two settles on remotes of their
-  own ask their codes in turn, and one Ctrl-C at the first prompt, pressed once both reads were
-  asked, shows no second one; a prompt queued as the run's stop is set never opens the terminal; a
-  row read stopped while its prompt shows, on a run's prompt thread with no terminal (where
-  `getpass` reads it) or a waiting thread, drops the code that prompt gives and logs nothing; a
-  prompt that fails on its own (EOF, a refused code), read with no terminal, is still logged as a
-  failed refresh. A failed session renewal leaves the request the failure of its own prompt, and a
-  request the API form's work makes after its waiter's second Ctrl-C fails, logging nothing. A
-  Ctrl-C at the prompt of a loop the program runs itself (`run_until_complete`, which no runner
-  cancels) fails the request's answer there, so a later request runs; a Ctrl-C that lands after a
-  main-thread prompt returned its code, for a request a waiting thread made, ends the call and the
-  thread that read within 10 s; a run's settle prompt reads on a prompt thread that no interrupt
-  reaches, so it has no such case. Each MFA interrupt row bounds the S3 side's wait for an answer to
-  10 s (`_helper_answers_bounded`), so an answer an interrupt left unsettled fails the row with that
-  cause instead of hanging the test process. A failed initial credential resolution renews the
-  session before the remote's opening lock releases, so a later or already-queued request shows its
-  own prompt and runs: a prompt that ends at EOF (no controlling terminal, stdin at EOF) or raises
-  `OSError`, a code STS refuses, a second Ctrl-C under `asyncio.run` on the main thread (the first
-  cancels the main task while the prompt keeps reading; the second ends it, the S3 side failing with
-  no failed refresh logged), a prompt given up before it shows (its request waits for the client
-  lock until the asking loop closed), a request cancelled while its prompt is queued, and one
-  cancelled while its prompt shows, its code given to an STS that answers only after the cancel. A
-  failed initial resolution is a client-opening `RemoteConnectionError`; a cancelled caller still
-  ends cancelled, with no task left or unclaimed outcome exception. A prompt whose code STS takes
-  keeps the session, and a later request uses it unasked. The queued-client rows hold the first
-  refresh until the second client asks for the opening lock, then let the first fail, before the
-  second signs: both a prompt given up before it showed and a refused code leave the second request
-  able to prompt and run. An interrupt that lands as the prompt returns its code, before the code
-  reaches the request, leaves neither the asking thread nor the loop of S3 requests waiting, and the
-  remote asks again. A botocore assume-role provider whose prompter attribute was renamed refuses a
-  remote whose profile asks an MFA code (its role's, or that of the role it assumes its own from),
-  instead of prompting on the S3 thread, and a remote whose profile asks none runs. Each MFA row
-  that says a Ctrl-C restores echo reads the terminal's own ECHO flag at a pseudo-terminal (fixture
-  `pseudo_terminal.terminal`), whose user presses Ctrl-C as a SIGINT to the main thread, at each
-  press and after the last: off while the prompt reads, on once the Ctrl-C ended it. Where a
-  botocore keeps no `_prompter`, an error from the opened remote's request is the row's outcome,
-  named by type and text, so the row fails at its assertion naming it.
+  `RemoteError` that names which, and leaves no descriptor open and no coroutine unawaited, and
+  after a refused thread a later request runs, after the end it fails alike. An assume-role
+  profile's MFA prompt never shows on the loop of S3 requests; where it shows depends on what waits
+  for the request. Work `reads.run_async` hands to its pool thread from a coroutine under
+  `asyncio.run` on the main thread shows its prompt on the main thread: a code runs the read, and
+  two Ctrl-Cs end it with echo restored, leaving no pool thread and letting a later request prompt.
+  A stage helper's read under `asyncio.run`, with the worker's SIGINT handler, ends its prompt at
+  the first Ctrl-C with echo restored. A run's settle thread under `prompts.on_the_main_loop` reads
+  its prompt at the terminal (fixture `terminal`) on a prompt thread of its own, the thread that
+  opens `/dev/tty`: a code runs the read; one or two Ctrl-Cs at the main thread end the prompt, the
+  terminal's ECHO flag off at the press and on after, cancel the run as a Ctrl-C at no prompt does,
+  leave the program's handler restored and let a later request prompt; two settle threads that need
+  one remote's code share one prompt, typed once both reads were asked, and both reads finish. Two
+  settles on remotes of their own ask their codes in turn, and one Ctrl-C at the first prompt,
+  pressed once both reads were asked, shows no second one; a prompt queued as the run's stop is set
+  never opens the terminal; a row read stopped while its prompt shows, on a run's prompt thread with
+  no terminal (where `getpass` reads it) or a waiting thread, drops the code that prompt gives and
+  logs nothing; a prompt that fails on its own (EOF, a refused code), read with no terminal, is
+  still logged as a failed refresh. A failed session renewal leaves the request the failure of its
+  own prompt, and a request the API form's work makes after its waiter's second Ctrl-C fails,
+  logging nothing. A Ctrl-C at the prompt of a loop the program runs itself (`run_until_complete`,
+  which no runner cancels) fails the request's answer there, so a later request runs; a Ctrl-C that
+  lands after a main-thread prompt returned its code, for a request a waiting thread made, ends the
+  call and the thread that read within 10 s; a run's settle prompt reads on a prompt thread that no
+  interrupt reaches, so it has no such case. Each MFA interrupt row bounds the S3 side's wait for an
+  answer to 10 s (`pseudo_terminal.answers_bounded`), so an answer an interrupt left unsettled fails
+  the row with that cause instead of hanging the test process. A failed initial credential
+  resolution renews the session before the remote's opening lock releases, so a later or
+  already-queued request shows its own prompt and runs: a prompt that ends at EOF (no controlling
+  terminal, stdin at EOF) or raises `OSError`, a code STS refuses, a second Ctrl-C under
+  `asyncio.run` on the main thread (the first cancels the main task while the prompt keeps reading;
+  the second ends it, the S3 side failing with no failed refresh logged), a prompt given up before
+  it shows (its request waits for the client lock until the asking loop closed), a request cancelled
+  while its prompt is queued, and one cancelled while its prompt shows, its code given to an STS
+  that answers only after the cancel. A failed initial resolution is a client-opening
+  `RemoteConnectionError`; a cancelled caller still ends cancelled, with no task left or unclaimed
+  outcome exception. A prompt whose code STS takes keeps the session, and a later request uses it
+  unasked. The queued-client rows hold the first refresh until the second client asks for the
+  opening lock, then let the first fail, before the second signs: both a prompt given up before it
+  showed and a refused code leave the second request able to prompt and run. An interrupt that lands
+  as the prompt returns its code, before the code reaches the request, leaves neither the asking
+  thread nor the loop of S3 requests waiting, and the remote asks again. A botocore assume-role
+  provider whose prompter attribute was renamed opens the remote but fails each of its requests with
+  the `RemoteConnectionError` naming the missing `_prompter`, where its profile asks an MFA code
+  (its role's, or that of the role it assumes its own from), instead of prompting on the S3 thread;
+  a request of a remote whose profile asks none runs. Each MFA row that says a Ctrl-C restores echo
+  reads the terminal's own ECHO flag at a pseudo-terminal (fixture `terminal`, which
+  `tests/remote/conftest.py` takes from `pseudo_terminal`), whose user presses Ctrl-C as a SIGINT to
+  the main thread, at each press and after the last: off while the prompt reads, on once the Ctrl-C
+  ended it. Where a botocore keeps no `_prompter`, an error from the opened remote's request is the
+  row's outcome, named by type and text, so the row fails at its assertion naming it.
 - **`../remote/test_prompts.py`** - A run's settle prompts (`prompts.on_the_main_loop`), at a
   pseudo-terminal that stands for `/dev/tty`: a code typed is the answer, and the terminal shows
   what `getpass` shows for the same prompt and code (the prompt, then the end of the line), echo on
@@ -417,29 +429,32 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   the run), and fails that answer and one asked behind it as stopped, the second never shown; with
   no terminal and stdin at EOF the prompt is `getpass`'s fallback, with its `GetPassWarning` from
   where `getpass` warns, its 'Warning: Password input may be echoed.' line and the prompt on stderr,
-  and its `EOFError`, each as `getpass` gives them. The SIGINT handler takes no lock: it puts the
-  program's handler back, writes a byte to a pipe and calls the program's handler; the reader or the
-  loop, whichever takes the byte first, sets the stop before the answer fails. One Ctrl-C landing on
-  the main thread while it holds the lock of the run's stop, as inside `stop.set()` or `stop.wait()`,
-  returns from the handler before a SIGALRM 5 s later would end its wait, and the program's handler
-  takes it once; once the lock is let go, the prompt ends within 5 s with echo on, the run's stop set
-  and the answer failed as stopped. With a stop that takes 0.2 s to set, the request finds the stop
-  set once its answer fails after one Ctrl-C. With every descriptor of the read numbered 1024 or
-  above, a code typed is the answer, echo on after, as `getpass` reads it there. A descriptor the
-  read cannot make (`os.pipe` on the reader's thread, `os.dup` on the loop's, EMFILE) fails the
-  answer with that error within 5 s, the run's stop clear, no descriptor left open. Settles that ask
-  no code open no descriptor for prompts. With no `/dev/tty` but a terminal on stdin, a code is the
-  answer with the prompt and its newline on stderr, as `getpass` reads it; a stop of a second prompt
-  ends it within 5 s with echo on, its answer stopped. An interrupt as `prompt_for` turns its answer
-  running fails that answer as stopped. A second interrupt that lands as `prompt_for` fails the
-  answer of a request whose prompt a waiting thread shows (`run_while_waiting`) leaves that answer
-  running; the end of the wait fails it as stopped, so the request ends within 5 s and the interrupt
-  goes on. Every wait in this file for an answer is bounded to 10 s (`answers_bounded`, which bounds
-  `Future.result`), so a route that leaves an answer unsettled fails its row with `TimeoutError` in
-  seconds. The `terminal` fixture ends each read still waiting at the pseudo-terminal with the end
-  of input at 30 s and at its close, so a prompt that nothing answers, botocore's own `getpass` on
-  the S3 loop's thread included, fails the row instead of hanging it and every later S3 request: on
-  gVisor a read of a closed pseudo-terminal never returns.
+  and its `EOFError`, each as `getpass` gives them. One Ctrl-C landing on
+  the main thread while it holds the lock of the run's stop, as inside `stop.set()` or
+  `stop.wait()`, returns from the handler before a SIGALRM 5 s later would end its wait, and the
+  program's handler takes it once; once the lock is let go, the prompt ends within 5 s with echo on,
+  the run's stop set and the answer failed as stopped. With a stop that takes 0.2 s to set, the
+  request finds the stop set once its answer fails after one Ctrl-C. With every descriptor of the
+  read numbered 1024 or above, the terminal's and its pipes', a code typed is the answer, echo on
+  after, as `getpass` reads it there. A descriptor the read cannot make (EMFILE from `os.pipe` on
+  the reader's thread or, for the pipe of Ctrl-Cs, on the loop's, or from `os.dup` on the loop's),
+  or a pipe of Ctrl-Cs the loop cannot watch (ENOSPC from `add_reader`), fails the answer with that
+  error within 5 s, the run's stop clear, no descriptor left open. Settles that ask no code open no
+  descriptor for prompts. With no `/dev/tty` but a terminal on stdin, whether it opens by its name
+  or not (no name found, the open refused with EACCES, EMFILE), where Pivot reads stdin's own
+  descriptor, a code is the answer with the prompt and its newline on stderr, as `getpass` reads it;
+  a stop of a second prompt ends its read within 5 s with echo on and its reader's thread done, its
+  answer stopped. An interrupt as `prompt_for` turns its answer running fails that answer as
+  stopped. A second interrupt that lands as `prompt_for` fails the answer of a request whose prompt
+  a waiting thread shows (`run_while_waiting`) leaves that answer running; the end of the wait fails
+  it as stopped, so the request ends within 5 s and the interrupt goes on. Every wait in this file
+  for an answer is bounded to 10 s (`answers_bounded`, which calls
+  `pseudo_terminal.answers_bounded`, the bound on `Future.result`), so a route that leaves an answer
+  unsettled fails its row with `TimeoutError` in seconds. The `terminal` fixture ends each read
+  still waiting at the pseudo-terminal with the end of input at 30 s and at its close, so a prompt
+  that nothing answers, botocore's own `getpass` on the S3 loop's thread included, fails the row
+  instead of hanging it and every later S3 request: on gVisor a read of a closed pseudo-terminal
+  never returns.
 - **`../remote/test_keys.py`** (the transfer rows) - A download's staging, its writes, its placing
   and its cleanup run on one daemon thread the download starts, outside the event loop's exit-joined
   worker pool; a download whose bytes fail their check while the system refuses every new thread
@@ -481,18 +496,19 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   and names a read wherever a later ask fails. An own ask cut off by an exception whose message
   holds a line break, or whose `__str__` raises, an `Exception` or a `SystemExit`, is named on one
   line by its type and message, or its type alone, alike in the report and on standard error, and
-  the program gets its own exception. Where the program closed standard error the read still fails
-  with its own error and is named in the report; where it left a line there unfinished, the line
-  naming the read still starts a line the parent finds. A forked copy that asks on pipes of its own
-  (`ask_through`) names only a cut on those pipes, never one made before the handoff, and keeps the
-  bound: it waits for a thread's ask still out there and names it. A source the run's writes replace
-  with bytes of the same size, at the mtime the cached bytecode beside it names: the parent's lookup
-  places the module at the source and reads none of that bytecode. The confirming child compiles the
-  restored source. The run's restore removes that bytecode in each checkout mode, so a new
-  interpreter compiles the restored source too when it imports the module as a worker does. Each
-  control, a source no write changes, loads the bytecode. Where that bytecode lies in a
-  `__pycache__` this user cannot search, the run's restore writes the source and fails on the
-  bytecode with `EACCES`, and its prediction (`cache.restore_problem`) gives the same error and
+  the program gets its own exception; a message holding a lone surrogate is named as it reads in the
+  report and with the surrogate's escape on standard error. Where the program closed standard error
+  the read still fails with its own error and is named in the report; where it left a line there
+  unfinished, the line naming the read still starts a line the parent finds. A forked copy that asks
+  on pipes of its own (`ask_through`) names only a cut on those pipes, never one made before the
+  handoff, and keeps the bound: it waits for a thread's ask still out there and names it. A source
+  the run's writes replace with bytes of the same size, at the mtime the cached bytecode beside it
+  names: the parent's lookup places the module at the source and reads none of that bytecode. The
+  confirming child compiles the restored source. The run's restore removes that bytecode in each
+  checkout mode, so a new interpreter compiles the restored source too when it imports the module as
+  a worker does. Each control, a source no write changes, loads the bytecode. Where that bytecode
+  lies in a `__pycache__` this user cannot search, the run's restore writes the source and fails on
+  the bytecode with `EACCES`, and its prediction (`cache.restore_problem`) gives the same error and
   reads the restored source. A source whose name leaves a bytecode name longer than the kernel takes
   restores beside an existing `__pycache__` in the run and a prediction, each checked by its outcome
   even where the restore raises (a 236-byte control), a directory standing at a bytecode path is
@@ -606,29 +622,36 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   The finder handed to program code inside a parent lookup follows its drop and `invalidate_caches`,
   a member reader it puts back (in a child too), its rebind of the cache name, a shortened padding
   member and an in-place edit, as the run's does, the loader's `_toc` unchanged, whether that code
-  replaced zipimport's `find_spec` before Pivot was imported or after, or the import system's
-  `spec_from_loader`; a member reader of the program's own that opens the archive reads the disk's
-  member with the disk's table; afterwards only the keys added during the lookup are removed. An
-  interrupt anywhere before a parent lookup runs program code leaves nothing installed, and a parent
-  lookup's scope that an interrupt leaves on the thread gives way to the next lookup, which reads
-  its own table and leaves no scope behind. A program's in-place edit of a table during one thread's
-  parent lookup is not seen by another thread's, and one during a stage's lookup, by any of those
-  three routes, through an overlay built over records or by the parent's view
-  (`view_finder.overlay`), is not seen by the next stage's. A loader held from lookup that the
-  program rebinds to a removed archive fails as the run's does. A loader given by a held subclass of
-  zipimport's finder, which no path hook makes, reads the restored other.zip once the program
-  rebinds it there, as the run does. In a child, `pkgutil.get_importer` of a directory the writes
-  make gives its `FileFinder`, and of one they remove gives none; an untouched archive's importer is
-  noted and its bytes recorded; `pkgutil` caches the importer it gives for an archive the run
-  creates as the run does; `pkgutil.iter_modules` of an archive restored where none stood, or over
-  one zipimport's finder holds, or over a directory whose filesystem finder the child holds, lists
-  the restored modules, and a value held for the entry stays there, as `pkgutil` leaves it; once
-  `pkgutil.get_importer` gave its importer, zipimport's directory cache holds the restored archive's
-  table, as the run's zipimporter leaves it; a third-party importer held for the entry is asked as
-  it is. In a child, a `None` the program caches for a search path entry, a standing directory or
-  one only the run's writes make, makes an import, a lookup through that path,
-  `pkgutil.get_importer` and `pkgutil.extend_path` skip the entry, as the run does; a `None` the
-  child's own import system caches at a lookup is not the program's. While a parent lookup is held,
+  replaced zipimport's `find_spec` or the import system's `spec_from_loader`; a member reader of the
+  program's own that opens the archive reads the disk's member with the disk's table, also once the
+  program invalidated the finder or rebound it to another restored archive, so zipimport's code
+  reads the table again; afterwards only the keys added during the lookup are removed. An interrupt
+  anywhere before a parent lookup runs program code leaves nothing installed, and a parent lookup's
+  directory cache that an interrupt leaves on the thread gives way to the next lookup, which reads
+  and fills a cache of its own, leaves the one left behind as it was, and leaves no cache behind.
+  Of two parent lookups that overlap on two threads, a member the program drops through the first
+  one's finder once the second runs is gone for the first and found by the second, both asked while
+  both run; and a dropped member, or a rebinding of the finder's `prefix` and then its `archive`,
+  during a stage's lookup, by either route, through an overlay built over records or by the parent's
+  view (`view_finder.overlay`), with or without an observer of its facts, is not seen by the next
+  stage's. A loader held from lookup that the program rebinds to a removed archive fails as the
+  run's does. A loader given by a held subclass of zipimport's finder, which no path hook makes,
+  reads the restored other.zip once the program rebinds it there, as the run does. In a child,
+  `pkgutil.get_importer` of a directory the writes make gives its `FileFinder`, and of one they
+  remove gives none; an untouched archive's importer is noted and its bytes recorded; `pkgutil`
+  caches the importer it gives for an archive the run creates as the run does;
+  `pkgutil.iter_modules` of an archive restored where none stood, or over one zipimport's finder
+  holds, or over a directory whose filesystem finder the child holds, lists the restored modules,
+  and a value held for the entry stays there, as `pkgutil` leaves it; once `pkgutil.get_importer`
+  gave its importer, zipimport's directory cache holds the restored archive's table, as the run's
+  zipimporter leaves it; a third-party importer held for the entry is asked as it is. In a child, a
+  `None` the program caches for a search path entry, a standing directory or one only the run's
+  writes make, makes an import, a lookup through that path, `pkgutil.get_importer` and
+  `pkgutil.extend_path` skip the entry, as the run does, also where the child's own import system
+  had cached a `None` there before the program called `importlib.invalidate_caches()`; a `None` the
+  child's own import system caches at a lookup is not the program's; and a `None` the program caches
+  for the working directory makes an import and a lookup through the entry `''` skip it, while
+  `pkgutil`, which keys `''` as spelled, finds it, as in the run. While a parent lookup is held,
   another thread's import from the archive, `pkgutil.get_importer` and listing give the answers they
   give with no lookup running, a lookup that runs no program code changes nothing, and two parent
   lookups overlapping on two threads each list their own restored modules and leave zipimport's
@@ -666,14 +689,16 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   interpreter's report and parsed by one parser of a child's failure (`view_finder.named_failure`),
   a broken extension being no limit, and the limit is reported also where the program's standard
   error refuses the line. That parser names a platform limit first, also one that a child with no
-  report wrote after a slow-read line, then the slow read the report names, or, where no report
-  was read, the first stderr line naming one, so a program's own line that starts as that one does
-  drops no report. Untouched archives keep zipimport's loader, with one recorded read of their
-  bytes.
-  A package that reads templates with `jinja2.PackageLoader` and `pkg_resources` imports in both run
-  children, with a directory control. Loader rows check class reads, reads of the module's own file
-  during `get_code` in any path form, the bytecode Python's source loader cached of that file (a
-  timestamp and an unchecked-hash `.pyc` under a subclass whose `get_code` calls `super()`),
+  report wrote after a slow-read line, then the slow read the report names, or, where no report was
+  read, the first stderr line naming one, so a program's own line that starts as that one does drops
+  no report. Untouched archives keep zipimport's loader, with one recorded read of their bytes; one
+  the path hooks take, with no finder held, is asked of the finder zipimport's own hook makes as a
+  held one is, with the held finder's answer and facts and no restored table copied, while a touched
+  one on that route keeps Pivot's loader of its restored members, its table copied once for the
+  lookup. A package that reads templates with `jinja2.PackageLoader` and `pkg_resources` imports in
+  both run children, with a directory control. Loader rows check class reads, reads of the module's
+  own file during `get_code` in any path form, the bytecode Python's source loader cached of that
+  file (a timestamp and an unchecked-hash `.pyc` under a subclass whose `get_code` calls `super()`),
   Python's `LazyLoader` wrapper (a deferred load run and judged before the probe's imports end; a
   `LazySource` module imported by a plain `import` over old bytes or no file, refused as its run
   refuses), and a probe refusal caught by a bare `except:`. A probe drops the note of a loader that
@@ -686,12 +711,12 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   run; a hook-made one for the archive itself answers as a new worker's hooks do (control). A probe
   judges a note made on a thread by the code that thread runs: startup's threads (through
   `threading`, `_thread` alone, or from such a thread), while startup or a worker's module waits,
-  drop it; a thread or an executor task of the worker's module refuses. A note's thread is judged
-  by the frames its stack shows: a thread that runs only C code refuses, and so does one whose
-  target is `importlib.import_module`, which startup did not import. One whose target is the
+  drop it; a thread or an executor task of the worker's module refuses. A note's thread is judged by
+  the frames its stack shows: a thread that runs only C code refuses, and so does one whose target
+  is `importlib.import_module`, which startup did not import. One whose target is the
   `sitecustomize`'s own function drops it, and so does a startup thread whose target is
-  `importlib.import_module` where startup imports `importlib.abc`: the confirming interpreter
-  counts that note, the gap the docs state.
+  `importlib.import_module` where startup imports `importlib.abc`: the confirming interpreter counts
+  that note, the gap the docs state.
 - **`../test_editable_probe_order.py`** - The children's overlay asks setuptools' editable
   finders in `sys.meta_path` order, each keeping its own answer: an unrecognised finder first, a
   first one's removed file falling through to the second, a second one's restored file.

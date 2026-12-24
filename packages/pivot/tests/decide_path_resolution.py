@@ -287,10 +287,11 @@ class Scope(NamedTuple):
     parameters bound there to a write switch (``_bound_switches``), whether the run alone takes
     it (in the run's branch of a write switch, or, for the reads, in a function no prediction
     calls), what the imports there bind, the names bound there to an instance of a class, with
-    the class; and, for the reads, the names a function around it takes as a parameter, those
-    bound to a regex match, those each binding of which can be None, those its module binds at
-    its top to an expression that holds the disk, and the parameters that hold a foresight a
-    read is given the view by (``CARRIER_TYPES``), but where their function binds them anew."""
+    the class; and, for the reads, the names a function or a lambda around it takes as a
+    parameter, those bound to a regex match, those each binding of which can be None, those its
+    module binds at its top to an expression that holds the disk, and the parameters that hold a
+    foresight a read is given the view by (``CARRIER_TYPES``), but where their function binds
+    them anew."""
 
     qualname: str
     in_function: bool
@@ -537,8 +538,8 @@ def own_nodes(function: Function) -> Iterator[ast.AST]:
         stack.extend(_parts_run_here(node))
 
 
-def parameters(function: Function) -> list[ast.arg]:
-    """Each parameter of ``function``."""
+def parameters(function: Function | ast.Lambda) -> list[ast.arg]:
+    """Each parameter of ``function``, a function or a lambda."""
     arguments = function.args
     return [
         *arguments.posonlyargs,
@@ -1878,13 +1879,31 @@ def signature_annotations(function: Function) -> list[ast.expr]:
     ] + ([] if function.returns is None else [function.returns])
 
 
+def _lambda_scope(node: ast.Lambda, scope: Scope) -> Scope:
+    """The scope of the body of the lambda ``node``, defined in ``scope``: each of its parameters
+    is a parameter there, as a function's is, and holds nothing ``scope`` binds its name to (a
+    view, a write switch, an instance, a regex match, a None, the disk, a foresight)."""
+    taken = frozenset(parameter.arg for parameter in parameters(node))
+    return scope._replace(
+        views=scope.views - taken,
+        switches={name: run for name, run in scope.switches.items() if name not in taken},
+        instances={name: held for name, held in scope.instances.items() if name not in taken},
+        parameters=scope.parameters | taken,
+        matches=scope.matches - taken,
+        nones=scope.nones - taken,
+        disk_names=scope.disk_names - taken,
+        carriers=scope.carriers - taken,
+    )
+
+
 def walk(node: ast.AST, scope: Scope, visitor: Visitor) -> None:
     """Take ``visitor`` through ``node``, which is in ``scope`` (the module's docstring): a
     definition's decorators, and a class's bases, in ``scope``; a class's body in a scope of its
     own, where ``self`` and ``cls`` reach its methods, as ``visitor`` gives it; a function's
     defaults, the annotations of its parameters and its return (``signature_annotations``) and
-    its body in the scope ``visitor`` gives it; an annotated assignment in a function's body
-    without its annotation, which Python neither evaluates nor stores anywhere code could
+    its body in the scope ``visitor`` gives it; a lambda's defaults in ``scope`` and its body in
+    ``scope`` with its parameters (``_lambda_scope``); an annotated assignment in a function's
+    body without its annotation, which Python neither evaluates nor stores anywhere code could
     evaluate it later; and each branch of a conditional expression that is a write switch with
     whether the run alone takes it."""
     match node:
@@ -1909,6 +1928,11 @@ def walk(node: ast.AST, scope: Scope, visitor: Visitor) -> None:
             walk(target, scope, visitor)
             if value is not None:
                 walk(value, scope, visitor)
+            return
+        case ast.Lambda(body=body):
+            for default in _parts_run_where_defined(node):
+                walk(default, scope, visitor)
+            walk(body, _lambda_scope(node, scope), visitor)
             return
         case ast.IfExp(test=test, body=body, orelse=orelse):
             branch = run_branch(test, scope, visitor.resolution)

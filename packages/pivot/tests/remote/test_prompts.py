@@ -3,12 +3,14 @@ at the terminal off the run's loop, which goes on meanwhile, one prompt at a tim
 asked, with the bytes `getpass` shows there, at any descriptor number; the end of input fails the
 answer as `getpass` does; one Ctrl-C at the main thread ends the prompt with echo restored, stops
 the run and reaches the program's own handler, and no later prompt of the run shows; with no
-`/dev/tty` the terminal on stdin is read as `getpass` reads it, and with no terminal at all
-`getpass`'s own fallback reads the code, its warning lines as they are; a descriptor the read
-cannot make fails its answer at once. An interrupt as `prompt_for` turns its answer running fails
-that answer, and one that lands as `prompt_for` fails it leaves it to the end of the wait that
-showed it (`run_while_waiting`), which fails it. Every wait for an answer is bounded
-(`answers_bounded`). A pseudo-terminal stands for `/dev/tty` (`pseudo_terminal.Terminal`)."""
+`/dev/tty` the terminal on stdin is read as `getpass` reads it, whether or not it opens by its
+name, and a stop ends that read with echo restored; with no terminal at all `getpass`'s own
+fallback reads the code, its warning lines as they are; a descriptor the read cannot make, or a
+pipe of Ctrl-Cs the loop cannot watch, fails its answer at once. An interrupt as `prompt_for`
+turns its answer running fails that answer, and one that lands as `prompt_for` fails it leaves
+it to the end of the wait that showed it (`run_while_waiting`), which fails it. Every wait for an
+answer is bounded (`answers_bounded`). A pseudo-terminal stands for `/dev/tty`
+(`pseudo_terminal.Terminal`, fixture `terminal`)."""
 
 from __future__ import annotations
 
@@ -23,7 +25,7 @@ import signal
 import sys
 import threading
 import time
-from typing import TYPE_CHECKING, override
+from typing import TYPE_CHECKING, Any, override
 
 import pytest
 
@@ -39,25 +41,14 @@ _PROMPT = "Enter MFA code for arn:aws:iam::123456789012:mfa/pivot: "
 _OTHER_PROMPT = "Enter MFA code for arn:aws:iam::123456789012:mfa/other: "
 
 _BOUND_S = pseudo_terminal.BOUND_S
-# How long a row lets a thread wait for an answer (`answers_bounded`), past every wait of the
-# user at the terminal
-_ANSWER_BOUND_S = 2 * _BOUND_S
-
-terminal = pseudo_terminal.terminal
 
 
 @pytest.fixture(autouse=True)
 def answers_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Each wait for a future's result that names no timeout, a settle thread's wait for its
-    answer among them (`prompts.Asker.ask`), ends with `TimeoutError` past `_ANSWER_BOUND_S`: a
-    row whose route leaves an answer unsettled fails within seconds and says so, instead of
-    waiting for that answer for ever and keeping the process from exiting."""
-    result = concurrent.futures.Future.result
-
-    def bounded(self: concurrent.futures.Future[object], timeout: float | None = None) -> object:
-        return result(self, _ANSWER_BOUND_S if timeout is None else timeout)
-
-    monkeypatch.setattr(concurrent.futures.Future, "result", bounded)
+    """Each wait for an answer in this file, a settle thread's wait in `prompts.Asker.ask` among
+    them, ends with `TimeoutError` past `pseudo_terminal.ANSWER_BOUND_S`
+    (`pseudo_terminal.answers_bounded`)."""
+    pseudo_terminal.answers_bounded(monkeypatch)
 
 
 def _helper_user(
@@ -81,7 +72,7 @@ async def _helper_ask(
     """What a settle thread of a run on this loop gets for `prompt`, asked inside
     `prompts.on_the_main_loop(stop)` as a remote's asker asks it (`prompts.Asker`), once `after`
     is set where given: the code typed, the error that ended the prompt, or `TimeoutError` where
-    no answer came within `_ANSWER_BOUND_S` (`answers_bounded`)."""
+    no answer came within `pseudo_terminal.ANSWER_BOUND_S` (`answers_bounded`)."""
 
     def settle() -> str | EOFError | TimeoutError:
         if after is not None:
@@ -426,15 +417,20 @@ def _helper_high(fd: int) -> int:
 
 @pytest.fixture
 def high_descriptors(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Each pipe and duplicate made from now on numbered `_SELECT_LIMIT` or above, as in a
-    process that holds every descriptor below it, under a soft limit of open descriptors raised
-    to reach them and restored after."""
+    """Each descriptor opened, piped or duplicated from now on numbered `_SELECT_LIMIT` or above,
+    as in a process that holds every descriptor below it, under a soft limit of open descriptors
+    raised to reach them and restored after."""
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     reach = 2 * _SELECT_LIMIT
     if soft != resource.RLIM_INFINITY and soft < reach:
         raised = reach if hard == resource.RLIM_INFINITY else min(reach, hard)
         resource.setrlimit(resource.RLIMIT_NOFILE, (raised, hard))
-    piped, duplicated = os.pipe, os.dup
+    opened, piped, duplicated = os.open, os.pipe, os.dup
+
+    def high_open(
+        path: str | bytes | os.PathLike[str], flags: int, *args: Any, **kwargs: Any
+    ) -> int:
+        return _helper_high(opened(path, flags, *args, **kwargs))
 
     def high_pipe() -> tuple[int, int]:
         read, write = piped()
@@ -443,6 +439,7 @@ def high_descriptors(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     def high_dup(fd: int) -> int:
         return _helper_high(duplicated(fd))
 
+    monkeypatch.setattr(os, "open", high_open)
     monkeypatch.setattr(os, "pipe", high_pipe)
     monkeypatch.setattr(os, "dup", high_dup)
     try:
@@ -456,15 +453,19 @@ def test_a_settle_prompt_reads_its_code_at_descriptors_past_select_reach_as_getp
     terminal: pseudo_terminal.Terminal,
 ) -> None:
     """Every descriptor the reader of a settle's prompt waits on, the terminal's and its pipes',
-    is numbered `_SELECT_LIMIT` or above: a code typed is its answer, echo on after, as `getpass`
-    reads it at a terminal descriptor of the same reach."""
+    is numbered `_SELECT_LIMIT` or above (`high_descriptors`): a code typed is its answer, echo
+    on after, as `getpass` reads it at a terminal descriptor of the same reach. The reader's
+    error, where it cannot wait on such a descriptor, is the answer compared."""
     prompt = _PROMPT.encode()
     user = _helper_user(terminal, prompt, lambda: terminal.type(b"123456\n"))
     by_getpass = getpass.getpass(_PROMPT)
     user.join(_BOUND_S)
     terminal.taken(prompt + b"\r\n")
     user = _helper_user(terminal, prompt, lambda: terminal.type(b"123456\n"))
-    answer = asyncio.run(_helper_ask(threading.Event(), _PROMPT))
+    try:
+        answer: object = asyncio.run(_helper_ask(threading.Event(), _PROMPT))
+    except Exception as error:  # noqa: BLE001 - the error is the answer compared
+        answer = type(error).__name__, str(error)
     user.join(_BOUND_S)
 
     assert (by_getpass, answer, terminal.echo()) == ("123456", "123456", "echo on")
@@ -488,28 +489,38 @@ def test_a_runs_settles_that_ask_no_prompt_open_no_descriptor_for_prompts() -> N
 
 
 @pytest.mark.parametrize(
-    ("made_with", "on_the_main_thread"),
+    ("owner", "made_with", "on_the_main_thread", "refusal"),
     [
-        pytest.param("pipe", False, id="reader-wake-pipe"),
-        pytest.param("dup", True, id="ctrl-c-pipe-dup"),
+        pytest.param(os, "pipe", False, errno.EMFILE, id="reader-wake-pipe"),
+        pytest.param(os, "pipe", True, errno.EMFILE, id="ctrl-c-pipe"),
+        pytest.param(
+            asyncio.SelectorEventLoop, "add_reader", True, errno.ENOSPC, id="ctrl-c-watch"
+        ),
+        pytest.param(os, "dup", True, errno.EMFILE, id="ctrl-c-pipe-dup"),
     ],
 )
 def test_a_settle_prompt_whose_descriptor_cannot_be_made_fails_its_answer_at_once(
-    monkeypatch: pytest.MonkeyPatch, made_with: str, on_the_main_thread: bool
+    monkeypatch: pytest.MonkeyPatch,
+    owner: object,
+    made_with: str,
+    on_the_main_thread: bool,
+    refusal: int,
 ) -> None:
     """A descriptor the route of a settle's prompt makes for its read cannot be made, as at the
-    process's limit (`os.pipe` raises EMFILE on the reader's thread, or `os.dup` on the loop's):
-    the request's wait for the code ends within `_BOUND_S` with that error, not once a stop
-    gives it up, the run's stop stays clear, and no descriptor is left open."""
+    process's limit (EMFILE from `os.pipe` on the reader's thread, for its wake, or on the
+    loop's, for the pipe of Ctrl-Cs, or from `os.dup` on the loop's), or the loop cannot watch
+    the pipe of Ctrl-Cs (ENOSPC from `add_reader`, as at epoll's limit of watches): the
+    request's wait for the code ends within `_BOUND_S` with that error, not once a stop gives it
+    up, the run's stop stays clear, and no descriptor is left open."""
     pseudo_terminal.without_terminal(monkeypatch)
-    made = getattr(os, made_with)
+    made = getattr(owner, made_with)
 
-    def at_the_limit(*args: int) -> object:
+    def at_the_limit(*args: object) -> object:
         if (threading.current_thread() is threading.main_thread()) == on_the_main_thread:
-            raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+            raise OSError(refusal, os.strerror(refusal))
         return made(*args)
 
-    monkeypatch.setattr(os, made_with, at_the_limit)
+    monkeypatch.setattr(owner, made_with, at_the_limit)
     stop = threading.Event()
     took, outcomes = list[float](), list[object]()
 
@@ -535,7 +546,7 @@ def test_a_settle_prompt_whose_descriptor_cannot_be_made_fails_its_answer_at_onc
 
     assert took and took[0] < _BOUND_S, "the request waited for the code until a stop gave it up"
     assert [(type(outcome), getattr(outcome, "errno", None)) for outcome in outcomes] == [
-        (OSError, errno.EMFILE)
+        (OSError, refusal)
     ]
     assert (stop.is_set(), left) == (False, set()), (
         "a descriptor of the prompt's read was left open"
@@ -613,19 +624,74 @@ def test_an_interrupt_as_a_prompts_failure_sets_its_answer_leaves_no_request_wai
     assert outcomes == ["StoppedError"], "the request waited for a code after the wait ended"
 
 
+def _helper_opens_by_name(_monkeypatch: pytest.MonkeyPatch, _name: str) -> None:
+    """Stdin's terminal opens by its name `_name`."""
+
+
+def _helper_has_no_name(monkeypatch: pytest.MonkeyPatch, _name: str) -> None:
+    """No name is found for stdin's terminal (`os.ttyname` fails), as where its `/dev/pts` is
+    another mount's."""
+
+    def unnamed(_fd: int) -> str:
+        raise OSError(errno.ENODEV, os.strerror(errno.ENODEV))
+
+    monkeypatch.setattr(os, "ttyname", unnamed)
+
+
+def _helper_open_refused(refusal: int) -> Callable[[pytest.MonkeyPatch, str], None]:
+    """The open of stdin's terminal by its name failing with `refusal`."""
+
+    def refused(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+        opened = os.open
+
+        def at_its_name(
+            path: str | bytes | os.PathLike[str], flags: int, *args: Any, **kwargs: Any
+        ) -> int:
+            if path == name:
+                raise OSError(refusal, os.strerror(refusal))
+            return opened(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", at_its_name)
+
+    return refused
+
+
+def _helper_prompt_readers(before: set[threading.Thread]) -> list[str]:
+    """The name of each thread alive that reads a settle's prompt, not among `before`."""
+    return [
+        thread.name
+        for thread in threading.enumerate()
+        if thread.name == "pivot-credential-prompt" and thread not in before
+    ]
+
+
+@pytest.mark.parametrize(
+    "named",
+    [
+        pytest.param(_helper_opens_by_name, id="opens-by-name"),
+        pytest.param(_helper_has_no_name, id="no-name-found"),
+        pytest.param(_helper_open_refused(errno.EACCES), id="open-refused"),
+        pytest.param(_helper_open_refused(errno.EMFILE), id="no-descriptor-left"),
+    ],
+)
 def test_a_settle_prompt_at_a_terminal_on_stdin_alone_reads_as_getpass_and_a_stop_ends_it(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    named: Callable[[pytest.MonkeyPatch, str], None],
 ) -> None:
-    """No `/dev/tty` opens, but stdin is a terminal, as under `setsid`: a code typed at a
-    settle's prompt there is its answer, with the prompt and its end of line on stderr, as
-    `getpass` reads it at stdin; and where the request is given up while a second prompt reads,
-    as a stop of the run gives it up, that prompt ends within `_BOUND_S` with the terminal
-    echoing again, its answer failed as stopped."""
+    """No `/dev/tty` opens, but stdin is a terminal, as under `setsid`, which opens by its name,
+    or does not (no name is found for it, the open is refused, no descriptor is left), where it
+    is read on stdin's own descriptor: a code typed at a settle's prompt there is its answer,
+    with the prompt and its end of line on stderr, as `getpass` reads it at stdin; and where the
+    request is given up while a second prompt reads, as a stop of the run gives it up, that
+    prompt's read ends within `_BOUND_S`, the terminal echoing again and its reader's thread
+    done, its answer failed as stopped."""
     made = pseudo_terminal.Terminal()
     pseudo_terminal.without_terminal(monkeypatch)
+    named(monkeypatch, os.ttyname(made.tty))
     stdin = open(os.dup(made.tty), encoding="utf-8")  # noqa: SIM115 - closed at the row's end
     monkeypatch.setattr(sys, "stdin", stdin)
-    took = list[float]()
+    took, reading_on = list[float](), list[list[str]]()
 
     def types_once_it_reads(typed: bytes) -> threading.Thread:
         def user() -> None:
@@ -639,6 +705,7 @@ def test_a_settle_prompt_at_a_terminal_on_stdin_alone_reads_as_getpass_and_a_sto
         return typing
 
     async def given_up() -> str | EOFError | TimeoutError:
+        before = set(threading.enumerate())
         with prompts.on_the_main_loop(threading.Event()):
             show = prompts.where_shown()
             assert show is not None, "a run's loop on the main thread has no prompt route"
@@ -652,6 +719,10 @@ def test_a_settle_prompt_at_a_terminal_on_stdin_alone_reads_as_getpass_and_a_sto
             while made.echo() == "echo off" and time.monotonic() - ended < _BOUND_S:
                 await asyncio.sleep(0.01)
             took.append(time.monotonic() - ended)
+            ended = time.monotonic()
+            while _helper_prompt_readers(before) and time.monotonic() - ended < _BOUND_S:
+                await asyncio.sleep(0.01)
+            reading_on.append(_helper_prompt_readers(before))
             if made.echo() == "echo off":
                 made.type(b"\n")
             try:
@@ -677,4 +748,5 @@ def test_a_settle_prompt_at_a_terminal_on_stdin_alone_reads_as_getpass_and_a_sto
     assert (by_getpass, answer) == ("123456", "123456")
     assert settle_err == getpass_err == f"{_PROMPT}\n"
     assert took and took[0] < _BOUND_S, "the prompt read on with echo off after its stop"
+    assert reading_on == [[]], "the prompt's reader still read after its stop"
     assert (type(stopped), echo) == (prompts.StoppedError, "echo on")

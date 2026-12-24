@@ -1,4 +1,5 @@
-"""Shared fixtures for remote storage tests: S3 against moto, GCS against fake-gcs-server."""
+"""Shared fixtures for remote storage tests: S3 against moto, GCS against fake-gcs-server, and
+the process's terminal (`terminal`, `pseudo_terminal.Terminal`)."""
 
 from __future__ import annotations
 
@@ -11,9 +12,12 @@ from gcloud.aio import storage as gcloud_storage
 from pivot.cli import helpers as cli_helpers
 from pivot.remote import gcs
 from pivot.remote import storage as remote_mod
+from tests.remote import pseudo_terminal
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
+
+terminal = pseudo_terminal.terminal
 
 
 @pytest.fixture(autouse=True)

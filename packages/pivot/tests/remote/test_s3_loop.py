@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import _thread
 import asyncio
-import concurrent.futures
 import contextlib
 import errno
 import functools
@@ -37,8 +36,7 @@ from moto.sts import responses as sts_responses
 from pivot import exceptions, reads
 from pivot.executor import worker
 from pivot.remote import keys, prompts, run_cache, s3_loop, storage
-from tests.remote import pseudo_terminal
-from tests.remote import test_s3_object_reads as object_reads
+from tests.remote import moto_remote, pseudo_terminal
 
 if TYPE_CHECKING:
     import pathlib
@@ -49,8 +47,8 @@ if TYPE_CHECKING:
 _REFUSED_CODE, _HELD_CODE = "000000", "222222"
 
 # How long a row lets the S3 side wait for an MFA answer an interrupt should have settled
-# (`_helper_answers_bounded`), far past the second such a row takes
-_ANSWER_BOUND_S = 10.0
+# (`pseudo_terminal.answers_bounded`), far past the second such a row takes
+_ANSWER_BOUND_S = pseudo_terminal.ANSWER_BOUND_S
 _UNSETTLED = (
     "an interrupt left the S3 request's MFA answer unsettled, so the request waited for it "
     + "until the row's bound"
@@ -105,24 +103,6 @@ def _helper_later_request(remote: storage.S3Remote) -> str:
     return outcome[0] if outcome else "still running after 15 s"
 
 
-def _helper_answers_bounded(monkeypatch: pytest.MonkeyPatch) -> float:
-    """Bound each wait for a future's result that names no timeout, the S3 side's wait for an
-    MFA answer among them (`prompts.Asker.ask`), to `_ANSWER_BOUND_S`, and return when the
-    bound starts: a row whose interrupt leaves the answer unsettled ends past the bound, its
-    request failed, instead of waiting for the answer for ever and keeping the process from
-    exiting."""
-    result = concurrent.futures.Future.result
-
-    def bounded(self: concurrent.futures.Future[object], timeout: float | None = None) -> object:
-        return result(self, _ANSWER_BOUND_S if timeout is None else timeout)
-
-    monkeypatch.setattr(concurrent.futures.Future, "result", bounded)
-    return time.monotonic()
-
-
-terminal = pseudo_terminal.terminal
-
-
 # `getpass.getpass` as the standard library has it, before any row replaces it
 _GETPASS = getpass.getpass
 
@@ -155,7 +135,7 @@ def _helper_users_at(
             event.wait(10)
         time.sleep(0.2)
         for count in presses:
-            terminal.user_at(object_reads._MFA_PROMPT, count)
+            terminal.user_at(moto_remote.MFA_PROMPT, count)
 
     launcher = threading.Thread(target=users, daemon=True)
     launcher.start()
@@ -169,7 +149,7 @@ def test_a_forked_child_opens_its_client_while_the_parent_holds_that_remotes_cli
     forked then opens its own client of that remote before the parent lets its lock go."""
     parent_pid = os.getpid()
     opening, release = threading.Event(), threading.Event()
-    remote = object_reads._helper_s3(moto_services, monkeypatch)
+    remote = moto_remote.s3(moto_services, monkeypatch)
 
     async def credentials(_session: aiobotocore.session.AioSession) -> object:
         if os.getpid() == parent_pid:
@@ -245,17 +225,32 @@ def test_the_end_of_the_process_waits_for_no_stuck_s3_request(blocks: bool) -> N
 
 
 @pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
-@pytest.mark.parametrize("ending", ["thread-refused", "after-the-process-ended"])
+@pytest.mark.parametrize(
+    ("ending", "failure"),
+    [
+        pytest.param(
+            "thread-refused",
+            "Pivot could not start the thread of its S3 requests: can't start new thread",
+            id="thread-refused",
+        ),
+        pytest.param(
+            "after-the-process-ended",
+            "Pivot's S3 requests have ended: the process ends",
+            id="after-the-process-ended",
+        ),
+    ],
+)
 def test_an_s3_request_with_no_loop_to_run_on_is_a_remote_error_and_leaves_no_descriptor_open(
-    moto_services: Mapping[str, str], monkeypatch: pytest.MonkeyPatch, ending: str
+    moto_services: Mapping[str, str], monkeypatch: pytest.MonkeyPatch, ending: str, failure: str
 ) -> None:
     """The system refuses the thread of the process's loop of S3 requests, or that loop ended as
-    the process ends, which closed it: an object read fails with a `RemoteError`, as a remote
-    that cannot be reached does, which its callers handle (`status._object_bytes`, `run_cache`),
-    no descriptor of a loop that could not start stays open, and no request's coroutine is left
-    unawaited. A later read tries again where the thread was refused, and runs once the system
-    gives it one; one after the end of the process fails as the first did."""
-    remote = object_reads._helper_s3(
+    the process ends, which closed it: an object read fails with a `RemoteError` that says which,
+    as a remote that cannot be reached does, which its callers handle (`status._object_bytes`,
+    `run_cache`), not with the thread's own `RuntimeError`; no descriptor of a loop that could
+    not start stays open, and no request's coroutine is left unawaited. A later read tries again
+    where the thread was refused, and runs once the system gives it one; one after the end of the
+    process fails as the first did."""
+    remote = moto_remote.s3(
         moto_services, monkeypatch, lambda: aiobotocore.credentials.AioCredentials("a", "b")
     )
     ended = None
@@ -290,13 +285,14 @@ def test_an_s3_request_with_no_loop_to_run_on_is_a_remote_error_and_leaves_no_de
 
     assert left_open == opened
     assert ended is None or ended.loop.is_closed()
-    assert "S3 requests" in failed_message
-    assert next_request == ("ran" if ended is None else failed_message)
+    assert failed_message == failure
+    assert next_request == ("ran" if ended is None else failure)
     assert [
         str(warning.message) for warning in emitted if "was never awaited" in str(warning.message)
     ] == []
 
 
+@pytest.mark.usefixtures("terminal")
 @pytest.mark.parametrize("ending", ["answered", "at-end-of-input", "os-error", "refused-by-sts"])
 def test_an_mfa_code_is_asked_on_the_thread_that_asked_for_the_s3_request(
     tmp_path: pathlib.Path,
@@ -311,8 +307,9 @@ def test_an_mfa_code_is_asked_on_the_thread_that_asked_for_the_s3_request(
     fails the request with its error, with no asyncio callback error logged beside it, and
     leaves the remote a new session, so a later request of it shows a prompt and runs; the
     answered request's session keeps its credentials, which the later request uses unasked. Each
-    request gets 15 s."""
-    object_reads._helper_profile(tmp_path, monkeypatch, object_reads._MFA_PROFILES, "pivot-mfa")
+    request gets 15 s. Where Pivot's prompter is not the one asked, botocore's own `getpass`
+    reads at the pseudo-terminal (fixture `terminal`), never at the process's `/dev/tty`."""
+    moto_remote.use_profile(tmp_path, monkeypatch, moto_remote.MFA_PROFILES, "pivot-mfa")
     _helper_sts(monkeypatch)
     asked_on = list[str]()
     prompt = getpass.getpass
@@ -329,11 +326,11 @@ def test_an_mfa_code_is_asked_on_the_thread_that_asked_for_the_s3_request(
     monkeypatch.setattr(getpass, "getpass", prompter)
     if ending == "at-end-of-input":
         pseudo_terminal.without_terminal(monkeypatch)
-    remote = object_reads._helper_s3(moto_services, monkeypatch)
+    remote = moto_remote.s3(moto_services, monkeypatch)
     ended = list[str]()
 
     def asks() -> None:
-        asyncio.run(object_reads._helper_calls(lambda: remote.object_sizes(["0" * 16])))
+        asyncio.run(moto_remote.calls(lambda: remote.object_sizes(["0" * 16])))
         ended.append(threading.current_thread().name)
 
     expected_warning = (
@@ -373,9 +370,9 @@ def test_a_failed_session_renewal_leaves_the_request_the_failure_of_its_own_prom
     session, and that renewal fails too (here the profile it reads is gone): the request fails
     for its prompt, `EOFError`, named by its type as its text is empty, with the renewal's error
     as that failure's context, not in its place."""
-    object_reads._helper_profile(tmp_path, monkeypatch, object_reads._MFA_PROFILES, "pivot-mfa")
+    moto_remote.use_profile(tmp_path, monkeypatch, moto_remote.MFA_PROFILES, "pivot-mfa")
     monkeypatch.setattr(getpass, "getpass", _helper_at_end_of_input)
-    remote = object_reads._helper_s3(moto_services, monkeypatch)
+    remote = moto_remote.s3(moto_services, monkeypatch)
     renewal = botocore.exceptions.ProfileNotFound(profile="pivot-mfa")
 
     def gone(_session: aiobotocore.session.AioSession) -> bool:
@@ -404,15 +401,15 @@ def test_ctrl_c_at_an_mfa_prompt_under_asyncio_run_on_the_main_thread(
     the main task while the read goes on, echo still off; the second raises `KeyboardInterrupt`
     in the read, where `getpass` restores the terminal's echo, then out of `asyncio.run` once
     the request, its prompt failed as interrupted, ended, with no failed refresh of its
-    credentials logged.
-    The prompt gave no code, so a later request of the remote, asked on another thread, shows a
-    prompt there and runs within 15 s. An interrupt that left the answer unsettled fails the row
-    past `_ANSWER_BOUND_S` (`_helper_answers_bounded`), not by hanging."""
-    object_reads._helper_profile(tmp_path, monkeypatch, object_reads._MFA_PROFILES, "pivot-mfa")
+    credentials logged. The prompt gave no code, so a later request of the remote, asked on
+    another thread, shows a prompt there and runs within 15 s. An interrupt that left the answer
+    unsettled fails the row past `_ANSWER_BOUND_S` (`pseudo_terminal.answers_bounded`), not by
+    hanging."""
+    moto_remote.use_profile(tmp_path, monkeypatch, moto_remote.MFA_PROFILES, "pivot-mfa")
     caplog.set_level(logging.WARNING, logger="aiobotocore.credentials")
     asked_on = list[str]()
     monkeypatch.setattr(getpass, "getpass", _helper_prompter_at(terminal, asked_on, 2))
-    remote = object_reads._helper_s3(moto_services, monkeypatch)
+    remote = moto_remote.s3(moto_services, monkeypatch)
     seen = list[str]()
 
     async def command() -> None:
@@ -422,7 +419,7 @@ def test_ctrl_c_at_an_mfa_prompt_under_asyncio_run_on_the_main_thread(
             seen.append("cancelled")
             raise
 
-    started = _helper_answers_bounded(monkeypatch)
+    started = pseudo_terminal.answers_bounded(monkeypatch)
     ended = list[str]()
     try:
         asyncio.run(command())
@@ -457,13 +454,13 @@ def test_ctrl_c_at_an_mfa_prompt_on_a_loop_no_runner_cancels_leaves_no_s3_reques
     runner cancels it, so only the prompt's own failure of the answer (`prompts.prompt_for`)
     ends the request. The loop of S3 requests goes on, so a later request of the remote, asked
     on another thread, shows a prompt and runs within `_ANSWER_BOUND_S`."""
-    object_reads._helper_profile(tmp_path, monkeypatch, object_reads._MFA_PROFILES, "pivot-mfa")
+    moto_remote.use_profile(tmp_path, monkeypatch, moto_remote.MFA_PROFILES, "pivot-mfa")
     asked_on = list[str]()
     monkeypatch.setattr(getpass, "getpass", _helper_prompter_at(terminal, asked_on, 1))
-    remote = object_reads._helper_s3(moto_services, monkeypatch)
+    remote = moto_remote.s3(moto_services, monkeypatch)
     loop = asyncio.new_event_loop()
     request = loop.create_task(remote.object_sizes(["0" * 16]))
-    started = _helper_answers_bounded(monkeypatch)
+    started = pseudo_terminal.answers_bounded(monkeypatch)
     try:
         with pytest.raises(KeyboardInterrupt):
             loop.run_until_complete(request)
@@ -493,7 +490,7 @@ def test_an_mfa_prompt_given_up_before_it_showed_leaves_a_later_request_its_prom
     remote opens its later clients on a new session, so a later request of it, asked on another
     thread once the first one's refresh failed, gets its prompt there and runs. Each wait is at
     most 15 s."""
-    object_reads._helper_profile(tmp_path, monkeypatch, object_reads._MFA_PROFILES, "pivot-mfa")
+    moto_remote.use_profile(tmp_path, monkeypatch, moto_remote.MFA_PROFILES, "pivot-mfa")
     asked_on = list[str]()
 
     def prompter(_prompt: str) -> str:
@@ -509,7 +506,7 @@ def test_an_mfa_prompt_given_up_before_it_showed_leaves_a_later_request_its_prom
                 refused.set()
 
     monkeypatch.setattr(getpass, "getpass", prompter)
-    remote = object_reads._helper_s3(moto_services, monkeypatch)
+    remote = moto_remote.s3(moto_services, monkeypatch)
     holding, released = threading.Event(), threading.Event()
 
     async def hold() -> None:
@@ -562,9 +559,9 @@ def test_a_cancelled_mfa_ask_settles_its_pending_answer_before_a_later_request(
     caller ended, so the request is cancelled before any credentials came. Either way the caller
     ends cancelled, its request tasks end, and the remote is left a new session, so a later
     request shows a prompt and runs."""
-    object_reads._helper_profile(tmp_path, monkeypatch, object_reads._MFA_PROFILES, "pivot-mfa")
+    moto_remote.use_profile(tmp_path, monkeypatch, moto_remote.MFA_PROFILES, "pivot-mfa")
     sts_held = _helper_sts(monkeypatch)
-    remote = object_reads._helper_s3(moto_services, monkeypatch)
+    remote = moto_remote.s3(moto_services, monkeypatch)
     queued, showing, release, allow_prompt = (
         threading.Event(),
         threading.Event(),
@@ -732,12 +729,12 @@ def test_an_interrupt_as_an_mfa_prompt_returns_its_code_leaves_no_s3_request_wai
     requests both go on; no code reached the request, so a later request of the remote shows a
     prompt and runs, all within `_ANSWER_BOUND_S`. The loop of S3 requests is this row's own, as
     one left waiting would hang every later request."""
-    object_reads._helper_profile(tmp_path, monkeypatch, object_reads._MFA_PROFILES, "pivot-mfa")
+    moto_remote.use_profile(tmp_path, monkeypatch, moto_remote.MFA_PROFILES, "pivot-mfa")
     requests = s3_loop._S3Loop()
     monkeypatch.setattr(s3_loop, "_s3_loop", requests)
     asked_on = list[str]()
     monkeypatch.setattr(getpass, "getpass", _helper_interrupted_as_it_returns(asked_on, "asker"))
-    remote = object_reads._helper_s3(moto_services, monkeypatch)
+    remote = moto_remote.s3(moto_services, monkeypatch)
     raised = list[str]()
     left: list[Callable[[], None]] = []
 
@@ -749,7 +746,7 @@ def test_an_interrupt_as_an_mfa_prompt_returns_its_code_leaves_no_s3_request_wai
                 raised.append(type(error).__name__)
 
     asker = threading.Thread(target=asks, name="asker", daemon=True)
-    started = _helper_answers_bounded(monkeypatch)
+    started = pseudo_terminal.answers_bounded(monkeypatch)
     try:
         asker.start()
         asker.join(_ANSWER_BOUND_S)
@@ -771,7 +768,7 @@ def _helper_opened_and_asked(
     """Why an S3 remote refused to open; else `"ran"` where a request of it ran, or what that
     request raised, by type and text."""
     try:
-        remote = object_reads._helper_s3(moto_services, monkeypatch)
+        remote = moto_remote.s3(moto_services, monkeypatch)
     except exceptions.RemoteConnectionError as error:
         return str(error)
     try:
@@ -781,25 +778,38 @@ def _helper_opened_and_asked(
     return "ran"
 
 
+# What a request of a remote whose profile asks an MFA code raises where botocore's assume-role
+# provider keeps its prompter under another name (`_helper_opened_and_asked`)
+_NO_PROMPTER = (
+    "the request raised RemoteConnectionError: Cannot set up S3 access for "
+    + "s3://vr-relay-bucket/prefix: botocore's assume-role provider keeps no `_prompter` here, "
+    + "so Pivot cannot show its MFA prompt where Ctrl-C reaches it"
+)
+
+
 @pytest.mark.parametrize(
-    "profile",
-    ["pivot-mfa", "pivot-chained", "pivot-source"],
-    ids=["mfa-role", "role-over-an-mfa-role", "keys"],
+    ("profile", "outcome"),
+    [
+        pytest.param("pivot-mfa", _NO_PROMPTER, id="mfa-role"),
+        pytest.param("pivot-chained", _NO_PROMPTER, id="role-over-an-mfa-role"),
+        pytest.param("pivot-source", "ran", id="keys"),
+    ],
 )
 def test_a_botocore_whose_assume_role_provider_keeps_no_prompter_refuses_a_remote_that_asks_mfa(
     tmp_path: pathlib.Path,
     moto_services: Mapping[str, str],
     monkeypatch: pytest.MonkeyPatch,
     profile: str,
+    outcome: str,
 ) -> None:
     """Pivot replaces the MFA prompter botocore's assume-role provider keeps as `_prompter`. A
-    botocore that keeps it under another name (here `_mfa_prompter`) refuses, naming why, as its
-    first request opens a client, a remote whose profile asks an MFA code (its role's, or that of
-    the role it assumes its own from), where setting the old name would change nothing and every
-    MFA prompt would go back to the daemon thread of the loop of S3 requests; a remote whose
-    profile asks none runs."""
-    object_reads._helper_profile(
-        tmp_path, monkeypatch, object_reads._MFA_PROFILES + _CHAINED_ROLE, profile
+    botocore that keeps it under another name (here `_mfa_prompter`) opens the remote but fails
+    each request of it, naming why, as the request opens its client, where the remote's profile
+    asks an MFA code (its role's, or that of the role it assumes its own from): setting the old
+    name would change nothing, and every MFA prompt would go back to the daemon thread of the
+    loop of S3 requests. A request of a remote whose profile asks none runs."""
+    moto_remote.use_profile(
+        tmp_path, monkeypatch, moto_remote.MFA_PROFILES + _CHAINED_ROLE, profile
     )
     made = botocore.credentials.AssumeRoleProvider.__init__
 
@@ -812,12 +822,7 @@ def test_a_botocore_whose_assume_role_provider_keeps_no_prompter_refuses_a_remot
 
     monkeypatch.setattr(botocore.credentials.AssumeRoleProvider, "__init__", renamed)
 
-    outcome = _helper_opened_and_asked(moto_services, monkeypatch)
-
-    if profile == "pivot-source":
-        assert outcome == "ran"
-    else:
-        assert "keeps no `_prompter`" in outcome
+    assert _helper_opened_and_asked(moto_services, monkeypatch) == outcome
 
 
 @pytest.mark.parametrize("ending", ["given-up-before-prompt", "sts-refused-code"])
@@ -833,9 +838,9 @@ def test_a_queued_client_uses_a_new_session_after_the_first_mfa_resolution_faile
     run. The first refresh is held before its prompt until the second caller asks for the lock;
     the second refresh starts only after the first failed, so no scheduling order can make the
     second caller supply the first one's code."""
-    object_reads._helper_profile(tmp_path, monkeypatch, object_reads._MFA_PROFILES, "pivot-mfa")
+    moto_remote.use_profile(tmp_path, monkeypatch, moto_remote.MFA_PROFILES, "pivot-mfa")
     _helper_sts(monkeypatch)
-    remote = object_reads._helper_s3(moto_services, monkeypatch)
+    remote = moto_remote.s3(moto_services, monkeypatch)
     entered, queued, closed, release, first_failed = (threading.Event() for _ in range(5))
     frozen = aiobotocore.credentials.AioDeferredRefreshableCredentials.get_frozen_credentials
     client_lock = s3_loop.client_lock
@@ -935,21 +940,21 @@ def test_a_read_under_a_running_loop_shows_its_mfa_prompt_on_the_thread_that_cal
     goes on and the second ends it, echo restored, out of `asyncio.run`, with no thread left on
     the prompt and no pool thread left running; a later request of the remote asks again. An
     answer left unsettled fails the row past `_ANSWER_BOUND_S`, not by hanging."""
-    object_reads._helper_profile(tmp_path, monkeypatch, object_reads._MFA_PROFILES, "pivot-mfa")
+    moto_remote.use_profile(tmp_path, monkeypatch, moto_remote.MFA_PROFILES, "pivot-mfa")
     asked_on = list[str]()
     monkeypatch.setattr(
         getpass,
         "getpass",
         _helper_prompter_at(terminal, asked_on, 2 if ending == "two-ctrl-c" else 0),
     )
-    remote = object_reads._helper_s3(moto_services, monkeypatch)
+    remote = moto_remote.s3(moto_services, monkeypatch)
     held = list[bool]()
 
     async def calls_the_api() -> None:
         held.append(reads.run_async(lambda: remote.exists("0" * 16)))
         await asyncio.sleep(0)
 
-    started = _helper_answers_bounded(monkeypatch)
+    started = pseudo_terminal.answers_bounded(monkeypatch)
     if ending == "code-entered":
         asyncio.run(calls_the_api())
     else:
@@ -980,12 +985,12 @@ def test_a_request_the_api_forms_work_makes_after_its_waiters_second_ctrl_c_logs
     Two Ctrl-Cs at the first prompt end the call, echo restored: the first request fails as
     stopped, and the second, made once the waiting thread shows no more prompts, fails as given
     up; nothing is logged at WARNING or above for either, and no pool thread is left. Each wait
-    for an answer is bounded (`_helper_answers_bounded`)."""
-    object_reads._helper_profile(tmp_path, monkeypatch, object_reads._MFA_PROFILES, "pivot-mfa")
+    for an answer is bounded (`pseudo_terminal.answers_bounded`)."""
+    moto_remote.use_profile(tmp_path, monkeypatch, moto_remote.MFA_PROFILES, "pivot-mfa")
     caplog.set_level(logging.WARNING)
     asked_on = list[str]()
     monkeypatch.setattr(getpass, "getpass", _helper_prompter_at(terminal, asked_on, 2))
-    remotes = [object_reads._helper_s3(moto_services, monkeypatch) for _ in range(2)]
+    remotes = [moto_remote.s3(moto_services, monkeypatch) for _ in range(2)]
     failed = list[str]()
 
     async def two_requests() -> None:
@@ -999,7 +1004,7 @@ def test_a_request_the_api_forms_work_makes_after_its_waiters_second_ctrl_c_logs
         reads.run_async(two_requests)
         await asyncio.sleep(0)
 
-    started = _helper_answers_bounded(monkeypatch)
+    started = pseudo_terminal.answers_bounded(monkeypatch)
     with pytest.raises(KeyboardInterrupt):
         asyncio.run(calls_the_api())
     elapsed = time.monotonic() - started
@@ -1027,19 +1032,19 @@ def test_a_stage_helpers_read_under_asyncio_run_ends_its_mfa_prompt_at_the_worke
     running loop): its MFA prompt shows on the stage's thread, where the worker's SIGINT handler
     (`worker._interrupt_stage`) raises the stop at the first Ctrl-C, ending the prompt with echo
     restored. An answer left unsettled fails the row past `_ANSWER_BOUND_S`, not by hanging."""
-    object_reads._helper_profile(tmp_path, monkeypatch, object_reads._MFA_PROFILES, "pivot-mfa")
+    moto_remote.use_profile(tmp_path, monkeypatch, moto_remote.MFA_PROFILES, "pivot-mfa")
     asked_on = list[str]()
     monkeypatch.setattr(getpass, "getpass", _helper_prompter_at(terminal, asked_on, 1))
     monkeypatch.setattr(worker._stop, "stage_running", True)
     monkeypatch.setattr(worker._stop, "interrupted", False)
     monkeypatch.setattr(worker._stop, "stop_requested", False)
-    remote = object_reads._helper_s3(moto_services, monkeypatch)
+    remote = moto_remote.s3(moto_services, monkeypatch)
 
     async def stage_helper() -> None:
         reads.run_async(lambda: remote.exists("0" * 16))
 
     handler = signal.signal(signal.SIGINT, worker._interrupt_stage)
-    started = _helper_answers_bounded(monkeypatch)
+    started = pseudo_terminal.answers_bounded(monkeypatch)
     try:
         with pytest.raises(worker.WorkerTerminated):
             asyncio.run(stage_helper())
@@ -1072,9 +1077,9 @@ def test_a_runs_settle_thread_reads_its_mfa_prompt_on_a_prompt_thread_of_its_own
     answer left unsettled would keep it, and so the process's exit, waiting. A later request of
     the remote, on a thread of its own, asks with `getpass` there where the Ctrl-C left the
     remote no credentials."""
-    object_reads._helper_profile(tmp_path, monkeypatch, object_reads._MFA_PROFILES, "pivot-mfa")
-    terminal.user_at(object_reads._MFA_PROMPT, 0 if ending == "code-entered" else 1)
-    remote = object_reads._helper_s3(moto_services, monkeypatch)
+    moto_remote.use_profile(tmp_path, monkeypatch, moto_remote.MFA_PROFILES, "pivot-mfa")
+    terminal.user_at(moto_remote.MFA_PROMPT, 0 if ending == "code-entered" else 1)
+    remote = moto_remote.s3(moto_services, monkeypatch)
     settled = list[str]()
     stop = threading.Event()
     handlers = list[object]()
@@ -1100,7 +1105,7 @@ def test_a_runs_settle_thread_reads_its_mfa_prompt_on_a_prompt_thread_of_its_own
                 _thread.interrupt_main()
                 time.sleep(1)
 
-    started = _helper_answers_bounded(monkeypatch)
+    started = pseudo_terminal.answers_bounded(monkeypatch)
     if ending == "code-entered":
         anyio.run(run)
     else:
@@ -1109,7 +1114,7 @@ def test_a_runs_settle_thread_reads_its_mfa_prompt_on_a_prompt_thread_of_its_own
     ended.wait(2 * _ANSWER_BOUND_S)
     elapsed = time.monotonic() - started
     if ending != "code-entered":
-        terminal.user_at(object_reads._MFA_PROMPT, 0)
+        terminal.user_at(moto_remote.MFA_PROMPT, 0)
     later = _helper_later_request(remote)
 
     assert elapsed < _ANSWER_BOUND_S, _UNSETTLED
@@ -1146,10 +1151,10 @@ def test_two_settles_that_need_one_remotes_mfa_code_share_one_prompt(
     covers. One prompt shows at the terminal, its code typed only once both reads were asked;
     the code lets both reads finish. A prompt that never settles fails the row past
     `_ANSWER_BOUND_S`, not by hanging."""
-    object_reads._helper_profile(tmp_path, monkeypatch, object_reads._MFA_PROFILES, "pivot-mfa")
+    moto_remote.use_profile(tmp_path, monkeypatch, moto_remote.MFA_PROFILES, "pivot-mfa")
     reading = [threading.Event(), threading.Event()]
     users = _helper_users_at(terminal, [0], reading)
-    remote = object_reads._helper_s3(moto_services, monkeypatch)
+    remote = moto_remote.s3(moto_services, monkeypatch)
     settled = dict[str, str]()
 
     def settle(index: int) -> None:
@@ -1168,7 +1173,7 @@ def test_two_settles_that_need_one_remotes_mfa_code_share_one_prompt(
                 for index in (0, 1):
                     settles.start_soon(anyio.to_thread.run_sync, settle, index)
 
-    started = _helper_answers_bounded(monkeypatch)
+    started = pseudo_terminal.answers_bounded(monkeypatch)
     anyio.run(run)
     elapsed = time.monotonic() - started
     users.join(15)
@@ -1240,15 +1245,15 @@ def test_two_settles_on_remotes_of_their_own_ask_their_mfa_codes_in_turn(
     (`anyio.run` raises KeyboardInterrupt), the run's stop set, no second prompt shown, both
     reads ended by the stop (`exceptions.RunStopped`, so no settle reports a miss), nothing
     logged at WARNING or above and nothing handed to the loop's exception handler. Each wait
-    for an answer is bounded (`_helper_answers_bounded`)."""
-    object_reads._helper_profile(tmp_path, monkeypatch, object_reads._MFA_PROFILES, "pivot-mfa")
+    for an answer is bounded (`pseudo_terminal.answers_bounded`)."""
+    moto_remote.use_profile(tmp_path, monkeypatch, moto_remote.MFA_PROFILES, "pivot-mfa")
     caplog.set_level(logging.WARNING)
     # A read looks at the run's stop each second here, so the loop of S3 requests reaches the
     # second request's prompt before that read sees the stop, as it mostly does within 0.1 s
     monkeypatch.setattr(run_cache, "_STOP_POLL_SECONDS", 1.0)
     reading = [threading.Event(), threading.Event()]
     users = _helper_users_at(terminal, [0, 0] if ending == "code-entered" else [1], reading)
-    remotes = [object_reads._helper_s3(moto_services, monkeypatch) for _ in reading]
+    remotes = [moto_remote.s3(moto_services, monkeypatch) for _ in reading]
     stop = threading.Event()
     settled = dict[int, str]()
     done = [threading.Event(), threading.Event()]
@@ -1283,7 +1288,7 @@ def test_two_settles_on_remotes_of_their_own_ask_their_mfa_codes_in_turn(
             handlers.append(signal.getsignal(signal.SIGINT))
 
     original = signal.getsignal(signal.SIGINT)
-    started = _helper_answers_bounded(monkeypatch)
+    started = pseudo_terminal.answers_bounded(monkeypatch)
     if ending == "code-entered":
         anyio.run(run)
     else:
@@ -1326,10 +1331,10 @@ def test_a_settles_mfa_prompt_queued_on_the_main_loop_as_the_runs_stop_is_set_ne
     loop is busy, and the run's stop is set meanwhile, as when the run ends on an error: the
     prompt never shows (nothing opens the terminal), the read ends stopped
     (`exceptions.RunStopped`), and nothing is logged at WARNING or above or handed to the loop's
-    exception handler. Each wait for an answer is bounded (`_helper_answers_bounded`)."""
-    object_reads._helper_profile(tmp_path, monkeypatch, object_reads._MFA_PROFILES, "pivot-mfa")
+    exception handler. Each wait for an answer is bounded (`pseudo_terminal.answers_bounded`)."""
+    moto_remote.use_profile(tmp_path, monkeypatch, moto_remote.MFA_PROFILES, "pivot-mfa")
     caplog.set_level(logging.WARNING)
-    remote = object_reads._helper_s3(moto_services, monkeypatch)
+    remote = moto_remote.s3(moto_services, monkeypatch)
     stop, reading, asking, queued, done = (threading.Event() for _ in range(5))
     settled, errors = list[str](), list[str]()
 
@@ -1364,7 +1369,7 @@ def test_a_settles_mfa_prompt_queued_on_the_main_loop_as_the_runs_stop_is_set_ne
                 assert queued.wait(10)
                 stop.set()
 
-    started = _helper_answers_bounded(monkeypatch)
+    started = pseudo_terminal.answers_bounded(monkeypatch)
     anyio.run(run)
     done.wait(2 * _ANSWER_BOUND_S)
     elapsed = time.monotonic() - started
@@ -1397,8 +1402,8 @@ def test_a_row_read_stopped_while_its_mfa_prompt_shows_drops_the_code_that_promp
     prompt then gives is dropped, with nothing raised where it shows, nothing logged at WARNING
     or above and nothing handed to a loop's exception handler, and a later request of the
     remote shows a prompt and runs. Each wait for an answer is bounded
-    (`_helper_answers_bounded`)."""
-    object_reads._helper_profile(tmp_path, monkeypatch, object_reads._MFA_PROFILES, "pivot-mfa")
+    (`pseudo_terminal.answers_bounded`)."""
+    moto_remote.use_profile(tmp_path, monkeypatch, moto_remote.MFA_PROFILES, "pivot-mfa")
     pseudo_terminal.without_terminal(monkeypatch)
     caplog.set_level(logging.WARNING)
     stop, ended, done = threading.Event(), threading.Event(), threading.Event()
@@ -1412,7 +1417,7 @@ def test_a_row_read_stopped_while_its_mfa_prompt_shows_drops_the_code_that_promp
         return "123456"
 
     monkeypatch.setattr(getpass, "getpass", prompter)
-    remote = object_reads._helper_s3(moto_services, monkeypatch)
+    remote = moto_remote.s3(moto_services, monkeypatch)
 
     def read() -> None:
         try:
@@ -1429,7 +1434,7 @@ def test_a_row_read_stopped_while_its_mfa_prompt_shows_drops_the_code_that_promp
         with prompts.on_the_main_loop(stop):
             await anyio.to_thread.run_sync(read)
 
-    started = _helper_answers_bounded(monkeypatch)
+    started = pseudo_terminal.answers_bounded(monkeypatch)
     if route == "waiting-thread":
         asyncio.run(waits())
     else:
@@ -1474,12 +1479,12 @@ def test_a_settles_mfa_prompt_that_fails_on_its_own_is_logged_as_a_failed_refres
     refuses) is no interrupt and no stop: aiobotocore's warning of the failed refresh is logged
     with its error, the read ends with the miss the failure makes, and the run's stop stays
     clear."""
-    object_reads._helper_profile(tmp_path, monkeypatch, object_reads._MFA_PROFILES, "pivot-mfa")
+    moto_remote.use_profile(tmp_path, monkeypatch, moto_remote.MFA_PROFILES, "pivot-mfa")
     pseudo_terminal.without_terminal(monkeypatch)
     _helper_sts(monkeypatch)
     caplog.set_level(logging.WARNING, logger="aiobotocore.credentials")
     monkeypatch.setattr(getpass, "getpass", prompter)
-    remote = object_reads._helper_s3(moto_services, monkeypatch)
+    remote = moto_remote.s3(moto_services, monkeypatch)
     stop = threading.Event()
     settled = list[str]()
 
@@ -1490,7 +1495,7 @@ def test_a_settles_mfa_prompt_that_fails_on_its_own_is_logged_as_a_failed_refres
         with prompts.on_the_main_loop(stop):
             await anyio.to_thread.run_sync(settle)
 
-    started = _helper_answers_bounded(monkeypatch)
+    started = pseudo_terminal.answers_bounded(monkeypatch)
     anyio.run(run)
     elapsed = time.monotonic() - started
     logged = [
@@ -1513,13 +1518,13 @@ def test_an_interrupt_as_a_main_thread_prompt_returns_its_code_leaves_no_s3_requ
     `_ANSWER_BOUND_S`; a later request of the remote shows a prompt and runs. A run's settle
     prompt reads on a prompt thread of its own, which no interrupt reaches, so it has no such
     case (`tests/remote/test_prompts.py` holds its Ctrl-C)."""
-    object_reads._helper_profile(tmp_path, monkeypatch, object_reads._MFA_PROFILES, "pivot-mfa")
+    moto_remote.use_profile(tmp_path, monkeypatch, moto_remote.MFA_PROFILES, "pivot-mfa")
     asked_on = list[str]()
     ended = threading.Event()
     monkeypatch.setattr(
         getpass, "getpass", _helper_interrupted_as_it_returns(asked_on, "MainThread")
     )
-    remote = object_reads._helper_s3(moto_services, monkeypatch)
+    remote = moto_remote.s3(moto_services, monkeypatch)
 
     async def waits() -> None:
         try:
@@ -1527,7 +1532,7 @@ def test_an_interrupt_as_a_main_thread_prompt_returns_its_code_leaves_no_s3_requ
         finally:
             ended.set()
 
-    started = _helper_answers_bounded(monkeypatch)
+    started = pseudo_terminal.answers_bounded(monkeypatch)
     with _helper_tracing(), pytest.raises(KeyboardInterrupt):
         asyncio.run(waits())
     ended.wait(2 * _ANSWER_BOUND_S)

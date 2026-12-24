@@ -6,21 +6,27 @@ own, still shows its libraries' lines on stderr."""
 
 from __future__ import annotations
 
+import asyncio
 import getpass
+import io
+import json
 import logging
+import logging.handlers
 import re
+import selectors
 import sys
 import threading
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, override
 
+import aioboto3
 import aiobotocore.session
 import pytest
 
-from pivot import cli, skip
+from pivot import cli, library_logs, skip
 from pivot.executor import settle
 from pivot.remote import run_cache
 from tests import buckets, conftest, helpers
-from tests.remote import test_s3_object_reads as object_reads
+from tests.remote import moto_remote
 
 if TYPE_CHECKING:
     import pathlib
@@ -67,7 +73,7 @@ def _helper_status_read(
     """`pivot status --remote-run-cache` reads p/first's row on the remote at `url`, in a
     project under `root`; a prediction keeps no line for a stage's output."""
     with conftest.isolated_pivot_dir(runner, root) as project:
-        object_reads._helper_one_stage_project(project, url)
+        moto_remote.one_stage_project(project, url)
         arguments = ["--verbose"] if verbose else []
         result = runner.invoke(cli.cli, [*arguments, "status", "--remote-run-cache", "--json"])
     assert result.exit_code == 0, result.output
@@ -102,8 +108,8 @@ def test_a_runs_settle_read_of_its_remote_shows_no_library_line(
     `pivot status --remote-run-cache`, whose read is no run's, still shows the libraries' lines,
     a WARNING and those below it."""
     (tmp_path / "aws").mkdir()
-    object_reads._helper_profile(tmp_path / "aws", monkeypatch, object_reads._MFA_PROFILES, profile)
-    url = object_reads._helper_s3(moto_services, monkeypatch).url
+    moto_remote.use_profile(tmp_path / "aws", monkeypatch, moto_remote.MFA_PROFILES, profile)
+    url = moto_remote.s3(moto_services, monkeypatch).url
     shown = list[tuple[str, int, str]]()
 
     def answered(_prompt: str) -> str:
@@ -180,19 +186,19 @@ def test_a_repro_that_restores_its_stage_from_the_remote_run_cache_prints_pivots
     its own process, so the INFO lines of the libraries that read it still show on its stderr."""
     bucket = buckets.reached_s3_bucket(moto_services["s3"], monkeypatch)
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
-        object_reads._helper_one_stage_project(root, bucket.remote.url)
+        moto_remote.one_stage_project(root, bucket.remote.url)
         for command in (["repro"], ["push", "--remote-run-cache"]):
             pushed = runner.invoke(cli.cli, command)
             assert pushed.exit_code == 0, pushed.output
     written = _helper_written(monkeypatch)
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
-        object_reads._helper_one_stage_project(root, bucket.remote.url)
+        moto_remote.one_stage_project(root, bucket.remote.url)
         restored = runner.invoke(cli.cli, [*options, "repro", "--remote-run-cache", "--json"])
         restoring = _helper_libraries(written)
         again = runner.invoke(cli.cli, [*options, "repro", "--remote-run-cache", "--json"])
         reading_none = _helper_libraries(written)
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
-        object_reads._helper_one_stage_project(root, bucket.remote.url)
+        moto_remote.one_stage_project(root, bucket.remote.url)
         status = runner.invoke(cli.cli, [*options, "status", "--remote-run-cache", "--json"])
     shown = {
         message
@@ -254,7 +260,7 @@ def _helper_restoring(tmp_path: pathlib.Path, endpoint: str, credentials: str) -
     bucket = buckets.s3_bucket(endpoint)
     base = {"AWS_ENDPOINT_URL": endpoint, "AWS_DEFAULT_REGION": "us-east-1", "COLUMNS": "1000"}
     root, home = helpers.git_project(tmp_path)
-    (root / "pipeline.py").write_text(object_reads._ONE_STAGE)
+    (root / "pipeline.py").write_text(moto_remote.ONE_STAGE)
     (root / ".gitignore").write_text("/data/p/\n__pycache__/\n")
     (root / "data" / "raw").mkdir(parents=True)
     (root / "data" / "raw" / "in.txt").write_text("hello\n")
@@ -401,12 +407,14 @@ def test_a_library_info_of_a_runs_row_read_shows_on_no_stream(
     tmp_path: pathlib.Path, moto_services: Mapping[str, str]
 ) -> None:
     """A run's settle reads p/first's row through credentials that need no refresh, so the read
-    logs only INFO records of its libraries, among them botocore's "Found endpoint for s3"
-    that `pivot status --remote-run-cache` shows on stderr, its read its own. The run shows
+    logs only INFO records of its libraries, among them botocore's line naming the endpoint
+    (`_helper_opening_logs`), which `pivot status --remote-run-cache` shows on stderr, its read
+    its own. The run shows
     none of them, in the report, the `--show-output` stream, the JSON events or on stderr: each
     output is the lines `main` gives for the same runs, but for the JSON events `main` gives a
     restored stage (a `stage_start` too)."""
     made = _helper_restoring(tmp_path, moto_services["s3"], "info")
+    _, endpoint_line = _helper_opening_logs(moto_services["s3"])
     status = helpers.run_pivot(
         made.clone, made.home, "status", "--remote-run-cache", extra_env=made.env
     )
@@ -416,7 +424,7 @@ def test_a_library_info_of_a_runs_row_read_shows_on_no_stream(
         for name, (arguments, changed) in _RUNS.items()
     }
 
-    assert "Found endpoint for s3 via: environment_global." in status.stderr, status.stderr
+    assert endpoint_line in status.stderr, (endpoint_line, status.stderr)
     assert shown == {
         "restored": ([_CACHED], _RESTORED_SUMMARY),
         "restored --show-output": ([_CACHED], _RESTORED_SUMMARY),
@@ -427,41 +435,45 @@ def test_a_library_info_of_a_runs_row_read_shows_on_no_stream(
     }
 
 
-# The DEBUG lines botocore logs as a command opens an S3 session, renaming its events
-_RENAMED_EVENTS = [
-    f"Changing event name from {old} to {new}"
-    for old, new in (
-        ("creating-client-class.iot-data", "creating-client-class.iot-data-plane"),
-        ("before-call.apigateway", "before-call.api-gateway"),
-        ("request-created.machinelearning.Predict", "request-created.machine-learning.Predict"),
-        (
-            "before-parameter-build.autoscaling.CreateLaunchConfiguration",
-            "before-parameter-build.auto-scaling.CreateLaunchConfiguration",
-        ),
-        ("before-parameter-build.route53", "before-parameter-build.route-53"),
-        ("request-created.cloudsearchdomain.Search", "request-created.cloudsearch-domain.Search"),
-        (
-            "docs.*.autoscaling.CreateLaunchConfiguration.complete-section",
-            "docs.*.auto-scaling.CreateLaunchConfiguration.complete-section",
-        ),
-        (
-            "before-parameter-build.logs.CreateExportTask",
-            "before-parameter-build.cloudwatch-logs.CreateExportTask",
-        ),
-        (
-            "docs.*.logs.CreateExportTask.complete-section",
-            "docs.*.cloudwatch-logs.CreateExportTask.complete-section",
-        ),
-        (
-            "before-parameter-build.cloudsearchdomain.Search",
-            "before-parameter-build.cloudsearch-domain.Search",
-        ),
-        (
-            "docs.*.cloudsearchdomain.Search.complete-section",
-            "docs.*.cloudsearch-domain.Search.complete-section",
-        ),
+def _helper_opening_logs(endpoint: str) -> tuple[list[str], str]:
+    """The DEBUG lines the libraries log in this process as a command opens an S3 session, and
+    the INFO line botocore logs naming the endpoint as a client of it opens at `endpoint`, as the
+    botocore that runs words them, so a row compares a command's stderr with them, not with a
+    copy of one botocore's text. The environment is put back before a command runs."""
+    root = logging.getLogger()
+    kept = logging.handlers.BufferingHandler(capacity=100_000)
+    level = root.level
+    with pytest.MonkeyPatch.context() as patched:
+        for name, value in (
+            ("AWS_ENDPOINT_URL", endpoint),
+            ("AWS_ACCESS_KEY_ID", "testing"),
+            ("AWS_SECRET_ACCESS_KEY", "testing"),
+            ("AWS_DEFAULT_REGION", "us-east-1"),
+        ):
+            patched.setenv(name, value)
+        root.addHandler(kept)
+        root.setLevel(logging.DEBUG)
+        try:
+            session = aioboto3.Session()
+            opened = len(kept.buffer)
+
+            async def open_client() -> None:
+                async with session.client("s3"):
+                    pass
+
+            asyncio.run(open_client())
+        finally:
+            root.setLevel(level)
+            root.removeHandler(kept)
+    session_lines = [
+        record.getMessage() for record in kept.buffer[:opened] if record.levelno == logging.DEBUG
+    ]
+    endpoint_line = next(
+        record.getMessage()
+        for record in kept.buffer[opened:]
+        if record.levelno == logging.INFO and record.name == "botocore.configprovider"
     )
-]
+    return session_lines, endpoint_line
 
 
 def test_a_verbose_repro_prints_the_lines_main_prints(
@@ -471,17 +483,18 @@ def test_a_verbose_repro_prints_the_lines_main_prints(
     p/first from the row another clone pushed, through credentials whose advisory refresh fails
     once. Each prints the lines `main` gives for the same run: on stdout the stage, and the
     library's WARNING streamed under the stage's name with `--show-output`; on stderr the
-    libraries' DEBUG lines of opening the remote as the command starts and of the run's event
-    loop, and none of the row read, whose credential providers, the IMDS endpoint botocore
-    chooses among them, are built as its client opens. Pivot's own line that the state
-    directory's filesystem keeps no walk memo shows only where the test runs on such a
+    libraries' DEBUG lines of opening the remote as the command starts (`_helper_opening_logs`)
+    and of the run's event loop, and none of the row read, whose credential providers, the IMDS
+    endpoint botocore chooses among them, are built as its client opens. Pivot's own line that
+    the state directory's filesystem keeps no walk memo shows only where the test runs on such a
     filesystem, so it is left out."""
     made = _helper_restoring(tmp_path, moto_services["s3"], "warning")
+    session_lines, _ = _helper_opening_logs(moto_services["s3"])
     stderr = [
         "Project root: <tmp>/b/project",
         _DISCOVERED,
-        *_RENAMED_EVENTS,
-        "Using selector: EpollSelector",
+        *session_lines,
+        f"Using selector: {selectors.DefaultSelector.__name__}",
         "",
         "Summary: 0 ran, 1 cached, 0 blocked, 0 failed [<t> total]",
     ]
@@ -498,3 +511,162 @@ def test_a_verbose_repro_prints_the_lines_main_prints(
         "-v": ([_CACHED], stderr),
         "-v --show-output": ([f"[p/first] {_ADVISORY_WARNING}", _CACHED], stderr),
     }
+
+
+class _Shown(logging.Handler):
+    """A root handler that filters as the CLI's stderr handler does (`library_logs.shown`): the
+    messages of the records it shows."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.addFilter(library_logs.shown)
+        self.messages: list[str] = []
+
+    @override
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
+class _Ending(logging.Handler):
+    """A root handler of the program's that, as it handles the record whose message is `message`,
+    lets another read's block end (`leave`) and waits until it has (`left`)."""
+
+    def __init__(self, message: str, leave: threading.Event, left: threading.Event) -> None:
+        super().__init__()
+        self._message: str = message
+        self._leave: threading.Event = leave
+        self._left: threading.Event = left
+
+    @override
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.getMessage() == self._message:
+            self._leave.set()
+            assert self._left.wait(10), "the other read's block did not end"
+
+
+def test_a_library_warning_of_a_settle_read_keeps_its_line_while_another_reads_block_ends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two settle reads at once. Read B's library WARNING is handled by a handler of the program's
+    on the root that came after read A began; while it is, read A's block ends. B's warning still
+    gives B its line, once, and A none, and a handler that filters as the CLI's does shows
+    neither read's library record."""
+    root = logging.getLogger()
+    shown = _Shown()
+    monkeypatch.setattr(root, "handlers", [shown])
+    level = root.level
+    root.setLevel(logging.INFO)
+    a_in, a_leave, a_left = threading.Event(), threading.Event(), threading.Event()
+    kept: dict[str, list[str]] = {}
+
+    def read_a() -> None:
+        with library_logs.kept_for_stage() as lines:
+            a_in.set()
+            a_leave.wait(10)
+        kept["a"] = lines
+        a_left.set()
+
+    def read_b() -> None:
+        with library_logs.kept_for_stage() as lines:
+            logging.getLogger("botocore.credentials").warning("B: a library warning")
+        kept["b"] = lines
+
+    a = threading.Thread(target=read_a)
+    try:
+        a.start()
+        assert a_in.wait(10)
+        root.addHandler(_Ending("B: a library warning", a_leave, a_left))
+        b = threading.Thread(target=read_b)
+        b.start()
+        b.join(10)
+        a_leave.set()
+        a.join(10)
+    finally:
+        root.setLevel(level)
+
+    assert kept == {"a": [], "b": ["WARNING: B: a library warning"]}
+    assert shown.messages == []
+
+
+def test_a_program_with_no_logging_set_up_prints_every_record_but_a_reads_library_lines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A program that runs the engine in its own process and set up no logging (no root handler,
+    root at WARNING), while one settle read's block is open on another thread: Python's last
+    resort prints the engine's warning for another stage, a library's warning logged on another
+    thread, and Pivot's own warning inside the block, as `main` printed them; the library's
+    warning inside the block it does not print, and the block keeps that warning's line. The
+    libraries are aiohttp's, whose loggers hold no handler (botocore's hold a `NullHandler`, so
+    the last resort never takes their records)."""
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "handlers", [])
+    level = root.level
+    root.setLevel(logging.WARNING)
+    err = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", err)
+    inside, logged = threading.Event(), threading.Event()
+    kept: list[str] = []
+
+    def read() -> None:
+        with library_logs.kept_for_stage() as lines:
+            inside.set()
+            assert logged.wait(10)
+            logging.getLogger("pivot.remote.run_cache").warning("own, inside the block")
+            logging.getLogger("aiohttp.client").warning("library, inside the block")
+        kept.extend(lines)
+
+    reader = threading.Thread(target=read)
+    try:
+        reader.start()
+        assert inside.wait(10)
+        logging.getLogger("pivot.engine.engine").warning("p/other: remote run cache miss")
+        other = threading.Thread(
+            target=lambda: logging.getLogger("aiohttp.access").warning("library, another thread")
+        )
+        other.start()
+        other.join(10)
+        logged.set()
+        reader.join(10)
+    finally:
+        root.setLevel(level)
+
+    assert err.getvalue().splitlines() == [
+        "p/other: remote run cache miss",
+        "library, another thread",
+        "own, inside the block",
+    ]
+    assert kept == ["WARNING: library, inside the block"]
+
+
+def test_a_library_record_its_message_cannot_take_raises_into_no_row_read(
+    tmp_path: pathlib.Path,
+    moto_services: Mapping[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    runner: click.testing.CliRunner,
+) -> None:
+    """As `pivot status` and then `pivot repro` read p/first's row through the profile's keys,
+    a library logs a WARNING whose arguments its message cannot take, then one it can. The
+    library's call returns, as where a stage's worker read the row (its handler drops a record
+    it cannot format): the run finds no row and runs the stage as the prediction says, with
+    the prediction's reason, and exits 0."""
+    (tmp_path / "aws").mkdir()
+    moto_remote.use_profile(tmp_path / "aws", monkeypatch, moto_remote.MFA_PROFILES, "pivot-source")
+    remote = moto_remote.s3(moto_services, monkeypatch)
+    resolve = aiobotocore.session.AioSession.get_credentials
+
+    async def logging_as_it_resolves(session: aiobotocore.session.AioSession) -> object:
+        logging.getLogger("botocore.pivot_row").warning("two arguments %s %s", "only one")
+        logging.getLogger("botocore.pivot_row").warning("a library's warning")
+        return await resolve(session)
+
+    monkeypatch.setattr(aiobotocore.session.AioSession, "get_credentials", logging_as_it_resolves)
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        moto_remote.one_stage_project(root, remote.url)
+        status = runner.invoke(cli.cli, ["status", "--remote-run-cache", "--json"])
+        repro = runner.invoke(cli.cli, ["repro", "--remote-run-cache", "--json"])
+
+    assert (status.exit_code, repro.exit_code) == (0, 0), (status.output, repro.output)
+    (predicted,) = [row for row in json.loads(status.stdout)["stages"] if row["name"] == "p/first"]
+    ran = helpers.completed_stages(repro.stdout)["p/first"]
+    assert predicted["outcome"] == "run", predicted
+    assert (ran["outcome"], ran["reason"]) == (predicted["outcome"], predicted["reason"])

@@ -366,13 +366,15 @@ def _search_locations(
 def _zip_directories_kept() -> Iterator[None]:
     """Remove, as the lookup inside ends, each key added to zipimport's directory cache while it
     ran, so the lookup leaves no key of its own there: a finder it asks as it is (a program's
-    path hook or finder, or zipimport's own once the program replaced zipimport code on the data
-    path) reads an archive's directory into the cache. A key such a finder removes or replaces,
-    and an edit program code makes there, stay as they are left (the case of a finder that is
-    not Python's own); Pivot's own lookup writes nothing there. A key another thread of this
-    process adds while the lookup runs is removed with the lookup's own, and that thread then
-    reads that archive's directory from the disk again at its next read of it. The lookup records
-    no archive such a finder reads, so it cannot tell its own keys from that thread's."""
+    path hook or finder, zipimport's own of an archive the run's writes leave untouched, held or
+    made by zipimport's hook, or zipimport's own of any archive once the program replaced
+    zipimport code on the data path) reads an archive's directory into the cache. A key such a
+    finder removes or replaces, and an edit program code makes there, stay as they are left (the
+    case of a finder that is not Python's own); Pivot's own lookup writes nothing there. A key
+    another thread of this process adds while the lookup runs is removed with the lookup's own,
+    and that thread then reads that archive's directory from the disk again at its next read of
+    it. The lookup records no archive such a finder reads, so it cannot tell its own keys from
+    that thread's."""
     held = cast("dict[str, object]", vars(zipimport)["_zip_directory_cache"])
     found = set(held)
     try:
@@ -490,10 +492,12 @@ def _held_finder(entry: str) -> object:
     new worker's path hooks would not make: the one `sys.path_importer_cache` holds for an
     absolute entry, unless the hooks make that same finder (`_hooks_make`). None for any other
     entry, a relative one included (a new worker makes its own in this working directory): the
-    overlay then makes the finder a new worker's path hooks make, reading the entry through its
-    backend (`restored_load.Overlay._route`), so no hook reads the disk past the view, and
-    the answer is the same whether this process has made that finder yet or not, or dropped it
-    since (`importlib.invalidate_caches`, an import session's end)."""
+    overlay then makes the finder a new worker's path hooks make (`restored_load.Overlay._route`),
+    reading the entry through its backend, except an archive the run's writes leave untouched,
+    which zipimport's own hook reads, so no hook reads the disk past the view. The answer is the
+    same whether this process has made that finder yet or not, or dropped it since
+    (`importlib.invalidate_caches`, an import session's end), except that zipimport's hook takes
+    an untouched archive's directory from zipimport's cache where this process holds one."""
     if not os.path.isabs(entry):
         return None
     held = sys.path_importer_cache.get(entry)

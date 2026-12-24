@@ -61,6 +61,7 @@ from pivot import (
     exceptions,
     fingerprint,
     gc_guard,
+    library_logs,
     loaded_source,
     loaders,
     metrics,
@@ -986,7 +987,7 @@ class _QueueLoggingHandler(logging.Handler):
         super().__init__(level=level)
         self._stage_name = stage_name
         self._queue = output_queue
-        self.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
+        self.setFormatter(logging.Formatter(library_logs.LINE_FORMAT))
 
     @override
     def emit(self, record: logging.LogRecord) -> None:

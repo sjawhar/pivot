@@ -314,6 +314,10 @@ class RunStopped(BaseException):  # noqa: N818 - names the event, as KeyboardInt
     passes cancellation: a settle's stage ends cancelled, with no decision, as an expansion's
     template does, and a removal removes no more instances."""
 
+    # The lines of the libraries' warnings a stopped settle's row read logged before the stop,
+    # which its stage shows where it had started (``settle.settle_stage``)
+    remote_logs: tuple[str, ...] = ()
+
 
 class UnsendableValueError(PivotError, pickle.PicklingError):
     """Raised while the coordinator pickles a stage for its worker, before the stage runs, for an

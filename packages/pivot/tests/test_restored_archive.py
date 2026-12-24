@@ -874,9 +874,10 @@ def test_a_held_lookup_then_a_hooked_one_read_an_untouched_archive_once(
     tmp_path: pathlib.Path, mocker: "MockerFixture"
 ) -> None:
     """One lookup of a child asks zipimport's own finder held for `lib.zip`, which the run's
-    writes leave untouched; a later one, with no finder held, makes the finder a worker's path
-    hooks make, which reads the archive's directory. The archive is read once, its directory
-    once, and the later lookup finds the module."""
+    writes leave untouched; a later one, with no finder held, asks the finder zipimport's own
+    path hook makes, which reads the archive's directory itself, as the held one does. The
+    archive is read once, for the answer of its bytes, no lookup reads its directory through
+    Pivot's table, and the later lookup finds the module with zipimport's own loader."""
     data = _helper_archive({"ra_twice.py": (b"VALUE = 1\n", zipfile.ZIP_STORED)})
     archive = tmp_path / "lib.zip"
     archive.write_bytes(data)
@@ -894,5 +895,6 @@ def test_a_held_lookup_then_a_hooked_one_read_an_untouched_archive_once(
 
     assert held is not None and hooked is not None
     assert hooked.origin == str(archive / "ra_twice.py")
+    assert type(hooked.loader) is zipimport.zipimporter
     assert [call.args[1] for call in reads.call_args_list] == [str(archive)]
-    assert tables.call_count == 1
+    assert tables.call_count == 0

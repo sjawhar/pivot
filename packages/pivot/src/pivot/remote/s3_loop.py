@@ -218,8 +218,9 @@ def _prompted(prompt: str) -> str:
 def asks_mfa(session: AioSession) -> bool:
     """Whether resolving the credentials of the profile `session` uses asks an MFA code: that
     profile, or a role profile it assumes its role from, assumes a role with an MFA device. It
-    reads the profile's configuration alone, so AWS_PROFILE naming a missing profile fails here,
-    and builds none of botocore's credential providers."""
+    reads the profile's configuration alone and builds none of botocore's credential providers;
+    a profile missing from the configuration asks none here (AWS_PROFILE naming one fails as
+    `aioboto3.Session` wraps the session, `storage.S3Remote._new_session`)."""
     profiles = session.full_config.get("profiles", {})
     name: str | None = session.get_config_variable("profile") or "default"
     seen = set[str]()

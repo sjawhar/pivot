@@ -1,8 +1,7 @@
 """Pivot's S3 requests, each run on the process's one loop of them (`s3_loop`) whichever thread
 or loop asks: the reads of objects it asks for on several threads at once, as
 `object_answers.ObjectBytes` asks for the objects a child's records name by digest alone, and
-every other call of a command, so each remote's one session resolves its credentials once. The
-remote, profiles and project the other files of `tests/remote/` share are made here."""
+every other call of a command, so each remote's one session resolves its credentials once."""
 
 from __future__ import annotations
 
@@ -26,37 +25,16 @@ from typing import TYPE_CHECKING, cast, override
 import aiobotocore.credentials
 import aiobotocore.session
 import pytest
-import yaml
 
 from pivot import exceptions, reads
 from pivot.remote import keys, run_cache, s3_loop, storage
 from pivot.storage import cache
+from tests.remote import moto_remote, pseudo_terminal
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Coroutine, Iterator, Mapping
 
     from types_aiobotocore_s3 import S3Client
-
-
-def _helper_s3(
-    moto_services: Mapping[str, str],
-    monkeypatch: pytest.MonkeyPatch,
-    credentials: Callable[[], object] | None = None,
-) -> storage.S3Remote:
-    """An S3 remote on moto; where `credentials` is given, each session resolves its credentials
-    once, as `credentials` makes them."""
-    monkeypatch.setenv("AWS_ENDPOINT_URL", moto_services["s3"])
-    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
-    if credentials is not None:
-        made = dict[aiobotocore.session.AioSession, object]()
-
-        async def get_credentials(session: aiobotocore.session.AioSession) -> object:
-            if session not in made:
-                made[session] = credentials()
-            return made[session]
-
-        monkeypatch.setattr(aiobotocore.session.AioSession, "get_credentials", get_credentials)
-    return storage.S3Remote("s3://vr-relay-bucket/prefix")
 
 
 def _helper_read(remote: storage.S3Remote, digest: str) -> tuple[list[object], dict[str, bytes]]:
@@ -131,14 +109,14 @@ def test_two_s3_calls_from_two_loops_that_meet_a_refresh_of_credentials_both_end
         resolved.append(credentials)
         return credentials
 
-    remote = _helper_s3(moto_services, monkeypatch, expired)
+    remote = moto_remote.s3(moto_services, monkeypatch, expired)
     ended = list[str]()
 
     def caller(
         name: str, call: Callable[[], Coroutine[object, object, object]]
     ) -> threading.Thread:
         def run() -> None:
-            reads.run_async(lambda: _helper_calls(call))
+            reads.run_async(lambda: moto_remote.calls(call))
             ended.append(name)
 
         return threading.Thread(target=run, daemon=True)
@@ -175,27 +153,12 @@ print(json.dumps({"Version": 1, "AccessKeyId": "a", "SecretAccessKey": "b"}))
 """
 
 
-def _helper_profile(
-    root: pathlib.Path, monkeypatch: pytest.MonkeyPatch, profiles: str, profile: str
-) -> None:
-    """The AWS config file `profiles`, `profile` the profile in use, with no shared credentials
-    file and no keys in the environment."""
-    config, shared = root / "config", root / "credentials"
-    config.write_text(profiles)
-    shared.write_text("")
-    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
-    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(shared))
-    monkeypatch.setenv("AWS_PROFILE", profile)
-    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
-        monkeypatch.delenv(name, raising=False)
-
-
 def _helper_counted_profile(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib.Path:
     """An AWS profile whose credentials come from a `credential_process` that counts its runs:
     the file each run writes a line to."""
     script, runs = root / "credentials.py", root / "runs"
     script.write_text(_COUNTED_CREDENTIALS)
-    _helper_profile(
+    moto_remote.use_profile(
         root,
         monkeypatch,
         f"[profile pivot-reads]\ncredential_process = {sys.executable} {script} {runs}\n",
@@ -205,14 +168,6 @@ def _helper_counted_profile(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch)
 
 
 _STAGE, _RUN_KEY = "train", "0" * 64
-
-
-async def _helper_calls(*calls: Callable[[], Coroutine[object, object, object]]) -> None:
-    """Await each of `calls` in turn, each one's `RemoteError` (the bucket stands nowhere)
-    dropped: what is counted is the credentials each resolves."""
-    for call in calls:
-        with contextlib.suppress(exceptions.RemoteError):
-            await call()
 
 
 def _helper_object_reads(remote: storage.S3Remote, count: int) -> None:
@@ -228,7 +183,7 @@ def _helper_object_reads(remote: storage.S3Remote, count: int) -> None:
 def _helper_row_read_then_object_reads(remote: storage.S3Remote) -> None:
     """A row read on this thread, as a prediction reads a stage's row, then two object reads
     (`_helper_object_reads`)."""
-    asyncio.run(_helper_calls(lambda: remote.get_run_cache_entry(_STAGE, _RUN_KEY)))
+    asyncio.run(moto_remote.calls(lambda: remote.get_run_cache_entry(_STAGE, _RUN_KEY)))
     _helper_object_reads(remote, 2)
 
 
@@ -240,9 +195,9 @@ def _helper_notebook(remote: storage.S3Remote) -> None:
     async def notebook() -> None:
         for _ in range(3):
             reads.run_async(
-                lambda: _helper_calls(lambda: remote.get_run_cache_entry(_STAGE, _RUN_KEY))
+                lambda: moto_remote.calls(lambda: remote.get_run_cache_entry(_STAGE, _RUN_KEY))
             )
-            reads.run_async(lambda: _helper_calls(lambda: remote.object_sizes(["0" * 16])))
+            reads.run_async(lambda: moto_remote.calls(lambda: remote.object_sizes(["0" * 16])))
         _helper_object_reads(remote, 2)
 
     asyncio.run(notebook())
@@ -253,7 +208,7 @@ def _helper_forked(remote: storage.S3Remote) -> None:
     that read ended: the child, which has no thread of the loop of S3 requests, makes a loop of
     its own, where the remote's session has the credentials this process resolved. The child
     ends with status 0 once its calls ended, 1 where one failed, and by `SIGALRM` after 60 s."""
-    asyncio.run(_helper_calls(lambda: remote.get_run_cache_entry(_STAGE, _RUN_KEY)))
+    asyncio.run(moto_remote.calls(lambda: remote.get_run_cache_entry(_STAGE, _RUN_KEY)))
     pid = os.fork()
     if pid == 0:
         code = 1
@@ -270,7 +225,7 @@ def _helper_push_repairing_a_row(remote: storage.S3Remote) -> None:
     """The S3 calls of `pivot push` repairing a row (`run_cache.push_row`): the row read, the
     objects asked for, the row's listings read into memory, and the row replaced."""
     asyncio.run(
-        _helper_calls(
+        moto_remote.calls(
             lambda: remote.get_run_cache_entry(_STAGE, _RUN_KEY),
             lambda: remote.bulk_exists(["0" * 16, "1" * 16]),
             lambda: remote.read_batch({"2" * 16: keys.BytesReading()}),
@@ -284,7 +239,7 @@ def _helper_dry_run_listing(remote: storage.S3Remote) -> None:
     asked for, the remote's listing, and the listing read into memory
     (`sync.read_remote_listings`)."""
     asyncio.run(
-        _helper_calls(
+        moto_remote.calls(
             lambda: remote.bulk_readable(["0" * 16, "1" * 16]),
             remote.list_hashes,
             lambda: remote.read_batch({"2" * 16: keys.BytesReading()}),
@@ -324,7 +279,7 @@ def test_a_commands_s3_calls_run_the_profiles_credential_process_once(
     calls of a push that repairs a row or a dry run that reads a listing, or a row read in this
     process and then calls in a child it forked), the process runs once for all of them."""
     runs = _helper_counted_profile(tmp_path, monkeypatch)
-    command(_helper_s3(moto_services, monkeypatch))
+    command(moto_remote.s3(moto_services, monkeypatch))
 
     assert runs.read_text().splitlines() == ["run"]
 
@@ -382,7 +337,7 @@ def test_a_request_waiting_for_its_bytes_holds_up_no_read_of_another_object(
     (`download_batch`), whose object does not come from S3; a download that waits for the lock
     of its cache prefix, which another process (here this test) holds as it sweeps it; or an
     upload (`upload_file`) whose read of its local file does not end."""
-    remote = _helper_s3(
+    remote = moto_remote.s3(
         moto_services, monkeypatch, lambda: aiobotocore.credentials.AioCredentials("a", "b")
     )
     slow, quick = "0" * 16, "1" * 16
@@ -429,7 +384,7 @@ def test_a_request_waiting_for_its_bytes_holds_up_no_read_of_another_object(
             _helper_read(remote, slow)
         elif waiting == "an-upload-for-its-file":
             reads.run_async(
-                lambda: _helper_calls(lambda: remote.upload_file(tmp_path / "slow", slow))
+                lambda: moto_remote.calls(lambda: remote.upload_file(tmp_path / "slow", slow))
             )
         else:
             reads.run_async(lambda: remote.download_batch([(slow, tmp_path / "slow")]))
@@ -480,35 +435,53 @@ async def test_a_listing_longer_than_one_hand_over_gives_every_hash_in_its_order
     assert first == expected[0]
 
 
-# An assume-role profile that asks an MFA code, over the profile `pivot-source`.
-_MFA_ROLE = """\
-[profile pivot-mfa]
-role_arn = arn:aws:iam::123456789012:role/pivot
-source_profile = pivot-source
-mfa_serial = arn:aws:iam::123456789012:mfa/pivot
-"""
-# `_MFA_ROLE` with its source profile's keys in the config.
-_MFA_PROFILES = (
-    "[profile pivot-source]\naws_access_key_id = a\naws_secret_access_key = b\n" + _MFA_ROLE
+class _PromptedError(Exception):
+    """What the stand-in for `getpass.getpass` raises once asked: the resolution of credentials
+    ends there, before any call to STS."""
+
+
+@pytest.mark.parametrize(
+    ("profile", "ended"),
+    [
+        pytest.param("pivot-mfa", ("_PromptedError", [moto_remote.MFA_PROMPT]), id="mfa-role"),
+        pytest.param("pivot-source", ("resolved", list[str]()), id="keys"),
+    ],
 )
-
-
-@pytest.mark.parametrize("profile", ["pivot-mfa", "pivot-source"], ids=["mfa-role", "keys"])
 def test_a_session_asks_its_profiles_mfa_code_through_pivots_prompter(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, profile: str
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    profile: str,
+    ended: tuple[str, list[str]],
 ) -> None:
-    """A remote's botocore session takes Pivot's MFA prompter in its assume-role provider as
-    its client opens (`s3_loop.prompt_through_pivot`), whether or not its profile asks a code
-    (`s3_loop.asks_mfa`): a code is asked where Pivot shows a request's prompts, never by
-    botocore's own `getpass` on the loop of S3 requests, which no Ctrl-C reaches."""
-    _helper_profile(tmp_path, monkeypatch, _MFA_PROFILES, profile)
+    """A remote's botocore session, given Pivot's MFA prompter as its client opens
+    (`s3_loop.prompt_through_pivot`, told whether its profile asks a code by `s3_loop.asks_mfa`),
+    asks its profile's MFA code as it resolves its credentials where Pivot shows a request's
+    prompts: through `getpass.getpass` as it stands when asked, here a stand-in that records the
+    prompt and ends the resolution, never botocore's own `getpass`, which would read on the loop
+    of S3 requests, where no Ctrl-C reaches (here it would end at the end of its input, as there
+    is no terminal). A profile that asks no code resolves its keys asking nothing."""
+    moto_remote.use_profile(tmp_path, monkeypatch, moto_remote.MFA_PROFILES, profile)
+    pseudo_terminal.without_terminal(monkeypatch)
+    asked = list[str]()
+
+    def prompter(prompt: str) -> str:
+        asked.append(prompt)
+        raise _PromptedError
+
+    monkeypatch.setattr(getpass, "getpass", prompter)
     session = aiobotocore.session.get_session()
-    asks = s3_loop.asks_mfa(session)
+    s3_loop.prompt_through_pivot(session, s3_loop.asks_mfa(session))
 
-    s3_loop.prompt_through_pivot(session, asks)
+    async def resolved() -> str:
+        credentials = await session.get_credentials()
+        assert credentials is not None, f"the profile {profile} gave no credentials"
+        try:
+            await credentials.get_frozen_credentials()
+        except Exception as error:  # noqa: BLE001 - the row names what ended the resolution
+            return type(error).__name__
+        return "resolved"
 
-    provider = session.get_component("credential_provider").get_provider("assume-role")
-    assert (asks, vars(provider)["_prompter"]) == (profile == "pivot-mfa", s3_loop._prompted)
+    assert (asyncio.run(resolved()), asked) == ended
 
 
 @pytest.mark.parametrize("profile", ["credential-process", "mfa-over-a-credential-process"])
@@ -531,11 +504,11 @@ def test_concurrent_first_calls_of_one_remote_resolve_its_credentials_once(
     else:
         script, runs = tmp_path / "credentials.py", tmp_path / "runs"
         script.write_text(_COUNTED_CREDENTIALS)
-        _helper_profile(
+        moto_remote.use_profile(
             tmp_path,
             monkeypatch,
             f"[profile pivot-source]\ncredential_process = {sys.executable} {script} {runs}\n"
-            + _MFA_ROLE,
+            + moto_remote.MFA_ROLE,
             "pivot-mfa",
         )
     prompts = list[str]()
@@ -545,7 +518,7 @@ def test_concurrent_first_calls_of_one_remote_resolve_its_credentials_once(
         return "123456"
 
     monkeypatch.setattr(getpass, "getpass", prompter)
-    remote = _helper_s3(moto_services, monkeypatch)
+    remote = moto_remote.s3(moto_services, monkeypatch)
     together = threading.Barrier(4)
 
     def calls() -> None:
@@ -575,7 +548,7 @@ def test_a_cancelled_download_ends_before_its_callers_cancellation_goes_on(
     requests, the download takes 0.5 s to end (here a stand-in that waits), then its staged file
     is removed: the caller's cancellation goes on only once the download ended, so nothing it
     does comes after the caller's cleanup."""
-    remote = _helper_s3(
+    remote = moto_remote.s3(
         moto_services, monkeypatch, lambda: aiobotocore.credentials.AioCredentials("a", "b")
     )
     staged = list[pathlib.Path]()
@@ -616,7 +589,7 @@ def test_a_download_cancelled_while_it_waits_for_its_cache_prefix_lock_leaves_no
     on a thread of its own, goes on until the lock is let go 0.5 s later: the cancelled download
     ends only once it let its staging go, so neither a staged file nor a hold of the lock is
     left behind it."""
-    remote = _helper_s3(
+    remote = moto_remote.s3(
         moto_services, monkeypatch, lambda: aiobotocore.credentials.AioCredentials("a", "b")
     )
     held, lock = _helper_prefix_held(tmp_path)
@@ -746,7 +719,7 @@ def test_a_listings_consumer_cancelled_during_a_hand_over_ends_cancelled_with_th
             closed.set()
 
     monkeypatch.setattr(storage.S3Remote, "_listed_hashes", listed)
-    remote = _helper_s3(moto_services, monkeypatch)
+    remote = moto_remote.s3(moto_services, monkeypatch)
 
     async def consume() -> None:
         async for _ in remote.iter_hashes():
@@ -764,14 +737,38 @@ def test_a_listings_consumer_cancelled_during_a_hand_over_ends_cancelled_with_th
     assert (consumer.cancelled(), closed.is_set()) == (True, True)
 
 
+# How long a call a row bounds gets to end (`_helper_outcome`), far past the second it takes
+_CALL_BOUND_S = 5.0
+
+
+def _helper_outcome(call: Callable[[], object]) -> str:
+    """How `call` ended, run on a daemon thread of its own that gets `_CALL_BOUND_S`: `"returned"`,
+    what it raised, by type and text, or that it was still running at the bound, so a row whose
+    call never ends fails within seconds, naming that."""
+    outcome = list[str]()
+
+    def run() -> None:
+        try:
+            call()
+        except BaseException as error:  # noqa: BLE001 - the row asserts which error it is
+            outcome.append(f"{type(error).__name__}: {error}")
+        else:
+            outcome.append("returned")
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(_CALL_BOUND_S)
+    return outcome[0] if outcome else f"still running after {_CALL_BOUND_S} s"
+
+
 def test_a_listing_whose_loop_of_s3_requests_ends_under_it_fails_with_a_remote_error(
     moto_services: Mapping[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """`list_hashes` runs on the loop of S3 requests, from a listing (a stand-in) that gave one
     hash and gives no more, when that loop ends (the process ends): the loop cancels the
-    listing, which closes there, and the caller, which was not cancelled, fails with the
-    `RemoteError` of S3 requests that ended, as a request asked for once they ended does, not
-    with a `CancelledError` that would read as its own cancellation."""
+    listing, which closes there, and the caller, which was not cancelled, fails within
+    `_CALL_BOUND_S` with the `RemoteError` of S3 requests that ended, as a request asked for once
+    they ended does, not with a `CancelledError` that would read as its own cancellation."""
     listing, closed = threading.Event(), threading.Event()
 
     async def listed(_remote: storage.S3Remote) -> AsyncGenerator[str]:
@@ -783,23 +780,18 @@ def test_a_listing_whose_loop_of_s3_requests_ends_under_it_fails_with_a_remote_e
             closed.set()
 
     monkeypatch.setattr(storage.S3Remote, "_listed_hashes", listed)
-    remote = _helper_s3(moto_services, monkeypatch)
+    remote = moto_remote.s3(moto_services, monkeypatch)
     requests = s3_loop._S3Loop()
     monkeypatch.setattr(s3_loop, "_s3_loop", requests)
     ending = threading.Thread(target=lambda: listing.wait(10) and requests.close(), daemon=True)
-    failed = list[BaseException]()
 
     ending.start()
     try:
-        asyncio.run(remote.list_hashes())
-    except BaseException as error:  # noqa: BLE001 - the row asserts which error it is
-        failed.append(error)
+        listed_to_its_end = _helper_outcome(lambda: asyncio.run(remote.list_hashes()))
     finally:
         ending.join(10)
 
-    assert [(type(error).__name__, str(error)) for error in failed] == [
-        ("RemoteError", "Pivot's S3 requests have ended: the process ends")
-    ]
+    assert listed_to_its_end == "RemoteError: Pivot's S3 requests have ended: the process ends"
     assert closed.is_set()
 
 
@@ -808,8 +800,8 @@ def test_a_stopped_row_reads_work_that_fails_as_it_is_cancelled_leaves_no_error_
 ) -> None:
     """A run's row read stopped while its work runs (`run_cache._until_stopped`): the work,
     cancelled, ends with an error of its own (a cleanup that fails as it is cancelled). The
-    read ends `RunStopped`, having taken that error, so once the work's task is collected
-    asyncio logs no "Task exception was never retrieved"."""
+    read ends `RunStopped` within `_CALL_BOUND_S`, having taken that error, so once the work's
+    task is collected asyncio logs no "Task exception was never retrieved"."""
     stop = threading.Event()
 
     async def work() -> None:
@@ -820,48 +812,11 @@ def test_a_stopped_row_reads_work_that_fails_as_it_is_cancelled_leaves_no_error_
             raise OSError("the cleanup failed") from None
 
     caplog.set_level(logging.ERROR, logger="asyncio")
-    stopped = list[str]()
-    try:
-        asyncio.run(run_cache._until_stopped(work(), stop))
-    except exceptions.RunStopped as error:
-        stopped.append(str(error))
+    stopped = _helper_outcome(lambda: asyncio.run(run_cache._until_stopped(work(), stop)))
     gc.collect()
 
-    assert stopped == ["stopped while reading a run-cache row from the remote"]
+    assert stopped == "RunStopped: stopped while reading a run-cache row from the remote"
     assert [record.getMessage() for record in caplog.records if record.name == "asyncio"] == []
-
-
-def test_a_request_whose_loop_of_s3_requests_cannot_start_fails_with_a_remote_error(
-    moto_services: Mapping[str, str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The system refuses the thread of the process's loop of S3 requests as the first request
-    asks for that loop (`s3_loop._s3_loop_here`): the request fails with a `RemoteError` that
-    names the refusal, as a remote that cannot be reached does, not with the thread's own
-    `RuntimeError`."""
-    remote = _helper_s3(
-        moto_services, monkeypatch, lambda: aiobotocore.credentials.AioCredentials("a", "b")
-    )
-    monkeypatch.setattr(s3_loop, "_s3_loop", None)
-    started = threading.Thread.start
-
-    def refused(thread: threading.Thread) -> None:
-        if thread.name == "pivot-s3":
-            raise RuntimeError("can't start new thread")
-        started(thread)
-
-    monkeypatch.setattr(threading.Thread, "start", refused)
-    failed = list[tuple[str, str]]()
-    try:
-        asyncio.run(remote.exists("0" * 16))
-    except Exception as error:  # noqa: BLE001 - the row asserts which error it is
-        failed.append((type(error).__name__, str(error)))
-
-    assert failed == [
-        (
-            "RemoteError",
-            "Pivot could not start the thread of its S3 requests: can't start new thread",
-        )
-    ]
 
 
 _CLIENT_CALLS: dict[str, Callable[[pathlib.Path], tuple[object, ...]]] = {
@@ -891,7 +846,7 @@ def test_an_s3_method_opens_its_client_only_on_the_loop_of_s3_requests(
     only on the loop of S3 requests (`S3Remote._client`): the method without its decorator,
     awaited on its caller's own loop, raises `RuntimeError`; with it, the same call opens its
     client on the thread of that loop alone (`pivot-s3`) and raises nothing else."""
-    remote = _helper_s3(
+    remote = moto_remote.s3(
         moto_services, monkeypatch, lambda: aiobotocore.credentials.AioCredentials("a", "b")
     )
     method = cast(
@@ -911,34 +866,8 @@ def test_an_s3_method_opens_its_client_only_on_the_loop_of_s3_requests(
 
     monkeypatch.setattr(storage.S3Remote, "_client", recorded)
     try:
-        asyncio.run(_helper_calls(lambda: method(remote, *arguments)))
+        asyncio.run(moto_remote.calls(lambda: method(remote, *arguments)))
     except Exception as error:  # noqa: BLE001 - the row asserts that none is raised
         raised.append(f"{type(error).__name__}: {error}")
 
     assert (sorted(set(opened_on)), raised) == (["pivot-s3"], []), opened_on
-
-
-_ONE_STAGE = """\
-from pivot import Pipeline, stage
-
-
-@stage
-def first(text: str) -> str:
-    return text.upper()
-
-
-with Pipeline("p") as pipeline:
-    first(pipeline.input("in.txt", t=str))
-"""
-
-
-def _helper_one_stage_project(root: pathlib.Path, url: str) -> None:
-    """A project at `root` whose one stage, p/first, reads `in.txt`, with one remote at `url`."""
-    (root / "pipeline.py").write_text(_ONE_STAGE)
-    (root / "data" / "raw").mkdir(parents=True)
-    (root / "data" / "raw" / "in.txt").write_text("hello\n")
-    (root / ".pivot" / "config.yaml").write_text(yaml.safe_dump({"remotes": {"origin": url}}))
-
-
-# The prompt botocore gives for the MFA device of `_MFA_ROLE`
-_MFA_PROMPT = "Enter MFA code for arn:aws:iam::123456789012:mfa/pivot: "

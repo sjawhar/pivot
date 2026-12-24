@@ -16,14 +16,11 @@ Ctrl-C reaches only the main thread. There `getpass` restores the terminal's ech
 ends the prompt. Under `asyncio.run` the first Ctrl-C only cancels the main task while
 `getpass`'s read goes on, and the second ends the prompt; under a handler that raises at once,
 such as a worker's, the first ends it. A run's settle prompt is read by Pivot's own reader
-(`terminal.read_code`), which waits on the terminal and on wakes. The SIGINT handler that stands
-at the main thread while it reads takes no lock, as that thread may hold any: it puts the
-program's handler back, writes a byte that wakes both the reader and the loop, and calls the
-program's handler. Whichever of the two takes the byte first stops the run, its stop set before
-the answer fails, and the prompt ends with echo restored; no later prompt of that run shows. A
-prompt on any other thread gets no Ctrl-C: echo comes back once the user presses Enter where the
-process waits for that thread, and stays off where the process ends at a prompt on a daemon
-thread."""
+(`terminal.read_code`), which waits on the terminal and on wakes, so the first Ctrl-C ends it with
+echo restored and stops the run, and no later prompt of that run shows; `_Terminal._interrupted`
+says how. A prompt on any other thread gets no Ctrl-C: echo comes back once the user presses
+Enter where the process waits for that thread, and stays off where the process ends at a prompt
+on a daemon thread."""
 
 from __future__ import annotations
 
@@ -193,10 +190,8 @@ class _Terminal:
     """The settle prompts of the runs on the main thread's loop `loop`: each read on a thread of
     its own (`_read`), so the loop goes on while it reads, one at a time in the order asked, and
     none once its run stopped. While one reads, the main thread's SIGINT handler is this
-    terminal's (`_interrupted`): it puts the program's handler back, writes a byte to the pipe
-    of Ctrl-Cs and calls the program's handler; the reader or the loop, whichever takes the byte
-    first (`_interrupt_landed`), stops the run. Its state is the main thread's: a reader hands
-    the end of its read to the loop."""
+    terminal's (`_interrupted`), through which a Ctrl-C there ends the prompt and stops its run.
+    Its state is the main thread's: a reader hands the end of its read to the loop."""
 
     def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
         self.loop: asyncio.AbstractEventLoop = loop
@@ -311,10 +306,11 @@ class _Terminal:
         the read's end to the loop. A Ctrl-C this reader takes from `interrupts` stops the run:
         its stop is set before its answer fails, so a row read that failure ends sees the stop
         (`run_cache.fetch_row`), and the loop gives up the prompts of the run asked behind it as
-        the read's end reaches it (`_next`). With no terminal, `getpass` reads the code, and
-        nothing wakes it: a stop gives the answer up without it (a Ctrl-C through the loop,
-        `_interrupt_landed`, any other stop through the request's end or `close_block`), and it
-        ends at the end of its input or of the process."""
+        the read's end reaches it (`_next`). With no terminal (`terminal.NoTerminalError`),
+        `getpass` reads the code at stdin, its echo left as it was, and nothing wakes it: a stop
+        gives the answer up without it (a Ctrl-C through the loop, `_interrupt_landed`, any
+        other stop through the request's end or `close_block`), and it ends at the end of its
+        input or of the process."""
         wake: terminal.Wake | None = None
         try:
             wake = terminal.Wake()
@@ -363,9 +359,11 @@ class _Terminal:
         """The main thread's SIGINT handler while a prompt reads. It runs wherever that thread
         was, holding whatever lock it held, the lock of the run's stop among them, so it takes
         none: the program's handler stands again, a byte to the pipe of Ctrl-Cs wakes the
-        reader of the prompt (`_read`) and the loop (`_interrupt_landed`), the first of which
-        to take it stops the run, and the program's handler takes the Ctrl-C as at no prompt
-        (asyncio's runner cancels its main task)."""
+        reader of the prompt (`_read`) and the loop (`_interrupt_landed`), and the program's
+        handler takes the Ctrl-C as at no prompt (asyncio's runner cancels its main task).
+        Whichever of the reader and the loop takes the byte first sets the run's stop before the
+        prompt's answer fails, so a row read that failure ends sees the stop, and no later
+        prompt of the run shows; the prompt ends with echo restored (`terminal.read_code`)."""
         self._give_back_the_interrupt()
         write = self._ctrl_c_write
         if write >= 0:

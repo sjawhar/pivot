@@ -343,7 +343,7 @@ def _record_assertion_rewritten_test_source(request: pytest.FixtureRequest) -> N
 
 @pytest.fixture(autouse=True)
 def restore_zipimport() -> Generator[None]:
-    """Give the next test zipimport, and the archive lookups' own state, as this test found them.
+    """Give the next test zipimport as this test found it, and no parent archive lookup running.
 
     zipimport keeps the directory of each archive it reads in one module-level dict for the life
     of the process, and a child's overlay installs its readers in zipimport's namespace
@@ -351,10 +351,11 @@ def restore_zipimport() -> Generator[None]:
     table it edits in place, or the readers of an overlay a failing test never closed reach every
     later test of the worker. Each name of zipimport's namespace gets back the value the test
     found; the directory cache is the dict object the test started with, holding the entries it
-    held, each plain table with the entries it had; and the served readers ``restored_archive``
-    counts as zipimport's own, and this thread's parent lookup (``archive_scope``), are as they
-    stood. ``restore_stage_pool_picklers`` requests this fixture, so all of it is put back after
-    the test's ``monkeypatch`` changes are undone and its import session ends.
+    held, each plain-``dict`` table with the entries it had; the served readers
+    ``restored_archive`` counts as zipimport's own are as they stood; and no parent lookup is
+    left running on this thread (``archive_scope.leave``). ``restore_stage_pool_picklers``
+    requests this fixture, so all of it is put back after the test's ``monkeypatch`` changes are
+    undone and its import session ends.
     """
     names: dict[str, object] = zipimport.__dict__
     held = dict(names)

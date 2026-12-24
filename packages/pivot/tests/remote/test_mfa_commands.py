@@ -18,8 +18,7 @@ import yaml
 
 from pivot import api, cli, discovery
 from tests import buckets, conftest, helpers
-from tests.remote import pseudo_terminal
-from tests.remote import test_s3_object_reads as object_reads
+from tests.remote import moto_remote, pseudo_terminal
 
 if TYPE_CHECKING:
     import logging
@@ -106,13 +105,11 @@ def test_an_mfa_code_unreadable_at_the_end_of_input_is_a_row_miss_that_names_its
     `pivot repro`, which exits 0 with the stage run. The reason, and the one line each gives
     the miss, name the cause, `getpass`'s `EOFError`, whose own text is empty."""
     (tmp_path / "aws").mkdir()
-    object_reads._helper_profile(
-        tmp_path / "aws", monkeypatch, object_reads._MFA_PROFILES, "pivot-mfa"
-    )
-    remote = object_reads._helper_s3(moto_services, monkeypatch)
+    moto_remote.use_profile(tmp_path / "aws", monkeypatch, moto_remote.MFA_PROFILES, "pivot-mfa")
+    remote = moto_remote.s3(moto_services, monkeypatch)
     pseudo_terminal.without_terminal(monkeypatch)
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
-        object_reads._helper_one_stage_project(root, remote.url)
+        moto_remote.one_stage_project(root, remote.url)
         outcome, reason, missed = decided(runner, root, caplog)
     cause = f"Cannot set up S3 access for {remote.url}: EOFError"
 
@@ -137,19 +134,17 @@ def test_a_repro_whose_mfa_code_is_unreadable_prints_only_its_miss_line_after_th
     level: neither the credentials botocore finds as resolution starts nor the warning
     aiobotocore logs for the failed refresh, as a stage's worker process sends none to stderr."""
     (tmp_path / "aws").mkdir()
-    object_reads._helper_profile(
-        tmp_path / "aws", monkeypatch, object_reads._MFA_PROFILES, "pivot-mfa"
-    )
-    remote = object_reads._helper_s3(moto_services, monkeypatch)
+    moto_remote.use_profile(tmp_path / "aws", monkeypatch, moto_remote.MFA_PROFILES, "pivot-mfa")
+    remote = moto_remote.s3(moto_services, monkeypatch)
     pseudo_terminal.without_terminal(monkeypatch)
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
-        object_reads._helper_one_stage_project(root, remote.url)
+        moto_remote.one_stage_project(root, remote.url)
         result = runner.invoke(cli.cli, ["repro", "--remote-run-cache", *arguments])
-    before, prompt, after = result.stderr.partition(object_reads._MFA_PROMPT)
+    before, prompt, after = result.stderr.partition(moto_remote.MFA_PROMPT)
     shown = [line for line in after.splitlines() if line]
     cause = f"Cannot set up S3 access for {remote.url}: EOFError"
 
-    assert (result.exit_code, prompt) == (0, object_reads._MFA_PROMPT), result.output
+    assert (result.exit_code, prompt) == (0, moto_remote.MFA_PROMPT), result.output
     assert before.splitlines() == [
         f"Discovered {root / 'pipeline.py'}",
         "Warning: Password input may be echoed.",
@@ -173,10 +168,8 @@ def test_a_predictions_s3_client_opens_before_its_mfa_prompt_shows(
     as `main` shows them, the credentials found in the config, then the S3 client's endpoint,
     then the prompt, as the read's first client opens before its credentials resolve."""
     (tmp_path / "aws").mkdir()
-    object_reads._helper_profile(
-        tmp_path / "aws", monkeypatch, object_reads._MFA_PROFILES, "pivot-mfa"
-    )
-    remote = object_reads._helper_s3(moto_services, monkeypatch)
+    moto_remote.use_profile(tmp_path / "aws", monkeypatch, moto_remote.MFA_PROFILES, "pivot-mfa")
+    remote = moto_remote.s3(moto_services, monkeypatch)
     shown = list[str]()
 
     def recorded(_handler: logging.Handler, record: logging.LogRecord) -> None:
@@ -190,14 +183,14 @@ def test_a_predictions_s3_client_opens_before_its_mfa_prompt_shows(
     monkeypatch.setattr(cli._StderrHandler, "emit", recorded)
     monkeypatch.setattr(getpass, "getpass", answered)
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
-        object_reads._helper_one_stage_project(root, remote.url)
+        moto_remote.one_stage_project(root, remote.url)
         result = runner.invoke(cli.cli, [*command, "--remote-run-cache", "--json"])
 
     assert result.exit_code == 0, result.output
     assert [line.partition(": ")[0] for line in shown[:3]] == [
         "Credentials found in config file",
         "Found endpoint for s3 via",
-        object_reads._MFA_PROMPT.partition(": ")[0],
+        moto_remote.MFA_PROMPT.partition(": ")[0],
     ], shown
 
 
@@ -215,13 +208,11 @@ def test_a_prediction_whose_mfa_code_is_unreadable_logs_its_failed_refresh_as_it
     traceback: the errors that left no code, and none of the check `reads.run_async` makes for a
     running event loop, which the read's errors do not come from."""
     (tmp_path / "aws").mkdir()
-    object_reads._helper_profile(
-        tmp_path / "aws", monkeypatch, object_reads._MFA_PROFILES, "pivot-mfa"
-    )
-    remote = object_reads._helper_s3(moto_services, monkeypatch)
+    moto_remote.use_profile(tmp_path / "aws", monkeypatch, moto_remote.MFA_PROFILES, "pivot-mfa")
+    remote = moto_remote.s3(moto_services, monkeypatch)
     pseudo_terminal.without_terminal(monkeypatch)
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
-        object_reads._helper_one_stage_project(root, remote.url)
+        moto_remote.one_stage_project(root, remote.url)
         result = runner.invoke(cli.cli, [*command, "--remote-run-cache", "--json"])
 
     assert result.exit_code == 0, result.output
@@ -358,22 +349,20 @@ def test_one_ctrl_c_at_a_runs_mfa_prompt_ends_both_its_settles_with_no_other_pro
     rows = bucket.client.list_objects_v2(Bucket=bucket.name, Prefix="cache/ac/p/")
     assert len(rows["Contents"]) == 2, rows
     (tmp_path / "aws").mkdir()
-    object_reads._helper_profile(
-        tmp_path / "aws", monkeypatch, object_reads._MFA_PROFILES, "pivot-mfa"
-    )
+    moto_remote.use_profile(tmp_path / "aws", monkeypatch, moto_remote.MFA_PROFILES, "pivot-mfa")
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
         _helper_two_stage_project(root, bucket.remote.url)
         ended, shown, stdout, stderr = _helper_interrupted_repro(root, tmp_path, arguments)
         outputs = [str(path.relative_to(root)) for path in (root / "data" / "p").rglob("*")]
     events = [json.loads(line) for line in stdout.splitlines() if line.startswith("{")]
     ran = [event["stage"] for event in events if event.get("status") == "ran"]
-    _, prompt, after = stderr.partition(object_reads._MFA_PROMPT)
+    _, prompt, after = stderr.partition(moto_remote.MFA_PROMPT)
 
     assert ended is not None, (
         f"`pivot repro` still ran {_BOUND} s after it started and was killed; its prompts "
         + f"showed on {shown}:\n{stderr}"
     )
-    assert (ended, shown, prompt) == (0, ["pivot-credential-prompt"], object_reads._MFA_PROMPT), (
+    assert (ended, shown, prompt) == (0, ["pivot-credential-prompt"], moto_remote.MFA_PROMPT), (
         stderr
     )
     assert after.strip() == "", stderr

@@ -252,10 +252,16 @@ def _unanswered(path: str, error: BaseException) -> str:
 
 def _say_apart(line: str) -> None:
     """Write `line` on standard error, on a line of its own whatever the program wrote there
-    before; a write the program's handling of its standard error refuses is left out, and changes
-    nothing of the error the caller raises."""
+    before, a path's undecodable bytes as they were and any other lone surrogate (an error's
+    message may hold one) as its escape; a write the program's handling of its standard error
+    refuses is left out, and changes nothing of the error the caller raises."""
+    text = f"\n{line}\n"
+    try:
+        data = text.encode("utf-8", "surrogateescape")
+    except UnicodeEncodeError:
+        data = text.encode("utf-8", "backslashreplace")
     try:  # noqa: SIM105 - this module imports no contextlib, as a child loads it before startup
-        _write(2, f"\n{line}\n".encode("utf-8", "surrogateescape"))
+        _write(2, data)
     except OSError:
         pass
 
@@ -402,7 +408,9 @@ class _ParentPipes:
         self.answers: _Reader = _Reader(answers)
         lock = _thread.RLock()
         self.lock: RLock = lock
-        # Whether the calling thread holds `lock` (`RLock._is_owned`, which typeshed leaves out).
+        # Whether the calling thread holds `lock`: `RLock._is_owned`, private and left out of
+        # typeshed, which CPython's own `threading.Condition` calls on every RLock; Pivot
+        # pins CPython below 3.14, where it stands.
         self.held_here: Callable[[], bool] = lock._is_owned
         self.out: _OwnAsks = _OwnAsks()
         # An ask that left before its answer was read whole (an exception raised out of a read:

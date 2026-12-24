@@ -1557,12 +1557,15 @@ _LOOKUP_FRESH = {
 _LOOKUP_STANDING = {"pad.txt": b"pad", "rr_lookup.py": b"VALUE = 'stale'\n"}
 
 
-def _helper_parent_overlay(root: pathlib.Path, archive: pathlib.Path) -> restored_load.Overlay:
-    """A parent's overlay, with no hooks installed, over a restore that leaves `archive` holding
-    `_LOOKUP_FRESH`, its object kept in `root`."""
+def _helper_parent_overlay(
+    root: pathlib.Path, archive: pathlib.Path, *others: pathlib.Path
+) -> restored_load.Overlay:
+    """A parent's overlay, with no hooks installed, over a restore that leaves `archive`, and
+    each of `others`, holding `_LOOKUP_FRESH`, its object kept in `root`."""
     return restored_load.Overlay(
         restored_records.RecordsBackend(
-            {str(archive): _helper_record(root, _LOOKUP_FRESH)}, path_walk
+            {str(path): _helper_record(root, _LOOKUP_FRESH) for path in (archive, *others)},
+            path_walk,
         ),
         path_walk,
         restored_archive,
@@ -1779,38 +1782,82 @@ def _helper_entry_read(
     return None if found is None else found.origin
 
 
+# The members of the search path entry `lib` the rows below read
+_ENTRY_MEMBERS = {"vr_blocked.py": b"VALUE = 'blocked'\n", "vr_ns/part.py": b""}
+# What each read (`_ENTRY_READS`) through `lib` gives where it finds the entry
+_ENTRY_FOUND = {
+    "import": "<root>/lib/vr_blocked.py",
+    "path-spec": "<root>/lib/vr_blocked.py",
+    "get-importer": ("FileFinder", "<root>/lib"),
+    "extend-path": ("<given>", "<root>/lib/vr_ns"),
+}
+
+
+def _helper_programs_none(entry: pathlib.Path) -> None:
+    """The program caches `None` for the search path entry `entry`."""
+    sys.path_importer_cache[str(entry)] = None
+
+
+def _helper_lookups_none(entry: pathlib.Path) -> None:
+    """The import system caches its finder of `entry`, `None` where no hook takes it, at a
+    lookup of another module through it."""
+    importlib.machinery.PathFinder.find_spec("vr_other", [str(entry)])
+
+
+def _helper_programs_none_once_invalidated(entry: pathlib.Path) -> None:
+    """The import system caches its finder of `entry` (`_helper_lookups_none`), the program
+    drops the import system's caches (`importlib.invalidate_caches`), then caches `None` for
+    `entry`."""
+    _helper_lookups_none(entry)
+    importlib.invalidate_caches()
+    _helper_programs_none(entry)
+
+
 @pytest.mark.parametrize("read", _ENTRY_READS)
 @pytest.mark.parametrize(
-    ("cached", "written", "expected"),
+    ("cache", "written", "found"),
     [
-        pytest.param("program", "standing", None, id="programs-none-standing-directory"),
-        pytest.param("program", "made", None, id="programs-none-directory-the-writes-make"),
-        pytest.param("lookup", "made", "found", id="lookups-none-directory-the-writes-make"),
+        pytest.param(
+            _helper_programs_none, "standing", False, id="programs-none-standing-directory"
+        ),
+        pytest.param(
+            _helper_programs_none, "made", False, id="programs-none-directory-the-writes-make"
+        ),
+        pytest.param(
+            _helper_lookups_none, "made", True, id="lookups-none-directory-the-writes-make"
+        ),
+        pytest.param(
+            _helper_programs_none_once_invalidated,
+            "made",
+            False,
+            id="programs-none-once-invalidated-directory-the-writes-make",
+        ),
     ],
 )
 def test_an_entry_whose_none_the_program_caches_gives_no_finder_in_a_child_as_in_the_run(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     read: str,
-    cached: str,
+    cache: "Callable[[pathlib.Path], None]",
     written: str,
-    expected: str | None,
+    found: bool,
 ) -> None:
     """In a child whose overlay is installed, the program caches `None` for the search path entry
-    `lib` (`cached` "program"), a directory standing on the disk or one only the run's writes
-    make, holding `vr_blocked.py` and the namespace portion `vr_ns`: an import's lookup, a lookup
-    through that path, `pkgutil.get_importer` and `pkgutil.extend_path` skip the entry, as the
-    run's `PathFinder` and `pkgutil` take that `None`. A `None` the child's own import system
-    caches for a directory only the writes make, at a lookup of another module (`cached`
-    "lookup"), is no finder of the program's: each read finds the entry as the run's does."""
+    `lib`, a directory standing on the disk or one only the run's writes make, holding
+    `vr_blocked.py` and the namespace portion `vr_ns`: an import's lookup, a lookup through that
+    path, `pkgutil.get_importer` and `pkgutil.extend_path` skip the entry, as the run's
+    `PathFinder` and `pkgutil` take that `None`, also where the child's own import system had
+    cached a `None` there before the program dropped its caches (`importlib.invalidate_caches`).
+    A `None` the child's own import system caches for a directory only the writes make, at a
+    lookup of another module, is no finder of the program's: each read finds the entry as the
+    run's does."""
     monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
-    members = {"vr_blocked.py": b"VALUE = 'blocked'\n", "vr_ns/part.py": b""}
     answers = dict[str, object]()
     for form in ("child", "ran"):
         root = tmp_path / form
         entry = root / "lib"
         records = dict[str, str]()
-        for name, data in members.items():
+        for name, data in _ENTRY_MEMBERS.items():
             if form == "ran" or written == "standing":
                 (entry / name).parent.mkdir(parents=True, exist_ok=True)
                 (entry / name).write_bytes(data)
@@ -1822,21 +1869,52 @@ def test_an_entry_whose_none_the_program_caches_gives_no_finder_in_a_child_as_in
             if overlay is None
             else restored_rows._helper_installed(overlay)
         ):
-            if cached == "program":
-                sys.path_importer_cache[str(entry)] = None
-            else:
-                importlib.machinery.PathFinder.find_spec("vr_other", [str(entry)])
+            cache(entry)
             answer = _helper_entry_read(read, str(entry), overlay, monkeypatch)
         answers[form] = replacement_rows._helper_rooted(answer, root)
 
-    found = {
-        "import": "<root>/lib/vr_blocked.py",
-        "path-spec": "<root>/lib/vr_blocked.py",
-        "get-importer": ("FileFinder", "<root>/lib"),
-        "extend-path": ("<given>", "<root>/lib/vr_ns"),
-    }[read]
     skipped = ("<given>",) if read == "extend-path" else None
-    answer = found if expected == "found" else skipped
+    answer = _ENTRY_FOUND[read] if found else skipped
+    assert answers == {"child": answer, "ran": answer}
+
+
+@pytest.mark.parametrize(
+    ("read", "answer"),
+    [
+        pytest.param("import", None, id="import"),
+        pytest.param("path-spec", None, id="path-spec"),
+        pytest.param("get-importer", _ENTRY_FOUND["get-importer"], id="get-importer"),
+        pytest.param("extend-path", _ENTRY_FOUND["extend-path"], id="extend-path"),
+    ],
+)
+def test_a_none_the_program_caches_for_the_working_directory_blocks_the_empty_entry(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, read: str, answer: object
+) -> None:
+    """In a child whose overlay is installed, the working directory `lib` holds `vr_blocked.py`
+    and the namespace portion `vr_ns`, and the program caches `None` for it. The search path
+    entry `''`, which `PathFinder` keys by the working directory, gives no finder to an import's
+    lookup or a lookup through that path, as in the run; `pkgutil`, which keys `''` as it is
+    spelled, finds the entry, as the run's does."""
+    started = dict(sys.path_importer_cache)
+    answers = dict[str, object]()
+    for form in ("child", "ran"):
+        root = tmp_path / form
+        entry = root / "lib"
+        for name, data in _ENTRY_MEMBERS.items():
+            (entry / name).parent.mkdir(parents=True, exist_ok=True)
+            (entry / name).write_bytes(data)
+        monkeypatch.setattr(sys, "path_importer_cache", dict(started))
+        monkeypatch.chdir(entry)
+        overlay = _helper_records_overlay({}) if form == "child" else None
+        with (
+            contextlib.nullcontext()
+            if overlay is None
+            else restored_rows._helper_installed(overlay)
+        ):
+            _helper_programs_none(pathlib.Path.cwd())
+            found = _helper_entry_read(read, "", overlay, monkeypatch)
+        answers[form] = replacement_rows._helper_rooted(found, root)
+
     assert answers == {"child": answer, "ran": answer}
 
 
@@ -2020,11 +2098,10 @@ def test_parent_lookups_overlapping_on_two_threads_leave_zipimport_and_pkgutil_a
 
 
 # How program code is reached inside a parent's lookup through zipimport's finder: a replacement
-# of `zipimporter.find_spec` that hands on to zipimport's own; the same replacement made before
-# Pivot's process imported `archive_scope`, as a `sitecustomize` module or a `.pth` line makes it
-# at interpreter start; or a replacement of the import system's `spec_from_loader`, which
-# zipimport's `find_spec` hands its finder once it found a module
-_REACHED = ("find-spec", "find-spec-set-before-pivot-is-imported", "spec-from-loader")
+# of `zipimporter.find_spec` that hands on to zipimport's own, or a replacement of the import
+# system's `spec_from_loader`, which zipimport's `find_spec` hands its finder once it found a
+# module
+_REACHED = ("find-spec", "spec-from-loader")
 
 
 def _helper_acting_spec(
@@ -2052,30 +2129,34 @@ def _helper_program_code(
     patch: pytest.MonkeyPatch, reached: str, act: "Callable[[Any, str], None]"
 ) -> "Iterator[None]":
     """While the block runs, `act(finder, fullname)` runs as program code inside each lookup
-    through zipimport's finder, reached as `reached` (`_REACHED`) says. For the replacement made
-    before Pivot imported `archive_scope`, that module is imported again once the replacement
-    stands, as a process imports it after its startup, and again once the replacement is gone."""
-    before_pivot = reached == "find-spec-set-before-pivot-is-imported"
+    through zipimport's finder, reached as `reached` (`_REACHED`) says."""
+    with patch.context() as held:
+        if reached == "spec-from-loader":
+            held.setattr(
+                _BOOTSTRAP,
+                "spec_from_loader",
+                functools.partial(_helper_acting_spec_from_loader, act=act),
+            )
+        else:
+            held.setattr(
+                zipimport.zipimporter,
+                "find_spec",
+                functools.partialmethod(_helper_acting_spec, act=act),
+            )
+        yield
+
+
+def _helper_read_with_own_reader(loader: Any, read: list[object]) -> None:
+    """Program code that reads pad.txt through the finder `loader`, into `read`, with a member
+    reader of its own in zipimport's place, one that opens the archive's file at the offsets of
+    the entry it is handed, then takes zipimport's back."""
+    names: dict[str, Any] = zipimport.__dict__
+    held = names["_get_data"]
+    names["_get_data"] = _helper_stored_member
     try:
-        with patch.context() as held:
-            if reached == "spec-from-loader":
-                held.setattr(
-                    _BOOTSTRAP,
-                    "spec_from_loader",
-                    functools.partial(_helper_acting_spec_from_loader, act=act),
-                )
-            else:
-                held.setattr(
-                    zipimport.zipimporter,
-                    "find_spec",
-                    functools.partialmethod(_helper_acting_spec, act=act),
-                )
-            if before_pivot:
-                importlib.reload(archive_scope)
-            yield
+        read.append(_helper_outcome(lambda: loader.get_data(f"{loader.archive}/pad.txt")))
     finally:
-        if before_pivot:
-            importlib.reload(archive_scope)
+        names["_get_data"] = held
 
 
 def _helper_loader_edit(
@@ -2084,27 +2165,32 @@ def _helper_loader_edit(
     """Program code that notes in `during` whether zipimport's module, its cache and `pkgutil`
     are as they stand outside a lookup and, run on lib.zip's finder `loader` for `rr_lookup`,
     makes the change `edit`: it drops `rr_lookup.py` from the table the finder reads and
-    invalidates the finder (`invalidate`); reads pad.txt through the finder, into `read`, with a
-    member reader of its own in zipimport's place, one that opens the archive's file at the
-    offsets of the entry it is handed, which it then takes back (`reader-put-back`); rebinds
-    zipimport's directory cache to an empty one (`rebind`); or shortens pad.txt's entry in the
-    table the finder reads, in place (`pad-shortened`)."""
+    invalidates the finder (`invalidate`); reads pad.txt through the finder with a member reader
+    of its own (`_helper_read_with_own_reader`), as it is (`reader-put-back`), once it
+    invalidated the finder (`invalidate-then-own-reader`), or with the finder's `archive`
+    rebound to other.zip beside lib.zip, which it then binds back (`rebind-then-own-reader`);
+    rebinds zipimport's directory cache to an empty one (`rebind`); or shortens pad.txt's entry
+    in the table the finder reads, in place (`pad-shortened`)."""
     during.append(_helper_untouched_modules())
-    names: dict[str, Any] = zipimport.__dict__
     if fullname != "rr_lookup":
         return
     if edit == "invalidate":
         loader._get_files().pop("rr_lookup.py", None)
         loader.invalidate_caches()
     elif edit == "reader-put-back":
-        held = names["_get_data"]
-        names["_get_data"] = _helper_stored_member
+        _helper_read_with_own_reader(loader, read)
+    elif edit == "invalidate-then-own-reader":
+        loader.invalidate_caches()
+        _helper_read_with_own_reader(loader, read)
+    elif edit == "rebind-then-own-reader":
+        archive = loader.archive
+        loader.archive = str(pathlib.Path(archive).with_name("other.zip"))
         try:
-            read.append(_helper_outcome(lambda: loader.get_data(f"{loader.archive}/pad.txt")))
+            _helper_read_with_own_reader(loader, read)
         finally:
-            names["_get_data"] = held
+            loader.archive = archive
     elif edit == "rebind":
-        names["_zip_directory_cache"] = {}
+        zipimport.__dict__["_zip_directory_cache"] = {}
     elif edit == "pad-shortened":
         files = loader._get_files()
         entry = files["pad.txt"]
@@ -2116,18 +2202,20 @@ def _helper_loader_edit_answer(
 ) -> tuple[object, list[object], object]:
     """What zipimport's finder of `root`/lib.zip answers for `rr_lookup` while program code
     reached as `reached` says (`_helper_program_code`) makes the change `edit`
-    (`_helper_loader_edit`), in the run (`form` "ran", the restored archive on the disk) or in a
-    parent's prediction (the archive as it stood on the disk, its directory in zipimport's
-    cache); what the program's own reads gave; and what the prediction leaves behind (None in the
-    run): whether zipimport's cache holds no key the lookup added and no restored entry, whether
-    zipimport's module, its cache and `pkgutil` kept their objects during and after the lookup,
-    the strings of the code the archive's own loader loads from the archive as it stood, and
-    pad.txt as the prediction's loader reads it outside any lookup."""
+    (`_helper_loader_edit`), in the run (`form` "ran", the restored lib.zip and other.zip on the
+    disk) or in a parent's prediction (both archives as they stood on the disk, lib.zip's
+    directory in zipimport's cache); what the program's own reads gave; and what the prediction
+    leaves behind (None in the run): whether zipimport's cache holds no key the lookup added and
+    no restored entry, whether zipimport's module, its cache and `pkgutil` kept their objects
+    during and after the lookup, the strings of the code the archive's own loader loads from the
+    archive as it stood, and pad.txt as the prediction's loader reads it outside any lookup."""
     root.mkdir()
     archive = root / "lib.zip"
-    archive.write_bytes(
-        replacement_rows._helper_stored(_LOOKUP_FRESH if form == "ran" else _LOOKUP_STANDING)
-    )
+    other = root / "other.zip"
+    for path in (archive, other):
+        path.write_bytes(
+            replacement_rows._helper_stored(_LOOKUP_FRESH if form == "ran" else _LOOKUP_STANDING)
+        )
     native = zipimport.zipimporter(str(archive))
     before = set(_helper_directory_cache())
     during = list[bool]()
@@ -2135,7 +2223,7 @@ def _helper_loader_edit_answer(
     act = functools.partial(_helper_loader_edit, edit=edit, during=during, read=read)
     found: Any = None
     with _helper_program_code(monkeypatch, reached, act):
-        overlay = _helper_parent_overlay(root, archive)
+        overlay = _helper_parent_overlay(root, archive, other)
         try:
             with view_finder._zip_directories_kept():
                 found = (
@@ -2171,6 +2259,14 @@ def _helper_loader_edit_answer(
     [
         pytest.param("invalidate", [], id="invalidate"),
         pytest.param("reader-put-back", [_LOOKUP_STANDING["pad.txt"]], id="reader-put-back"),
+        pytest.param(
+            "invalidate-then-own-reader",
+            [_LOOKUP_STANDING["pad.txt"]],
+            id="invalidate-then-own-reader",
+        ),
+        pytest.param(
+            "rebind-then-own-reader", [_LOOKUP_STANDING["pad.txt"]], id="rebind-then-own-reader"
+        ),
         pytest.param("rebind", [], id="rebind"),
         pytest.param("pad-shortened", [], id="pad-shortened"),
     ],
@@ -2179,17 +2275,19 @@ def test_a_parent_lookup_answers_as_the_run_whatever_the_program_does_through_th
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, edit: str, read: object, reached: str
 ) -> None:
     """A parent's lookup through lib.zip, whose restore adds `rr_extra` and lengthens the other
-    members, while program code drops a member through the finder it is handed and invalidates
-    that finder, reads through it with a member reader of its own that it then takes back,
-    rebinds zipimport's directory cache, or edits the finder's table in place, answers as the run
-    does: the finder Pivot hands the program reads and edits the lookup's own table, as the run's
-    reads the cache its zipimport reads, whether that code replaced zipimport's `find_spec`,
-    before Pivot was imported or after, or the import system's `spec_from_loader`. The program's
-    own member reader reads the disk's pad.txt with the disk's table, as a start before the run
-    reads it (the accepted file-read case), never the restored table's offsets in the disk's
-    bytes. Afterwards zipimport's cache holds no key the lookup added and no restored entry,
-    zipimport's module and `pkgutil` kept their objects, the archive's own loader still loads the
-    code that stood, and the prediction's loader still reads the restored archive."""
+    members, as another restore lengthens other.zip's, while program code drops a member through
+    the finder it is handed and invalidates that finder, reads through it with a member reader
+    of its own that it then takes back (as it is, once it invalidated the finder, or with the
+    finder rebound to other.zip), rebinds zipimport's directory cache, or edits the finder's
+    table in place, answers as the run does: the finder Pivot hands the program reads and edits
+    the lookup's own table, as the run's reads the cache its zipimport reads, whether that code
+    replaced zipimport's `find_spec` or the import system's `spec_from_loader`. The program's own
+    member reader reads the disk's pad.txt with the disk's table, as a start before the run reads
+    it (the accepted file-read case), never the restored table's offsets in the disk's bytes,
+    also where zipimport's code reads the table again, of lib.zip or of the archive the finder
+    is rebound to. Afterwards zipimport's cache holds no key the lookup added and no restored
+    entry, zipimport's module and `pkgutil` kept their objects, the archive's own loader still
+    loads the code that stood, and the prediction's loader still reads the restored archive."""
     monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
     predicted, program_read, left = _helper_loader_edit_answer(
         tmp_path / "parent", "parent", monkeypatch, edit, reached
@@ -2201,61 +2299,73 @@ def test_a_parent_lookup_answers_as_the_run_whatever_the_program_does_through_th
     assert left == (True, True, True, ["stale"], _LOOKUP_FRESH["pad.txt"])
 
 
-def _helper_editing_and_holding_spec(
+def _helper_overlapping_spec(
     importer: Any,
     fullname: str,
     target: object = None,
     *,
-    editor: str,
-    events: "tuple[threading.Event, threading.Event]",
+    events: "tuple[threading.Event, threading.Event, threading.Event]",
 ) -> object:
-    """A program's replacement of zipimport's `find_spec` that, on the thread named `editor`,
-    shortens `rr_lookup.py`'s entry in place in the table the finder reads, sets the first of
-    `events` and waits for the second, then asks zipimport's own `find_spec`."""
-    if threading.current_thread().name == editor and fullname == "rr_lookup":
-        files = importer._get_files()
-        entry = files["rr_lookup.py"]
-        files["rr_lookup.py"] = (*entry[:2], 8, 8, *entry[4:])
-        inside, leave = events
-        inside.set()
-        assert leave.wait(10), "the other lookup never ended"
+    """A program's replacement of zipimport's `find_spec` for `rr_lookup` in two lookups that
+    overlap on the threads `first` and `second`: on `first`, once the lookup on `second` runs, it
+    drops `rr_lookup.py` from the table its finder reads and asks zipimport's own `find_spec`,
+    then lets `second` ask zipimport's own and gives its answer only once `second` has one, so
+    both answers are given while both lookups run."""
+    second_inside, first_answered, second_answered = events
+    where = threading.current_thread().name
+    if fullname == "rr_lookup" and where == "first":
+        assert second_inside.wait(10), "the second lookup never reached the program's finder"
+        try:
+            importer._get_files().pop("rr_lookup.py", None)
+            answer = replacement_rows._OWN_FIND_SPEC(importer, fullname, target)
+        finally:
+            first_answered.set()
+        assert second_answered.wait(10), "the second lookup never answered"
+        return answer
+    if fullname == "rr_lookup" and where == "second":
+        second_inside.set()
+        assert first_answered.wait(10), "the first lookup never answered"
+        try:
+            return replacement_rows._OWN_FIND_SPEC(importer, fullname, target)
+        finally:
+            second_answered.set()
     return replacement_rows._OWN_FIND_SPEC(importer, fullname, target)
 
 
-def test_a_programs_in_place_edit_during_one_threads_parent_lookup_is_not_seen_by_another(
+def test_two_threads_parent_lookups_that_overlap_each_read_their_own_table(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Two parent lookups through lib.zip run on two threads with one overlay, so one view of the
-    run's writes: two stages' predictions. The program's `find_spec` on the first thread shortens
-    `rr_lookup.py`'s entry in place in the table its finder reads and holds there while the second
-    lookup runs. The second lookup finds the restored module, as the second stage's run, which
-    never made that edit, does."""
+    """Two parent lookups through lib.zip run at once on two threads with one overlay, so one
+    view of the run's writes: two stages' predictions. Once the second lookup runs, the
+    program's `find_spec` on the first thread drops `rr_lookup.py` from the table its finder
+    reads and asks again: the first lookup finds nothing, as the first stage's run, which
+    dropped it, and the second, asked after that drop while the first lookup still runs, finds
+    the restored module, as the second stage's run, which never dropped it."""
     monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
     archive = tmp_path / "lib.zip"
     archive.write_bytes(replacement_rows._helper_stored(_LOOKUP_STANDING))
     overlay = _helper_parent_overlay(tmp_path, archive)
-    inside, leave = threading.Event(), threading.Event()
+    events = (threading.Event(), threading.Event(), threading.Event())
     monkeypatch.setattr(
         zipimport.zipimporter,
         "find_spec",
-        functools.partialmethod(
-            _helper_editing_and_holding_spec, editor="editing", events=(inside, leave)
-        ),
+        functools.partialmethod(_helper_overlapping_spec, events=events),
     )
-    thread = threading.Thread(
-        target=lambda: _helper_outcome(lambda: _helper_kept_lookup(overlay, archive)),
-        name="editing",
-        daemon=True,
-    )
-    thread.start()
-    try:
-        assert inside.wait(10), "the first lookup never reached the program's finder"
-        found = _helper_outcome(lambda: _helper_kept_lookup(overlay, archive))
-    finally:
-        leave.set()
-    thread.join(10)
+    found = dict[str, object]()
 
-    assert found == str(archive / "rr_lookup.py")
+    def look(where: str) -> None:
+        found[where] = _helper_outcome(lambda: _helper_kept_lookup(overlay, archive))
+
+    threads = [
+        threading.Thread(target=look, args=(where,), name=where, daemon=True)
+        for where in ("first", "second")
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+
+    assert found == {"first": None, "second": str(archive / "rr_lookup.py")}
 
 
 def _helper_dropping(loader: Any, fullname: str, *, stages: list[str]) -> None:
@@ -2266,14 +2376,42 @@ def _helper_dropping(loader: Any, fullname: str, *, stages: list[str]) -> None:
         loader._get_files().pop("rr_lookup.py", None)
 
 
-def _helper_view_overlay(root: pathlib.Path, archive: pathlib.Path) -> restored_load.Overlay:
-    """The parent's overlay through its view (`view_finder.overlay`) of a restore that leaves
-    `archive` holding `_LOOKUP_FRESH`, its object kept in `<root>/cache`."""
+def _helper_rebinding(loader: Any, fullname: str, *, stages: list[str]) -> None:
+    """Program code that, in the first stage's lookup (`stages` holds one entry), rebinds the
+    `prefix` of lib.zip's finder `loader` to a directory the archive lacks, then its `archive`
+    to a path where no archive stands, and leaves both."""
+    del fullname
+    if stages == ["first"]:
+        loader.prefix = "elsewhere/"
+        loader.archive = loader.archive + ".gone"
+
+
+def _helper_view_stores(root: pathlib.Path, archive: pathlib.Path) -> lock.ForeseenStores:
+    """A prediction's view of a restore that leaves `archive` holding `_LOOKUP_FRESH`, its
+    object kept in `<root>/cache`."""
     data = replacement_rows._helper_stored(_LOOKUP_FRESH)
     key = restored_rows._helper_object(root / "cache", data)
     view = workspace.Foreseen.empty()
     view.restore(archive, restored_rows._helper_restored_link(root, key, len(data)))
-    return view_finder.overlay(lock.ForeseenStores(storage_cache.Published(root / "cache"), view))
+    return lock.ForeseenStores(storage_cache.Published(root / "cache"), view)
+
+
+def _helper_view_overlay(root: pathlib.Path, archive: pathlib.Path) -> restored_load.Overlay:
+    """The parent's overlay through its view (`view_finder.overlay`) of `_helper_view_stores`."""
+    return view_finder.overlay(_helper_view_stores(root, archive))
+
+
+def _helper_no_fact(op: str, path: str, answer: object) -> None:
+    """An observer of a lookup's facts that keeps none."""
+    del op, path, answer
+
+
+def _helper_observed_view_overlay(
+    root: pathlib.Path, archive: pathlib.Path
+) -> restored_load.Overlay:
+    """`_helper_view_overlay` with an observer of each fact its lookups read, as a stage
+    fingerprint's lookups are made (`view_finder._LookupFacts`)."""
+    return view_finder.overlay(_helper_view_stores(root, archive), _helper_no_fact)
 
 
 @pytest.mark.parametrize(
@@ -2281,18 +2419,21 @@ def _helper_view_overlay(root: pathlib.Path, archive: pathlib.Path) -> restored_
     [
         pytest.param(_helper_parent_overlay, id="records"),
         pytest.param(_helper_view_overlay, id="view"),
+        pytest.param(_helper_observed_view_overlay, id="observed-view"),
     ],
 )
 @pytest.mark.parametrize(
     ("reached", "first"),
     [
         pytest.param("find-spec", None, id="find-spec"),
-        pytest.param(
-            "find-spec-set-before-pivot-is-imported",
-            None,
-            id="find-spec-set-before-pivot-is-imported",
-        ),
         pytest.param("spec-from-loader", _ORIGIN, id="spec-from-loader"),
+    ],
+)
+@pytest.mark.parametrize(
+    "program",
+    [
+        pytest.param(_helper_dropping, id="drops-a-member"),
+        pytest.param(_helper_rebinding, id="rebinds-prefix-then-archive"),
     ],
 )
 def test_a_programs_edit_during_one_stages_parent_lookup_is_not_seen_by_the_next_stages(
@@ -2301,23 +2442,24 @@ def test_a_programs_edit_during_one_stages_parent_lookup_is_not_seen_by_the_next
     reached: str,
     first: object,
     overlay_of: "Callable[[pathlib.Path, pathlib.Path], restored_load.Overlay]",
+    program: "Callable[..., None]",
 ) -> None:
     """Two stages are predicted one after the other through one parent overlay, built over
-    records of the run's writes or as the parent's view makes it (`view_finder.overlay`), so one
-    view of those writes. During the first stage's lookup through lib.zip, program code drops
-    `rr_lookup.py` from the table its finder reads: a replacement of zipimport's `find_spec`,
-    made before Pivot was imported or after, drops it before zipimport's own looks the module up,
-    so that lookup finds nothing, as its run does; a replacement of the import system's
-    `spec_from_loader` drops it once zipimport found the module. The second stage's lookup, whose
-    run never made that edit, finds the restored module."""
+    records of the run's writes or as the parent's view makes it (`view_finder.overlay`), with
+    or without an observer of the lookup's facts, so one view of those writes. During the first
+    stage's lookup through lib.zip, program code drops `rr_lookup.py` from the table its finder
+    reads, or rebinds that finder's `prefix` and then its `archive` and leaves them: a
+    replacement of zipimport's `find_spec` makes the change before zipimport's own looks the
+    module up, so that lookup finds nothing, as its run does; a replacement of the import
+    system's `spec_from_loader` makes it once zipimport found the module. The second stage's
+    lookup, whose run never made that change, finds the restored module, as a fresh overlay
+    does."""
     monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
     archive = tmp_path / "lib.zip"
     archive.write_bytes(replacement_rows._helper_stored(_LOOKUP_STANDING))
     stages = list[str]()
     answers = list[object]()
-    with _helper_program_code(
-        monkeypatch, reached, functools.partial(_helper_dropping, stages=stages)
-    ):
+    with _helper_program_code(monkeypatch, reached, functools.partial(program, stages=stages)):
         overlay = overlay_of(tmp_path, archive)
         for stage in ("first", "second"):
             stages.append(stage)
@@ -2652,7 +2794,7 @@ def test_an_interrupt_anywhere_before_a_parent_lookup_runs_program_code_leaves_n
             _helper_directory_cache() is cache,
             _helper_untouched_modules(),
             vars(_BOOTSTRAP)["_find_and_load_unlocked"] is loading,
-            getattr(restored_archive.LOOKUP, "scope", None) is None,
+            getattr(restored_archive.LOOKUP, "cache", None) is None,
         )
         if not all(state):
             left.append((after, state))
@@ -2667,19 +2809,24 @@ def test_an_interrupt_anywhere_before_a_parent_lookup_runs_program_code_leaves_n
 def test_a_scope_an_interrupt_leaves_on_the_thread_gives_way_to_the_next_parent_lookup(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A Ctrl-C landing in a parent lookup's `finally`, before the lookup ends, leaves its scope
-    on the thread, here with a directory cache whose table of lib.zip lacks `rr_lookup.py`. The
-    next parent lookup through lib.zip on that thread reads a table of its own: it finds the
-    restored module, and once it ends no lookup runs on the thread, so no later one adopts the
-    scope left behind."""
+    """A Ctrl-C landing in a parent lookup's `finally`, before the lookup ends, leaves its
+    directory cache on the thread, here holding a table of lib.zip that lacks `rr_lookup.py`.
+    The next parent lookup through lib.zip on that thread reads and fills a cache of its own:
+    it finds the restored module, the cache left behind holds what it held, and once the lookup
+    ends no lookup runs on the thread."""
     monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
     archive = tmp_path / "lib.zip"
     archive.write_bytes(replacement_rows._helper_stored(_LOOKUP_STANDING))
     overlay = _helper_parent_overlay(tmp_path, archive)
     archive_scope.enter()
-    restored_archive.LOOKUP.scope.cache[str(archive)] = {}
+    left: dict[str, object] = restored_archive.LOOKUP.cache
+    table = dict[str, object]()
+    left[str(archive)] = table
 
     found = _helper_kept_lookup(overlay, archive)
 
     assert found == str(archive / "rr_lookup.py")
-    assert getattr(restored_archive.LOOKUP, "scope", None) is None
+    assert list(left) == [str(archive)] and left[str(archive)] is table, (
+        "the next lookup read and filled the cache left behind"
+    )
+    assert getattr(restored_archive.LOOKUP, "cache", None) is None

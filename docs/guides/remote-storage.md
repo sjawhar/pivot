@@ -520,8 +520,9 @@ no terminal, makes the run-cache row read a miss: the stage runs, and its reason
 error. Other S3 requests in the process wait while the prompt reads the code. A run's run-cache
 row reads log no line of the AWS libraries on stderr, at any level and with `--verbose` too. A
 library warning a row read logs (WARNING or above) belongs to its stage, as one from the stage's
-own process does: `--show-output` streams it under the stage's name, the report shows it under
-a stage that ran, and no `--json` event carries it. Records below WARNING show nowhere.
+own process does: `--show-output` streams it under the stage's name once the stage has started,
+the report shows it under a stage that ran, and no `--json` event carries it; a stage that never
+started shows none. Records below WARNING show nowhere.
 
 Pivot shows the prompt where Ctrl-C can end it. A Python API call shows it on the calling
 thread, also when it is called from a running event loop. A `pivot repro` remote-run-cache

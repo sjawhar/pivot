@@ -26,6 +26,7 @@ import pytest
 import xxhash
 
 from pivot import (
+    archive_scope,
     config,
     exceptions,
     fingerprint,
@@ -3308,6 +3309,90 @@ def test_a_native_archive_finder_reads_the_view_instead_of_its_older_disk_archiv
         loaded = importlib.util.module_from_spec(found)
         found.loader.exec_module(loaded)
         assert loaded.VALUE == "restored"
+
+
+def _helper_hooked_archive(value: str) -> bytes:
+    """An archive holding `vr_hooked.py`, which sets `VALUE` to `value`."""
+    held = io.BytesIO()
+    with zipfile.ZipFile(held, "w") as archive:
+        archive.writestr("vr_hooked.py", f"VALUE = {value!r}\n")
+    return held.getvalue()
+
+
+def _helper_parent_archive_answer(
+    archive: pathlib.Path, records: "Mapping[str, str]", held: object
+) -> tuple[object, ...]:
+    """What a parent's lookup of `vr_hooked` through the search path entry `archive`, over the
+    run's writes `records`, gives where `held` is the entry's finder (None: no finder is held,
+    so the path hooks make one): the class of the loader it finds, the origin, the module's
+    source as that loader reads it, the facts it records of `archive`, and what it asks as it
+    is, by kind."""
+    facts = _Facts()
+    asked = list[str]()
+    overlay = restored_load.Overlay(
+        restored_records.RecordsBackend(records, path_walk),
+        path_walk,
+        restored_archive,
+        observe=facts,
+        importer=lambda _entry: held,
+        asked=lambda consult, _held, _name, _search: asked.append(consult),
+        lookups=archive_scope,
+    )
+    with view_finder._zip_directories_kept():
+        found = overlay.path_spec("vr_hooked", [str(archive)])
+    assert found is not None
+    loader = found.loader
+    assert isinstance(loader, zipimport.zipimporter), loader
+    return (
+        type(loader),
+        found.origin,
+        loader.get_source("vr_hooked"),
+        {key: answer for key, answer in facts.items() if key[1] == str(archive)},
+        asked,
+    )
+
+
+def test_an_untouched_archive_the_path_hooks_take_is_asked_of_zipimports_finder_as_a_held_one(
+    tmp_path: pathlib.Path, mocker: "MockerFixture"
+) -> None:
+    """A parent's lookup of `vr_hooked` through the search path entry of `lib.zip`, which the
+    run's writes leave untouched and for which no finder is held, so zipimport's path hook takes
+    it, asks the finder that hook makes as it asks a zipimporter held for the entry: it gives
+    zipimport's own loader, which reads the disk, copies no restored table for the lookup, and
+    answers and records what the held finder's lookup does: the module's origin and source,
+    the archive's entry and bytes, and zipimport's finder asked as it is."""
+    archive = tmp_path / "lib.zip"
+    archive.write_bytes(_helper_hooked_archive("disk"))
+    copies = mocker.spy(restored_archive._Table, "copied")
+
+    hooked = _helper_parent_archive_answer(archive, {}, None)
+    held = _helper_parent_archive_answer(archive, {}, zipimport.zipimporter(str(archive)))
+
+    assert hooked == held
+    assert hooked[:3] == (zipimport.zipimporter, str(archive / "vr_hooked.py"), "VALUE = 'disk'\n")
+    assert copies.call_count == 0
+
+
+def test_a_touched_archive_the_path_hooks_take_keeps_pivots_loader_of_the_restored_members(
+    tmp_path: pathlib.Path, mocker: "MockerFixture"
+) -> None:
+    """A parent's lookup of `vr_hooked` through the search path entry of `lib.zip`, which the
+    run's writes restore with other bytes and for which no finder is held, so zipimport's path
+    hook takes it, reads the archive the writes leave: Pivot's loader of the restored members,
+    whose table it copies once for the lookup, gives the restored module's source."""
+    archive = tmp_path / "lib.zip"
+    archive.write_bytes(_helper_hooked_archive("disk"))
+    restored = _helper_file(tmp_path / "objects", _helper_hooked_archive("restored"))
+    copies = mocker.spy(restored_archive._Table, "copied")
+
+    found = _helper_parent_archive_answer(archive, {str(archive): restored}, None)
+
+    assert found[:3] == (
+        restored_archive.Loader,
+        str(archive / "vr_hooked.py"),
+        "VALUE = 'restored'\n",
+    )
+    assert copies.call_count == 1
 
 
 def _helper_held_module_archive(value: str) -> bytes:

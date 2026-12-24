@@ -633,6 +633,15 @@ def test_an_own_ask_a_programs_signal_cuts_off_while_it_waits_for_the_pipes_is_n
     assert (named, capfd.readouterr().err) == (expected, f"\n{expected}\n")
 
 
+def _helper_ended(call: "Callable[[], object]") -> tuple[str, object]:
+    """How `call` ended: what it returned, or the type of whatever it raised, `SystemExit`
+    included."""
+    try:
+        return "returned", call()
+    except BaseException as error:  # noqa: BLE001 - what the call raises is the answer compared
+        return "raised", type(error)
+
+
 @pytest.mark.parametrize(
     ("raised", "what"),
     [
@@ -661,15 +670,37 @@ def test_an_own_ask_cut_off_is_named_on_one_line_whatever_the_error_that_cut_it_
     the program gets its own exception, and the child names the read by its path and the
     exception's type, with the message on one line where it gives one, alike in its report and on
     standard error, where the parent's reading of a child that gave no report finds the whole
-    line (`view_finder.named_failure`)."""
+    line (`view_finder.named_failure`). What the read and the naming each raise is compared, so
+    an error the naming raises in place of the program's fails the assertion."""
     with _helper_two_files(tmp_path) as two:
-        with _helper_alarm(0.2, raised), pytest.raises(type(raised)):
-            two.backend.read_bytes(two.paths[0])
-        named = two.backend.failed_read()
+        with _helper_alarm(0.2, raised):
+            got = _helper_ended(lambda: two.backend.read_bytes(two.paths[0]))
+        named = _helper_ended(two.backend.failed_read)
 
     expected = _helper_unanswered(two.paths[0], what)
     stderr = capfd.readouterr().err.encode()
-    assert (named, view_finder.named_failure(None, stderr)) == (expected, expected)
+    assert (got, named, view_finder.named_failure(None, stderr)) == (
+        ("raised", type(raised)),
+        ("returned", expected),
+        expected,
+    )
+
+
+def test_an_own_ask_cut_off_by_an_error_whose_message_holds_a_lone_surrogate_is_named(
+    tmp_path: pathlib.Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """A program's `SIGALRM` handler raises out of the child's own ask an exception whose message
+    holds a lone surrogate, which UTF-8 cannot carry: the program gets its own exception, and
+    the child names the read, in its report as the message reads and on standard error with the
+    surrogate written as its escape."""
+    with _helper_two_files(tmp_path) as two:
+        with _helper_alarm(0.2, _AlarmError("lone \ud800 surrogate")), pytest.raises(_AlarmError):
+            two.backend.read_bytes(two.paths[0])
+        named = two.backend.failed_read()
+
+    expected = _helper_unanswered(two.paths[0], "_AlarmError: lone \ud800 surrogate")
+    escaped = expected.replace("\ud800", "\\ud800")
+    assert (named, capfd.readouterr().err) == (expected, f"\n{escaped}\n")
 
 
 def test_a_programs_own_timeout_error_cutting_off_an_own_ask_names_it_and_no_slow_answer(

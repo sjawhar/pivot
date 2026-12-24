@@ -73,7 +73,7 @@ from pivot.engine.types import (
 from pivot.engine.worker_pool import WorkerPool
 from pivot.executor import admission, settle, worker
 from pivot.executor import core as executor_core
-from pivot.remote import prompts
+from pivot.remote import prompts, protocol, run_cache
 from pivot.storage import artifact_lock, cache, disk, listing, lock, stage_files
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
@@ -89,7 +89,6 @@ if TYPE_CHECKING:
 
     from pivot import explain as explain_mod
     from pivot.registry import RegistryStageInfo
-    from pivot.remote import run_cache
     from pivot.types import StageExplanation
 
 # A pseudo-terminal that stands for `/dev/tty`, whose reads still waiting at the row's bound get the
@@ -2977,6 +2976,10 @@ _HELPER_CODE = stage_code.StageCode(
 )
 
 
+# The line of a library warning a settle's row read logged (``settle.Settled.remote_logs``)
+_HELPER_ROW_WARNING = "WARNING: Refreshing temporary credentials failed during advisory refresh"
+
+
 def _helper_settled_run(
     stage_name: str, held: artifact_lock.LockHandle | None = None
 ) -> settle.Settled:
@@ -3550,8 +3553,10 @@ async def test_a_settles_held_mfa_prompt_holds_back_no_other_stages_completion(
     no code and settles only once that prompt shows; the prompt's user types the code only once
     the run reported other's completion, or after 5 s. The run reports other's completion while
     first's prompt reads, and the code then lets first settle, its completion reported after
-    other's. Every stage is cached, so no worker starts."""
+    other's. Every stage is cached, so no worker starts. The prompt's wait for its answer is
+    bounded (``pseudo_terminal.answers_bounded``), so a code that never reaches it fails the row."""
     pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
+    pseudo_terminal.answers_bounded(monkeypatch)
     names = [_HELPER_FIRST, _HELPER_OTHER]
     for stage_name in names:
         _helper_current_lock(tmp_path, pipeline, stage_name)
@@ -3621,8 +3626,11 @@ async def test_one_ctrl_c_at_a_settles_mfa_prompt_ends_it_with_echo_restored_and
     The prompt ends with the terminal echoing again; the run's stop is set before first's answer
     fails, so first's read ends as a row read that the stop ends (``exceptions.RunStopped``) and
     first ends cancelled; the program's own SIGINT handler takes the Ctrl-C once and stands
-    again after the run. Every stage's lock matches, so no worker starts."""
+    again after the run. Every stage's lock matches, so no worker starts. The prompt's wait for
+    its answer is bounded (``pseudo_terminal.answers_bounded``), so a Ctrl-C that never ends it
+    fails the row."""
     pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
+    pseudo_terminal.answers_bounded(monkeypatch)
     names = [_HELPER_FIRST, _HELPER_OTHER]
     for stage_name in names:
         _helper_current_lock(tmp_path, pipeline, stage_name)
@@ -3690,6 +3698,77 @@ async def test_one_ctrl_c_at_a_settles_mfa_prompt_ends_it_with_echo_restored_and
         _HELPER_FIRST: (StageStatus.CANCELLED, "cancelled"),
         _HELPER_OTHER: (StageStatus.CACHED, "unchanged"),
     }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("error", "ended"),
+    [
+        pytest.param(RuntimeError("the read broke"), StageStatus.FAILED, id="error"),
+        pytest.param(exceptions.RunStopped(), StageStatus.CANCELLED, id="stopped"),
+    ],
+)
+async def test_a_row_read_that_raises_after_a_library_warning_shows_its_line_under_its_stage(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error: BaseException,
+    ended: StageStatus,
+) -> None:
+    """Each stage's settle reads its row on the run's remote, and the read logs a library's
+    warning and then raises: an error, which fails the stage, or the run's stop
+    (``exceptions.RunStopped``), which ends it cancelled. Both reads raise the same exception
+    object, and each settle's end reaches the engine only once both settles ended. Each stage,
+    started in its turn, shows its own read's line once, as a stage's worker that logged it
+    before failing did."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
+    names = [_HELPER_FIRST, _HELPER_OTHER]
+    real = settle.settle_stage
+    ended_settles = {name: threading.Event() for name in names}
+
+    def settling(stage_name: str, *args: Any, **kwargs: Any) -> settle.Settled:
+        try:
+            return real(stage_name, *args, **kwargs)
+        finally:
+            ended_settles[stage_name].set()
+            assert all(event.wait(10) for event in ended_settles.values()), "a settle never ended"
+
+    async def reading(
+        _remote: object, stage_name: str, *_args: object, **_kwargs: object
+    ) -> tuple[run_cache.RowHit | run_cache.RowMiss, list[str]]:
+        logging.getLogger("botocore.credentials").warning("%s's read warned", stage_name)
+        raise error
+
+    def opening(_url: str) -> object:
+        return object()
+
+    monkeypatch.setattr(protocol, "open_remote", opening)
+    monkeypatch.setattr(run_cache, "fetch_row", reading)
+    monkeypatch.setattr(settle, "settle_stage", settling)
+
+    async with Engine(pipeline=pipeline) as engine:
+        events = _HelperEvents(engine)
+        results = dict[str, executor_core.ExecutionSummary]()
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                results = await engine._orchestrate_execution(
+                    stages=None,
+                    force=False,
+                    single_stage=False,
+                    parallel=True,
+                    max_workers=2,
+                    resource_capacity={},
+                    no_commit=True,
+                    on_error=OnError.KEEP_GOING,
+                    cache_dir=tmp_path / ".pivot" / "cache",
+                    remote_run_cache=run_cache.RemoteRef("origin", "s3://bucket/prefix"),
+                )
+                await events.close()
+
+    assert sorted(
+        (event["stage"], event["line"]) for event in events.events if event["type"] == "log_line"
+    ) == [(name, f"WARNING: {name}'s read warned") for name in sorted(names)]
+    assert {name: results[name]["status"] for name in names} == dict.fromkeys(names, ended)
 
 
 @pytest.mark.anyio
@@ -7022,7 +7101,8 @@ async def test_a_stage_settles_ahead_while_every_worker_is_busy_and_starts_as_on
     """Two workers and five stages that read nothing. While first and other run, late and spare
     settle, one for each running stage, and stay ready; extra does not settle. Once first's worker
     returns, the stage that settled for it starts, and extra settles for that stage. A stage that
-    settled ahead is announced and runs as any stage is, after the result that freed its worker."""
+    settled ahead is announced and runs as any stage is, after the result that freed its worker:
+    late's row read logged a library warning, whose line it shows only after its PREPARING."""
     pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, late=True, spares=True)
     names = [_HELPER_FIRST, _HELPER_OTHER, _HELPER_LATE, _HELPER_SPARE, _HELPER_EXTRA]
     futures = {name: concurrent.futures.Future[types.StageResult]() for name in names}
@@ -7036,6 +7116,9 @@ async def test_a_stage_settles_ahead_while_every_worker_is_busy_and_starts_as_on
         {
             **{name: functools.partial(_helper_settled_run, name) for name in names},
             _HELPER_EXTRA: _extra,
+            _HELPER_LATE: lambda: _helper_settled_run(_HELPER_LATE)._replace(
+                remote_logs=(_HELPER_ROW_WARNING,)
+            ),
         }
     )
     monkeypatch.setattr(settle, "settle_stage", settles)
@@ -7101,6 +7184,15 @@ async def test_a_stage_settles_ahead_while_every_worker_is_busy_and_starts_as_on
             and event["state"] == StageExecutionState.PREPARING
         )
         assert preparing > first_end, f"{name} was announced before a worker returned"
+        if name == _HELPER_LATE:
+            lines = [
+                index
+                for index, event in enumerate(events.events)
+                if event["type"] == "log_line" and event["stage"] == name
+            ]
+            assert len(lines) == 1 and lines[0] > preparing, (
+                "late's row read line came before its PREPARING, or not once"
+            )
     assert _helper_statuses(results) == dict.fromkeys(names, (StageStatus.RAN, "worker completed"))
     assert sorted(pool.submitted) == sorted(names)
 
@@ -7161,8 +7253,9 @@ async def test_a_stage_settled_ahead_and_never_started_ends_as_one_never_settled
     """Two workers and five stages that read nothing; first and other run. late's settle sends it
     to run holding WRITE on its output, with a hash it read; spare's sends it to run; extra never
     settles. A fail-fast, a cancel or a stop of the run then lands while late waits for a worker:
-    late gets the events and the result extra gets, never reaches the pool, its lock is let go
-    and the hash it read is not saved."""
+    late gets the events and the result extra gets, never reaches the pool, its lock is let go,
+    the hash it read is not saved, and the line of the library warning its row read logged is
+    not shown."""
     pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, late=True, spares=True)
     note = tmp_path / "note.txt"
     note.write_text("note")
@@ -7170,7 +7263,7 @@ async def test_a_stage_settled_ahead_and_never_started_ends_as_one_never_settled
 
     def _late() -> settle.Settled:
         return _helper_settled_run(_HELPER_LATE, _helper_take_write(tmp_path, late_key))._replace(
-            file_hash_entries=[_helper_hash_entry(note)]
+            file_hash_entries=[_helper_hash_entry(note)], remote_logs=(_HELPER_ROW_WARNING,)
         )
 
     names = [_HELPER_FIRST, _HELPER_OTHER, _HELPER_LATE, _HELPER_SPARE, _HELPER_EXTRA]
@@ -7238,6 +7331,9 @@ async def test_a_stage_settled_ahead_and_never_started_ends_as_one_never_settled
     assert _HELPER_LATE not in pool.submitted, pool.submitted
     assert _helper_write_free(tmp_path, late_key), "late's lock stayed held"
     assert not _helper_hash_saved(tmp_path, note), "the hash late's settle read was saved"
+    assert [event for event in events.events if event["type"] == "log_line"] == [], (
+        "late's row read line was shown though late never started"
+    )
 
 
 def _helper_late_cached_reading(
@@ -7644,6 +7740,8 @@ async def test_a_cached_stage_settled_ahead_holds_its_place_past_the_capacity_on
             try:
                 with anyio.fail_after(10):
                     await late_reading.wait()
+                    # first's and other's settles end on their own threads, in any order
+                    await _helper_settled(engine, {_HELPER_LATE})
                 observed.append(
                     (
                         engine._scheduler._resource_counts["cpu"],

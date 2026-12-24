@@ -219,9 +219,15 @@ def settle_stage(  # noqa: PLR0913 - the run's shared state each settle reads be
         )
         try:
             return one.step.run(one.settle, one.failed)
-        except exceptions.RunStopped:
+        except exceptions.RunStopped as stopped:
             one.save_read_hashes()
-            raise
+            if one.rows is None or not one.rows.logged:
+                raise
+            # A stop of this settle's own carries its read's lines, so no other settle that meets
+            # the same stop object changes them
+            carried = exceptions.RunStopped(*stopped.args)
+            carried.remote_logs = tuple(one.rows.logged)
+            raise carried from stopped
     finally:
         if own_dbs:
             dbs.close()
@@ -758,13 +764,20 @@ class _RemoteRows(RowReads):
         self, stage: skip.DecisionStage, run_key: str
     ) -> tuple[run_cache.RowHit | run_cache.RowMiss, list[str]]:
         with library_logs.kept_for_stage() as logged:
-            storage = protocol.open_remote(self._remote.url)
-            found, fetched = reads.run_async(
-                lambda: run_cache.fetch_row(
-                    storage, stage.name, run_key, stage.outs, self._objects_root, stop=self._stop
+            try:
+                storage = protocol.open_remote(self._remote.url)
+                found, fetched = reads.run_async(
+                    lambda: run_cache.fetch_row(
+                        storage,
+                        stage.name,
+                        run_key,
+                        stage.outs,
+                        self._objects_root,
+                        stop=self._stop,
+                    )
                 )
-            )
-        self.logged.extend(logged)
+            finally:
+                self.logged.extend(logged)
         return found, fetched
 
     @override
