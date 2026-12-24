@@ -5080,6 +5080,12 @@ function that returns a view."""
             id="a-default-that-names-a-read",
         ),
         pytest.param(
+            "from os import lstat as stat_of\n\n\n"
+            + "def f(path, reader=stat_of):\n    return reader(path)\n",
+            ["stat_of"],
+            id="a-default-that-names-a-read-an-import-binds",
+        ),
+        pytest.param(
             "def f(path, key=str.lower):\n    return key(path)\n",
             [],
             id="a-default-that-names-no-read",
@@ -5229,15 +5235,15 @@ def test_a_read_no_name_holds_on_its_own_is_one(source: str, outside: list[str])
     """A call of a function of the standard library that reads files under a name ``NAMES``
     cannot hold on any receiver (``decide_path_scan.MODULE_READS``), a process started, a name
     bound to a read by ``getattr`` (by ``=`` or ``:=``), a path hook called (a name bound to an
-    element of ``sys.path_hooks``) and a parameter's default that names a read are reads; so is
-    a read taken by its name from a module's namespace or a method caller, and a read imported
-    under a new name at a module's top. Reads held as values or bound to new names inside a
-    guarded function are mutation cases of ``test_a_changed_read_is_reported_and_its_control_is_not``.
-    A function of ``ast``, another callable called or
-    given, a view's own method given as a value, and ``owner`` on an instance of a class of
-    pivot (a value a mapping it declares gives included), are not; a call that returns a view, a
-    callable made around the view and a lambda that reads through it each give a read the
-    view."""
+    element of ``sys.path_hooks``) and a parameter's default that names a read, or a name an
+    import binds to one, are reads; so is a read taken by its name from a module's namespace or
+    a method caller, and a read imported under a new name at a module's top. Reads held as
+    values or bound to new names inside a guarded function are mutation cases of
+    ``test_a_changed_read_is_reported_and_its_control_is_not``. A function of ``ast``, another
+    callable called or given, a view's own method given as a value, and ``owner`` on an
+    instance of a class of pivot (a value a mapping it declares gives included), are not; a call
+    that returns a view, a callable made around the view and a lambda that reads through it each
+    give a read the view."""
     tree = ast.parse(_EVIDENCE + source)
     found = decide_path_scan.module_reads(_helper_context(sources={"m.py": tree}), tree)
 
@@ -7255,6 +7261,12 @@ def test_a_walrus_binds_where_its_part_runs(body: str, reported: list[str]) -> N
             id="a-use-through-a-chain-of-three-assignments-in-a-loop",
         ),
         pytest.param(
+            "    o = m = None\n    for item in items:\n        m.run()\n"
+            + "        m = locals()['o']\n        o = subprocess\n",
+            ["m.run"],
+            id="a-use-through-a-name-a-loop-binds-by-its-text",
+        ),
+        pytest.param(
             "    try:\n        sp = subprocess\n        g()\n        sp = None\n"
             + "    except sp.run():\n        pass\n",
             ["sp.run"],
@@ -7323,13 +7335,13 @@ def test_a_flow_takes_each_loop_body_a_bounded_number_of_times(loop: str, depth:
         pytest.param("forward", id="control-a-chain-in-the-order-it-binds"),
     ],
 )
-def test_a_chain_of_bindings_in_a_loop_costs_takes_in_proportion_to_its_length(
+def test_a_chain_of_bindings_in_a_loop_costs_binder_calls_in_proportion_to_its_length(
     order: str,
 ) -> None:
     """A loop's earlier passes take a binding again only when a name it reads gains a value, so
-    250 assignments in one loop body, each reading the next one's name, cost a number of takes in
-    proportion to their count, in whatever order they stand, not that count times the passes the
-    chain needs to reach its end."""
+    250 assignments in one loop body, each reading the next one's name, cost a number of binder
+    calls in proportion to their count, in whatever order they stand, not that count times the
+    passes the chain needs to reach its end."""
     length = 250
     links = [f"a{index} = a{index - 1}\n" for index in range(1, length + 1)]
     body = (
@@ -7343,7 +7355,9 @@ def test_a_chain_of_bindings_in_a_loop_costs_takes_in_proportion_to_its_length(
     def counted(node: ast.AST, state: dict[str, frozenset[str]]) -> dict[str, frozenset[str]]:
         nonlocal budget
         budget -= 1
-        assert budget > 0, "a loop's chain of bindings costs takes in proportion to its length"
+        assert budget > 0, (
+            "a loop's chain of bindings costs binder calls in proportion to its length"
+        )
         return decide_path_scan._module_binding(node, state)
 
     ended = decide_path_resolution.flow_bound(ast.parse(source).body, {}, counted)
@@ -7437,6 +7451,42 @@ def test_a_read_bound_to_a_name_in_a_class_body_is_held_there(
             id="a-read-a-class-body-imports-is-none-of-a-lambda-in-it",
         ),
         pytest.param(
+            "class C:\n    from os import lstat as stat_of\n"
+            + "    found = [stat_of(path) for path in paths]\n",
+            {"C": ["lstat as stat_of"]},
+            id="a-read-a-class-body-imports-is-none-of-a-comprehension-in-it",
+        ),
+        pytest.param(
+            "import subprocess as sp\n\n\nclass C:\n    import json as sp\n"
+            + "    found = [sp.run() for _ in items]\n",
+            {"C": ["sp.run"]},
+            id="a-list-comprehension-in-a-class-body-sees-the-modules-names",
+        ),
+        pytest.param(
+            "import subprocess as sp\n\n\nclass C:\n    import json as sp\n"
+            + "    found = {sp.run() for _ in items}\n",
+            {"C": ["sp.run"]},
+            id="a-set-comprehension-in-a-class-body-sees-the-modules-names",
+        ),
+        pytest.param(
+            "import subprocess as sp\n\n\nclass C:\n    import json as sp\n"
+            + "    found = {key: sp.run() for key in items}\n",
+            {"C": ["sp.run"]},
+            id="a-dict-comprehension-in-a-class-body-sees-the-modules-names",
+        ),
+        pytest.param(
+            "import subprocess as sp\n\n\nclass A:\n    import json as sp\n\n"
+            + "    class B:\n        found = sp.run()\n",
+            {"A.B": ["sp.run"]},
+            id="a-nested-class-body-sees-the-modules-names",
+        ),
+        pytest.param(
+            "import json as sp\n\n\nclass C:\n    import subprocess as sp\n"
+            + "    found = [item for item in sp.run()]\n",
+            {"C": ["sp.run"]},
+            id="control-a-comprehensions-first-iterable-sees-the-class-names",
+        ),
+        pytest.param(
             "import json as sp\n\n\nclass C:\n    import subprocess as sp\n"
             + "    start = staticmethod(lambda: sp.run())\n\n    def m(self):\n"
             + "        return sp.run()\n",
@@ -7455,9 +7505,10 @@ def test_a_class_body_is_judged_by_what_it_binds(
 ) -> None:
     """A class body runs where its ``class`` statement stands, in a namespace of its own: a use
     there sees what the body binds before it, by an import or a ``:=`` too, and a read it binds
-    by an import is held there, as one it binds by ``=`` is; a lambda, a method or a class in it
-    sees the names of the module or the function around the class instead, and the code after
-    the class none of them."""
+    by an import is held there, as one it binds by ``=`` is. A lambda's body, a method's, a
+    comprehension's parts but its first iterable and a nested class's body see the names of the
+    module or the function around the outermost class instead, as Python gives them, and the
+    code after the class none of the class's."""
     tree = ast.parse(source)
     context = _helper_context(sources={"m.py": tree}, imports=decide_path_resolution.imported(tree))
     found = decide_path_scan.module_reads(context, tree)
@@ -7705,6 +7756,13 @@ def test_an_archive_reader_alias_is_followed_from_its_enclosing_function(
             + "        found = hook(ENTRY)\n",
             {"C": ["hook"]},
             id="a-path-hook-a-class-body-binds",
+        ),
+        pytest.param(
+            "import sys\n\n\ndef outer(entry, other):\n    for hook in sys.path_hooks:\n"
+            + "        def made():\n            names = [hook for hook in other]\n"
+            + "            return hook(entry)\n        return made\n",
+            {"outer.<locals>.made": ["hook"]},
+            id="an-enclosing-functions-path-hook-past-a-comprehensions-own-variable",
         ),
         pytest.param(
             "import sys\n\n\ndef outer(entry):\n    for hook in sys.path_hooks:\n"

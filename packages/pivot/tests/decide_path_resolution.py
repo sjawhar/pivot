@@ -1493,14 +1493,15 @@ def flow_bound(
     definition's parts that run where it stands (``_parts_run_where_defined``: decorators,
     defaults, a class's bases) before its name. A class's body is not taken: what it binds stays
     in the class. Each statement is walked once, and each loop around a binding takes it again
-    for the loop's earlier passes, once and then once more each time a name it holds gains a
-    value (``_Flow.passes``), so a chain of bindings in one loop costs takes in proportion to its
-    length in whatever order it stands. ``points`` gets, by each statement's identity, the
-    bindings a use in that statement's own parts may see: those it runs from, with what each
-    ``:=`` in those parts binds (a ``match``'s guards, a definition's parts that run where it
-    stands, and a ``try``'s ``except`` types, which run from every binding its body may hold
-    where it is left), and for a ``while`` test what the loop's body binds too, since the test
-    runs again after each pass."""
+    for the loop's earlier passes, once and then once more each time a name it reads, by name or
+    as text (``_inputs``), gains a value (``_Flow.passes``), so a chain of bindings in one loop
+    costs a number of binder calls in proportion to its length, in whatever order it stands.
+    ``points`` gets, by each statement's identity, the bindings a use in that statement's own
+    parts may see: those it runs from, with what each ``:=`` in those parts binds (a
+    ``match``'s guards, a definition's parts that run where it stands, and a ``try``'s
+    ``except`` types, which run from every binding its body may hold where it is left), and for
+    a ``while`` test what the loop's body binds too, since the test runs again after each
+    pass."""
     return _Flow(bind, points).block(block, state)
 
 
@@ -1589,7 +1590,7 @@ class _Flow:
         """The bindings a pass of a loop may start from: ``state``, with each value a binding
         among ``parts`` (the loop's body and test, a block in them included) may give, since a
         pass starts where an earlier one left off. Each binding is taken once, then again each
-        time a name it holds (``_inputs``) gains a value, until none gains one."""
+        time a name it reads (``_inputs``) gains a value, until none gains one."""
         binders = [node for node in top_nodes(parts) if isinstance(node, _BINDING_NODES)]
         holders = dict[str, list[ast.AST]]()
         for node in binders:

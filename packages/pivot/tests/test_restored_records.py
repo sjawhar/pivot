@@ -478,11 +478,16 @@ class _AlarmError(Exception):
 
 
 class _UnsayableError(Exception):
-    """A program's exception whose text its own code fails to give."""
+    """A program's exception whose text its own code fails to give: its `__str__` raises
+    `failure`."""
+
+    def __init__(self, failure: type[BaseException]) -> None:
+        super().__init__()
+        self.failure: type[BaseException] = failure
 
     @override
     def __str__(self) -> str:
-        raise RuntimeError("the program's __str__ fails")
+        raise self.failure("the program's __str__ fails")
 
 
 @contextlib.contextmanager
@@ -637,7 +642,14 @@ def test_an_own_ask_a_programs_signal_cuts_off_while_it_waits_for_the_pipes_is_n
             id="a-message-on-two-lines",
         ),
         pytest.param(
-            _UnsayableError(), "_UnsayableError", id="a-message-its-own-code-fails-to-give"
+            _UnsayableError(RuntimeError),
+            "_UnsayableError",
+            id="a-message-its-own-code-fails-to-give",
+        ),
+        pytest.param(
+            _UnsayableError(SystemExit),
+            "_UnsayableError",
+            id="a-message-its-own-code-exits-instead-of-giving",
         ),
     ],
 )
@@ -645,10 +657,11 @@ def test_an_own_ask_cut_off_is_named_on_one_line_whatever_the_error_that_cut_it_
     tmp_path: pathlib.Path, capfd: pytest.CaptureFixture[str], raised: BaseException, what: str
 ) -> None:
     """A program's `SIGALRM` handler raises out of the child's own ask an exception whose
-    message holds a line break, or whose `__str__` raises: the program gets its own exception,
-    and the child names the read by its path and the exception's type, with the message on one
-    line where it gives one, alike in its report and on standard error, where the parent's
-    reading of a child that gave no report finds the whole line (`view_finder.named_failure`)."""
+    message holds a line break, or whose `__str__` raises, an `Exception` or not (`SystemExit`):
+    the program gets its own exception, and the child names the read by its path and the
+    exception's type, with the message on one line where it gives one, alike in its report and on
+    standard error, where the parent's reading of a child that gave no report finds the whole
+    line (`view_finder.named_failure`)."""
     with _helper_two_files(tmp_path) as two:
         with _helper_alarm(0.2, raised), pytest.raises(type(raised)):
             two.backend.read_bytes(two.paths[0])
@@ -675,6 +688,50 @@ def test_a_programs_own_timeout_error_cutting_off_an_own_ask_names_it_and_no_slo
 
     expected = _helper_unanswered(two.paths[0], "TimeoutError: the program's deadline passed")
     assert (named, capfd.readouterr().err) == (expected, f"\n{expected}\n")
+
+
+def test_a_signal_handlers_read_inside_the_main_threads_own_ask_fails_at_once_and_is_named(
+    tmp_path: pathlib.Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """The main thread's own ask for `first.py` holds the pipes, its answer still to come, when a
+    program's `SIGALRM` handler reads `second.py`. That read cannot wait for the pipes, which the
+    ask the handler interrupted holds until the handler returns: it fails at once, and the child
+    names it, in its report and on standard error; the interrupted ask then gets its own answer.
+    The timer fires again 1 s on, so a read that waits for the pipes instead ends there, raising
+    out of that wait."""
+    reading = list[bool]()
+    nested = list[tuple[type[BaseException], float]]()
+    with _helper_two_files(tmp_path) as two:
+
+        def alarm(_signum: int, _frame: object) -> None:
+            if reading:
+                raise _AlarmError
+            reading.append(True)
+            started = time.monotonic()
+            try:
+                two.backend.read_bytes(two.paths[1])
+            except (OSError, _AlarmError) as error:
+                nested.append((type(error), time.monotonic() - started))
+            signal.setitimer(signal.ITIMER_REAL, 0)
+
+        held = signal.signal(signal.SIGALRM, alarm)
+        answering = threading.Timer(0.5, os.write, (two.answers, _helper_framed(_FIRST)))
+        answering.start()
+        try:
+            signal.setitimer(signal.ITIMER_REAL, 0.2, 1)
+            got = two.backend.read_bytes(two.paths[0])
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, held)
+            answering.join(5)
+        named = two.backend.failed_read()
+
+    expected = _helper_unanswered(
+        two.paths[1], f"OSError: [Errno {errno.EDEADLK}] this thread's own ask holds the pipes"
+    )
+    assert [kind for kind, _took in nested] == [OSError]
+    assert nested[0][1] < 0.2, nested
+    assert (got, named, capfd.readouterr().err) == (_FIRST, expected, f"\n{expected}\n")
 
 
 @pytest.mark.parametrize("after", [True, False], ids=["a-cut-after-it", "no-cut-after-it"])
@@ -851,8 +908,8 @@ _CALLS = frozenset(dis.opmap[name] for name in ("CALL", "CALL_KW", "CALL_FUNCTIO
 
 class _HandlerPoints:
     """A program's signal handler that raises `_AlarmError` once, at the `at`-th point, counted
-    from 1, of the code of `restored_records` where CPython runs a pending signal's handler on
-    the thread this traces (`trace`): a function's start, the return of a call that ran no
+    from 1, of the code of `restored_records` where CPython 3.13 runs a pending signal's handler
+    on the thread this traces (`trace`): a function's start, the return of a call that ran no
     Python code, and a loop's jump back. `met` counts the points it met."""
 
     def __init__(self, at: int) -> None:
@@ -1034,29 +1091,47 @@ def _helper_full_stderr() -> "Iterator[Callable[[], None]]":
         os.close(read)
 
 
+@pytest.mark.parametrize(
+    ("ends", "due", "within"),
+    [
+        pytest.param(False, 0.5, 5, id="past-its-bound"),
+        pytest.param(True, 3, 2, id="its-answer-ending-before-its-bound"),
+    ],
+)
 def test_a_report_waits_for_no_line_on_a_standard_error_nothing_reads(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, ends: bool, due: float, within: float
 ) -> None:
     """Standard error is a full pipe nothing reads, so the child's line naming a read that got
-    no answer by its bound blocks: the report, asked for while that ask is out, names the read
-    once the ask ended, without waiting for the line."""
+    no answer blocks: the read's ask fails at its bound, `due` seconds on, or its answer ends
+    partway well before then. The report, asked for while that ask is out, names the read once
+    the ask ended, within `within` seconds, waiting neither for the line nor for the bound."""
     reported = list[str | None]()
     with _helper_two_files(tmp_path) as two, _helper_full_stderr() as drain:
-        two.backend.bound_asks(time.monotonic() + 0.5)
+        two.backend.bound_asks(time.monotonic() + due)
         asking, _got = _helper_asking(two.backend, pathlib.Path(two.paths[0]))
         asking.start()
         os.read(two.asks, 4096)
+        if ends:
+            os.write(two.answers, _helper_framed(_FIRST)[:-4])
+            os.close(two.answers)
         reporting = threading.Thread(
             target=lambda: reported.append(two.backend.failed_read()), daemon=True
         )
         reporting.start()
-        reporting.join(5)
+        reporting.join(within)
         before_the_line = list(reported)
         drain()
         asking.join(5)
         reporting.join(5)
 
-    assert before_the_line == [restored_records.SLOW_READ.format(two.paths[0])]
+    expected = (
+        _helper_unanswered(
+            two.paths[0], f"OSError: [Errno {errno.EIO}] the parent's answer ended early"
+        )
+        if ends
+        else restored_records.SLOW_READ.format(two.paths[0])
+    )
+    assert before_the_line == [expected]
 
 
 @contextlib.contextmanager
@@ -1459,9 +1534,12 @@ def test_a_long_module_source_restores_beside_bytecode_in_the_run_and_a_predicti
     _helper_object(root)
 
     foreseen = _helper_foresee(root, source, workspace.Foreseen.empty(), config.CheckoutMode.COPY)
-    ran = cache.restore_from_cache(
-        source, _RESTORED, root / "cache", checkout_mode=config.CheckoutMode.COPY
-    )
+    try:
+        ran: object = cache.restore_from_cache(
+            source, _RESTORED, root / "cache", checkout_mode=config.CheckoutMode.COPY
+        )
+    except OSError as error:
+        ran = error
 
     assert isinstance(foreseen, restore_record.Restored), foreseen
     assert (ran, source.read_bytes()) == (True, _NEW)
@@ -1489,8 +1567,10 @@ def test_a_restore_keeps_a_directory_standing_at_its_bytecode_path_in_the_run_an
         source, _RESTORED, root / "cache", checkout_mode=config.CheckoutMode.COPY
     )
 
+    left = {kept.name: kept.read_text() for kept in cached.iterdir()} if cached.is_dir() else None
+
     assert isinstance(foreseen, restore_record.Restored), foreseen
-    assert (ran, predicted, (cached / "kept.txt").read_text()) == (True, True, "kept")
+    assert (ran, predicted, left) == (True, True, {"kept.txt": "kept"})
 
 
 @pytest.mark.parametrize(

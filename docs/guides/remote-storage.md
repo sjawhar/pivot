@@ -518,22 +518,25 @@ another client opens, so its next request can ask again. Credentials already obt
 their normal refresh behavior. A code that cannot be read, for example at the end of input with
 no terminal, makes the run-cache row read a miss: the stage runs, and its reason names the
 error. Other S3 requests in the process wait while the prompt reads the code. A run's run-cache
-row reads log no line of the AWS libraries on stderr, at any level and with `--verbose` too.
+row reads log no line of the AWS libraries on stderr, at any level and with `--verbose` too. A
+library warning a row read logs (WARNING or above) belongs to its stage, as one from the stage's
+own process does: `--show-output` streams it under the stage's name, the report shows it under
+a stage that ran, and no `--json` event carries it. Records below WARNING show nowhere.
 
 Pivot shows the prompt where Ctrl-C can end it. A Python API call shows it on the calling
 thread, also when it is called from a running event loop. A `pivot repro` remote-run-cache
-prompt reads on a thread of its own, one prompt at a time, and the run goes on while it waits:
-the run reports each stage that ends and starts each ready stage that does not depend on the
-stage that asks for the code. One Ctrl-C ends the prompt with terminal echo restored and stops
-the run: no other prompt of the run shows after it, however many stages were reading rows, and
-Pivot prints no warning or miss line for the stages the Ctrl-C cancels. A `--watch`,
-`--serve` or `--tui` session reads no remote run cache, so it shows no such prompt.
-At a prompt in a command such as `pivot status` or `pivot repro --push`, or in a Python API
-call, the first Ctrl-C cancels the work while the prompt keeps reading, and the second ends the
-prompt with terminal echo restored. A stage that calls `read_by_hash` in its worker ends the
-prompt at the first Ctrl-C. A prompt that no Ctrl-C reaches, such as one on a thread a program
-started, ends when you press Enter; if the process ends while that prompt reads on a daemon
-thread, terminal echo stays off.
+prompt reads on a thread of its own, and prompts show one at a time. While one waits, stages
+that read no remote go on; a stage whose settle reads the remote, and every other S3 request of
+the process, waits until the code is entered or the prompt is ended. One Ctrl-C ends the prompt
+with terminal echo restored and stops the run: no other prompt of the run shows after it,
+however many stages were reading rows, and Pivot prints no warning or miss line for the stages
+the Ctrl-C cancels. A `--watch`, `--serve` or `--tui` session reads no remote run cache, so it
+shows no such prompt. At a prompt in a command such as `pivot status` or `pivot repro --push`,
+or in a Python API call, the first Ctrl-C cancels the work while the prompt keeps reading, and
+the second ends the prompt with terminal echo restored. A stage that calls `read_by_hash` in its
+worker ends the prompt at the first Ctrl-C. A prompt that no Ctrl-C reaches, such as one on a
+thread a program started, ends when you press Enter; if the process ends while that prompt reads
+on a daemon thread, terminal echo stays off.
 
 **GCS** uses Application Default Credentials:
 

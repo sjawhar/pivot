@@ -16,50 +16,42 @@ Ctrl-C reaches only the main thread. There `getpass` restores the terminal's ech
 ends the prompt. Under `asyncio.run` the first Ctrl-C only cancels the main task while
 `getpass`'s read goes on, and the second ends the prompt; under a handler that raises at once,
 such as a worker's, the first ends it. A run's settle prompt is read by Pivot's own reader
-(`_typed`), which waits on the terminal and on wakes. The first Ctrl-C at the main thread only
-writes one: its handler takes no lock, as the main thread may hold any. The reader, or the loop
-where no reader waits on the terminal, then stops the run, its stop set before the answer
-fails, and ends the prompt with echo restored; no later prompt of that run shows. A prompt on
-any other thread gets no Ctrl-C: echo comes back once the user presses Enter where the process
-waits for that thread, and stays off where the process ends at a prompt on a daemon thread."""
+(`terminal.read_code`), which waits on the terminal and on wakes. The SIGINT handler that stands
+at the main thread while it reads takes no lock, as that thread may hold any: it puts the
+program's handler back, writes a byte that wakes both the reader and the loop, and calls the
+program's handler. Whichever of the two takes the byte first stops the run, its stop set before
+the answer fails, and the prompt ends with echo restored; no later prompt of that run shows. A
+prompt on any other thread gets no Ctrl-C: echo comes back once the user presses Enter where the
+process waits for that thread, and stays off where the process ends at a prompt on a daemon
+thread."""
 
 from __future__ import annotations
 
 import asyncio
-import codecs
 import collections
 import concurrent.futures
 import contextlib
 import contextvars
 import dataclasses
 import getpass
-import io
-import locale
 import os
 import queue
-import select
 import signal
-import termios
 import threading
 from typing import TYPE_CHECKING
+
+from pivot.remote import terminal
 
 if TYPE_CHECKING:
     import types
     from collections.abc import Callable, Iterator
 
-_NO_CODE = "the MFA prompt ended with no code"
-_GIVEN_UP = "the request that needs an MFA code was given up"
-
-# The flags `getpass` turns the terminal's echo off and back on with
-_ECHO_FLAGS: int = termios.TCSAFLUSH | getattr(termios, "TCSASOFT", 0)
+_NO_CODE = "the credential prompt ended with no answer"
+_GIVEN_UP = "the request that a credential prompt asks for was given up"
 
 # How long the end of a run's last settle waits for the reader of a prompt it gave up to turn
 # the terminal's echo back on: past it, the terminal itself holds the reader (its output stopped)
 _ECHO_BACK_S = 5.0
-
-# How often the reader also tries a read that does not wait: some terminals (gVisor's) never show
-# the end of input (Ctrl-D) as ready to read, which a read still returns
-_READ_RETRY_S = 0.2
 
 
 class NotShownError(EOFError):
@@ -166,12 +158,13 @@ class Asker:
 def prompt_for(answer: concurrent.futures.Future[str], prompt: str) -> None:
     """On the thread that shows the prompt: give `answer` the code `getpass` reads for `prompt`;
     where the prompt fails, fail `answer` with why; where an interrupt ends the prompt, or lands
-    as it returns before its code reached `answer`, fail `answer` as stopped and let the interrupt
-    go on there, so the request goes on though nothing ends its asking. What settled `answer`
-    first, its request given up while the prompt read included, stands."""
-    if not answer.set_running_or_notify_cancel():
-        return
+    as `answer` turns running or as the prompt returns before its code reached `answer`, fail
+    `answer` as stopped and let the interrupt go on there, so the request goes on though nothing
+    ends its asking. What settled `answer` first, its request given up while the prompt read
+    included, stands."""
     try:
+        if not answer.set_running_or_notify_cancel():
+            return
         try:
             code = getpass.getpass(prompt)
         except (KeyboardInterrupt, SystemExit):
@@ -183,112 +176,6 @@ def prompt_for(answer: concurrent.futures.Future[str], prompt: str) -> None:
     except BaseException:
         _settled(answer, StoppedError(_NO_CODE))
         raise
-
-
-class _NoTerminalError(Exception):
-    """No terminal whose echo Pivot's reader can turn off: `/dev/tty` does not open, or its
-    attributes cannot be read or set."""
-
-
-class _InterruptError(Exception):
-    """A Ctrl-C at the main thread woke the reader of a run's prompt (`_Terminal._interrupted`)."""
-
-
-class _Wake:
-    """A pipe whose read end (`fd`) a prompt's reader waits on beside the terminal: readable once
-    `set`, from any thread, until the reader closes it."""
-
-    def __init__(self) -> None:
-        read, write = os.pipe()
-        self.fd: int = read
-        self._write: int = write
-        self._lock: threading.Lock = threading.Lock()
-
-    def set(self, _answer: object = None) -> None:
-        with self._lock:
-            if self._write >= 0:
-                os.close(self._write)
-                self._write = -1
-
-    def close(self) -> None:
-        self.set()
-        os.close(self.fd)
-
-
-def _drained(fd: int) -> bool:
-    """Whether `fd`, the non-blocking read end of a pipe, held a byte; it holds none after."""
-    drained = False
-    with contextlib.suppress(BlockingIOError):
-        while os.read(fd, 64):
-            drained = True
-    return drained
-
-
-def _written(fd: int, data: bytes) -> None:
-    """Write all of `data` to `fd`."""
-    while data:
-        data = data[os.write(fd, data) :]
-
-
-def _line(tty: int, woken: int, interrupts: int, encoding: str) -> str:
-    """The line typed at `tty`, as `getpass` reads it through a text file there: its end of line
-    dropped, a last line that the end of input ends kept, `EOFError` at the end of input before
-    any text; whatever was typed, `StoppedError` once `woken` is readable and `_InterruptError`
-    once this reader takes a Ctrl-C's byte from `interrupts`."""
-    decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder(encoding)(), translate=True)
-    text = ""
-    os.set_blocking(tty, False)
-    try:
-        while True:
-            ready, _, _ = select.select([tty, woken, interrupts], [], [], _READ_RETRY_S)
-            if woken in ready:
-                raise StoppedError(_NO_CODE)
-            if interrupts in ready and _drained(interrupts):
-                raise _InterruptError
-            try:
-                read = os.read(tty, 1024)
-            except BlockingIOError:
-                continue
-            text += decoder.decode(read, final=not read)
-            line, end, _ = text.partition("\n")
-            if end:
-                return line
-            if not read:
-                if not text:
-                    raise EOFError
-                return text
-    finally:
-        os.set_blocking(tty, True)
-
-
-def _typed(prompt: str, woken: int, interrupts: int) -> str:
-    """The code typed at the terminal for `prompt`, read as `getpass` reads it there and with the
-    bytes it shows: echo off with the flags `getpass` gives, the prompt, the line read
-    (`_line`, which `woken` and `interrupts` end), echo back on however the read ends, and the
-    end of the line once a code was read. `_NoTerminalError` where there is no terminal to read
-    it from so."""
-    try:
-        tty = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
-    except OSError as error:
-        raise _NoTerminalError from error
-    try:
-        try:
-            echoed = termios.tcgetattr(tty)
-            quiet = echoed[:]
-            quiet[3] &= ~termios.ECHO
-            termios.tcsetattr(tty, _ECHO_FLAGS, quiet)
-        except termios.error as error:
-            raise _NoTerminalError from error
-        try:
-            encoding = locale.getpreferredencoding(False)
-            _written(tty, prompt.encode(encoding, "replace"))
-            code = _line(tty, woken, interrupts, encoding)
-        finally:
-            termios.tcsetattr(tty, _ECHO_FLAGS, echoed)
-        _written(tty, b"\n")
-        return code
-    finally:
-        os.close(tty)
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -306,9 +193,10 @@ class _Terminal:
     """The settle prompts of the runs on the main thread's loop `loop`: each read on a thread of
     its own (`_read`), so the loop goes on while it reads, one at a time in the order asked, and
     none once its run stopped. While one reads, the main thread's SIGINT handler is this
-    terminal's (`_interrupted`), which only writes a byte to a pipe: the reader, or the loop
-    where it takes the byte first (`_interrupt_landed`), then stops the run. Its state is the
-    main thread's: a reader hands the end of its read to the loop."""
+    terminal's (`_interrupted`): it puts the program's handler back, writes a byte to the pipe
+    of Ctrl-Cs and calls the program's handler; the reader or the loop, whichever takes the byte
+    first (`_interrupt_landed`), stops the run. Its state is the main thread's: a reader hands
+    the end of its read to the loop."""
 
     def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
         self.loop: asyncio.AbstractEventLoop = loop
@@ -319,21 +207,14 @@ class _Terminal:
         self._program: Callable[[int, types.FrameType | None], object] | None = None
         # One bound method, so that the handler standing can be told for this terminal's
         self._handler: Callable[[int, types.FrameType | None], None] = self._interrupted
-        # The ends of the pipe of Ctrl-Cs while blocks are open (`open_block`), -1 while closed
+        # The ends of the pipe of Ctrl-Cs from the first prompt read until the blocks end, -1
+        # while closed
         self._ctrl_c_read: int = -1
         self._ctrl_c_write: int = -1
 
     def open_block(self) -> None:
-        """On the loop, as an `on_the_main_loop` block opens: at the first, the pipe of Ctrl-Cs
-        opens, both ends non-blocking, and the loop watches it (`_interrupt_landed`)."""
+        """On the loop, as an `on_the_main_loop` block opens."""
         self._blocks += 1
-        if self._blocks > 1:
-            return
-        read, write = os.pipe()
-        os.set_blocking(read, False)
-        os.set_blocking(write, False)
-        self._ctrl_c_read, self._ctrl_c_write = read, write
-        self.loop.add_reader(read, self._interrupt_landed)
 
     def close_block(self) -> None:
         """On the loop, as an `on_the_main_loop` block ends: after the last, a Ctrl-C still in
@@ -344,7 +225,8 @@ class _Terminal:
         self._blocks -= 1
         if self._blocks:
             return
-        self._interrupt_landed()
+        if self._ctrl_c_read >= 0:
+            self._interrupt_landed()
         for asked in self._waiting:
             _given_up(asked.answer)
         self._waiting.clear()
@@ -354,6 +236,8 @@ class _Terminal:
             _given_up(reading.answer)
             reading.released.wait(_ECHO_BACK_S)
         read, write = self._ctrl_c_read, self._ctrl_c_write
+        if read < 0:
+            return
         # Closed only once the handler can no longer write to it
         self._ctrl_c_read = self._ctrl_c_write = -1
         self.loop.remove_reader(read)
@@ -372,8 +256,10 @@ class _Terminal:
 
     def _next(self) -> None:
         """On the loop: read the first prompt waiting whose run goes on and whose answer is still
-        wanted, its reader waiting on a descriptor of its own of the pipe of Ctrl-Cs; with none,
-        the program's SIGINT handler stands again."""
+        wanted, its reader waiting on a descriptor of its own of the pipe of Ctrl-Cs, opened at
+        the first prompt read. A descriptor or a thread that cannot be made fails the answer at
+        once with why, so its request waits for no stop. With none to read, the program's SIGINT
+        handler stands again."""
         while self._waiting:
             asked = self._waiting.popleft()
             if asked.stop.is_set():
@@ -381,51 +267,74 @@ class _Terminal:
                 continue
             if not asked.answer.set_running_or_notify_cancel():
                 continue
-            self._take_the_interrupt()
-            interrupts = os.dup(self._ctrl_c_read)
-            # A daemon, so that the process's end waits for no `getpass` reading with no terminal
-            reader = threading.Thread(
-                target=self._read, args=(asked, interrupts), name="pivot-mfa-prompt", daemon=True
-            )
-            self._reading = asked
+            interrupts = -1
             try:
-                reader.start()
-            except RuntimeError as error:
-                self._reading = None
-                os.close(interrupts)
+                if self._ctrl_c_read < 0:
+                    self._open_the_pipe()
+                interrupts = os.dup(self._ctrl_c_read)
+                self._take_the_interrupt()
+                # A daemon, so that the process's end waits for no `getpass` reading with no
+                # terminal
+                threading.Thread(
+                    target=self._read,
+                    args=(asked, interrupts),
+                    name="pivot-credential-prompt",
+                    daemon=True,
+                ).start()
+            except (OSError, RuntimeError) as error:
+                if interrupts >= 0:
+                    os.close(interrupts)
                 _settled(asked.answer, error)
                 continue
+            self._reading = asked
             return
         self._give_back_the_interrupt()
 
+    def _open_the_pipe(self) -> None:
+        """On the loop: the pipe of Ctrl-Cs, both ends non-blocking, the loop watching it
+        (`_interrupt_landed`); none left open where that cannot be done."""
+        read, write = os.pipe()
+        try:
+            os.set_blocking(read, False)
+            os.set_blocking(write, False)
+            self.loop.add_reader(read, self._interrupt_landed)
+        except BaseException:
+            os.close(read)
+            os.close(write)
+            raise
+        self._ctrl_c_read, self._ctrl_c_write = read, write
+
     def _read(self, asked: _Asked, interrupts: int) -> None:
         """On the reader's own thread: give `asked`'s answer the code typed for its prompt
-        (`_typed`, which the answer's settle elsewhere ends), or the error that ended the read,
-        then close `interrupts` and hand the read's end to the loop. A Ctrl-C this reader takes
-        from `interrupts` stops the run: its stop is set before its answer fails, so a row read
-        that failure ends sees the stop (`run_cache.fetch_row`), and the loop gives up the
-        prompts of the run asked behind it as the read's end reaches it (`_next`). With no
-        terminal, `getpass` reads the code, and nothing wakes it: a stop gives the answer up
-        without it (`_interrupt_landed`), and it ends at the end of its input or of the
-        process."""
-        wake = _Wake()
-        asked.answer.add_done_callback(wake.set)
+        (`terminal.read_code`, which the answer's settle elsewhere ends), or the error that ended
+        the read, its wake made in the same `try`; then close `interrupts` and the wake and hand
+        the read's end to the loop. A Ctrl-C this reader takes from `interrupts` stops the run:
+        its stop is set before its answer fails, so a row read that failure ends sees the stop
+        (`run_cache.fetch_row`), and the loop gives up the prompts of the run asked behind it as
+        the read's end reaches it (`_next`). With no terminal, `getpass` reads the code, and
+        nothing wakes it: a stop gives the answer up without it (a Ctrl-C through the loop,
+        `_interrupt_landed`, any other stop through the request's end or `close_block`), and it
+        ends at the end of its input or of the process."""
+        wake: terminal.Wake | None = None
         try:
+            wake = terminal.Wake()
+            asked.answer.add_done_callback(wake.set)
             if not asked.answer.done():
                 try:
-                    code = _typed(asked.prompt, wake.fd, interrupts)
-                except _NoTerminalError:
+                    code = terminal.read_code(asked.prompt, wake.fd, interrupts)
+                except terminal.NoTerminalError:
                     asked.released.set()
                     code = getpass.getpass(asked.prompt)
                 _settled(asked.answer, code)
-        except _InterruptError:
+        except terminal.CtrlCError:
             asked.stop.set()
             _settled(asked.answer, StoppedError(_NO_CODE))
         except BaseException as error:  # noqa: BLE001 - the answer takes what ended its read
             _settled(asked.answer, error)
         finally:
             asked.released.set()
-            wake.close()
+            if wake is not None:
+                wake.close()
             os.close(interrupts)
             with contextlib.suppress(RuntimeError):
                 self.loop.call_soon_threadsafe(self._read_ended, asked)
@@ -454,8 +363,8 @@ class _Terminal:
         """The main thread's SIGINT handler while a prompt reads. It runs wherever that thread
         was, holding whatever lock it held, the lock of the run's stop among them, so it takes
         none: the program's handler stands again, a byte to the pipe of Ctrl-Cs wakes the
-        reader of the prompt (`_read`) or the loop (`_interrupt_landed`), whichever takes it
-        first, to stop the run, and the program's handler takes the Ctrl-C as at no prompt
+        reader of the prompt (`_read`) and the loop (`_interrupt_landed`), the first of which
+        to take it stops the run, and the program's handler takes the Ctrl-C as at no prompt
         (asyncio's runner cancels its main task)."""
         self._give_back_the_interrupt()
         write = self._ctrl_c_write
@@ -469,8 +378,8 @@ class _Terminal:
         """On the loop, where it takes a Ctrl-C's byte from the pipe before a reader does: the
         run of the prompt that reads stops, its stop set before its answer fails, so a row read
         that failure ends sees the stop (`run_cache.fetch_row`), and each prompt of that run is
-        given up, the one that reads ending with echo restored (`_typed`)."""
-        if not _drained(self._ctrl_c_read):
+        given up, the one that reads ending with echo restored (`terminal.read_code`)."""
+        if not terminal.drained(self._ctrl_c_read):
             return
         reading = self._reading
         if reading is None:
@@ -500,20 +409,20 @@ def on_the_main_loop(stop: threading.Event) -> Iterator[None]:
     loop = asyncio.get_running_loop()
     if _terminal is None or _terminal.loop is not loop:
         _terminal = _Terminal(loop)
-    terminal = _terminal
+    on_the_loop = _terminal
 
     def show(answer: concurrent.futures.Future[str], prompt: str) -> None:
         if stop.is_set():
-            raise StoppedError("the run stopped before its MFA prompt showed")
-        loop.call_soon_threadsafe(terminal.ask, _Asked(answer, prompt, stop))
+            raise StoppedError("the run stopped before its credential prompt showed")
+        loop.call_soon_threadsafe(on_the_loop.ask, _Asked(answer, prompt, stop))
 
-    terminal.open_block()
+    on_the_loop.open_block()
     token = _shown_by.set(show)
     try:
         yield
     finally:
         _shown_by.reset(token)
-        terminal.close_block()
+        on_the_loop.close_block()
 
 
 class _Waiter:

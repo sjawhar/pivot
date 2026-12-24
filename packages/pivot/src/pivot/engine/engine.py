@@ -3369,6 +3369,7 @@ class Engine:
                 # Its settle's read of the remote happened, and a remote found unreachable is not
                 # read again in this run, whether or not a stage settled ahead starts
                 self._report_remote_read(settled)
+                await self._send_remote_logs(stage_name, settled)
                 if ahead is not None and not await self._take_turn(
                     stage_name, ahead, settled, scope
                 ):
@@ -3907,6 +3908,13 @@ class Engine:
             self._name_unreachable_remote(settled.remote_miss)
         else:
             _logger.warning("%s", settled.remote_miss)
+
+    async def _send_remote_logs(self, stage_name: str, settled: settle.Settled) -> None:
+        """Send the libraries' warnings the settle's row read logged
+        (``settle.Settled.remote_logs``) as lines of the stage's stderr output, where a stage
+        whose worker reads its row sends them (``executor.worker._queue_logging``)."""
+        for line in settled.remote_logs:
+            await self.emit(LogLine(type="log_line", stage=stage_name, line=line, is_stderr=True))
 
     def _name_unreachable_remote(self, line: str) -> None:
         """Stop the run's remote row reads and log the first finding at WARNING.

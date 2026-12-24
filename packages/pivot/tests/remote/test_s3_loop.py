@@ -1,7 +1,8 @@
 """The process's one loop of S3 requests (`s3_loop`): a forked child's own loop, the end of the
-process, a request with no loop to run on, and the relay of each request's MFA prompt to the
-thread that asked for it, the remote's session renewed where a prompt left it without
-credentials, so a later request prompts again as a run's new remote does."""
+process, a request with no loop to run on, and the hand-off of each request's MFA prompt to where
+Pivot shows it (`prompts`), never the loop's own thread, the remote's session renewed where a
+prompt left it without credentials, so a later request prompts again as a run's new remote does.
+A pseudo-terminal stands for `/dev/tty` (`pseudo_terminal.Terminal`)."""
 
 from __future__ import annotations
 
@@ -14,13 +15,10 @@ import functools
 import gc
 import getpass
 import inspect
-import io
 import logging
 import os
-import select
 import signal
 import sys
-import termios
 import threading
 import time
 import warnings
@@ -39,6 +37,7 @@ from moto.sts import responses as sts_responses
 from pivot import exceptions, reads
 from pivot.executor import worker
 from pivot.remote import keys, prompts, run_cache, s3_loop, storage
+from tests.remote import pseudo_terminal
 from tests.remote import test_s3_object_reads as object_reads
 
 if TYPE_CHECKING:
@@ -121,110 +120,7 @@ def _helper_answers_bounded(monkeypatch: pytest.MonkeyPatch) -> float:
     return time.monotonic()
 
 
-class _Terminal:
-    """A pseudo-terminal pair (`os.openpty`) that stands for the process's terminal: a program
-    that opens `/dev/tty` gets its terminal side (fixture `terminal`), each open recorded by the
-    thread that made it (`opened_on`), and a user at the other side answers each prompt shown
-    there (`user_at`). Its echo is read from the terminal itself (`echo`), never from the program
-    that prompts."""
-
-    def __init__(self) -> None:
-        user, tty = os.openpty()
-        self.user: int = user
-        self.tty: int = tty
-        self.opened_on: list[str] = []
-        self._at_ctrl_c: list[str] = []
-        self._main: int = threading.get_ident()
-        self._users: list[threading.Thread] = []
-        self._closing: threading.Event = threading.Event()
-
-    def echo(self) -> str:
-        """`"echo on"` where the terminal echoes what is typed at it now, else `"echo off"`."""
-        return "echo on" if termios.tcgetattr(self.tty)[3] & termios.ECHO else "echo off"
-
-    def user_at(self, prompt: str, presses: int) -> None:
-        """A user at the terminal, on a thread of their own, from once `prompt` shows there.
-        With no `presses` they type a code at once. Else they press Ctrl-C `presses` times,
-        0.3 s apart, each while the prompt still reads (echo off), as a SIGINT to the main
-        thread, which the terminal's SIGINT reaches in a process whose main thread waits; then
-        they wait up to 3 s for echo to come back, and type a code where it has not, so a row
-        that fails does not hang (`at_ctrl_c`). Called before the prompt shows, it first waits
-        (up to 10 s) for the user before them to be done: a prompt that followed at once would
-        turn echo off again before that user saw it come back, and a code meant for one prompt
-        must never end another that still reads."""
-        if self._users:
-            self._users[-1].join(10)
-        user = threading.Thread(target=self._answer, args=(prompt, presses), daemon=True)
-        self._users.append(user)
-        user.start()
-
-    def at_ctrl_c(self) -> list[str]:
-        """Once each user is done (each gets 5 s): the echo at each Ctrl-C they pressed, then
-        the echo within 3 s of the last."""
-        for user in self._users:
-            user.join(5)
-        return self._at_ctrl_c
-
-    def _answer(self, prompt: str, presses: int) -> None:
-        if not self._shown(prompt.encode()):
-            return
-        for press in range(presses):
-            self._at_ctrl_c.append(self.echo())
-            if self._at_ctrl_c[-1] == "echo on":
-                return
-            signal.pthread_kill(self._main, signal.SIGINT)
-            if press < presses - 1:
-                time.sleep(0.3)
-        if presses:
-            deadline = time.monotonic() + 3
-            while self.echo() == "echo off" and time.monotonic() < deadline:
-                time.sleep(0.02)
-            self._at_ctrl_c.append(self.echo())
-            if self._at_ctrl_c[-1] == "echo on":
-                return
-        if not self._closing.is_set():
-            os.write(self.user, b"123456\n")
-
-    def _shown(self, prompt: bytes) -> bool:
-        """Whether `prompt` shows on the terminal before the row ends."""
-        shown = b""
-        while prompt not in shown:
-            if self._closing.is_set():
-                return False
-            ready, _, _ = select.select([self.user], [], [], 0.05)
-            if ready:
-                shown += os.read(self.user, 1024)
-        return True
-
-    def close(self) -> None:
-        """Stop each user waiting for a prompt, and close the pair."""
-        self._closing.set()
-        for user in self._users:
-            user.join(5)
-        os.close(self.user)
-        os.close(self.tty)
-
-
-@pytest.fixture
-def terminal(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Terminal]:
-    """A `_Terminal` that is this process's `/dev/tty`: each open of that path gets its terminal
-    side, as `getpass` opens it."""
-    made = _Terminal()
-    opened = os.open
-
-    def at_the_terminal(
-        path: str | bytes | os.PathLike[str], flags: int, *args: Any, **kwargs: Any
-    ) -> int:
-        if path == "/dev/tty":
-            made.opened_on.append(threading.current_thread().name)
-            return os.dup(made.tty)
-        return opened(path, flags, *args, **kwargs)
-
-    monkeypatch.setattr(os, "open", at_the_terminal)
-    try:
-        yield made
-    finally:
-        made.close()
+terminal = pseudo_terminal.terminal
 
 
 # `getpass.getpass` as the standard library has it, before any row replaces it
@@ -232,11 +128,11 @@ _GETPASS = getpass.getpass
 
 
 def _helper_prompter_at(
-    terminal: _Terminal, asked_on: list[str], presses: int
+    terminal: pseudo_terminal.Terminal, asked_on: list[str], presses: int
 ) -> Callable[[str], str]:
     """The real `getpass.getpass` at `terminal`, recording each thread it is asked on, whose
-    prompt the terminal's user answers (`_Terminal.user_at`): the first with `presses` Ctrl-Cs,
-    each later one with a code."""
+    prompt the terminal's user answers (`pseudo_terminal.Terminal.user_at`): the first with
+    `presses` Ctrl-Cs, each later one with a code."""
 
     def prompter(prompt: str) -> str:
         asked_on.append(threading.current_thread().name)
@@ -247,12 +143,12 @@ def _helper_prompter_at(
 
 
 def _helper_users_at(
-    terminal: _Terminal, presses: list[int], after: list[threading.Event]
+    terminal: pseudo_terminal.Terminal, presses: list[int], after: list[threading.Event]
 ) -> threading.Thread:
     """A thread, started, that once each of `after` is set (each gets 10 s) and 0.2 s more has a
-    user at `terminal` answer the MFA prompts that show there in turn (`_Terminal.user_at`), one
-    for each of `presses`: the first with `presses[0]` Ctrl-Cs, the next with `presses[1]`, and
-    so on."""
+    user at `terminal` answer the MFA prompts that show there in turn
+    (`pseudo_terminal.Terminal.user_at`), one for each of `presses`: the first with `presses[0]`
+    Ctrl-Cs, the next with `presses[1]`, and so on."""
 
     def users() -> None:
         for event in after:
@@ -318,9 +214,10 @@ def test_a_forked_child_opens_its_client_while_the_parent_holds_that_remotes_cli
 def test_the_end_of_the_process_waits_for_no_stuck_s3_request(blocks: bool) -> None:
     """A loop of S3 requests (`s3_loop._S3Loop`) runs a request that never ends: one that awaits,
     which its cancel ends, or one that blocks the loop for 4 s, which no cancel reaches. Its
-    close, as the process ends, returns within 3 s either way: the first request cancelled, the
+    close, as the process ends, returns within 3 s either way: the first request ended, the
     second still running. Once the second lets go of the loop, it is cancelled too and the loop
-    closed, so no request is left pending in a loop that ended."""
+    closed, so no request is left pending in a loop that ended; each fails its caller with the
+    `RemoteError` of S3 requests that ended, not a cancellation it never asked for."""
     stuck = asyncio.Event()
     running = threading.Event()
 
@@ -336,16 +233,15 @@ def test_the_end_of_the_process_waits_for_no_stuck_s3_request(blocks: bool) -> N
     started = time.monotonic()
     requests.close()
     elapsed = time.monotonic() - started
-    left = (reading.outcome.cancelled(), reading.outcome.done())
+    left = reading.outcome.done()
     closing = time.monotonic() + 10
     while not requests.loop.is_closed() and time.monotonic() < closing:
         time.sleep(0.05)
 
     assert elapsed < 3, elapsed
-    assert left == ((False, False) if blocks else (True, True))
-    assert (reading.outcome.cancelled(), requests.loop.is_closed()) == (True, True), (
-        "a request was left pending in the ended loop of S3 requests"
-    )
+    assert left is not blocks
+    assert requests.loop.is_closed(), "a request was left pending in the ended loop of S3 requests"
+    assert str(reading.outcome.exception(0)) == "Pivot's S3 requests have ended: the process ends"
 
 
 @pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
@@ -420,14 +316,6 @@ def test_an_mfa_code_is_asked_on_the_thread_that_asked_for_the_s3_request(
     _helper_sts(monkeypatch)
     asked_on = list[str]()
     prompt = getpass.getpass
-    opened = os.open
-
-    def without_tty(
-        path: str | bytes | os.PathLike[str], flags: int, *args: Any, **kwargs: Any
-    ) -> int:
-        if path == "/dev/tty":
-            raise OSError(errno.ENXIO, "No controlling terminal")
-        return opened(path, flags, *args, **kwargs)
 
     def prompter(text: str) -> str:
         asking = threading.current_thread().name
@@ -440,8 +328,7 @@ def test_an_mfa_code_is_asked_on_the_thread_that_asked_for_the_s3_request(
 
     monkeypatch.setattr(getpass, "getpass", prompter)
     if ending == "at-end-of-input":
-        monkeypatch.setattr(os, "open", without_tty)
-        monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+        pseudo_terminal.without_terminal(monkeypatch)
     remote = object_reads._helper_s3(moto_services, monkeypatch)
     ended = list[str]()
 
@@ -494,7 +381,7 @@ def test_a_failed_session_renewal_leaves_the_request_the_failure_of_its_own_prom
     def gone(_session: aiobotocore.session.AioSession) -> bool:
         raise renewal
 
-    monkeypatch.setattr(s3_loop, "asks_mfa_through_pivot", gone)
+    monkeypatch.setattr(s3_loop, "asks_mfa", gone)
 
     with pytest.raises(exceptions.RemoteConnectionError) as failed:
         asyncio.run(remote.exists("0" * 16))
@@ -509,14 +396,15 @@ def test_ctrl_c_at_an_mfa_prompt_under_asyncio_run_on_the_main_thread(
     moto_services: Mapping[str, str],
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
-    terminal: _Terminal,
+    terminal: pseudo_terminal.Terminal,
 ) -> None:
     """A command asks for an S3 request under `asyncio.run` on the main thread, and the
     request's credentials need an MFA code, asked on the main thread by `getpass` at a
-    terminal (`_Terminal`). Ctrl-C comes twice at the prompt: the first cancels the main task
-    while the read goes on, echo still off; the second raises `KeyboardInterrupt` in the read,
-    where `getpass` restores the terminal's echo, then out of `asyncio.run` once the request,
-    its prompt failed as interrupted, ended, with no failed refresh of its credentials logged.
+    terminal (`pseudo_terminal.Terminal`). Ctrl-C comes twice at the prompt: the first cancels
+    the main task while the read goes on, echo still off; the second raises `KeyboardInterrupt`
+    in the read, where `getpass` restores the terminal's echo, then out of `asyncio.run` once
+    the request, its prompt failed as interrupted, ended, with no failed refresh of its
+    credentials logged.
     The prompt gave no code, so a later request of the remote, asked on another thread, shows a
     prompt there and runs within 15 s. An interrupt that left the answer unsettled fails the row
     past `_ANSWER_BOUND_S` (`_helper_answers_bounded`), not by hanging."""
@@ -535,8 +423,13 @@ def test_ctrl_c_at_an_mfa_prompt_under_asyncio_run_on_the_main_thread(
             raise
 
     started = _helper_answers_bounded(monkeypatch)
-    with pytest.raises(KeyboardInterrupt):
+    ended = list[str]()
+    try:
         asyncio.run(command())
+    except KeyboardInterrupt:
+        ended.append("KeyboardInterrupt")
+    except Exception as error:
+        ended.append(repr(error))
     elapsed = time.monotonic() - started
     later = _helper_later_request(remote)
     failed_with = [
@@ -545,6 +438,7 @@ def test_ctrl_c_at_an_mfa_prompt_under_asyncio_run_on_the_main_thread(
         if record.name == "aiobotocore.credentials" and record.exc_info is not None
     ]
 
+    assert ended == ["KeyboardInterrupt"], "the command did not end at the second Ctrl-C"
     assert elapsed < _ANSWER_BOUND_S, _UNSETTLED
     assert (terminal.at_ctrl_c(), seen) == (["echo off", "echo off", "echo on"], ["cancelled"])
     assert failed_with == [], "an interrupted MFA prompt was logged as a failed refresh"
@@ -555,7 +449,7 @@ def test_ctrl_c_at_an_mfa_prompt_on_a_loop_no_runner_cancels_leaves_no_s3_reques
     tmp_path: pathlib.Path,
     moto_services: Mapping[str, str],
     monkeypatch: pytest.MonkeyPatch,
-    terminal: _Terminal,
+    terminal: pseudo_terminal.Terminal,
 ) -> None:
     """A program runs its own loop on the main thread (`loop.run_until_complete`, not
     `asyncio.run`), whose S3 request asks an MFA code there. Ctrl-C at the prompt raises
@@ -899,10 +793,11 @@ def test_a_botocore_whose_assume_role_provider_keeps_no_prompter_refuses_a_remot
     profile: str,
 ) -> None:
     """Pivot replaces the MFA prompter botocore's assume-role provider keeps as `_prompter`. A
-    botocore that keeps it under another name (here `_mfa_prompter`) refuses at once, naming why,
-    a remote whose profile asks an MFA code (its role's, or that of the role it assumes its own
-    from), where setting the old name would change nothing and every MFA prompt would go back
-    to the daemon thread of the loop of S3 requests; a remote whose profile asks none runs."""
+    botocore that keeps it under another name (here `_mfa_prompter`) refuses, naming why, as its
+    first request opens a client, a remote whose profile asks an MFA code (its role's, or that of
+    the role it assumes its own from), where setting the old name would change nothing and every
+    MFA prompt would go back to the daemon thread of the loop of S3 requests; a remote whose
+    profile asks none runs."""
     object_reads._helper_profile(
         tmp_path, monkeypatch, object_reads._MFA_PROFILES + _CHAINED_ROLE, profile
     )
@@ -1030,7 +925,7 @@ def test_a_read_under_a_running_loop_shows_its_mfa_prompt_on_the_thread_that_cal
     tmp_path: pathlib.Path,
     moto_services: Mapping[str, str],
     monkeypatch: pytest.MonkeyPatch,
-    terminal: _Terminal,
+    terminal: pseudo_terminal.Terminal,
     ending: str,
 ) -> None:
     """`reads.run_async` called synchronously from a coroutine under `asyncio.run` on the main
@@ -1078,7 +973,7 @@ def test_a_request_the_api_forms_work_makes_after_its_waiters_second_ctrl_c_logs
     moto_services: Mapping[str, str],
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
-    terminal: _Terminal,
+    terminal: pseudo_terminal.Terminal,
 ) -> None:
     """`reads.run_async` called from a coroutine under `asyncio.run` on the main thread, its work
     making two requests one after the other, each on a remote of its own that asks an MFA code.
@@ -1116,8 +1011,8 @@ def test_a_request_the_api_forms_work_makes_after_its_waiters_second_ctrl_c_logs
         [],
     )
     assert [error.rsplit(": ", 1)[-1] for error in failed] == [
-        "the MFA prompt ended with no code",
-        "the request that needs an MFA code was given up",
+        "the credential prompt ended with no answer",
+        "the request that a credential prompt asks for was given up",
     ]
     assert _helper_logged(caplog) == []
 
@@ -1126,7 +1021,7 @@ def test_a_stage_helpers_read_under_asyncio_run_ends_its_mfa_prompt_at_the_worke
     tmp_path: pathlib.Path,
     moto_services: Mapping[str, str],
     monkeypatch: pytest.MonkeyPatch,
-    terminal: _Terminal,
+    terminal: pseudo_terminal.Terminal,
 ) -> None:
     """A stage's helper under `asyncio.run` in a worker reads by hash (`reads.run_async` from a
     running loop): its MFA prompt shows on the stage's thread, where the worker's SIGINT handler
@@ -1158,11 +1053,11 @@ def test_a_stage_helpers_read_under_asyncio_run_ends_its_mfa_prompt_at_the_worke
 
 
 @pytest.mark.parametrize("ending", ["code-entered", "one-ctrl-c", "two-ctrl-c"])
-def test_a_runs_settle_thread_shows_its_mfa_prompt_on_the_main_loop(
+def test_a_runs_settle_thread_reads_its_mfa_prompt_on_a_prompt_thread_of_its_own(
     tmp_path: pathlib.Path,
     moto_services: Mapping[str, str],
     monkeypatch: pytest.MonkeyPatch,
-    terminal: _Terminal,
+    terminal: pseudo_terminal.Terminal,
     ending: str,
 ) -> None:
     """A run's settle thread whose row read asks an MFA code: here `reads.run_async` on an
@@ -1218,12 +1113,12 @@ def test_a_runs_settle_thread_shows_its_mfa_prompt_on_the_main_loop(
     later = _helper_later_request(remote)
 
     assert elapsed < _ANSWER_BOUND_S, _UNSETTLED
-    assert terminal.opened_on[:1] == ["pivot-mfa-prompt"]
+    assert terminal.opened_on[:1] == ["pivot-credential-prompt"]
     assert [isinstance(handler, functools.partial) for handler in handlers] == [True]
     if ending == "code-entered":
         assert (settled, terminal.opened_on, terminal.at_ctrl_c(), later, stop.is_set()) == (
             ["ran"],
-            ["pivot-mfa-prompt"],
+            ["pivot-credential-prompt"],
             [],
             "ran",
             False,
@@ -1231,23 +1126,23 @@ def test_a_runs_settle_thread_shows_its_mfa_prompt_on_the_main_loop(
     else:
         assert (terminal.at_ctrl_c(), terminal.opened_on, later, stop.is_set()) == (
             ["echo off", "echo on"],
-            ["pivot-mfa-prompt", "later"],
+            ["pivot-credential-prompt", "later"],
             "ran",
             True,
         )
-        assert "the MFA prompt ended with no code" in settled[0]
+        assert "the credential prompt ended with no answer" in settled[0]
 
 
-def test_two_settles_that_need_one_remotes_mfa_code_share_one_prompt_on_the_main_loop(
+def test_two_settles_that_need_one_remotes_mfa_code_share_one_prompt(
     tmp_path: pathlib.Path,
     moto_services: Mapping[str, str],
     monkeypatch: pytest.MonkeyPatch,
-    terminal: _Terminal,
+    terminal: pseudo_terminal.Terminal,
 ) -> None:
     """Two threads of a run read through one remote at once under its prompts
     (`prompts.on_the_main_loop`), and both reads need that remote's MFA code; a run's
     settles each read on a remote of their own, which
-    `test_two_settles_on_remotes_of_their_own_ask_their_mfa_codes_on_the_main_loop_in_turn`
+    `test_two_settles_on_remotes_of_their_own_ask_their_mfa_codes_in_turn`
     covers. One prompt shows at the terminal, its code typed only once both reads were asked;
     the code lets both reads finish. A prompt that never settles fails the row past
     `_ANSWER_BOUND_S`, not by hanging."""
@@ -1280,7 +1175,7 @@ def test_two_settles_that_need_one_remotes_mfa_code_share_one_prompt_on_the_main
 
     assert elapsed < _ANSWER_BOUND_S, _UNSETTLED
     assert (terminal.opened_on, terminal.at_ctrl_c(), settled) == (
-        ["pivot-mfa-prompt"],
+        ["pivot-credential-prompt"],
         [],
         {"0" * 16: "ran", "1" * 16: "ran"},
     )
@@ -1327,12 +1222,12 @@ def _helper_logged(caplog: pytest.LogCaptureFixture) -> list[str]:
 
 
 @pytest.mark.parametrize("ending", ["code-entered", "one-ctrl-c"])
-def test_two_settles_on_remotes_of_their_own_ask_their_mfa_codes_on_the_main_loop_in_turn(
+def test_two_settles_on_remotes_of_their_own_ask_their_mfa_codes_in_turn(
     tmp_path: pathlib.Path,
     moto_services: Mapping[str, str],
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
-    terminal: _Terminal,
+    terminal: pseudo_terminal.Terminal,
     ending: str,
 ) -> None:
     """Two stages settle at once on a run's threads, each reading its row on a remote of its
@@ -1401,10 +1296,13 @@ def test_two_settles_on_remotes_of_their_own_ask_their_mfa_codes_on_the_main_loo
 
     assert elapsed < _ANSWER_BOUND_S, _UNSETTLED
     if ending == "code-entered":
-        assert (terminal.opened_on, terminal.at_ctrl_c()) == (["pivot-mfa-prompt"] * 2, [])
+        assert (terminal.opened_on, terminal.at_ctrl_c()) == (
+            ["pivot-credential-prompt"] * 2,
+            [],
+        )
         assert settled == {0: "no_row", 1: "no_row"}
     else:
-        assert terminal.opened_on == ["pivot-mfa-prompt"], (
+        assert terminal.opened_on == ["pivot-credential-prompt"], (
             "a prompt showed after the Ctrl-C that stopped the run"
         )
         assert (terminal.at_ctrl_c(), settled, stop.is_set()) == (
@@ -1422,7 +1320,7 @@ def test_a_settles_mfa_prompt_queued_on_the_main_loop_as_the_runs_stop_is_set_ne
     moto_services: Mapping[str, str],
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
-    terminal: _Terminal,
+    terminal: pseudo_terminal.Terminal,
 ) -> None:
     """A settle's MFA prompt waits on the run's loop to be taken for the terminal while that
     loop is busy, and the run's stop is set meanwhile, as when the run ends on an error: the
@@ -1479,7 +1377,7 @@ def test_a_settles_mfa_prompt_queued_on_the_main_loop_as_the_runs_stop_is_set_ne
 @pytest.mark.parametrize(
     ("route", "shown_on"),
     [
-        pytest.param("main-loop", "pivot-mfa-prompt", id="main-loop"),
+        pytest.param("main-loop", "pivot-credential-prompt", id="main-loop"),
         pytest.param("waiting-thread", "MainThread", id="waiting-thread"),
     ],
 )
@@ -1501,7 +1399,7 @@ def test_a_row_read_stopped_while_its_mfa_prompt_shows_drops_the_code_that_promp
     remote shows a prompt and runs. Each wait for an answer is bounded
     (`_helper_answers_bounded`)."""
     object_reads._helper_profile(tmp_path, monkeypatch, object_reads._MFA_PROFILES, "pivot-mfa")
-    object_reads._helper_without_terminal(monkeypatch)
+    pseudo_terminal.without_terminal(monkeypatch)
     caplog.set_level(logging.WARNING)
     stop, ended, done = threading.Event(), threading.Event(), threading.Event()
     asked_on, settled, errors = list[str](), list[str](), list[str]()
@@ -1563,7 +1461,7 @@ def _helper_refused_code(_prompt: str) -> str:
         pytest.param(_helper_refused_code, botocore.exceptions.ClientError, id="refused-by-sts"),
     ],
 )
-def test_a_settles_mfa_prompt_that_fails_on_the_main_loop_is_logged_as_a_failed_refresh(
+def test_a_settles_mfa_prompt_that_fails_on_its_own_is_logged_as_a_failed_refresh(
     tmp_path: pathlib.Path,
     moto_services: Mapping[str, str],
     monkeypatch: pytest.MonkeyPatch,
@@ -1577,7 +1475,7 @@ def test_a_settles_mfa_prompt_that_fails_on_the_main_loop_is_logged_as_a_failed_
     with its error, the read ends with the miss the failure makes, and the run's stop stays
     clear."""
     object_reads._helper_profile(tmp_path, monkeypatch, object_reads._MFA_PROFILES, "pivot-mfa")
-    object_reads._helper_without_terminal(monkeypatch)
+    pseudo_terminal.without_terminal(monkeypatch)
     _helper_sts(monkeypatch)
     caplog.set_level(logging.WARNING, logger="aiobotocore.credentials")
     monkeypatch.setattr(getpass, "getpass", prompter)

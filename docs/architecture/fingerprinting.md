@@ -1065,7 +1065,7 @@ finder reads it once the run drops its directory, where no path hook makes it fo
 (its own archive and prefix; nothing where no archive stands there), else as the finder a new
 worker's path hooks make;
 any other entry is read through the view alone, as the finder a new worker's path hooks make
-would read it (`view_finder._held_finder`, `restored_load.Overlay._hooked_spec`; a third-party
+would read it (`view_finder._held_finder`, `restored_load.Overlay._route`; a third-party
 hook is asked as it is), whether or not this process holds that finder yet, or dropped it since
 (an import session's end drops the project's). The view keeps an archive's bytes for every
 lookup while it stands as it is, and no finder that met no directory is kept for a directory
@@ -1208,8 +1208,8 @@ Limits of the comparison:
   handler that raised at any point of the ask, while it waited for its answer or for the pipes
   another own ask held, or a pipe that ended mid-answer) also fails, and after a cut answer every
   later own ask fails at once. Each own ask holds a lock of its own while it is out, and keeps the
-  path of a read so cut, with its exception, before any code of the exception's own runs; taking the
-  lock and keeping the read each run no Python code, so a handler that raises anywhere in the ask
+  path and exception of a read so cut before the exception's code runs; on CPython 3.13, which Pivot
+  requires, taking the lock and keeping the read run no Python code, so a handler raising anywhere
   leaves no ask out once it left and no cut read unkept (`restored_records._OwnAsks`). The
   interpreter's report names the first such read, with the exception's type and its message on one
   line unless Pivot's answer deadline expired, and the type alone where the exception's own
@@ -1337,16 +1337,26 @@ Limits of the comparison:
   lacks the member meets that table lookup's `KeyError`.
 
   In Pivot's own process, a lookup of a restored archive runs with a directory cache of its own
-  (`archive_scope`), which zipimport's code over Pivot's namespaces reads. The finder handed to the
-  program (`importer._get_files()`, `invalidate_caches()`) reads and edits that table, as the run's
-  finder edits the cache its zipimport reads. No edit reaches another lookup, another stage's
-  prediction or another thread, and zipimport, its cache object and `pkgutil` keep their objects.
+  (`archive_scope`), which zipimport's code over Pivot's namespaces reads, holding a copy of the
+  archive's restored table made for that lookup. The finder handed to the program
+  (`importer._get_files()`, `invalidate_caches()`) reads and edits that copy, as the run's finder
+  edits the cache its zipimport reads, whatever name of the import system reaches the program's
+  code. No edit reaches another lookup, another stage's prediction or another thread, and
+  zipimport, its cache object and `pkgutil` keep their objects. Each read of the table gives the
+  entries a reader reads then: the disk's while the program's replacement of zipimport code on
+  the data path stands, so its reader never pairs the restored table with the disk's bytes.
   Program code inside the lookup that reads or edits `zipimport._zip_directory_cache`, or asks
   `pkgutil`, acts on Pivot's process as it stands (the case of a finder that is not Python's own):
   it sees the disk's tables or the error their absence gives, the prediction does not follow it, and
   its edits stay. Afterwards Pivot removes only the keys added while the lookup ran. In a child,
   `pkgutil.get_importer` gives the importer the run's writes leave, a directory only they make
-  included, and caches it as `pkgutil` does. `pkgutil`'s listing of a plain directory reads the disk
+  included, and caches it as `pkgutil` does. A `None` the program caches in
+  `sys.path_importer_cache` for an entry is no finder there, as in the run: the child's imports,
+  `pkgutil.get_importer` and `pkgutil.extend_path` skip the entry. A `None` the child's own import
+  system cached, held when the overlay was first installed or cached by its lookups, counts as no
+  entry held, since that system caches one for a directory only the writes make; a `None` the
+  program caches over such a `None` of the same entry is taken for the child's own, the limit of
+  this rule. `pkgutil`'s listing of a plain directory reads the disk
   as it stood before the run: it lists a `FileFinder`'s directory with `os.listdir`, the accepted
   file-read case. A table a program builds from its own read of the archive file is the accepted
   direct-file-read case.

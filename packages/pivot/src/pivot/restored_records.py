@@ -8,7 +8,7 @@ TYPE_CHECKING = False
 if TYPE_CHECKING:
     import importlib.machinery
     import types
-    from _thread import LockType
+    from _thread import LockType, RLock
     from collections.abc import Callable, Iterator, Mapping
 
     from pivot import restored_archive, restored_load
@@ -239,12 +239,12 @@ def _unanswered(path: str, error: BaseException) -> str:
     """The line naming the read of the file at `path` that `error` left with no answer from the
     parent (`UNANSWERED_READ`): past its bound, or by what the error is (a program's signal
     handler's exception, a pipe that ends mid-answer), its type with its message on the same
-    line, the type alone where it has none or its own code fails to give it."""
+    line, the type alone where it has none or its `__str__` raises, whatever it raises."""
     if isinstance(error, _PastBoundError):
         return SLOW_READ.format(path)
     try:
         message = " ".join(str(error).splitlines())
-    except Exception:  # noqa: BLE001 - the error's own `__str__`, program code
+    except BaseException:  # noqa: BLE001 - program code, whose error would hide the read
         message = ""
     what = f"{type(error).__name__}: {message}" if message else type(error).__name__
     return f"{UNANSWERED_READ}{path} did not reach the interpreter ({what})"
@@ -362,9 +362,10 @@ class _OwnAsks:
     """The own asks of a child that are out, by the lock each holds from before it waits for the
     pipes' lock until it let that lock go and kept what left its read with no answer (`out`,
     `RecordsBackend._asked`), and each read so left, with the exception that left it, in the
-    order kept (`cut`). Taking the lock and keeping a read are each one step that runs no Python
-    code, with no point before it where a program's signal handler runs, so a handler that
-    raises anywhere in an ask leaves no ask out once it left, and no read it cut short unkept."""
+    order kept (`cut`). On CPython 3.13, which Pivot requires, taking the lock and keeping a read
+    are each one step that runs no Python code, with no point before it where a program's signal
+    handler runs, so a handler that raises anywhere in an ask leaves no ask out once it left, and
+    no read it cut short unkept."""
 
     def __init__(self) -> None:
         self.out: dict[LockType, str] = {}
@@ -392,12 +393,17 @@ class _OwnAsks:
 class _ParentPipes:
     """The pipes a child asks its parent for an object's bytes on for itself (`serve`,
     `RecordsBackend._asked`): the write end of the asks, the reads of the answers, the lock an
-    ask holds from its write to the end of its answer, and the asks out (`_OwnAsks`)."""
+    ask holds from its write to the end of its answer, and the asks out (`_OwnAsks`). The lock is
+    reentrant only so that an ask can tell its own thread holds it (`held_here`): no ask takes it
+    twice."""
 
     def __init__(self, asks: int, answers: int) -> None:
         self.asks: int = asks
         self.answers: _Reader = _Reader(answers)
-        self.lock: LockType = _thread.allocate_lock()
+        lock = _thread.RLock()
+        self.lock: RLock = lock
+        # Whether the calling thread holds `lock` (`RLock._is_owned`, which typeshed leaves out).
+        self.held_here: Callable[[], bool] = lock._is_owned
         self.out: _OwnAsks = _OwnAsks()
         # An ask that left before its answer was read whole (an exception raised out of a read:
         # one past its bound, or a program's signal handler's) leaves the rest of that answer
@@ -799,9 +805,11 @@ class RecordsBackend:
         ends early or past its bound, or it is gone), or there is no parent to ask, the read
         fails; so it does in a process this child forked, whose ask and the child's would share
         the pipes, so that either could take the other's answer, and after an ask of this child's
-        that left before its answer was read whole (`_ParentPipes.answer`). An ask that an
+        that left before its answer was read whole (`_ParentPipes.answer`); and it fails at once
+        where this thread's own ask holds the pipes (a program's signal handler, or a finalizer,
+        reading inside that ask), which goes on only once this read ended. An ask that an
         exception leaves with no answer keeps its path and that exception (`_OwnAsks.cut`) first,
-        while it still counts as out, so the report names it whatever its exception's own code
+        while it still counts as out, so the report names it whatever the exception's `__str__`
         does; the first one kept is named on standard error too, once the ask let the pipes go,
         for a child that ends with no report."""
         failed = OSError(errno.EIO, "Pivot could not read the restored file", path)
@@ -815,6 +823,8 @@ class RecordsBackend:
             with held:
                 try:
                     asks.out[held] = path
+                    if parent.held_here():
+                        raise OSError(errno.EDEADLK, "this thread's own ask holds the pipes")
                     with parent.lock:
                         data = parent.answer(digest)
                 except BaseException as error:

@@ -163,7 +163,9 @@ The TUI is a **pure RPC client** in a separate package (`pivot-tui`). It has zer
 
 - `packages/pivot/src/pivot/remote/protocol.py` - `RemoteStorage` interface and `open_remote()` factory
 - `packages/pivot/src/pivot/remote/storage.py` - S3 backend (`S3Remote`)
-- `packages/pivot/src/pivot/remote/s3_loop.py` - The process's one event loop of S3 requests and the relay of their MFA prompts to the asking thread
+- `packages/pivot/src/pivot/remote/s3_loop.py` - The process's one event loop of S3 requests, whose assume-role MFA codes are asked through `prompts`
+- `packages/pivot/src/pivot/remote/prompts.py` - Where a remote's credential prompts show, for any backend: the thread waiting for the request, the caller of `reads.run_async`, or a prompt thread of a run's own
+- `packages/pivot/src/pivot/remote/terminal.py` - The raw terminal read of a prompt's code, with echo off, that wakes and Ctrl-C can end
 - `packages/pivot/src/pivot/remote/gcs.py` - GCS backend (`GCSRemote`)
 - `packages/pivot/src/pivot/remote/keys.py` - Object key layout and download integrity checks both backends share
 - `packages/pivot/src/pivot/remote/batch.py` - Batch existence checks and transfers both backends run

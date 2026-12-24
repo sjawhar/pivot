@@ -591,9 +591,6 @@ def test_invalidating_a_restored_archives_loader_drops_zipimports_directory_as_t
     data = _helper_archive(
         {"ra_inv/__init__.py": (b"__spec__.loader.invalidate_caches()\n", zipfile.ZIP_STORED)}
     )
-    monkeypatch.setattr(
-        zipimport, "_zip_directory_cache", dict(vars(zipimport)["_zip_directory_cache"])
-    )
     directories = cast("dict[str, object]", vars(zipimport)["_zip_directory_cache"])
     if form == "restored":
         directories[str(tmp_path / "lib.zip")] = {}

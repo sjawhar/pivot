@@ -1000,7 +1000,7 @@ def _helper_own_process_answer(
         path_walk,
         restored_archive,
         importer=view_finder._held_finder,
-        lookups=archive_scope.LOOKUPS,
+        lookups=archive_scope,
     )
     try:
         found = overlay.path_spec(name, [str(archive)])
@@ -1359,16 +1359,13 @@ def _helper_answer_of(read: "Callable[[], object]") -> object:
 
 
 def test_a_member_reader_the_program_puts_back_reads_a_restored_archive_as_the_run_in_a_child(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path,
 ) -> None:
     """In a child, a zipimport finder of lib.zip, which an earlier stage's restore lengthens, reads
     pad.txt as the run does. While the program's own member reader stands in zipimport's place, it
     reads pad.txt as the disk stood before the run (the accepted file-read case). Once the program
     puts zipimport's reader back, it reads pad.txt and `rr_lookup`'s code as the run does again,
     never the disk's table with the restored bytes."""
-    monkeypatch.setattr(
-        zipimport, "_zip_directory_cache", dict(vars(zipimport)["_zip_directory_cache"])
-    )
     predicted = _helper_put_back_answers(tmp_path / "child", "child")
     ran = _helper_put_back_answers(tmp_path / "ran", "ran")
 

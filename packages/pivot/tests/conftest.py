@@ -51,12 +51,14 @@ isolate_session_home = sys.modules[_SHELL_ISOLATION].isolate_session_home
 isolate_home = sys.modules[_SHELL_ISOLATION].isolate_home
 
 from pivot import (  # noqa: E402
+    archive_scope,
     discovery,
     fingerprint,
     installed_distributions,
     loaded_source,
     project,
     read_warnings,
+    restored_archive,
     stage_code,
 )
 from pivot.compose import Pipeline  # noqa: E402
@@ -340,30 +342,46 @@ def _record_assertion_rewritten_test_source(request: pytest.FixtureRequest) -> N
 
 
 @pytest.fixture(autouse=True)
-def restore_zip_directory_cache() -> Generator[None]:
-    """Give the next test zipimport's directory cache as this test found it.
+def restore_zipimport() -> Generator[None]:
+    """Give the next test zipimport, and the archive lookups' own state, as this test found them.
 
     zipimport keeps the directory of each archive it reads in one module-level dict for the life
-    of the process. Left behind, an archive a test makes, or the restored directory a child's
-    overlay puts there, stays in every later test of the worker, which then reads that path
-    through the left directory, and the dict grows with each test. The cache is the dict object
-    the test started with, holding the entries it held, by identity: a key the test added goes,
-    and one it replaced or removed comes back. ``restore_stage_pool_picklers`` requests this
-    fixture, so the cache is put back after the test's ``monkeypatch`` changes are undone and
-    its import session ends.
+    of the process, and a child's overlay installs its readers in zipimport's namespace
+    (``restored_archive.serve_data``) until it closes. Left behind, an archive a test makes, a
+    table it edits in place, or the readers of an overlay a failing test never closed reach every
+    later test of the worker. Each name of zipimport's namespace gets back the value the test
+    found; the directory cache is the dict object the test started with, holding the entries it
+    held, each plain table with the entries it had; and the served readers ``restored_archive``
+    counts as zipimport's own, and this thread's parent lookup (``archive_scope``), are as they
+    stood. ``restore_stage_pool_picklers`` requests this fixture, so all of it is put back after
+    the test's ``monkeypatch`` changes are undone and its import session ends.
     """
     names: dict[str, object] = zipimport.__dict__
+    held = dict(names)
     cache = cast("dict[str, object]", names["_zip_directory_cache"])
-    entries = dict(cache)
+    entries = {
+        key: (table, dict(cast("dict[str, object]", table)) if type(table) is dict else None)
+        for key, table in cache.items()
+    }
+    served = list(restored_archive._SERVED)
     yield
-    names["_zip_directory_cache"] = cache
+    for name in names.keys() - held.keys():
+        del names[name]
+    names.update(held)
     cache.clear()
-    cache.update(entries)
+    for key, (table, contents) in entries.items():
+        cache[key] = table
+        if contents is not None:
+            table = cast("dict[str, object]", table)
+            table.clear()
+            table.update(contents)
+    restored_archive._SERVED[:] = served
+    archive_scope.leave()
 
 
 @pytest.fixture(autouse=True)
 def restore_stage_pool_picklers(
-    restore_zip_directory_cache: None, monkeypatch: pytest.MonkeyPatch
+    restore_zipimport: None, monkeypatch: pytest.MonkeyPatch
 ) -> Generator[None]:
     """Restore pool pickler hooks without importing optional joblib.
 

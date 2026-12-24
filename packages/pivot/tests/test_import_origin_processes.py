@@ -775,17 +775,27 @@ def test_an_interrupt_as_a_process_starts_leaves_no_process_running(
 def test_an_interrupt_handler_set_from_outside_python_is_left_to_the_block() -> None:
     """`signal.signal` gives None where the handler it replaces was not set from Python: the
     block that holds back an interrupt while a process starts (`origin_processes._InterruptHeld`)
-    ends without setting that None back, which `signal.signal` refuses."""
+    ends without setting that None back, which `signal.signal` refuses, so the only handler it
+    sets is its own, which it leaves after it."""
     held = signal.getsignal(signal.SIGINT)
     real = signal.signal
+    asked = list[object]()
 
     def set_outside_python(signum: int, handler: "Callable[[int, object], object]") -> None:
+        asked.append(handler)
         real(signum, handler)
 
+    ended: BaseException | None = None
     try:
         with pytest.MonkeyPatch.context() as patched:
             patched.setattr(signal, "signal", set_outside_python)
-            with origin_processes._InterruptHeld():
-                pass
+            try:
+                with origin_processes._InterruptHeld():
+                    pass
+            except TypeError as error:
+                ended = error
+            left = signal.getsignal(signal.SIGINT)
     finally:
         real(signal.SIGINT, held)
+
+    assert (ended, asked) == (None, [left])

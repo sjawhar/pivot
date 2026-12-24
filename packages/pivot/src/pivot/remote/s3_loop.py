@@ -29,6 +29,9 @@ if TYPE_CHECKING:
 # How long the end of the process waits for its S3 requests to stop (`_S3Loop.close`).
 _S3_LOOP_CLOSE_S = 2.0
 
+# The error of a request asked for, or still running, once the loop of S3 requests ended
+_ENDED = "Pivot's S3 requests have ended: the process ends"
+
 
 class _S3Loop:
     """Run this process's S3 requests on one event loop, whichever thread asks for them.
@@ -62,7 +65,7 @@ class _S3Loop:
         with self._lock:
             if self._ended:
                 work.close()
-                raise exceptions.RemoteError("Pivot's S3 requests have ended: the process ends")
+                raise exceptions.RemoteError(_ENDED)
             return _Request(self.loop, work)
 
     def client_lock(self, owner: object) -> asyncio.Lock:
@@ -76,7 +79,8 @@ class _S3Loop:
         """Run the loop until it is stopped (`close`); then, on this same thread, cancel each
         request still running, close its asynchronous generators and close it: a request that
         held the loop past the wait of `close` is cancelled once it lets go, and no task is left
-        pending in a loop that ended."""
+        pending in a loop that ended. A request cancelled here fails its caller with a
+        `RemoteError` (`_Request`)."""
         self.loop.run_forever()
         running = asyncio.all_tasks(self.loop)
         for task in running:
@@ -104,12 +108,15 @@ class _Request[T]:
     """An S3 request's task on the loop of S3 requests (`_S3Loop.run`), asked for from another
     thread: its outcome, set once the task ended, and its cancel, after which that outcome still
     comes only once the task ended, so the caller can wait for what the request does as it is
-    cancelled (`run_on_s3_loop`)."""
+    cancelled (`run_on_s3_loop`). A request the loop's end cancelled, which its caller did not
+    give up, fails with a `RemoteError`, as one asked for once the loop ended does: the caller
+    was not cancelled, so a `CancelledError` would read as its own cancellation."""
 
     def __init__(self, loop: asyncio.AbstractEventLoop, work: Coroutine[object, object, T]) -> None:
         self.outcome: concurrent.futures.Future[T] = concurrent.futures.Future()
         self._loop: asyncio.AbstractEventLoop = loop
         self._task: asyncio.Task[T] | None = None
+        self._given_up: bool = False
         loop.call_soon_threadsafe(self._start, work)
 
     def _start(self, work: Coroutine[object, object, T]) -> None:
@@ -118,7 +125,10 @@ class _Request[T]:
 
     def _ended(self, task: asyncio.Task[T]) -> None:
         if task.cancelled():
-            self.outcome.cancel()
+            if self._given_up:
+                self.outcome.cancel()
+            else:
+                self.outcome.set_exception(exceptions.RemoteError(_ENDED))
         elif (error := task.exception()) is not None:
             self.outcome.set_exception(error)
         else:
@@ -127,6 +137,7 @@ class _Request[T]:
     def cancel(self) -> None:
         """Cancel the task, from any thread; a loop that already closed cancelled it as it
         ended (`_S3Loop._serve`)."""
+        self._given_up = True
         with contextlib.suppress(RuntimeError):
             self._loop.call_soon_threadsafe(self._cancel)
 
@@ -183,14 +194,10 @@ def client_lock(owner: object) -> asyncio.Lock:
 
 
 def _kept(record: logging.LogRecord) -> bool:
-    """Whether aiobotocore's credentials log keeps `record`: all but its warning that a refresh
-    failed where the failure is a prompt an interrupt or a stop ended (`prompts.StoppedError`),
-    which is the program stopping the request, not a failure of its credentials."""
-    error = record.exc_info[1] if record.exc_info else None
-    return not (
-        isinstance(error, prompts.StoppedError)
-        and str(record.msg).startswith("Refreshing temporary credentials failed")
-    )
+    """Whether aiobotocore's credentials log keeps `record`: all but one whose error is a prompt
+    an interrupt or a stop ended (`prompts.StoppedError`), which is the program stopping the
+    request, not a failure of its credentials."""
+    return not (record.exc_info and isinstance(record.exc_info[1], prompts.StoppedError))
 
 
 logging.getLogger("aiobotocore.credentials").addFilter(_kept)
@@ -208,9 +215,11 @@ def _prompted(prompt: str) -> str:
     return getpass.getpass(prompt) if asking is None else asking.ask(prompt)
 
 
-def _asks_mfa(session: AioSession) -> bool:
+def asks_mfa(session: AioSession) -> bool:
     """Whether resolving the credentials of the profile `session` uses asks an MFA code: that
-    profile, or a role profile it assumes its role from, assumes a role with an MFA device."""
+    profile, or a role profile it assumes its role from, assumes a role with an MFA device. It
+    reads the profile's configuration alone, so AWS_PROFILE naming a missing profile fails here,
+    and builds none of botocore's credential providers."""
     profiles = session.full_config.get("profiles", {})
     name: str | None = session.get_config_variable("profile") or "default"
     seen = set[str]()
@@ -225,15 +234,17 @@ def _asks_mfa(session: AioSession) -> bool:
     return False
 
 
-def asks_mfa_through_pivot(session: AioSession) -> bool:
+def prompt_through_pivot(session: AioSession, asks: bool) -> None:
     """Have `session` ask the MFA code of an assume-role profile through `_prompted`, shown where
-    Pivot shows a request's prompts (`prompts`), and give whether its profile asks one
-    (`_asks_mfa`). botocore takes a prompter only as it makes the provider, which aiobotocore
+    Pivot shows a request's prompts (`prompts`); `asks` is whether its profile asks one
+    (`asks_mfa`). botocore takes a prompter only as it makes the provider, which aiobotocore
     makes with none, so the provider's own is replaced before the session first resolves
-    credentials. A botocore whose provider keeps it under another name raises `RuntimeError`
-    where the profile asks an MFA code: setting the old name would change nothing, and every
-    prompt would show on the daemon thread of the loop of S3 requests, which no Ctrl-C reaches."""
-    asks = _asks_mfa(session)
+    credentials, as a client of it opens on the loop of S3 requests: botocore builds its
+    providers, and logs as it does, in the context of the request, where a run's row read keeps
+    its libraries' records (`library_logs`), not as a command opens its remote. A botocore whose
+    provider keeps the prompter under another name raises `RuntimeError` where the profile asks
+    an MFA code: setting the old name would change nothing, and every prompt would show on the
+    daemon thread of the loop of S3 requests, which no Ctrl-C reaches."""
     resolver = session.get_component("credential_provider")
     assume_role = resolver.get_provider("assume-role")
     if "_prompter" not in vars(assume_role):
@@ -242,9 +253,8 @@ def asks_mfa_through_pivot(session: AioSession) -> bool:
                 "botocore's assume-role provider keeps no `_prompter` here, so Pivot cannot show "
                 + "its MFA prompt where Ctrl-C reaches it"
             )
-        return False
+        return
     assume_role._prompter = _prompted
-    return asks
 
 
 async def run_on_s3_loop[T](make: Callable[[], Coroutine[object, object, T]]) -> T:

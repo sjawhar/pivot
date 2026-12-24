@@ -383,11 +383,12 @@ class S3Remote:
     """Async S3 remote storage backend.
 
     Each remote reuses an aiobotocore session wrapped in ``aioboto3.Session``. Its MFA prompt
-    shows where Pivot shows a request's credential prompts, on a thread that takes Ctrl-C
-    (``s3_loop.asks_mfa_through_pivot``). A prompt that leaves the session without credentials
-    (it never showed or gave no code, or STS refused its code, or the request was cancelled
-    before STS answered) replaces the session for later clients, so a later request prompts
-    again (``_renew_session``).
+    shows where Pivot shows a request's credential prompts (``s3_loop.prompt_through_pivot``):
+    on the thread that waits for the request, or on the run's prompt thread, which a Ctrl-C at
+    the main thread ends. A prompt that leaves the session without credentials (it never showed
+    or gave no code, or STS refused its code, or the request was cancelled before STS answered)
+    replaces the session for later clients, so a later request prompts again
+    (``_renew_session``).
 
     Methods run on the process's S3 loop, whichever thread calls them: refreshable credentials
     contain locks tied to that loop. Each method opens a client with its own connection pool.
@@ -399,7 +400,7 @@ class S3Remote:
     _bucket: str
     _prefix: str
     _session: aioboto3.Session
-    _credentials: AioSession
+    _botocore_session: AioSession
     _asks_mfa: bool
 
     def __init__(self, url: str) -> None:
@@ -420,27 +421,28 @@ class S3Remote:
         self._bucket = bucket
         self._prefix = prefix.rstrip("/") + "/" if prefix else ""
         try:
-            self._session, self._credentials, self._asks_mfa = self._new_session()
+            self._session, self._botocore_session, self._asks_mfa = self._new_session()
         except Exception as e:  # no session means no S3 access at all
             raise exceptions.RemoteConnectionError(_no_access(self.url, e)) from e
 
     def _new_session(self) -> tuple[aioboto3.Session, AioSession, bool]:
         """A session of this remote's profile, which opens its clients, the aiobotocore session
-        it wraps, which resolves its credentials and asks an MFA code where Pivot shows a
-        request's prompts, and whether that profile asks one; it reads the AWS profile, so
-        AWS_PROFILE naming a missing profile fails here."""
+        it wraps, which resolves its credentials, and whether that profile asks an MFA code
+        (``s3_loop.asks_mfa``); it reads the AWS profile, so AWS_PROFILE naming a missing
+        profile fails here. Its credential providers are built as its first client opens
+        (``_client``)."""
         import aioboto3
         import aiobotocore.session
 
-        credentials = aiobotocore.session.get_session()
-        asks_mfa = s3_loop.asks_mfa_through_pivot(credentials)
-        return aioboto3.Session(botocore_session=credentials), credentials, asks_mfa
+        botocore_session = aiobotocore.session.get_session()
+        asks_mfa = s3_loop.asks_mfa(botocore_session)
+        return aioboto3.Session(botocore_session=botocore_session), botocore_session, asks_mfa
 
     def _renew_session(self) -> None:
         """Open later clients on a new session, which resolves the credentials anew: botocore
         allows one MFA prompt for each resolution, which a prompt that left the session without
         credentials used up."""
-        self._session, self._credentials, self._asks_mfa = self._new_session()
+        self._session, self._botocore_session, self._asks_mfa = self._new_session()
 
     @property
     def bucket(self) -> str:
@@ -462,47 +464,59 @@ class S3Remote:
         """An S3 client from the instance's session, for one method call, opened only on the loop
         of S3 requests (a method that opens one is an ``_s3_client_method``; anywhere else this
         raises ``RuntimeError``), one at a time under the instance's opening lock
-        (``s3_loop.client_lock``). Where the profile asks an MFA code, its initial deferred
-        credentials resolve under that lock before the client opens: a failed first attempt
-        spends the session's one prompt, so the session is renewed before a queued opener can
-        bind to it. Credentials already obtained keep their normal refresh at signing, and any
-        other profile's credentials resolve as the client opens. Serial opens also prevent
-        repeated ``credential_process`` runs and botocore's ``InfiniteLoopConfigError`` while
-        concurrent resolutions visit the same source profiles.
+        (``s3_loop.client_lock``). There the session's credential providers take Pivot's MFA
+        prompter before the client opens (``s3_loop.prompt_through_pivot``). Where the profile
+        asks an MFA code, its initial deferred credentials resolve under that lock once the
+        client opened, before it signs a request (``_resolve_first_credentials``), so the
+        libraries log the client's endpoint before the prompt, as a first request does: a failed
+        first attempt spends the session's one prompt, so the session is renewed before a queued
+        opener can bind to it. Credentials already obtained keep their normal refresh at signing,
+        and any other profile's credentials resolve as the client opens. Serial opens also
+        prevent repeated ``credential_process`` runs and botocore's ``InfiniteLoopConfigError``
+        while concurrent resolutions visit the same source profiles.
 
         A client that cannot start (an invalid AWS_ENDPOINT_URL, for example) raises
         ``RemoteConnectionError``, as the GCS backend does, so a caller that reports each file's
         result keeps reporting them.
         """
-        from aiobotocore import credentials as aio_credentials
-
         opening = s3_loop.client_lock(self)
         client_config = _get_s3_config()
         async with contextlib.AsyncExitStack() as stack:
             try:
                 async with opening:
-                    session, resolving = self._session, self._credentials
-                    if self._asks_mfa:
-                        credentials = await resolving.get_credentials()
-                        # A negative refresh window selects only credentials never obtained, not
-                        # successful ones approaching expiry, whose refresh stays at signing.
-                        if isinstance(
-                            credentials, aio_credentials.AioDeferredRefreshableCredentials
-                        ) and credentials.refresh_needed(-sys.maxsize):
-                            try:
-                                await credentials.get_frozen_credentials()
-                            except BaseException as failed:
-                                try:
-                                    self._renew_session()
-                                except Exception:
-                                    # The request ends for its own resolution, a cancellation
-                                    # included
-                                    raise failed  # noqa: B904 - the renewal's error is context
-                                raise
+                    session, botocore_session = self._session, self._botocore_session
+                    asks_mfa = self._asks_mfa
+                    s3_loop.prompt_through_pivot(botocore_session, asks_mfa)
                     s3 = await stack.enter_async_context(session.client("s3", config=client_config))
+                    if asks_mfa:
+                        await self._resolve_first_credentials(botocore_session)
             except Exception as e:  # no client means no S3 access at all
                 raise exceptions.RemoteConnectionError(_no_access(self.url, e)) from e
             yield s3
+
+    async def _resolve_first_credentials(self, botocore_session: AioSession) -> None:
+        """Resolve the initial deferred credentials of ``botocore_session``, whose profile asks
+        an MFA code, before a client of it signs a request. A failed attempt spends the session's
+        one prompt, so the session is renewed for later clients and the attempt's error raised."""
+        from aiobotocore import credentials as aio_credentials
+
+        credentials = await botocore_session.get_credentials()
+        # A negative refresh window selects only credentials never obtained, not successful ones
+        # approaching expiry, whose refresh stays at signing.
+        if not (
+            isinstance(credentials, aio_credentials.AioDeferredRefreshableCredentials)
+            and credentials.refresh_needed(-sys.maxsize)
+        ):
+            return
+        try:
+            await credentials.get_frozen_credentials()
+        except BaseException as failed:
+            try:
+                self._renew_session()
+            except Exception:
+                # The request ends for its own resolution, a cancellation included
+                raise failed  # noqa: B904 - the renewal's error is context
+            raise
 
     async def _head(self, s3: S3Client, hash_: str, error: str) -> HeadObjectOutputTypeDef | None:
         """S3's answer to a HEAD of the cache object ``hash_``, None when S3 has no such object;

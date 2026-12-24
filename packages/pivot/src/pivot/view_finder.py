@@ -241,7 +241,7 @@ def _overlay(
             path_walk,
             restored_archive,
             importer=_held_finder,
-            lookups=archive_scope.LOOKUPS,
+            lookups=archive_scope,
         )
     return restored_load.Overlay(
         ViewBackend(foresee, facts),
@@ -250,7 +250,7 @@ def _overlay(
         observe=facts.seen,
         importer=facts.entry_finder,
         asked=facts.asked,
-        lookups=archive_scope.LOOKUPS,
+        lookups=archive_scope,
     )
 
 

@@ -112,13 +112,11 @@ if TYPE_CHECKING:
         def data_path_replaced(self) -> bool: ...
 
     class Lookups(Protocol):
-        """The parent's lookups of the archives the run's writes restore (`archive_scope`):
-        this thread's lookup, None where none runs on it; a lookup started where none runs;
-        and that lookup ended where none ran before it (`standing`)."""
+        """The parent's lookups of the archives the run's writes restore (`archive_scope`): one
+        started on this thread, and this thread's ended."""
 
-        def standing(self) -> object: ...
         def enter(self) -> None: ...
-        def leave(self, standing: object) -> None: ...
+        def leave(self) -> None: ...
 
     # How a lookup asks a search path entry's finder (`Overlay._route`): zipimport's own finder
     # of an archive the writes leave untouched; a finder asked as it is; the archive the writes
@@ -373,6 +371,9 @@ class Overlay:
         self._archive_data: dict[str, tuple[Read, int, Callable[[], Members | None]]] = {}
         # While installed: what sets zipimport's own member reader back (`serve_data`).
         self._unserve: Callable[[], None] | None = None
+        # From the first install on: each search path entry whose `None` in
+        # `sys.path_importer_cache` the child's own import system cached (`_programs_none`).
+        self._own_nones: set[str] | None = None
 
     def __bool__(self) -> bool:
         return bool(self.backend) or self.observe is not None
@@ -970,7 +971,6 @@ class Overlay:
         of Pivot's process changes for it; every change of state it makes is inside the `try`,
         so an interrupt anywhere before the program's code runs leaves none."""
         lookups = self._lookups
-        standing = None if lookups is None else lookups.standing()
         try:
             if lookups is not None:
                 lookups.enter()
@@ -979,7 +979,7 @@ class Overlay:
             )
         finally:
             if lookups is not None:
-                lookups.leave(standing)
+                lookups.leave()
 
     def _held_archive_table(self, archive: str) -> "tuple[Read, int, Members] | None":
         """The reads, size and directory of the archive that stands at `archive` once the run's
@@ -991,21 +991,25 @@ class Overlay:
         return self._zip_table(mode, reached)
 
     def get_importer(self, path_item: object) -> object:
-        """`pkgutil.get_importer(path_item)` as the run's earlier writes leave the entry, asked as
-        a lookup asks it (`_route`): for an archive the writes change or that no longer stands,
-        this module's loader of the restored table (`Archives.loader_from_table`); for a
-        directory the backend shows that no held finder serves, the finder Python's filesystem
-        hook makes for it (`path_hook_finder`), a directory only the writes make included. In a
-        child, the held importer is read as `pkgutil` reads it, with no hook run on a miss, and
-        an importer the hooks give is cached as `pkgutil` caches it, where nothing is cached for
-        the entry: so a `None` the child cached for it stays."""
+        """`pkgutil.get_importer(path_item)` in a child whose overlay is installed
+        (`_patch_pkgutil`), as the run's earlier writes leave the entry, asked as a lookup asks
+        it (`_route`): for an archive the writes change, this module's loader of the restored
+        table (`Archives.loader_from_table`); for a directory the backend shows that no held
+        finder serves, the finder Python's filesystem hook makes for it (`path_hook_finder`), a
+        directory only the writes make included; where they leave neither, what another hook
+        makes of the entry, else None. The finder asked is the one `sys.path_importer_cache`
+        holds for the entry. A `None` the program cached there is given, as `pkgutil` gives it
+        (`_programs_none`); one the child's own import system cached counts as none, since it
+        caches `None` for a directory only the writes make, where the run's makes a finder. The
+        importer given is cached as `pkgutil` caches it, where nothing is cached for the entry,
+        so a value cached there stays."""
         entry = _external._os.fspath(path_item)
         if isinstance(entry, bytes):
             entry = entry.decode(sys.getfilesystemencoding(), sys.getfilesystemencodeerrors())
-        child = self._reads is not None
-        finder = sys.path_importer_cache.get(entry) if child else self._importer(entry)
+        if self._programs_none(entry):
+            return None
         importer: Any
-        match self._route(entry, finder, entry):
+        match self._route(entry, sys.path_importer_cache.get(entry), entry):
             case ("native" | "as is", importer):
                 pass
             case ("archive", read, size, members, archive, inside):
@@ -1016,9 +1020,37 @@ class Overlay:
                 importer = held if hook is None else path_hook_finder(hook, entry)
             case None:
                 return None
-        if child:
-            sys.path_importer_cache.setdefault(entry, importer)
+        sys.path_importer_cache.setdefault(entry, importer)
         return importer
+
+    def _finder(self, entry: str) -> "Any":
+        """The finder `importer` gives for search path entry `entry`, noting a `None` it caches
+        where the cache held nothing for the entry as the child's own (`_programs_none`)."""
+        own = self._own_nones
+        if own is None:
+            return self._importer(entry)
+        held = entry in sys.path_importer_cache
+        finder = self._importer(entry)
+        if finder is None and not held:
+            own.add(entry)
+        return finder
+
+    def _programs_none(self, entry: str) -> bool:
+        """Whether `sys.path_importer_cache` holds, for search path entry `entry`, a `None` the
+        program cached in a child whose overlay is installed: the run's `PathFinder` and
+        `pkgutil` take it as no finder, so the child's lookups and `pkgutil` do too. A `None`
+        the child's own import system cached, held at the overlay's first install or cached by
+        its lookups (`_finder`), is not the program's: that system caches one for a directory
+        only the run's writes make, where the run's makes a finder, so a lookup asks the finder
+        the run's path hooks make. The limit: a `None` the program caches over one the child's
+        own cached for the same entry counts as the child's own, since nothing tells them
+        apart. In Pivot's own process, which installs no overlay, no `None` is the program's."""
+        own = self._own_nones
+        return (
+            own is not None
+            and entry not in own
+            and sys.path_importer_cache.get(entry, _MISSING) is None
+        )
 
     def _directory_spec(
         self, directory: str, name: str, loaders: "Loaders"
@@ -1049,12 +1081,16 @@ class Overlay:
         self, name: str, path: "Sequence[object] | None" = None
     ) -> "importlib.machinery.ModuleSpec | None":
         """`PathFinder.find_spec(name, path)` (None: `sys.path`), each entry's finder asked
-        through `entry_spec`, without making a lazy namespace path."""
+        through `entry_spec`, without making a lazy namespace path; an entry whose `None` the
+        program cached is skipped, as `PathFinder` skips it (`_programs_none`)."""
         portions = list[str]()
         for entry in sys.path if path is None else path:
             if not isinstance(entry, str):
                 continue
-            found = self.entry_spec(entry, name, self._importer(entry))
+            finder = self._finder(entry)
+            if self._programs_none(entry):
+                continue
+            found = self.entry_spec(entry, name, finder)
             if found is None:
                 continue
             if found.loader is not None:
@@ -1125,12 +1161,12 @@ class Overlay:
         for entry in search:
             if not isinstance(entry, str):  # pyright: ignore[reportUnnecessaryIsInstance] - sys.path may contain non-strings
                 continue
-            finder = self._importer(entry)
+            finder = self._finder(entry)
             portions = ()
             if finder is not None and not hasattr(finder, "find_spec"):
                 if hasattr(finder, "find_loader"):
                     portions = finder.find_loader(final)[1]
-            else:
+            elif not self._programs_none(entry):
                 found = self.entry_spec(entry, final, finder)
                 portions = () if found is None else found.submodule_search_locations or ()
             for portion in portions:
@@ -1275,16 +1311,23 @@ class Overlay:
         Untouched archives keep zipimport's loader; changed archives use `_archive`, and
         zipimport's own member reader, wherever the program's code calls it with an entry of a
         changed archive's table, reads that archive's restored bytes (`_archive_bytes`). Loaders
-        from `FileFinder` tables are checked at lookup or after a watched load."""
+        from `FileFinder` tables are checked at lookup or after a watched load. An entry whose
+        `None` the program cached in `sys.path_importer_cache` gives no finder, as in the run
+        (`_programs_none`); each `None` held at the first install is the child's own."""
         overlay = self
-        importer = self._importer
+        if self._own_nones is None:
+            self._own_nones = {
+                entry for entry, held in sys.path_importer_cache.items() if held is None
+            }
         file_loader: Any = _external.FileLoader
         source_loader: Any = _external.SourceFileLoader
         extension_loader: Any = _external.ExtensionFileLoader
         get_data: Callable[[object, object], bytes] = file_loader.__dict__["get_data"]
 
         def entry_finder(entry: str) -> object:
-            finder = importer(entry)
+            finder = overlay._finder(entry)
+            if finder is None and overlay._programs_none(entry):
+                return None
             if finder is None or is_zipimporter(finder) or filesystem_loaders(finder) is not None:
                 return _EntryFinder(overlay, entry, finder)
             return finder

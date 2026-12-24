@@ -94,6 +94,9 @@ class Settled(NamedTuple):
     code: stage_code.StageCode | None
     # A cached stage's decided result, for the stages that read its outputs; None otherwise
     produced: decision_inputs.Produced | None
+    # The lines of the libraries' records of WARNING or above that the row read logged
+    # (``library_logs.kept_for_stage``), for the stage's output
+    remote_logs: tuple[str, ...] = ()
 
 
 def with_file_hashes(result: StageResult, entries: list[FileHashEntry]) -> StageResult:
@@ -678,6 +681,8 @@ class RowReads(abc.ABC):
         ] = {}
         # This reader's own read that found the remote unreachable: stage, run key and miss
         self._unreachable_read: tuple[str, str, run_cache.RowMiss] | None = None
+        # The lines of the libraries' records of WARNING or above this reader's reads logged
+        self.logged: list[str] = []
 
     def row(
         self, stage: skip.DecisionStage, run_key: str
@@ -752,13 +757,14 @@ class _RemoteRows(RowReads):
     def _fetch(
         self, stage: skip.DecisionStage, run_key: str
     ) -> tuple[run_cache.RowHit | run_cache.RowMiss, list[str]]:
-        with library_logs.held_back():
+        with library_logs.kept_for_stage() as logged:
             storage = protocol.open_remote(self._remote.url)
             found, fetched = reads.run_async(
                 lambda: run_cache.fetch_row(
                     storage, stage.name, run_key, stage.outs, self._objects_root, stop=self._stop
                 )
             )
+        self.logged.extend(logged)
         return found, fetched
 
     @override
@@ -1161,4 +1167,5 @@ class _Settle:
                 decided.lock_data,
                 row_lock=None if decided.decision.row is None else decided.decision.row.lock_data,
             ),
+            remote_logs=() if rows is None else tuple(rows.logged),
         )

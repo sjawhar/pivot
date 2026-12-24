@@ -253,7 +253,8 @@ def check_digest(expected_hash: str, actual_hash: str, location: str) -> None:
 
 class _Steps:
     """A daemon thread that runs blocking calls one after another, in the order given, each in
-    the context that gave it, until it is ended."""
+    the context that gave it, until it is ended. A call given after the end runs at once on a
+    daemon thread of its own, alongside any calls still queued before the end (``run``)."""
 
     def __init__(self) -> None:
         self._calls: queue.SimpleQueue[Callable[[], None] | None] = queue.SimpleQueue()

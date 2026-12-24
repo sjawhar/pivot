@@ -100,10 +100,8 @@ def run_async[T](make: Callable[[], Coroutine[object, object, T]]) -> T:
     try:
         _ = asyncio.get_running_loop()
     except RuntimeError:
-        loop_running = False
+        pass
     else:
-        loop_running = True
-    if loop_running:
         return prompts.run_while_waiting(lambda: asyncio.run(make()))
     # Run outside the `except` block, so an error the read raises, and the traceback a logged
     # failure of it prints, carry no context of the check above.

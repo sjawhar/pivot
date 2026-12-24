@@ -379,7 +379,8 @@ def test_an_ask_whose_read_raises_is_answered_as_failed_and_the_next_ask_served(
     tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture, error: type[Exception]
 ) -> None:
     """A child asks for the bytes of two objects only a download of the run publishes. The
-    remote read of the first raises. Pivot logs the error and answers that ask as failed, then
+    remote read of the first raises. Pivot logs the error, under its module's logger, so a level
+    or handler set for `pivot.object_answers` applies to it, and answers that ask as failed, then
     serves the second ask."""
     root = tmp_path.resolve()
     broken, kept = "0123456789abcdef", xxhash.xxh64(b"kept\n").hexdigest()
@@ -397,7 +398,8 @@ def test_an_ask_whose_read_raises_is_answered_as_failed_and_the_next_ask_served(
         read = child.read_bytes(str(root / "proj" / f"{kept}.bin"))
 
     assert read == b"kept\n"
-    assert f"no reader for {broken}" in caplog.text
+    logged = [r for r in caplog.records if f"no reader for {broken}" in r.getMessage()]
+    assert [record.name for record in logged] == [object_answers.__name__]
 
 
 def _helper_library_then_failed_reads(key: str) -> bytes | None:
@@ -405,21 +407,21 @@ def _helper_library_then_failed_reads(key: str) -> bytes | None:
     raise ValueError(f"no reader for {key}")
 
 
-def test_a_failed_reads_warning_shows_where_a_run_holds_its_libraries_records_back(
+def test_a_failed_reads_warning_shows_where_a_run_keeps_its_libraries_records_for_the_stage(
     tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A child asks for the bytes of an object whose remote read logs a library's record, then
-    raises, inside a block that holds the records of the libraries Pivot calls off the terminal
-    (`library_logs.held_back`, as a run's read of its remote's rows does). Through a handler that
-    filters as the CLI's stderr handler does (`library_logs.shown`), the library's record is held
-    back, and Pivot's warning about that read, its own record, shows."""
+    raises, inside a block that keeps the records of the libraries Pivot calls for the stage's
+    output (`library_logs.kept_for_stage`, as a run's read of its remote's rows does). Through a
+    handler that filters as the CLI's stderr handler does (`library_logs.shown`), the library's
+    record does not show, and Pivot's warning about that read, its own record, shows."""
     root = tmp_path.resolve()
     broken = "0123456789abcdef"
     published = cache.Published(root / "cache", read_object=_helper_library_then_failed_reads)
     published.add_row([broken], {})
     caplog.handler.addFilter(library_logs.shown)
 
-    with library_logs.held_back():
+    with library_logs.kept_for_stage():
         objects = object_answers.ObjectBytes(published, frozenset({broken}))
         with (
             object_answers.asked(objects) as ask,

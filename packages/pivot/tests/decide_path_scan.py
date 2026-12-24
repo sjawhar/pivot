@@ -77,12 +77,15 @@ weak reference ``fingerprint._ExpectedDefaults`` holds). A read is also:
   defaults and bases among them (``sp.run()`` before ``sp = None`` starts ``subprocess``'s
   process); an ``except`` clause's type by every binding its ``try`` body may hold too, a
   ``while`` test by what the loop's body binds too, and a class body's statement by the
-  bindings at the ``class`` statement with what the body binds before it; a function's body, a
-  lambda's and the parts of a generator expression its iteration runs by every binding the body
-  around holds from their statement on (in a class body, the body of the function or the
-  module's top around the class, whose names they see); a handler, a ``finally``, the code
-  after a ``with`` and a loop's next pass by every binding the block before may hold where it
-  is left (``decide_path_resolution.flow_bound``); taken by its name as a literal
+  bindings at the ``class`` statement with what the body binds before it, a nested class's body
+  starting from the bindings at the outermost ``class`` statement; a function's body, a lambda's
+  and the parts of a generator expression its iteration runs by every binding the body around
+  holds from their statement on, in a class body the body of the function or the module's top
+  around the class; in a class body, the parts of a list, set or dict comprehension but its
+  first iterable by the bindings at the outermost ``class`` statement, since Python gives such
+  code none of the class's names; a handler, a ``finally``, the code after a ``with`` and a
+  loop's next pass by every binding the block before may hold where it is left
+  (``decide_path_resolution.flow_bound``); taken by its name as a literal
   (``__import__('os')``, ``importlib.__import__('os')``, ``importlib.import_module('os')``,
   ``sys.modules['os']``, ``sys.modules.get('os')``); or as an object whose methods are its
   starters (``multiprocessing.get_context('spawn').Process``,
@@ -110,9 +113,10 @@ weak reference ``fingerprint._ExpectedDefaults`` holds). A read is also:
   (``hook(entry)``), which makes a search path entry's finder as the disk stands; a function
   keeps each such name of the function or the module's top around it, a path hook's included,
   unless a parameter or a binding of its own hides it (``restored_archive._served_reader``'s
-  ``own``), and a class body each of the function or the module's top around it, which a
-  lambda's body or a later part of a generator expression there sees in place of the class's
-  own;
+  ``own``; a comprehension's loop variable is the comprehension's own and hides none), and a
+  class body each of the function or the module's top around it, which a lambda's body, a later
+  part of a generator expression or a comprehension's part but its first iterable there sees in
+  place of the class's own;
 - a read held as a value, at the expression that names it (``filter(os.path.isfile, paths)``,
   ``sorted(paths, key=os.path.getmtime)``), but a view's own method and a method or field of a
   class of pivot the scan can tell, a raw read a module binds at its top to a name, in any block
@@ -126,14 +130,16 @@ weak reference ``fingerprint._ExpectedDefaults`` holds). A read is also:
   (``stat_of = os.lstat``) or by an import from a module outside pivot under any name (``from
   os import lstat as stat_of``);
 - a parameter's default that names a read (``realpath=os.path.realpath``,
-  ``path_finder=PathFinder.find_spec``), at the default, in the function that takes it: a call
-  that leaves the parameter out reads by it; and the None default of a foresight, or of what the
-  run's downloads publish (``STATE_TYPES``: ``foresee: ForeseenStores | None = None``,
-  ``published: Published | None = None``), keyed ``foresee=None``: a call that leaves it out gives
-  its holder no foresight, and the holder takes the run's branch, the disk (``lock.view_of(None)``,
-  ``StepWrites.view``), or an empty state, the disk as it stands before the run; the guard holds
-  that no such parameter has a default (``foresight_defaults``), nor a record's such field
-  (``foresight_fields``), so each caller gives the state itself;
+  ``path_finder=PathFinder.find_spec``), or a name the code around binds to one
+  (``reader=stat_of`` after ``from os import lstat as stat_of``), at the default, in the
+  function that takes it: a call that leaves the parameter out reads by it; and the None default
+  of a foresight, or of what the run's downloads publish (``STATE_TYPES``: ``foresee:
+  ForeseenStores | None = None``, ``published: Published | None = None``), keyed
+  ``foresee=None``: a call that leaves it out gives its holder no foresight, and the holder
+  takes the run's branch, the disk (``lock.view_of(None)``, ``StepWrites.view``), or an empty
+  state, the disk as it stands before the run; the guard holds that no such parameter has a
+  default (``foresight_defaults``), nor a record's such field (``foresight_fields``), so each
+  caller gives the state itself;
 - a None that a function whose return annotation is a foresight returns outside the run's branch
   (the constant, a bare ``return``, a name each binding of which can be None, either branch of a
   conditional, an ``and``'s values, an ``or``'s last), keyed by the ``return`` as written: a
@@ -1382,6 +1388,20 @@ def _bound_names(nodes: Iterable[ast.AST]) -> dict[str, int]:
     return found
 
 
+def _scope_names(nodes: Sequence[ast.AST]) -> frozenset[str]:
+    """The names a function or a class body whose own nodes are ``nodes`` binds in its own scope
+    (``_bound_names``): each but one a comprehension binds only as its loop's target, which is
+    the comprehension's own (a ``:=`` in a comprehension binds in the scope around it)."""
+    bound = _bound_names(nodes)
+    targets = _bound_names(
+        part
+        for node in nodes
+        if isinstance(node, ast.comprehension)
+        for part in ast.walk(node.target)
+    )
+    return frozenset(name for name, count in bound.items() if count > targets.get(name, 0))
+
+
 def _path_hooks(nodes: Sequence[ast.AST]) -> frozenset[str]:
     """The names a function whose own nodes are ``nodes`` binds to an element of the path hooks
     (``for hook in sys.path_hooks``, or a copy of them, ``tuple(sys.path_hooks)``), each call of
@@ -1652,7 +1672,11 @@ class _ReadScan:
     of the function whose body it is in (``""`` for the module's top)."""
     flows: dict[int, str]
     """The qualified name of the function whose body holds each statement of ``points``, by the
-    statement's identity (``""`` for the module's top)."""
+    statement's identity (``""`` for the module's top), a class body's statement included."""
+    seeds: dict[int, Bindings]
+    """For each statement of a class body, by its identity, the bindings at the outermost
+    ``class`` statement around it: what code there that Python gives none of the class's names
+    sees as it runs (a comprehension's parts but its first iterable, a nested class's body)."""
     tables: frozenset[str]
     """The names the module binds at its top to a mapping it builds there (``_tables``)."""
 
@@ -1675,6 +1699,7 @@ class _ReadScan:
         self.points = {}
         self.positions = {}
         self.flows = {}
+        self.seeds = {}
         self.tables = _tables(tree)
         self.annotations: set[int] = {
             id(part)
@@ -1719,6 +1744,7 @@ class _ReadScan:
             parameter.arg for parameter in decide_path_resolution.parameters(function)
         )
         bound = _bound_names(nodes)
+        hidden = _scope_names(nodes)
         self.record(qualname, function.body, self._outer(function, scope))
         self.named[qualname] = (
             self.raw_aliases(nodes, inner)
@@ -1728,18 +1754,19 @@ class _ReadScan:
                 lambda node: self.modules_at(node, inner),
                 self.tables,
             )
-            | (self.named.get(self._around(scope.qualname), frozenset()) - taken - bound.keys())
+            | (self.named.get(self._around(scope.qualname), frozenset()) - taken - hidden)
         )
         self.aliases[qualname] = (
             _path_hooks(nodes)
             | self.named[qualname]
-            | (self.aliases.get(self._around(scope.qualname), frozenset()) - taken - bound.keys())
+            | (self.aliases.get(self._around(scope.qualname), frozenset()) - taken - hidden)
         )
         self.returned.update(_returned_nones(function, nodes))
         named = [
             decide_path_resolution.Call(default.lineno, ast.unparse(default))
             for default in decide_path_resolution.defaults(function)
             if _names_a_read(default, self.context.names, self.modules_at(default, scope))
+            or (isinstance(default, ast.Name) and self._named_read(default, scope))
         ] + [
             decide_path_resolution.Call(default.lineno, f"{name}=None", disk=True)
             for name, default in foresight_defaults(function)
@@ -1775,17 +1802,20 @@ class _ReadScan:
         none of which is a parameter of a function around there: Python reads such a name from
         the class, else from the module. The body runs where the ``class`` statement stands, in
         a namespace of its own: a use there is judged by the bindings at the statement with what
-        the body binds before it, and a name the body binds to a read holds that read there
-        (``named``, ``aliases``), as do those of the function or the module's top around the
-        class, which a lambda's body or a later part of a generator expression there sees in
-        place of the class's own (``_sees``)."""
+        the body binds before it, the statement of the outermost class for a nested class's body
+        (``seeds``); and a name the body binds to a read holds that read there (``named``,
+        ``aliases``), as do those of the function or the module's top around the class, which a
+        lambda's body, a later part of a generator expression or a comprehension's part but its
+        first iterable there sees in place of the class's own (``_sees``)."""
         nodes = tuple(decide_path_resolution.top_nodes(node.body))
         around = self._around(scope.qualname)
+        seed = self.seeds.get(id(node), self.points[id(node)])
         points = dict[int, dict[str, frozenset[str]]]()
-        _ = _module_names(node.body, self.points[id(node)], points)
+        _ = _module_names(node.body, seed, points)
         self.points.update(points)
         self.flows.update(dict.fromkeys(points, around))
-        inner = scope._replace(parameters=scope.parameters - _bound_names(nodes).keys())
+        self.seeds.update(dict.fromkeys(points, seed))
+        inner = scope._replace(parameters=scope.parameters - _scope_names(nodes))
         self.named[scope.qualname] = (
             self.raw_aliases(nodes, inner)
             | _read_aliases(
@@ -1813,36 +1843,43 @@ class _ReadScan:
         use before a rebinding of the name sees what it was bound to before, one after a ``:=``
         in the same statement what that binds), but in a lambda's body or the parts of a
         generator expression its iteration runs (``_judged_at``) every binding the body around
-        holds from that statement on, since it runs where it is called; else ``scope``'s
-        (``module_names``)."""
-        statement, later = self._judged_at(node)
+        holds from that statement on, since it runs where it is called, and in a class body the
+        parts of a comprehension but its first iterable the bindings at the outermost ``class``
+        statement (``seeds``); else ``scope``'s (``module_names``)."""
+        statement, later, apart = self._judged_at(node)
         if statement is None:
             return self.module_names(scope)
         if later:
             return self._from(self.flows[id(statement)], statement)
+        if apart:
+            return self.seeds.get(id(statement), self.points[id(statement)])
         return self.points[id(statement)]
 
-    def _judged_at(self, node: ast.AST) -> tuple[ast.stmt | None, bool]:
+    def _judged_at(self, node: ast.AST) -> tuple[ast.stmt | None, bool, bool]:
         """The statement around ``node`` whose bindings (``points``) a use there is judged by,
-        and whether ``node`` runs only where a value made there is called or iterated
-        (``_runs_later``)."""
-        later = False
+        whether ``node`` runs only where a value made there is called or iterated
+        (``_runs_later``), and whether it runs in a scope of its own a comprehension makes there
+        (``_runs_apart``)."""
+        later = apart = False
         below: tuple[ast.AST, ...] = ()
         current: ast.AST | None = node
         while current is not None:
             if isinstance(current, ast.stmt) and id(current) in self.points:
-                return current, later
+                return current, later, apart
             later = later or _runs_later(current, below)
+            apart = apart or _runs_apart(current, below)
             below = (current, *below[:1])
             current = self.parents.get(id(current))
-        return None, later
+        return None, later, apart
 
     def _sees(self, node: ast.AST, scope: Scope) -> str:
         """The qualified name whose names bound to a read (``named``, ``aliases``) a use at
         ``node`` in ``scope`` sees: ``scope``'s own, a class body's included, but where it runs
-        later (``_judged_at``: a lambda's body), that of the function or the module's top
-        around a class (``_around``), since Python gives such code none of the class's names."""
-        return self._around(scope.qualname) if self._judged_at(node)[1] else scope.qualname
+        later or in a comprehension's own scope (``_judged_at``: a lambda's body, a
+        comprehension's element), that of the function or the module's top around a class
+        (``_around``), since Python gives such code none of the class's names."""
+        _, later, apart = self._judged_at(node)
+        return self._around(scope.qualname) if later or apart else scope.qualname
 
     def record(self, qualname: str, block: Sequence[ast.stmt], outer: Bindings | None) -> None:
         """Find the module bindings of ``block``, the body of the function ``qualname`` names
@@ -2048,6 +2085,11 @@ class _ReadScan:
             return False
         if isinstance(node, ast.Attribute):
             return self._raw_attribute(node, scope)
+        return self._named_read(node, scope)
+
+    def _named_read(self, node: ast.Name, scope: Scope) -> bool:
+        """Whether ``node`` is a name the code it stands in binds to a read held as a value
+        (``named``, as ``_sees`` gives it there), and no parameter there."""
         return node.id in self.named.get(self._sees(node, scope), frozenset()) and (
             node.id not in scope.parameters
         )
@@ -2588,6 +2630,16 @@ def _runs_later(node: ast.AST, below: tuple[ast.AST, ...]) -> bool:
     if isinstance(node, ast.Lambda):
         return bool(below) and below[0] is node.body
     if isinstance(node, ast.GeneratorExp):
+        first = node.generators[0]
+        return not (len(below) == 2 and below[0] is first and below[1] is first.iter)
+    return False
+
+
+def _runs_apart(node: ast.AST, below: tuple[ast.AST, ...]) -> bool:
+    """Whether the code under ``node`` that ``below`` leads to (as ``_runs_later`` reads it)
+    runs in a scope of its own that ``node`` makes where it stands: each part of a list, set or
+    dict comprehension but the iterable of its first loop, which runs in the scope around."""
+    if isinstance(node, ast.ListComp | ast.SetComp | ast.DictComp):
         first = node.generators[0]
         return not (len(below) == 2 and below[0] is first and below[1] is first.iter)
     return False

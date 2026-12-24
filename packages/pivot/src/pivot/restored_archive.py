@@ -14,12 +14,9 @@ if TYPE_CHECKING:
     from typing import Any, Protocol
 
     class Scope(Protocol):
-        """A parent's lookup on one thread (`archive_scope`): its own directory cache, and
-        whether program code runs inside it (a zipimport function or method the program
-        replaced)."""
+        """A parent's lookup on one thread (`archive_scope`): its own directory cache."""
 
         cache: dict[str, Any]
-        program_runs: bool
 
     # The bytes of a file by offset and size, fewer at its end, as its reads give them.
     type Read = Callable[[int, int], bytes]
@@ -130,8 +127,7 @@ _HOLDERS = {
     for owner, _, attribute in (name.rpartition("."),)
 }
 # Where zipimport holds each name of `_DATA_PATH` (`_HOLDERS`), read on every access to a table
-# in a child (`_Table.face`); a name zipimport does not define counts as replaced, as
-# `_holds_own` counts it
+# (`_Table.face`); a name zipimport does not define counts as replaced, as `_holds_own` counts it
 _DATA_PATH_HELD = tuple(_HOLDERS.get(name, (False, name, _REPLACED)) for name in _DATA_PATH)
 
 
@@ -293,8 +289,10 @@ def _reads_restored(archive: str, toc_entry: object) -> bool:
     if isinstance(toc_entry, _Entry):
         return True
     modeled = _modeled()
-    held: object = None if modeled is None else modeled.get(archive)
-    return isinstance(held, dict) and any(entry is toc_entry for entry in held.values())  # pyright: ignore[reportUnknownVariableType] - a table the program may have made
+    if modeled is None:
+        return False
+    held: dict[str, object] | None = modeled.get(archive)
+    return isinstance(held, dict) and any(entry is toc_entry for entry in held.values())
 
 
 def spec(
@@ -353,15 +351,16 @@ def spec_from_table(
     another path where program code rebinds the loader's archive, None for standalone bytes.
 
     While a parent's lookup runs on this thread (`archive_scope`), zipimport's code over the
-    loader reads the lookup's own directory cache (`_cache`), which holds the restored table for
-    `archive`: a copy of its own where program code runs inside the lookup, which may edit it
-    through the loader as the run's program edits the cache its zipimport reads, so that no edit
-    reaches another lookup."""
+    loader reads the lookup's own directory cache (`_cache`), which holds a copy of the restored
+    table of `archive` made for this lookup: program code inside the lookup, whatever name of
+    the import system reaches it, may edit that table through the loader as the run's program
+    edits the cache its zipimport reads, and no edit reaches the loader's own table or another
+    lookup."""
     loader = _loader(read, size, members, archive, inside, restored=restored)
     scope = _view()
-    if scope is not None and archive not in scope.cache:
+    if scope is not None:
         made = loader._made_table()  # pyright: ignore[reportPrivateUsage] - the loader's own table
-        scope.cache[archive] = made.copied() if scope.program_runs else made
+        scope.cache[archive] = made.copied()
     return loader.find_spec(name)
 
 
@@ -401,7 +400,7 @@ def loader_from_table(
     lists an archive's modules from that cache."""
     loader = _loader(read, size, members, archive, inside, restored=restored)
     if _modeled() is not None:
-        loader._get_files()  # pyright: ignore[reportPrivateUsage] - the table zipimport's finder reads
+        loader._get_files()  # pyright: ignore[reportPrivateUsage] - the finder's own table
     return loader
 
 
@@ -485,10 +484,6 @@ class _Table(dict[str, "tuple[object, ...]"]):
             held.archive = archive
             held.member = name
             self._restored[name] = held
-
-    def restored(self) -> "dict[str, tuple[object, ...]]":
-        """The restored entries."""
-        return self._restored
 
     def disk(self, *, raising: bool = False) -> "dict[str, tuple[object, ...]]":
         """The disk's directory of the archive's path, read by zipimport's own reader when first
@@ -658,13 +653,13 @@ class Loader(_ZIPIMPORTER):
             self._through("invalidate_caches")
 
     def _get_files(self) -> "dict[str, tuple[object, ...]]":
-        """zipimport's file table of the archive `archive` names (`zipimporter._get_files`). A
-        program's replacement runs as it is. Where the model gives zipimport's cache (`_modeled`),
-        zipimport's own reads it, so a program's edit of that cache is followed as the run's
-        zipimport follows it. In Pivot's own process outside a lookup, whose cache holds the
-        disk's directories, the loader reads a table of its own. Of a `_Table`, the entries a
-        reader reads now (`_Table.face`); no program code inside a parent lookup can replace
-        zipimport code on the data path, so there the restored ones."""
+        """zipimport's file table of the archive `archive` names (`zipimporter._get_files`), read
+        as the run's zipimport reads it: a program's replacement runs as it is, and zipimport's
+        own reads the cache the model gives (`_modeled`), so the program's edits of that cache
+        are followed. In Pivot's own process outside a lookup nothing of Pivot's stands in
+        zipimport's cache, so the loader reads restored bytes of its own. A table of restored
+        bytes gives the entries a reader reads at this call (`_Table.face`), so no reader is
+        handed the restored table while it reads the disk's bytes."""
         if not _holds_own("zipimporter._get_files"):
             return self._through("_get_files")
         if _modeled() is not None:
@@ -680,10 +675,7 @@ class Loader(_ZIPIMPORTER):
             files = _restored_directory(self.archive, found)
         else:
             files = self._made_table()
-        if not isinstance(files, _Table):
-            return files
-        scope = _view()
-        return files.restored() if scope is not None and not scope.program_runs else files.face()
+        return files.face() if isinstance(files, _Table) else files
 
     def _made_table(self) -> "_Table":
         """The table of the restored bytes of the archive this loader was made for."""

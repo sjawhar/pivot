@@ -4599,7 +4599,14 @@ def test_a_site_module_in_the_working_directory_replaces_no_startup_of_a_probe(
         {"site.py": "raise RuntimeError('replaced')\n", "colorsys.py": ""},
     )
     monkeypatch.setenv("PYTHON_FROZEN_MODULES", "off")
-    assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN, None) is None
+    try:
+        checked: object = admission.refuse_hidden_dependencies(
+            root, (), executor_core.POOL_CHILDREN, None
+        )
+    except Exception as error:  # noqa: BLE001 - a probe that failed is the outcome asserted
+        checked = error
+
+    assert checked is None
 
 
 @pytest.mark.parametrize(
