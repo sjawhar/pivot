@@ -10,7 +10,7 @@ if TYPE_CHECKING:
     import importlib.resources.abc
     import types
     import zipfile
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import Callable, Iterator
     from typing import Any
 
     # The bytes of a file by offset and size, fewer at its end, as its reads give them.
@@ -25,7 +25,6 @@ if TYPE_CHECKING:
     type DirectoryRead = Callable[[str], dict[str, tuple[object, ...]]]
 
 _external = sys.modules["_frozen_importlib_external"]
-_bootstrap = sys.modules["_frozen_importlib"]
 # Python's path hooks install zipimport at interpreter start, before any child measures imports.
 _zipimport = sys.modules["zipimport"]
 _ZIPIMPORTER = _zipimport.zipimporter
@@ -126,42 +125,6 @@ _HOLDERS = {
 # Where zipimport holds each name of `_DATA_PATH` (`_HOLDERS`), read on every access to a table
 # (`_Table.face`); a name zipimport does not define counts as replaced, as `_holds_own` counts it
 _DATA_PATH_HELD = tuple(_HOLDERS.get(name, (False, name, _REPLACED)) for name in _DATA_PATH)
-# The namespaces of zipimport and of the import system's bootstrap, whose functions are Python's
-_PYTHONS = (vars(_zipimport), vars(_bootstrap), vars(_external))
-# The classes of zipimport's finder, its own and the one it inherits from
-_FINDER_CLASSES: "tuple[type, ...]" = _ZIPIMPORTER.__mro__[:-1]
-
-
-def _as_defined(value: object) -> object:
-    """`value`, unless it is a function whose globals are none of `_PYTHONS`: one the program
-    made and put in their place, `_REPLACED`."""
-    defined_in = getattr(value, "__globals__", None)
-    if isinstance(value, type(_own)) and not any(defined_in is held for held in _PYTHONS):
-        return _REPLACED
-    return value
-
-
-# The code a lookup through zipimport's own finder runs (`runs_own_code`), as Python defined it
-# when this module was imported: each function, class and module of `_PYTHONS`, and each
-# attribute of zipimport's finder classes, by the namespace holding it and its name
-_LOOKUP_CODE: "tuple[tuple[Mapping[str, Any], str, object], ...]" = (
-    *(
-        (space, name, _as_defined(value))
-        for space in _PYTHONS
-        for name, value in space.items()
-        if isinstance(value, (type(_own), type, type(sys)))
-    ),
-    *(
-        (vars(held), name, _as_defined(value))
-        for held in _FINDER_CLASSES
-        for name, value in vars(held).items()
-    ),
-)
-# The attribute names of zipimport's finder classes: one the program adds overrides an inherited
-# one, or the import system's `getattr` of a name the class held none of
-_FINDER_NAMES: "tuple[tuple[Mapping[str, Any], frozenset[str]], ...]" = tuple(
-    (vars(held), frozenset(vars(held))) for held in _FINDER_CLASSES
-)
 
 
 def _holds_own(name: str) -> bool:
@@ -449,26 +412,6 @@ def loader_from_table(
     if _modeled() is not None:
         loader._get_files()  # pyright: ignore[reportPrivateUsage] - the finder's own table
     return loader
-
-
-def runs_own_code() -> bool:
-    """Whether a lookup through zipimport's own finder runs only code Python defines, so that no
-    code of the program's runs inside it to edit zipimport's directory cache, or anything else
-    another lookup reads: zipimport's namespace and the import system's bootstrap modules hold
-    each function, class and module, and zipimport's finder classes each attribute, that they
-    held as this module was imported (`_LOOKUP_CODE`), none of them a function the program had
-    already put there, and the classes hold no attribute added since; zipimport's `_io` opens with
-    Python's `open_code`; and its directory cache is a plain dict. Code of the program's that runs
-    where a builtin it replaced is called, or where an import inside zipimport's code asks the
-    finders, is outside this check."""
-    if _IO.open_code is not _OPEN_CODE:
-        return False
-    for space, name, held in _LOOKUP_CODE:
-        if held is _REPLACED or space.get(name) is not held:
-            return False
-    if any(space.keys() ^ names for space, names in _FINDER_NAMES):
-        return False
-    return type(vars(_zipimport)["_zip_directory_cache"]) is dict
 
 
 def data_path_replaced() -> bool:

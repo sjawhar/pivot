@@ -518,8 +518,8 @@ another client opens, so its next request can ask again. Credentials already obt
 normal refresh behavior. A code that cannot be read, for example at the end of input with no
 terminal, makes the run-cache row read a miss: the stage runs, and its reason names the error.
 Other S3 requests in the process wait while the prompt reads the code. A run's run-cache row
-reads log no line of the AWS libraries on stderr, at any level and with `--verbose` too, as when
-the read ran in the stage's own process. A library warning a row read logs (WARNING or above)
+reads log no line of the AWS libraries on stderr, at any level and with `--verbose` too, as a
+stage's own process logs none there. A library warning a row read logs (WARNING or above)
 belongs to its stage, as one from the stage's own process does: `--show-output` streams it under
 the stage's name once the stage has started, the report shows it under a stage that ran, and no
 `--json` event carries it. A stage that never started shows none, and Pivot prints no miss line
@@ -532,26 +532,32 @@ prompt reads on a thread of its own, and prompts show one at a time. While one w
 that read no remote go on; a stage whose settle reads the remote, and every other S3 request of
 the process, waits until the code is entered or the prompt is ended. One Ctrl-C ends the prompt
 with terminal echo restored and stops the run: no other prompt of the run shows after it,
-however many stages were reading rows, and Pivot prints no warning or miss line for the stages
-the Ctrl-C cancels, on stderr or under the stage with `--show-output`. A `--watch`, `--serve` or
-`--tui` session reads no remote run cache, so it shows no such prompt. At a prompt in a command
-such as `pivot status` or `pivot repro --push`, or in a Python API call, the first Ctrl-C
-cancels the work while the prompt keeps reading, and the second ends the prompt with terminal
-echo restored. A stage that calls `read_by_hash` in its worker ends the prompt at the first
-Ctrl-C. A prompt that no Ctrl-C reaches, such as one on a thread a program started, ends when
-you press Enter; if the process ends while that prompt reads on a daemon thread, terminal echo
-stays off.
+however many stages were reading rows, and Pivot prints no miss line for the stages the Ctrl-C
+cancels, nor the warning of the credential refresh the Ctrl-C ended, on stderr or under the
+stage with `--show-output`; a stage that had started shows, with `--show-output`, the library
+warnings its row read logged before the stop. A `--watch`, `--serve` or `--tui` session reads no
+remote run cache, so it shows no such prompt. At a prompt in a command such as `pivot status` or
+`pivot repro --push`, or in a Python API call, the first Ctrl-C cancels the work while the
+prompt keeps reading, and the second ends the prompt with terminal echo restored. A stage that
+calls `read_by_hash` in its worker ends the prompt at the first Ctrl-C. A prompt that no Ctrl-C
+reaches, such as one on a thread a program started, ends when you press Enter. If the process
+ends while that prompt reads on a daemon thread, terminal echo stays off, and a prompt that
+reads stdin itself (below) also leaves the terminal non-canonical, so reads there no longer wait
+for a line until something resets it (`stty sane`).
 
 Where no `/dev/tty` opens and stdin is a terminal, every prompt reads the code as a `pivot repro`
 prompt does there, at the terminal opened by its name or at stdin itself: one in `pivot status`, a
 dry run or a Python API call too, where `getpass` would read stdin's own file description, so a
 code typed on a stdin another program left non-blocking is read and the same keys give each
 command the same answer. Where stdin's terminal does not open by its name, the prompt reads stdin
-itself and edits the line as Linux's terminal does: erase, kill, word erase, literal next, and
-Ctrl-D, which on an empty line ends the input. On macOS, `^T` and `^R` are typed as text there,
-and a hangup of that terminal is not seen, so the prompt waits for Ctrl-C (the SIGHUP the hangup
-sends normally ends the process first). Linux's rule that a NUL ends a line where `VEOL` is unset
-does not apply there.
+itself and edits the line as Linux's terminal does: erase, kill, word erase, literal next, the
+terminal's end-of-line characters, and Ctrl-D, which on an empty line ends the input. A literal
+next before Ctrl-C, Ctrl-\, Ctrl-Z, Ctrl-S or Ctrl-Q does not make that key text there: the
+terminal still acts on it. On macOS, `^T` and `^R` are typed as text there, and word erase takes a
+word as Linux does, not up to the last blank. A hangup of that terminal is not seen on macOS, nor
+on gVisor on any route, so the prompt waits for Ctrl-C or, in a `pivot repro`, for the run's stop;
+such a process mostly has no controlling terminal, so the hangup sends it no SIGHUP. Linux's rule
+that a NUL ends a line where `VEOL` is unset does not apply there.
 
 **GCS** uses Application Default Credentials:
 

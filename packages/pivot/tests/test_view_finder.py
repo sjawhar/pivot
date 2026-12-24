@@ -5,7 +5,6 @@ it starts with them (`overlay_child`), and its own lookups through a prediction'
 import contextlib
 import errno
 import importlib.machinery
-import io
 import os
 import pathlib
 import sys
@@ -29,12 +28,19 @@ from pivot import (
 )
 from pivot import types as pivot_types
 from pivot.storage import cache, lock, restore_record, workspace
+from tests import test_restored_archive_replacements as replacement_rows
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from _typeshed.importlib import PathEntryFinderProtocol
     from pytest_mock import MockerFixture
+
+    # A search path archive of the memory rows (`_ARCHIVES`) under a root, holding the members
+    # given: its path, the digest of its bytes and a prediction's view of the run's writes
+    type ArchiveOf = Callable[
+        [pathlib.Path, dict[str, bytes]], tuple[pathlib.Path, str, lock.ForeseenStores]
+    ]
 
 _EXTENSION = importlib.machinery.EXTENSION_SUFFIXES[0]
 _DATA = b"\x7fELF not a real extension, never loaded\n"
@@ -178,11 +184,7 @@ def _helper_restored_archive(
     """`<root>/lib.zip` as a stage's restore leaves it, holding `members`, checked out as a link
     to its object in the cache under `root`; that object's key; and a prediction's view of that
     restore. No archive stands at that path on the disk."""
-    held = io.BytesIO()
-    with zipfile.ZipFile(held, "w") as written:
-        for name, data in members.items():
-            written.writestr(name, data)
-    data = held.getvalue()
+    data = replacement_rows._helper_stored(members)
     key = xxhash.xxh64(data).hexdigest()
     target = cache.get_cache_path(root / "cache", key)
     target.parent.mkdir(parents=True)
@@ -193,15 +195,38 @@ def _helper_restored_archive(
     return archive, key, lock.ForeseenStores(cache.Published(root / "cache"), view)
 
 
+def _helper_untouched_archive(
+    root: pathlib.Path, members: dict[str, bytes]
+) -> tuple[pathlib.Path, str, lock.ForeseenStores]:
+    """`<root>/lib.zip` on the disk, holding `members`, which the run's writes leave as it
+    stands; the digest of its bytes; and a prediction's view of those writes."""
+    data = replacement_rows._helper_stored(members)
+    archive = root / "lib.zip"
+    archive.write_bytes(data)
+    stores = lock.ForeseenStores(cache.Published(root / "cache"), workspace.Foreseen.empty())
+    return archive, xxhash.xxh64(data).hexdigest(), stores
+
+
+# Each search path archive of the memory rows: one a restore leaves, and one the run's writes
+# leave as it stands
+_ARCHIVES = (
+    pytest.param(_helper_restored_archive, id="restored"),
+    pytest.param(_helper_untouched_archive, id="untouched"),
+)
+
+
+@pytest.mark.parametrize("archive_of", _ARCHIVES)
 def test_archive_byte_checks_reuse_a_digest_without_retaining_the_archive_bytes(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    archive_of: "ArchiveOf",
 ) -> None:
-    """A lookup through a prediction's view of a search path archive a restore leaves reads it
-    with Pivot's own loader. Its byte fact is checked across stage scopes through that view,
-    retaining a digest rather than the archive's bytes; a 16 MiB archive therefore occupies less
-    than 1 MiB once those reads return."""
+    """A lookup through a prediction's view of a search path archive, one a restore leaves or
+    one the run's writes leave as it stands, reads it with Pivot's own loader. Its byte fact is
+    checked across stage scopes through that view, retaining a digest rather than the archive's
+    bytes; a 16 MiB archive therefore occupies less than 1 MiB once those reads return."""
     root = tmp_path.resolve()
-    archive, key, stores = _helper_restored_archive(
+    archive, key, stores = archive_of(
         root, {"vr_za.py": b"A = 1\n", "vr_zb.py": b"B = 1\n", "large.bin": b"x" * 2**24}
     )
     monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
@@ -225,17 +250,18 @@ def test_archive_byte_checks_reuse_a_digest_without_retaining_the_archive_bytes(
     assert retained < 2**20, retained
 
 
+@pytest.mark.parametrize("archive_of", _ARCHIVES)
 def test_later_lookups_through_a_view_read_only_the_members_of_a_search_path_archive(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    archive_of: "ArchiveOf",
 ) -> None:
-    """The first lookup through a prediction's view of a search path archive a restore leaves
-    reads its directory; each later lookup through that view keeps that directory and reads,
-    with Pivot's own loader, only the members it selects: a 16 MiB archive peaks below 1 MiB in
-    each."""
+    """The first lookup through a prediction's view of a search path archive, one a restore
+    leaves or one the run's writes leave as it stands, reads its directory; each later lookup
+    through that view keeps that directory and reads, with Pivot's own loader over a table of
+    the lookup's own, only the members it selects: a 16 MiB archive peaks below 1 MiB in each."""
     root = tmp_path.resolve()
-    archive, _key, stores = _helper_restored_archive(
-        root, {"vr_za.py": b"A = 1\n", "large.bin": b"x" * 2**24}
-    )
+    archive, _key, stores = archive_of(root, {"vr_za.py": b"A = 1\n", "large.bin": b"x" * 2**24})
     monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
     sys.path_importer_cache.pop(str(archive), None)
     first = view_finder.find_spec("vr_za", [str(archive)], stores)
@@ -267,9 +293,8 @@ def test_a_held_zipimporters_lookup_keeps_no_directory_a_later_lookup_lacks(
     untouched, asks the zipimporter this process holds for it, which reads the archive's directory
     itself: the lookup records the digest of the archive's bytes and reads no directory through
     Pivot's table (`restored_archive.table`). A later lookup through that view, with no finder
-    held, reads that table once, to find the directory zipimport's cache holds (the held finder
-    cached it) as the archive stands, and so asks the finder zipimport's own path hook makes,
-    which takes that directory, and finds the module."""
+    held, reads the archive through the view with Pivot's own loader, as every lookup of the
+    parent through the path hooks does, reading that table once, and finds the module."""
     root = tmp_path.resolve()
     archive = root / "lib.zip"
     with zipfile.ZipFile(archive, "w") as written:
@@ -291,7 +316,7 @@ def test_a_held_zipimporters_lookup_keeps_no_directory_a_later_lookup_lacks(
     assert held is not None and isinstance(held.loader, _HeldArchiveFinder)
     assert facts[("bytes", str(archive))] == xxhash.xxh64(archive.read_bytes()).hexdigest()
     assert hooked is not None and hooked.origin == str(archive / "vr_zk.py")
-    assert type(hooked.loader) is zipimport.zipimporter
+    assert type(hooked.loader) is restored_archive.Loader
     assert (held_tables, tables.call_count) == (0, 1)
 
 

@@ -1,6 +1,6 @@
 """Shared fixtures for remote storage tests: S3 against moto, GCS against fake-gcs-server, and
-the process's terminal (`terminal`, `pseudo_terminal.Terminal`), the only `/dev/tty` a row can
-open (`_no_dev_tty`)."""
+the process's terminal (`terminal`, `pseudo_terminal.Terminal`), the only terminal a row reads
+besides one it makes itself (`_no_terminal`)."""
 
 from __future__ import annotations
 
@@ -22,12 +22,15 @@ terminal = pseudo_terminal.terminal
 
 
 @pytest.fixture(autouse=True)
-def _no_dev_tty(monkeypatch: pytest.MonkeyPatch) -> None:
-    """No row opens the `/dev/tty` of the process that runs the tests
-    (`pseudo_terminal.without_dev_tty`), so a prompt the row does not stand in for, such as
+def _no_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No row reads the terminal of the process that runs the tests: `/dev/tty` does not open
+    and stdin is at the end of its input (`pseudo_terminal.without_terminal`), under `pytest -s`
+    too, where stdin is that terminal. So a prompt the row does not stand in for, such as
     botocore's own `getpass` where Pivot's prompter is not the one asked, reads no developer's
-    terminal; the `terminal` fixture's pseudo-terminal is `/dev/tty` for a row that asks for it."""
-    pseudo_terminal.without_dev_tty(monkeypatch)
+    terminal, and one it stands in for asks the stand-in, not a reader of stdin's terminal
+    (`terminal.read_code_at_stdin`). A row's own terminal stands in for both: the `terminal`
+    fixture's pseudo-terminal is `/dev/tty`, and a row may put one on stdin."""
+    pseudo_terminal.without_terminal(monkeypatch)
 
 
 @pytest.fixture(autouse=True)

@@ -26,6 +26,7 @@ import os
 import resource
 import select
 import signal
+import stat
 import sys
 import termios
 import threading
@@ -34,7 +35,8 @@ from typing import TYPE_CHECKING, Any, override
 
 import pytest
 
-from pivot.remote import prompts
+from pivot import reads
+from pivot.remote import prompts, s3_loop, terminal
 from tests.remote import pseudo_terminal
 
 if TYPE_CHECKING:
@@ -711,17 +713,22 @@ _POLLS = [
 def terminal_on_stdin(monkeypatch: pytest.MonkeyPatch) -> Iterator[pseudo_terminal.Terminal]:
     """A pseudo-terminal that is stdin, a duplicate of its side's descriptor that shares that
     side's description, where no `/dev/tty` opens (`pseudo_terminal.without_terminal`), as under
-    `setsid`; each read still waiting there gets the end of input as the row ends
-    (`pseudo_terminal.Terminal.close`)."""
+    `setsid`, for one row (`pseudo_terminal.for_a_row`): a read still waiting there past
+    `pseudo_terminal.ROW_BOUND_S`, and each at the row's end, gets the end of input."""
     made = pseudo_terminal.Terminal()
     pseudo_terminal.without_terminal(monkeypatch)
-    stdin = open(os.dup(made.tty), encoding="utf-8")  # noqa: SIM115 - closed at the row's end
-    monkeypatch.setattr(sys, "stdin", stdin)
-    try:
+    with open(os.dup(made.tty), encoding="utf-8") as stdin, pseudo_terminal.for_a_row(made):
+        monkeypatch.setattr(sys, "stdin", stdin)
         yield made
-    finally:
-        stdin.close()
-        made.close()
+
+
+# How long a user waits after a prompt turned echo off before pressing keys: long enough that a
+# prompt that ended at once has turned echo back on
+_STILL_READING_S = 0.05
+
+# Longer than the reader's first wait (`terminal._READ_RETRY_MS`), so what happens after it finds
+# the reader past a wait that ended with nothing to read
+_PAST_A_WAIT_S = terminal._READ_RETRY_MS / 1000 + 0.05
 
 
 def _helper_once_it_reads(
@@ -766,8 +773,9 @@ def test_a_settle_prompt_at_a_terminal_on_stdin_alone_reads_as_getpass_and_a_sto
     is read on stdin's own descriptor, whether `poll` shows its input or cannot wait on it: a
     code typed at a settle's prompt there is its answer, with the prompt and its end of line on
     stderr, as `getpass` reads it at stdin; and where the request is given up while a second
-    prompt reads, as a stop of the run gives it up, that prompt's read ends within `_BOUND_S`,
-    the terminal echoing again and its reader's thread done, its answer failed as stopped.
+    prompt reads, past the reader's first wait (`_PAST_A_WAIT_S`), as a stop of the run gives it
+    up, that prompt's read ends within `_BOUND_S`, the terminal echoing again and its reader's
+    thread done, its answer failed as stopped.
     Stdin's description stays blocking while each prompt reads and after, and the terminal's
     attributes after are those before."""
     made = terminal_on_stdin
@@ -785,6 +793,7 @@ def test_a_settle_prompt_at_a_terminal_on_stdin_alone_reads_as_getpass_and_a_sto
             reading = time.monotonic() + _BOUND_S
             while made.echo() == "echo on" and time.monotonic() < reading:
                 await asyncio.sleep(0.01)
+            await asyncio.sleep(_PAST_A_WAIT_S)
             blocking.append(os.get_blocking(made.tty))
             asker.end()
             ended = time.monotonic()
@@ -906,70 +915,121 @@ def test_a_ctrl_c_at_a_settle_prompt_on_stdin_alone_restores_echo_and_stops_the_
     assert termios.tcgetattr(made.tty) == attributes, "the prompt left the terminal's mode changed"
 
 
+def _helper_as_found(_attributes: list[Any]) -> None:
+    """The terminal's attributes as `os.openpty` gives them: `IUTF8` off, `IEXTEN` on, `VEOL` and
+    `VEOL2` disabled."""
+
+
+def _helper_line_ended_by(index: int) -> Callable[[list[Any]], None]:
+    """The terminal's attributes with the special character `index` (`VEOL`, `VEOL2`) set to
+    ^X."""
+
+    def set_end(attributes: list[Any]) -> None:
+        attributes[6][index] = b"\x18"
+
+    return set_end
+
+
+def _helper_utf8(attributes: list[Any]) -> None:
+    """The terminal's attributes with `IUTF8` on, as a terminal whose user types UTF-8 has
+    them."""
+    attributes[0] |= termios.IUTF8
+
+
+def _helper_no_extensions(attributes: list[Any]) -> None:
+    """The terminal's attributes with `IEXTEN` off."""
+    attributes[3] &= ~termios.IEXTEN
+
+
 @pytest.mark.parametrize(
-    ("typed", "code"),
+    ("attributes", "typed", "code"),
     [
-        pytest.param(b"12\x7f3456\n", "13456", id="erase"),
-        pytest.param(b"99\x15123456\n", "123456", id="kill"),
-        pytest.param(b"123 999\x17456\n", "123 456", id="word-erase"),
-        pytest.param(b"123\x16\x7f\n", "123\x7f", id="literal-next"),
-        pytest.param(b"123\x04456\n", "123456", id="end-of-input-on-text"),
-        pytest.param(b"123\x04\x04", "123", id="end-of-input-after-text"),
-        pytest.param(b"123\x04\x7f456\n", "123456", id="erase-after-text-handed-on"),
-        pytest.param(b"123456\r", "123456", id="carriage-return"),
+        pytest.param(_helper_as_found, b"12\x7f3456\n", "13456", id="erase"),
+        pytest.param(_helper_as_found, b"99\x15123456\n", "123456", id="kill"),
+        pytest.param(_helper_as_found, b"123 999\x17456\n", "123 456", id="word-erase"),
+        pytest.param(_helper_as_found, b"12 \xb2\x173\n", "3", id="word-erase-past-ascii"),
+        pytest.param(_helper_as_found, b"123\x16\x7f\n", "123\x7f", id="literal-next"),
+        pytest.param(_helper_as_found, b"123\x04456\n", "123456", id="end-of-input-on-text"),
+        pytest.param(_helper_as_found, b"123\x04\x04", "123", id="end-of-input-after-text"),
+        pytest.param(
+            _helper_as_found, b"123\x04\x7f456\n", "123456", id="erase-after-text-handed-on"
+        ),
+        pytest.param(_helper_as_found, b"123456\r", "123456", id="carriage-return"),
+        pytest.param(
+            _helper_line_ended_by(termios.VEOL), b"12\x18\x7f3\n", "12\x183", id="end-of-line"
+        ),
+        pytest.param(
+            _helper_line_ended_by(termios.VEOL2),
+            b"12\x18\x7f3\n",
+            "12\x183",
+            id="second-end-of-line",
+        ),
+        pytest.param(_helper_utf8, b"12\xc3\xa9\x7f3\n", "123", id="erase-utf8"),
+        pytest.param(_helper_no_extensions, b"12\x17\x163\n", "12\x17\x163", id="no-extensions"),
     ],
 )
 def test_a_line_edited_at_a_settle_prompt_on_stdin_alone_is_the_line_a_canonical_read_gives(
     monkeypatch: pytest.MonkeyPatch,
     terminal_on_stdin: pseudo_terminal.Terminal,
+    attributes: Callable[[list[Any]], None],
     typed: bytes,
     code: str,
 ) -> None:
     """No `/dev/tty` opens and no name is found for stdin's terminal, so a settle's prompt reads
     stdin's own descriptor, whose line its reader edits: the code is the line `getpass` gets
-    from Linux's line discipline for the same keys, with the terminal's own special characters
-    (erase, kill, word erase, literal next, the end of input on text, which hands it on, and on
-    an empty line, Enter as the end of line), and no edit reaches into text handed on."""
+    from Linux's line discipline for the same keys and the terminal's attributes set before the
+    prompt (`attributes`). Erase takes a byte, and with `IUTF8` a whole UTF-8 character; kill
+    takes the line; word erase takes a word, whose letters past ASCII are Latin-1's from 0xC0
+    only; the key after a literal next is text; the end of input hands text on, and ends the
+    input on an empty line; Enter, `VEOL` and `VEOL2` end a line; with `IEXTEN` off, word erase
+    and literal next are text; and no edit reaches into text handed on. An error that ended the
+    read is the answer compared."""
     made = terminal_on_stdin
     _helper_has_no_name(monkeypatch, os.ttyname(made.tty))
+    changed = termios.tcgetattr(made.tty)
+    attributes(changed)
+    termios.tcsetattr(made.tty, termios.TCSANOW, changed)
     user = _helper_once_it_reads(made, lambda: made.type(typed), list[bool]())
-    answer = asyncio.run(_helper_ask(threading.Event(), _PROMPT))
+    try:
+        answer: object = asyncio.run(_helper_ask(threading.Event(), _PROMPT))
+    except Exception as error:  # noqa: BLE001 - the error is the answer compared
+        answer = type(error).__name__
     user.join(_BOUND_S)
 
     assert (answer, made.echo()) == (code, "echo on")
 
 
-# How long a user waits after a prompt turned echo off before pressing keys, longer than a wait
-# of the reader (`terminal._READ_RETRY_MS`)
-_STILL_READING_S = 0.3
+def _helper_predicted(prompt: str) -> str | EOFError | TimeoutError:
+    """What a prediction's request gets for `prompt`, read with `reads.run_async` on this thread,
+    where no loop runs, as `pivot status` and the dry run read a remote's row: its code asked on
+    the loop of S3 requests as botocore asks it there (`s3_loop._prompted`), the prompt shown on
+    this thread. The code typed, the `EOFError` that ended the prompt, or `TimeoutError` where no
+    answer came within `pseudo_terminal.ANSWER_BOUND_S`: a SIGALRM then ends this thread's wait,
+    which nothing else wakes, so a prompt that reads on fails the row rather than hanging it."""
 
+    async def asks() -> str:
+        return s3_loop._prompted(prompt)
 
-def _helper_predicted(prompt: str) -> str | EOFError:
-    """What a prediction's request gets for `prompt`, asked by work the waiting thread handed to
-    a thread of its own (`prompts.run_while_waiting`), as `pivot status`, the dry run and
-    `stage_decisions` ask it: the code typed, or the error that ended the prompt."""
-
-    def work() -> str | EOFError:
-        show = prompts.where_shown()
-        assert show is not None, "work a waiting thread handed on has no prompt route"
-        asker = prompts.Asker(show)
-        try:
-            return asker.ask(prompt)
-        except EOFError as error:
-            return error
-        finally:
-            asker.end()
-
-    return prompts.run_while_waiting(work)
+    alarm = signal.signal(signal.SIGALRM, _helper_deadlocked)
+    signal.setitimer(signal.ITIMER_REAL, pseudo_terminal.ANSWER_BOUND_S)
+    try:
+        return reads.run_async(lambda: s3_loop.run_on_s3_loop(asks))
+    except (EOFError, TimeoutError) as error:
+        return error
+    except _DeadlockedError:
+        return TimeoutError()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, alarm)
 
 
 @pytest.mark.parametrize("poll", _POLLS)
 @pytest.mark.parametrize("named", _NAMED)
 @pytest.mark.parametrize(
-    ("typed", "outcome"),
+    ("typed", "outcome", "shown"),
     [
-        pytest.param(b"123456\n", "123456", id="code"),
-        pytest.param(b"\x04", EOFError, id="end-of-input"),
+        pytest.param(b"123456\n", "123456", f"{_PROMPT}\n", id="code"),
+        pytest.param(b"\x04", EOFError, _PROMPT, id="end-of-input"),
     ],
 )
 def test_a_predictions_prompt_on_a_non_blocking_stdin_alone_gives_the_runs_answer(
@@ -980,23 +1040,24 @@ def test_a_predictions_prompt_on_a_non_blocking_stdin_alone_gives_the_runs_answe
     poll: Callable[[], object],
     typed: bytes,
     outcome: str | type[EOFError],
+    shown: str,
 ) -> None:
     """No `/dev/tty` opens, but stdin is a terminal, which opens by its name or does not, and
     another program left stdin's description non-blocking, where `getpass` reading stdin ends with
     `EOFError` before any key: a prediction's prompt (`_helper_predicted`) and a run's settle prompt
     get the same answer for the same keys, a code typed or a lone Ctrl-D, each still reading, with
-    echo off, when the user pressed them, with the prompt and its end of line on stderr for a code,
-    and the terminal echoing again after each. Stdin's description stays non-blocking while each
-    prompt reads and after, and the terminal's attributes after are those before."""
+    echo off, when the user pressed them, each showing the same on stderr (the prompt, and its end
+    of line once a code was read), and the terminal echoing again after each. Stdin's description
+    stays non-blocking while each prompt reads and after, and the terminal's attributes after are
+    those before."""
     made = terminal_on_stdin
     named(monkeypatch, os.ttyname(made.tty))
     monkeypatch.setattr(select, "poll", poll)
     os.set_blocking(made.tty, False)
     attributes = termios.tcgetattr(made.tty)
-    blocking, reading, shown = list[bool](), list[bool](), list[str]()
+    blocking, reading, on_stderr = list[bool](), list[bool](), list[str]()
 
     def presses() -> None:
-        # Past a wait of the reader, so a prompt that ended at once has turned echo back on
         time.sleep(_STILL_READING_S)
         reading.append(made.echo() == "echo off")
         made.type(typed)
@@ -1013,15 +1074,171 @@ def test_a_predictions_prompt_on_a_non_blocking_stdin_alone_gives_the_runs_answe
         user.join(2 * _BOUND_S)
         termios.tcflush(made.tty, termios.TCIFLUSH)
         answers.append(answer if isinstance(answer, str) else type(answer))
-        shown.append(capsys.readouterr().err)
+        on_stderr.append(capsys.readouterr().err)
 
     assert (answers, reading) == ([outcome, outcome], [True, True]), (
         "a prompt ended before the user's keys, or the two prompts answered apart"
     )
-    if outcome == "123456":
-        assert shown == [f"{_PROMPT}\n", f"{_PROMPT}\n"]
+    assert on_stderr == [shown, shown]
     assert (made.echo(), blocking, os.get_blocking(made.tty)) == ("echo on", [False, False], False)
     assert termios.tcgetattr(made.tty) == attributes, "a prompt left the terminal's mode changed"
+
+
+def _helper_descriptors_on(terminal: pseudo_terminal.Terminal) -> set[int]:
+    """The descriptors this process holds open on `terminal`'s side the program reads."""
+    side = os.fstat(terminal.tty).st_rdev
+    held = set[int]()
+    for name in os.listdir("/dev/fd"):
+        try:
+            found = os.fstat(int(name))
+        except OSError:
+            continue
+        if stat.S_ISCHR(found.st_mode) and found.st_rdev == side:
+            held.add(int(name))
+    return held
+
+
+@pytest.mark.parametrize("named", _NAMED)
+def test_a_predictions_prompt_that_cannot_make_its_wake_fails_and_leaves_no_descriptor_open(
+    monkeypatch: pytest.MonkeyPatch,
+    terminal_on_stdin: pseudo_terminal.Terminal,
+    named: Callable[[pytest.MonkeyPatch, str], None],
+) -> None:
+    """No `/dev/tty` opens, but stdin is a terminal, which opens by its name or does not: where
+    the pipe a prediction's prompt reads with cannot be made, as at the process's limit (EMFILE
+    from `os.pipe`), the prediction's request fails with that error, and no descriptor on the
+    terminal is left open."""
+    made = terminal_on_stdin
+    named(monkeypatch, os.ttyname(made.tty))
+    before = _helper_descriptors_on(made)
+
+    def at_the_limit() -> tuple[int, int]:
+        raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+
+    monkeypatch.setattr(os, "pipe", at_the_limit)
+    try:
+        outcome: object = _helper_predicted(_PROMPT)
+    except OSError as error:
+        outcome = error
+    left = _helper_descriptors_on(made) - before
+
+    assert ((type(outcome), getattr(outcome, "errno", None)), left) == (
+        (OSError, errno.EMFILE),
+        set(),
+    ), "a prediction's prompt left a descriptor on the terminal open"
+
+
+@pytest.mark.parametrize("named", _NAMED)
+def test_an_interrupt_as_a_prompt_sets_its_attributes_leaves_the_terminal_as_it_was(
+    monkeypatch: pytest.MonkeyPatch,
+    terminal_on_stdin: pseudo_terminal.Terminal,
+    named: Callable[[pytest.MonkeyPatch, str], None],
+) -> None:
+    """No `/dev/tty` opens, but stdin is a terminal, which opens by its name or does not: an
+    interrupt that lands as the reader of a prompt there has set the terminal's attributes, echo
+    off, before it reads (`terminal.read_code_at_stdin`), raises out of the read with the
+    terminal's attributes as they were, echo on, as `getpass` leaves them."""
+    made = terminal_on_stdin
+    named(monkeypatch, os.ttyname(made.tty))
+    attributes = termios.tcgetattr(made.tty)
+    tcsetattr = termios.tcsetattr
+
+    def interrupted_as_set(fd: int, when: int, changed: list[Any]) -> None:
+        tcsetattr(fd, when, changed)
+        if not changed[3] & termios.ECHO:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(termios, "tcsetattr", interrupted_as_set)
+    with pytest.raises(KeyboardInterrupt):
+        terminal.read_code_at_stdin(_PROMPT)
+
+    assert (made.echo(), termios.tcgetattr(made.tty)) == ("echo on", attributes), (
+        "the interrupt left the terminal in the reader's mode"
+    )
+
+
+def _helper_getpass_giving_a_code(asked: list[str]) -> Callable[[str], str]:
+    """A stand-in for `getpass.getpass` that notes each prompt it is asked in `asked` and gives the
+    code `123456`."""
+
+    def stand_in(prompt: str) -> str:
+        asked.append(prompt)
+        return "123456"
+
+    return stand_in
+
+
+@pytest.mark.parametrize("named", _NAMED)
+def test_a_prompt_whose_reader_cannot_set_stdins_terminal_falls_back_to_getpass_as_a_runs_does(
+    monkeypatch: pytest.MonkeyPatch,
+    terminal_on_stdin: pseudo_terminal.Terminal,
+    named: Callable[[pytest.MonkeyPatch, str], None],
+) -> None:
+    """No `/dev/tty` opens, but stdin is a terminal, which opens by its name or does not, whose
+    attributes the reader of a prompt cannot set (`termios.error` as it turns echo off): a
+    prediction's prompt (`_helper_predicted`) falls back to `getpass`, here a stand-in that gives
+    a code, as a run's settle prompt does, each answered with the stand-in's code, the terminal's
+    attributes as they were. An error that ended a prompt is the answer compared."""
+    made = terminal_on_stdin
+    named(monkeypatch, os.ttyname(made.tty))
+    attributes = termios.tcgetattr(made.tty)
+    tcsetattr = termios.tcsetattr
+    asked, answers = list[str](), list[object]()
+
+    def refused_echo_off(fd: int, when: int, changed: list[Any]) -> None:
+        if not changed[3] & termios.ECHO:
+            raise termios.error(errno.EIO, os.strerror(errno.EIO))
+        tcsetattr(fd, when, changed)
+
+    monkeypatch.setattr(termios, "tcsetattr", refused_echo_off)
+    monkeypatch.setattr(getpass, "getpass", _helper_getpass_giving_a_code(asked))
+    for ask in (
+        lambda: _helper_predicted(_PROMPT),
+        lambda: asyncio.run(_helper_ask(threading.Event(), _PROMPT)),
+    ):
+        try:
+            answers.append(ask())
+        except Exception as error:  # noqa: BLE001 - the error is the answer compared
+            answers.append(type(error).__name__)
+
+    assert (answers, asked) == (["123456", "123456"], [_PROMPT, _PROMPT]), (
+        "a prompt whose reader could not set the terminal did not fall back to getpass"
+    )
+    assert (made.echo(), termios.tcgetattr(made.tty)) == ("echo on", attributes)
+
+
+def _helper_waiting_input(terminal: pseudo_terminal.Terminal) -> bytes:
+    """The line typed at `terminal` that no read took, as it shows within a second."""
+    if not select.select([terminal.tty], [], [], 1)[0]:
+        return b""
+    return os.read(terminal.tty, 1024)
+
+
+def test_a_predictions_prompt_where_dev_tty_opens_leaves_the_read_to_getpass(
+    monkeypatch: pytest.MonkeyPatch, terminal: pseudo_terminal.Terminal
+) -> None:
+    """`/dev/tty` opens (fixture `terminal`), and stdin is a terminal of its own: a prediction's
+    prompt (`_helper_predicted`) leaves the read to `getpass`, which reads at `/dev/tty` there,
+    here a stand-in that gives a code: the stand-in is asked and its code is the answer, and
+    stdin's terminal is not read, a line typed there still waiting and its attributes as they
+    were."""
+    on_stdin, asked = pseudo_terminal.Terminal(), list[str]()
+    monkeypatch.setattr(getpass, "getpass", _helper_getpass_giving_a_code(asked))
+    with (
+        open(os.dup(on_stdin.tty), encoding="utf-8") as stdin,
+        pseudo_terminal.for_a_row(on_stdin),
+    ):
+        monkeypatch.setattr(sys, "stdin", stdin)
+        attributes = termios.tcgetattr(on_stdin.tty)
+        on_stdin.type(b"999999\n")
+        answer = _helper_predicted(_PROMPT)
+        waiting = _helper_waiting_input(on_stdin)
+        after = termios.tcgetattr(on_stdin.tty)
+
+    assert (answer, asked, waiting) == ("123456", [_PROMPT], b"999999\n"), (
+        "a prediction's prompt read stdin's terminal where /dev/tty opens"
+    )
+    assert after == attributes, "a prediction's prompt changed stdin's terminal"
 
 
 @pytest.mark.parametrize("named", _NAMED)

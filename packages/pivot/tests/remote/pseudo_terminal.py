@@ -1,11 +1,11 @@
 """The process's terminal in a test: a pseudo-terminal pair that each open of `/dev/tty` reaches
-(`Terminal`, fixture `terminal`), with a user at its other side, no `/dev/tty`
-(`without_dev_tty`), or no terminal at all (`without_terminal`), and a bound on each wait for a
-prompt's answer (`answers_bounded`). Echo is read from the terminal itself, never from the
-program that prompts.
+(`Terminal`, fixture `terminal`), with a user at its other side, held for one row
+(`for_a_row`), or no terminal at all (`without_terminal`), and a bound on each wait for a prompt's
+answer (`answers_bounded`). Echo is read from the terminal itself, never from the program that
+prompts.
 
 The tests in `tests/remote/` get the fixture from that directory's `conftest.py`, where every
-row has no `/dev/tty` but the fixture's; a module elsewhere names it at module level:
+row has no terminal but the one it makes; a module elsewhere names it at module level:
 `terminal = pseudo_terminal.terminal`.
 """
 
@@ -191,13 +191,11 @@ class Terminal:
         os.close(self.tty)
 
 
-@pytest.fixture
-def terminal(monkeypatch: pytest.MonkeyPatch) -> Iterator[Terminal]:
-    """A `Terminal` that is this process's `/dev/tty` for the test. A row still reading there
+@contextlib.contextmanager
+def for_a_row(made: Terminal) -> Iterator[Terminal]:
+    """`made` for one row, closed as the row ends (`Terminal.close`): a read still waiting there
     past `ROW_BOUND_S` gets the end of input (`Terminal.end_input`), so a prompt that nothing
     answers fails the row with that cause rather than hanging it."""
-    made = Terminal()
-    monkeypatch.setattr(os, "open", made.at_dev_tty(os.open))
     bound = threading.Timer(ROW_BOUND_S, made.end_input)
     bound.daemon = True
     bound.start()
@@ -209,8 +207,18 @@ def terminal(monkeypatch: pytest.MonkeyPatch) -> Iterator[Terminal]:
         made.close()
 
 
-def without_dev_tty(monkeypatch: pytest.MonkeyPatch) -> None:
-    """No controlling terminal: `/dev/tty` cannot be opened."""
+@pytest.fixture
+def terminal(monkeypatch: pytest.MonkeyPatch) -> Iterator[Terminal]:
+    """A `Terminal` that is this process's `/dev/tty` for the test (`for_a_row`)."""
+    made = Terminal()
+    monkeypatch.setattr(os, "open", made.at_dev_tty(os.open))
+    with for_a_row(made):
+        yield made
+
+
+def without_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No controlling terminal (`/dev/tty` cannot be opened) and stdin at the end of its input,
+    with no descriptor, so `getpass` falls back to stdin and reads no code."""
     opened = os.open
 
     def without_tty(
@@ -221,10 +229,4 @@ def without_dev_tty(monkeypatch: pytest.MonkeyPatch) -> None:
         return opened(path, flags, *args, **kwargs)
 
     monkeypatch.setattr(os, "open", without_tty)
-
-
-def without_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
-    """No controlling terminal (`without_dev_tty`) and stdin at the end of its input, so
-    `getpass` falls back to stdin and reads no code."""
-    without_dev_tty(monkeypatch)
     monkeypatch.setattr(sys, "stdin", io.StringIO(""))

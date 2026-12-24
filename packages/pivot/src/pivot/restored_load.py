@@ -1,8 +1,11 @@
 """Import lookup after the run's earlier writes, shared by the parent's prediction and children.
 
 `Overlay` reads a `Backend`: the parent's view (`view_finder.ViewBackend`) or the entries the
-run's writes leave (`restored_records.RecordsBackend`). Untouched archives keep zipimport's
-finder and loader. An archive the writes change loads from their bytes (`restored_archive`).
+run's writes leave (`restored_records.RecordsBackend`). In a child, an archive the writes leave
+untouched keeps zipimport's finder and loader; in the parent, every archive the path hooks take is
+read through the backend, while a zipimporter the parent holds and its hooks would not make is
+asked as it stands where the writes leave its archive untouched. An archive the writes change
+loads from their bytes (`restored_archive`).
 File loaders read changed paths through the backend. Loaders from a `FileFinder` table whose
 reads cannot be measured are noted (`Overlay.unmodelled`), at lookup or after a watched load.
 
@@ -10,9 +13,9 @@ The admission probe and worker-origin confirmation load this file before measuri
 It therefore imports only built-in `errno` and already-held `sys`; its realpath walk and archive
 reader are supplied separately. Keeping the lookup and its installed import hooks together
 avoids another bootstrap file and argv entry in `view_finder.overlay_child`. Each parent lookup
-through a finder Pivot makes of an archive runs in a scope of its own, which `archive_scope` sets
-on `restored_archive.LOOKUP`: the children never load that module, and an overlay takes it as its
-`lookups`."""
+through Pivot's own loader of an archive (`restored_archive.Loader`) runs in a scope of its own,
+which `archive_scope` sets on `restored_archive.LOOKUP`: the children never load that module, and
+an overlay takes it as its `lookups`."""
 
 import errno
 import sys
@@ -82,9 +85,8 @@ if TYPE_CHECKING:
     class Archives(Protocol):
         """zipimport's reads of an archive (`restored_archive`): its directory, a module's spec
         from it, each reading only what it needs, zipimport's member reader served from the
-        bytes of the archives the run's writes change, whether the program replaced zipimport
-        code on the data path, which then reads each archive as the disk stood before the run,
-        and whether a lookup through zipimport's own finder runs only Python's own code."""
+        bytes of the archives the run's writes change, and whether the program replaced zipimport
+        code on the data path, which then reads each archive as the disk stood before the run."""
 
         def table(self, read: Read, size: int) -> Members | None: ...
         def spec_from_table(
@@ -112,13 +114,11 @@ if TYPE_CHECKING:
             self, restored: Callable[[str], tuple[Read, int] | None]
         ) -> Callable[[], None] | None: ...
         def data_path_replaced(self) -> bool: ...
-        def runs_own_code(self) -> bool: ...
 
     class Lookups(Protocol):
-        """The parent's lookups of archives through a finder Pivot makes (`archive_scope`), each
+        """The parent's lookups of archives through Pivot's own loader (`archive_scope`), each
         with a directory cache of its own (`restored_archive.LOOKUP`): one started on this
-        thread, and this thread's ended. A lookup through zipimport's own finder gets none
-        (`Overlay._archive`)."""
+        thread, and this thread's ended."""
 
         def enter(self) -> None: ...
         def leave(self) -> None: ...
@@ -264,23 +264,6 @@ def _finder_key(entry: str) -> str | None:
         return None
 
 
-def _same_directory(cached: object, members: "Members") -> bool:
-    """Whether `cached`, the directory zipimport's cache holds for an archive, has the entries
-    `members` reads of its bytes, but for the path each entry starts with, which names the archive
-    as it was read."""
-    if type(cached) is not dict:
-        return False
-    # Unknown item types until the checks below; `typing.cast` would import a module.
-    held: dict[object, object] = cached  # pyright: ignore[reportUnknownVariableType]
-    if held.keys() != members.keys():
-        return False
-    for name, read in members.items():
-        entry = held[name]
-        if not isinstance(entry, tuple) or entry[1:] != read[1:]:
-            return False
-    return True
-
-
 def _with_suffix(path: str, suffix: str) -> str:
     """`pathlib.Path(path).with_suffix(suffix)`, as a string."""
     head, slash, name = path.rpartition("/")
@@ -347,7 +330,8 @@ class Overlay:
     `observe` receives lookup facts. `importer` gives each entry's held finder, defaulting to
     `PathFinder._path_importer_cache`. `asked` receives finders, hooks and loaders consulted as
     they stand, outside recorded facts. `lookups`, given in the parent alone, runs each lookup of
-    an archive the writes restore in a scope of its own (`archive_scope`). Once installed,
+    an archive through Pivot's own loader in a scope of its own (`archive_scope`); in the parent,
+    every archive the path hooks take is looked up so (`_archive`). Once installed,
     `unmodelled` holds notes about loaders from `FileFinder` tables: class-read notes at lookup,
     own-`get_code` notes after loads that read no bytes of the module's file through the patched
     `get_data` (a load `LazyLoader` defers, once `run_deferred` ran it), except a note startup's
@@ -819,20 +803,20 @@ class Overlay:
                 self._deferred.append((watched, read, module))
         return raised
 
-    def _archive(self, entry: str, name: str) -> "Route | None":
-        """How a lookup of `name` asks the finder zipimport's path hook makes for search path
-        entry `entry`, as the run's earlier writes leave it; None where the hook refuses the
-        entry. The hook takes the first path at or above `entry` that stands, where that is a file
-        whose directory zipimport reads. The lookup asks the finder zipimport's own hook makes
-        where the writes leave that file untouched, zipimport's cache in this process holds its
-        directory as the file stands or not at all (`_cached_as_it_stands`), so that finder reads
-        what a new worker's reads, and, in the parent, no code of the program's can run in the
-        lookup (`Archives.runs_own_code`), so nothing the program does through that finder, which
-        reads zipimport's process-wide cache, reaches another lookup: a child's lookups share that
-        cache as the run's imports do. Otherwise it reads the archive through the backend, in a
-        lookup of its own (`_archive_spec`): its reads, size and directory (`_archive_reads`), its
-        path as `entry` spells it (relative for a relative entry, as zipimport's `archive` names
-        it) and the path below it `entry` names."""
+    def _archive(self, entry: str) -> "Route | None":
+        """How a lookup asks the finder zipimport's path hook makes for search path entry
+        `entry`, as the run's earlier writes leave it; None where the hook refuses the entry. The
+        hook takes the first path at or above `entry` that stands, where that is a file whose
+        directory zipimport reads. A child's lookup asks the finder zipimport's own hook makes
+        where the writes leave that file untouched: the child is a new interpreter for each
+        check, so zipimport's cache in it holds what its own imports read of the disk as it
+        stands, and its lookups share that cache as the run's imports do. Otherwise, and in the
+        parent for every archive, the lookup reads the archive through the backend, with Pivot's
+        loader over a table of the lookup's own (`_archive_spec`), so nothing program code does
+        to zipimport's cache in this process, on another thread or in an earlier stage, reaches
+        it: its reads, size and directory (`_archive_reads`), its path as `entry` spells it
+        (relative for a relative entry, as zipimport's `archive` names it) and the path below it
+        `entry` names."""
         candidate = self._absolute(entry)
         spelled = entry
         inside: list[str] = []
@@ -849,14 +833,7 @@ class Overlay:
                 spelled = spelled.rpartition("/")[0]
         if mode & self._walk.S_IFMT != self._walk.S_IFREG:
             return None
-        own = self._archives.runs_own_code()
-        if (
-            self._untouched(found)
-            and (own or self._lookups is None)
-            and self._cached_as_it_stands(spelled, mode, found.path)
-        ):
-            if not own:
-                self._as_it_is("zipimporter", _zipimport.zipimporter, name)
+        if self._lookups is None and self._untouched(found):
             self._note_bytes(found.path)
             try:
                 made: Any = _zipimport.zipimporter(entry)
@@ -868,19 +845,6 @@ class Overlay:
             return None
         read, size, members = taken
         return ("archive", read, size, members, spelled, "/".join(reversed(inside)))
-
-    def _cached_as_it_stands(self, archive: str, mode: int, path: str) -> bool:
-        """Whether zipimport's directory cache in this process holds, under the archive path
-        `archive` its finder keys it by, no directory, or the directory the backend reads of the
-        archive at `path` (`_zip_table`). A directory the program's own imports cached before the
-        archive changed on disk, outside any run, holds entries of bytes the archive no longer
-        holds, which no new worker reads; the lookup then reads the archive through the
-        backend."""
-        cached = vars(_zipimport)["_zip_directory_cache"].get(archive)
-        if cached is None:
-            return True
-        taken = self._zip_table(mode, path)
-        return taken is not None and _same_directory(cached, taken[2])
 
     def _zip_table(self, mode: int, path: str) -> "tuple[Read, int, Members] | None":
         """The reads, the size and the directory of the archive at `path`, reached, whose mode is
@@ -979,12 +943,12 @@ class Overlay:
         through it reads:
 
         - zipimport's own finder and loader for an archive that stands and the writes leave
-          untouched, held, asked as it stands, or made by zipimport's own hook where that hook's
-          finder reads what a new worker's reads and the program's code cannot reach it
-          (`_archive`), which package readers identify by class, and for any archive where the
-          program replaced zipimport code on the data path (`Archives.data_path_replaced`), which
-          then reads the archive from the disk as it stood before the run (the accepted
-          file-read case);
+          untouched, held, asked as it stands (in the parent too, the accepted case of a finder
+          that reads zipimport's cache in Pivot's process as it stands), or, in a child, made by
+          zipimport's own hook (`_archive`), which package readers identify by class; and for any
+          archive where the program replaced zipimport code on the data path
+          (`Archives.data_path_replaced`), which then reads the archive from the disk as it stood
+          before the run (the accepted file-read case);
         - for an archive the writes change or one that no longer stands, a held zipimport finder
           no path hook makes for `entry` reads the archive that stands at its path once the run
           drops its directory (`importlib.invalidate_caches`), read through the backend, and
@@ -994,9 +958,10 @@ class Overlay:
           backend, and any other held finder is asked as it is;
         - otherwise, the finder a new worker's path hooks make: the first hook in
           `sys.path_hooks` that takes the entry, as the import system asks them: zipimport's
-          where a file stands at or above it (`_archive`), made by zipimport's own hook or read
-          through the backend; Python's filesystem hook's where it is a directory, read through
-          the backend; and any other asked as it is, zipimport's too where the program replaced
+          where a file stands at or above it (`_archive`), made by zipimport's own hook in a child
+          for an archive the writes leave untouched, else, and in the parent always, read through
+          the backend; Python's filesystem hook's where it is a directory, read through the
+          backend; and any other asked as it is, zipimport's too where the program replaced
           zipimport code on the data path."""
         if is_zipimporter(finder):
             archive = self._absolute(finder.archive)
@@ -1024,7 +989,7 @@ class Overlay:
         directory = self._absolute(entry)
         for hook in tuple(sys.path_hooks):
             if hook is _zipimport.zipimporter and not self._archives.data_path_replaced():
-                taken = self._archive(entry, name)
+                taken = self._archive(entry)
                 if taken is None:
                     continue
                 return taken

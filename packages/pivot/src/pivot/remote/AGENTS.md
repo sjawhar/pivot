@@ -70,17 +70,27 @@ Tests: `uv run pytest packages/pivot/tests/remote -n auto`.
 - An error names the action, the location and the fix (the variable to set or the command to
   run), as `github.py` and `gcs._AUTH_ERROR_MESSAGE` do.
 - A run's settle reads its rows in Pivot's own process inside `library_logs.kept_for_stage`. A
-  handler on the root logger (`library_logs._TAKEN`, added at each read's start and never removed)
-  takes each library record that reaches the root as a stage's worker's root handler did. A record
-  at WARNING or above becomes a line of the stage's output, in the form that worker gives a record
-  its code logs. The line goes on the settle's own list (`settle.settle_stage`'s `remote_logs`),
-  which the engine sends as `log_line` events once the stage has started. The CLI's stderr handler
-  filters with `library_logs.shown`, so no library record of the read reaches stderr, at any level
-  or verbosity. Where that handler is the only handler on a record's way to the root, it passes the
-  records `shown` keeps to `logging.lastResort`. A record a logger's filter drops, or one that does
-  not propagate, gives no line. A prompt an interrupt or a stop ended fails its request with no
-  failed refresh logged or shown under its stage (`prompts.StoppedError`, `s3_loop._kept`). Pivot's
-  own records still show, and other commands' reads keep their libraries' lines on stderr.
+  handler on the root logger (`library_logs._TAKEN`, which stands there only while a read is open:
+  each read's start adds it where the root lacks it, and the last open read's end takes it alone
+  off, each time as a new list of the root's handlers under logging's module lock) takes each
+  library record that reaches the root as a stage's worker's root handler takes a record its code
+  logs. A record at WARNING or above becomes a line of the stage's output, in the form that worker
+  gives a record its code logs. The line goes on the settle's own list (`settle.settle_stage`'s
+  `remote_logs`), which the engine sends as `log_line` events once the stage has started. The CLI's
+  stderr handler filters with `library_logs.shown`, so no library record of the read reaches stderr,
+  at any level or verbosity. Where `_TAKEN` is the only handler on a record's way to the root, it
+  passes the records `shown` keeps to `logging.lastResort`, as Python's `Logger.callHandlers` would.
+  `shown` decides in the context of the logging call, so a program that hands records to another
+  thread filters the handler that takes them on the logging call's thread
+  (`logging.handlers.QueueHandler`). A record a logger's filter drops, or one that does not
+  propagate, gives no line. A prompt an interrupt or a stop ended fails its request with no failed
+  refresh logged or shown under its stage (`prompts.StoppedError`, `s3_loop._kept`). Pivot's own
+  records still show, and other commands' reads keep their libraries' lines on stderr. While a read
+  is open, `logging.basicConfig` without `force` configures nothing and each logging call walks its
+  record's way to the root; root handlers a program puts in place without `_TAKEN` during a read
+  take that read's later library records, and the next read puts `_TAKEN` back. `_TAKEN`'s emit
+  takes no lock of logging's (`library_logs._alone`), since `logging.config.dictConfig` takes the
+  module lock before each handler's.
 
 ## Test fixtures
 

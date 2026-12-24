@@ -876,9 +876,9 @@ def test_a_held_lookup_then_a_hooked_one_read_an_untouched_archive_once(
     """One lookup of a child asks zipimport's own finder held for `lib.zip`, which the run's
     writes leave untouched; a later one, with no finder held, asks the finder zipimport's own
     path hook makes, which takes the archive's directory from zipimport's cache, where the held
-    one put it. The archive is read once; the held lookup reads no directory through Pivot's
-    table and the later one reads it once, to find the cached directory as the archive stands,
-    and finds the module with zipimport's own loader."""
+    one put it, as the run's imports do. The archive is read once, neither lookup reads a
+    directory through Pivot's table, and the later one finds the module with zipimport's own
+    loader."""
     data = _helper_archive({"ra_twice.py": (b"VALUE = 1\n", zipfile.ZIP_STORED)})
     archive = tmp_path / "lib.zip"
     archive.write_bytes(data)
@@ -899,4 +899,41 @@ def test_a_held_lookup_then_a_hooked_one_read_an_untouched_archive_once(
     assert hooked.origin == str(archive / "ra_twice.py")
     assert type(hooked.loader) is zipimport.zipimporter
     assert [call.args[1] for call in reads.call_args_list] == [str(archive)]
-    assert (held_tables, tables.call_count) == (0, 1)
+    assert (held_tables, tables.call_count) == (0, 0)
+
+
+def _helper_found(found: "importlib.machinery.ModuleSpec | None") -> object:
+    """The origin and loader class of the spec `found`, or None where none was found."""
+    return None if found is None else (found.origin, type(found.loader))
+
+
+def test_a_childs_hooked_lookup_follows_the_programs_edit_of_zipimports_cache_as_the_run_does(
+    tmp_path: pathlib.Path,
+) -> None:
+    """In a child, the program's own code, outside any lookup, drops `ra_gone.py` from the
+    directory zipimport's cache holds for `lib.zip`, which the run's writes leave untouched. A
+    lookup through the search path entry of `lib.zip`, with no finder held, asks the finder
+    zipimport's own hook makes, which reads that cache, as the run's import does, which shares
+    it: neither finds `ra_gone`, and both find `ra_kept` with zipimport's own loader."""
+    archive = tmp_path / "lib.zip"
+    archive.write_bytes(
+        _helper_archive(
+            {
+                "ra_gone.py": (b"VALUE = 'gone'\n", zipfile.ZIP_STORED),
+                "ra_kept.py": (b"VALUE = 'kept'\n", zipfile.ZIP_STORED),
+            }
+        )
+    )
+    zipimport.zipimporter(str(archive))
+    cache = cast("dict[str, dict[str, object]]", vars(zipimport)["_zip_directory_cache"])
+    cache[str(archive)].pop("ra_gone.py")
+    overlay = restored_load.Overlay(
+        restored_records.RecordsBackend({}, path_walk), path_walk, restored_archive
+    )
+
+    names = ("ra_gone", "ra_kept")
+    child = [_helper_found(overlay.entry_spec(str(archive), name, None)) for name in names]
+    ran = [_helper_found(zipimport.zipimporter(str(archive)).find_spec(name)) for name in names]
+
+    kept = (str(archive / "ra_kept.py"), zipimport.zipimporter)
+    assert (child, ran) == ([None, kept], [None, kept])

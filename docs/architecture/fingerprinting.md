@@ -1012,68 +1012,65 @@ refuses the import as it would without the row.
 Every workspace read a stage's fingerprint makes goes through the view of its stage scope
 (`fingerprint.stage_fingerprint_scope`): one `storage.lock.ForeseenStores` holds a prediction's
 view of earlier writes and its model of downloaded cache objects; None means the run's disk.
-That covers resolving a function's file
-(`_portable_path`), locating a module by name, for a body import and for a worker
-(`view_finder.path_spec`, through `import_origin.find_spec`), whether a file stands at a code
-object's file name, which decides whether its code is user code or a library's
-(`_is_user_source_file`, `_sourceless_function_form`) and whether code no record holds has no
-source file or a source Pivot cannot read (`loaded_source._no_source_file`, which decides the
-`unreadable-source:` mark), the manifest cache's re-checks
-of source digests and of where each by-name module resolves, and the bytes of a source file the
-process did not load (`_source_digest`). Through a prediction's view, a module file or package a
-restore of the run leaves, or a link the restore makes whole, is found, and one a removal deletes
-is not, as the run finds them at the stage's turn, except in the two accepted cases of
-[the skip decision](../concepts/caching.md#the-skip-decision): a finder that looks a module up
-on the disk in code of its own is asked as the disk stands before the run, and a file that code
-a prediction's child interpreter runs reads itself, outside the import system, is read as the
-disk stands. Each such read is kept with its answer in the fingerprint's evidence
-(`SourceEvidence.located`). The registry's memo is reused only where each
-recorded read answers again on the disk (`SourceEvidence.reusable`), and one whose check took a
-worker-import confirmation only at the write generation it was computed at, so a session's run
-after its own writes does not take a fingerprint its prediction computed before them; a
-prediction takes the memo only where each read answers the same through its view, and computes
-the fingerprint through the view otherwise (`registry.fingerprint_through`). A value computed
-through a prediction's view never reaches the run or another stage's computation: such a stage
-scope has a pass memo of its own, the manifest cache queues no row from it, the function-hash
-cache neither
+That covers resolving a function's file (`_portable_path`), locating a module by name, for a
+body import and for a worker (`view_finder.path_spec`, through `import_origin.find_spec`),
+whether a file stands at a code object's file name, which decides whether its code is user code
+or a library's (`_is_user_source_file`, `_sourceless_function_form`) and whether code no record
+holds has no source file or a source Pivot cannot read (`loaded_source._no_source_file`, which
+decides the `unreadable-source:` mark), the manifest cache's re-checks of source digests and of
+where each by-name module resolves, and the bytes of a source file the process did not load
+(`_source_digest`). Through a prediction's view, a module file or package a restore of the run
+leaves, or a link the restore makes whole, is found, and one a removal deletes is not, as the
+run finds them at the stage's turn, except in the two accepted cases of [the skip
+decision](../concepts/caching.md#the-skip-decision): a finder that looks a module up on the disk
+in code of its own is asked as the disk stands before the run, and a file that code a
+prediction's child interpreter runs reads itself, outside the import system, is read as the disk
+stands. Each such read is kept with its answer in the fingerprint's evidence
+(`SourceEvidence.located`). The registry's memo is reused only where each recorded read answers
+again on the disk (`SourceEvidence.reusable`), and one whose check took a worker-import
+confirmation only at the write generation it was computed at, so a session's run after its own
+writes does not take a fingerprint its prediction computed before them; a prediction takes the
+memo only where each read answers the same through its view, and computes the fingerprint
+through the view otherwise (`registry.fingerprint_through`). A value computed through a
+prediction's view never reaches the run or another stage's computation: such a stage scope has a
+pass memo of its own, the manifest cache queues no row from it, the function-hash cache neither
 reads nor queues an AST-hash row, the memory caches of function hashes and of user-code verdicts
-(`_hash_function_ast_cache`, `_is_user_code_cache`) neither keep nor give a value there (on
-the disk each entry keeps the reads it rests on, which a hit asks as the attempt asks its own
-reads: once per fingerprint pass and again after a write of the run), and the registry keeps
-the disk's fingerprint. Only the answers of the workspace reads themselves outlive a stage
-scope: the view keeps each one (`workspace.Foreseen.answers`) for later reads through that same
-view, with the import facts its ask observed, while the view, the run's writes and the walk's
-model of the cache stay as they were, since an answer rests on nothing else. Every change of the
-view drops them, a trial's included, as a trial's writes are the view's own. The checks an
-attempt makes again of live code take the workspace answers the attempt got
-(`SourceEvidence.current`), so a fingerprint computed through a view
-is current outside the stage scope too. A fingerprint computed with no pass open is a pass of
-its own, which makes each read once, and once it ends each read is made again with no memo, so
-a write no run notes during it makes it compute again (`until_current`); inside an open pass
-it takes the pass's answers. Inside a pass, a re-check of a memo's reads through the stage
-scope's own view takes the pass's answers too (`SourceEvidence.holds_through`).
-`status.walk_plan` shares one pass across the stages of status, dry-run and explain walks.
-`api.stage_decisions` also decides every stage in one pass, its source check made after it on
-the disk itself. A prediction's module lookups leave the import system's caches as they found
-them, and call neither zipimport's path hook nor Python's filesystem finder's: a search path
-entry for which `sys.path_importer_cache` holds a finder no path hook would make for it (one
-that loads bytecode alone, a third-party finder) is read by that finder, Python's own
-filesystem finder listing it through the view; zipimport's own finder answers as it is for an
-archive that stands and that the run's writes leave alone; one they change, or one that no longer
-stands, is read through the view: as that
-finder reads it once the run drops its directory, where no path hook makes it for the entry
-(its own archive and prefix; nothing where no archive stands there), else as the finder a new
-worker's path hooks make;
-any other entry is read through the view alone, as the finder a new worker's path hooks make
-would read it (`view_finder._held_finder`, `restored_load.Overlay._route`; a third-party
-hook is asked as it is), whether or not this process holds that finder yet, or dropped it since
-(an import session's end drops the project's). The view keeps an archive's bytes for every
-lookup while it stands as it is, and no finder that met no directory is kept for a directory
-only the view holds.
-A namespace package the program loaded has, through the view, the portions the run computes
-again after its writes (`view_finder.held_origin`). If lookup finds a regular package instead,
-Python keeps the held namespace's stored portions; the prediction reads that stored list
-without iterating or recomputing the program's lazy namespace path.
+(`_hash_function_ast_cache`, `_is_user_code_cache`) neither keep nor give a value there (on the
+disk each entry keeps the reads it rests on, which a hit asks as the attempt asks its own reads:
+once per fingerprint pass and again after a write of the run), and the registry keeps the disk's
+fingerprint. Only the answers of the workspace reads themselves outlive a stage scope: the view
+keeps each one (`workspace.Foreseen.answers`) for later reads through that same view, with the
+import facts its ask observed, while the view, the run's writes and the walk's model of the
+cache stay as they were, since an answer rests on nothing else. Every change of the view drops
+them, a trial's included, as a trial's writes are the view's own. The checks an attempt makes
+again of live code take the workspace answers the attempt got (`SourceEvidence.current`), so a
+fingerprint computed through a view is current outside the stage scope too. A fingerprint
+computed with no pass open is a pass of its own, which makes each read once, and once it ends
+each read is made again with no memo, so a write no run notes during it makes it compute again
+(`until_current`); inside an open pass it takes the pass's answers. Inside a pass, a re-check of
+a memo's reads through the stage scope's own view takes the pass's answers too
+(`SourceEvidence.holds_through`). `status.walk_plan` shares one pass across the stages of
+status, dry-run and explain walks. `api.stage_decisions` also decides every stage in one pass,
+its source check made after it on the disk itself. A prediction's module lookups leave the
+import system's caches as they found them, and call neither zipimport's path hook nor Python's
+filesystem finder's: a search path entry for which `sys.path_importer_cache` holds a finder no
+path hook would make for it (one that loads bytecode alone, a third-party finder) is read by
+that finder, Python's own filesystem finder listing it through the view; zipimport's own finder
+answers as it is for an archive that stands and that the run's writes leave alone; one they
+change, or one that no longer stands, is read through the view: as that finder reads it once the
+run drops its directory, where no path hook makes it for the entry (its own archive and prefix;
+nothing where no archive stands there), else as the finder a new worker's path hooks make; any
+other entry, an archive the run's writes leave untouched included, is read through the view
+alone, an archive with Pivot's own loader over a table of the lookup's own, as the finder a new
+worker's path hooks make would read it (`view_finder._held_finder`,
+`restored_load.Overlay._route`; a third-party hook is asked as it is), whether or not this
+process holds that finder yet, or dropped it since (an import session's end drops the
+project's). The view keeps an archive's bytes for every lookup while it stands as it is, and no
+finder that met no directory is kept for a directory only the view holds. A namespace package
+the program loaded has, through the view, the portions the run computes again after its writes
+(`view_finder.held_origin`). If lookup finds a regular package instead, Python keeps the held
+namespace's stored portions; the prediction reads that stored list without iterating or
+recomputing the program's lazy namespace path.
 
 The run, in turn, reads what its own writes leave. After each restore and removal it makes (the
 start's restore of a tracked path, `executor.tracked_restore.restore_tracked`; a stage's restore
@@ -1336,20 +1333,23 @@ Limits of the comparison:
   before the run. A missing file meets its open's error; a same-archive disk pairing whose table
   lacks the member meets that table lookup's `KeyError`.
 
-  In Pivot's own process, a lookup of an archive the run's writes touch runs with a directory cache
-  of its own (`restored_archive.LOOKUP`, which `archive_scope` sets), which zipimport's code over
-  Pivot's namespaces reads, holding a copy of the archive's restored table made for that lookup; an
-  archive the writes leave untouched, held, is asked of that zipimporter as it stands, and one
-  reached through the path hooks is asked of the finder zipimport's own hook makes, with nothing
-  copied for it, only where zipimport's cache in Pivot's process holds its directory as the view
-  reads it, or none, and no code of the program's can run in the lookup
-  (`restored_archive.runs_own_code`: zipimport's functions and finder classes and the import
-  system's bootstrap functions, classes and modules are those Python defined, and zipimport's cache
-  is a plain dict); otherwise the lookup reads it through the view, as a touched one, in a cache of
-  its own. The finder handed to the program is a loader made for that lookup, so a rebinding of its
-  `archive` or `prefix` reaches no later lookup; it (`importer._get_files()`, `invalidate_caches()`)
-  reads and edits that copy, as the run's finder edits the cache its zipimport reads, whatever name
-  of the import system reaches the program's code. No edit reaches another lookup, another stage's
+  A child's lookup of an archive the run's writes leave untouched asks the finder zipimport's own
+  path hook makes, which reads zipimport's cache in the child as the run's imports do: each child is
+  a new interpreter, so that cache holds only what the child's own imports read of the disk, and a
+  program's edit of it is followed as the run follows it.
+
+  In Pivot's own process, every lookup of an archive through the path hooks, whether or not the
+  run's writes touch it, runs with a directory cache of its own (`restored_archive.LOOKUP`, which
+  `archive_scope` sets), which zipimport's code over Pivot's namespaces reads, holding a copy of the
+  archive's table, read through the view, made for that lookup (`restored_load.Overlay._archive`);
+  so does a lookup through a held zipimporter no path hook makes of an archive the writes change. A
+  zipimporter the process holds for an archive the writes leave untouched, where no path hook would
+  make it, is asked as it stands: it reads zipimport's cache in Pivot's process as the program left
+  it, an edit on another thread included (the case of a finder that is not Python's own). The finder
+  handed to the program is a loader made for the lookup, so a rebinding of its `archive` or `prefix`
+  reaches no later lookup; it (`importer._get_files()`, `invalidate_caches()`) reads and edits that
+  copy, as the run's finder edits the cache its zipimport reads, whatever name of the import system
+  reaches the program's code. No edit made through it reaches another lookup, another stage's
   prediction or another thread, and zipimport, its cache object and `pkgutil` keep their objects.
   Each read of a table of restored bytes, one zipimport's code reads again after
   `invalidate_caches()` or after the finder is rebound to another restored archive included, gives

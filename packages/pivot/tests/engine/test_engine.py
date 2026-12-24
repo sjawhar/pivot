@@ -3719,49 +3719,64 @@ async def test_one_ctrl_c_at_a_settles_mfa_prompt_ends_it_with_echo_restored_and
     }
 
 
+def _helper_pivots_filter(_monkeypatch: pytest.MonkeyPatch) -> None:
+    """aiobotocore's credentials logger as Pivot sets it up, with its filter (``s3_loop._kept``)."""
+
+
+def _helper_no_filter(monkeypatch: pytest.MonkeyPatch) -> None:
+    """aiobotocore's credentials logger without Pivot's filter, so its record of a refresh that a
+    prompt's Ctrl-C ended reaches the root logger."""
+    monkeypatch.setattr(logging.getLogger("aiobotocore.credentials"), "filters", [])
+
+
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("filtered", "shown"),
+    [
+        pytest.param(_helper_pivots_filter, [], id="pivots-filter"),
+        pytest.param(
+            _helper_no_filter,
+            ["WARNING: Refreshing temporary credentials failed during mandatory refresh period."],
+            id="filter-taken-out",
+        ),
+    ],
+)
 async def test_one_ctrl_c_at_a_settle_reads_mfa_prompt_gives_its_stage_no_line_of_the_refresh(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     moto_services: Mapping[str, str],
     terminal: pseudo_terminal.Terminal,
+    filtered: Callable[[pytest.MonkeyPatch], None],
+    shown: list[str],
 ) -> None:
     """first's settle reads its row on the run's S3 remote through a profile that assumes its
     role with an MFA code, so aiobotocore's refresh of its credentials asks the code at the
     run's prompt (``prompts.on_the_main_loop``), at a pseudo-terminal that stands for
     ``/dev/tty``; other's lock matches, so it reads no row. Its user presses Ctrl-C once, a
-    SIGINT to the main thread, while the prompt reads: the prompt ends and the run stops.
-    aiobotocore logs that the mandatory refresh failed, with the prompt's
-    ``prompts.StoppedError``, a record Pivot's filter on its logger drops (``s3_loop._kept``),
-    so first ends cancelled with no line in the run's ``log_line`` events, which
-    ``--show-output`` prints. No worker starts."""
+    SIGINT to the main thread, while the prompt reads: the prompt ends with echo back on and the
+    run stops, so first ends cancelled and no worker starts. aiobotocore logs that the mandatory
+    refresh failed, with the prompt's ``prompts.StoppedError``: Pivot's filter on its logger
+    drops that record (``s3_loop._kept``), so first shows no line in the run's ``log_line``
+    events, which ``--show-output`` prints; with the filter taken out, the record gives first
+    its line."""
     pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
     pseudo_terminal.answers_bounded(monkeypatch)
     _helper_current_lock(tmp_path, pipeline, _HELPER_OTHER)
     (tmp_path / "aws").mkdir()
     moto_remote.use_profile(tmp_path / "aws", monkeypatch, moto_remote.MFA_PROFILES, "pivot-mfa")
     remote = moto_remote.s3(moto_services, monkeypatch)
-    at_ctrl_c = list[str]()
+    filtered(monkeypatch)
+    pool = _HelperRunPool()
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
 
     def program(_signum: int, _frame: object) -> None:
         pass
 
-    main = threading.get_ident()
     before = signal.signal(signal.SIGINT, program)
     try:
         async with Engine(pipeline=pipeline) as engine:
             events = _HelperEvents(engine)
-
-            def presses_ctrl_c_while_the_prompt_reads() -> None:
-                terminal.until(moto_remote.MFA_PROMPT.encode())
-                waited = time.monotonic() + 5
-                while terminal.echo() == "echo on" and time.monotonic() < waited:
-                    time.sleep(0.01)
-                at_ctrl_c.append(terminal.echo())
-                signal.pthread_kill(main, signal.SIGINT)
-
-            user = threading.Thread(target=presses_ctrl_c_while_the_prompt_reads, daemon=True)
-            user.start()
+            terminal.user_at(moto_remote.MFA_PROMPT, 1)
             results = dict[str, executor_core.ExecutionSummary]()
             with anyio.fail_after(30):
                 async with anyio.create_task_group() as tg:
@@ -3773,20 +3788,23 @@ async def test_one_ctrl_c_at_a_settle_reads_mfa_prompt_gives_its_stage_no_line_o
                         remote=run_cache.RemoteRef("origin", remote.url),
                     )
                     await events.close()
-            user.join(10)
     finally:
         signal.signal(signal.SIGINT, before)
 
-    assert (at_ctrl_c, terminal.opened_on) == (["echo off"], ["pivot-credential-prompt"]), (
-        "the Ctrl-C did not land while the prompt read"
-    )
+    assert (terminal.at_ctrl_c(), terminal.opened_on) == (
+        ["echo off", "echo on"],
+        ["pivot-credential-prompt"],
+    ), "the Ctrl-C did not end the prompt while it read"
     assert _helper_statuses(results) == {
         _HELPER_FIRST: (StageStatus.CANCELLED, "cancelled"),
         _HELPER_OTHER: (StageStatus.CACHED, "unchanged"),
     }
-    assert [event for event in events.events if event["type"] == "log_line"] == [], (
-        "the failed refresh the Ctrl-C ended gave first a line"
-    )
+    assert (pool.starts, pool.submitted) == (0, []), "a worker started"
+    assert [
+        (event["stage"], event["line"].splitlines()[0])
+        for event in events.events
+        if event["type"] == "log_line"
+    ] == [(_HELPER_FIRST, line) for line in shown]
 
 
 @pytest.mark.anyio
@@ -7181,20 +7199,34 @@ class _HelperAheadSettles:
 
 @final
 class _HelperStatesAt(logging.Handler):
-    """A handler of the engine's logger that notes, as the engine logs ``line``, the state
-    ``stage_name`` is in then."""
+    """A handler of the engine's logger that notes, as the engine logs ``line``, the state the
+    engine last announced for ``stage_name`` (its ``stage_state_changed`` events), None for none.
+    The events are read as the engine emits them (``watching``), not as a reader of the output
+    stream takes them, which may come later."""
 
-    def __init__(self, engine: Engine, stage_name: str, line: str) -> None:
+    def __init__(self, stage_name: str, line: str) -> None:
         super().__init__()
-        self._engine = engine
         self._stage_name = stage_name
         self._line = line
-        self.states = list[StageExecutionState]()
+        self._announced: StageExecutionState | None = None
+        self.states = list[StageExecutionState | None]()
+
+    def watching(
+        self, emit: Callable[[OutputEvent], Awaitable[None]]
+    ) -> Callable[[OutputEvent], Awaitable[None]]:
+        """``emit``, the engine's ``Engine.emit``, noting each state it announces for the stage."""
+
+        async def _emit(event: OutputEvent) -> None:
+            if event["type"] == "stage_state_changed" and event["stage"] == self._stage_name:
+                self._announced = event["state"]
+            await emit(event)
+
+        return _emit
 
     @override
     def emit(self, record: logging.LogRecord) -> None:
         if record.getMessage() == self._line:
-            self.states.append(self._engine._get_stage_state(self._stage_name))
+            self.states.append(self._announced)
 
 
 @pytest.mark.anyio
@@ -7233,7 +7265,8 @@ async def test_a_stage_settles_ahead_while_every_worker_is_busy_and_starts_as_on
 
     async with Engine(pipeline=pipeline) as engine:
         events = _HelperEvents(engine)
-        missed = _HelperStatesAt(engine, _HELPER_LATE, _HELPER_ROW_MISS)
+        missed = _HelperStatesAt(_HELPER_LATE, _HELPER_ROW_MISS)
+        monkeypatch.setattr(engine, "emit", missed.watching(engine.emit))
         monkeypatch.setattr(logging.getLogger(engine_mod.__name__), "handlers", [missed])
 
         async def _step() -> None:
@@ -7394,7 +7427,8 @@ async def test_a_stage_settled_ahead_and_never_started_ends_as_one_never_settled
     async with Engine(pipeline=pipeline) as engine:
         engine._run_state = engine_mod._RunState.RUNNING
         events = _HelperEvents(engine)
-        missed = _HelperStatesAt(engine, _HELPER_LATE, _HELPER_ROW_MISS)
+        missed = _HelperStatesAt(_HELPER_LATE, _HELPER_ROW_MISS)
+        monkeypatch.setattr(engine, "emit", missed.watching(engine.emit))
         monkeypatch.setattr(logging.getLogger(engine_mod.__name__), "handlers", [missed])
         run = anyio.CancelScope()
 

@@ -215,13 +215,7 @@ def settle_stage(  # noqa: PLR0913 - the run's shared state each settle reads be
             tracked=explain.UNTRACKED,
             rows=None
             if remote is None or store.cache_dir is None
-            else _RemoteRows(
-                remote,
-                remote_unreachable,
-                store.cache_dir,
-                stop,
-                [] if remote_logs is None else remote_logs,
-            ),
+            else _RemoteRows(remote, remote_unreachable, store.cache_dir, stop, remote_logs),
         )
         try:
             return one.step.run(one.settle, one.failed)
@@ -745,7 +739,7 @@ class _RemoteRows(RowReads):
     """A settle's reads of its stage's rows on the run's remote (``run_cache.fetch_row``): none
     once a settle of the run found the remote unreachable, whose flag an unreachable finding sets
     at once. Each read adds to ``logged`` the lines of its libraries' records of WARNING or above
-    (``library_logs.kept_for_stage``), also where it raises."""
+    (``library_logs.kept_for_stage``), also where it raises; None keeps none."""
 
     def __init__(
         self,
@@ -753,12 +747,12 @@ class _RemoteRows(RowReads):
         unreachable: threading.Event,
         objects_root: pathlib.Path,
         stop: threading.Event | None,
-        logged: list[str],
+        logged: list[str] | None,
     ) -> None:
         super().__init__(remote, unreachable)
         self._objects_root: pathlib.Path = objects_root
         self._stop: threading.Event | None = stop
-        self._logged: list[str] = logged
+        self._logged: list[str] | None = logged
 
     @override
     def _fetch(
@@ -778,7 +772,8 @@ class _RemoteRows(RowReads):
                     )
                 )
             finally:
-                self._logged.extend(lines)
+                if self._logged is not None:
+                    self._logged.extend(lines)
         return found, fetched
 
     @override

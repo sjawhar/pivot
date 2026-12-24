@@ -3314,10 +3314,7 @@ def test_a_native_archive_finder_reads_the_view_instead_of_its_older_disk_archiv
 
 def _helper_hooked_archive(value: str) -> bytes:
     """An archive holding `vr_hooked.py`, which sets `VALUE` to `value`."""
-    held = io.BytesIO()
-    with zipfile.ZipFile(held, "w") as archive:
-        archive.writestr("vr_hooked.py", f"VALUE = {value!r}\n")
-    return held.getvalue()
+    return _helper_members_archive({"vr_hooked": f"VALUE = {value!r}\n"})
 
 
 def _helper_parent_archive_answer(
@@ -3353,25 +3350,29 @@ def _helper_parent_archive_answer(
     )
 
 
-def test_an_untouched_archive_the_path_hooks_take_is_asked_of_zipimports_finder_as_a_held_one(
+def test_an_untouched_archive_the_path_hooks_take_is_read_through_the_view_with_pivots_loader(
     tmp_path: pathlib.Path,
 ) -> None:
     """A parent's lookup of `vr_hooked` through the search path entry of `lib.zip`, which the
     run's writes leave untouched and for which no finder is held, so zipimport's path hook takes
-    it, asks the finder that hook makes as it asks a zipimporter held for the entry: zipimport's
-    own loader, not Pivot's, which reads the disk, gives what the held finder's lookup gives and
-    the lookup records what that one records: the module's origin and source, and the archive's
-    entry and bytes. No code of the program's can run in that lookup, so, unlike the held
-    finder's, it asks nothing as it is and holds as the facts it records say."""
+    it, reads the archive through the view with Pivot's own loader over a table of the lookup's
+    own, as every parent lookup through the path hooks does: it gives what a zipimporter held for
+    the entry gives, the module's origin and source, records what that lookup records, the
+    archive's entry and bytes, and asks nothing as it is, where the held finder is asked as it
+    stands."""
     archive = tmp_path / "lib.zip"
     archive.write_bytes(_helper_hooked_archive("disk"))
 
     hooked = _helper_parent_archive_answer(archive, {}, None)
     held = _helper_parent_archive_answer(archive, {}, zipimport.zipimporter(str(archive)))
 
-    assert hooked[:4] == held[:4]
-    assert hooked[:3] == (zipimport.zipimporter, str(archive / "vr_hooked.py"), "VALUE = 'disk'\n")
-    assert (hooked[4], held[4]) == ([], ["zipimporter"])
+    assert hooked[1:4] == held[1:4]
+    assert hooked[:3] == (
+        restored_archive.Loader,
+        str(archive / "vr_hooked.py"),
+        "VALUE = 'disk'\n",
+    )
+    assert (held[0], hooked[4], held[4]) == (zipimport.zipimporter, [], ["zipimporter"])
 
 
 def test_a_touched_archive_the_path_hooks_take_keeps_pivots_loader_of_the_restored_members(
@@ -3452,11 +3453,12 @@ def test_a_hooked_lookup_of_an_untouched_archive_reads_a_table_of_its_own_where_
 
 
 def _helper_members_archive(members: "Mapping[str, str]") -> bytes:
-    """An archive holding each module of `members`, by name, with its source."""
+    """An archive holding each module of `members`, by name, with its source, stored with one
+    fixed time, so the same members give the same bytes."""
     held = io.BytesIO()
     with zipfile.ZipFile(held, "w") as archive:
         for name, source in members.items():
-            archive.writestr(f"{name}.py", source)
+            archive.writestr(zipfile.ZipInfo(f"{name}.py", (2020, 1, 1, 0, 0, 0)), source)
     return held.getvalue()
 
 
@@ -3484,6 +3486,7 @@ def _helper_new_worker_answers(archive: pathlib.Path) -> dict[str, object]:
         check=True,
         capture_output=True,
         text=True,
+        timeout=60,
     )
     return json.loads(done.stdout)
 
@@ -3518,51 +3521,48 @@ def _helper_parent_answers(archive: pathlib.Path) -> tuple[dict[str, object], se
     return found, kinds
 
 
+# lib.zip as the program's own import in Pivot's process read it into zipimport's cache
+_CACHED_MEMBERS = {"vr_gone": "VALUE = 'gone'\n", "vr_kept": "VALUE = 'kept'\n"}
+
+
 @pytest.mark.parametrize(
-    ("changed", "kind"),
+    "after",
     [
-        pytest.param(True, restored_archive.Loader, id="changed"),
-        pytest.param(False, zipimport.zipimporter, id="unchanged"),
+        pytest.param(
+            {"vr_kept": "VALUE = 'kept, rewritten longer'\n", "vr_added": "VALUE = 'added'\n"},
+            id="changed",
+        ),
+        pytest.param(_CACHED_MEMBERS, id="unchanged"),
     ],
 )
 def test_an_untouched_archive_zipimport_cached_reads_as_a_new_worker_reads_it_now(
-    tmp_path: pathlib.Path, mocker: "MockerFixture", changed: bool, kind: type
+    tmp_path: pathlib.Path, after: "Mapping[str, str]"
 ) -> None:
     """The program's own import in Pivot's process cached `lib.zip`'s directory in zipimport's
     cache, outside any lookup, and the archive then changed on disk outside any run (a module
     removed, one rewritten longer, one added), or did not. A parent's lookup through its search
     path entry, which the run's writes leave untouched and for which no finder is held, gives
     for each module what a new worker's import system gives, which reads the archive as it
-    stands: the cached directory, read from bytes the archive no longer holds, is not read, and
-    the lookup reads the archive with Pivot's own loader; while that directory still matches the
-    archive, the lookup asks zipimport's finder, whose loader is zipimport's own."""
+    stands: it reads the archive through the view with Pivot's own loader, whether or not the
+    cached directory still matches the archive, so it never reads a directory of bytes the
+    archive no longer holds."""
     archive = tmp_path / "lib.zip"
-    before = {"vr_gone": "VALUE = 'gone'\n", "vr_kept": "VALUE = 'kept'\n"}
-    archive.write_bytes(_helper_members_archive(before))
-    cache = cast("dict[str, object]", vars(zipimport)["_zip_directory_cache"])
-    mocker.patch.dict(cache)
+    archive.write_bytes(_helper_members_archive(_CACHED_MEMBERS))
     zipimport.zipimporter(str(archive))
-    if changed:
-        archive.write_bytes(
-            _helper_members_archive(
-                {"vr_kept": "VALUE = 'kept, rewritten longer'\n", "vr_added": "VALUE = 'added'\n"}
-            )
-        )
+    archive.write_bytes(_helper_members_archive(after))
 
     predicted, kinds = _helper_parent_answers(archive)
 
     assert predicted == _helper_new_worker_answers(archive)
-    assert kinds == {kind}
+    assert kinds == {restored_archive.Loader}
 
 
 def _helper_held_module_archive(value: str) -> bytes:
     """An archive holding `vr_held.py`, which sets `VALUE` to `value`, and `sub/vr_held.py`,
     which sets it to `sub-<value>`."""
-    held = io.BytesIO()
-    with zipfile.ZipFile(held, "w") as archive:
-        archive.writestr("vr_held.py", f"VALUE = {value!r}\n")
-        archive.writestr("sub/vr_held.py", f"VALUE = 'sub-{value}'\n")
-    return held.getvalue()
+    return _helper_members_archive(
+        {"vr_held": f"VALUE = {value!r}\n", "sub/vr_held": f"VALUE = 'sub-{value}'\n"}
+    )
 
 
 def _helper_archive_writes(

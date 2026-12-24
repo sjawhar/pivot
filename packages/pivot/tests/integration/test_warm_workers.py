@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from multiprocessing.process import BaseProcess
 
     from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
+    from pytest_mock import MockerFixture
 
     from pivot.engine.types import InputEvent
     from pivot.registry import PipelineLike
@@ -414,22 +415,42 @@ def test_deleted_worker_module_restarts_instead_of_reusing_cached_code(
         sys.modules.pop(module_name, None)
 
 
-@pytest.mark.parametrize("edited", [True, False], ids=["edited", "unchanged"])
+def _helper_write_archive(archive: pathlib.Path, module_name: str, value: str) -> None:
+    """`archive`, a ZIP file holding module `module_name`, whose `value()` gives `value`, and the
+    module `<module_name>_helper` it imports."""
+    with zipfile.ZipFile(archive, "w") as written:
+        written.writestr(
+            f"{module_name}.py",
+            f"import {module_name}_helper\n\n\ndef value() -> str:\n"
+            + f"    return {module_name}_helper.VALUE\n",
+        )
+        written.writestr(f"{module_name}_helper.py", f"VALUE = {value!r}\n")
+
+
+@pytest.mark.parametrize(
+    ("edits", "replaced", "archive_reads"),
+    [
+        pytest.param(("bravo, written longer",), (True, "bravo, written longer"), 2, id="edited"),
+        pytest.param((), (False, "alpha"), 1, id="unchanged"),
+    ],
+)
 def test_an_edit_of_an_archive_a_worker_imported_from_replaces_it_before_the_next_run(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, edited: bool
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+    edits: tuple[str, ...],
+    replaced: tuple[bool, str],
+    archive_reads: int,
 ) -> None:
     """A worker runs a function of a module that zipimport loads from `lib.zip` on the search
-    path, which reports its file as `<archive>/<member>`, a path no stat reaches. An edit of the
-    archive replaces that worker before the next run, which then runs the module's new code;
-    with the archive unchanged, the next run reuses the worker."""
+    path, with a second module it imports from there, each reporting its file as
+    `<archive>/<member>`, a path no stat reaches. An edit of the archive replaces that worker
+    before the next run, which then runs the module's new code; with the archive unchanged, the
+    next run reuses the worker. The next run's start reads the archive once to tell whether it
+    changed, and once more to stamp it for fresh workers, however many modules came from it."""
     module_name = f"warm_archive_{uuid.uuid4().hex}"
     archive = tmp_path / "lib.zip"
-
-    def write_archive(value: str) -> None:
-        with zipfile.ZipFile(archive, "w") as written:
-            written.writestr(f"{module_name}.py", f"def value() -> str:\n    return {value!r}\n")
-
-    write_archive("alpha")
+    _helper_write_archive(archive, module_name, "alpha")
     monkeypatch.syspath_prepend(str(archive))
     module = importlib.import_module(module_name)
     executor_core.restart_workers(1, idle_timeout_s=None)
@@ -440,21 +461,23 @@ def test_an_edit_of_an_archive_a_worker_imported_from_replaces_it_before_the_nex
             _helper_call_user_function, module.value
         ).result(timeout=60)
         pool.record_user_code_files(files)
-        assert (first_value, str(archive / f"{module_name}.py") in files) == ("alpha", True)
+        members = {str(archive / f"{module_name}{end}.py") for end in ("", "_helper")}
+        assert (first_value, members <= set(files)) == ("alpha", True)
 
-        if edited:
-            write_archive("bravo, written longer")
+        for value in edits:
+            _helper_write_archive(archive, module_name, value)
         pool.end_run()
+        reads = mocker.spy(pathlib.Path, "read_bytes")
         _helper_start_run(pool, 1)
+        read = [call for call in reads.call_args_list if call.args[0] == archive]
         second_pid, second_value, _ = pool.submit(_helper_call_user_function, module.value).result(
             timeout=60
         )
-        assert (second_pid != first_pid, second_value) == (
-            (True, "bravo, written longer") if edited else (False, "alpha")
-        )
+        assert (second_pid != first_pid, second_value, len(read)) == (*replaced, archive_reads)
     finally:
         pool.shutdown()
         sys.modules.pop(module_name, None)
+        sys.modules.pop(f"{module_name}_helper", None)
 
 
 def test_edit_that_keeps_file_timestamps_restarts_before_next_run(

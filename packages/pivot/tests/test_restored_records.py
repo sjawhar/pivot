@@ -686,35 +686,23 @@ def test_an_own_ask_cut_off_is_named_on_one_line_whatever_the_error_that_cut_it_
     )
 
 
+@pytest.mark.parametrize(
+    "root_name",
+    [
+        pytest.param("decodable", id="decodable-path"),
+        pytest.param(os.fsdecode(b"undecodable-\xff"), id="undecodable-path"),
+    ],
+)
 def test_an_own_ask_cut_off_by_an_error_whose_message_holds_a_lone_surrogate_is_named(
-    tmp_path: pathlib.Path, capfd: pytest.CaptureFixture[str]
+    tmp_path: pathlib.Path, capfdbinary: pytest.CaptureFixture[bytes], root_name: str
 ) -> None:
     """A program's `SIGALRM` handler raises out of the child's own ask an exception whose message
     holds a lone surrogate, which UTF-8 cannot carry: the program gets its own exception, and
-    the child names the read, in its report as the message reads and on standard error with the
-    surrogate written as its escape. How the read and the naming each end is compared, so an
-    error the naming raises fails the assertion."""
-    with _helper_two_files(tmp_path) as two:
-        with _helper_alarm(0.2, _AlarmError("lone \ud800 surrogate")):
-            got = _helper_ended(lambda: two.backend.read_bytes(two.paths[0]))
-        named = _helper_ended(two.backend.failed_read)
-
-    expected = _helper_unanswered(two.paths[0], "_AlarmError: lone \ud800 surrogate")
-    escaped = expected.replace("\ud800", "\\ud800")
-    assert (got, named, capfd.readouterr().err) == (
-        ("raised", _AlarmError),
-        ("returned", expected),
-        f"\n{escaped}\n",
-    )
-
-
-def test_an_own_ask_cut_off_at_an_undecodable_path_by_a_lone_surrogate_writes_each_as_itself(
-    tmp_path: pathlib.Path, capfdbinary: pytest.CaptureFixture[bytes]
-) -> None:
-    """The restored file's path holds a byte UTF-8 cannot decode, and the exception a program's
-    `SIGALRM` handler raises out of the child's own ask holds a lone surrogate: standard error
-    shows the path's byte as it is and the surrogate as its escape, in one line."""
-    root = tmp_path / os.fsdecode(b"undecodable-\xff")
+    the child names the read, in its report as the message reads and on standard error in one
+    line, with the restored file's path as it is, a byte UTF-8 cannot decode included, and the
+    surrogate as its escape. How the read and the naming each end is compared, so an error the
+    naming raises fails the assertion."""
+    root = tmp_path / root_name
     root.mkdir()
     with _helper_two_files(root) as two:
         with _helper_alarm(0.2, _AlarmError("lone \ud800 surrogate")):

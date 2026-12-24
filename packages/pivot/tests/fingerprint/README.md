@@ -205,14 +205,15 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   another name from a shallower restore, is an extension under either (one-name control); an
   extension linked to an object that stands gets no private copy; a child whose asks cannot be
   served (its second pipe or the serve's thread refused) gives no report, with why, and leaves no
-  descriptor open; a search path archive a restore leaves, which Pivot's own loader reads through a
-  prediction's view, keeps its bytes fact's digest across stage scopes, not its bytes, and later
-  lookups through that view keep its directory and read only the members they select (a 16 MiB
-  archive retains, and peaks at, under 1 MiB); and the fact of an entry's finder answers alike
-  before and after the process holds the finder its path hooks make (a held finder no hook makes,
-  loading bytecode alone, is the control). A held zipimporter's lookup reads no directory through
-  Pivot's table; a later one through the finder zipimport's hook makes reads it once, to find the
-  directory zipimport's cache holds as the archive stands, and gives zipimport's own loader.
+  descriptor open; a search path archive, one a restore leaves or one the run's writes leave
+  untouched, which Pivot's own loader reads through a prediction's view, keeps its bytes fact's
+  digest across stage scopes, not its bytes, and later lookups through that view keep its directory
+  and read only the members they select (a 16 MiB archive retains, and peaks at, under 1 MiB); and
+  the fact of an entry's finder answers alike before and after the process holds the finder its path
+  hooks make (a held finder no hook makes, loading bytecode alone, is the control). A held
+  zipimporter's lookup reads no directory through Pivot's table; a later one, with no finder held,
+  reads that table once and gives Pivot's own loader, as every parent lookup through the path hooks
+  does.
 - **`../test_view_finder_left_process.py`** - A child whose report comes back once it ended,
   while a process it started keeps copies of the ask pipes open. A release pipe controls that
   process, and EOF on its exit pipe confirms that it ended.
@@ -356,18 +357,29 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   as the command starts and none of the row read, whose credential providers, the IMDS endpoint
   among them, are built as its client opens. Two settle reads at once each keep their own WARNING's
   line, though one read's block ends while a handler ahead of the read's own handles the other's
-  record. A program that set up no logging keeps its last resort, Python's or one it put in place
-  after a read, printing every record but a read's library records, Pivot's own inside the read
-  included, and Pivot's and a library's records logged with no read open, before a read and once it
-  ended. A library record that its logger's filter drops, or whose logger does not propagate, gives
-  the stage no line; the last resort prints the second, as outside a read. A record made with
-  `logging.makeLogRecord` inside a read raises nothing. A read's line leaves a library record's
-  traceback to the program's own formatter on a later handler. A program in its own process that,
-  between two reads, replaces the record factory, puts back the factory it saved, or takes every
-  handler off the root leaves the second read's capture on. A library record whose message cannot
-  take its arguments gives the stage no line and raises into no read, so `pivot repro` runs the
-  stage with the outcome and reason `pivot status` gives it, and the stage keeps the line of the
-  WARNING that formats.
+  record. A program that set up no logging keeps its last resort, Python's or one it put in place,
+  printing every record but a read's library records, Pivot's own inside the read included, and
+  Pivot's and a library's records logged with no read open, before a read and once it ended. A
+  library record that its logger's filter drops, or whose logger does not propagate, gives the stage
+  no line; the last resort prints the second, as outside a read. A record made with
+  `logging.makeLogRecord` inside a read raises nothing. A read's line carries Python's traceback of
+  a library record, and a handler of the program's own, ahead of the read's handler or after it,
+  writes the traceback its own formatter gives. With `logging.lastResort` None, a record no handler
+  takes while a read is open gives Python's one warning that no handler could be found. A program
+  that hands records to another thread through a `QueueHandler` filtered with `library_logs.shown`
+  keeps a read's library records from the handler behind its `QueueListener`. A program in its own
+  process that, between two reads, replaces the record factory, puts back the factory it saved, or
+  takes every handler off the root leaves the second read's capture on. The reads' handler stands on
+  the root only while a read is open. With two reads overlapping, a WARNING logged after the first
+  ended still gives the second its line, and the root then holds the program's handlers alone. A
+  handler the program adds during a read, or a list of handlers it puts in place, stays after the
+  read. `logging.basicConfig` after a read ended sets up the program's handler. A record another
+  thread logs as a read ends still reaches each root handler. `logging.config.dictConfig` run while
+  the reads' handler handles another thread's record ends (a program in its own process). A library
+  record whose message cannot take its arguments gives the stage no line and raises into no read, so
+  `pivot repro` runs the stage with the outcome and reason `pivot status` gives it, and `pivot repro
+  --show-output` streams under the stage the line of the WARNING that formats, and none of the
+  other.
 - **`../remote/test_s3_loop.py`** - The process's one loop of S3 requests and where their MFA
   prompts show: a child forked while a parent request holds its remote's client lock opens its own
   client before the parent lets that lock go; the end of the process waits for no stuck request, and
@@ -424,10 +436,12 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   `tests/remote/conftest.py` takes from `pseudo_terminal`), whose user presses Ctrl-C as a SIGINT to
   the main thread, at each press and after the last: off while the prompt reads, on once the Ctrl-C
   ended it. Where a botocore keeps no `_prompter`, an error from the opened remote's request is the
-  row's outcome, named by type and text, so the row fails at its assertion naming it. Every row of
-  `tests/remote/` has no `/dev/tty` but the `terminal` fixture's (`conftest._no_dev_tty`,
-  `pseudo_terminal.without_dev_tty`), so where Pivot's prompter is not the one asked, botocore's own
-  `getpass` reads no developer's terminal.
+  row's outcome, named by type and text, so the row fails at its assertion naming it. No row of
+  `tests/remote/` reads the terminal of the process that runs it: `/dev/tty` does not open and stdin
+  is at the end of its input (`conftest._no_terminal`, `pseudo_terminal.without_terminal`), under
+  `pytest -s` too, so where Pivot's prompter is not the one asked, botocore's own `getpass` reads no
+  developer's terminal, and a row's `getpass` stand-in is asked rather than stdin's terminal read;
+  the `terminal` fixture's pseudo-terminal is `/dev/tty` for a row that asks for it.
 - **`../remote/test_prompts.py`** - A run's settle prompts (`prompts.on_the_main_loop`), at a
   pseudo-terminal that stands for `/dev/tty`: a code typed is the answer, and the terminal shows
   what `getpass` shows for the same prompt and code (the prompt, then the end of the line), echo on
@@ -454,19 +468,30 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   refused with EACCES, EMFILE), where Pivot reads stdin's own descriptor, and whether `poll` shows
   the terminal's input or answers `POLLNVAL` for it at once, as macOS's does (`_PollOfNoTerminal`):
   a code is the answer with the prompt and its newline on stderr, as `getpass` reads it; a stop of a
-  second prompt ends its read within 5 s with echo on and its reader's thread done, its answer
-  stopped; on stdin's own descriptor Ctrl-D fails the answer with `EOFError` as `getpass` does, and
-  one Ctrl-C at the main thread ends the read within 5 s with echo on, the run's stop set, the
-  program's handler taking it once and the answer stopped; stdin's description is blocking while
-  each prompt reads and after, and the terminal's attributes after equal those before. A line typed
-  there is edited as Linux's canonical read edits it: erase, kill, word erase, literal next, Ctrl-D
-  on text (which hands it on) and on an empty line after text, an erase after text handed on, and a
-  carriage return as the end of line. On either stdin route, with stdin's description left
-  non-blocking by another program, where `getpass` reading stdin ends with `EOFError` before any
-  key, a prediction's prompt (asked through `run_while_waiting`, as `pivot status` asks it) and a
-  run's settle prompt give the same answer for a code typed and for a lone Ctrl-D, each read only
-  once the keys were pressed, with echo on, the description still non-blocking and the terminal's
-  attributes as before; one Ctrl-C at the main thread under Python's own handler ends a prediction's
+  second prompt, past the reader's first wait, ends its read within 5 s with echo on and its
+  reader's thread done, its answer stopped; on stdin's own descriptor Ctrl-D fails the answer with
+  `EOFError` as `getpass` does, and one Ctrl-C at the main thread ends the read within 5 s with echo
+  on, the run's stop set, the program's handler taking it once and the answer stopped; stdin's
+  description is blocking while each prompt reads and after, and the terminal's attributes after
+  equal those before. A line typed there is edited as Linux's canonical read edits it: erase (with
+  `IUTF8`, a whole UTF-8 character), kill, word erase (whose letters past ASCII are Latin-1's from
+  0xC0 only), literal next, Ctrl-D on text (which hands it on) and on an empty line after text, an
+  erase after text handed on, a carriage return, `VEOL` and `VEOL2` as the end of line, and with
+  `IEXTEN` off word erase and literal next as text. On either stdin route, with stdin's description
+  left non-blocking by another program, where `getpass` reading stdin ends with `EOFError` before
+  any key, a prediction's prompt (its request read with `reads.run_async`, as `pivot status` reads a
+  row, its code asked on the loop of S3 requests as botocore asks it) and a run's settle prompt give
+  the same answer for a code typed and for a lone Ctrl-D, each read only once the keys were pressed,
+  each showing the same on stderr, with echo on, the description still non-blocking and the
+  terminal's attributes as before; a prediction's prompt whose pipe cannot be made (EMFILE from
+  `os.pipe`) fails its request with that error and leaves no descriptor on the terminal open; where
+  the reader cannot set stdin's terminal's attributes (`termios.error` as it turns echo off), a
+  prediction's prompt falls back to `getpass` as a run's settle prompt does, both answered with a
+  `getpass` stand-in's code and the terminal's attributes as before; where `/dev/tty` opens and
+  stdin is a terminal of its own, a prediction's prompt leaves the read to `getpass` (the stand-in
+  is asked), and stdin's terminal is not read, a line typed there still waiting and its attributes
+  as before; an interrupt that lands as the reader sets the terminal's attributes leaves them as
+  they were, echo on; one Ctrl-C at the main thread under Python's own handler ends a prediction's
   prompt there with `KeyboardInterrupt` out of the wait, its answer stopped and echo on, as it ended
   `getpass`'s read. An interrupt as `prompt_for` turns its answer running fails that answer as
   stopped. A second interrupt that lands as `prompt_for` fails the answer of a request whose prompt
@@ -474,11 +499,13 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   it as stopped, so the request ends within 5 s and the interrupt goes on. Every wait in this file
   for an answer is bounded to 10 s (`answers_bounded`, which calls
   `pseudo_terminal.answers_bounded`, the bound on `Future.result`), so a route that leaves an answer
-  unsettled fails its row with `TimeoutError` in seconds. The `terminal` fixture ends each read
-  still waiting at the pseudo-terminal with the end of input at 30 s and at its close, so a prompt
-  that nothing answers, botocore's own `getpass` on the S3 loop's thread included, fails the row
-  instead of hanging it and every later S3 request: on gVisor a read of a closed pseudo-terminal
-  never returns.
+  unsettled fails its row with `TimeoutError` in seconds; a prediction's prompt, which reads on the
+  main thread with nothing to wake it, is bounded by a SIGALRM at 10 s, so a reader that reads on
+  fails its row rather than hanging it. The `terminal` fixture, and the terminal a row puts on
+  stdin, end each read still waiting there with the end of input at 30 s and at the row's end
+  (`pseudo_terminal.for_a_row`), so a prompt that nothing answers, botocore's own `getpass` on the
+  S3 loop's thread included, fails the row instead of hanging it and every later S3 request: on
+  gVisor a read of a closed pseudo-terminal never returns.
 - **`../remote/test_keys.py`** (the transfer rows) - A download's staging, its writes, its placing
   and its cleanup run on one daemon thread the download starts, outside the event loop's exit-joined
   worker pool; a download whose bytes fail their check while the system refuses every new thread
@@ -594,14 +621,14 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   and in a subdirectory, and a loader's resource readers parse the archive once. Loading the child
   helper imports only `sys`. Under a filter on module `zipimport`, `load_module`'s warning raises in
   the run and a prediction alike. A child's lookup in an untouched archive reads no directory of it.
-  A held lookup and then a hooked one read an untouched archive once, the hooked one reading its
-  directory through Pivot's table once to find the directory zipimport's cache holds as the archive
-  stands. A program's replacement of zipimport's code is in `test_restored_archive_replacements.py`
-  and `test_restored_archive_member_reads.py`. A relative search entry names the archive, a module's
-  file and its loader's prefix relative, as zipimport's path hook does, and `get_data` and the
-  resource reader read the restored bytes, not the archive that stands before the run. A held finder
-  whose archive cannot be reached finds nothing, and each fact a held finder's lookup records gives
-  the same answer when asked again.
+  In a child, a held lookup and then a hooked one read an untouched archive once and read no
+  directory through Pivot's table, and a hooked lookup follows the program's own drop of a member
+  from zipimport's cache, as the run's import does. A program's replacement of zipimport's code is
+  in `test_restored_archive_replacements.py` and `test_restored_archive_member_reads.py`. A relative
+  search entry names the archive, a module's file and its loader's prefix relative, as zipimport's
+  path hook does, and `get_data` and the resource reader read the restored bytes, not the archive
+  that stands before the run. A held finder whose archive cannot be reached finds nothing, and each
+  fact a held finder's lookup records gives the same answer when asked again.
 - **`../test_restored_archive_replacements.py`** - Program replacements of zipimport's functions
   and loader methods, each import compared with the run's zipimport. Off the data path,
   replacements of the module path, module info, search order, `find_spec`, `invalidate_caches`
@@ -647,59 +674,67 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   The finder handed to program code inside a parent lookup follows its drop and `invalidate_caches`,
   a member reader it puts back (in a child too), a table it has the finder read again while an `_io`
   of its own stands, which reads the restored bytes once zipimport's `_io` is back (in a child too),
-  its rebind of the cache name, a shortened padding member and an in-place edit, as the run's does,
-  the loader's `_toc` unchanged, whether that code replaced zipimport's `find_spec` or the import
-  system's `spec_from_loader`; a member reader of the program's own that opens the archive reads the
-  disk's member with the disk's table, also once the program invalidated the finder or rebound it to
-  another restored archive, so zipimport's code reads the table again; afterwards only the keys
-  added during the lookup are removed. An interrupt anywhere before a parent lookup runs program
-  code leaves nothing installed, and a parent lookup's directory cache that an interrupt leaves on
-  the thread gives way to the next lookup, which reads and fills a cache of its own, leaves the one
-  left behind as it was, and leaves no cache behind. Of two parent lookups that overlap on two
-  threads, through a restored archive or one the run's writes leave untouched, its directory in
-  zipimport's cache in Pivot's process or not, a member the program drops through the first one's
-  finder once the second runs is gone for the first and found by the second, both asked while both
-  run; and a dropped member, or a rebinding of the finder's `prefix` and then its `archive`, during
-  a stage's lookup, by either route, through an overlay built over records or by the parent's view
-  (`view_finder.overlay`), with or without an observer of its facts, or over writes that leave the
-  archive untouched, its directory in zipimport's cache or not, is not seen by the next stage's. A
-  loader held from lookup that the program rebinds to a removed archive fails as the run's does. A
-  loader given by a held subclass of zipimport's finder, which no path hook makes, reads the
-  restored other.zip once the program rebinds it there, as the run does. In a child,
-  `pkgutil.get_importer` of a directory the writes make gives its `FileFinder`, and of one they
-  remove gives none; an untouched archive's importer is noted and its bytes recorded; `pkgutil`
-  caches the importer it gives for an archive the run creates as the run does;
-  `pkgutil.iter_modules` of an archive restored where none stood, or over one zipimport's finder
-  holds, or over a directory whose filesystem finder the child holds, lists the restored modules,
-  and a value held for the entry stays there, as `pkgutil` leaves it; once `pkgutil.get_importer`
-  gave its importer, zipimport's directory cache holds the restored archive's table, as the run's
-  zipimporter leaves it; a third-party importer held for the entry is asked as it is. In a child, a
-  `None` the program caches for a search path entry, a standing directory or one only the run's
-  writes make, makes an import, a lookup through that path, `pkgutil.get_importer` and
-  `pkgutil.extend_path` skip the entry, as the run does, also where the child's own import system
-  had cached a `None` there before the program called `importlib.invalidate_caches()`; a `None` the
-  child's own import system caches at a lookup is not the program's; and a `None` the program caches
-  for the working directory makes an import and a lookup through the entry `''` skip it, while
-  `pkgutil`, which keys `''` as spelled, finds it, as in the run. While a parent lookup is held,
-  another thread's import from the archive, `pkgutil.get_importer` and listing give the answers they
-  give with no lookup running, a lookup that runs no program code changes nothing, and two parent
-  lookups overlapping on two threads each list their own restored modules and leave zipimport's
-  cache object and contents and `pkgutil` as they were, while both lookups run and after. A child's
-  overlay sets both zipimport readers back as it closes, and a later lookup reads the disk's archive
-  into a plain directory. A loader rebound before its first read to an archive the run also restores
-  reads that archive's restored bytes, in both process forms. In a child, `pkgutil`'s importer of a
-  restored archive, rebound to another restored archive, reads that archive's restored bytes through
-  its resource reader. zipimport's own member reader, given a held loader's restored entry, reads
-  the disk's own entry for the member, whether or not the program dropped the archive's cached
-  directory. In Pivot's own process, a held zipimport finder that no path hook makes is asked of the
-  archive the writes leave: it finds a module the restore adds, and nothing where the archive is
-  removed. A held loader whose `get_data` defaults the program sets in place after a read takes the
-  new defaults on its next read. What the program puts in place of zipimport's directory cache,
-  `pkgutil.get_importer` or `pkgutil.extend_path` during a parent lookup still stands after the
-  lookup. In a child, the filesystem finder `pkgutil.get_importer` gives for a directory only the
-  run's writes make, called directly by program code, reads the disk as it stood before the run and
-  finds nothing (the accepted file-read case), while the import system's lookup through the overlay
-  finds the module the writes make.
+  its rebind of the cache name, a padding member it shortens in the finder's table and then reads
+  through the finder, which reads that many restored bytes, its rebinding of the finder to an
+  untouched archive and a read through it, which reads that archive on the disk, and an in-place
+  edit, as the run's does, the loader's `_toc` unchanged, whether that code replaced zipimport's
+  `find_spec` or the import system's `spec_from_loader`; a member reader of the program's own that
+  opens the archive reads the disk's member with the disk's table, also once the program invalidated
+  the finder or rebound it to another restored archive, so zipimport's code reads the table again;
+  afterwards only the keys added during the lookup are removed. An interrupt anywhere before a
+  parent lookup runs program code leaves nothing installed, and a parent lookup's directory cache
+  that an interrupt leaves on the thread gives way to the next lookup, which reads and fills a cache
+  of its own, leaves the one left behind as it was, and leaves no cache behind. Of two parent
+  lookups that overlap on two threads, through a restored archive or one the run's writes leave
+  untouched, its directory in zipimport's cache in Pivot's process or not, a member the program
+  drops through the first one's finder once the second runs is gone for the first and found by the
+  second, both asked while both run; and a dropped member, or a rebinding of the finder's `prefix`
+  and then its `archive`, during a stage's lookup, by either route, through an overlay built over
+  records or by the parent's view (`view_finder.overlay`), with or without an observer of its facts,
+  or over writes that leave the archive untouched, its directory in zipimport's cache or not, is not
+  seen by the next stage's. Inside a parent lookup through an untouched archive whose directory
+  zipimport's cache in Pivot's process holds, a member the program drops, through the finder a
+  replaced `ModuleSpec.__init__` is handed or in that cache from a program path hook ahead of
+  zipimport's, while another thread's lookup of that member is held inside zipimport's finder, is
+  still found by that lookup, as a new worker finds it; and a member's path the program rewrites
+  there in one stage's lookup is not the next stage's origin. A loader held from lookup that the
+  program rebinds to a removed archive fails as the run's does. A loader given by a held subclass of
+  zipimport's finder, which no path hook makes, reads the restored other.zip once the program
+  rebinds it there, as the run does. In a child, `pkgutil.get_importer` of a directory the writes
+  make gives its `FileFinder`, and of one they remove gives none; an untouched archive's importer is
+  noted and its bytes recorded; `pkgutil` caches the importer it gives for an archive the run
+  creates as the run does; `pkgutil.iter_modules` of an archive restored where none stood, or over
+  one zipimport's finder holds, or over a directory whose filesystem finder the child holds, lists
+  the restored modules, and a value held for the entry stays there, as `pkgutil` leaves it; once
+  `pkgutil.get_importer` gave its importer, zipimport's directory cache holds the restored archive's
+  table, as the run's zipimporter leaves it; a third-party importer held for the entry is asked as
+  it is. In a child, a `None` the program caches for a search path entry, a standing directory or
+  one only the run's writes make, makes an import, a lookup through that path,
+  `pkgutil.get_importer` and `pkgutil.extend_path` skip the entry, as the run does, also where the
+  child's own import system had cached a `None` there before the program called
+  `importlib.invalidate_caches()`; a `None` the child's own import system caches at a lookup is not
+  the program's; and a `None` the program caches for the working directory makes an import and a
+  lookup through the entry `''` skip it, while `pkgutil`, which keys `''` as spelled, finds it, as
+  in the run. While a parent lookup is held, another thread's import from the archive,
+  `pkgutil.get_importer` and listing give the answers they give with no lookup running, a lookup
+  that runs no program code changes nothing, and two parent lookups overlapping on two threads each
+  list their own restored modules and leave zipimport's cache object and contents and `pkgutil` as
+  they were, while both lookups run and after. A child's overlay sets both zipimport readers back as
+  it closes, and a later lookup reads the disk's archive into a plain directory. A loader rebound
+  before its first read to an archive the run also restores reads that archive's restored bytes, in
+  both process forms. In a child, `pkgutil`'s importer of a restored archive, rebound to another
+  restored archive, reads that archive's restored bytes through its resource reader. zipimport's own
+  member reader, given a held loader's restored entry, reads the disk's own entry for the member,
+  whether or not the program dropped the archive's cached directory. In Pivot's own process, a held
+  zipimport finder that no path hook makes is asked of the archive the writes leave: it finds a
+  module the restore adds, and nothing where the archive is removed. A held loader whose `get_data`
+  defaults the program sets in place after a read takes the new defaults on its next read. What the
+  program puts in place of zipimport's directory cache, `pkgutil.get_importer` or
+  `pkgutil.extend_path` during a parent lookup still stands after the lookup. In a child, the
+  filesystem finder `pkgutil.get_importer` gives for a directory only the run's writes make, called
+  directly by program code, reads the disk as it stood before the run and finds nothing (the
+  accepted file-read case), while the import system's lookup through the overlay finds the module
+  the writes make.
 - **`../test_restored_load.py`** - The shared import lookup of predictions (`restored_load.Overlay`)
   over a child's records (`restored_records`) and the parent's view (`view_finder`): restored source
   runs and inspects itself as the same file's import does, an invalid one fails alike; a package
@@ -720,37 +755,37 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   error refuses the line. That parser names a platform limit first, also one that a child with no
   report wrote after a slow-read line, then the slow read the report names, or, where no report was
   read, the first stderr line naming one, so a program's own line that starts as that one does drops
-  no report. Untouched archives keep zipimport's loader, with one recorded read of their bytes; one
-  the path hooks take, with no finder held, is asked of the finder zipimport's own hook makes, whose
-  loader is zipimport's, with the held finder's answer and facts, but asks nothing as it is, since
-  no code of the program's can run in it; where the program replaced zipimport's `find_spec`, the
-  import system's `spec_from_loader` or a zipimport function off the data path, such a lookup reads
-  the archive with Pivot's own loader instead; a touched one on that route keeps Pivot's loader of
-  its restored members; and where zipimport's cache in Pivot's process holds a directory read before
-  the untouched archive changed on disk (a module removed, one rewritten longer, one added), each
-  module's lookup gives what a new worker's import system gives now, with Pivot's loader, while an
-  unchanged archive's lookup still gives zipimport's. A package that reads templates with
-  `jinja2.PackageLoader` and `pkg_resources` imports in both run children, with a directory control.
-  Loader rows check class reads, reads of the module's own file during `get_code` in any path form,
-  the bytecode Python's source loader cached of that file (a timestamp and an unchecked-hash `.pyc`
-  under a subclass whose `get_code` calls `super()`), Python's `LazyLoader` wrapper (a deferred load
-  run and judged before the probe's imports end; a `LazySource` module imported by a plain `import`
-  over old bytes or no file, refused as its run refuses), and a probe refusal caught by a bare
-  `except:`. A probe drops the note of a loader that site's startup loads through, allowing the pool
-  where no child imports the hidden name; a note through that loader after startup refuses, naming
-  its module, whether or not user code catches it. A deferred run that raises, or that exits, is
-  returned with its error; a deferred load the program dropped unread is noted only once it runs. A
-  held zipimporter no path hook makes, of an archive the writes restore (same or other bytes, at its
-  root or under its prefix), remove or replace with a directory, answers in a prediction, through
-  the view and a child's records, as it does in the run; a hook-made one for the archive itself
-  answers as a new worker's hooks do (control). A probe judges a note made on a thread by the code
-  that thread runs: startup's threads (through `threading`, `_thread` alone, or from such a thread),
-  while startup or a worker's module waits, drop it; a thread or an executor task of the worker's
-  module refuses. A note's thread is judged by the frames its stack shows: a thread that runs only C
-  code refuses, and so does one whose target is `importlib.import_module`, which startup did not
-  import. One whose target is the `sitecustomize`'s own function drops it, and so does a startup
-  thread whose target is `importlib.import_module` where startup imports `importlib.abc`: the
-  confirming interpreter counts that note, the gap the docs state.
+  no report. Untouched archives a child's or a held finder reads keep zipimport's loader, with one
+  recorded read of their bytes; in the parent, one the path hooks take, with no finder held, is read
+  through the view with Pivot's own loader over a table of the lookup's own, giving what a held
+  zipimporter gives, recording its facts and asking nothing as it is, also where the program
+  replaced zipimport's `find_spec`, the import system's `spec_from_loader` or a zipimport function
+  off the data path; a touched one on that route keeps Pivot's loader of its restored members; and
+  where zipimport's cache in Pivot's process holds a directory read before the untouched archive
+  changed on disk (a module removed, one rewritten longer, one added), or one that still matches it,
+  each module's lookup gives what a new worker's import system gives now, with Pivot's loader. A
+  package that reads templates with `jinja2.PackageLoader` and `pkg_resources` imports in both run
+  children, with a directory control. Loader rows check class reads, reads of the module's own file
+  during `get_code` in any path form, the bytecode Python's source loader cached of that file (a
+  timestamp and an unchecked-hash `.pyc` under a subclass whose `get_code` calls `super()`),
+  Python's `LazyLoader` wrapper (a deferred load run and judged before the probe's imports end; a
+  `LazySource` module imported by a plain `import` over old bytes or no file, refused as its run
+  refuses), and a probe refusal caught by a bare `except:`. A probe drops the note of a loader that
+  site's startup loads through, allowing the pool where no child imports the hidden name; a note
+  through that loader after startup refuses, naming its module, whether or not user code catches it.
+  A deferred run that raises, or that exits, is returned with its error; a deferred load the program
+  dropped unread is noted only once it runs. A held zipimporter no path hook makes, of an archive
+  the writes restore (same or other bytes, at its root or under its prefix), remove or replace with
+  a directory, answers in a prediction, through the view and a child's records, as it does in the
+  run; a hook-made one for the archive itself answers as a new worker's hooks do (control). A probe
+  judges a note made on a thread by the code that thread runs: startup's threads (through
+  `threading`, `_thread` alone, or from such a thread), while startup or a worker's module waits,
+  drop it; a thread or an executor task of the worker's module refuses. A note's thread is judged by
+  the frames its stack shows: a thread that runs only C code refuses, and so does one whose target
+  is `importlib.import_module`, which startup did not import. One whose target is the
+  `sitecustomize`'s own function drops it, and so does a startup thread whose target is
+  `importlib.import_module` where startup imports `importlib.abc`: the confirming interpreter counts
+  that note, the gap the docs state.
 - **`../test_editable_probe_order.py`** - The children's overlay asks setuptools' editable
   finders in `sys.meta_path` order, each keeping its own answer: an unrecognised finder first, a
   first one's removed file falling through to the second, a second one's restored file.

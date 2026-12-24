@@ -21,7 +21,7 @@ import threading
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
 # The flags `getpass` turns the terminal's echo off and back on with
 _ECHO_FLAGS: int = termios.TCSAFLUSH | getattr(termios, "TCSASOFT", 0)
@@ -30,6 +30,14 @@ _ECHO_FLAGS: int = termios.TCSAFLUSH | getattr(termios, "TCSASOFT", 0)
 # gVisor's terminal never shows the end of input (Ctrl-D) on a canonical line as ready to read,
 # though a read returns it, and macOS's `poll` cannot wait on a terminal at all
 _READ_RETRY_MS = 200
+
+type _Opened = tuple[int, Callable[[str], None], bool]
+"""A terminal's descriptor, how to show text as `getpass` shows it there, and whether the
+descriptor has a description of its own."""
+
+type _Step = Callable[[int], list[bytes]]
+"""What a terminal gives after a wait that showed `poll`'s events for it: the bytes of each
+canonical read it holds, `b""` at the end of input, none where it holds no read."""
 
 
 class NoTerminalError(Exception):
@@ -91,12 +99,16 @@ class _Editing:
     """A canonical read's line editing, done by a reader that reads the terminal in non-canonical
     mode, from the terminal's attributes in canonical mode (`attributes`, as `termios.tcgetattr`
     gives them) and the value that disables a special character (`disabled`, `_POSIX_VDISABLE`),
-    which then is no key. Erase takes one character (with `IUTF8`, a UTF-8 lead byte and its
-    continuation bytes), word erase a word as Linux's line discipline takes it, kill the line;
-    the key after a literal next is text; none reaches into text a read already returned. Keys
-    of no canonical read's editing are text: macOS's status (`^T`) and reprint (`^R`) among them.
-    Linux's NUL that ends a line where `VEOL` is 0 is no end here, a disabled character being no
-    key."""
+    which then is no key, as Linux's line discipline edits a canonical read. Erase takes one
+    character (with `IUTF8`, a UTF-8 lead byte and its continuation bytes), word erase a word,
+    kill the line; the key after a literal next is text; `VEOL` and `VEOL2` end a line as `\\n`
+    does; word erase, literal next and `VEOL2` are keys only with `IEXTEN`; none reaches into text
+    a read already returned. Keys of no canonical read's editing are text: macOS's status (`^T`)
+    and reprint (`^R`) among them. Linux's NUL that ends a line where `VEOL` is 0 is no end here, a
+    disabled character being no key. Two differences stay, as the line discipline takes these keys
+    before the reader sees them: a literal next before a signal or flow-control key (`^C`, `^\\`,
+    `^Z`, `^S`, `^Q`) does not make it text, and applies to the key after it instead; and word
+    erase is Linux's, where macOS's erases a word that blanks delimit."""
 
     def __init__(self, attributes: list[Any], disabled: int) -> None:
         extended = bool(attributes[3] & termios.IEXTEN)
@@ -160,7 +172,8 @@ class _Editing:
             if self._utf8 and last & 0xC0 == 0x80:
                 return
             if word:
-                if chr(last).isalnum() or last == ord("_"):
+                # Linux's letters and digits past ASCII are Latin-1's from 0xC0, not 0x80-0xBF
+                if (last < 0x80 or last >= 0xC0) and chr(last).isalnum() or last == ord("_"):
                     seen = True
                 elif seen:
                     return
@@ -169,87 +182,115 @@ class _Editing:
                 return
 
 
-def _line(tty: int, woken: int, interrupts: int, encoding: str, editing: _Editing | None) -> str:
+def _canonical(tty: int) -> _Step:
+    """The step of a terminal descriptor with a description of its own, which reads in canonical
+    mode: the descriptor made non-blocking, which leaves no other's mode changed and needs no
+    restoring, as the read's end closes it, and read after each wait. A hangup ends the input
+    where the terminal shows it, which gVisor's never does."""
+    os.set_blocking(tty, False)
+
+    def read(_shown: int) -> list[bytes]:
+        try:
+            return [os.read(tty, 1024)]
+        except BlockingIOError:
+            return []
+
+    return read
+
+
+def _non_canonical(tty: int, echoed: list[Any], quiet: list[Any]) -> _Step:
+    """The step of stdin's own descriptor, whose description stdout and stderr may share, so it
+    keeps its blocking mode, as a non-blocking stdout fails a write the terminal is slow to take:
+    `quiet`, the attributes the read sets, made non-canonical, where the end of input is a byte
+    held like any other and the reader edits the line (`_Editing`, from the attributes `echoed`).
+    It reads once the terminal holds input (`FIONREAD`), as gVisor ignores `VMIN` and `VTIME` and
+    a read there waits for a byte, or once `poll` shows it hung up, which ends the input. A hangup
+    is not seen where `poll` cannot wait on the terminal (macOS) or never shows it (gVisor): the
+    read then waits for its wake, which a run's stop sets, or a Ctrl-C, as a process on this
+    route, which mostly has no controlling terminal, gets no SIGHUP from it."""
+    disabled = os.fpathconf(tty, "PC_VDISABLE")
+    editing = _Editing(echoed, disabled)
+    # VMIN and VTIME are set whatever a program left in them, so a read returns with what the
+    # terminal holds. macOS's line discipline takes a literal next even in non-canonical mode,
+    # which would hide it from the reader's editing
+    quiet[3] &= ~termios.ICANON
+    quiet[6][termios.VMIN] = 0
+    quiet[6][termios.VTIME] = 0
+    quiet[6][termios.VLNEXT] = disabled
+
+    def read(shown: int) -> list[bytes]:
+        if shown & select.POLLHUP:
+            typed = os.read(tty, 1024)
+            return editing.reads(typed) if typed else [b""]
+        if _held(tty):
+            return editing.reads(os.read(tty, 1024))
+        return []
+
+    return read
+
+
+def _line(tty: int, woken: int, interrupts: int, encoding: str, step: _Step) -> str:
     """The line typed at `tty`, as `getpass` reads it through a text file there: its end of line
     dropped, a last line that the end of input ends kept, `EOFError` at the end of input before
     any text; whatever was typed, `WokenError` once `woken` is readable and `CtrlCError` once
     this reader takes a Ctrl-C's byte from `interrupts`. `poll` waits on any descriptor, where
     `select` refuses one numbered 1024 or above, but it may not show the terminal's input
-    (`_READ_RETRY_MS`), so the reader looks at the terminal after each wait. A descriptor with a
-    description of its own (`editing` None), whose terminal reads in canonical mode, is made
-    non-blocking and read. Stdin's own descriptor, whose description stdout and stderr may
-    share, keeps its blocking mode, as a non-blocking stdout fails a write the terminal is slow
-    to take: its terminal reads in non-canonical mode (`read_code`), where the end of input is a
-    byte held like any other and the reader edits the line (`editing`), and it is read once the
-    terminal holds input (`FIONREAD`), as gVisor ignores `VMIN` and `VTIME` and a read there
-    waits for a byte, or once `poll` shows it hung up, which ends the input. Where `poll` cannot
-    wait on the terminal (macOS), a hangup there is not seen, and the read waits for a wake or a
-    Ctrl-C; the SIGHUP the hangup sends normally ends the process first."""
+    (`_READ_RETRY_MS`), so after each wait the reader takes what the terminal gives (`step`)."""
     decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder(encoding)(), translate=True)
     text = ""
     waiting = select.poll()
     for fd in (tty, woken, interrupts):
         waiting.register(fd, select.POLLIN)
-    if editing is None:
-        os.set_blocking(tty, False)
-    try:
-        while True:
-            ready = dict(waiting.poll(_READ_RETRY_MS))
-            if woken in ready:
-                raise WokenError
-            if interrupts in ready:
-                if drained(interrupts):
-                    raise CtrlCError
-                # The loop took the byte first, and so settles what this reads for, or the
-                # pipe closed: no Ctrl-C comes from it again
-                waiting.unregister(interrupts)
-            shown = ready.get(tty, 0)
-            if shown & select.POLLNVAL:
-                waiting.unregister(tty)
-            if editing is None:
-                try:
-                    reads = [os.read(tty, 1024)]
-                except BlockingIOError:
-                    continue
-            elif shown & select.POLLHUP:
-                typed = os.read(tty, 1024)
-                reads = editing.reads(typed) if typed else [b""]
-            elif _held(tty):
-                reads = editing.reads(os.read(tty, 1024))
-            else:
-                continue
-            for read in reads:
-                text += decoder.decode(read, final=not read)
-                line, end, _ = text.partition("\n")
-                if end:
-                    return line
-                if not read:
-                    if not text:
-                        raise EOFError
-                    return text
-    finally:
-        if editing is None:
-            os.set_blocking(tty, True)
+    while True:
+        ready = dict(waiting.poll(_READ_RETRY_MS))
+        if woken in ready:
+            raise WokenError
+        if interrupts in ready:
+            if drained(interrupts):
+                raise CtrlCError
+            # The loop took the byte first, and so settles what this reads for, or the pipe
+            # closed: no Ctrl-C comes from it again
+            waiting.unregister(interrupts)
+        shown = ready.get(tty, 0)
+        if shown & select.POLLNVAL:
+            waiting.unregister(tty)
+        for read in step(shown):
+            text += decoder.decode(read, final=not read)
+            line, end, _ = text.partition("\n")
+            if end:
+                return line
+            if not read:
+                if not text:
+                    raise EOFError
+                return text
 
 
-def _opened() -> tuple[int, Callable[[str], None], bool]:
-    """The terminal `getpass` reads at, how to show text as `getpass` shows it there, and whether
-    its descriptor has a description of its own: `/dev/tty`, opened anew and written to directly;
-    else the terminal on stdin (`_at_stdin`). `NoTerminalError` where no `/dev/tty` opens and
-    stdin is no terminal."""
+@contextlib.contextmanager
+def _opened() -> Iterator[_Opened]:
+    """The terminal `getpass` reads at, closed as the block ends where it was opened anew:
+    `/dev/tty`, written to directly; else the terminal on stdin (`_at_stdin`). `NoTerminalError`
+    where no `/dev/tty` opens and stdin is no terminal."""
     try:
         tty = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
     except OSError:
-        return _at_stdin()
+        tty = None
+    if tty is None:
+        with _at_stdin() as at_stdin:
+            yield at_stdin
+        return
     encoding = locale.getpreferredencoding(False)
-    return tty, lambda text: _written(tty, text.encode(encoding, "replace")), True
+    try:
+        yield tty, lambda text: _written(tty, text.encode(encoding, "replace")), True
+    finally:
+        os.close(tty)
 
 
-def _at_stdin() -> tuple[int, Callable[[str], None], bool]:
-    """The terminal on stdin, with text on stderr, opened anew by its name, or stdin's own
-    descriptor, which `getpass` reads there, where it does not open so (no name is found for it,
-    the open is refused, no descriptor is left), and whether that descriptor has a description of
-    its own. `NoTerminalError` where stdin is no terminal."""
+@contextlib.contextmanager
+def _at_stdin() -> Iterator[_Opened]:
+    """The terminal on stdin, with text on stderr, opened anew by its name and closed as the block
+    ends, or stdin's own descriptor, which `getpass` reads there, where it does not open so (no
+    name is found for it, the open is refused, no descriptor is left). `NoTerminalError` where
+    stdin is no terminal."""
     try:
         stdin = sys.stdin.fileno()
     except (AttributeError, ValueError, OSError) as error:
@@ -262,19 +303,24 @@ def _at_stdin() -> tuple[int, Callable[[str], None], bool]:
         sys.stderr.flush()
 
     try:
-        return os.open(os.ttyname(stdin), os.O_RDWR | os.O_NOCTTY), on_stderr, True
+        named = os.open(os.ttyname(stdin), os.O_RDWR | os.O_NOCTTY)
     except OSError:
-        return stdin, on_stderr, False
+        named = None
+    if named is None:
+        yield stdin, on_stderr, False
+        return
+    try:
+        yield named, on_stderr, True
+    finally:
+        os.close(named)
 
 
 def read_code(prompt: str, woken: int, interrupts: int) -> str:
     """The code typed at the terminal for `prompt` (`_opened`), read as `getpass` reads it there
-    and with the bytes it shows: echo off with the flags `getpass` gives, on stdin's own
-    descriptor in non-canonical mode too (`_line`), the prompt, the line read (`_line`, which
-    `woken` and `interrupts` end), the terminal's attributes back as they were however the read
-    ends, and the end of the line once a code was read. `NoTerminalError` where there is no
-    terminal to read it from so."""
-    return _read_at(*_opened(), prompt, woken, interrupts)
+    and with the bytes it shows (`_read_at`), which `woken` and `interrupts` end.
+    `NoTerminalError` where there is no terminal to read it from so."""
+    with _opened() as (tty, show, own):
+        return _read_at(tty, show, own, prompt, woken, interrupts)
 
 
 def read_code_at_stdin(prompt: str) -> str | None:
@@ -285,9 +331,10 @@ def read_code_at_stdin(prompt: str) -> str | None:
     with `EOFError` before any code, and that description's mode is left as it was. Nothing wakes
     it, as nothing wakes `getpass`: it ends at the end of its line or of its input, or where an
     interrupt raises out of its wait, the terminal's attributes back however it ends. None where
-    `getpass` reads elsewhere: through its fallback where stdin is no terminal, which opens
-    nothing, or at `/dev/tty`, which is opened to tell and closed again for `getpass` to open.
-    `NoTerminalError` where the terminal's attributes cannot be read or set."""
+    `getpass` reads, and so reads elsewhere: through its fallback where stdin is no terminal,
+    which opens nothing, at `/dev/tty`, which is opened to tell and closed again for `getpass` to
+    open, or where the terminal's attributes cannot be read or set, as a run's prompt then falls
+    back to `getpass` too."""
     try:
         if not os.isatty(sys.stdin.fileno()):
             return None
@@ -299,11 +346,13 @@ def read_code_at_stdin(prompt: str) -> str | None:
         pass
     else:
         return None
-    at_stdin = _at_stdin()
     # Never readable while it reads: it serves as both the wake and the pipe of Ctrl-Cs
     never = Wake()
     try:
-        return _read_at(*at_stdin, prompt, never.fd, never.fd)
+        with _at_stdin() as (tty, show, own):
+            return _read_at(tty, show, own, prompt, never.fd, never.fd)
+    except NoTerminalError:
+        return None
     finally:
         never.close()
 
@@ -311,35 +360,32 @@ def read_code_at_stdin(prompt: str) -> str | None:
 def _read_at(
     tty: int, show: Callable[[str], None], own: bool, prompt: str, woken: int, interrupts: int
 ) -> str:
-    """`read_code`'s read of `prompt` at `tty` (`_opened`), which it closes where `tty` has a
-    description of its own (`own`)."""
+    """`prompt` read at `tty` as `getpass` reads it there, `own` where its descriptor has a
+    description of its own (`_canonical`, else `_non_canonical`): echo off with the flags
+    `getpass` gives, set, as `getpass` sets it, inside the block whose end puts the terminal's
+    attributes back as they were, so an interrupt that lands as they are set leaves none changed;
+    the prompt, the line read (`_line`, which `woken` and `interrupts` end), and the end of the
+    line once a code was read. `NoTerminalError` where the terminal's attributes cannot be read or
+    set, which leaves them as they were."""
+    try:
+        echoed = termios.tcgetattr(tty)
+    except termios.error as error:
+        raise NoTerminalError from error
+    # A list of special characters of its own, so `echoed` keeps the terminal's
+    quiet = [*echoed[:6], echoed[6][:]]
+    quiet[3] &= ~termios.ECHO
+    step = _canonical(tty) if own else _non_canonical(tty, echoed, quiet)
+    changed = True
     try:
         try:
-            echoed = termios.tcgetattr(tty)
-            # A list of special characters of its own, so `echoed` keeps the terminal's
-            quiet = [*echoed[:6], echoed[6][:]]
-            quiet[3] &= ~termios.ECHO
-            editing = None
-            if not own:
-                disabled = os.fpathconf(tty, "PC_VDISABLE")
-                editing = _Editing(echoed, disabled)
-                # VMIN and VTIME are set whatever a program left in them, so a read returns
-                # with what the terminal holds. macOS's line discipline takes a literal next
-                # even in non-canonical mode, which would hide it from the reader's editing
-                quiet[3] &= ~termios.ICANON
-                quiet[6][termios.VMIN] = 0
-                quiet[6][termios.VTIME] = 0
-                quiet[6][termios.VLNEXT] = disabled
             termios.tcsetattr(tty, _ECHO_FLAGS, quiet)
         except termios.error as error:
+            changed = False
             raise NoTerminalError from error
-        try:
-            show(prompt)
-            code = _line(tty, woken, interrupts, locale.getpreferredencoding(False), editing)
-        finally:
-            termios.tcsetattr(tty, _ECHO_FLAGS, echoed)
-        show("\n")
-        return code
+        show(prompt)
+        code = _line(tty, woken, interrupts, locale.getpreferredencoding(False), step)
     finally:
-        if own:
-            os.close(tty)
+        if changed:
+            termios.tcsetattr(tty, _ECHO_FLAGS, echoed)
+    show("\n")
+    return code

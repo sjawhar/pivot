@@ -367,14 +367,12 @@ def _zip_directories_kept() -> Iterator[None]:
     """Remove, as the lookup inside ends, each key added to zipimport's directory cache while it
     ran, so the lookup leaves no key of its own there: a finder it asks as it is (a program's
     path hook or finder, zipimport's own held for an untouched archive or of any archive once the
-    program replaced zipimport code on the data path) reads an archive's directory into the cache,
-    and so does the finder zipimport's own hook makes of an untouched archive, which the lookup
-    asks only where no code of the program's can run in it (`restored_load.Overlay._archive`). A
-    key such a finder removes or replaces, and an edit program code makes there, stay as they are
-    left (the case of a finder that is not Python's own). A key another thread of this process
-    adds while the lookup runs is removed with the lookup's own, and that thread then reads that
-    archive's directory from the disk again at its next read of it. The lookup records no archive
-    such a finder reads, so it cannot tell its own keys from that thread's."""
+    program replaced zipimport code on the data path) reads an archive's directory into the
+    cache. A key such a finder removes or replaces, and an edit program code makes there, stay as
+    they are left (the case of a finder that is not Python's own). A key another thread of this
+    process adds while the lookup runs is removed with the lookup's own, and that thread then
+    reads that archive's directory from the disk again at its next read of it. The lookup records
+    no archive such a finder reads, so it cannot tell its own keys from that thread's."""
     held = cast("dict[str, object]", vars(zipimport)["_zip_directory_cache"])
     found = set(held)
     try:
@@ -493,13 +491,10 @@ def _held_finder(entry: str) -> object:
     absolute entry, unless the hooks make that same finder (`_hooks_make`). None for any other
     entry, a relative one included (a new worker makes its own in this working directory): the
     overlay then asks the finder a new worker's path hooks make (`restored_load.Overlay._route`),
-    reading the entry through its backend in a lookup of its own, or for an archive the run's
-    writes leave untouched, zipimport's own finder where it reads what a new worker's reads, its
-    directory as zipimport's cache in this process holds it as it stands or none at all, and no
-    code of the program's can run in the lookup to edit that cache
-    (`restored_load.Overlay._archive`). The answer is the same whether this process has made that
-    finder yet or not, or dropped it since (`importlib.invalidate_caches`, an import session's
-    end)."""
+    reading the entry through its backend in a lookup of its own, an archive the run's writes
+    leave untouched included (`restored_load.Overlay._archive`). The answer is the same whether
+    this process has made that finder yet or not, or dropped it since
+    (`importlib.invalidate_caches`, an import session's end)."""
     if not os.path.isabs(entry):
         return None
     held = sys.path_importer_cache.get(entry)

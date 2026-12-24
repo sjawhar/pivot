@@ -34,17 +34,10 @@ def _file_stamp(path: str) -> _FileStamp | None:
 
     The digest catches an edit that leaves every timestamp unchanged: a filesystem with coarse
     timestamps, or one whose server clock lags, can stamp an edit with the time it already had.
-    A module zipimport loaded reports `<archive>/<member>` as its file, which no stat reaches, so
-    its archive is stamped (`_archive_of`): an edit of the archive replaces the workers that
-    imported from it. Running out of file descriptors is not an unreadable file, so it
-    propagates.
+    Running out of file descriptors is not an unreadable file, so it propagates.
     """
     try:
-        try:
-            stat = os.stat(path)
-        except NotADirectoryError:
-            path = _archive_of(path)
-            stat = os.stat(path)
+        stat = os.stat(path)
         digest = xxhash.xxh64_intdigest(pathlib.Path(path).read_bytes())
     except OSError as e:
         if e.errno in (errno.EMFILE, errno.ENFILE):
@@ -53,9 +46,28 @@ def _file_stamp(path: str) -> _FileStamp | None:
     return stat.st_mtime_ns, stat.st_size, stat.st_ino, stat.st_ctime_ns, digest
 
 
+def _stamped_file(path: str) -> str:
+    """The file whose stamp stands for user-code file `path`: `path` itself, or, for a module
+    zipimport loaded, which reports `<archive>/<member>` as its file where no stat reaches, its
+    archive (`_archive_of`), so an edit of the archive replaces the workers that imported from it
+    and each archive is stamped once however many modules came from it. A path no stat reaches
+    for another cause stands for itself, and stamps as unreadable."""
+    try:
+        os.stat(path)
+    except NotADirectoryError:
+        try:
+            return _archive_of(path)
+        except NotADirectoryError:
+            return path
+    except OSError as e:
+        if e.errno in (errno.EMFILE, errno.ENFILE):
+            raise
+    return path
+
+
 def _archive_of(path: str) -> str:
     """The archive file `path`, a path inside a file, names: its first ancestor a stat reaches.
-    Raises the error the stat of the root meets where none is reached."""
+    `NotADirectoryError` where no ancestor up to the root is reached."""
     while True:
         parent = os.path.dirname(path)
         if parent == path:
@@ -241,7 +253,7 @@ class WorkerPool:
         so its first report marks the workers stale; the next run replaces them after stamping
         it. Files already stamped are compared when the next run starts.
         """
-        for path in paths:
+        for path in map(_stamped_file, paths):
             if path not in self._user_code_files:
                 self._user_code_files[path] = None
                 self._code_changed = True
@@ -262,7 +274,7 @@ class WorkerPool:
 
     def _stamp_coordinator_user_code(self) -> None:
         """Stamp the user code this process imported, before this run's workers can import it."""
-        for path in worker.user_code_files():
+        for path in map(_stamped_file, worker.user_code_files()):
             if path not in self._user_code_files:
                 self._user_code_files[path] = _file_stamp(path)
 

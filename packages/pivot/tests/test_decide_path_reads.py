@@ -106,7 +106,9 @@ MODULES = (
 )
 """Each module, by its path in the ``pivot`` package, whose workspace reads decide a stage in a
 prediction, or how a prediction ends (the pool's start check, ``executor/admission.py``, which
-``cli/helpers.py`` gives a prediction's foresight)."""
+``cli/helpers.py`` gives a prediction's foresight), or whose opens a prediction reaches though
+they read no workspace path (``remote/terminal.py``: a remote read's credential prompt opens
+the process's terminal), so each such open is named where it is made."""
 NAMES = frozenset(
     {
         "_get_data",
@@ -362,21 +364,21 @@ THIRD_PARTY_FINDER = (
 NATIVE_ARCHIVE = (
     "It delegates an unchanged archive to Python's native zipimporter so its loader remains "
     + "observable to package-resource code: only on the native routes the overlay gives, for a "
-    + "zipimport finder the process holds (``Overlay._route``) and for the finder zipimport's "
-    + "own path hook makes (``Overlay._archive``), whose making reads the archive's directory "
-    + "from zipimport's directory cache, else the disk. Each is taken only under the whole test "
-    + "that the overlay resolved the archive through its backend, reached it through no path "
-    + "the run's earlier writes touch, and finds no digest the backend holds for it "
-    + "(``Overlay._untouched``, ``_NATIVE_TEST``); the hook's finder only where, too, no code of "
-    + "the program's can run in a parent's lookup (``Archives.runs_own_code``; a child's lookups "
-    + "share zipimport's cache as the run's imports do), so nothing the program does through "
-    + "that finder reaches another lookup, and that cache holds no directory of the archive or "
-    + "the one the backend reads of it (``Overlay._cached_as_it_stands``, ``_NATIVE_ROUTES``). A "
-    + "changed archive, and on the hook's route any other unchanged one, reads through the "
-    + "backend. ``test_the_native_archive_exceptions_are_the_calls_their_tests_guard`` pins "
-    + "these tests, in their sense, each route's use of them, and the two calls the exception "
-    + "names (``DELEGATED_CONTENT``): the hook's making of the finder under ``_archive``'s test, "
-    + "and the finder asked in the native route's arm of ``entry_spec``."
+    + "zipimport finder the process holds (``Overlay._route``) and, in a child alone, for the "
+    + "finder zipimport's own path hook makes (``Overlay._archive``), whose making reads the "
+    + "archive's directory from zipimport's directory cache, else the disk: a child is a new "
+    + "interpreter, whose cache holds what its own imports read and which its lookups share as "
+    + "the run's imports do. Each is taken only under the whole test that the overlay resolved "
+    + "the archive through its backend, reached it through no path the run's earlier writes "
+    + "touch, and finds no digest the backend holds for it (``Overlay._untouched``, "
+    + "``_NATIVE_TEST``); the hook's finder only where, too, the lookup is given no ``lookups`` "
+    + "(``_NATIVE_ROUTES``). A changed archive, and every archive on the parent's hook route, "
+    + "reads through the backend. "
+    + "``test_the_native_archive_exceptions_are_the_calls_their_tests_guard`` holds "
+    + "``_untouched``'s test in its sense, each route's test by its conditions as written, and "
+    + "the two calls the exception names (``DELEGATED_CONTENT``) each on its route: the hook's "
+    + "making of the finder under ``_archive``'s test, and the finder asked in the native "
+    + "route's arm of ``entry_spec``."
 )
 MEMORY_FILE = (
     "It opens, by its descriptor, an anonymous memory file it made itself "
@@ -405,10 +407,12 @@ PROBE_DISK = (
     + "included: ``Overlay.patch_lookups`` patches each setuptools editable finder startup "
     + "installed, so that the overlay answers it, then hands the lookup to the import system's "
     + "own (``Overlay.patch_lookups.<locals>.finding``), which asks the overlay's path finder, "
-    + "Python's built-in and frozen importers and each other finder in turn. A finder whose "
-    + "lookup Pivot does not model, and a file that code a child runs reads itself, outside the "
-    + "import system, read the disk as it stands before the run: a listed difference "
-    + "(``docs/concepts/caching.md``)."
+    + "Python's built-in and frozen importers and each other finder in turn; and an entry's "
+    + "finder no lookup there made yet comes from the child's own ``PathFinder`` "
+    + "(``_path_importer_cache``, the ``importer`` an overlay takes where it is given none, as "
+    + "only a child's is), whose path hooks make it there. A finder whose lookup Pivot does not "
+    + "model, and a file that code a child runs reads itself, outside the import system, read "
+    + "the disk as it stands before the run: a listed difference (``docs/concepts/caching.md``)."
 )
 INTERPRETER = (
     "It asks the interpreter for a built-in or frozen module by name (``BuiltinImporter``, "
@@ -426,8 +430,9 @@ INTERPRETER_INSTALL = (
 )
 PATCH_KEPT = (
     "It keeps an import callable without calling it: setuptools' editable finder's "
-    + "``find_spec``, which the shared import overlay answers while installed and sets back "
-    + "when it closes (``Overlay._patches``, ``Overlay.close``); zipimport's member and directory "
+    + "``find_spec`` and ``pkgutil``'s ``get_importer`` and ``extend_path``, which the shared "
+    + "import overlay answers while installed and sets back when it closes (``Overlay._patches``, "
+    + "``Overlay._patch_pkgutil``, ``Overlay.close``); zipimport's member and directory "
     + "readers, whose names the readers ``restored_archive.serve_data`` serves in their place "
     + "take (``_named_as_own``), as a worker's are named; zipimport's member reader whose code "
     + "object ``restored_archive._GET_DATA_CODE`` holds to identify its frame "
@@ -454,10 +459,11 @@ RESTORED_TABLE = (
     + "(zipimport's path hook its base) whose ``__init__`` reads nothing. A child's served "
     + "directory reader puts such a table (``_Table``) in zipimport's shared directory cache for "
     + "each archive the run's writes touch, so the program's reads and edits of that cache are "
-    + "followed. A parent's lookup of an archive the run's writes touch (``spec_from_table``; an "
-    + "untouched one goes to zipimport's own finder where ``NATIVE_ARCHIVE`` allows it) gives "
-    + "zipimport's code a directory cache of the lookup's own (``restored_archive.LOOKUP.cache``, "
-    + "which ``archive_scope`` sets while the lookup runs) holding a copy of the restored table "
+    + "followed. A parent's lookup of an archive on the hook route, untouched or not, or of a "
+    + "touched one a held finder names (``spec_from_table``; a held zipimport finder of an "
+    + "untouched archive is asked as it stands, ``NATIVE_ARCHIVE``) gives zipimport's code a "
+    + "directory cache of the lookup's own (``restored_archive.LOOKUP.cache``, which "
+    + "``archive_scope`` sets while the lookup runs) holding a copy of the restored table "
     + "made for that lookup, so the lookup follows the program's edit as the run's does and no "
     + "edit reaches the loader's own table, another lookup or another thread; with no lookup "
     + "running (a child, or an overlay given no ``lookups``), ``spec_from_table`` asks a loader "
@@ -592,11 +598,12 @@ REMOTE_STATE = (
     + "of a run comes before the update, push or pull it reports."
 )
 TERMINAL = (
-    "It opens the process's terminal to read a credential prompt's code, as ``getpass`` opens "
-    + "it (``remote.terminal``): ``/dev/tty``, or the terminal on stdin by the name the kernel "
-    + "gives it (``os.ttyname``), never a workspace or cache path, and no write of a run lands "
-    + "on a terminal device. A prediction and its run read the code the same way, so the same "
-    + "keys give each the same answer for a remote row."
+    "It opens the process's terminal to read a credential prompt's code (``remote.terminal``): "
+    + "``/dev/tty``, as ``getpass`` opens it, or, where that does not open and stdin is a "
+    + "terminal, that terminal by the name the kernel gives it (``os.ttyname``), never a "
+    + "workspace or cache path, and no write of a run lands on a terminal device. A prediction "
+    + "and its run read the code the same way, so the same keys give each the same answer for a "
+    + "remote row."
 )
 
 REASONS: tuple[str, ...] = (
@@ -1604,8 +1611,10 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         "WorkerPool._restamp_user_code_files": {"_file_stamp(path)": NOT_PREDICTED},
         "WorkerPool._stamp_coordinator_user_code": {
             "_file_stamp(path)": NOT_PREDICTED,
+            "_stamped_file": NOT_PREDICTED,
             "worker.user_code_files()": NOT_PREDICTED,
         },
+        "WorkerPool.record_user_code_files": {"_stamped_file": NOT_PREDICTED},
         "WorkerPool._replace_executor": {
             "executor_core.create_executor(self._max_workers, idle_timeout_s=idle_timeout_s)": NOT_PREDICTED,
             "executor_core.create_fresh_executor(self._max_workers, idle_timeout_s=idle_timeout_s)": NOT_PREDICTED,
@@ -1629,11 +1638,10 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         },
         "_archive_of": {"os.stat(parent)": NOT_PREDICTED},
         "_file_stamp": {
-            "_archive_of(path)": NOT_PREDICTED,
             "os.stat(path)": NOT_PREDICTED,
-            "os.stat(path) #2": NOT_PREDICTED,
             "pathlib.Path(path).read_bytes()": NOT_PREDICTED,
         },
+        "_stamped_file": {"_archive_of(path)": NOT_PREDICTED, "os.stat(path)": NOT_PREDICTED},
     },
     "cli/helpers.py": {
         "own_member_skip": {
@@ -1655,9 +1663,11 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         },
     },
     "restored_load.py": {
-        "Overlay._archive": {
-            "_zipimport.zipimporter(entry)": NATIVE_ARCHIVE,
-            "_zipimport.zipimporter": PATCH_KEPT,
+        "Overlay.__init__": {"_external.PathFinder._path_importer_cache": PROBE_DISK},
+        "Overlay._archive": {"_zipimport.zipimporter(entry)": NATIVE_ARCHIVE},
+        "Overlay._patch_pkgutil": {
+            "vars(held)['extend_path']": PATCH_KEPT,
+            "vars(held)['get_importer']": PATCH_KEPT,
         },
         "Overlay._route": {
             "hook": PATCH_KEPT,
@@ -1804,9 +1814,9 @@ DELEGATED_CONTENT = {
     ("restored_load.py", "Overlay.entry_spec", "finder.find_spec(name, target)"): NATIVE_ARCHIVE,
 }
 """The content reads a named exception lets read, the two calls of one delegation: the finder
-zipimport's own path hook makes for an unchanged archive (a held one needs no making), and
-Python's own zipimporter asked for such an archive, so package readers see its loader. Each is
-pinned in its sense around its call, and its test around the native route each route gives
+zipimport's own path hook makes for an unchanged archive in a child (a held one needs no making),
+and Python's own zipimporter asked for such an archive, so package readers see its loader. Each
+is held on its route, and each route's test by its conditions as written
 (``test_the_native_archive_exceptions_are_the_calls_their_tests_guard``)."""
 
 EXCEPTIONS: dict[str, dict[str, tuple[str, ...]]] = {
@@ -1834,7 +1844,8 @@ EXCEPTIONS: dict[str, dict[str, tuple[str, ...]]] = {
     "engine/worker_pool.py": {
         "WorkerPool._stamp_coordinator_user_code": ("worker.user_code_files()",),
         "_archive_of": ("os.stat(parent)",),
-        "_file_stamp": ("os.stat(path)", "os.stat(path) #2", "pathlib.Path(path).read_bytes()"),
+        "_file_stamp": ("os.stat(path)", "pathlib.Path(path).read_bytes()"),
+        "_stamped_file": ("os.stat(path)",),
     },
     "executor/admission.py": {
         "_native_environment": ("importlib.machinery.BuiltinImporter.find_spec('posix')",),
@@ -1961,7 +1972,9 @@ EXCEPTIONS: dict[str, dict[str, tuple[str, ...]]] = {
         ),
     },
     "restored_load.py": {
-        "Overlay._archive": ("_zipimport.zipimporter(entry)", "_zipimport.zipimporter"),
+        "Overlay.__init__": ("_external.PathFinder._path_importer_cache",),
+        "Overlay._archive": ("_zipimport.zipimporter(entry)",),
+        "Overlay._patch_pkgutil": ("vars(held)['extend_path']", "vars(held)['get_importer']"),
         "Overlay._route": ("hook", "hook #2", "hook #3", "hook(entry)"),
         "Overlay.entry_spec": (
             "finder.find_spec(name, target)",
@@ -2600,10 +2613,11 @@ CHILD_CACHES = (
     + "there, so this process's import caches stay as they were; it writes no file."
 )
 TERMINAL_OPEN = (
-    "It opens the process's terminal for reading and writing, as ``getpass`` opens it, to show a "
-    + "credential prompt and read its code (``remote.terminal``): ``/dev/tty``, or the terminal on "
-    + "stdin by its name. It writes only the prompt to that terminal and sets its echo, which it "
-    + "puts back: never a workspace or cache path."
+    "It opens the process's terminal for reading and writing, to show a credential prompt and "
+    + "read its code (``remote.terminal``): ``/dev/tty``, as ``getpass`` opens it, or, where that "
+    + "does not open and stdin is a terminal, that terminal by its name (``os.ttyname``). It "
+    + "writes only the prompt to that terminal and sets its echo, which it puts back: never a "
+    + "workspace or cache path."
 )
 
 WRITE_REASONS: tuple[str, ...] = (
@@ -3932,21 +3946,14 @@ touch, with no digest the backend holds for it."""
 
 _NATIVE_ROUTES = {
     "Overlay._route": frozenset({"self._untouched(found)"}),
-    "Overlay._archive": frozenset(
-        {
-            "self._untouched(found)",
-            "self._archives.runs_own_code() or self._lookups is None",
-            "self._cached_as_it_stands(spelled, mode, found.path)",
-        }
-    ),
+    "Overlay._archive": frozenset({"self._lookups is None", "self._untouched(found)"}),
 }
 """Each function of ``restored_load`` that makes the native route, with the test under which it
-makes it (a flag it binds once read as its value, ``_helper_bound_once``): of a zipimport finder
-the process holds (``Overlay._route``) where the archive is untouched, and of the finder
-zipimport's own hook makes (``Overlay._archive``) where, too, no code of the program's can run
-in a parent's lookup (``Archives.runs_own_code``; a child, given no ``lookups``, shares
-zipimport's cache as the run's imports do), and zipimport's directory cache in this process
-holds no directory of the archive or the one the backend reads of it."""
+makes it: of a zipimport finder the process holds (``Overlay._route``) where the archive is
+untouched, and of the finder zipimport's own hook makes (``Overlay._archive``) where, too, the
+lookup is a child's, given no ``lookups``: a new interpreter, whose zipimport cache holds what
+its own imports read and which its lookups share as the run's imports do. The parent's lookup,
+given ``archive_scope``, reads every archive on the hook route through the backend."""
 
 
 def _helper_conditions(test: ast.expr) -> frozenset[str]:
@@ -3964,53 +3971,6 @@ def _helper_conditions(test: ast.expr) -> frozenset[str]:
             return frozenset({ast.unparse(ast.Compare(held, [op], [none]))})
         case _:
             return frozenset({ast.unparse(test)})
-
-
-def _helper_bound_once(function: Function) -> dict[str, ast.expr]:
-    """The names ``function``'s own body binds once, by an assignment to that name alone, and
-    that nothing in the function binds otherwise (a parameter, another target, a capture, an
-    import, a definition), each with the value it binds."""
-    binds = collections.Counter[str]()
-    for node in ast.walk(function):
-        match node:
-            case ast.Name(id=name, ctx=ast.Store()) | ast.arg(arg=name):
-                binds[name] += 1
-            case (
-                ast.ExceptHandler(name=str(name))
-                | ast.MatchAs(name=str(name))
-                | ast.MatchStar(name=str(name))
-                | ast.FunctionDef(name=name)
-                | ast.AsyncFunctionDef(name=name)
-                | ast.ClassDef(name=name)
-            ):
-                binds[name] += 1
-            case ast.Import(names=aliases) | ast.ImportFrom(names=aliases):
-                binds.update(alias.asname or alias.name.partition(".")[0] for alias in aliases)
-            case _:
-                pass
-    found = dict[str, ast.expr]()
-    for node in decide_path_resolution.own_nodes(function):
-        match node:
-            case ast.Assign(targets=[ast.Name(id=name)], value=value) if binds[name] == 1:
-                found[name] = value
-            case _:
-                pass
-    return found
-
-
-def _helper_flags_read(test: ast.expr, bound: Mapping[str, ast.expr]) -> ast.expr:
-    """``test`` with each name of ``bound`` it reads as a truth value (the test itself, a part of
-    an ``and`` or an ``or``, or under ``not``) read as the value bound to it
-    (``_helper_bound_once``: ``own`` as ``self._archives.runs_own_code()``)."""
-    match test:
-        case ast.Name(id=name) if name in bound:
-            return bound[name]
-        case ast.BoolOp(op=op, values=values):
-            return ast.BoolOp(op, [_helper_flags_read(value, bound) for value in values])
-        case ast.UnaryOp(op=ast.Not() as op, operand=operand):
-            return ast.UnaryOp(op, _helper_flags_read(operand, bound))
-        case _:
-            return test
 
 
 def _helper_lines_run_there(statement: ast.stmt) -> set[int]:
@@ -4031,17 +3991,12 @@ def _helper_lines_run_there(statement: ast.stmt) -> set[int]:
 
 
 def _helper_guarded_lines(
-    block: list[ast.stmt],
-    held: frozenset[str],
-    required: frozenset[str],
-    bound: Mapping[str, ast.expr] | None = None,
+    block: list[ast.stmt], held: frozenset[str], required: frozenset[str]
 ) -> set[int]:
     """The lines of the statements of ``block``, and of the blocks in them, where the ``if``
     tests whose body holds them hold every condition of ``required`` (``_helper_conditions``),
-    ``held`` those of the tests around ``block``, each flag of ``bound`` read as its value
-    (``_helper_flags_read``); a function or a lambda defined there runs later, so its body holds
-    none of them (``_helper_lines_run_there``)."""
-    flags = bound or {}
+    ``held`` those of the tests around ``block``; a function or a lambda defined there runs
+    later, so its body holds none of them (``_helper_lines_run_there``)."""
     found = set[int]()
     for statement in block:
         if required <= held:
@@ -4049,29 +4004,28 @@ def _helper_guarded_lines(
             continue
         match statement:
             case ast.If(test=test, body=body, orelse=orelse):
-                tested = held | _helper_conditions(_helper_flags_read(test, flags))
-                found |= _helper_guarded_lines(body, tested, required, flags)
-                found |= _helper_guarded_lines(orelse, held, required, flags)
+                found |= _helper_guarded_lines(body, held | _helper_conditions(test), required)
+                found |= _helper_guarded_lines(orelse, held, required)
             case (
                 ast.For(body=body, orelse=orelse)
                 | ast.AsyncFor(body=body, orelse=orelse)
                 | ast.While(body=body, orelse=orelse)
             ):
-                found |= _helper_guarded_lines([*body, *orelse], held, required, flags)
+                found |= _helper_guarded_lines([*body, *orelse], held, required)
             case ast.With(body=body) | ast.AsyncWith(body=body):
-                found |= _helper_guarded_lines(body, held, required, flags)
+                found |= _helper_guarded_lines(body, held, required)
             case (
                 ast.Try(body=body, handlers=handlers, orelse=orelse, finalbody=finally_)
                 | ast.TryStar(body=body, handlers=handlers, orelse=orelse, finalbody=finally_)
             ):
                 inner = [*body, *orelse, *finally_]
                 inner.extend(part for handler in handlers for part in handler.body)
-                found |= _helper_guarded_lines(inner, held, required, flags)
+                found |= _helper_guarded_lines(inner, held, required)
             case ast.Match(cases=cases):
                 inner = [part for case in cases for part in case.body]
-                found |= _helper_guarded_lines(inner, held, required, flags)
+                found |= _helper_guarded_lines(inner, held, required)
             case ast.ClassDef(body=body):
-                found |= _helper_guarded_lines(body, held, required, flags)
+                found |= _helper_guarded_lines(body, held, required)
             case _:
                 pass
     return found
@@ -4104,41 +4058,65 @@ def _helper_native_arm_lines(function: Function) -> set[int]:
     return found
 
 
-def _helper_native_lines(function: Function) -> set[int]:
-    """The lines where ``function``'s body makes the native route: a tuple whose first item is
-    ``'native'``."""
-    return {
-        node.lineno
-        for statement in function.body
-        for node in ast.walk(statement)
-        if isinstance(node, ast.Tuple)
-        and node.elts
-        and isinstance(node.elts[0], ast.Constant)
-        and node.elts[0].value == "native"
-    }
-
-
-def _helper_under_test(function: Function, test: frozenset[str]) -> set[int]:
-    """The lines of ``function`` its tests guard with every condition of ``test``, a flag it
-    binds once read as its value (``_helper_guarded_lines``, ``_helper_bound_once``)."""
-    return _helper_guarded_lines(function.body, frozenset(), test, _helper_bound_once(function))
+def _helper_native_places(
+    node: ast.AST, qualname: str, function: bool, found: dict[str, set[int]]
+) -> None:
+    """Note in ``found``, by the qualified name of the function or class body whose code holds it
+    (``qualname``, a function's where ``function``; ``<module>`` outside both), each line under
+    ``node`` that names the native route: the constant ``'native'``, whatever holds it (a tuple,
+    a list, a name bound to it), but in a ``match`` pattern, which only tests a route, and in an
+    annotation or a type alias, which only names one. A decorator, a default and a base run
+    where their definition stands."""
+    match node:
+        case ast.Constant(value="native"):
+            found.setdefault(qualname, set()).add(node.lineno)
+        case ast.FunctionDef() | ast.AsyncFunctionDef() | ast.ClassDef():
+            outer = [
+                *node.decorator_list,
+                *(
+                    node.bases + [keyword.value for keyword in node.keywords]
+                    if isinstance(node, ast.ClassDef)
+                    else node.args.defaults
+                    + [default for default in node.args.kw_defaults if default is not None]
+                ),
+            ]
+            for part in outer:
+                _helper_native_places(part, qualname, function, found)
+            inner = (
+                node.name
+                if qualname == "<module>"
+                else f"{qualname}.<locals>.{node.name}"
+                if function
+                else f"{qualname}.{node.name}"
+            )
+            for statement in node.body:
+                _helper_native_places(statement, inner, not isinstance(node, ast.ClassDef), found)
+        case ast.match_case(guard=guard, body=body):
+            for part in [*([] if guard is None else [guard]), *body]:
+                _helper_native_places(part, qualname, function, found)
+        case ast.AnnAssign(target=target, value=value):
+            for part in [target, *([] if value is None else [value])]:
+                _helper_native_places(part, qualname, function, found)
+        case ast.TypeAlias():
+            pass
+        case _:
+            for child in ast.iter_child_nodes(node):
+                _helper_native_places(child, qualname, function, found)
 
 
 def _helper_native_routes_guarded(tree: ast.Module) -> bool:
-    """Whether the functions and methods of ``tree`` (``restored_load``) that make the native route
-    (``_helper_native_lines``) are those ``_NATIVE_ROUTES`` names, and each makes it only where
-    its tests hold its own test there (``_helper_under_test``)."""
-    functions = [(node.name, node) for node in tree.body if isinstance(node, ast.FunctionDef)] + [
-        (f"{node.name}.{member.name}", member)
-        for node in tree.body
-        if isinstance(node, ast.ClassDef)
-        for member in node.body
-        if isinstance(member, ast.FunctionDef)
-    ]
-    made = {name: function for name, function in functions if _helper_native_lines(function)}
-    return made.keys() == _NATIVE_ROUTES.keys() and all(
-        _helper_native_lines(function) <= _helper_under_test(function, _NATIVE_ROUTES[name])
-        for name, function in made.items()
+    """Whether the functions of ``tree`` (``restored_load``) that name the native route
+    (``_helper_native_places``) are those ``_NATIVE_ROUTES`` names, and each names it only where
+    its tests hold its own test there (``_helper_guarded_lines``): a native route the code makes
+    elsewhere, in any spelling, a function nested in one of those included, fails."""
+    found = dict[str, set[int]]()
+    _helper_native_places(tree, "<module>", False, found)
+    return found.keys() == _NATIVE_ROUTES.keys() and all(
+        lines
+        <= _helper_guarded_lines(
+            _helper_function(tree, name).body, frozenset(), _NATIVE_ROUTES[name]
+        )
+        for name, lines in found.items()
     )
 
 
@@ -4150,7 +4128,7 @@ def _helper_on_the_native_route(tree: ast.Module, found: Reads, qualname: str, k
     function = _helper_function(tree, qualname)
     test = _NATIVE_ROUTES.get(qualname)
     route = _helper_native_arm_lines(function) | (
-        set[int]() if test is None else _helper_under_test(function, test)
+        set[int]() if test is None else _helper_guarded_lines(function.body, frozenset(), test)
     )
     lines = [
         call.line
@@ -4172,11 +4150,11 @@ def _helper_holds_native_test(function: Function) -> bool:
 _UNTOUCHED = "found.reached and (not found.touched) and (self.backend.digest(found.path) is None)"
 """``Overlay._untouched``'s test, as ``ast.unparse`` writes it."""
 
-_HOOKS_FINDER = (
-    "self._untouched(found) and (own or self._lookups is None) and "
-    + "self._cached_as_it_stands(spelled, mode, found.path)"
-)
+_HOOKS_FINDER = "self._lookups is None and self._untouched(found)"
 """``Overlay._archive``'s test of the native route, as ``ast.unparse`` writes it."""
+
+_CACHED = "self._cached_as_it_stands(spelled, mode, found.path)"
+"""The stale-cache check the parent's native route held before it went."""
 
 
 @pytest.mark.parametrize(
@@ -4251,14 +4229,45 @@ _HOOKS_FINDER = (
             id="the-native-call-in-another-routes-arm",
         ),
         pytest.param(
-            "Overlay._archive",
+            "Overlay._route",
             [
                 (
-                    _HOOKS_FINDER,
-                    "self._cached_as_it_stands(spelled, mode, found.path) and "
-                    + "(own or self._lookups is None) and self._untouched(found)",
+                    "    if is_zipimporter(finder):\n",
+                    "    if filesystem_loaders(finder) is None:\n"
+                    + "        return ['native', finder]\n"
+                    + "    if is_zipimporter(finder):\n",
                 )
             ],
+            False,
+            id="a-native-route-spelled-as-a-list",
+        ),
+        pytest.param(
+            "Overlay._route",
+            [
+                (
+                    "    if is_zipimporter(finder):\n",
+                    "    kind = 'native'\n    if is_zipimporter(finder):\n",
+                )
+            ],
+            False,
+            id="a-native-route-named-by-a-constant-bound-outside-its-test",
+        ),
+        pytest.param(
+            "Overlay._route",
+            [
+                (
+                    "if self._untouched(found):\n",
+                    "if self._untouched(found):\n"
+                    + "            def later():\n"
+                    + "                return ('native', finder)\n",
+                )
+            ],
+            False,
+            id="a-native-route-made-by-a-function-defined-under-its-test",
+        ),
+        pytest.param(
+            "Overlay._archive",
+            [(_HOOKS_FINDER, "self._untouched(found) and self._lookups is None")],
             True,
             id="the-hooks-finders-test-in-another-order",
         ),
@@ -4266,31 +4275,51 @@ _HOOKS_FINDER = (
             "Overlay._archive",
             [(_HOOKS_FINDER, "True")],
             False,
-            id="the-hooks-finder-made-for-every-archive",
+            id="the-hooks-finder-made-in-every-lookup",
         ),
         pytest.param(
             "Overlay._archive",
-            [(_HOOKS_FINDER, "not " + _HOOKS_FINDER)],
+            [(_HOOKS_FINDER, "self._lookups is None and (not self._untouched(found))")],
             False,
             id="the-hooks-finder-made-where-the-archive-is-touched",
         ),
         pytest.param(
             "Overlay._archive",
-            [(" and self._cached_as_it_stands(spelled, mode, found.path)", "")],
+            [(_HOOKS_FINDER, "self._untouched(found)")],
             False,
-            id="the-hooks-finder-made-where-zipimports-cache-holds-another-directory",
+            id="the-parents-hook-finder-put-back-as-at-48d07215",
         ),
         pytest.param(
             "Overlay._archive",
-            [(" and (own or self._lookups is None)", "")],
+            [(_HOOKS_FINDER, "self._untouched(found) and " + _CACHED)],
             False,
-            id="the-hooks-finder-made-where-the-programs-code-can-run-in-a-parents-lookup",
+            id="the-parents-hook-finder-put-back-with-the-cache-check",
         ),
         pytest.param(
             "Overlay._archive",
-            [("own = self._archives.runs_own_code()", "own = True")],
+            [
+                (
+                    "    if " + _HOOKS_FINDER,
+                    "    own = self._archives.runs_own_code()\n"
+                    + "    if self._untouched(found) and (own or self._lookups is None) and "
+                    + _CACHED,
+                )
+            ],
             False,
-            id="the-hooks-finder-made-with-its-flag-bound-to-true",
+            id="the-parents-hook-finder-put-back-as-at-0dcdde6f",
+        ),
+        pytest.param(
+            "Overlay._archive",
+            [
+                (
+                    _HOOKS_FINDER,
+                    "self._untouched(found) and (self._lookups is None or "
+                    + "self._lookups.runs_own_code()) and "
+                    + _CACHED,
+                )
+            ],
+            False,
+            id="the-parents-hook-finder-put-back-where-no-program-code-runs",
         ),
         pytest.param(
             "Overlay._archive",
@@ -4318,17 +4347,17 @@ def test_the_native_archive_exceptions_are_the_calls_their_tests_guard(
     guarded: bool,
 ) -> None:
     """The content reads exceptions name (``DELEGATED_CONTENT``) are the native archive
-    delegation's two calls, each once and on the native route: the finder zipimport's own hook
-    makes, under the test under which ``Overlay._archive`` makes that route, and the native
-    zipimporter asked in ``Overlay.entry_spec``'s arm of it. Each function that makes the route
-    is one ``_NATIVE_ROUTES`` names, and makes it only under its own test there, a flag it binds
-    once read as its value: ``Overlay._untouched``, and for the hook's finder also
-    ``Archives.runs_own_code`` (or a child's lookup) and ``Overlay._cached_as_it_stands``.
-    ``_untouched``'s test holds every condition of ``_NATIVE_TEST``, in whatever order, grouping
-    or spelling. A test that drops a condition, its ``not`` or its ``None``, a flag bound to
-    another value, a native route made apart from its test or by another function, or a call
-    made off the route, so that an excepted key names another call, fails here, though
-    ``CHECKS`` sees the same attributes asked."""
+    delegation's two calls, each made once and on the native route: the finder zipimport's own
+    hook makes, under the test under which ``Overlay._archive`` makes that route, and the native
+    zipimporter asked in ``Overlay.entry_spec``'s arm of it. The constant ``'native'`` stands only
+    in the functions ``_NATIVE_ROUTES`` names, and in each only where the tests around it hold,
+    as parts of an ``and``, every condition of that function's test: ``Overlay._untouched``, and
+    for the hook's finder also a child's lookup (``self._lookups is None``), so the parent's
+    ``_archive`` makes no native route. ``_untouched``'s own test holds every condition of
+    ``_NATIVE_TEST``, in whatever order, grouping or spelling. A condition dropped, negated or
+    replaced, the route named elsewhere (in a function nested in a route's too), or a call made
+    off the route fails here. A condition is read by its text, not by what a function it calls
+    answers, which the behaviour rows hold, and ``CHECKS`` sees the same attributes either way."""
     module = "restored_load.py"
     tree = _helper_mutated(module, function, changes)
     found = decide_path_scan.module_reads(read_contexts[module], tree)
@@ -4393,6 +4422,81 @@ def test_a_function_defined_under_the_native_test_holds_none_of_it(
 
     assert (line in _helper_guarded_lines(function.body, frozenset(), _NATIVE_TEST)) == guarded, (
         "a call deferred under the native test is not guarded by it"
+    )
+
+
+def _helper_reaching_subclasses(tree: ast.Module, found: Reads) -> list[str]:
+    """The name of each class of ``tree`` with a base the scan reads as a read held as a value
+    there (``found``: ``restored_archive.Loader``, whose base is zipimport's path hook) that runs
+    its base's code where an instance is made or asked: it defines no ``__init__`` of its own,
+    so making one runs a base's, or its body calls ``super()``. Such code reads what the base
+    reads, where no call the scan holds stands."""
+    held = {(call.line, call.call) for calls in found.raw.values() for call in calls}
+    return sorted(
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef)
+        and any((base.lineno, ast.unparse(base)) in held for base in node.bases)
+        and (
+            not any(
+                isinstance(member, ast.FunctionDef | ast.AsyncFunctionDef)
+                and member.name == "__init__"
+                for member in node.body
+            )
+            or any(
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Name)
+                and call.func.id == "super"
+                for call in ast.walk(node)
+            )
+        )
+    )
+
+
+def test_no_subclass_of_a_read_runs_its_bases_code(
+    sources: dict[str, ast.Module], reads: dict[str, Reads]
+) -> None:
+    """A class of a guarded module whose base is a read held as a value (zipimport's path hook,
+    ``restored_archive.Loader``'s) makes an instance and answers its methods with code of its
+    own, or through a call the guard holds (``Loader._through``): a base's ``__init__`` or a
+    method reached through ``super()`` would read what zipimport's reads, which no listed call
+    names."""
+    reaching = {
+        module: names
+        for module in MODULES
+        if (names := _helper_reaching_subclasses(sources[module], reads[module]))
+    }
+
+    assert reaching == {}, f"give these classes an __init__ of their own and no super(): {reaching}"
+
+
+@pytest.mark.parametrize(
+    ("changes", "reaching"),
+    [
+        pytest.param([], [], id="control-the-loader-reads-none-of-its-bases-code"),
+        pytest.param(
+            [
+                (
+                    "    self.archive = archive\n",
+                    "    super().__init__(archive)\n    self.archive = archive\n",
+                )
+            ],
+            ["Loader"],
+            id="the-loaders-init-runs-zipimporters",
+        ),
+    ],
+)
+def test_a_subclass_of_a_read_that_runs_its_bases_init_is_reported(
+    read_contexts: dict[str, ReadContext], changes: list[tuple[str, str]], reaching: list[str]
+) -> None:
+    """``restored_archive.Loader``'s ``__init__`` reads nothing (``RESTORED_TABLE``): one that
+    calls zipimporter's, which reads the archive's directory, is reported."""
+    module = "restored_archive.py"
+    tree = _helper_mutated(module, "Loader.__init__", changes)
+    found = decide_path_scan.module_reads(read_contexts[module], tree)
+
+    assert _helper_reaching_subclasses(tree, found) == reaching, (
+        "a subclass of zipimport's hook runs none of its base's code"
     )
 
 
@@ -5500,6 +5604,60 @@ function that returns a view."""
             id="a-path-hook-of-a-slice-called",
         ),
         pytest.param(
+            "def f(entry):\n    for i, hook in enumerate(sys.path_hooks):\n"
+            + "        return hook(entry)\n",
+            ["hook"],
+            id="a-path-hook-an-enumerations-loop-binds",
+        ),
+        pytest.param(
+            "def f(entry):\n    hooks = sys.path_hooks\n    for hook in hooks:\n"
+            + "        return hook(entry)\n",
+            ["hook"],
+            id="a-path-hook-of-a-name-bound-to-them",
+        ),
+        pytest.param(
+            "HOOKS = sys.path_hooks\n\n\ndef f(entry):\n    for hook in HOOKS:\n"
+            + "        return hook(entry)\n",
+            ["hook"],
+            id="a-path-hook-of-a-name-the-module-binds-to-them",
+        ),
+        pytest.param(
+            "def f(entry):\n    for hook in filter(None, sys.path_hooks):\n"
+            + "        return hook(entry)\n",
+            ["hook"],
+            id="a-path-hook-of-a-filtered-copy",
+        ),
+        pytest.param(
+            "def f(entry):\n    for hook in sys.path_hooks.copy():\n        return hook(entry)\n",
+            ["hook"],
+            id="a-path-hook-of-a-copy-made-by-its-method",
+        ),
+        pytest.param(
+            "def f(entry):\n    return next(iter(sys.path_hooks))(entry)\n",
+            ["next(iter(sys.path_hooks))"],
+            id="a-path-hook-taken-as-the-next-of-them",
+        ),
+        pytest.param(
+            "def f(entry):\n    return [*sys.path_hooks][0](entry)\n",
+            ["[*sys.path_hooks][0]"],
+            id="a-path-hook-of-a-display-that-unpacks-them",
+        ),
+        pytest.param(
+            "def f(entry):\n    first, *rest = sys.path_hooks\n    return first(entry)\n",
+            ["first"],
+            id="a-path-hook-an-unpacking-binds",
+        ),
+        pytest.param(
+            "def f(entry):\n    hook = sys.path_hooks[0]\n    return hook(entry)\n",
+            ["sys.path_hooks[0]", "hook"],
+            id="a-path-hook-bound-to-a-name-and-called",
+        ),
+        pytest.param(
+            "def f(entry):\n    for i in range(len(sys.path_hooks)):\n        return i\n",
+            [],
+            id="control-a-count-of-the-path-hooks",
+        ),
+        pytest.param(
             "def f(entry):\n    return sys.path_hooks[0] is zipimport.zipimporter\n",
             [],
             id="a-path-hook-taken-by-its-place-and-compared",
@@ -5520,6 +5678,28 @@ function that returns a view."""
             + "    return type(finder) is zipimport.zipimporter\n",
             ["zipimport.zipimporter"],
             id="zipimports-path-hook-held-and-compared",
+        ),
+        pytest.param(
+            "def f(entry):\n    return pkgutil.get_importer(entry)\n",
+            ["pkgutil.get_importer"],
+            id="pkgutils-importer-of-an-entry-asked",
+        ),
+        pytest.param(
+            "def f(entry):\n"
+            + "    return importlib.machinery.PathFinder._path_importer_cache(entry)\n",
+            ["importlib.machinery.PathFinder._path_importer_cache"],
+            id="path-finders-cached-finder-of-an-entry-asked",
+        ),
+        pytest.param(
+            "_ext = sys.modules['_frozen_importlib_external']\n\n\n"
+            + "def f(entry):\n    return _ext.PathFinder._path_hooks(entry)\n",
+            ["_ext.PathFinder._path_hooks"],
+            id="the-import-systems-path-finder-asking-the-path-hooks",
+        ),
+        pytest.param(
+            "def f(entry):\n    return importlib.machinery.PathFinder.invalidate_caches()\n",
+            [],
+            id="control-another-method-of-the-path-finder",
         ),
         pytest.param(
             "def f(finder):\n    return finder._get_files()\n",

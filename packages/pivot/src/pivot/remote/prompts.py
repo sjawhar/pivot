@@ -21,7 +21,9 @@ wakes and looks at the terminal after each wait, whichever terminal it reads and
 terminal's `poll` shows, so the first Ctrl-C ends it with echo restored and stops the run, and no
 later prompt of that run shows; `_Terminal._interrupted` says how. A prompt on any other thread
 gets no Ctrl-C: echo comes back once the user presses Enter where the process waits for that
-thread, and stays off where the process ends at a prompt on a daemon thread."""
+thread. Where the process ends at a prompt on a daemon thread, echo stays off, and a prompt that
+reads stdin's own descriptor also leaves its terminal non-canonical (`VMIN` and `VTIME` 0,
+literal next disabled), so a read there no longer waits for a line."""
 
 from __future__ import annotations
 
@@ -153,31 +155,20 @@ class Asker:
         self._answers.end()
 
 
-def _at_stdin(prompt: str) -> str | None:
-    """The code for `prompt` read where `getpass` would read stdin's terminal as a run's prompt
-    reads it there (`terminal.read_code_at_stdin`), so a prediction and a run read the same code
-    for the same input: `getpass` reads stdin's own description, which another program may have
-    left non-blocking, where a run reads the terminal by its name or reads that description in
-    non-canonical mode. None where `getpass` reads, as it does where the reader cannot set the
-    terminal's attributes, as a run's prompt then falls back to it."""
-    try:
-        return terminal.read_code_at_stdin(prompt)
-    except terminal.NoTerminalError:
-        return None
-
-
 def prompt_for(answer: concurrent.futures.Future[str], prompt: str) -> None:
-    """On the thread that shows the prompt: give `answer` the code `getpass` reads for `prompt`
-    (`_at_stdin` where it would read stdin's terminal); where the prompt fails, fail `answer`
-    with why; where an interrupt ends the prompt, or lands as `answer` turns running or as the
-    prompt returns before its code reached `answer`, fail `answer` as stopped and let the
-    interrupt go on there, so the request goes on though nothing ends its asking. What settled
-    `answer` first, its request given up while the prompt read included, stands."""
+    """On the thread that shows the prompt: give `answer` the code `getpass` reads for `prompt`,
+    read as a run's prompt reads it where `getpass` would read stdin's terminal
+    (`terminal.read_code_at_stdin`), so a prediction and a run read the same code for the same
+    keys; where the prompt fails, fail `answer` with why; where an interrupt ends the prompt, or
+    lands as `answer` turns running or as the prompt returns before its code reached `answer`,
+    fail `answer` as stopped and let the interrupt go on there, so the request goes on though
+    nothing ends its asking. What settled `answer` first, its request given up while the prompt
+    read included, stands."""
     try:
         if not answer.set_running_or_notify_cancel():
             return
         try:
-            code = _at_stdin(prompt)
+            code = terminal.read_code_at_stdin(prompt)
             if code is None:
                 code = getpass.getpass(prompt)
         except (KeyboardInterrupt, SystemExit):
