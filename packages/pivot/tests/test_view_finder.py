@@ -5,6 +5,7 @@ it starts with them (`overlay_child`), and its own lookups through a prediction'
 import contextlib
 import errno
 import importlib.machinery
+import io
 import os
 import pathlib
 import sys
@@ -38,15 +39,16 @@ if TYPE_CHECKING:
 _EXTENSION = importlib.machinery.EXTENSION_SUFFIXES[0]
 _DATA = b"\x7fELF not a real extension, never loaded\n"
 _KEY = xxhash.xxh64(_DATA).hexdigest()
+_SIZE = len(_DATA)
 
 
-def _helper_link(root: pathlib.Path, key: str) -> restore_record.Restored:
-    """A restored file of object `key`, checked out as a symlink to that object in the cache under
-    `root`."""
+def _helper_link(root: pathlib.Path, key: str, size: int = _SIZE) -> restore_record.Restored:
+    """A restored file of object `key`, `size` bytes, checked out as a symlink to that object in
+    the cache under `root`."""
     return restore_record.Restored(
         pivot_types.FileHash(hash=key, isexec=False),
         None,
-        size=len(_DATA),
+        size=size,
         checkouts={
             "": restore_record.Checkout(
                 config.CheckoutMode.SYMLINK, cache.get_cache_path(root / "cache", key)
@@ -170,26 +172,46 @@ def test_a_child_whose_asks_cannot_be_served_gives_no_report_and_leaves_no_descr
     assert why is not None and why.startswith("OSError: "), why
 
 
+def _helper_restored_archive(
+    root: pathlib.Path, members: dict[str, bytes]
+) -> tuple[pathlib.Path, str, lock.ForeseenStores]:
+    """`<root>/lib.zip` as a stage's restore leaves it, holding `members`, checked out as a link
+    to its object in the cache under `root`; that object's key; and a prediction's view of that
+    restore. No archive stands at that path on the disk."""
+    held = io.BytesIO()
+    with zipfile.ZipFile(held, "w") as written:
+        for name, data in members.items():
+            written.writestr(name, data)
+    data = held.getvalue()
+    key = xxhash.xxh64(data).hexdigest()
+    target = cache.get_cache_path(root / "cache", key)
+    target.parent.mkdir(parents=True)
+    target.write_bytes(data)
+    view = workspace.Foreseen.empty()
+    archive = root / "lib.zip"
+    view.restore(archive, _helper_link(root, key, len(data)))
+    return archive, key, lock.ForeseenStores(cache.Published(root / "cache"), view)
+
+
 def test_archive_byte_checks_reuse_a_digest_without_retaining_the_archive_bytes(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A lookup through a prediction's view reads the archive. Its byte fact is checked across
-    stage scopes through that view, retaining a digest rather than the archive's bytes; a
-    16 MiB archive therefore occupies less than 1 MiB once those reads return."""
+    """A lookup through a prediction's view of a search path archive a restore leaves reads it
+    with Pivot's own loader. Its byte fact is checked across stage scopes through that view,
+    retaining a digest rather than the archive's bytes; a 16 MiB archive therefore occupies less
+    than 1 MiB once those reads return."""
     root = tmp_path.resolve()
-    archive = root / "lib.zip"
-    with zipfile.ZipFile(archive, "w") as written:
-        written.writestr("vr_za.py", "A = 1\n")
-        written.writestr("vr_zb.py", "B = 1\n")
-        written.writestr("large.bin", b"x" * 2**24)
+    archive, key, stores = _helper_restored_archive(
+        root, {"vr_za.py": b"A = 1\n", "vr_zb.py": b"B = 1\n", "large.bin": b"x" * 2**24}
+    )
     monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
     sys.path_importer_cache.pop(str(archive), None)
-    stores = lock.ForeseenStores(cache.Published(root / "cache"), workspace.Foreseen.empty())
 
     tracemalloc.start()
     try:
         found = view_finder.find_spec("vr_za", [str(archive)], stores)
         assert found is not None and found.origin == str(archive / "vr_za.py")
+        assert type(found.loader) is restored_archive.Loader
         del found
         with fingerprint.stage_fingerprint_scope("p/one", stores):
             first = fingerprint.import_read("bytes", str(archive))
@@ -199,46 +221,38 @@ def test_archive_byte_checks_reuse_a_digest_without_retaining_the_archive_bytes(
     finally:
         tracemalloc.stop()
 
-    assert first == second == xxhash.xxh64(archive.read_bytes()).hexdigest()
+    assert first == second == key
     assert retained < 2**20, retained
 
 
 def test_later_lookups_through_a_view_read_only_the_members_of_a_search_path_archive(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The first lookup through a prediction's view that records its facts reads a search path
-    archive the run's writes leave untouched whole, for the digest its bytes fact answers; each
-    later lookup through that view keeps that digest, and zipimport's own finder reads only the
-    archive's directory and the members it selects: a 16 MiB archive peaks below 1 MiB in
+    """The first lookup through a prediction's view of a search path archive a restore leaves
+    reads its directory; each later lookup through that view keeps that directory and reads,
+    with Pivot's own loader, only the members it selects: a 16 MiB archive peaks below 1 MiB in
     each."""
     root = tmp_path.resolve()
-    archive = root / "lib.zip"
-    with zipfile.ZipFile(archive, "w") as written:
-        written.writestr("vr_za.py", "A = 1\n")
-        written.writestr("large.bin", b"x" * 2**24)
+    archive, _key, stores = _helper_restored_archive(
+        root, {"vr_za.py": b"A = 1\n", "large.bin": b"x" * 2**24}
+    )
     monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
     sys.path_importer_cache.pop(str(archive), None)
-    stores = lock.ForeseenStores(cache.Published(root / "cache"), workspace.Foreseen.empty())
-    facts = dict[tuple[str, str], object]()
-
-    def observe(op: str, key: str, answer: object) -> None:
-        facts.setdefault((op, key), answer)
-
-    first = view_finder.find_spec("vr_za", [str(archive)], stores, observe=observe)
+    first = view_finder.find_spec("vr_za", [str(archive)], stores)
     assert first is not None and first.origin == str(archive / "vr_za.py")
     del first
 
     tracemalloc.start()
     try:
         for _ in range(3):
-            found = view_finder.find_spec("vr_za", [str(archive)], stores, observe=observe)
+            found = view_finder.find_spec("vr_za", [str(archive)], stores)
             assert found is not None and found.origin == str(archive / "vr_za.py")
+            assert type(found.loader) is restored_archive.Loader
             del found
         _retained, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
 
-    assert facts[("bytes", str(archive))] == xxhash.xxh64(archive.read_bytes()).hexdigest()
     assert peak < 2**20, peak
 
 
@@ -251,10 +265,11 @@ def test_a_held_zipimporters_lookup_keeps_no_directory_a_later_lookup_lacks(
 ) -> None:
     """A lookup through a prediction's view of `vr_zk` in `lib.zip`, which the run's writes leave
     untouched, asks the zipimporter this process holds for it, which reads the archive's directory
-    itself: the lookup records the digest of the archive's bytes and reads no directory. A later
-    lookup through that view, with no finder held, asks the finder zipimport's own path hook
-    makes, which reads the directory itself too, and finds the module: neither lookup reads the
-    directory through Pivot's table (`restored_archive.table`)."""
+    itself: the lookup records the digest of the archive's bytes and reads no directory through
+    Pivot's table (`restored_archive.table`). A later lookup through that view, with no finder
+    held, reads that table once, to find the directory zipimport's cache holds (the held finder
+    cached it) as the archive stands, and so asks the finder zipimport's own path hook makes,
+    which takes that directory, and finds the module."""
     root = tmp_path.resolve()
     archive = root / "lib.zip"
     with zipfile.ZipFile(archive, "w") as written:
@@ -269,6 +284,7 @@ def test_a_held_zipimporters_lookup_keeps_no_directory_a_later_lookup_lacks(
         facts.setdefault((op, key), answer)
 
     held = view_finder.find_spec("vr_zk", [str(archive)], stores, observe=observe)
+    held_tables = tables.call_count
     del sys.path_importer_cache[str(archive)]
     hooked = view_finder.find_spec("vr_zk", [str(archive)], stores)
 
@@ -276,7 +292,7 @@ def test_a_held_zipimporters_lookup_keeps_no_directory_a_later_lookup_lacks(
     assert facts[("bytes", str(archive))] == xxhash.xxh64(archive.read_bytes()).hexdigest()
     assert hooked is not None and hooked.origin == str(archive / "vr_zk.py")
     assert type(hooked.loader) is zipimport.zipimporter
-    assert tables.call_count == 0
+    assert (held_tables, tables.call_count) == (0, 1)
 
 
 def _helper_directory(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib.Path:

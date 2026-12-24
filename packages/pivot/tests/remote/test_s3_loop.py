@@ -275,17 +275,19 @@ def test_an_s3_request_with_no_loop_to_run_on_is_a_remote_error_and_leaves_no_de
         with monkeypatch.context() as refused:
             if ending == "thread-refused":
                 refused.setattr(threading.Thread, "start", refusing)
-            with pytest.raises(exceptions.RemoteError) as failed:
+            try:
                 asyncio.run(remote.read_batch({"0" * 16: keys.BytesReading()}))
+            except Exception as error:  # noqa: BLE001 - the error is the answer compared
+                failed = (isinstance(error, exceptions.RemoteError), str(error))
+            else:
+                failed = (False, "ran")
             left_open = sorted(os.listdir("/proc/self/fd"))
-        failed_message = str(failed.value)
-        del failed
         next_request = later()
         gc.collect()
 
     assert left_open == opened
     assert ended is None or ended.loop.is_closed()
-    assert failed_message == failure
+    assert failed == (True, failure)
     assert next_request == ("ran" if ended is None else failure)
     assert [
         str(warning.message) for warning in emitted if "was never awaited" in str(warning.message)

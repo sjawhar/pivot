@@ -12,15 +12,16 @@ that the prompt, the end of what waits for it or an interrupt settles, each on a
 own; the first settle stands, so a code typed into a prompt whose request was given up goes
 nowhere.
 
-Ctrl-C reaches only the main thread. There `getpass` restores the terminal's echo as the interrupt
-ends the prompt. Under `asyncio.run` the first Ctrl-C only cancels the main task while
-`getpass`'s read goes on, and the second ends the prompt; under a handler that raises at once,
-such as a worker's, the first ends it. A run's settle prompt is read by Pivot's own reader
-(`terminal.read_code`), which waits on the terminal and on wakes, so the first Ctrl-C ends it with
-echo restored and stops the run, and no later prompt of that run shows; `_Terminal._interrupted`
-says how. A prompt on any other thread gets no Ctrl-C: echo comes back once the user presses
-Enter where the process waits for that thread, and stays off where the process ends at a prompt
-on a daemon thread."""
+Ctrl-C reaches only the main thread. There `getpass`, or Pivot's own reader where `getpass` would
+read stdin's terminal (`prompt_for`), restores the terminal's echo as the interrupt ends the
+prompt. Under `asyncio.run` the first Ctrl-C only cancels the main task while the read goes on, and
+the second ends the prompt; under a handler that raises at once, such as a worker's, the first ends
+it. A run's settle prompt is read by Pivot's own reader (`terminal.read_code`), which waits on
+wakes and looks at the terminal after each wait, whichever terminal it reads and whatever that
+terminal's `poll` shows, so the first Ctrl-C ends it with echo restored and stops the run, and no
+later prompt of that run shows; `_Terminal._interrupted` says how. A prompt on any other thread
+gets no Ctrl-C: echo comes back once the user presses Enter where the process waits for that
+thread, and stays off where the process ends at a prompt on a daemon thread."""
 
 from __future__ import annotations
 
@@ -152,18 +153,33 @@ class Asker:
         self._answers.end()
 
 
+def _at_stdin(prompt: str) -> str | None:
+    """The code for `prompt` read where `getpass` would read stdin's terminal as a run's prompt
+    reads it there (`terminal.read_code_at_stdin`), so a prediction and a run read the same code
+    for the same input: `getpass` reads stdin's own description, which another program may have
+    left non-blocking, where a run reads the terminal by its name or reads that description in
+    non-canonical mode. None where `getpass` reads, as it does where the reader cannot set the
+    terminal's attributes, as a run's prompt then falls back to it."""
+    try:
+        return terminal.read_code_at_stdin(prompt)
+    except terminal.NoTerminalError:
+        return None
+
+
 def prompt_for(answer: concurrent.futures.Future[str], prompt: str) -> None:
-    """On the thread that shows the prompt: give `answer` the code `getpass` reads for `prompt`;
-    where the prompt fails, fail `answer` with why; where an interrupt ends the prompt, or lands
-    as `answer` turns running or as the prompt returns before its code reached `answer`, fail
-    `answer` as stopped and let the interrupt go on there, so the request goes on though nothing
-    ends its asking. What settled `answer` first, its request given up while the prompt read
-    included, stands."""
+    """On the thread that shows the prompt: give `answer` the code `getpass` reads for `prompt`
+    (`_at_stdin` where it would read stdin's terminal); where the prompt fails, fail `answer`
+    with why; where an interrupt ends the prompt, or lands as `answer` turns running or as the
+    prompt returns before its code reached `answer`, fail `answer` as stopped and let the
+    interrupt go on there, so the request goes on though nothing ends its asking. What settled
+    `answer` first, its request given up while the prompt read included, stands."""
     try:
         if not answer.set_running_or_notify_cancel():
             return
         try:
-            code = getpass.getpass(prompt)
+            code = _at_stdin(prompt)
+            if code is None:
+                code = getpass.getpass(prompt)
         except (KeyboardInterrupt, SystemExit):
             raise
         except BaseException as error:  # noqa: BLE001 - only interrupts escape the callback

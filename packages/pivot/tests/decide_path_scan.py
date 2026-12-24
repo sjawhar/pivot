@@ -109,20 +109,22 @@ weak reference ``fingerprint._ExpectedDefaults`` holds). A read is also:
   (``operator.methodcaller('is_file')``, or one applied to such a module,
   ``operator.methodcaller('fork')(os)``), but one bound to a name, each call of which is the read
   (below), or compared, which calls nothing;
-- a call of a name a function, one around it, a class body or the module's top binds to a read
-  taken by its name (``getattr(finder, "find_spec")``, by ``=`` or ``:=``), a read of that name,
-  and of a path hook, a name one of them binds to an element of ``sys.path_hooks`` by a ``for``
-  loop (``hook(entry)``), which makes a search path entry's finder as the disk stands; a
-  function keeps each such name of the function or the module's top around it, a path hook's
-  included, unless a parameter or a binding of its own hides it
-  (``restored_archive._served_reader``'s ``own``), which a comprehension's loop variable is
-  not, and a class body each of the function or the module's top around it, which a lambda's
-  body, a later part of a generator expression or a comprehension's part but its first
-  iterable there sees in place of the class's own; but in a lambda's body a name its
-  parameters take, and in a comprehension's part but its first iterable a name its loops bind,
-  is their own, called or held as a value: a path hook where one of the comprehension's loops
-  binds it to an element of ``sys.path_hooks`` (``[hook(entry) for hook in sys.path_hooks]``),
-  and there alone, and otherwise no read, whatever the code around binds it to;
+- a name a function, one around it, a class body or the module's top binds to a read taken by
+  its name (``getattr(finder, "find_spec")``, by ``=`` or ``:=``), called or held as a value, a
+  read of that name, and a path hook, a name one of them binds by a ``for`` loop to an element
+  of ``sys.path_hooks``, a copy or a slice of them (``hook(entry)``, ``map(hook, entries)``,
+  ``lambda hook=hook: hook(entry)``), or an element taken by its place (``sys.path_hooks[0]``),
+  which makes a search path entry's finder as the disk stands, but compared; a function keeps
+  each such name of the function or the module's top around it, a path hook's included, unless
+  a parameter or a binding of its own hides it (``restored_archive._served_reader``'s ``own``),
+  which a comprehension's loop variable is not, and a class body each of the function or the
+  module's top around it, which a lambda's body, a later part of a generator expression or a
+  comprehension's part but its first iterable there sees in place of the class's own; but in a
+  lambda's body a name its parameters take, and in a comprehension's part but its first
+  iterable a name its loops bind, is their own, called or held as a value: a path hook where
+  one of the comprehension's loops binds it to an element of ``sys.path_hooks``
+  (``[hook(entry) for hook in sys.path_hooks]``), and there alone, and otherwise no read,
+  whatever the code around binds it to;
 - a read held as a value, at the expression that names it (``filter(os.path.isfile, paths)``,
   ``sorted(paths, key=os.path.getmtime)``), but a view's own method and a method or field of a
   class of pivot the scan can tell, a raw read a module binds at its top to a name, in any block
@@ -407,12 +409,15 @@ MODULE_READS: Mapping[str, frozenset[str] | None] = {
     "pty": frozenset({"fork", "spawn"}),
     "subprocess": None,
     "tokenize": frozenset({"open"}),
+    "zipimport": frozenset({"zipimporter"}),
 }
 """Each module of the standard library, or of loky (the pool pivot's workers run on), by its own
 name, with its functions that read files under a name the guard's ``NAMES`` cannot hold on any
-receiver (``inspect.getsource``, where ``loaded_source.getsource`` reads a record), or start a
-process that reads the disk itself (``os``'s ``_PROCESS_STARTS``, ``pty.fork``,
-``multiprocessing.Process``, a manager whose server process ``start`` begins,
+receiver (``inspect.getsource``, where ``loaded_source.getsource`` reads a record; zipimport's
+path hook ``zipimporter``, whose call makes an archive's finder and reads its directory, from
+zipimport's directory cache or the disk, as a call of a path hook makes a finder,
+``_path_hooks``), or start a process that reads the disk itself (``os``'s ``_PROCESS_STARTS``,
+``pty.fork``, ``multiprocessing.Process``, a manager whose server process ``start`` begins,
 ``managers.SyncManager``, ``loky.get_reusable_executor``, a helper process such as a resource
 tracker or the fork server, an event loop's ``subprocess_exec``); None for every function
 (``subprocess``, each of whose processes reads the disk itself). ``_module_of`` says which
@@ -1411,37 +1416,43 @@ def _scope_names(nodes: Sequence[ast.AST]) -> frozenset[str]:
     return frozenset(name for name, count in bound.items() if count > targets.get(name, 0))
 
 
+def _holds_path_hooks(node: ast.expr) -> bool:
+    """Whether ``node`` holds the path hooks: ``sys.path_hooks`` (an attribute of that name), a
+    copy of them a call of one argument makes (``tuple(sys.path_hooks)``), or a slice of either
+    (``sys.path_hooks[1:]``)."""
+    match node:
+        case ast.Attribute(attr="path_hooks"):
+            return True
+        case ast.Call(args=[held]) | ast.Subscript(value=held, slice=ast.Slice()):
+            return _holds_path_hooks(held)
+        case _:
+            return False
+
+
 def _path_hooks(nodes: Iterable[ast.AST]) -> frozenset[str]:
     """The names the loops among ``nodes`` (a ``for``, or a comprehension's) bind to an element
-    of the path hooks (``for hook in sys.path_hooks``, or a copy of them,
-    ``tuple(sys.path_hooks)``), each call of which makes a search path entry's finder as the disk
-    stands (``zipimporter`` reads the archive's directory as it is made): a read."""
+    of the path hooks (``_holds_path_hooks``: ``for hook in sys.path_hooks``), each call of which
+    makes a search path entry's finder as the disk stands (``zipimporter`` reads the archive's
+    directory as it is made): a read, called or held as a value, which its taker may call
+    (``map(hook, entries)``)."""
     found = set[str]()
     for node in nodes:
         match node:
             case (
-                ast.For(target=ast.Name(id=name), iter=iterable)
-                | ast.AsyncFor(target=ast.Name(id=name), iter=iterable)
-                | ast.comprehension(target=ast.Name(id=name), iter=iterable)
-            ) if isinstance(iterable, ast.Call) and len(iterable.args) == 1:
-                held = iterable.args[0]
-            case (
                 ast.For(target=ast.Name(id=name), iter=held)
                 | ast.AsyncFor(target=ast.Name(id=name), iter=held)
                 | ast.comprehension(target=ast.Name(id=name), iter=held)
-            ):
-                pass
+            ) if _holds_path_hooks(held):
+                found.add(name)
             case _:
-                continue
-        if isinstance(held, ast.Attribute) and held.attr == "path_hooks":
-            found.add(name)
+                pass
     return frozenset(found)
 
 
 def _own_path_hooks(nodes: Iterable[ast.AST]) -> frozenset[str]:
     """The path hooks (``_path_hooks``) a function, a class body or the module's top whose own
     nodes are ``nodes`` binds in its own scope: by its ``for`` loops, and by no comprehension's,
-    whose loop variable is the comprehension's own (``_called_read``)."""
+    whose loop variable is the comprehension's own (``_bound_read``)."""
     return _path_hooks(node for node in nodes if not isinstance(node, ast.comprehension))
 
 
@@ -1651,17 +1662,13 @@ class _ReadScan:
     context: ReadContext
     reads: Reads
     resolution: Resolution
-    aliases: dict[str, frozenset[str]]
+    named: dict[str, frozenset[str]]
     """The names each function, with those it keeps of the function or the module's top around
     it, each class body, with those of the function or the module's top around the class, and
-    the module's top (under ``""``) bind to a read (``_own_path_hooks``, ``named``), by qualified
-    name, each call of which is that read, but where a lambda's parameter or a comprehension's
-    loop variable around it has the name (``_called_read``)."""
-    named: dict[str, frozenset[str]]
-    """The names each function, each class body, or the module at its top (under ``""``), binds
-    to a read held as a value (``raw_aliases``) or taken by its name (``_read_aliases``), each of
-    which, named as a value itself, is that read held, but where a lambda's parameter or a
-    comprehension's loop variable around it has the name (``_named_read``)."""
+    the module's top (under ``""``) bind to a read held as a value (``raw_aliases``), taken by
+    its name (``_read_aliases``) or to a path hook (``_own_path_hooks``), by qualified name, each
+    of which, called or named as a value itself, is that read, but where a lambda's parameter or
+    a comprehension's loop variable around it has the name (``_bound_read``)."""
     parents: dict[int, ast.AST]
     """Each node of the module, by identity, with the node around it: where a use of the disk
     stands (``_stands_in``)."""
@@ -1702,7 +1709,6 @@ class _ReadScan:
         self.context = context
         self.reads = reads
         self.resolution = context.resolution
-        self.aliases = {}
         self.named = {}
         self.parents = {
             id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)
@@ -1772,12 +1778,8 @@ class _ReadScan:
                 lambda node: self.modules_at(node, inner),
                 self.tables,
             )
+            | _own_path_hooks(nodes)
             | (self.named.get(self._around(scope.qualname), frozenset()) - taken - hidden)
-        )
-        self.aliases[qualname] = (
-            _own_path_hooks(nodes)
-            | self.named[qualname]
-            | (self.aliases.get(self._around(scope.qualname), frozenset()) - taken - hidden)
         )
         self.returned.update(_returned_nones(function, nodes))
         named = [
@@ -1821,10 +1823,10 @@ class _ReadScan:
         the class, else from the module. The body runs where the ``class`` statement stands, in
         a namespace of its own: a use there is judged by the bindings at the statement with what
         the body binds before it, the statement of the outermost class for a nested class's body
-        (``seeds``); and a name the body binds to a read holds that read there (``named``,
-        ``aliases``), as do those of the function or the module's top around the class, which a
-        lambda's body, a later part of a generator expression or a comprehension's part but its
-        first iterable there sees in place of the class's own (``_sees``)."""
+        (``seeds``); and a name the body binds to a read holds that read there (``named``), as
+        do those of the function or the module's top around the class, which a lambda's body, a
+        later part of a generator expression or a comprehension's part but its first iterable
+        there sees in place of the class's own (``_sees``)."""
         nodes = tuple(decide_path_resolution.top_nodes(node.body))
         around = self._around(scope.qualname)
         seed = self.seeds.get(id(node), self.points[id(node)])
@@ -1842,12 +1844,8 @@ class _ReadScan:
                 lambda part: self.modules_at(part, inner),
                 self.tables,
             )
+            | _own_path_hooks(nodes)
             | self.named.get(around, frozenset())
-        )
-        self.aliases[scope.qualname] = (
-            _own_path_hooks(nodes)
-            | self.named[scope.qualname]
-            | self.aliases.get(around, frozenset())
         )
         return inner
 
@@ -1953,8 +1951,9 @@ class _ReadScan:
     def visit(self, node: ast.AST, scope: Scope) -> bool:
         """Note each read at ``node`` outside the run's branch: a use of the disk, which the walk
         leaves there, an empty walk state made, a call, a reader named as a value (given to
-        another function, held in a tuple, wrapped in a ``functools.partial``), or a read named
-        as one (``filter(os.path.isfile, paths)``)."""
+        another function, held in a tuple, wrapped in a ``functools.partial``), a read named
+        as one (``filter(os.path.isfile, paths)``), or a path hook taken by its place, called or
+        held (``sys.path_hooks[0]``), but compared."""
         context = self.context
         if (
             isinstance(node, ast.expr)
@@ -2065,6 +2064,17 @@ class _ReadScan:
                         decide_path_resolution.Call(node.lineno, ast.unparse(node))
                     )
                 return False
+            case ast.Subscript(value=held, slice=place, ctx=ast.Load()) if (
+                not isinstance(place, ast.Slice)
+                and _holds_path_hooks(held)
+                and not isinstance(self.parents.get(id(node)), ast.Compare)
+            ):
+                if scope.run:
+                    return True
+                self.reads.raw.setdefault(scope.qualname or "<module>", []).append(
+                    decide_path_resolution.Call(node.lineno, ast.unparse(node))
+                )
+                return False
             case ast.ImportFrom() if self._around(scope.qualname) != scope.qualname:
                 taken = _named_aliases(
                     [node], self.context.names, lambda part: self.modules_at(part, scope)
@@ -2113,24 +2123,18 @@ class _ReadScan:
         return self._named_read(node, scope)
 
     def _named_read(self, node: ast.Name, scope: Scope) -> bool:
-        """Whether ``node`` is a name the code it stands in binds to a read held as a value
-        (``named``, as ``_sees`` gives it there), and neither a parameter there nor a lambda's
-        parameter or a comprehension's loop variable around it (``_binder``), which no such read
-        is bound to."""
-        return (
-            node.id in self.named.get(self._sees(node, scope), frozenset())
-            and node.id not in scope.parameters
-            and self._binder(node, node.id) is None
-        )
+        """Whether ``node``, held as a value, is a name bound to a read there (``_bound_read``),
+        and no parameter there, which no such read is bound to."""
+        return node.id not in scope.parameters and self._bound_read(node, node.id, scope)
 
-    def _called_read(self, node: ast.Call, name: str, scope: Scope) -> bool:
-        """Whether ``node``, a call of the plain name ``name`` in ``scope``, calls a read the
-        name is bound to: where a lambda's parameter or a comprehension's loop variable around it
+    def _bound_read(self, node: ast.AST, name: str, scope: Scope) -> bool:
+        """Whether the plain name ``name``, called or held as a value at ``node`` in ``scope``, is
+        bound to a read: where a lambda's parameter or a comprehension's loop variable around it
         (``_binder``), only a path hook that comprehension's loop binds it to; elsewhere, a read
-        the code it stands in binds it to (``aliases``, as ``_sees`` gives it there)."""
+        the code it stands in binds it to (``named``, as ``_sees`` gives it there)."""
         binder = self._binder(node, name)
         if binder is None:
-            return name in self.aliases.get(self._sees(node, scope), frozenset())
+            return name in self.named.get(self._sees(node, scope), frozenset())
         return not isinstance(binder, ast.Lambda) and name in _path_hooks(binder.generators)
 
     def _binder(self, node: ast.AST, name: str) -> ast.Lambda | Comprehension | None:
@@ -2363,7 +2367,7 @@ class _ReadScan:
         receiver = func.value if isinstance(func, ast.Attribute) else None
         passed = receiver is None and name in scope.parameters
         syntax = isinstance(receiver, ast.Name) and receiver.id in _SYNTAX_MODULES
-        aliased = receiver is None and self._called_read(node, name, scope)
+        aliased = receiver is None and self._bound_read(node, name, scope)
         found = (
             None
             if passed
@@ -2419,10 +2423,11 @@ def module_reads(context: ReadContext, tree: ast.Module) -> Reads:
     scan = _ReadScan(context, reads, tree)
     top = tuple(decide_path_resolution.top_nodes(tree.body))
     scan.record("", tree.body, None)
-    scan.named[""] = scan.raw_aliases(top, scope) | _read_aliases(
-        top, context.names, lambda node: scan.modules_at(node, scope), scan.tables
+    scan.named[""] = (
+        scan.raw_aliases(top, scope)
+        | _read_aliases(top, context.names, lambda node: scan.modules_at(node, scope), scan.tables)
+        | _own_path_hooks(top)
     )
-    scan.aliases[""] = _own_path_hooks(top) | scan.named[""]
     decide_path_resolution.walk_block(tree.body, scope, scan)
     return reads
 

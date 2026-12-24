@@ -1,24 +1,30 @@
 """The log records of the libraries Pivot calls while a run reads its remote's run-cache rows in
-Pivot's own process (`kept_for_stage`). Each record of WARNING or above gives its stage's output
-the line a stage's worker gives a record its code logs, and none below WARNING gives one; none
-of them reaches the CLI's stderr, at any level and with `--verbose` too, nor stderr through
-`logging.lastResort` in a program that set up no logging (`shown`). Pivot's own records, and
-every record logged outside such a read, still show.
+Pivot's own process (`kept_for_stage`), taken as the root handler of a stage's worker process
+took them where that read ran in the worker: each library record of WARNING or above that
+reaches the root logger gives the stage's output the line that handler gave it, and none below
+WARNING gives one. A record a logger's filter drops, or one that does not propagate to the root,
+gives no line and is handled as Python handles it, since that handler never saw it either.
 
-A read changes no handler: the records are taken as they are made, through a log record factory
-installed once, around the factory the process had then. A record made by a factory that later
-replaces it without calling it is not taken, and still shows."""
+Of the library records of such a read that reach the root, none reaches a handler that filters
+with `shown` (the CLI's stderr handler), at any level and with `--verbose` too, nor stderr
+through `logging.lastResort` in a program that set up no logging; a handler of the program's own
+that does not filter with `shown` still gets them. Pivot's own records, and every record logged
+outside such a read, still show.
+
+The lines are taken by one handler on the root logger (`_TAKEN`), which each read adds where the
+root lacks it: a program that replaced the root's handlers leaves the next read's capture on."""
 
 from __future__ import annotations
 
 import contextlib
 import contextvars
+import copy
 import logging
-import threading
-from typing import TYPE_CHECKING
+import sys
+from typing import TYPE_CHECKING, override
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Iterator
 
 # The lines of the stage's output that the block of `kept_for_stage` this context is in gives
 _stage_lines: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar(
@@ -30,19 +36,16 @@ _stage_lines: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar(
 LINE_FORMAT = "%(levelname)s: %(message)s"
 _FORMATTER = logging.Formatter(LINE_FORMAT)
 
-# The attribute of a record that a block of `kept_for_stage` took
-_KEPT = "_pivot_kept_for_stage"
-
-_install_lock = threading.Lock()
-_installed = False
-
 
 @contextlib.contextmanager
 def kept_for_stage() -> Iterator[list[str]]:
     """In this block, and the tasks and threads it hands its context to, keep each record of a
-    library off every handler that filters with `shown`. Give the lines of those at WARNING or
-    above, in the order they were made, for the stage's output."""
-    _install()
+    library off every handler that filters with `shown`. Give the lines of those of WARNING or
+    above that reach the root logger, in the order the root handles them, for the stage's
+    output."""
+    # Never removed: a removal while another thread's record is handled makes Python skip the
+    # root's next handler for that record
+    logging.getLogger().addHandler(_TAKEN)
     lines = list[str]()
     token = _stage_lines.set(lines)
     try:
@@ -52,42 +55,59 @@ def kept_for_stage() -> Iterator[list[str]]:
 
 
 def shown(record: logging.LogRecord) -> bool:
-    """Whether a handler shows `record`: all but a library's record that a block of
-    `kept_for_stage` took."""
-    return not getattr(record, _KEPT, False)
+    """Whether a handler shows `record`, which it handles in the context of the logging call: all
+    but a library's record logged in a block of `kept_for_stage`."""
+    return _stage_lines.get() is None or not _of_a_library(record)
 
 
-def _install() -> None:
-    """Take each record made from now on (`_taking`), and filter `logging.lastResort` with
-    `shown`, once in the process."""
-    global _installed
-    with _install_lock:
-        if _installed:
-            return
-        logging.setLogRecordFactory(_taking(logging.getLogRecordFactory()))
-        if logging.lastResort is not None:
-            logging.lastResort.addFilter(shown)
-        _installed = True
+class _Taking(logging.Handler):
+    """The root logger's handler that gives a block of `kept_for_stage` the line of each library
+    record of WARNING or above that reaches the root in it. A record whose message cannot be
+    formatted gives no line, as a stage's worker's handler drops it
+    (``executor.worker._QueueLoggingHandler``). Where it is the one handler on the way from a
+    record's logger to the root, it does with each record `shown` keeps what
+    `logging.Logger.callHandlers` does with a record no handler took (`_unhandled`)."""
 
-
-def _taking(made: Callable[..., logging.LogRecord]) -> Callable[..., logging.LogRecord]:
-    """A log record factory that makes each record with `made` and, for a library's record made
-    in a block of `kept_for_stage`, marks it taken and gives the block its line when it is at
-    WARNING or above. A record whose message cannot be formatted gives no line and raises
-    nothing into the library's logging call, as a stage's worker drops it."""
-
-    def factory(*args: object, **kwargs: object) -> logging.LogRecord:
-        record = made(*args, **kwargs)
+    @override
+    def emit(self, record: logging.LogRecord) -> None:
         lines = _stage_lines.get()
         if lines is not None and _of_a_library(record):
-            setattr(record, _KEPT, True)
             if record.levelno >= logging.WARNING:
+                # A copy: formatting fills the record's `exc_text`, which a later handler's own
+                # formatter would then print in place of its own traceback
                 with contextlib.suppress(Exception):
-                    lines.append(_FORMATTER.format(record))
-        return record
+                    lines.append(_FORMATTER.format(copy.copy(record)))
+            return
+        if _alone(record):
+            _unhandled(record)
 
-    return factory
+
+_TAKEN = _Taking()
+
+
+def _alone(record: logging.LogRecord) -> bool:
+    """Whether `_TAKEN` is the one handler on the way from `record`'s logger to the root, walked
+    as `logging.Logger.callHandlers` walks it."""
+    logger: logging.Logger | None = logging.getLogger(record.name)
+    while logger is not None:
+        if any(handler is not _TAKEN for handler in logger.handlers):
+            return False
+        logger = logger.parent if logger.propagate else None
+    return True
+
+
+def _unhandled(record: logging.LogRecord) -> None:
+    """What Python 3.13's `logging.Logger.callHandlers` does with `record` where it finds no
+    handler: `logging.lastResort` as it stands now handles it."""
+    resort = logging.lastResort
+    if resort:
+        if record.levelno >= resort.level:
+            resort.handle(record)
+    elif logging.raiseExceptions and not logging.Logger.manager.emittedNoHandlerWarning:
+        sys.stderr.write(f'No handlers could be found for logger "{record.name}"\n')
+        logging.Logger.manager.emittedNoHandlerWarning = True
 
 
 def _of_a_library(record: logging.LogRecord) -> bool:
-    return record.name.partition(".")[0] != "pivot"
+    # `logging.makeLogRecord` gives a record no logger's name: None
+    return str(record.name).partition(".")[0] != "pivot"

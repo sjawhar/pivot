@@ -69,14 +69,18 @@ Tests: `uv run pytest packages/pivot/tests/remote -n auto`.
   Application Default Credentials; `STORAGE_EMULATOR_HOST` points it at an emulator.
 - An error names the action, the location and the fix (the variable to set or the command to
   run), as `github.py` and `gcs._AUTH_ERROR_MESSAGE` do.
-- A run's settle reads its rows in Pivot's own process inside `library_logs.kept_for_stage`,
-  which changes no handler: a log record factory, installed once, takes each library record the
-  read makes, and the CLI's stderr handler and `logging.lastResort` filter with
-  `library_logs.shown`. No library record from that read reaches stderr, at any level or
-  verbosity; each at WARNING or above becomes a line of the stage's output once the stage has
-  started (`settle.Settled.remote_logs`, sent as `log_line` events), in the form a stage's worker
-  gives a record its code logs. Pivot's own records still show, and other commands' reads keep
-  their libraries' lines on stderr.
+- A run's settle reads its rows in Pivot's own process inside `library_logs.kept_for_stage`. A
+  handler on the root logger (`library_logs._TAKEN`, added at each read's start and never removed)
+  takes each library record that reaches the root as a stage's worker's root handler did. A record
+  at WARNING or above becomes a line of the stage's output, in the form that worker gives a record
+  its code logs. The line goes on the settle's own list (`settle.settle_stage`'s `remote_logs`),
+  which the engine sends as `log_line` events once the stage has started. The CLI's stderr handler
+  filters with `library_logs.shown`, so no library record of the read reaches stderr, at any level
+  or verbosity. Where that handler is the only handler on a record's way to the root, it passes the
+  records `shown` keeps to `logging.lastResort`. A record a logger's filter drops, or one that does
+  not propagate, gives no line. A prompt an interrupt or a stop ended fails its request with no
+  failed refresh logged or shown under its stage (`prompts.StoppedError`, `s3_loop._kept`). Pivot's
+  own records still show, and other commands' reads keep their libraries' lines on stderr.
 
 ## Test fixtures
 

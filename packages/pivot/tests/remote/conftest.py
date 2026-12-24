@@ -1,5 +1,6 @@
 """Shared fixtures for remote storage tests: S3 against moto, GCS against fake-gcs-server, and
-the process's terminal (`terminal`, `pseudo_terminal.Terminal`)."""
+the process's terminal (`terminal`, `pseudo_terminal.Terminal`), the only `/dev/tty` a row can
+open (`_no_dev_tty`)."""
 
 from __future__ import annotations
 
@@ -18,6 +19,15 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
 terminal = pseudo_terminal.terminal
+
+
+@pytest.fixture(autouse=True)
+def _no_dev_tty(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No row opens the `/dev/tty` of the process that runs the tests
+    (`pseudo_terminal.without_dev_tty`), so a prompt the row does not stand in for, such as
+    botocore's own `getpass` where Pivot's prompter is not the one asked, reads no developer's
+    terminal; the `terminal` fixture's pseudo-terminal is `/dev/tty` for a row that asks for it."""
+    pseudo_terminal.without_dev_tty(monkeypatch)
 
 
 @pytest.fixture(autouse=True)

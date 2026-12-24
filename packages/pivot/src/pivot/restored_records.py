@@ -253,13 +253,19 @@ def _unanswered(path: str, error: BaseException) -> str:
 def _say_apart(line: str) -> None:
     """Write `line` on standard error, on a line of its own whatever the program wrote there
     before, a path's undecodable bytes as they were and any other lone surrogate (an error's
-    message may hold one) as its escape; a write the program's handling of its standard error
-    refuses is left out, and changes nothing of the error the caller raises."""
+    message may hold one) as its escape, both in one line too; a write the program's handling of
+    its standard error refuses is left out, and changes nothing of the error the caller raises."""
     text = f"\n{line}\n"
     try:
         data = text.encode("utf-8", "surrogateescape")
     except UnicodeEncodeError:
-        data = text.encode("utf-8", "backslashreplace")
+        data = b"".join(
+            char.encode(
+                "utf-8",
+                "surrogateescape" if "\udc80" <= char <= "\udcff" else "backslashreplace",
+            )
+            for char in text
+        )
     try:  # noqa: SIM105 - this module imports no contextlib, as a child loads it before startup
         _write(2, data)
     except OSError:

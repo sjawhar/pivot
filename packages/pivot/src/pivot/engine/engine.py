@@ -3342,12 +3342,15 @@ class Engine:
         (``_RunScope.decided_results``), which each settle takes its dependency hashes from.
 
         With ``ahead``, the stage settles ahead of its start (``_settle_ahead``): what its settle
-        decided, or its error, waits for that start (``_take_turn``). A stage that never starts
-        ends as a ready stage no settle reached: no failure line, its artifact locks let go, none
-        of the hashes its settle read kept unless the run's stop ended the settle, which saves
-        them (``settle.settle_stage``), and the events fail-fast or the run's cancel give a ready
+        decided, or its error, waits for that start (``_take_turn``), as do the line naming its
+        remote row's miss and the lines of its row reads' library warnings
+        (``_show_remote_read``). A stage that never starts ends as a ready stage no settle
+        reached: no failure, miss or library line, its artifact locks let go, none of the hashes
+        its settle read kept unless the run's stop ended the settle, which saves them
+        (``settle.settle_stage``), and the events fail-fast or the run's cancel give a ready
         stage."""
         settled: settle.Settled | None = None
+        logged = list[str]()
         try:
             try:
                 with prompts.on_the_main_loop(self._settle_stop):
@@ -3361,6 +3364,7 @@ class Engine:
                             remote_unreachable=self._remote_unreachable,
                             producers=scope.decided_results(),
                             on_lock_status=self._lock_waiter(stage_name, ahead),
+                            remote_logs=logged,
                             read_dbs=scope.state_dbs,
                             stop=self._settle_stop,
                         ),
@@ -3373,7 +3377,7 @@ class Engine:
                     stage_name, ahead, settled, scope
                 ):
                     return
-                await self._send_remote_logs(stage_name, settled.remote_logs)
+                await self._show_remote_read(stage_name, settled, logged)
                 if settled.file_hash_entries:
                     self._unsaved_file_hashes[stage_name] = (
                         request.state_dir,
@@ -3401,12 +3405,11 @@ class Engine:
                     scope.on_error == OnError.FAIL
                 ):
                     await self._apply_fail_fast(scope.results, scope.run_id)
-            except exceptions.RunStopped as stopped:
+            except exceptions.RunStopped:
                 if ahead is not None and ahead.pending:
                     return
                 if stage_name not in scope.results:
-                    if ahead is None or ahead.started:
-                        await self._send_remote_logs(stage_name, stopped.remote_logs)
+                    await self._send_remote_logs(stage_name, logged)
                     await self._end_cancelled(stage_name, scope)
             except Exception as exc:
                 await anyio.lowlevel.checkpoint_if_cancelled()
@@ -3901,21 +3904,28 @@ class Engine:
             )
 
     def _report_remote_read(self, settled: settle.Settled) -> None:
-        """Log at WARNING what a settle's read of its stage's remote run-cache row found
-        (``settle.Settled.remote_miss``), so it reaches stderr in every output mode. A remote
-        the read could not reach is named by ``_name_unreachable_remote``."""
-        if settled.remote_miss is None:
-            return
-        if settled.remote_unreachable:
+        """Name a remote a settle's read of its stage's run-cache row found unreachable
+        (``settle.Settled.remote_miss``), once for the run (``_name_unreachable_remote``)."""
+        if settled.remote_miss is not None and settled.remote_unreachable:
             self._name_unreachable_remote(settled.remote_miss)
-        else:
-            _logger.warning("%s", settled.remote_miss)
 
-    async def _send_remote_logs(self, stage_name: str, lines: tuple[str, ...]) -> None:
+    async def _show_remote_read(
+        self, stage_name: str, settled: settle.Settled, logged: list[str]
+    ) -> None:
+        """Show what a started stage's settle read of its remote run-cache row found: the line
+        naming the row's miss (``settle.Settled.remote_miss``), logged at WARNING so it reaches
+        stderr in every output mode, unless the read found the remote unreachable, which the run
+        named (``_report_remote_read``); then the lines of the libraries' warnings its reads
+        logged (``_send_remote_logs``)."""
+        if settled.remote_miss is not None and not settled.remote_unreachable:
+            _logger.warning("%s", settled.remote_miss)
+        await self._send_remote_logs(stage_name, logged)
+
+    async def _send_remote_logs(self, stage_name: str, lines: list[str]) -> None:
         """Send the lines of the libraries' warnings a started stage's settle read logged
-        (``settle.Settled.remote_logs``, or ``exceptions.RunStopped.remote_logs`` for a stopped
-        settle) as lines of the stage's stderr output, the form a stage's worker gives the records
-        its code logs (``executor.worker._queue_logging``)."""
+        (``settle.settle_stage``'s ``remote_logs``) as lines of the stage's stderr output, the
+        form a stage's worker gives the records its code logs
+        (``executor.worker._queue_logging``)."""
         for line in lines:
             await self.emit(LogLine(type="log_line", stage=stage_name, line=line, is_stderr=True))
 

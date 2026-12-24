@@ -5,14 +5,18 @@ each read a row."""
 
 from __future__ import annotations
 
+import asyncio
 import getpass
 import json
+import logging
+import logging.handlers
 import os
 import signal
 import subprocess
 import sys
 from typing import TYPE_CHECKING
 
+import aiobotocore.session
 import pytest
 import yaml
 
@@ -21,7 +25,6 @@ from tests import buckets, conftest, helpers
 from tests.remote import moto_remote, pseudo_terminal
 
 if TYPE_CHECKING:
-    import logging
     import pathlib
     from collections.abc import Callable, Mapping
 
@@ -155,6 +158,40 @@ def test_a_repro_whose_mfa_code_is_unreadable_prints_only_its_miss_line_after_th
     ] == ([] if arguments else [True]), shown
 
 
+def _helper_found_lines() -> list[str]:
+    """The first INFO line the libraries log in this process as a session finds the keys of the
+    profile `pivot-source` in the AWS config file in use, then the first as a client of it opens
+    at the endpoint in use, as the botocore that runs words them, so a row compares a command's
+    lines with them, not with a copy of one botocore's text. The environment is put back before
+    a command runs."""
+    root = logging.getLogger()
+    kept = logging.handlers.BufferingHandler(capacity=100_000)
+    level = root.level
+    resolved = list[int]()
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setenv("AWS_PROFILE", "pivot-source")
+        root.addHandler(kept)
+        root.setLevel(logging.INFO)
+        try:
+            session = aiobotocore.session.get_session()
+
+            async def open_client() -> None:
+                await session.get_credentials()
+                resolved.append(len(kept.buffer))
+                async with session.create_client("s3"):
+                    pass
+
+            asyncio.run(open_client())
+        finally:
+            root.setLevel(level)
+            root.removeHandler(kept)
+    (split,) = resolved
+    return [
+        next(record.getMessage() for record in part if record.levelno == logging.INFO)
+        for part in (kept.buffer[:split], kept.buffer[split:])
+    ]
+
+
 @pytest.mark.parametrize("command", [["status"], ["repro", "--dry-run"]], ids=["status", "dry-run"])
 def test_a_predictions_s3_client_opens_before_its_mfa_prompt_shows(
     tmp_path: pathlib.Path,
@@ -170,6 +207,7 @@ def test_a_predictions_s3_client_opens_before_its_mfa_prompt_shows(
     (tmp_path / "aws").mkdir()
     moto_remote.use_profile(tmp_path / "aws", monkeypatch, moto_remote.MFA_PROFILES, "pivot-mfa")
     remote = moto_remote.s3(moto_services, monkeypatch)
+    found = _helper_found_lines()
     shown = list[str]()
 
     def recorded(_handler: logging.Handler, record: logging.LogRecord) -> None:
@@ -187,11 +225,7 @@ def test_a_predictions_s3_client_opens_before_its_mfa_prompt_shows(
         result = runner.invoke(cli.cli, [*command, "--remote-run-cache", "--json"])
 
     assert result.exit_code == 0, result.output
-    assert [line.partition(": ")[0] for line in shown[:3]] == [
-        "Credentials found in config file",
-        "Found endpoint for s3 via",
-        moto_remote.MFA_PROMPT.partition(": ")[0],
-    ], shown
+    assert shown[:3] == [*found, moto_remote.MFA_PROMPT], shown
 
 
 @pytest.mark.filterwarnings("ignore::getpass.GetPassWarning")

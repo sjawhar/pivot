@@ -11,6 +11,7 @@ import importlib
 import importlib.machinery
 import importlib.util
 import io
+import json
 import os
 import pathlib
 import pkgutil
@@ -3353,37 +3354,36 @@ def _helper_parent_archive_answer(
 
 
 def test_an_untouched_archive_the_path_hooks_take_is_asked_of_zipimports_finder_as_a_held_one(
-    tmp_path: pathlib.Path, mocker: "MockerFixture"
+    tmp_path: pathlib.Path,
 ) -> None:
     """A parent's lookup of `vr_hooked` through the search path entry of `lib.zip`, which the
     run's writes leave untouched and for which no finder is held, so zipimport's path hook takes
-    it, asks the finder that hook makes as it asks a zipimporter held for the entry: it gives
-    zipimport's own loader, which reads the disk, copies no restored table for the lookup, and
-    answers and records what the held finder's lookup does: the module's origin and source,
-    the archive's entry and bytes, and zipimport's finder asked as it is."""
+    it, asks the finder that hook makes as it asks a zipimporter held for the entry: zipimport's
+    own loader, not Pivot's, which reads the disk, gives what the held finder's lookup gives and
+    the lookup records what that one records: the module's origin and source, and the archive's
+    entry and bytes. No code of the program's can run in that lookup, so, unlike the held
+    finder's, it asks nothing as it is and holds as the facts it records say."""
     archive = tmp_path / "lib.zip"
     archive.write_bytes(_helper_hooked_archive("disk"))
-    copies = mocker.spy(restored_archive._Table, "copied")
 
     hooked = _helper_parent_archive_answer(archive, {}, None)
     held = _helper_parent_archive_answer(archive, {}, zipimport.zipimporter(str(archive)))
 
-    assert hooked == held
+    assert hooked[:4] == held[:4]
     assert hooked[:3] == (zipimport.zipimporter, str(archive / "vr_hooked.py"), "VALUE = 'disk'\n")
-    assert copies.call_count == 0
+    assert (hooked[4], held[4]) == ([], ["zipimporter"])
 
 
 def test_a_touched_archive_the_path_hooks_take_keeps_pivots_loader_of_the_restored_members(
-    tmp_path: pathlib.Path, mocker: "MockerFixture"
+    tmp_path: pathlib.Path,
 ) -> None:
     """A parent's lookup of `vr_hooked` through the search path entry of `lib.zip`, which the
     run's writes restore with other bytes and for which no finder is held, so zipimport's path
-    hook takes it, reads the archive the writes leave: Pivot's loader of the restored members,
-    whose table it copies once for the lookup, gives the restored module's source."""
+    hook takes it, reads the archive the writes leave: Pivot's loader of the restored members
+    gives the restored module's source."""
     archive = tmp_path / "lib.zip"
     archive.write_bytes(_helper_hooked_archive("disk"))
     restored = _helper_file(tmp_path / "objects", _helper_hooked_archive("restored"))
-    copies = mocker.spy(restored_archive._Table, "copied")
 
     found = _helper_parent_archive_answer(archive, {str(archive): restored}, None)
 
@@ -3392,7 +3392,167 @@ def test_a_touched_archive_the_path_hooks_take_keeps_pivots_loader_of_the_restor
         str(archive / "vr_hooked.py"),
         "VALUE = 'restored'\n",
     )
-    assert copies.call_count == 1
+
+
+# The import system's bootstrap, whose `spec_from_loader` zipimport's `find_spec` hands its finder
+_BOOTSTRAP = sys.modules["_frozen_importlib"]
+
+
+def _helper_find_spec_handed_on(patch: pytest.MonkeyPatch) -> None:
+    """The program's own `zipimporter.find_spec`, which hands each lookup to zipimport's."""
+    own = vars(zipimport.zipimporter)["find_spec"]
+    patch.setattr(zipimport.zipimporter, "find_spec", functools.partialmethod(own))
+
+
+def _helper_spec_from_loader_handed_on(patch: pytest.MonkeyPatch) -> None:
+    """The program's own `spec_from_loader` of the import system, which hands each call to
+    Python's."""
+    patch.setattr(_BOOTSTRAP, "spec_from_loader", functools.partial(_BOOTSTRAP.spec_from_loader))
+
+
+def _helper_compile_handed_on(patch: pytest.MonkeyPatch) -> None:
+    """The program's own `zipimport._compile_source`, off the data path, which hands each
+    compile to zipimport's."""
+    patch.setattr(
+        zipimport, "_compile_source", functools.partial(vars(zipimport)["_compile_source"])
+    )
+
+
+@pytest.mark.parametrize(
+    "replace",
+    [
+        pytest.param(_helper_find_spec_handed_on, id="zipimporter-find-spec"),
+        pytest.param(_helper_spec_from_loader_handed_on, id="spec-from-loader"),
+        pytest.param(_helper_compile_handed_on, id="zipimport-compile-source"),
+    ],
+)
+def test_a_hooked_lookup_of_an_untouched_archive_reads_a_table_of_its_own_where_program_code_runs(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    replace: "Callable[[pytest.MonkeyPatch], None]",
+) -> None:
+    """The program replaced code a lookup through zipimport's own finder runs: zipimport's
+    `find_spec`, the import system's `spec_from_loader`, or a zipimport function off the data
+    path, each handing on to Python's own. A parent's lookup of `vr_hooked` through the search
+    path entry of `lib.zip`, which the run's writes leave untouched and for which no finder is
+    held, reads the archive with Pivot's own loader, through a table of the lookup's own, which
+    no edit that code makes through the finder reaches past the lookup, and gives the archive's
+    module as it stands."""
+    archive = tmp_path / "lib.zip"
+    archive.write_bytes(_helper_hooked_archive("disk"))
+    replace(monkeypatch)
+
+    found = _helper_parent_archive_answer(archive, {}, None)
+
+    assert found[:3] == (
+        restored_archive.Loader,
+        str(archive / "vr_hooked.py"),
+        "VALUE = 'disk'\n",
+    )
+
+
+def _helper_members_archive(members: "Mapping[str, str]") -> bytes:
+    """An archive holding each module of `members`, by name, with its source."""
+    held = io.BytesIO()
+    with zipfile.ZipFile(held, "w") as archive:
+        for name, source in members.items():
+            archive.writestr(f"{name}.py", source)
+    return held.getvalue()
+
+
+# What a new worker's import system gives for each module of `_CHANGED_MEMBERS` through the search
+# path entry `sys.argv[1]`: its origin and source, None where it finds none, or the error
+_NEW_WORKER_READ = """
+import importlib.machinery, json, sys
+found = {}
+for name in sys.argv[2:]:
+    try:
+        spec = importlib.machinery.PathFinder.find_spec(name, [sys.argv[1]])
+        found[name] = None if spec is None else [spec.origin, spec.loader.get_source(name)]
+    except Exception as error:
+        found[name] = f"{type(error).__name__}: {error}"
+print(json.dumps(found))
+"""
+_CHANGED_MEMBERS = ("vr_gone", "vr_kept", "vr_added")
+
+
+def _helper_new_worker_answers(archive: pathlib.Path) -> dict[str, object]:
+    """What a new worker's import system, in an interpreter of its own, gives for each module of
+    `_CHANGED_MEMBERS` through the search path entry of `archive`."""
+    done = subprocess.run(
+        [sys.executable, "-c", _NEW_WORKER_READ, str(archive), *_CHANGED_MEMBERS],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return json.loads(done.stdout)
+
+
+def _helper_parent_answers(archive: pathlib.Path) -> tuple[dict[str, object], set[type]]:
+    """What a parent's lookup through the search path entry of `archive`, which the run's writes
+    leave untouched and for which no finder is held, gives for each module of `_CHANGED_MEMBERS`,
+    in the new worker's form (`_helper_new_worker_answers`), and the class of each loader it
+    finds."""
+    overlay = restored_load.Overlay(
+        restored_records.RecordsBackend({}, path_walk),
+        path_walk,
+        restored_archive,
+        importer=lambda _entry: None,
+        lookups=archive_scope,
+    )
+    found = dict[str, object]()
+    kinds = set[type]()
+    for name in _CHANGED_MEMBERS:
+        try:
+            with view_finder._zip_directories_kept():
+                spec = overlay.path_spec(name, [str(archive)])
+            if spec is None:
+                found[name] = None
+                continue
+            loader = spec.loader
+            assert isinstance(loader, zipimport.zipimporter), loader
+            kinds.add(type(loader))
+            found[name] = [spec.origin, loader.get_source(name)]
+        except Exception as error:  # noqa: BLE001 - the error is the answer compared
+            found[name] = f"{type(error).__name__}: {error}"
+    return found, kinds
+
+
+@pytest.mark.parametrize(
+    ("changed", "kind"),
+    [
+        pytest.param(True, restored_archive.Loader, id="changed"),
+        pytest.param(False, zipimport.zipimporter, id="unchanged"),
+    ],
+)
+def test_an_untouched_archive_zipimport_cached_reads_as_a_new_worker_reads_it_now(
+    tmp_path: pathlib.Path, mocker: "MockerFixture", changed: bool, kind: type
+) -> None:
+    """The program's own import in Pivot's process cached `lib.zip`'s directory in zipimport's
+    cache, outside any lookup, and the archive then changed on disk outside any run (a module
+    removed, one rewritten longer, one added), or did not. A parent's lookup through its search
+    path entry, which the run's writes leave untouched and for which no finder is held, gives
+    for each module what a new worker's import system gives, which reads the archive as it
+    stands: the cached directory, read from bytes the archive no longer holds, is not read, and
+    the lookup reads the archive with Pivot's own loader; while that directory still matches the
+    archive, the lookup asks zipimport's finder, whose loader is zipimport's own."""
+    archive = tmp_path / "lib.zip"
+    before = {"vr_gone": "VALUE = 'gone'\n", "vr_kept": "VALUE = 'kept'\n"}
+    archive.write_bytes(_helper_members_archive(before))
+    cache = cast("dict[str, object]", vars(zipimport)["_zip_directory_cache"])
+    mocker.patch.dict(cache)
+    zipimport.zipimporter(str(archive))
+    if changed:
+        archive.write_bytes(
+            _helper_members_archive(
+                {"vr_kept": "VALUE = 'kept, rewritten longer'\n", "vr_added": "VALUE = 'added'\n"}
+            )
+        )
+
+    predicted, kinds = _helper_parent_answers(archive)
+
+    assert predicted == _helper_new_worker_answers(archive)
+    assert kinds == {kind}
 
 
 def _helper_held_module_archive(value: str) -> bytes:

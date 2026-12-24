@@ -1,10 +1,12 @@
 """The process's terminal in a test: a pseudo-terminal pair that each open of `/dev/tty` reaches
-(`Terminal`, fixture `terminal`), with a user at its other side, or no terminal at all
-(`without_terminal`), and a bound on each wait for a prompt's answer (`answers_bounded`). Echo is
-read from the terminal itself, never from the program that prompts.
+(`Terminal`, fixture `terminal`), with a user at its other side, no `/dev/tty`
+(`without_dev_tty`), or no terminal at all (`without_terminal`), and a bound on each wait for a
+prompt's answer (`answers_bounded`). Echo is read from the terminal itself, never from the
+program that prompts.
 
-The tests in `tests/remote/` get the fixture from that directory's `conftest.py`; a module
-elsewhere names it at module level: `terminal = pseudo_terminal.terminal`.
+The tests in `tests/remote/` get the fixture from that directory's `conftest.py`, where every
+row has no `/dev/tty` but the fixture's; a module elsewhere names it at module level:
+`terminal = pseudo_terminal.terminal`.
 """
 
 from __future__ import annotations
@@ -207,9 +209,8 @@ def terminal(monkeypatch: pytest.MonkeyPatch) -> Iterator[Terminal]:
         made.close()
 
 
-def without_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
-    """No controlling terminal (`/dev/tty` cannot be opened) and stdin at the end of its input,
-    so `getpass` falls back to stdin and reads no code."""
+def without_dev_tty(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No controlling terminal: `/dev/tty` cannot be opened."""
     opened = os.open
 
     def without_tty(
@@ -220,4 +221,10 @@ def without_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
         return opened(path, flags, *args, **kwargs)
 
     monkeypatch.setattr(os, "open", without_tty)
+
+
+def without_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No controlling terminal (`without_dev_tty`) and stdin at the end of its input, so
+    `getpass` falls back to stdin and reads no code."""
+    without_dev_tty(monkeypatch)
     monkeypatch.setattr(sys, "stdin", io.StringIO(""))

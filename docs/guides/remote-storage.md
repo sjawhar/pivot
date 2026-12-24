@@ -514,15 +514,17 @@ its credentials. Predictions reuse one successful session per remote; a run open
 for each run-cache row it fetches and can ask again for each row. If an initial MFA attempt
 leaves no credentials (the prompt is abandoned, reaches EOF, fails or is interrupted, the code
 is refused, or the request is cancelled before STS answers), Pivot replaces that session before
-another client opens, so its next request can ask again. Credentials already obtained keep
-their normal refresh behavior. A code that cannot be read, for example at the end of input with
-no terminal, makes the run-cache row read a miss: the stage runs, and its reason names the
-error. Other S3 requests in the process wait while the prompt reads the code. A run's run-cache
-row reads log no line of the AWS libraries on stderr, at any level and with `--verbose` too. A
-library warning a row read logs (WARNING or above) belongs to its stage, as one from the stage's
-own process does: `--show-output` streams it under the stage's name once the stage has started,
-the report shows it under a stage that ran, and no `--json` event carries it; a stage that never
-started shows none. Records below WARNING show nowhere.
+another client opens, so its next request can ask again. Credentials already obtained keep their
+normal refresh behavior. A code that cannot be read, for example at the end of input with no
+terminal, makes the run-cache row read a miss: the stage runs, and its reason names the error.
+Other S3 requests in the process wait while the prompt reads the code. A run's run-cache row
+reads log no line of the AWS libraries on stderr, at any level and with `--verbose` too, as when
+the read ran in the stage's own process. A library warning a row read logs (WARNING or above)
+belongs to its stage, as one from the stage's own process does: `--show-output` streams it under
+the stage's name once the stage has started, the report shows it under a stage that ran, and no
+`--json` event carries it. A stage that never started shows none, and Pivot prints no miss line
+for it. Records below WARNING show nowhere, and a record that a filter on the library's logger
+drops gives no line.
 
 Pivot shows the prompt where Ctrl-C can end it. A Python API call shows it on the calling
 thread, also when it is called from a running event loop. A `pivot repro` remote-run-cache
@@ -531,13 +533,25 @@ that read no remote go on; a stage whose settle reads the remote, and every othe
 the process, waits until the code is entered or the prompt is ended. One Ctrl-C ends the prompt
 with terminal echo restored and stops the run: no other prompt of the run shows after it,
 however many stages were reading rows, and Pivot prints no warning or miss line for the stages
-the Ctrl-C cancels. A `--watch`, `--serve` or `--tui` session reads no remote run cache, so it
-shows no such prompt. At a prompt in a command such as `pivot status` or `pivot repro --push`,
-or in a Python API call, the first Ctrl-C cancels the work while the prompt keeps reading, and
-the second ends the prompt with terminal echo restored. A stage that calls `read_by_hash` in its
-worker ends the prompt at the first Ctrl-C. A prompt that no Ctrl-C reaches, such as one on a
-thread a program started, ends when you press Enter; if the process ends while that prompt reads
-on a daemon thread, terminal echo stays off.
+the Ctrl-C cancels, on stderr or under the stage with `--show-output`. A `--watch`, `--serve` or
+`--tui` session reads no remote run cache, so it shows no such prompt. At a prompt in a command
+such as `pivot status` or `pivot repro --push`, or in a Python API call, the first Ctrl-C
+cancels the work while the prompt keeps reading, and the second ends the prompt with terminal
+echo restored. A stage that calls `read_by_hash` in its worker ends the prompt at the first
+Ctrl-C. A prompt that no Ctrl-C reaches, such as one on a thread a program started, ends when
+you press Enter; if the process ends while that prompt reads on a daemon thread, terminal echo
+stays off.
+
+Where no `/dev/tty` opens and stdin is a terminal, every prompt reads the code as a `pivot repro`
+prompt does there, at the terminal opened by its name or at stdin itself: one in `pivot status`, a
+dry run or a Python API call too, where `getpass` would read stdin's own file description, so a
+code typed on a stdin another program left non-blocking is read and the same keys give each
+command the same answer. Where stdin's terminal does not open by its name, the prompt reads stdin
+itself and edits the line as Linux's terminal does: erase, kill, word erase, literal next, and
+Ctrl-D, which on an empty line ends the input. On macOS, `^T` and `^R` are typed as text there,
+and a hangup of that terminal is not seen, so the prompt waits for Ctrl-C (the SIGHUP the hangup
+sends normally ends the process first). Linux's rule that a NUL ends a line where `VEOL` is unset
+does not apply there.
 
 **GCS** uses Application Default Credentials:
 

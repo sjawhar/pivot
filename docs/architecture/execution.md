@@ -680,8 +680,9 @@ need one. Workers can start after the TUI begins and use the already-running tra
 
 Workers stay alive across runs in one long-lived Engine, so imports from earlier stages remain
 available. Before a later run reuses workers, Pivot replaces them if a user-code module they
-imported changed. A watch-mode code reload starts the reloaded run's width of fresh workers
-together, so that run starts its stages at once.
+imported changed; a module loaded from a zip archive changes with its archive. A watch-mode code
+reload starts the reloaded run's width of fresh workers together, so that run starts its stages at
+once.
 
 The executor's `pivot.executor.admission` check refuses a top-level project or working-directory
 module only when a child would select it instead of a library module. When those folders and a

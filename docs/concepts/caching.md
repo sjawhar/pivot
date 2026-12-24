@@ -638,10 +638,13 @@ handed (`_unpack_uint32`, `_compile_source` and the like), finds a module
 replacement that hands each read on to zipimport's own, the prediction reads the
 archive as the disk stood before the run, table and bytes alike, at every read
 of the table, also one zipimport's code reads again after the program
-invalidates the finder or rebinds it to another restored archive. These are
-names whose own code, called through a captured reference, opens the archive's
-file, itself or through zipimport's own readers, or whose replacement can hand
-Pivot a table or bytes not from the restored archive.
+invalidates the finder or rebinds it to another restored archive. A table
+zipimport's code reads again while the program's `_io` stands is read from the
+restored bytes with Pivot's own reader, so once that `_io` is gone its entries
+read the restored bytes, as the run's do. These are names whose own code, called
+through a captured reference, opens the archive's file, itself or through
+zipimport's own readers, or whose replacement can hand Pivot a table or bytes
+not from the restored archive.
 
 An off-path replacement, such as one of `exec_module`, that opens the archive
 file itself at offsets it was handed reads the disk with the restored table. An
@@ -659,23 +662,34 @@ of its own, and the finder handed to the program is made for that lookup: it
 reads and edits that lookup's table, so the edit is followed as the run follows
 it, nothing another thread sees changes, and nothing the program does to the
 finder, a rebinding of its `archive` or `prefix` included, reaches a later
-stage's lookup. An archive the run leaves untouched is read by zipimport's own
-finder, held or made by its path hook. Program code inside the lookup that reads
-or edits zipimport's cache or asks `pkgutil` acts on Pivot's process as it
-stands, and the prediction does not follow it. In a child, `pkgutil`'s importer
-for a path entry follows the run's writes, a directory they create included, and
-so does its listing of a restored archive. A path entry the program itself marks
-as having no finder (`None` in `sys.path_importer_cache`, under the key each
-reader uses: the working directory for the entry `''` in an import, the entry as
-spelled for `pkgutil`) gives none in a child, for its imports and `pkgutil`
-alike, as in the run; where the child's own import system had already marked
-that entry, at its start or at a lookup since the program last called
-`importlib.invalidate_caches()`, the child cannot tell the two apart and follows
-the run's writes. Its listing of a plain directory, and a direct call of the
-finder it gives for one, read the disk as it stood before the run (`pkgutil`
-lists that directory with `os.listdir`, this accepted file-read case). Program
-code that opens the archive file itself to build a table still reads the pre-run
-disk, or fails where no file stood.
+stage's lookup. An archive the run leaves untouched, reached through the path
+hooks, is read by the finder zipimport's own hook makes only where zipimport's
+cache in Pivot's process holds its directory as the archive stands, or none, and
+no code of the program's can run in the lookup (zipimport's functions and finder
+classes and the import system's bootstrap code are Python's own); otherwise it
+is read as a restored archive is, through a table of the lookup's own, so the
+lookup gives a new worker's answer and no edit the program makes through its
+finder reaches another lookup, on another thread or in a later stage. Program
+code inside the lookup that reads or edits zipimport's cache or asks `pkgutil`
+acts on Pivot's process as it stands, and the prediction does not follow it; so
+does a zipimporter that process already holds in `sys.path_importer_cache`,
+which the lookup asks as it stands, so a replaced `find_spec` that rebinds its
+`prefix` or `archive` in one stage's lookup carries to the next stage's
+prediction. In a child, `pkgutil`'s importer for a path entry follows the run's
+writes, a directory they create included, and so does its listing of a restored
+archive. A path entry the program itself marks as having no finder (`None` in
+`sys.path_importer_cache`, under the key each reader uses: the working directory
+for the entry `''` in an import, the entry as spelled for `pkgutil`) gives none
+in a child, for its imports and `pkgutil` alike, as in the run; where the
+child's own import system had marked that entry, at its start or at a lookup,
+and no `importlib.invalidate_caches()` has dropped that mark since (the program
+dropping or overwriting the entry in `sys.path_importer_cache` itself does not),
+the child cannot tell the two apart and follows the run's writes. Its listing of
+a plain directory, and a direct call of the finder it gives for one, read the
+disk as it stood before the run (`pkgutil` lists that directory with
+`os.listdir`, this accepted file-read case). Program code that opens the archive
+file itself to build a table still reads the pre-run disk, or fails where no
+file stood.
 
 A path entry whose finder looks up in code of its own is asked as the disk
 stands before the run. A zipimport finder whose `find_spec`, or a zipimport

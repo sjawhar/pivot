@@ -94,9 +94,6 @@ class Settled(NamedTuple):
     code: stage_code.StageCode | None
     # A cached stage's decided result, for the stages that read its outputs; None otherwise
     produced: decision_inputs.Produced | None
-    # The lines of the libraries' records of WARNING or above that the row read logged
-    # (``library_logs.kept_for_stage``), for the stage's output
-    remote_logs: tuple[str, ...] = ()
 
 
 def with_file_hashes(result: StageResult, entries: list[FileHashEntry]) -> StageResult:
@@ -130,6 +127,7 @@ def settle_stage(  # noqa: PLR0913 - the run's shared state each settle reads be
     remote_unreachable: threading.Event,
     producers: decision_inputs.Producers | None = None,
     on_lock_status: artifact_lock.StatusCallback | None = None,
+    remote_logs: list[str] | None = None,
     read_dbs: decision_inputs.StateDBs | None = None,
     stop: threading.Event | None = None,
 ) -> Settled:
@@ -177,11 +175,13 @@ def settle_stage(  # noqa: PLR0913 - the run's shared state each settle reads be
     row: a row only turns a run into a run-cache restore, and both go on to WRITE. Once any
     settle of the run finds the remote unreachable, it sets ``remote_unreachable``, and no settle
     reads the remote after that. ``on_lock_status`` is told each time an artifact lock is not
-    free yet (``artifact_lock.LocalFlockLockService.acquire_many``). ``read_dbs`` holds the run's
-    state databases, shared by its settles, which read them (``decision_inputs.StateDBs.read``);
-    without it, the settle opens its own for its decisions. Once ``stop`` is set, a wait for an
-    artifact lock, the naming lock or an output's restore lock, and a read of the remote's row,
-    end with ``exceptions.RunStopped``.
+    free yet (``artifact_lock.LocalFlockLockService.acquire_many``). ``remote_logs`` gets, in
+    order, the line of each library record of WARNING or above that a row read logs
+    (``library_logs.kept_for_stage``), for the stage's output, also where the settle then raises;
+    None keeps none. ``read_dbs`` holds the run's state databases, shared by its settles, which
+    read them (``decision_inputs.StateDBs.read``); without it, the settle opens its own for its
+    decisions. Once ``stop`` is set, a wait for an artifact lock, the naming lock or an output's
+    restore lock, and a read of the remote's row, end with ``exceptions.RunStopped``.
     """
     own_dbs = read_dbs is None
     dbs = decision_inputs.StateDBs() if read_dbs is None else read_dbs
@@ -215,19 +215,19 @@ def settle_stage(  # noqa: PLR0913 - the run's shared state each settle reads be
             tracked=explain.UNTRACKED,
             rows=None
             if remote is None or store.cache_dir is None
-            else _RemoteRows(remote, remote_unreachable, store.cache_dir, stop),
+            else _RemoteRows(
+                remote,
+                remote_unreachable,
+                store.cache_dir,
+                stop,
+                [] if remote_logs is None else remote_logs,
+            ),
         )
         try:
             return one.step.run(one.settle, one.failed)
-        except exceptions.RunStopped as stopped:
+        except exceptions.RunStopped:
             one.save_read_hashes()
-            if one.rows is None or not one.rows.logged:
-                raise
-            # A stop of this settle's own carries its read's lines, so no other settle that meets
-            # the same stop object changes them
-            carried = exceptions.RunStopped(*stopped.args)
-            carried.remote_logs = tuple(one.rows.logged)
-            raise carried from stopped
+            raise
     finally:
         if own_dbs:
             dbs.close()
@@ -687,8 +687,6 @@ class RowReads(abc.ABC):
         ] = {}
         # This reader's own read that found the remote unreachable: stage, run key and miss
         self._unreachable_read: tuple[str, str, run_cache.RowMiss] | None = None
-        # The lines of the libraries' records of WARNING or above this reader's reads logged
-        self.logged: list[str] = []
 
     def row(
         self, stage: skip.DecisionStage, run_key: str
@@ -746,7 +744,8 @@ class RowReads(abc.ABC):
 class _RemoteRows(RowReads):
     """A settle's reads of its stage's rows on the run's remote (``run_cache.fetch_row``): none
     once a settle of the run found the remote unreachable, whose flag an unreachable finding sets
-    at once."""
+    at once. Each read adds to ``logged`` the lines of its libraries' records of WARNING or above
+    (``library_logs.kept_for_stage``), also where it raises."""
 
     def __init__(
         self,
@@ -754,16 +753,18 @@ class _RemoteRows(RowReads):
         unreachable: threading.Event,
         objects_root: pathlib.Path,
         stop: threading.Event | None,
+        logged: list[str],
     ) -> None:
         super().__init__(remote, unreachable)
         self._objects_root: pathlib.Path = objects_root
         self._stop: threading.Event | None = stop
+        self._logged: list[str] = logged
 
     @override
     def _fetch(
         self, stage: skip.DecisionStage, run_key: str
     ) -> tuple[run_cache.RowHit | run_cache.RowMiss, list[str]]:
-        with library_logs.kept_for_stage() as logged:
+        with library_logs.kept_for_stage() as lines:
             try:
                 storage = protocol.open_remote(self._remote.url)
                 found, fetched = reads.run_async(
@@ -777,7 +778,7 @@ class _RemoteRows(RowReads):
                     )
                 )
             finally:
-                self.logged.extend(logged)
+                self._logged.extend(lines)
         return found, fetched
 
     @override
@@ -1180,5 +1181,4 @@ class _Settle:
                 decided.lock_data,
                 row_lock=None if decided.decision.row is None else decided.decision.row.lock_data,
             ),
-            remote_logs=() if rows is None else tuple(rows.logged),
         )

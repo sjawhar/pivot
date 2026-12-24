@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 import uuid
+import zipfile
 from typing import TYPE_CHECKING, Any, cast
 
 import anyio
@@ -408,6 +409,49 @@ def test_deleted_worker_module_restarts_instead_of_reusing_cached_code(
         assert replacement_pid != first_pid
         with pytest.raises(ModuleNotFoundError):
             pool.submit(_helper_import_user_module, module_name, str(marker)).result(timeout=60)
+    finally:
+        pool.shutdown()
+        sys.modules.pop(module_name, None)
+
+
+@pytest.mark.parametrize("edited", [True, False], ids=["edited", "unchanged"])
+def test_an_edit_of_an_archive_a_worker_imported_from_replaces_it_before_the_next_run(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, edited: bool
+) -> None:
+    """A worker runs a function of a module that zipimport loads from `lib.zip` on the search
+    path, which reports its file as `<archive>/<member>`, a path no stat reaches. An edit of the
+    archive replaces that worker before the next run, which then runs the module's new code;
+    with the archive unchanged, the next run reuses the worker."""
+    module_name = f"warm_archive_{uuid.uuid4().hex}"
+    archive = tmp_path / "lib.zip"
+
+    def write_archive(value: str) -> None:
+        with zipfile.ZipFile(archive, "w") as written:
+            written.writestr(f"{module_name}.py", f"def value() -> str:\n    return {value!r}\n")
+
+    write_archive("alpha")
+    monkeypatch.syspath_prepend(str(archive))
+    module = importlib.import_module(module_name)
+    executor_core.restart_workers(1, idle_timeout_s=None)
+    pool = WorkerPool()
+    try:
+        _helper_start_run(pool, 1)
+        first_pid, first_value, files = pool.submit(
+            _helper_call_user_function, module.value
+        ).result(timeout=60)
+        pool.record_user_code_files(files)
+        assert (first_value, str(archive / f"{module_name}.py") in files) == ("alpha", True)
+
+        if edited:
+            write_archive("bravo, written longer")
+        pool.end_run()
+        _helper_start_run(pool, 1)
+        second_pid, second_value, _ = pool.submit(_helper_call_user_function, module.value).result(
+            timeout=60
+        )
+        assert (second_pid != first_pid, second_value) == (
+            (True, "bravo, written longer") if edited else (False, "alpha")
+        )
     finally:
         pool.shutdown()
         sys.modules.pop(module_name, None)

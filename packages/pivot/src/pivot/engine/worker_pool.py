@@ -34,16 +34,38 @@ def _file_stamp(path: str) -> _FileStamp | None:
 
     The digest catches an edit that leaves every timestamp unchanged: a filesystem with coarse
     timestamps, or one whose server clock lags, can stamp an edit with the time it already had.
-    Running out of file descriptors is not an unreadable file, so it propagates.
+    A module zipimport loaded reports `<archive>/<member>` as its file, which no stat reaches, so
+    its archive is stamped (`_archive_of`): an edit of the archive replaces the workers that
+    imported from it. Running out of file descriptors is not an unreadable file, so it
+    propagates.
     """
     try:
-        stat = os.stat(path)
+        try:
+            stat = os.stat(path)
+        except NotADirectoryError:
+            path = _archive_of(path)
+            stat = os.stat(path)
         digest = xxhash.xxh64_intdigest(pathlib.Path(path).read_bytes())
     except OSError as e:
         if e.errno in (errno.EMFILE, errno.ENFILE):
             raise
         return None
     return stat.st_mtime_ns, stat.st_size, stat.st_ino, stat.st_ctime_ns, digest
+
+
+def _archive_of(path: str) -> str:
+    """The archive file `path`, a path inside a file, names: its first ancestor a stat reaches.
+    Raises the error the stat of the root meets where none is reached."""
+    while True:
+        parent = os.path.dirname(path)
+        if parent == path:
+            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), path)
+        try:
+            os.stat(parent)
+        except NotADirectoryError:
+            path = parent
+        else:
+            return parent
 
 
 if typing.TYPE_CHECKING:
