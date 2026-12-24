@@ -15,7 +15,7 @@ from typing import NoReturn, cast, override
 import pytest
 import xxhash
 
-from pivot import object_answers, path_walk, read_warnings, restored_records
+from pivot import library_logs, object_answers, path_walk, read_warnings, restored_records
 from pivot.storage import cache
 from tests import test_restored_records as records
 
@@ -397,6 +397,37 @@ def test_an_ask_whose_read_raises_is_answered_as_failed_and_the_next_ask_served(
         read = child.read_bytes(str(root / "proj" / f"{kept}.bin"))
 
     assert read == b"kept\n"
+    assert f"no reader for {broken}" in caplog.text
+
+
+def _helper_library_then_failed_reads(key: str) -> bytes | None:
+    logging.getLogger("botocore.credentials").warning("Found credentials for %s", key)
+    raise ValueError(f"no reader for {key}")
+
+
+def test_a_failed_reads_warning_shows_where_a_run_holds_its_libraries_records_back(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A child asks for the bytes of an object whose remote read logs a library's record, then
+    raises, inside a block that holds the records of the libraries Pivot calls off the terminal
+    (`library_logs.held_back`, as a run's read of its remote's rows does). Through a handler that
+    filters as the CLI's stderr handler does (`library_logs.shown`), the library's record is held
+    back, and Pivot's warning about that read, its own record, shows."""
+    root = tmp_path.resolve()
+    broken = "0123456789abcdef"
+    published = cache.Published(root / "cache", read_object=_helper_library_then_failed_reads)
+    published.add_row([broken], {})
+    caplog.handler.addFilter(library_logs.shown)
+
+    with library_logs.held_back():
+        objects = object_answers.ObjectBytes(published, frozenset({broken}))
+        with (
+            object_answers.asked(objects) as ask,
+            pytest.raises(OSError, match="could not read"),
+        ):
+            _helper_child(root, [broken], ask).read_bytes(str(root / "proj" / f"{broken}.bin"))
+
+    assert "Found credentials" not in caplog.text
     assert f"no reader for {broken}" in caplog.text
 
 

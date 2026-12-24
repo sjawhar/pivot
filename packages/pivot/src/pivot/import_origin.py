@@ -372,10 +372,11 @@ def report_worker_origins(
     does every later own ask (`restored_records.RecordsBackend.bound_asks`), but never for a
     relayed ask's answer, even one nothing reads after the last package, nor holds a relayed ask
     up. Its report names the first own read that got no answer (past its bound, or cut short by
-    an exception, a program's signal handler's among them), or else the first such read a
-    package's process named (`restored_records.RecordsBackend.failed_read`, `_Facts.merge`), and
-    Pivot takes no answer of it, whatever its code did with the error
-    (`view_finder.named_failure`).
+    an exception, a program's signal handler's among them), once each own ask still out, on any
+    thread, ended or was due, or else the first such read a package's process named, whose own
+    asks are bounded by the same time and waited for alike before it reports
+    (`restored_records.RecordsBackend.failed_read`, `_Facts.merge`), and Pivot takes no answer of
+    it, whatever its code did with the error (`view_finder.named_failure`).
 
     The paths the run's writes before the stage change, which this interpreter cannot see on
     the disk, are read by its imports as those writes leave them (`restored_load.Overlay`,
@@ -414,7 +415,8 @@ def report_worker_origins(
     interpreter started in without `PYTHONPATH` (`environment_fields`), the changed entries
     (`restored_records.fields`), then the worker's search-path entries. An interpreter that
     imports every package itself, as a new one this one starts does, is given `HERE` first and
-    no bounds.
+    no bounds of its imports; a new one this one starts reads in its ask field the time its own
+    asks' answers are due, this interpreter's report's (`restored_records.asking`).
     Output: `repr` of origins, actual observed answers keyed by operation and path (the bytes a
     read of the disk gave by their hash, `restored_load.read_answer`, which the parent checks
     against its own read), any operations whose answer changed during the imports, the platform
@@ -492,7 +494,7 @@ def report_worker_origins(
         changed.close()
     own = given.changes.failed_read()
     with os.fdopen(report_fd, "w", encoding="utf-8") as written:
-        written.write(repr(facts.report(results, facts.slow_read if own is None else own)))
+        written.write(repr(facts.report(results, own)))
 
 
 class _Bounds(NamedTuple):
@@ -586,9 +588,10 @@ class _Facts:
         self.limits.clear()
         self.slow_read = None
 
-    def report(
-        self, origins: dict[str, tuple[Origin | None, bool]], slow_read: str | None
-    ) -> Report:
+    def report(self, origins: dict[str, tuple[Origin | None, bool]], own: str | None) -> Report:
+        """The report of `origins` and these facts, whose read with no answer is `own`, this
+        process's own (`restored_records.RecordsBackend.failed_read`), else the first a package's
+        process named (`merge`)."""
         return Report(
             origins=origins,
             observed=tuple(
@@ -596,7 +599,7 @@ class _Facts:
             ),
             conflicts=tuple(sorted(self.conflicts)),
             platform_limits=list(self.limits),
-            slow_read=slow_read,
+            slow_read=self.slow_read if own is None else own,
         )
 
     def merge(self, answer: Report) -> dict[str, tuple[Origin | None, bool]]:
@@ -664,7 +667,8 @@ def _copied(
 ) -> str:
     """The report of `group` a forked copy of this interpreter writes, of only what its own
     package's import reads, the first of its own reads through `asking` that got no answer
-    among them."""
+    among them, once each of its own asks still out ended or was due, bounded as this
+    interpreter's are (`restored_records.RecordsBackend.ask_through`)."""
     facts.clear()
     origins = _answered(changed, path, package, group)
     return repr(facts.report(origins, asking.failed_read()))
@@ -688,8 +692,10 @@ def _apart(
     where another thread may run here, a new interpreter started as this one was, given the
     input of one that imports every package itself (`HERE`), which writes its report on its
     descriptor `report_fd`. Either asks for an object's bytes through `relay`
-    (`restored_records.Relay`, None where Pivot answers no ask). None, with why, where no time
-    was left, the process could not start, or it gave no report by its deadline."""
+    (`restored_records.Relay`, None where Pivot answers no ask), each answer due when this
+    interpreter's report is (`bounds.ends`), and waits for each of its own asks still out before
+    it reports, as this interpreter does. None, with why, where no time was left, the process
+    could not start, or it gave no report by its deadline."""
     now = time.monotonic()
     until = min(bounds.ends, now + bounds.group_s)
     if until <= now:
@@ -711,7 +717,8 @@ def _apart(
 
     def handed(ask: tuple[int, int] | None) -> bytes:
         fields = [HERE, str(len(group)), *group, *given.environment]
-        return os.fsencode("\0".join([*fields, *records.asking(given.records, ask), *given.path]))
+        section = records.asking(given.records, ask, bounds.ends)
+        return os.fsencode("\0".join([*fields, *section, *given.path]))
 
     # A fork copies a lock another thread holds as held, which its copy never frees; where the
     # threads cannot be counted, a native thread may hold one.

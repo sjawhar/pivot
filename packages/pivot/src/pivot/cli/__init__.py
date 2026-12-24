@@ -16,7 +16,7 @@ from typing import IO, TYPE_CHECKING, Any, TextIO, TypedDict, cast, override
 
 import click
 
-from pivot import display
+from pivot import display, library_logs
 from pivot.cli import _own_emit, _terminal_values
 
 if TYPE_CHECKING:
@@ -735,6 +735,7 @@ def _setup_logging(verbose: bool, quiet: bool) -> None:
         level = logging.INFO
     handler = _StderrHandler()
     handler.setFormatter(_SafeFormatter("%(message)s"))
+    handler.addFilter(library_logs.shown)
     # The invocation detaches an embedder's handlers without closing resources it still owns.
     root = logging.getLogger()
     root.handlers[:] = [handler]

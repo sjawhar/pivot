@@ -2473,6 +2473,13 @@ _SCRATCH_REFUSED = (
 )
 
 
+def _helper_report_file(path: pathlib.Path) -> int:
+    """A descriptor of a new file at `path`, which the reporter writes its report on and
+    closes. The test reads the report only once the reporter returned: on a pipe, a report
+    larger than the pipe holds would leave the reporter's write waiting for that read."""
+    return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+
+
 @pytest.mark.parametrize(
     ("message", "stderr_refuses", "limited"),
     [
@@ -2541,16 +2548,20 @@ def test_the_confirming_interpreter_reports_the_platform_limit_its_imports_meet(
         vars(importlib.machinery.PathFinder)["_path_importer_cache"],
     )
     monkeypatch.setattr(pkgutil, "extend_path", pkgutil.extend_path)
-    read_fd, write_fd = os.pipe()
+    report = tmp_path / "report"
     try:
         import_origin.report_worker_origins(
-            write_fd, restored_load, restored_records, path_walk, restored_archive, origin_processes
+            _helper_report_file(report),
+            restored_load,
+            restored_records,
+            path_walk,
+            restored_archive,
+            origin_processes,
         )
     finally:
         for name in ("vr_px", "vr_px._native", "vr_px.sub"):
             sys.modules.pop(name, None)
-    with os.fdopen(read_fd) as report:
-        envelope = cast("dict[str, object]", ast.literal_eval(report.read()))
+    envelope = cast("dict[str, object]", ast.literal_eval(report.read_text()))
 
     origin = cast("dict[str, tuple[tuple[str, ...], bool]]", envelope["origins"])["vr_px.sub"][0]
     assert origin == ("unknown", f"ImportError: {message}"), origin
@@ -2596,16 +2607,20 @@ def test_the_confirming_interpreter_reports_a_disk_read_by_its_hash_the_parent_r
         vars(importlib.machinery.PathFinder)["_path_importer_cache"],
     )
     monkeypatch.setattr(pkgutil, "extend_path", pkgutil.extend_path)
-    read_fd, write_fd = os.pipe()
+    report = tmp_path / "report"
     try:
         import_origin.report_worker_origins(
-            write_fd, restored_load, restored_records, path_walk, restored_archive, origin_processes
+            _helper_report_file(report),
+            restored_load,
+            restored_records,
+            path_walk,
+            restored_archive,
+            origin_processes,
         )
     finally:
         for name in ("vr_hashed", "vr_hashed.sub"):
             sys.modules.pop(name, None)
-    with os.fdopen(read_fd) as report:
-        envelope = cast("dict[str, object]", ast.literal_eval(report.read()))
+    envelope = cast("dict[str, object]", ast.literal_eval(report.read_text()))
     observed = cast("tuple[tuple[str, str, object], ...]", envelope["observed"])
 
     assert ("bytes", str(init), restored_load.read_answer(init.read_bytes())) in observed
@@ -2651,15 +2666,19 @@ def test_the_confirming_interpreter_reads_an_archive_once_for_every_module_it_lo
     )
     monkeypatch.setattr(pkgutil, "extend_path", pkgutil.extend_path)
     child_reads = mocker.spy(restored_records.RecordsBackend, "read_bytes")
-    read_fd, write_fd = os.pipe()
+    report = tmp_path / "report"
     try:
         import_origin.report_worker_origins(
-            write_fd, restored_load, restored_records, path_walk, restored_archive, origin_processes
+            _helper_report_file(report),
+            restored_load,
+            restored_records,
+            path_walk,
+            restored_archive,
+            origin_processes,
         )
     finally:
         sys.modules.pop("vr_zp", None)
-    with os.fdopen(read_fd) as report:
-        envelope = cast("dict[str, object]", ast.literal_eval(report.read()))
+    envelope = cast("dict[str, object]", ast.literal_eval(report.read_text()))
     observed = cast("tuple[tuple[str, str, object], ...]", envelope["observed"])
     parent_reads = mocker.spy(view_finder.ViewBackend, "read_bytes")
 
@@ -3560,3 +3579,59 @@ def test_a_borrowed_tool_keeps_its_owners_events_and_callbacks(
         monitoring.set_local_events(tool, code, monitoring.events.NO_EVENTS)
         monitoring.register_callback(tool, monitoring.events.PY_START, None)
         monitoring.free_tool_id(tool)
+
+
+def _helper_directory_importer(root: pathlib.Path, form: str, left: str) -> object:
+    """The class and path of the importer `pkgutil.get_importer` gives for the directory
+    `root`/entry: in the run (`form` "ran"), where the run's writes made the directory with a
+    module in it (`left` "made") or removed it (`left` "removed"), and a new worker holds no
+    finder for it; and in a child whose overlay over those writes is installed (`form` "child"),
+    where the directory did not stand before the run, or stood with Python's filesystem finder
+    held for it."""
+    root.mkdir()
+    entry = root / "entry"
+    records: dict[str, str] = {}
+    if left == "made" and form == "ran":
+        entry.mkdir()
+        (entry / "rr_made.py").write_bytes(b"")
+    if left == "made" and form == "child":
+        records = {
+            str(entry): restored_records.record(0o040755),
+            str(entry / "rr_made.py"): _helper_file(root / "objects", b""),
+        }
+    if left == "removed" and form == "child":
+        entry.mkdir()
+        pkgutil.get_importer(str(entry))
+        records = {str(entry): restored_records.record(0)}
+    if form == "ran":
+        importer = pkgutil.get_importer(str(entry))
+    else:
+        with _helper_installed(_helper_overlay(records)):
+            importer = pkgutil.get_importer(str(entry))
+    path = getattr(importer, "path", None)
+    return type(importer).__name__, None if path is None else str(path).replace(str(root), "<root>")
+
+
+@pytest.mark.parametrize(
+    ("left", "expected"),
+    [
+        pytest.param("made", ("FileFinder", "<root>/entry"), id="a-directory-the-writes-make"),
+        pytest.param(
+            "removed", ("NoneType", None), id="a-held-finders-directory-the-writes-remove"
+        ),
+    ],
+)
+def test_pkgutils_importer_of_a_directory_follows_the_runs_writes_in_a_child(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, left: str, expected: object
+) -> None:
+    """In a child whose overlay is installed, `pkgutil.get_importer` of a directory the run's
+    writes make gives Python's filesystem finder of it, and of a directory they remove, whose
+    filesystem finder is held, gives none, as the run's new worker does. (`pkgutil`'s listing of a
+    plain directory reads the disk as it stood: the accepted file-read case.)"""
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    predicted = _helper_directory_importer(tmp_path / "child", "child", left)
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    ran = _helper_directory_importer(tmp_path / "ran", "ran", left)
+
+    assert ran == expected
+    assert predicted == ran

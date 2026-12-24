@@ -18,6 +18,7 @@ from pivot import (
     decision_inputs,
     exceptions,
     explain,
+    library_logs,
     reads,
     run_history,
     skip,
@@ -751,12 +752,13 @@ class _RemoteRows(RowReads):
     def _fetch(
         self, stage: skip.DecisionStage, run_key: str
     ) -> tuple[run_cache.RowHit | run_cache.RowMiss, list[str]]:
-        storage = protocol.open_remote(self._remote.url)
-        found, fetched = reads.run_async(
-            lambda: run_cache.fetch_row(
-                storage, stage.name, run_key, stage.outs, self._objects_root, stop=self._stop
+        with library_logs.held_back():
+            storage = protocol.open_remote(self._remote.url)
+            found, fetched = reads.run_async(
+                lambda: run_cache.fetch_row(
+                    storage, stage.name, run_key, stage.outs, self._objects_root, stop=self._stop
+                )
             )
-        )
         return found, fetched
 
     @override

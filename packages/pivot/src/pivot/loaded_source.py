@@ -1472,10 +1472,12 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
     reads Pivot cannot measure (`restored_load.Overlay.unmodelled`), or whose package's import
     there gave no answer (its process could not start, ended with no report, ran past its
     deadline, or had no time left to run), is placed by the prediction in this process, as where
-    no interpreter confirms, in the run and in every prediction alike. A module the session
-    imported itself resolved on the worker's `sys.path`; one replaced in `sys.modules` during the
-    session is not the program's any more. The program's `__main__` is never compared: a worker
-    gets its functions by value.
+    no interpreter confirms, in the run and in every prediction alike; so is every module where
+    that interpreter gives no answer at all (`_confirm`'s failure), a platform limit it met or a
+    read of a restored file it got no answer to among them (`view_finder.named_failure`). A
+    module the session imported itself resolved on the worker's `sys.path`; one replaced in
+    `sys.modules` during the session is not the program's any more. The program's `__main__` is
+    never compared: a worker gets its functions by value.
 
     The prediction reads the stage's stores (`fingerprint.scope_foresee`). The confirming
     interpreter is given every change the run's earlier writes make, as they leave each path

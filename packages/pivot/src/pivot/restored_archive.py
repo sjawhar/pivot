@@ -1,3 +1,6 @@
+# pyright: reportImplicitOverride=false
+# This module imports only `sys`, so its dict subclasses cannot mark their overrides with
+# `typing.override`.
 import sys
 
 # Children load this helper before measuring imports; importing typing would change that snapshot.
@@ -8,7 +11,15 @@ if TYPE_CHECKING:
     import types
     import zipfile
     from collections.abc import Callable, Iterator
-    from typing import Any
+    from typing import Any, Protocol
+
+    class Scope(Protocol):
+        """A parent's lookup on one thread (`archive_scope`): its own directory cache, and
+        whether program code runs inside it (a zipimport function or method the program
+        replaced)."""
+
+        cache: dict[str, Any]
+        program_runs: bool
 
     # The bytes of a file by offset and size, fewer at its end, as its reads give them.
     type Read = Callable[[int, int], bytes]
@@ -70,13 +81,11 @@ _OWN: "dict[str, Any]" = {
 }
 _GET_DATA_CODE = getattr(_OWN["_get_data"], "__code__", None)
 # What each child's overlay installed (`serve_data`) and has not taken back: zipimport's member
-# reader and directory reader as it serves them, each standing for zipimport's own
-_SERVED: "list[tuple[MemberRead, DirectoryRead | None]]" = []
-# Taken while a parent's lookup puts zipimport's cache for lookups in or takes it back
-# (`_enter_lookup`); and each thread's own view of that cache while a lookup runs on it
-# (`_ThreadView`, as `view`).
-_LOOKUPS = _thread.allocate_lock()
-_LOCAL = _thread._local()
+# reader and directory reader as it serves them, by zipimport's name, each standing for
+# zipimport's own
+_SERVED: "list[dict[str, Callable[..., Any]]]" = []
+# This thread's parent lookup, as `scope`, which `archive_scope` sets while the lookup runs
+LOOKUP = _thread._local()
 # zipimport's names on the data path: each whose own code, called through a reference the program
 # captured, opens the archive's file, itself or through zipimport's own `_get_data`,
 # `_read_directory` or `_io`, or whose replacement can hand Pivot a table or bytes not read from
@@ -89,8 +98,12 @@ _LOCAL = _thread._local()
 # `is_package` and `exec_module` (Python's `_LoaderBasics.exec_module`), and every name not
 # listed: zipimport's own code for each opens no file and hands Pivot no table or bytes, so a
 # replacement of one keeps the run's answer wherever it leaves the archive's reads to zipimport's
-# code. A replacement off the path that opens the file itself, at offsets it was handed, reads the
-# disk with the restored table (the accepted file-read case).
+# code. `zipimporter.invalidate_caches` is one of them: zipimport's own drops the entry of the
+# directory cache the model reads (`Loader.invalidate_caches`). In Pivot's own process, program
+# code that runs inside a lookup and edits zipimport's directory cache or asks `pkgutil` acts on
+# the process as it stands, which the lookup does not follow (the case of a finder that is not
+# Python's own). A replacement off the path that opens the file itself, at offsets it was handed,
+# reads the disk with the restored table (the accepted file-read case).
 _DATA_PATH = (
     "_io",  # opens the archive's file
     "_read_directory",  # opens it to read its table
@@ -116,6 +129,10 @@ _HOLDERS = {
     for name, own in _OWN.items()
     for owner, _, attribute in (name.rpartition("."),)
 }
+# Where zipimport holds each name of `_DATA_PATH` (`_HOLDERS`), read on every access to a table
+# in a child (`_Table.face`); a name zipimport does not define counts as replaced, as
+# `_holds_own` counts it
+_DATA_PATH_HELD = tuple(_HOLDERS.get(name, (False, name, _REPLACED)) for name in _DATA_PATH)
 
 
 def _holds_own(name: str) -> bool:
@@ -135,22 +152,23 @@ def serve_data(restored: "Restored") -> "Callable[[], None] | None":
     directory reader `_read_directory`, where that is zipimport's own, to one reading such an
     archive's directory from those bytes (`_served_directory`), so that zipimport's code, called
     by the program as it is, reads such an archive from its restored bytes, and zipimport's
-    directory cache holds the directory the run's holds: one it held already for such an archive,
-    read off the disk before this overlay was installed, is read again from those bytes, and one
-    of an archive the writes remove is dropped. Give the function that sets zipimport's own back
-    where each name still holds the served reader. None where the program replaced zipimport's
-    member reader: that replacement runs as it is, reading what it reads (the accepted file-read
-    case)."""
+    directory cache holds the run's directory of it (`_Table`, which shows the disk's while the
+    program's replacement of zipimport code on the data path stands): one it held already for
+    such an archive, read off the disk before this overlay was installed, is read again from
+    those bytes, and one of an archive the writes remove is dropped. Give the function that sets
+    zipimport's own back where each name still holds the served reader. None where the program
+    replaced zipimport's member reader: that replacement runs as it is, reading what it reads
+    (the accepted file-read case)."""
     if not _holds_own("_get_data"):
         return None
     names = vars(_zipimport)
-    reader = _served_reader(restored)
-    directory = _served_directory(restored) if _holds_own("_read_directory") else None
-    served = (reader, directory)
+    served: dict[str, Callable[..., Any]] = {"_get_data": _served_reader(restored)}
+    if _holds_own("_read_directory"):
+        served["_read_directory"] = _served_directory(restored)
     _SERVED.append(served)
-    names["_get_data"] = reader
+    names.update(served)
+    directory = served.get("_read_directory")
     if directory is not None:
-        names["_read_directory"] = directory
         cache = names["_zip_directory_cache"]
         for archive in list(cache):
             try:
@@ -161,83 +179,122 @@ def serve_data(restored: "Restored") -> "Callable[[], None] | None":
 
     def unserve() -> None:
         _SERVED.remove(served)
-        if names.get("_get_data") is reader:
-            names["_get_data"] = _OWN["_get_data"]
-        if directory is not None and names.get("_read_directory") is directory:
-            names["_read_directory"] = _OWN["_read_directory"]
+        for name, reader in served.items():
+            if names.get(name) is reader:
+                names[name] = _OWN[name]
 
     return unserve
 
 
+def _named_as_own(function: "Callable[..., Any]", own: "Callable[..., Any]") -> None:
+    """Name `function` as zipimport's own function `own`, as a worker's is named."""
+    function.__module__ = own.__module__
+    function.__qualname__ = own.__qualname__
+    function.__doc__ = own.__doc__
+
+
 def _served_reader(restored: "Restored") -> "MemberRead":
     """zipimport's member reader while a child's overlay is installed (`serve_data`): a function
-    named as zipimport's own, as a worker's is, which reads an entry of the directory of an
-    archive the run's writes touch, `_Entry` or one the program put in zipimport's directory
-    cache for that path (`_placed`), with zipimport's own reader over the bytes those writes leave
-    at the path as zipimport spells it (`restored`; `_Namespace`), as the run's zipimport reads
-    that file at the entry's offsets, unless the program replaced zipimport code on the data path
-    (`data_path_replaced`); and any other entry, a table's read off the disk by a program's own
-    reader included, with zipimport's own reader as it is, which reads the disk with it. A
+    named as zipimport's own, which reads an entry over the bytes the run's writes leave at the
+    archive's path as zipimport spells it (`restored`; `_Namespace`) where `_reads_restored` says
+    so, and any other entry with zipimport's own reader as it is, which reads the disk. A
     relative path is read against the working directory of each read, as zipimport's open of it
     is."""
     own = _OWN["_get_data"]
     held = dict[tuple[str, str], "MemberRead"]()
 
     def _get_data(archive: str, toc_entry: "tuple[object, ...]") -> bytes:
-        if (isinstance(toc_entry, _Entry) or _placed(archive, toc_entry)) and not (
-            data_path_replaced()
-        ):
-            key = (archive, "" if archive.startswith("/") else _external._os.getcwd())
-            reader = held.get(key)
-            if reader is None:
+        key = (archive, "" if archive.startswith("/") else _external._os.getcwd())
+        reader = held.get(key)
+        if reader is None:
+            try:
                 found = restored(archive)
-                reader = own if found is None else _Namespace(archive, *found).own(own)
-                held[key] = reader
-            return reader(archive, toc_entry)
-        return own(archive, toc_entry)
+            except OSError:
+                # The open's error is the read's only where the read is of the writes' bytes.
+                if _reads_restored(archive, toc_entry):
+                    raise
+                return own(archive, toc_entry)
+            reader = held[key] = own if found is None else _Namespace(archive, *found).own(own)
+        if reader is own or not _reads_restored(archive, toc_entry):
+            return own(archive, toc_entry)
+        return reader(archive, toc_entry)
 
-    _get_data.__module__ = own.__module__
-    _get_data.__qualname__ = own.__qualname__
-    _get_data.__doc__ = own.__doc__
+    _named_as_own(_get_data, own)
     return _get_data
 
 
 def _served_directory(restored: "Restored") -> "DirectoryRead":
     """zipimport's directory reader while a child's overlay is installed (`serve_data`): a
     function named as zipimport's own, which reads the directory of an archive the run's writes
-    touch with zipimport's own reader over the bytes they leave at the path as zipimport spells
-    it (`restored`), each entry an `_Entry` the served member reader reads from those bytes, so
-    zipimport's directory cache holds the directory the run's holds, and a program's read or
-    edit of it is followed. Any other archive, and every archive once the program replaced
-    zipimport code on the data path (`data_path_replaced`), it reads with zipimport's own reader
-    as it is, which reads the disk."""
+    touch from the bytes they leave at the path as zipimport spells it (`restored`), as a
+    `_Table`, so zipimport's directory cache holds the directory the run's holds and a program's
+    read or edit of it is followed. Any other archive it reads with zipimport's own reader as it
+    is, which reads the disk."""
     own = _OWN["_read_directory"]
 
     def _read_directory(archive: str) -> "dict[str, tuple[object, ...]]":
-        if data_path_replaced():
-            return own(archive)
         try:
             found = restored(archive)
         except OSError:
+            if data_path_replaced():
+                return own(archive)
             raise _zipimport.ZipImportError(
                 f"can't open Zip file: {archive!r}", path=archive
             ) from None
         if found is None:
             return own(archive)
-        return _Table(archive, _Namespace(archive, *found).own(own)(archive))
+        made = _restored_directory(archive, found)
+        if data_path_replaced():
+            made.disk(raising=True)
+        return made
 
-    _read_directory.__module__ = own.__module__
-    _read_directory.__qualname__ = own.__qualname__
-    _read_directory.__doc__ = own.__doc__
+    _named_as_own(_read_directory, own)
     return _read_directory
 
 
-def _placed(archive: str, toc_entry: object) -> bool:
-    """Whether `toc_entry` is an entry of the directory zipimport's cache holds for `archive`,
-    which the program may have put there, made, copied or changed: the run's zipimport reads
-    such an entry from the file at that path, at the offsets it holds."""
-    held: dict[str, object] | None = vars(_zipimport)["_zip_directory_cache"].get(archive)
-    return isinstance(held, dict) and any(entry is toc_entry for entry in held.values())
+def _restored_directory(archive: str, found: "tuple[Read, int]") -> "_Table":
+    """The directory of the archive at `archive` whose reads and size are `found`, read by
+    zipimport's own reader from those bytes."""
+    return _Table(archive, _Namespace(archive, *found).own(_OWN["_read_directory"])(archive))
+
+
+def _view() -> "Scope | None":
+    """This thread's parent lookup (`archive_scope`), else None."""
+    return getattr(LOOKUP, "scope", None)
+
+
+def _cache() -> "Any":
+    """The directory cache zipimport's code reads on this thread: the parent lookup's own, else
+    zipimport's."""
+    scope = _view()
+    return vars(_zipimport)["_zip_directory_cache"] if scope is None else scope.cache
+
+
+def _modeled() -> "Any":
+    """The directory cache whose tables the model gives on this thread: the parent lookup's own,
+    or zipimport's in a child that serves its readers; None in Pivot's own process outside a
+    lookup, whose cache holds the disk's directories."""
+    scope = _view()
+    if scope is not None:
+        return scope.cache
+    return vars(_zipimport)["_zip_directory_cache"] if _SERVED else None
+
+
+def _reads_restored(archive: str, toc_entry: object) -> bool:
+    """Whether zipimport's member reader reads `toc_entry` of `archive` from the bytes the run's
+    writes leave there: never while the program's replacement of zipimport code on the data path
+    stands (`data_path_replaced`), which reads the disk, its table and bytes alike; otherwise for
+    an entry of their table (`_Entry`), and for an entry of the table the modeled cache holds for
+    that path (`_modeled`), which the program may have put there, made, copied or changed: the
+    run's zipimport reads such an entry from the file at that path, at the offsets it holds. Any
+    other entry, a table's read off the disk by a program's own reader included, is the disk's."""
+    if data_path_replaced():
+        return False
+    if isinstance(toc_entry, _Entry):
+        return True
+    modeled = _modeled()
+    held: object = None if modeled is None else modeled.get(archive)
+    return isinstance(held, dict) and any(entry is toc_entry for entry in held.values())  # pyright: ignore[reportUnknownVariableType] - a table the program may have made
 
 
 def spec(
@@ -295,74 +352,37 @@ def spec_from_table(
     `Loader`, which reads only the members a module's code is selected from. `restored` resolves
     another path where program code rebinds the loader's archive, None for standalone bytes.
 
-    In a parent, which serves nothing, zipimport's cache reads, on this thread alone, as this
-    thread's view of it (`_ThreadView`), which holds for `archive` the table the program's earlier
-    edits in this prediction left (`members.effective`), else the restored one, so a program's
-    edit of that cache during the lookup is followed as the run's zipimport follows it; the edit
-    is kept for the next lookup of the archive. Every other thread reads and edits the cache that
-    stood, which zipimport holds again once no lookup runs on any thread (`_enter_lookup`)."""
-    loader = loader_from_table(read, size, members, archive, inside, restored=restored)
-    if _SERVED or _predicting(archive) or data_path_replaced():
-        return loader.find_spec(name)
-    held = members.effective.get(archive)
-    files = loader._get_files() if held is None else held  # pyright: ignore[reportPrivateUsage] - the table zipimport's finder reads
-    cache, view = _enter_lookup()
-    before = view.state(archive)
-    view[archive] = files
-    view.archives.add(archive)
-    try:
-        return loader.find_spec(name)
-    finally:
-        view.archives.discard(archive)
-        if archive in view:
-            members.effective[archive] = view[archive]
-        else:
-            members.effective.pop(archive, None)
-        view.put_back(archive, before)
-        _exit_lookup(cache, view)
+    While a parent's lookup runs on this thread (`archive_scope`), zipimport's code over the
+    loader reads the lookup's own directory cache (`_cache`), which holds the restored table for
+    `archive`: a copy of its own where program code runs inside the lookup, which may edit it
+    through the loader as the run's program edits the cache its zipimport reads, so that no edit
+    reaches another lookup."""
+    loader = _loader(read, size, members, archive, inside, restored=restored)
+    scope = _view()
+    if scope is not None and archive not in scope.cache:
+        made = loader._made_table()  # pyright: ignore[reportPrivateUsage] - the loader's own table
+        scope.cache[archive] = made.copied() if scope.program_runs else made
+    return loader.find_spec(name)
 
 
-def _enter_lookup() -> "tuple[_LookupCache, _ThreadView]":
-    """Count a parent's lookup in on this thread: zipimport's cache becomes the one for lookups
-    (`_LookupCache`) where it is another, and this thread has its view of the cache that stood
-    (`_ThreadView`) until its last lookup ends (`_exit_lookup`)."""
-    names = vars(_zipimport)
-    with _LOOKUPS:
-        cache = names["_zip_directory_cache"]
-        if not isinstance(cache, _LookupCache):
-            cache = names["_zip_directory_cache"] = _LookupCache(cache)
-        cache.active += 1
-    view = _view()
-    if view is None:
-        view = _LOCAL.view = _ThreadView(cache.original)
-    view.depth += 1
-    return cache, view
-
-
-def _exit_lookup(cache: "_LookupCache", view: "_ThreadView") -> None:
-    """Count a parent's lookup out (`_enter_lookup`): this thread's view ends with its last
-    lookup, and as the last lookup on any thread ends, zipimport holds the cache that stood
-    again, unless the program put another cache in place of the one for lookups."""
-    view.depth -= 1
-    if not view.depth:
-        del _LOCAL.view
-    names = vars(_zipimport)
-    with _LOOKUPS:
-        cache.active -= 1
-        if not cache.active and names.get("_zip_directory_cache") is cache:
-            names["_zip_directory_cache"] = cache.original
-
-
-def _view() -> "_ThreadView | None":
-    """This thread's view of zipimport's cache while a parent's lookup runs on it, else None."""
-    return getattr(_LOCAL, "view", None)
-
-
-def _predicting(archive: str | None = None) -> bool:
-    """Whether a parent's lookup of `archive`, or of any archive for None, runs on this thread
-    (`spec_from_table`)."""
-    view = _view()
-    return view is not None and (archive is None or archive in view.archives)
+def _loader(
+    read: "Read",
+    size: int,
+    members: "Members",
+    archive: str,
+    inside: str,
+    *,
+    restored: "Restored | None",
+) -> "Loader":
+    """The loader of zipimport's finder of the archive at `archive` and the path `inside` it:
+    zipimport keeps one finder for each search path entry, which loads each module found
+    through it."""
+    loader = members.loaders.get((archive, inside))
+    if loader is None:
+        loader = members.loaders[archive, inside] = Loader(
+            read, size, members, archive, inside, restored=restored
+        )
+    return loader
 
 
 def loader_from_table(
@@ -375,19 +395,13 @@ def loader_from_table(
     restored: "Restored | None",
 ) -> "Loader":
     """The loader of zipimport's finder of the archive at `archive` and the path `inside` it
-    (`spec_from_table`), what `pkgutil.get_importer` gives for that entry. Where zipimport's cache
-    is the modeled one, a child's (`serve_data`) or this thread's view while a parent's lookup
-    runs on it (`_ThreadView`), the loader's table is put there where it holds none, as
-    zipimport's finder puts the one it reads: `pkgutil` lists an archive's modules from that
-    cache."""
-    loader = members.loaders.get((archive, inside))
-    if loader is None:
-        loader = Loader(read, size, members, archive, inside, restored=restored)
-        members.loaders[archive, inside] = loader
-    if _SERVED or _predicting():
-        cache = vars(_zipimport)["_zip_directory_cache"]
-        if archive not in cache:
-            cache[archive] = loader._get_files()  # pyright: ignore[reportPrivateUsage] - the table zipimport's finder reads
+    (`_loader`), what `pkgutil.get_importer` gives for that entry in a child. Where the model
+    gives zipimport's cache (`_modeled`), the loader's table is read there, so that zipimport's
+    own miss path puts it in that cache as zipimport's finder puts the one it reads: `pkgutil`
+    lists an archive's modules from that cache."""
+    loader = _loader(read, size, members, archive, inside, restored=restored)
+    if _modeled() is not None:
+        loader._get_files()  # pyright: ignore[reportPrivateUsage] - the table zipimport's finder reads
     return loader
 
 
@@ -397,42 +411,30 @@ def data_path_replaced() -> bool:
     and bytes alike, through zipimport as it is (the accepted file-read case), even where the
     replacement hands its reads on to zipimport's own, which Pivot cannot tell from code that
     opens the file itself. A replacement of the C `_io` module's `open_code` is such a replacement
-    too. The member and directory readers `serve_data` installed stand for zipimport's own.
-    Where the program replaced one, each directory the served directory reader put in zipimport's
-    cache gives way to the disk's, so zipimport as it is reads the disk's table with the disk's
-    bytes."""
+    too. The member and directory readers `serve_data` installed stand for zipimport's own."""
+    if _IO.open_code is not _OPEN_CODE:
+        return True
     names = vars(_zipimport)
-    open_replaced = _IO.open_code is not _OPEN_CODE
-    for name in _DATA_PATH:
-        if open_replaced or (
-            not _holds_own(name)
-            and not any(
-                names.get(name) is served[index]
-                for served in _SERVED
-                for index in (
-                    (0,) if name == "_get_data" else (1,) if name == "_read_directory" else ()
-                )
-            )
+    for on_finder, attribute, own in _DATA_PATH_HELD:
+        held = getattr(_ZIPIMPORTER, attribute, None) if on_finder else names.get(attribute)
+        if held is not own and (
+            held is None or not any(served.get(attribute) is held for served in _SERVED)
         ):
-            cache = names["_zip_directory_cache"]
-            for archive, files in list(cache.items()):
-                if isinstance(files, _Table):
-                    try:
-                        cache[archive] = _OWN["_read_directory"](archive)
-                    except _zipimport.ZipImportError:
-                        del cache[archive]
             return True
     return False
 
 
 def _disk_files(archive: str) -> "dict[str, tuple[object, ...]]":
-    """zipimport's own file table of the archive at `archive` as the disk stands
-    (`zipimporter._get_files`): the directory zipimport holds for that path, else the one it
-    reads there, else none. Where zipimport's cache holds the restored directory of a child
-    (`_Table`), or would read it there through the served directory reader, the one zipimport's
-    own reader reads off the disk."""
-    held = vars(_zipimport)["_zip_directory_cache"].get(archive)
-    if isinstance(held, _Table) or (held is None and _SERVED):
+    """zipimport's own file table of the archive at `archive` as the disk stands: the disk's
+    directory of the table the modeled cache holds for that path (`_Table`); where that cache
+    holds none, the one zipimport's own reader reads there, kept nowhere, else none; and in
+    Pivot's own process outside a lookup, the directory zipimport holds for that path, else the
+    one it reads there (`zipimporter._get_files`)."""
+    modeled = _modeled()
+    held: object = None if modeled is None else modeled.get(archive)
+    if isinstance(held, _Table):
+        return held.disk()
+    if modeled is not None and held is None:
         try:
             return _OWN["_read_directory"](archive)
         except _zipimport.ZipImportError:
@@ -450,248 +452,137 @@ class _Archive:
 
 
 class _Members(dict[str, "tuple[object, ...]"]):
-    """zipimport's directory of an archive (`table`), the loader of each finder made for it, by
-    its archive's path and the path inside it (`spec_from_table`): zipimport keeps one finder for
-    each search path entry, which loads each module found through it; and the table a parent's
-    lookups leave in zipimport's cache for each archive path (`effective`)."""
+    """zipimport's directory of an archive (`table`), and the loader of each finder made for it,
+    by its archive's path and the path inside it (`_loader`)."""
 
-    __slots__: "tuple[str, ...]" = ("loaders", "effective")
+    __slots__: "tuple[str, ...]" = ("loaders",)
 
     def __init__(self, files: "dict[str, tuple[object, ...]] | None" = None) -> None:
         super().__init__(files or {})
         self.loaders: dict[tuple[str, str], Loader] = {}
-        self.effective: dict[str, dict[str, tuple[object, ...]]] = {}
 
 
 class _Table(dict[str, "tuple[object, ...]"]):
     """zipimport's directory of an archive the run's writes touch, as the served directory reader
     reads it from the bytes those writes leave (`_served_directory`) or a loader from its own
-    bytes (`Loader._get_files`): each member's entry an `_Entry` of that archive."""
+    bytes (`Loader._get_files`): each member's entry an `_Entry` of that archive (`restored`).
+    While the program's replacement of zipimport code on the data path stands
+    (`data_path_replaced`), each read and edit of it is of the disk's directory of that path
+    (`disk`), and once the replacement is gone, of the restored entries again, as they were: a
+    reader is handed the disk's entries while it reads the disk's bytes, and never one file's
+    table with the other's bytes. Its own items stay empty, as zipimport's code and a program
+    read it through its methods."""
 
-    __slots__: "tuple[str, ...]" = ()
+    __slots__: "tuple[str, ...]" = ("_archive", "_disk", "_restored")
 
     def __init__(self, archive: str, files: "dict[str, tuple[object, ...]]") -> None:
         super().__init__()
+        self._archive: str = archive
+        self._restored: dict[str, tuple[object, ...]] = {}
+        self._disk: dict[str, tuple[object, ...]] | None = None
         for name, entry in files.items():
             held = _Entry(entry)
             held.archive = archive
             held.member = name
-            self[name] = held
+            self._restored[name] = held
 
+    def restored(self) -> "dict[str, tuple[object, ...]]":
+        """The restored entries."""
+        return self._restored
 
-class _ThreadView:
-    """zipimport's directory cache as the parent's lookups on one thread read and edit it
-    (`spec_from_table`): the cache that stood as the first began (`original`), under the entries
-    they set or read (`entries`) and the ones they removed (`removed`). An entry of the cache that
-    stood is copied as they first read it, so no edit of theirs reaches it. `archives` are the
-    archives whose lookup runs on the thread, `depth` its lookups."""
+    def disk(self, *, raising: bool = False) -> "dict[str, tuple[object, ...]]":
+        """The disk's directory of the archive's path, read by zipimport's own reader when first
+        asked: none where that reader cannot read it, or its error where `raising`."""
+        disk = self._disk
+        if disk is None:
+            try:
+                disk = _OWN["_read_directory"](self._archive)
+            except _zipimport.ZipImportError:
+                if raising:
+                    raise
+                disk = {}
+            self._disk = disk
+        return disk
 
-    __slots__: "tuple[str, ...]" = ("archives", "depth", "entries", "original", "removed")
+    def face(self) -> "dict[str, tuple[object, ...]]":
+        """The entries a reader reads now: the disk's while the program's replacement of
+        zipimport code on the data path stands, else the restored ones."""
+        return self.disk() if data_path_replaced() else self._restored
 
-    def __init__(self, original: "Any") -> None:
-        self.original: Any = original
-        self.entries: dict[str, Any] = {}
-        self.removed: set[str] = set()
-        self.archives: set[str] = set()
-        self.depth: int = 0
-
-    def state(self, key: str) -> "tuple[bool, object, bool]":
-        """What the view holds for `key`, to be put back (`put_back`)."""
-        return key in self.entries, self.entries.get(key), key in self.removed
-
-    def put_back(self, key: str, state: "tuple[bool, object, bool]") -> None:
-        """Hold for `key` what the view held when `state` was taken (`state`)."""
-        held, value, removed = state
-        self.entries.pop(key, None)
-        self.removed.discard(key)
-        if held:
-            self.entries[key] = value
-        if removed:
-            self.removed.add(key)
-
-    def _names(self) -> list[str]:
-        # A list taken at once, as another thread may add to the cache that stood meanwhile.
-        return [
-            key
-            for key in list(self.original)
-            if key not in self.removed and key not in self.entries
-        ] + list(self.entries)
+    def copied(self) -> "_Table":
+        """This table with restored entries of its own, so no edit of either reaches the other."""
+        made = _Table.__new__(_Table)
+        made._archive = self._archive
+        made._restored = dict(self._restored)
+        made._disk = None
+        return made
 
     def __contains__(self, key: object) -> bool:
-        return key in self.entries or (key not in self.removed and key in self.original)
+        return key in self.face()
 
     def __getitem__(self, key: str) -> "Any":
-        if key in self.entries:
-            return self.entries[key]
-        if key in self.removed:
-            raise KeyError(key)
-        held: object = self.original[key]
-        kind = type(held)
-        if kind is dict or kind is _Table:
-            copied: Any = _Table.__new__(_Table) if kind is _Table else dict[str, object]()
-            copied.update(held)
-            held = copied
-        self.entries[key] = held
-        return held
+        return self.face()[key]
 
-    def __setitem__(self, key: str, value: object) -> None:
-        self.entries[key] = value
-        self.removed.discard(key)
+    def __setitem__(self, key: str, value: "Any") -> None:
+        self.face()[key] = value
 
     def __delitem__(self, key: str) -> None:
-        if key not in self:
-            raise KeyError(key)
-        self.entries.pop(key, None)
-        self.removed.add(key)
+        del self.face()[key]
 
     def __iter__(self) -> "Iterator[str]":
-        return iter(self._names())
+        return iter(self.face())
 
     def __reversed__(self) -> "Iterator[str]":
-        return reversed(self._names())
+        return reversed(self.face())
 
     def __len__(self) -> int:
-        return len(self._names())
+        return len(self.face())
 
-    def __eq__(self, other: object) -> bool:  # pyright: ignore[reportImplicitOverride] - this module imports only sys, so no typing.override
-        return dict(self.items()) == other
+    def __eq__(self, other: object) -> bool:
+        return self.face() == other
 
-    def __ne__(self, other: object) -> bool:  # pyright: ignore[reportImplicitOverride] - this module imports only sys, so no typing.override
-        return dict(self.items()) != other
+    def __ne__(self, other: object) -> bool:
+        return self.face() != other
 
-    def __repr__(self) -> str:  # pyright: ignore[reportImplicitOverride] - this module imports only sys, so no typing.override
-        return repr(dict(self.items()))
+    def __repr__(self) -> str:
+        return repr(self.face())
 
     def __or__(self, other: "Any") -> "Any":
-        return dict(self.items()) | other
+        return self.face() | other
 
-    def get(self, key: str, default: object = None) -> "Any":
-        return self[key] if key in self else default
-
-    def pop(self, key: str, *default: object) -> "Any":
-        if key not in self:
-            if default:
-                return default[0]
-            raise KeyError(key)
-        value = self[key]
-        del self[key]
-        return value
-
-    def popitem(self) -> "tuple[str, Any]":
-        names = self._names()
-        if not names:
-            raise KeyError("popitem(): dictionary is empty")
-        return names[-1], self.pop(names[-1])
-
-    def setdefault(self, key: str, default: object = None) -> "Any":
-        if key not in self:
-            self[key] = default
-        return self[key]
-
-    def update(self, *arguments: "Any", **keywords: object) -> None:
-        for key, value in dict(*arguments, **keywords).items():
-            self[key] = value
-
-    def clear(self) -> None:
-        self.removed.update(list(self.original))
-        self.entries.clear()
-
-    def keys(self) -> "Any":
-        return dict.fromkeys(self._names()).keys()
-
-    def items(self) -> "Any":
-        return {key: self[key] for key in self._names()}.items()
-
-    def values(self) -> "Any":
-        return {key: self[key] for key in self._names()}.values()
-
-    def copy(self) -> "dict[str, Any]":
-        return dict(self.items())
-
-
-class _LookupCache(dict[str, object]):
-    """zipimport's directory cache while a parent's lookup runs on any thread (`_enter_lookup`):
-    a thread whose lookup runs reads and edits its own view of the cache that stood
-    (`_ThreadView`), and every other thread that cache itself (`original`), as with no lookup
-    running. Its own items stay empty; `active` counts the lookups."""
-
-    __slots__: "tuple[str, ...]" = ("active", "original")
-
-    def __init__(self, original: "Any") -> None:
-        super().__init__()
-        self.original: Any = original
-        self.active: int = 0
-
-    def _held(self) -> "Any":
-        view = _view()
-        return self.original if view is None else view
-
-    def __contains__(self, key: object) -> bool:  # pyright: ignore[reportImplicitOverride] - this module imports only sys, so no typing.override
-        return key in self._held()
-
-    def __getitem__(self, key: str) -> "Any":  # pyright: ignore[reportImplicitOverride] - this module imports only sys, so no typing.override
-        return self._held()[key]
-
-    def __setitem__(self, key: str, value: object) -> None:  # pyright: ignore[reportImplicitOverride] - this module imports only sys, so no typing.override
-        self._held()[key] = value
-
-    def __delitem__(self, key: str) -> None:  # pyright: ignore[reportImplicitOverride] - this module imports only sys, so no typing.override
-        del self._held()[key]
-
-    def __iter__(self) -> "Iterator[str]":  # pyright: ignore[reportImplicitOverride] - this module imports only sys, so no typing.override
-        return iter(self._held())
-
-    def __reversed__(self) -> "Iterator[str]":  # pyright: ignore[reportImplicitOverride] - this module imports only sys, so no typing.override
-        return reversed(self._held())
-
-    def __len__(self) -> int:  # pyright: ignore[reportImplicitOverride] - this module imports only sys, so no typing.override
-        return len(self._held())
-
-    def __eq__(self, other: object) -> bool:  # pyright: ignore[reportImplicitOverride] - this module imports only sys, so no typing.override
-        return self._held() == other
-
-    def __ne__(self, other: object) -> bool:  # pyright: ignore[reportImplicitOverride] - this module imports only sys, so no typing.override
-        return self._held() != other
-
-    def __repr__(self) -> str:  # pyright: ignore[reportImplicitOverride] - this module imports only sys, so no typing.override
-        return repr(self._held())
-
-    def __or__(self, other: "Any") -> "Any":  # pyright: ignore[reportImplicitOverride] - this module imports only sys, so no typing.override
-        return self._held() | other
-
-    def __ior__(self, other: "Any") -> "Any":  # pyright: ignore[reportImplicitOverride] - this module imports only sys, so no typing.override
-        self._held().update(other)
+    def __ior__(self, other: "Any") -> "Any":
+        self.face().update(other)
         return self
 
-    def get(self, key: str, default: object = None) -> "Any":  # pyright: ignore[reportImplicitOverride] - this module imports only sys, so no typing.override
-        return self._held().get(key, default)
+    def get(self, key: str, default: object = None) -> "Any":
+        return self.face().get(key, default)
 
-    def pop(self, key: str, *default: object) -> "Any":  # pyright: ignore[reportImplicitOverride] - this module imports only sys, so no typing.override
-        return self._held().pop(key, *default)
+    def pop(self, key: str, *default: object) -> "Any":
+        return self.face().pop(key, *default)
 
-    def popitem(self) -> "tuple[str, Any]":  # pyright: ignore[reportImplicitOverride] - this module imports only sys, so no typing.override
-        return self._held().popitem()
+    def popitem(self) -> "tuple[str, Any]":
+        return self.face().popitem()
 
-    def setdefault(self, key: str, default: object = None) -> "Any":  # pyright: ignore[reportImplicitOverride] - this module imports only sys, so no typing.override
-        return self._held().setdefault(key, default)
+    def setdefault(self, key: str, default: "Any" = None) -> "Any":
+        return self.face().setdefault(key, default)
 
-    def update(self, *arguments: "Any", **keywords: object) -> None:  # pyright: ignore[reportImplicitOverride] - this module imports only sys, so no typing.override
-        self._held().update(*arguments, **keywords)
+    def update(self, *arguments: "Any", **keywords: "Any") -> None:
+        self.face().update(*arguments, **keywords)
 
-    def clear(self) -> None:  # pyright: ignore[reportImplicitOverride] - this module imports only sys, so no typing.override
-        self._held().clear()
+    def clear(self) -> None:
+        self.face().clear()
 
-    def keys(self) -> "Any":  # pyright: ignore[reportImplicitOverride] - this module imports only sys, so no typing.override
-        return self._held().keys()
+    def keys(self) -> "Any":
+        return self.face().keys()
 
-    def items(self) -> "Any":  # pyright: ignore[reportImplicitOverride] - this module imports only sys, so no typing.override
-        return self._held().items()
+    def items(self) -> "Any":
+        return self.face().items()
 
-    def values(self) -> "Any":  # pyright: ignore[reportImplicitOverride] - this module imports only sys, so no typing.override
-        return self._held().values()
+    def values(self) -> "Any":
+        return self.face().values()
 
-    def copy(self) -> "dict[str, Any]":  # pyright: ignore[reportImplicitOverride] - this module imports only sys, so no typing.override
-        return dict(self._held().items())
+    def copy(self) -> "dict[str, Any]":
+        return dict(self.face())
 
 
 class Loader(_ZIPIMPORTER):
@@ -758,48 +649,44 @@ class Loader(_ZIPIMPORTER):
         return self._through("load_module", fullname)
 
     def invalidate_caches(self) -> None:
-        """zipimport's own drops its directory of the archive's path: in a child, whose
-        directories are the run's (`serve_data`), as the run's does; in Pivot's own process, whose
-        directories are the disk's, which no read of this loader uses, they stay as they stand. A
-        program's replacement runs as the run's zipimport runs it."""
-        if _SERVED or not _holds_own("zipimporter.invalidate_caches"):
+        """zipimport's own drops the directory of the archive's path from zipimport's cache where
+        the model gives that cache (`_modeled`): a child's, as the run's does, or a parent
+        lookup's own. In Pivot's own process outside a lookup the loader reads its own table, and
+        nothing of Pivot's stands in zipimport's cache to drop. A program's replacement runs as
+        the run's zipimport runs it."""
+        if _modeled() is not None or not _holds_own("zipimporter.invalidate_caches"):
             self._through("invalidate_caches")
 
     def _get_files(self) -> "dict[str, tuple[object, ...]]":
-        """zipimport's file table of the archive `archive` names (`zipimporter._get_files`): the
-        table a program's replacement gives, run as it is; where the program replaced other
-        zipimport code on the data path (`data_path_replaced`, the accepted file-read case), the
-        disk's own, so that no read pairs the restored table with the bytes that stood before the
-        run; while a parent's lookup of `archive` runs (`spec_from_table`), and in a child, the
-        directory zipimport's cache holds for that path, as zipimport's own reads it, which holds
-        the restored table there, a copy in a parent and in a child read by the served directory
-        reader from the restored bytes of an archive the run's writes touch (`serve_data`), so a
-        program's edit of that cache is followed; in Pivot's own process otherwise, whose cache
-        holds the disk's directories, the restored bytes' own table while `archive` names the
-        archive this loader was made for; for another path, the directory of the bytes `restored`
-        supplies there, else zipimport's own of that archive."""
-        # Asked first, so that a replacement of `_get_files` reads the disk's directories.
-        replaced = data_path_replaced()
+        """zipimport's file table of the archive `archive` names (`zipimporter._get_files`). A
+        program's replacement runs as it is. Where the model gives zipimport's cache (`_modeled`),
+        zipimport's own reads it, so a program's edit of that cache is followed as the run's
+        zipimport follows it. In Pivot's own process outside a lookup, whose cache holds the
+        disk's directories, the loader reads a table of its own. Of a `_Table`, the entries a
+        reader reads now (`_Table.face`); no program code inside a parent lookup can replace
+        zipimport code on the data path, so there the restored ones."""
         if not _holds_own("zipimporter._get_files"):
             return self._through("_get_files")
-        if replaced:
-            return _disk_files(self.archive)
-        if _predicting(self.archive):
-            if self._space is None:
-                self._space = _Namespace(
-                    self._made_for, self._read, self._size, restored=self._restored
-                )
-            return self._space.own(_OWN["zipimporter._get_files"])(self)
-        if _SERVED:
-            return _OWN["zipimporter._get_files"](self)
-        if self.archive != self._made_for:
-            found = None if self._restored is None else self._restored(self.archive)
+        if _modeled() is not None:
+            files = self._namespace().own(_OWN["zipimporter._get_files"])(self)
+        elif self.archive != self._made_for:
+            try:
+                found = self._other()
+            except OSError:
+                # zipimport's own finds no directory at a path it cannot open.
+                return {}
             if found is None:
                 return _OWN["zipimporter._get_files"](self)
-            return _Table(
-                self.archive,
-                _Namespace(self.archive, *found).own(_OWN["_read_directory"])(self.archive),
-            )
+            files = _restored_directory(self.archive, found)
+        else:
+            files = self._made_table()
+        if not isinstance(files, _Table):
+            return files
+        scope = _view()
+        return files.restored() if scope is not None and not scope.program_runs else files.face()
+
+    def _made_table(self) -> "_Table":
+        """The table of the restored bytes of the archive this loader was made for."""
         if self._toc is None:
             self._toc = _Table(
                 self._made_for,
@@ -809,6 +696,22 @@ class Loader(_ZIPIMPORTER):
                 },
             )
         return self._toc
+
+    def _other(self) -> "tuple[Read, int] | None":
+        """The reads and size of the bytes the run's writes leave at the path `archive` names,
+        once a program rebound it from the archive this loader was made for (`restored`); None
+        where they leave that path untouched. Raises the error an open of the path meets once
+        they ran, where they remove it: each reader then reads it as zipimport reads a path it
+        cannot open."""
+        return None if self._restored is None else self._restored(self.archive)
+
+    def _namespace(self) -> "_Namespace":
+        """zipimport's namespace of the archive this loader was made for (`_Namespace`)."""
+        if self._space is None:
+            self._space = _Namespace(
+                self._made_for, self._read, self._size, restored=self._restored
+            )
+        return self._space
 
     def get_resource_reader(self, fullname: str) -> "importlib.resources.abc.TraversableResources":
         """zipimport's resource reader (`zipimporter.get_resource_reader`) of the archive
@@ -833,7 +736,7 @@ class Loader(_ZIPIMPORTER):
                 held.filename = self.archive
         else:
             try:
-                found = None if self._restored is None else self._restored(self.archive)
+                found = self._other()
             except OSError:
                 found = None
             if found is None:
@@ -853,11 +756,7 @@ class Loader(_ZIPIMPORTER):
         name = f"zipimporter.{method}"
         if not _holds_own(name):
             return getattr(_ZIPIMPORTER, method)(self, *arguments)
-        if self._space is None:
-            self._space = _Namespace(
-                self._made_for, self._read, self._size, restored=self._restored
-            )
-        return self._space.own(_OWN[name])(self, *arguments)
+        return self._namespace().own(_OWN[name])(self, *arguments)
 
 
 class _Namespace(dict[str, object]):
@@ -866,8 +765,10 @@ class _Namespace(dict[str, object]):
     zipimport's code calls it, a program's own reader of the archive included, except that
     zipimport's own functions are copies over this namespace, so the functions they call are
     looked up here too, zipimport's own `_io` opens that archive's restored bytes
-    (`_RestoredIo`), and zipimport's own member reader reads those bytes only for an entry of
-    their table (`read_member`). As zipimport's code looks `_warnings` up to warn, zipimport's
+    (`_RestoredIo`), zipimport's own member reader reads those bytes only where
+    `_reads_restored` says so (`read_member`), and the directory cache is the one zipimport's code
+    reads on the calling thread (`_cache`), asked at each read so no namespace keeps a parent
+    lookup's cache past it. As zipimport's code looks `_warnings` up to warn, zipimport's
     registry, made there where it holds none, is put here, where Python's `warn` reads it for a
     warning named at a frame of that code or of a module `load_module` runs from it, so a warning
     shown once is shown once whichever archive's code issues it."""
@@ -891,6 +792,8 @@ class _Namespace(dict[str, object]):
         value = names[name]
         if name == "_io":
             return self._io if _holds_own("_io") else value
+        if name == "_zip_directory_cache":
+            return _cache()
         if name == "_warnings":
             self["__warningregistry__"] = names.setdefault("__warningregistry__", {})
             return value
@@ -902,11 +805,8 @@ class _Namespace(dict[str, object]):
 
     def read_member(self, archive: str, toc_entry: "tuple[object, ...]") -> bytes:
         """zipimport's own member reader as the code run over this namespace calls it: over the
-        restored bytes for an entry of their table (`_Entry`), and for an entry of a table read
-        off the disk (by a program's own `_get_files`), as it is, reading the disk with it."""
-        if isinstance(toc_entry, _Entry) or (
-            _predicting(archive) and _placed(archive, toc_entry) and not data_path_replaced()
-        ):
+        restored bytes where `_reads_restored` says so, else as it is, reading the disk."""
+        if _reads_restored(archive, toc_entry):
             return self.own(_OWN["_get_data"])(archive, toc_entry)
         return _OWN["_get_data"](archive, toc_entry)
 
@@ -942,7 +842,7 @@ class _Namespace(dict[str, object]):
         for name in names:
             if name == "_warnings":
                 self[name] = names[name]
-            elif name not in ("__builtins__", "__name__"):
+            elif name not in ("__builtins__", "__name__", "_zip_directory_cache"):
                 self[name] = self.__missing__(name)
 
 
@@ -1039,7 +939,7 @@ class _Entry(tuple[object, ...]):
     archive: str
     member: str
 
-    def __iter__(self) -> "Iterator[object]":  # pyright: ignore[reportImplicitOverride] - this module imports only sys, so no typing.override
+    def __iter__(self) -> "Iterator[object]":
         frame = sys._getframe(1)  # pyright: ignore[reportPrivateUsage] - the reading frame decides which file the read opens
         if frame.f_code is not _GET_DATA_CODE:
             return super().__iter__()

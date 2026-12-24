@@ -51,6 +51,7 @@ than the run's ends in ``return`` or ``raise``, the rest of the block is the run
 from __future__ import annotations
 
 import ast
+import collections
 import functools
 import pathlib
 from typing import TYPE_CHECKING, NamedTuple, Protocol, cast
@@ -345,6 +346,11 @@ class Visitor(Protocol):
         """The scope of ``function``'s body, named ``qualname``, defined in ``scope``."""
         ...
 
+    def enter_class(self, node: ast.ClassDef, scope: Scope) -> Scope:
+        """The scope of the class ``node``'s body, from ``scope``, the one ``walk`` makes for it
+        (the class's own qualified name, where ``self`` and ``cls`` reach its methods)."""
+        ...
+
     def visit(self, node: ast.AST, scope: Scope) -> bool:
         """Note ``node``, in ``scope``; whether the walk leaves the nodes under it."""
         ...
@@ -521,13 +527,14 @@ def switch_attributes(guarded: Mapping[str, ast.Module]) -> dict[Key, dict[str, 
 
 
 def own_nodes(function: Function) -> Iterator[ast.AST]:
-    """Each node of ``function``'s body outside the functions, lambdas and classes in it."""
+    """Each node of ``function``'s body outside the bodies of the functions, lambdas and classes
+    in it, each one's parts that run where it stands (``_parts_run_where_defined``: a decorator,
+    a default, a class's base) included."""
     stack = list[ast.AST](function.body)
     while stack:
         node = stack.pop()
         yield node
-        if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | ast.Lambda):
-            stack.extend(ast.iter_child_nodes(node))
+        stack.extend(_parts_run_here(node))
 
 
 def parameters(function: Function) -> list[ast.arg]:
@@ -1443,15 +1450,16 @@ def constants(tree: ast.Module) -> dict[str, ast.expr]:
 
 
 def top_nodes(statements: Iterable[ast.AST]) -> Iterator[ast.AST]:
-    """Each node of ``statements``, a module's top, in source order, outside the functions,
-    lambdas and classes they define: a statement in any block there (an ``if``, a ``try``, a
-    ``with``, a ``match`` or a loop) included, and a ``:=`` in an expression (``(o := os)``)."""
+    """Each node of ``statements``, a module's top, in source order, outside the bodies of the
+    functions, lambdas and classes they define: a statement in any block there (an ``if``, a
+    ``try``, a ``with``, a ``match`` or a loop) included, a ``:=`` in an expression (``(o :=
+    os)``), and a definition's parts that run where it stands (``_parts_run_where_defined``: a
+    decorator, a default, a class's base)."""
     pending = list[ast.AST](reversed(list(statements)))
     while pending:
         node = pending.pop()
         yield node
-        if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | ast.Lambda):
-            pending.extend(reversed(list(ast.iter_child_nodes(node))))
+        pending.extend(reversed(_parts_run_here(node)))
 
 
 def top_alias_values(tree: ast.Module) -> Iterator[tuple[str, ast.Name]]:
@@ -1479,16 +1487,27 @@ def flow_bound(
     either), and so does each place a block can be left in its middle: a handler or a
     ``finally`` can start after any statement of the ``try``, the code after a ``with`` after
     any statement of its body (its manager may suppress an exception), and a loop's pass where
-    any earlier pass, or a ``break`` out of it, left off. Each statement is taken once, so the
-    cost grows with the block's size, not with how deep its loops nest. ``points`` gets, by each
-    statement's identity, the bindings a use in that statement's own parts may see: those it
-    runs from, with what each ``:=`` in those parts binds, and for a ``while`` test what the
-    loop's body binds too, since the test runs again after each pass."""
+    any earlier pass, or a ``break`` out of it, left off. A ``:=`` binds where its part runs: a
+    statement's own parts before its blocks, a ``case`` guard before its body and the cases
+    after it, an ``except`` clause's type before its handler and the handlers after it, and a
+    definition's parts that run where it stands (``_parts_run_where_defined``: decorators,
+    defaults, a class's bases) before its name. A class's body is not taken: what it binds stays
+    in the class. Each statement is walked once, and each loop around a binding takes it again
+    for the loop's earlier passes, once and then once more each time a name it holds gains a
+    value (``_Flow.passes``), so a chain of bindings in one loop costs takes in proportion to its
+    length in whatever order it stands. ``points`` gets, by each statement's identity, the
+    bindings a use in that statement's own parts may see: those it runs from, with what each
+    ``:=`` in those parts binds (a ``match``'s guards, a definition's parts that run where it
+    stands, and a ``try``'s ``except`` types, which run from every binding its body may hold
+    where it is left), and for a ``while`` test what the loop's body binds too, since the test
+    runs again after each pass."""
     return _Flow(bind, points).block(block, state)
 
 
 class Binder(Protocol):
-    """What gives the bindings (``Bound``) after a statement that holds no block, or a ``:=``."""
+    """What gives the bindings (``Bound``) after a statement that holds no block, or a ``:=``:
+    what it binds a name to rests on the bindings of no names but those the node holds, as a
+    name or as text (``_inputs``), and a definition binds its name to no value of another."""
 
     def __call__(self, node: ast.AST, state: Bound, /) -> Bound:
         """The bindings after ``node`` runs from ``state``."""
@@ -1551,30 +1570,49 @@ class _Flow:
         for held in self.seen:
             held.append(state)
 
+    def passing(self, parts: Iterable[ast.AST], state: Bound) -> list[Bound]:
+        """``state``, then the bindings after each ``:=`` in ``parts`` binds, in turn."""
+        passed = [state]
+        for part in parts:
+            passed.extend(self.bind(walrus, passed[-1]) for walrus in _walruses(part))
+        return passed
+
     def head(self, statement: ast.stmt, parts: Iterable[ast.AST], state: Bound) -> Bound:
         """The bindings after each ``:=`` in ``parts`` (``statement``'s own, run before any
         block of it) binds, from ``state``; ``statement`` is noted with each binding they pass
         through, so a use after a ``:=`` in the same statement sees what it binds."""
-        passed = [state]
-        for part in parts:
-            for walrus in _walruses(part):
-                state = self.bind(walrus, state)
-                passed.append(state)
+        passed = self.passing(parts, state)
         self.note(statement, merged(*passed))
-        return state
+        return passed[-1]
 
     def passes(self, parts: Iterable[ast.AST], state: Bound) -> Bound:
         """The bindings a pass of a loop may start from: ``state``, with each value a binding
-        among ``parts`` (the loop's body and test, a block in them included) may give, taken
-        again until none adds one, since a pass starts where an earlier one left off."""
+        among ``parts`` (the loop's body and test, a block in them included) may give, since a
+        pass starts where an earlier one left off. Each binding is taken once, then again each
+        time a name it holds (``_inputs``) gains a value, until none gains one."""
         binders = [node for node in top_nodes(parts) if isinstance(node, _BINDING_NODES)]
-        while True:
-            grown = state
-            for node in binders:
-                grown = merged(grown, self.bind(node, grown))
-            if grown == state:
-                return state
-            state = grown
+        holders = dict[str, list[ast.AST]]()
+        for node in binders:
+            for name in _inputs(node):
+                holders.setdefault(name, []).append(node)
+        grown = dict(state)
+        pending = collections.deque[ast.AST](binders)
+        queued = {id(node) for node in binders}
+        while pending:
+            node = pending.popleft()
+            queued.remove(id(node))
+            gained = [
+                (name, values)
+                for name, values in self.bind(node, grown).items()
+                if not values <= grown.get(name, frozenset())
+            ]
+            for name, values in gained:
+                grown[name] = grown.get(name, frozenset()) | values
+                for holder in holders.get(name, []):
+                    if id(holder) not in queued:
+                        queued.add(id(holder))
+                        pending.append(holder)
+        return grown
 
     def statement(self, statement: ast.stmt, state: Bound) -> Bound:
         """The bindings after ``statement`` runs from ``state``."""
@@ -1598,39 +1636,67 @@ class _Flow:
                 ast.Try(body=body, handlers=handlers, orelse=orelse, finalbody=final)
                 | ast.TryStar(body=body, handlers=handlers, orelse=orelse, finalbody=final)
             ):
-                self.note(statement, state)
                 tried, inside = self.within(body, state)
-                handled = [self.within(handler.body, inside) for handler in handlers]
+                passed, reached = [inside], inside
+                handled = list[tuple[Bound, Bound]]()
+                for handler in handlers:
+                    typed = self.passing([] if handler.type is None else [handler.type], reached)
+                    passed.extend(typed)
+                    handled.append(self.within(handler.body, typed[-1]))
+                    reached = merged(*typed)
+                self.note(statement, merged(*passed))
                 ended, otherwise = self.within(orelse, tried)
                 normal = merged(ended, *(end for end, _ in handled))
                 if not final:
                     return normal
                 return self.block(
-                    final, merged(normal, inside, otherwise, *(held for _, held in handled))
+                    final, merged(normal, reached, otherwise, *(held for _, held in handled))
                 )
             case ast.With(items=items, body=body) | ast.AsyncWith(items=items, body=body):
                 state = self.head(statement, [item.context_expr for item in items], state)
                 end, inside = self.within(body, state)
                 return merged(end, inside)
             case ast.Match(subject=subject, cases=cases):
-                state = self.head(statement, [subject], state)
-                return merged(state, *(self.block(case.body, state) for case in cases))
+                passed = self.passing([subject], state)
+                reached, ended = passed[-1], list[Bound]()
+                for case in cases:
+                    guarded = self.passing([] if case.guard is None else [case.guard], reached)
+                    passed.extend(guarded)
+                    ended.append(self.block(case.body, guarded[-1]))
+                    reached = merged(*guarded)
+                self.note(statement, merged(*passed))
+                return merged(reached, *ended)
             case ast.FunctionDef() | ast.AsyncFunctionDef() | ast.ClassDef():
-                self.note(statement, state)
+                state = self.head(statement, _parts_run_where_defined(statement), state)
                 return self.bind(statement, state)
             case _:
                 return self.bind(statement, self.head(statement, [statement], state))
 
 
 def _walruses(node: ast.AST) -> Iterator[ast.NamedExpr]:
-    """Each ``:=`` in ``node``, outside a lambda in it, in source order."""
+    """Each ``:=`` in ``node``, outside the body of a lambda in it, in source order."""
     pending: list[ast.AST] = [node]
     while pending:
         current = pending.pop()
         if isinstance(current, ast.NamedExpr):
             yield current
-        if not isinstance(current, ast.Lambda):
-            pending.extend(reversed(list(ast.iter_child_nodes(current))))
+        pending.extend(reversed(_parts_run_here(current)))
+
+
+def _inputs(node: ast.AST) -> frozenset[str]:
+    """The names ``node``, a binding node (``_BINDING_NODES``), reads, and the texts it holds,
+    which may name one (``m = globals()['o']``): what a ``Binder`` binds a name to after it
+    rests on; none for a definition."""
+    if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+        return frozenset()
+    found = set[str]()
+    for part in ast.walk(node):
+        match part:
+            case ast.Name(id=name, ctx=ast.Load()) | ast.Constant(value=str(name)):
+                found.add(name)
+            case _:
+                pass
+    return frozenset(found)
 
 
 def rebound(
@@ -1760,6 +1826,31 @@ def _evaluated_outside(node: Definition) -> list[ast.expr]:
     return list(node.decorator_list)
 
 
+def _parts_run_where_defined(node: Definition | ast.Lambda) -> list[ast.expr]:
+    """The parts of a definition Python runs where it stands, not when it is called: a
+    function's or a class's decorators, a class's bases and keywords (``_evaluated_outside``), a
+    function's or a lambda's defaults, and a function's signature annotations
+    (``signature_annotations``)."""
+    match node:
+        case ast.Lambda(args=arguments):
+            return [
+                *arguments.defaults,
+                *(default for default in arguments.kw_defaults if default is not None),
+            ]
+        case ast.ClassDef():
+            return _evaluated_outside(node)
+        case _:
+            return [*_evaluated_outside(node), *defaults(node), *signature_annotations(node)]
+
+
+def _parts_run_here(node: ast.AST) -> Sequence[ast.AST]:
+    """The nodes under ``node`` that run where it stands: of a definition, the parts
+    ``_parts_run_where_defined`` gives, not its body; else each one."""
+    if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | ast.Lambda):
+        return _parts_run_where_defined(node)
+    return list(ast.iter_child_nodes(node))
+
+
 def defaults(function: Function) -> list[ast.expr]:
     """The defaults of ``function``'s parameters."""
     return [
@@ -1789,23 +1880,22 @@ def signature_annotations(function: Function) -> list[ast.expr]:
 def walk(node: ast.AST, scope: Scope, visitor: Visitor) -> None:
     """Take ``visitor`` through ``node``, which is in ``scope`` (the module's docstring): a
     definition's decorators, and a class's bases, in ``scope``; a class's body in a scope of its
-    own, where ``self`` and ``cls`` reach its methods; a function's defaults, the annotations of
-    its parameters and its return (``signature_annotations``) and its body in the scope
-    ``visitor`` gives it; an annotated assignment in a function's body without its annotation,
-    which Python neither evaluates nor stores anywhere code could evaluate it later; and each
-    branch of a conditional expression that is a write switch with whether the run alone takes
-    it."""
+    own, where ``self`` and ``cls`` reach its methods, as ``visitor`` gives it; a function's
+    defaults, the annotations of its parameters and its return (``signature_annotations``) and
+    its body in the scope ``visitor`` gives it; an annotated assignment in a function's body
+    without its annotation, which Python neither evaluates nor stores anywhere code could
+    evaluate it later; and each branch of a conditional expression that is a write switch with
+    whether the run alone takes it."""
     match node:
         case ast.FunctionDef() | ast.AsyncFunctionDef() | ast.ClassDef():
             for outer in _evaluated_outside(node):
                 walk(outer, scope, visitor)
             qualname = _inner_qualname(scope.qualname, scope.in_function, node.name)
             if isinstance(node, ast.ClassDef):
-                walk_block(
-                    node.body,
-                    scope._replace(qualname=qualname, in_function=False, owner=qualname, run=False),
-                    visitor,
+                inner = scope._replace(
+                    qualname=qualname, in_function=False, owner=qualname, run=False
                 )
+                walk_block(node.body, visitor.enter_class(node, inner), visitor)
                 return
             inner = visitor.enter(node, qualname, scope)
             for default in (*defaults(node), *signature_annotations(node)):

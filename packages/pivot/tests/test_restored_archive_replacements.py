@@ -3,6 +3,8 @@ run's zipimport: each import from an archive the run's writes restore gives, in 
 run's answer where the replacement is off the data path, and where it is on it, the answer of a
 start before those writes (the accepted file-read case)."""
 
+import functools
+import importlib.machinery
 import importlib.util
 import inspect
 import operator
@@ -14,10 +16,17 @@ import zipimport
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import pytest
-import xxhash
 
-from pivot import path_walk, restored_archive, restored_load, restored_records, view_finder
+from pivot import (
+    archive_scope,
+    path_walk,
+    restored_archive,
+    restored_load,
+    restored_records,
+    view_finder,
+)
 from tests import test_restored_archive as archive_rows
+from tests import test_restored_load as restored_rows
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -985,16 +994,13 @@ def _helper_own_process_answer(
         (root / file).write_bytes(body)
     if outside:
         monkeypatch.syspath_prepend(str(root))
-    data = _helper_stored(members)
-    held = root / "objects" / xxhash.xxh64(data).hexdigest()
-    held.parent.mkdir()
-    held.write_bytes(data)
-    record = restored_records.record(0o100444, restored_records.file_payload(held.name, str(held)))
+    record = restored_rows._helper_file(root / "objects", _helper_stored(members))
     overlay = restored_load.Overlay(
         restored_records.RecordsBackend({str(archive): record}, path_walk),
         path_walk,
         restored_archive,
         importer=view_finder._held_finder,
+        lookups=archive_scope.LOOKUPS,
     )
     try:
         found = overlay.path_spec(name, [str(archive)])
@@ -1273,3 +1279,98 @@ def test_a_programs_open_code_hook_refuses_a_restored_archive_as_in_the_run(
     refused = (("RuntimeError", "the program refuses lib.zip"), [])
     assert answers["restored"] == answers["ran"] == answers["before"] == refused
     assert [len(called) for called in taken[1:]] + [len(calls)] == [2, 2, 2]
+
+
+# lib.zip as an earlier stage's restore leaves it, a longer padding member before its module, and
+# lib.zip as it stood before that restore
+_PUT_BACK_FRESH = {"pad.txt": b"longer, restored padding", "rr_lookup.py": b"VALUE = 'restored'\n"}
+_PUT_BACK_STANDING = {"pad.txt": b"pad", "rr_lookup.py": b"VALUE = 'stale'\n"}
+
+
+def _helper_reading_through(
+    held: "Callable[[str, object], bytes]", archive: str, entry: object
+) -> bytes:
+    """A program's own member reader for zipimport, which hands each read to `held`."""
+    return held(archive, entry)
+
+
+def _helper_put_back_answers(root: pathlib.Path, form: str) -> tuple[object, ...]:
+    """What a zipimport finder of `root`/lib.zip reads in the run (`form` "ran", the restored
+    archive on the disk) or while a child's overlay is installed (the archive as it stood on the
+    disk, the restore in the overlay's records): pad.txt, then pad.txt again once the program put a
+    member reader of its own, which hands each read to the one it replaced, in zipimport's place,
+    then pad.txt and the strings of `rr_lookup`'s code once the program put the replaced reader
+    back. Each answer is the bytes or code read, or the error's type and message."""
+    root.mkdir()
+    archive = root / "lib.zip"
+    archive.write_bytes(_helper_stored(_PUT_BACK_FRESH if form == "ran" else _PUT_BACK_STANDING))
+    overlay = (
+        None
+        if form == "ran"
+        else restored_load.Overlay(
+            restored_records.RecordsBackend(
+                {
+                    str(archive): restored_rows._helper_file(
+                        root / "objects", _helper_stored(_PUT_BACK_FRESH)
+                    )
+                },
+                path_walk,
+            ),
+            path_walk,
+            restored_archive,
+        )
+    )
+    names: dict[str, Any] = zipimport.__dict__
+    answers = list[object]()
+    if overlay is not None:
+        overlay.install(importlib.machinery.PathFinder)
+    try:
+        native = zipimport.zipimporter(str(archive))
+        pad = f"{archive}/pad.txt"
+        answers.append(_helper_answer_of(lambda: native.get_data(pad)))
+        held = names["_get_data"]
+        names["_get_data"] = functools.partial(_helper_reading_through, held)
+        try:
+            answers.append(_helper_answer_of(lambda: native.get_data(pad)))
+        finally:
+            names["_get_data"] = held
+        answers.append(_helper_answer_of(lambda: native.get_data(pad)))
+        answers.append(
+            _helper_answer_of(
+                lambda: [
+                    value
+                    for value in native.get_code("rr_lookup").co_consts
+                    if isinstance(value, str)
+                ]
+            )
+        )
+    finally:
+        if overlay is not None:
+            overlay.close()
+    return tuple(answers)
+
+
+def _helper_answer_of(read: "Callable[[], object]") -> object:
+    """What `read` gives, or its error's type and message."""
+    try:
+        return read()
+    except Exception as error:  # noqa: BLE001 - the error is the answer compared with the run
+        return type(error).__name__, str(error)
+
+
+def test_a_member_reader_the_program_puts_back_reads_a_restored_archive_as_the_run_in_a_child(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In a child, a zipimport finder of lib.zip, which an earlier stage's restore lengthens, reads
+    pad.txt as the run does. While the program's own member reader stands in zipimport's place, it
+    reads pad.txt as the disk stood before the run (the accepted file-read case). Once the program
+    puts zipimport's reader back, it reads pad.txt and `rr_lookup`'s code as the run does again,
+    never the disk's table with the restored bytes."""
+    monkeypatch.setattr(
+        zipimport, "_zip_directory_cache", dict(vars(zipimport)["_zip_directory_cache"])
+    )
+    predicted = _helper_put_back_answers(tmp_path / "child", "child")
+    ran = _helper_put_back_answers(tmp_path / "ran", "ran")
+
+    assert predicted[1] == _PUT_BACK_STANDING["pad.txt"]
+    assert predicted[:1] + predicted[2:] == ran[:1] + ran[2:]

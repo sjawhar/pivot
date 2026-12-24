@@ -1,36 +1,47 @@
 """Pivot's S3 requests, each run on the process's one loop of them (`s3_loop`) whichever thread
 or loop asks: the reads of objects it asks for on several threads at once, as
 `object_answers.ObjectBytes` asks for the objects a child's records name by digest alone, and
-every other call of a command, so each remote's one session resolves its credentials once."""
+every other call of a command, so each remote's one session resolves its credentials once;
+a remote row read whose MFA code cannot be read, on every surface that reads one; what a run's
+settle read of its remote, and a `pivot repro` that restores a stage from it, print on stderr;
+and one Ctrl-C at the MFA prompt of a `pivot repro` whose two settles each read a row."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import datetime
+import errno
 import fcntl
 import functools
 import getpass
 import inspect
 import io
+import json
+import logging
 import os
 import pathlib
 import signal
+import subprocess
 import sys
 import threading
-from typing import TYPE_CHECKING, cast, override
+from typing import TYPE_CHECKING, Any, cast, override
 
 import aiobotocore.credentials
 import aiobotocore.session
 import pytest
+import yaml
 
-from pivot import exceptions, reads
-from pivot.remote import keys, storage
+from pivot import api, cli, discovery, exceptions, reads, skip
+from pivot.executor import settle
+from pivot.remote import keys, run_cache, storage
 from pivot.storage import cache
+from tests import buckets, conftest, helpers
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Coroutine, Iterator, Mapping
 
+    import click.testing
     from types_aiobotocore_s3 import S3Client
 
 
@@ -781,3 +792,521 @@ def test_an_s3_method_opens_its_client_only_on_the_loop_of_s3_requests(
     with pytest.raises(RuntimeError, match="off the loop of S3 requests"):
         asyncio.run(inspect.unwrap(method)(remote, *arguments))
     asyncio.run(_helper_calls(lambda: method(remote, *arguments)))
+
+
+_ONE_STAGE = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def first(text: str) -> str:
+    return text.upper()
+
+
+with Pipeline("p") as pipeline:
+    first(pipeline.input("in.txt", t=str))
+"""
+
+
+type _Decided = tuple[object, object, list[str]]
+"""p/first's outcome and reason on a surface, and each line it gives naming a remote row's miss."""
+
+
+def _helper_missed(lines: list[str]) -> list[str]:
+    """Each of `lines` that names a remote row's miss."""
+    return [line for line in lines if "remote run cache miss" in line]
+
+
+def _helper_status(
+    runner: click.testing.CliRunner, _root: pathlib.Path, _caplog: pytest.LogCaptureFixture
+) -> _Decided:
+    """`pivot status --remote-run-cache --json`, its miss lines on its stderr."""
+    result = runner.invoke(cli.cli, ["status", "--remote-run-cache", "--json"])
+    assert result.exit_code == 0, result.output
+    rows = json.loads(result.stdout)["stages"]
+    (row,) = [row for row in rows if row["name"] == "p/first"]
+    return row["outcome"], row["reason"], _helper_missed(result.stderr.splitlines())
+
+
+def _helper_dry_run(
+    runner: click.testing.CliRunner, _root: pathlib.Path, _caplog: pytest.LogCaptureFixture
+) -> _Decided:
+    """`pivot repro --dry-run --remote-run-cache --json`, its miss lines on its stderr."""
+    result = runner.invoke(cli.cli, ["repro", "--dry-run", "--remote-run-cache", "--json"])
+    assert result.exit_code == 0, result.output
+    row = json.loads(result.stdout)["stages"]["p/first"]
+    return row["outcome"], row["reason"], _helper_missed(result.stderr.splitlines())
+
+
+def _helper_stage_decisions(
+    _runner: click.testing.CliRunner, root: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> _Decided:
+    """`pivot.api.stage_decisions(remote_run_cache=True)`, its miss lines logged."""
+    pipeline = discovery.discover_pipeline(root)
+    assert pipeline is not None
+    rows = api.stage_decisions(pipeline, remote_run_cache=True)
+    (row,) = [row for row in rows if row["stage"] == "p/first"]
+    logged = [record.getMessage() for record in caplog.records]
+    return row["outcome"], row["reason"], _helper_missed(logged)
+
+
+def _helper_repro(
+    runner: click.testing.CliRunner, _root: pathlib.Path, _caplog: pytest.LogCaptureFixture
+) -> _Decided:
+    """`pivot repro --remote-run-cache --json`, which exits 0 once the stage ran, in a worker
+    process, its miss lines on its stderr."""
+    result = runner.invoke(cli.cli, ["repro", "--remote-run-cache", "--json"])
+    assert result.exit_code == 0, result.output
+    event = helpers.completed_stages(result.stdout)["p/first"]
+    return event["outcome"], event["reason"], _helper_missed(result.stderr.splitlines())
+
+
+@pytest.mark.filterwarnings("ignore::getpass.GetPassWarning")
+@pytest.mark.parametrize(
+    "decided",
+    [
+        pytest.param(_helper_status, id="status"),
+        pytest.param(_helper_dry_run, id="dry-run"),
+        pytest.param(_helper_stage_decisions, id="stage-decisions"),
+        pytest.param(_helper_repro, id="repro"),
+    ],
+)
+def test_an_mfa_code_unreadable_at_the_end_of_input_is_a_row_miss_that_names_its_cause(
+    tmp_path: pathlib.Path,
+    moto_services: Mapping[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    runner: click.testing.CliRunner,
+    decided: Callable[[click.testing.CliRunner, pathlib.Path, pytest.LogCaptureFixture], _Decided],
+) -> None:
+    """A remote row read whose profile asks an MFA code that `getpass` cannot read (no
+    terminal, stdin at the end of its input) fails as a read of the remote row: the stage is a
+    miss that runs, not a failed stage, in `pivot status`, the dry run, `stage_decisions` and
+    `pivot repro`, which exits 0 with the stage run. The reason, and the one line each gives
+    the miss, name the cause, `getpass`'s `EOFError`, whose own text is empty."""
+    (tmp_path / "aws").mkdir()
+    _helper_profile(tmp_path / "aws", monkeypatch, _MFA_PROFILES, "pivot-mfa")
+    remote = _helper_s3(moto_services, monkeypatch)
+    _helper_without_terminal(monkeypatch)
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_one_stage_project(root, remote.url)
+        outcome, reason, missed = decided(runner, root, caplog)
+    cause = f"Cannot set up S3 access for {remote.url}: EOFError"
+
+    assert (outcome, reason) == ("run", f"No previous run; remote run cache: {cause}")
+    assert [line.endswith(f": {cause}. The stage runs.") for line in missed] == [True], missed
+
+
+def _helper_without_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No controlling terminal (`/dev/tty` cannot be opened) and stdin at the end of its input,
+    so `getpass` reads no code."""
+    opened = os.open
+
+    def without_tty(
+        path: str | bytes | os.PathLike[str], flags: int, *args: Any, **kwargs: Any
+    ) -> int:
+        if path == "/dev/tty":
+            raise OSError(errno.ENXIO, "No controlling terminal")
+        return opened(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", without_tty)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+
+
+# The prompt botocore gives for the MFA device of `_MFA_ROLE`
+_MFA_PROMPT = "Enter MFA code for arn:aws:iam::123456789012:mfa/pivot: "
+
+
+@pytest.mark.filterwarnings("ignore::getpass.GetPassWarning")
+@pytest.mark.parametrize("arguments", [["--json"], []], ids=["json", "human"])
+def test_a_repro_whose_mfa_code_is_unreadable_prints_only_its_miss_line_after_the_prompt(
+    tmp_path: pathlib.Path,
+    moto_services: Mapping[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    runner: click.testing.CliRunner,
+    arguments: list[str],
+) -> None:
+    """`pivot repro --remote-run-cache`, in its JSON and its human form, reads its stage's row
+    through a profile whose MFA code `getpass` cannot read (no terminal, stdin at the end of its
+    input). After the prompt its stderr holds the one line that names the miss, and in the
+    human form the run's summary: no record of a library, at any level, the warning aiobotocore
+    logs for the failed refresh among them, as a stage's worker process sends none to stderr."""
+    (tmp_path / "aws").mkdir()
+    _helper_profile(tmp_path / "aws", monkeypatch, _MFA_PROFILES, "pivot-mfa")
+    remote = _helper_s3(moto_services, monkeypatch)
+    _helper_without_terminal(monkeypatch)
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_one_stage_project(root, remote.url)
+        result = runner.invoke(cli.cli, ["repro", "--remote-run-cache", *arguments])
+    _, prompt, after = result.stderr.partition(_MFA_PROMPT)
+    shown = [line for line in after.splitlines() if line]
+    cause = f"Cannot set up S3 access for {remote.url}: EOFError"
+
+    assert (result.exit_code, prompt) == (0, _MFA_PROMPT), result.output
+    assert [line.endswith(f": {cause}. The stage runs.") for line in shown[:1]] == [True], shown
+    assert [
+        line.startswith("Summary: 1 ran, 0 cached, 0 blocked, 0 failed") for line in shown[1:]
+    ] == ([] if arguments else [True]), shown
+
+
+@pytest.mark.filterwarnings("ignore::getpass.GetPassWarning")
+@pytest.mark.parametrize("command", [["status"], ["repro", "--dry-run"]], ids=["status", "dry-run"])
+def test_a_prediction_whose_mfa_code_is_unreadable_logs_its_failed_refresh_as_it_happened(
+    tmp_path: pathlib.Path,
+    moto_services: Mapping[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    runner: click.testing.CliRunner,
+    command: list[str],
+) -> None:
+    """`pivot status` and the dry run read the stage's row in their own process, so the warning
+    aiobotocore logs for a refresh whose MFA code `getpass` cannot read shows on stderr with its
+    traceback: the errors that left no code, and none of the check `reads.run_async` makes for a
+    running event loop, which the read's errors do not come from."""
+    (tmp_path / "aws").mkdir()
+    _helper_profile(tmp_path / "aws", monkeypatch, _MFA_PROFILES, "pivot-mfa")
+    remote = _helper_s3(moto_services, monkeypatch)
+    _helper_without_terminal(monkeypatch)
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_one_stage_project(root, remote.url)
+        result = runner.invoke(cli.cli, [*command, "--remote-run-cache", "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert "Refreshing temporary credentials failed" in result.stderr, result.stderr
+    assert "no running event loop" not in result.stderr, result.stderr
+
+
+def _helper_one_stage_project(root: pathlib.Path, url: str) -> None:
+    """A project at `root` whose one stage, p/first, reads `in.txt`, with one remote at `url`."""
+    (root / "pipeline.py").write_text(_ONE_STAGE)
+    (root / "data" / "raw").mkdir(parents=True)
+    (root / "data" / "raw" / "in.txt").write_text("hello\n")
+    (root / ".pivot" / "config.yaml").write_text(yaml.safe_dump({"remotes": {"origin": url}}))
+
+
+def _helper_settle_read(
+    url: str, root: pathlib.Path, _runner: click.testing.CliRunner, verbose: bool
+) -> None:
+    """A run's settle reads p/first's row on the remote at `url` in Pivot's own process
+    (`settle._RemoteRows`), under the stderr handler a command sets up (`cli._setup_logging`)."""
+    stage = skip.DecisionStage(
+        name="p/first",
+        fingerprint={},
+        params_instance=None,
+        overrides=None,
+        deps={},
+        outs=[],
+        incremental=False,
+        unsafe_fingerprint=False,
+        instance_of=None,
+    )
+    logger = logging.getLogger()
+    level = logger.level
+    try:
+        cli._setup_logging(verbose=verbose, quiet=False)
+        rows = settle._RemoteRows(
+            run_cache.RemoteRef("origin", url), threading.Event(), root / "objects", None
+        )
+        found, _ = rows.row(stage, "0" * 64)
+    finally:
+        logger.setLevel(level)
+    assert isinstance(found, run_cache.RowMiss), found
+    assert found.kind == "no_row", found
+
+
+def _helper_status_read(
+    url: str, root: pathlib.Path, runner: click.testing.CliRunner, verbose: bool
+) -> None:
+    """`pivot status --remote-run-cache` reads p/first's row on the remote at `url`, in a
+    project under `root`."""
+    with conftest.isolated_pivot_dir(runner, root) as project:
+        _helper_one_stage_project(project, url)
+        arguments = ["--verbose"] if verbose else []
+        result = runner.invoke(cli.cli, [*arguments, "status", "--remote-run-cache", "--json"])
+    assert result.exit_code == 0, result.output
+
+
+@pytest.mark.parametrize(
+    ("read", "profile", "verbose", "libraries_shown"),
+    [
+        pytest.param(_helper_settle_read, "pivot-mfa", False, False, id="settle-mfa"),
+        pytest.param(_helper_settle_read, "pivot-mfa", True, False, id="settle-mfa-verbose"),
+        pytest.param(_helper_settle_read, "pivot-source", False, False, id="settle-keys"),
+        pytest.param(_helper_settle_read, "pivot-source", True, False, id="settle-keys-verbose"),
+        pytest.param(_helper_status_read, "pivot-source", False, True, id="status-keys"),
+    ],
+)
+def test_a_runs_settle_read_of_its_remote_shows_no_library_line(
+    tmp_path: pathlib.Path,
+    moto_services: Mapping[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    runner: click.testing.CliRunner,
+    read: Callable[[str, pathlib.Path, click.testing.CliRunner, bool], None],
+    profile: str,
+    verbose: bool,
+    libraries_shown: bool,
+) -> None:
+    """A run's settle reads its stage's row on the remote in Pivot's own process, its MFA
+    prompt answered or its profile's keys in the config: no record of a library, at any level,
+    reaches the stderr handler a command sets up, at the default level or with `--verbose`, as
+    a stage's worker process sends none to stderr. Pivot's own records still reach it.
+    `pivot status --remote-run-cache`, whose read is no run's, still shows the libraries'
+    lines, a WARNING and those below it."""
+    (tmp_path / "aws").mkdir()
+    _helper_profile(tmp_path / "aws", monkeypatch, _MFA_PROFILES, profile)
+    url = _helper_s3(moto_services, monkeypatch).url
+    shown = list[tuple[str, int, str]]()
+
+    def answered(_prompt: str) -> str:
+        return "123456"
+
+    def recorded(_handler: logging.Handler, record: logging.LogRecord) -> None:
+        shown.append((record.name, record.levelno, record.getMessage()))
+
+    monkeypatch.setattr(getpass, "getpass", answered)
+    resolve = aiobotocore.session.AioSession.get_credentials
+
+    async def logging_as_it_resolves(session: aiobotocore.session.AioSession) -> object:
+        logging.getLogger("botocore.pivot_row").warning("a library's warning")
+        logging.getLogger("pivot.pivot_row").warning("Pivot's own line")
+        return await resolve(session)
+
+    monkeypatch.setattr(cli._StderrHandler, "emit", recorded)
+    monkeypatch.setattr(aiobotocore.session.AioSession, "get_credentials", logging_as_it_resolves)
+    monkeypatch.setattr(logging.getLogger(), "handlers", [])
+
+    read(url, tmp_path, runner, verbose)
+    libraries = [entry for entry in shown if entry[0].partition(".")[0] != "pivot"]
+    warned = ("botocore.pivot_row", logging.WARNING, "a library's warning") in libraries
+
+    assert ("pivot.pivot_row", logging.WARNING, "Pivot's own line") in shown, shown
+    assert (warned, any(level < logging.WARNING for _, level, _ in libraries)) == (
+        libraries_shown,
+        libraries_shown,
+    ), libraries
+    assert libraries_shown or not libraries, libraries
+
+
+# The packages Pivot's S3 requests log through
+_S3_LIBRARIES = frozenset(
+    {"aioboto3", "aiobotocore", "aiohttp", "boto3", "botocore", "s3transfer", "urllib3"}
+)
+
+
+def _helper_written(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, int, str]]:
+    """Each record the stderr handler a command sets up (`cli._setup_logging`) writes from now
+    on, by logger, level and message; each is still written to stderr."""
+    written = list[tuple[str, int, str]]()
+
+    def recorded(handler: cli._StderrHandler, record: logging.LogRecord) -> None:
+        written.append((record.name, record.levelno, record.getMessage()))
+        logging.StreamHandler.emit(handler, record)
+
+    monkeypatch.setattr(cli._StderrHandler, "emit", recorded)
+    return written
+
+
+def _helper_libraries(written: list[tuple[str, int, str]]) -> set[tuple[str, int, str]]:
+    """The records of a library, a logger outside `pivot`, among `written`, which it empties."""
+    libraries = {entry for entry in written if entry[0].partition(".")[0] != "pivot"}
+    written.clear()
+    return libraries
+
+
+@pytest.mark.parametrize("options", [[], ["--verbose"]], ids=["default", "verbose"])
+def test_a_repro_that_restores_its_stage_from_the_remote_run_cache_prints_pivots_lines_only(
+    tmp_path: pathlib.Path,
+    moto_services: Mapping[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    runner: click.testing.CliRunner,
+    options: list[str],
+) -> None:
+    """`pivot repro --remote-run-cache`, at the default level and with `--verbose`, in a clone
+    whose one stage restores only from the row another clone pushed, with plain keys in the
+    environment and no MFA profile: the stage is restored from the remote row, and its stderr
+    holds no library line that the same command prints where it reads no row (run again once
+    the stage is restored): none at the default level, and with `--verbose` only those of
+    opening the remote, which `main` prints too. So the read adds Pivot's own lines only, as on
+    `main`, whose run read the row in a worker process. `pivot status --remote-run-cache` with
+    the same options, in a third clone, reads the row in its own process as on `main`, so the
+    INFO lines of the libraries that read it still show on its stderr."""
+    bucket = buckets.reached_s3_bucket(moto_services["s3"], monkeypatch)
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_one_stage_project(root, bucket.remote.url)
+        for command in (["repro"], ["push", "--remote-run-cache"]):
+            pushed = runner.invoke(cli.cli, command)
+            assert pushed.exit_code == 0, pushed.output
+    written = _helper_written(monkeypatch)
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_one_stage_project(root, bucket.remote.url)
+        restored = runner.invoke(cli.cli, [*options, "repro", "--remote-run-cache", "--json"])
+        restoring = _helper_libraries(written)
+        again = runner.invoke(cli.cli, [*options, "repro", "--remote-run-cache", "--json"])
+        reading_none = _helper_libraries(written)
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_one_stage_project(root, bucket.remote.url)
+        status = runner.invoke(cli.cli, [*options, "status", "--remote-run-cache", "--json"])
+    shown = {
+        message
+        for name, level, message in _helper_libraries(written)
+        if name.partition(".")[0] in _S3_LIBRARIES and level == logging.INFO
+    }
+
+    assert [run.exit_code for run in (restored, again, status)] == [0, 0, 0], (
+        restored.output + again.output + status.output
+    )
+    events = [helpers.completed_stages(run.stdout)["p/first"] for run in (restored, again)]
+    assert [event["outcome"] for event in events] == ["run_cache", "skip"], events
+    assert events[0]["reason"] == "remote run cache", events
+    assert sorted(restoring - reading_none) == [], restored.stderr
+    assert [line for line in restored.stderr.splitlines() if line in shown] == [], restored.stderr
+    assert "Found credentials in environment variables." in shown, status.stderr
+    assert [message for message in shown if message not in status.stderr] == [], status.stderr
+
+
+_TWO_STAGES = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def first(text: str) -> str:
+    return text.upper()
+
+
+@stage
+def second(text: str) -> str:
+    return text.lower()
+
+
+with Pipeline("p") as pipeline:
+    text = pipeline.input("in.txt", t=str)
+    first(text)
+    second(text)
+"""
+
+
+def _helper_two_stage_project(root: pathlib.Path, url: str) -> None:
+    """A project at `root` whose two stages, p/first and p/second, each read `in.txt` alone,
+    with one remote at `url` and two workers, so a run settles both stages at once."""
+    (root / "pipeline.py").write_text(_TWO_STAGES)
+    (root / "data" / "raw").mkdir(parents=True)
+    (root / "data" / "raw" / "in.txt").write_text("hello\n")
+    (root / ".pivot" / "config.yaml").write_text(
+        yaml.safe_dump({"remotes": {"origin": url}, "core": {"max_workers": 2}})
+    )
+
+
+# The program a `pivot repro` subprocess runs: Pivot's CLI, in a session with no terminal, so a
+# run's prompt reads through `getpass`, which here writes each prompt to stderr, as `getpass` does
+# with no terminal, and adds the name of the thread that reads it to the file `asked`. The user
+# presses no key, so each prompt reads on, and presses Ctrl-C once, 2 s into the first prompt, as
+# a SIGINT to the process: by then the run's other settle has started its own row read.
+_INTERRUPTED_PROMPT = """\
+import getpass
+import os
+import signal
+import sys
+import threading
+import time
+
+from pivot import cli
+
+shown = []
+
+
+def interrupted(prompt="Password: ", stream=None):
+    shown.append(threading.current_thread().name)
+    with open({asked!r}, "a") as asked:
+        asked.write(shown[-1] + "\\n")
+    sys.stderr.write(prompt)
+    sys.stderr.flush()
+    if len(shown) == 1:
+        time.sleep(2)
+        os.kill(os.getpid(), signal.SIGINT)
+    while True:
+        time.sleep(60)
+
+
+getpass.getpass = interrupted
+cli._console_main()
+"""
+# The seconds `pivot repro` has, from its start, to end after the Ctrl-C at its prompt
+_BOUND = 60
+
+
+def _helper_interrupted_repro(
+    root: pathlib.Path, scratch: pathlib.Path, arguments: list[str]
+) -> tuple[int | None, list[str], str, str]:
+    """`pivot repro --remote-run-cache` with `arguments` in `root`, in a session of its own, its
+    `getpass` that of `_INTERRUPTED_PROMPT`, with the AWS profile `pivot-mfa`: its exit code,
+    `None` where it still ran `_BOUND` seconds after it started and was killed with its process
+    group; the thread each prompt showed on, in order; and its stdout and stderr."""
+    asked, out, err = scratch / "asked", scratch / "repro.out", scratch / "repro.err"
+    program = _INTERRUPTED_PROMPT.format(asked=str(asked))
+    home = scratch / "home"
+    home.mkdir()
+    with out.open("wb") as stdout, err.open("wb") as stderr:
+        proc = subprocess.Popen(
+            [sys.executable, "-P", "-c", program, "repro", "--remote-run-cache", *arguments],
+            cwd=root,
+            env=helpers.cli_env(home, AWS_PROFILE="pivot-mfa"),
+            stdin=subprocess.DEVNULL,
+            stdout=stdout,
+            stderr=stderr,
+            start_new_session=True,
+        )
+    try:
+        ended = proc.wait(timeout=_BOUND)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+        ended = None
+    shown = asked.read_text().splitlines() if asked.exists() else []
+    return ended, shown, out.read_text(errors="replace"), err.read_text(errors="replace")
+
+
+@pytest.mark.parametrize(
+    ("arguments", "cancelled"),
+    [pytest.param(["--json"], [], id="json"), pytest.param([], ["Cancelled."], id="human")],
+)
+def test_one_ctrl_c_at_a_runs_mfa_prompt_ends_both_its_settles_with_no_other_prompt(
+    tmp_path: pathlib.Path,
+    moto_services: Mapping[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    runner: click.testing.CliRunner,
+    arguments: list[str],
+    cancelled: list[str],
+) -> None:
+    """`pivot repro --remote-run-cache`, run as the CLI in a process and session of its own, in
+    a project whose two independent stages each restore only from the row another clone pushed,
+    through a profile that assumes its role with an MFA code: the run settles both stages at
+    once, and each settle's row read opens its own session, which asks its own code. The first
+    prompt reads on the run's prompt thread, and one Ctrl-C, which reaches the main thread, ends
+    the run within the bound with no other prompt shown: exit 0, `Cancelled.` in the human form,
+    no stage run, and after the prompt no traceback and no line that says a stage runs."""
+    bucket = buckets.reached_s3_bucket(moto_services["s3"], monkeypatch)
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_two_stage_project(root, bucket.remote.url)
+        for command in (["repro"], ["push", "--remote-run-cache"]):
+            pushed = runner.invoke(cli.cli, command)
+            assert pushed.exit_code == 0, pushed.output
+    rows = bucket.client.list_objects_v2(Bucket=bucket.name, Prefix="cache/ac/p/")
+    assert len(rows["Contents"]) == 2, rows
+    (tmp_path / "aws").mkdir()
+    _helper_profile(tmp_path / "aws", monkeypatch, _MFA_PROFILES, "pivot-mfa")
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_two_stage_project(root, bucket.remote.url)
+        ended, shown, stdout, stderr = _helper_interrupted_repro(root, tmp_path, arguments)
+        outputs = [str(path.relative_to(root)) for path in (root / "data" / "p").rglob("*")]
+    events = [json.loads(line) for line in stdout.splitlines() if line.startswith("{")]
+    ran = [event["stage"] for event in events if event.get("status") == "ran"]
+    _, prompt, after = stderr.partition(_MFA_PROMPT)
+    claims = [line for line in after.splitlines() if "Traceback" in line or "runs." in line]
+
+    assert ended is not None, (
+        f"`pivot repro` still ran {_BOUND} s after it started and was killed; its prompts "
+        + f"showed on {shown}:\n{stderr}"
+    )
+    assert (ended, shown, prompt) == (0, ["pivot-mfa-prompt"], _MFA_PROMPT), stderr
+    assert claims == [], stderr
+    assert [line for line in stdout.splitlines() if line == "Cancelled."] == cancelled, stdout
+    assert (ran, outputs) == ([], []), stdout

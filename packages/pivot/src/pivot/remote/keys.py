@@ -257,6 +257,8 @@ class _Steps:
 
     def __init__(self) -> None:
         self._calls: queue.SimpleQueue[Callable[[], None] | None] = queue.SimpleQueue()
+        self._lock: threading.Lock = threading.Lock()
+        self._ended: bool = False
         threading.Thread(target=self._serve, name="pivot-blocking-io", daemon=True).start()
 
     def _serve(self) -> None:
@@ -264,7 +266,9 @@ class _Steps:
             call()
 
     def run[T](self, call: Callable[[], T]) -> concurrent.futures.Future[T]:
-        """What ``call`` returns or raises, once the thread ran it after the calls given before."""
+        """What ``call`` returns or raises, once the thread ran it after the calls given before;
+        once the thread was ended, which runs no call given after, on a daemon thread of its
+        own, as a task made in a transfer that outlives it can still give one."""
         done = concurrent.futures.Future[T]()
         context = contextvars.copy_context()
 
@@ -274,12 +278,18 @@ class _Steps:
             except BaseException as error:  # noqa: BLE001 - the awaiting task gets it
                 done.set_exception(error)
 
-        self._calls.put(ran)
+        with self._lock:
+            if not self._ended:
+                self._calls.put(ran)
+                return done
+        threading.Thread(target=ran, name="pivot-blocking-io", daemon=True).start()
         return done
 
     def end(self) -> None:
         """End the thread once it ran the calls given before."""
-        self._calls.put(None)
+        with self._lock:
+            self._ended = True
+            self._calls.put(None)
 
 
 _transfer: contextvars.ContextVar[_Steps | None] = contextvars.ContextVar(

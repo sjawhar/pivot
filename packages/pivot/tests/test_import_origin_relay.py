@@ -547,6 +547,76 @@ def test_a_package_process_whose_own_read_a_signal_cuts_short_gives_no_answer(
     )
 
 
+# `vr_pt`'s `__init__`: a thread imports `vr_pt_extra`, which the `__init__` waits 1 s for and
+# goes on without; where that import ended in time, `vr_pt/other` goes first on the package's
+# search path, so `vr_pt.m` is then `vr_pt/other/m.py`.
+_A_THREADS_IMPORT_IN_A_PACKAGE = """\
+import os
+import threading
+
+_found = []
+
+
+def _load():
+    import vr_pt_extra
+
+    _found.append(vr_pt_extra)
+
+
+_thread = threading.Thread(target=_load, daemon=True)
+_thread.start()
+_thread.join(1)
+if _found:
+    __path__.insert(0, os.path.join(os.path.dirname(__file__), "other"))
+"""
+
+
+@pytest.mark.parametrize("path", ["copy", "new-interpreter"])
+def test_a_package_process_whose_threads_ask_is_still_out_gives_its_package_no_answer(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """A prediction's earlier writes restore `vr_pt_extra.py` from an object only the run's
+    download publishes, whose read Pivot is slow to give. The confirming interpreter imports
+    `vr_pt` in a process of its own, a forked copy or a new interpreter, where the package's
+    `__init__` has a thread import `vr_pt_extra`, waits 1 s for it and goes on without it: that
+    process's report waits for the thread's ask, as the confirming interpreter's does for its
+    own, until Pivot ends the package's import at its deadline, 3 s, so `vr_pt.m` gets no answer
+    and Pivot's own lookup places it, where the report would give it the answer of an import
+    without that file, `vr_pt/m.py`. The run, which reads the disk, answers
+    `vr_pt/other/m.py`."""
+    root = tmp_path.resolve()
+    origins._helper_tree(
+        root,
+        {
+            "library/vr_pt/__init__.py": _A_THREADS_IMPORT_IN_A_PACKAGE,
+            "library/vr_pt/m.py": "VALUE = 'm'\n",
+            "library/vr_pt/other/m.py": "VALUE = 'other'\n",
+            "library/vr_pt_extra.py": "VALUE = 'extra'\n",
+        },
+        monkeypatch,
+    )
+    if path == "new-interpreter":
+        with (root / "startup" / "sitecustomize.py").open("a") as startup:
+            startup.write(_A_THREAD_RUNS)
+    extra = root / "library" / "vr_pt_extra.py"
+    released = threading.Event()
+    predicted = origins._helper_restored(root, {extra: lambda: released.wait(30)})
+    monkeypatch.setattr(import_origin, "GROUP_S", 3.0)
+    monkeypatch.setattr(view_finder, "CHILD_TIMEOUT_S", 18)
+
+    run = origins._helper_confirmed(["vr_pt.m"])
+    try:
+        prediction, failure = loaded_source._confirm(["vr_pt.m"], predicted, None)
+    finally:
+        released.set()
+
+    assert run == {"vr_pt.m": ("file", str(root / "library" / "vr_pt" / "other" / "m.py"))}
+    assert failure is None
+    origin = prediction["vr_pt.m"][0]
+    assert origin is not None and origin[0] == "unanswered", origin
+    assert origin[1].startswith("Pivot ended this package's import"), origin
+
+
 # Appended to the startup file: in the first interpreter to start, the confirming one, a thread
 # that is no daemon imports `vr_st`, from the startup directory, and writes the value it holds to
 # `asked`; startup goes on once Pivot started reading that module's file (`reading`).

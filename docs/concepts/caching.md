@@ -642,45 +642,45 @@ file, itself or through zipimport's own readers, or whose replacement can hand
 Pivot a table or bytes not from the restored archive.
 
 An off-path replacement, such as one of `exec_module`, that opens the archive
-file itself at offsets it was handed reads the disk with the restored table.
-An in-place `__code__` change is not classified as a data-path identity
-replacement and can make such a read too. Those are the program's own file
-reads, the accepted file-read case. Pivot refreshes a copied zipimport function
-when its code or defaults change, so a later call runs the current code.
+file itself at offsets it was handed reads the disk with the restored table. An
+in-place `__code__` change is not classified as a data-path identity replacement
+and can make such a read too. Those are the program's own file reads, the
+accepted file-read case.
 
 In the confirming interpreter or a probe child, zipimport's own directory and
 member readers read restored archives from their restored bytes. Its directory
-cache holds that table, and a program's clear, deletion, replacement or
-in-place edit of it is followed. A member-reader call keeps its entry's
-offsets; a loader rebound to another archive instead gets that archive's own
-table and resources. In Pivot's own process, while a lookup of a restored
-archive runs, zipimport's cache reads as the restored table on that lookup's
-thread alone, so an edit a program makes during the lookup is followed as the
-run follows it; every other thread sees the cache as it stood. `pkgutil`'s
-importer for a path entry, and its listing of a restored archive, follow the
-run's writes, in a child and during such a lookup; its listing of a plain directory
-reads the disk as it stood before the run (`pkgutil` lists that directory with
-`os.listdir`, this accepted file-read case). Program code that opens the
-archive file itself to build a table still reads the pre-run disk, or fails
-where no file stood. A later listing or member read affected by that table
-follows the accepted program file read, not a general exception for
-directory-cache state.
+cache holds that table, and a program's clear, deletion, replacement or in-place
+edit of it is followed. A member-reader call keeps its entry's offsets; a loader
+rebound to another archive instead gets that archive's own table and resources.
+In Pivot's own process, a lookup of a restored archive reads a directory cache
+of its own; the finder handed to the program reads and edits that table, so the
+edit is followed as the run follows it, and nothing another thread sees changes.
+Program code inside the lookup that reads or edits zipimport's cache or asks
+`pkgutil` acts on Pivot's process as it stands, and the prediction does not
+follow it. In a child, `pkgutil`'s importer for a path entry follows the run's
+writes, a directory they create included, and so does its listing of a restored
+archive. Its listing of a plain directory, and a direct call of the finder it
+gives for one, read the disk as it stood before the run (`pkgutil` lists that
+directory with `os.listdir`, this accepted file-read case). Program code that
+opens the archive file itself to build a table still reads the pre-run disk, or
+fails where no file stood.
 
 A path entry whose finder looks up in code of its own is asked as the disk
-stands before the run. Where Python's own finder
-does not find the module's top-level name, the prediction asks the other finders
-on `sys.meta_path`. It reads the table of setuptools' editable finder and
-resolves the files that finder would try through its view. It asks setuptools'
-namespace path hook and the `editables` finder, which answer from their own
-tables and check no file, as the run does. Any other finder that checks the disk
-in its own code, and setuptools' finder where the table is not in a form the
-prediction reads, is outside this rule too: the prediction asks it as the disk
-stands before the run. Where the run restores or removes, before the stage, a
-file such a finder would try, the prediction decides with that file as it stood:
-for a module the restore brings back, it gives the outcome it would give with
-the module absent (`run`, or `skip`, `restore` or `run_cache` where a lock or a
-row recorded it absent), while the run refuses the stage. A difference in a
-stage's outcome or run key, or in what a prediction says the run removes or
+stands before the run. A zipimport finder whose `find_spec`, or a zipimport
+function its lookup calls, is program code is such a finder too. Where Python's
+own finder does not find the module's top-level name, the prediction asks the
+other finders on `sys.meta_path`. It reads the table of setuptools' editable
+finder and resolves the files that finder would try through its view. It asks
+setuptools' namespace path hook and the `editables` finder, which answer from
+their own tables and check no file, as the run does. Any other finder that
+checks the disk in its own code, and setuptools' finder where the table is not
+in a form the prediction reads, is outside this rule too: the prediction asks it
+as the disk stands before the run. Where the run restores or removes, before the
+stage, a file such a finder would try, the prediction decides with that file as
+it stood: for a module the restore brings back, it gives the outcome it would
+give with the module absent (`run`, or `skip`, `restore` or `run_cache` where a
+lock or a row recorded it absent), while the run refuses the stage. A difference
+in a stage's outcome or run key, or in what a prediction says the run removes or
 leaves, that follows from this case is part of it.
 
 The first stage a run sends to a worker starts its worker pool, which first
@@ -779,41 +779,47 @@ Pivot's code imports, or one the interpreter's own start imports (`encodings`),
 in the run and every prediction alike. Where the bytes of a file the run's
 earlier writes restore do not come by the time such a child's report is due (an
 object a download publishes, read slowly), or an exception cuts the child's ask
-for them short (a signal handler that raises while the ask waits for its answer
-or for the pipes another of the child's asks holds, or a pipe that ends
-mid-answer), the child's report names the first such read. It names the
-exception too unless Pivot's answer deadline expired. Before reporting, the
-child waits for every one of its own asks still out, on any thread, each of
-which ends by the report's due time. A package's own process, a forked copy or a
-new interpreter the confirming interpreter starts, names such a read too. The confirming
-interpreter names the package's failed read where it has none of its own.
-Pivot takes no answer of that child, whatever startup or later code did with
-the failed read: the worker-import check places the modules it asked about by
+for them short (a signal handler that raises at any point of the ask, while it
+waits for its answer or for the pipes another of the child's asks holds, or a
+pipe that ends mid-answer), the child's report names the first such read: the
+child keeps its path before any code of the exception's own runs. It names the
+exception's type and message too, on one line, unless Pivot's answer deadline
+expired, and the type alone where the exception's own code fails to give a
+message. Before reporting, the child waits for every one of its own asks still
+out, on any thread, until the report is due at the latest, and names one still
+out then as a read whose bytes did not come in time. A package's own process, a
+forked copy or a new interpreter the confirming interpreter starts, bounds its
+own asks by that same time and waits for them alike before it reports, so it
+names such a read too, unless Pivot ends that process at the package's deadline
+first, which leaves the package's modules to Pivot's own lookup. The confirming
+interpreter names the package's failed read where it has none of its own. Pivot
+takes no answer of that child, whatever startup or later code did with the
+failed read: the worker-import check places the modules it asked about by
 Pivot's own lookup, refusing a stage only where that place differs from the
 module Pivot holds; the pool's check refuses every suspect, naming that read
 once. A child that also met a platform limit names the limit instead, and one
-Pivot ends at its timeout is named by that timeout; neither names the read.
-A worker takes such a module from a `PYTHONPATH` directory (and, where frozen
+Pivot ends at its timeout is named by that timeout; neither names the read. A
+worker takes such a module from a `PYTHONPATH` directory (and, where frozen
 modules are off, the modules a start imports before site's startup, `os` and
 `site` among them), and fails to start where that module raises: a limit of how
-closely the child reproduces a worker.
-A file that startup's own code reads itself, outside the import system, is the
-exception: it is the case the next paragraph names. Where an earlier stage's
-output changes which file startup imports, so that the module Pivot holds
-differs from the one such a worker holds, the run and each prediction refuse the
-stage, naming the module, the file startup imports and that cause. They refuse
-whether or not the run's worker pool started before that output was written:
-which file a worker holds depends on when its process started, which no read
-before the run fixes. Code that runs in those child interpreters, startup's
-included, reads `sys.flags` with `no_site` as a worker has it. C code that reads
-the interpreter's startup configuration, and a subinterpreter that code creates,
-still see the start without site, and the confirming interpreter and the
-interpreters it starts for packages keep `-S` in `sys.orig_argv`, which they
-need to start one another: limits of how closely the child reproduces a worker,
-the same in the run and every prediction. A probe interpreter that runs site's
-startup, one modelling a child started without `-S`, takes `-S` out of
-`sys.orig_argv` before startup runs, so code it runs, startup's and the
-coordinator's main among it, reads the arguments that child has.
+closely the child reproduces a worker. A file that startup's own code reads
+itself, outside the import system, is the exception: it is the case the next
+paragraph names. Where an earlier stage's output changes which file startup
+imports, so that the module Pivot holds differs from the one such a worker
+holds, the run and each prediction refuse the stage, naming the module, the file
+startup imports and that cause. They refuse whether or not the run's worker pool
+started before that output was written: which file a worker holds depends on
+when its process started, which no read before the run fixes. Code that runs in
+those child interpreters, startup's included, reads `sys.flags` with `no_site`
+as a worker has it. C code that reads the interpreter's startup configuration,
+and a subinterpreter that code creates, still see the start without site, and
+the confirming interpreter and the interpreters it starts for packages keep `-S`
+in `sys.orig_argv`, which they need to start one another: limits of how closely
+the child reproduces a worker, the same in the run and every prediction. A probe
+interpreter that runs site's startup, one modelling a child started without
+`-S`, takes `-S` out of `sys.orig_argv` before startup runs, so code it runs,
+startup's and the coordinator's main among it, reads the arguments that child
+has.
 
 A prediction runs code in two child interpreters: the
 probe interpreters of that check, and the interpreter that confirms where a

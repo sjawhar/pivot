@@ -7,6 +7,7 @@ import concurrent.futures
 import errno
 import fcntl
 import functools
+import getpass
 import hashlib
 import io
 import logging
@@ -71,11 +72,13 @@ from pivot.engine.types import (
 from pivot.engine.worker_pool import WorkerPool
 from pivot.executor import admission, settle, worker
 from pivot.executor import core as executor_core
+from pivot.remote import prompts
 from pivot.storage import artifact_lock, cache, disk, listing, lock, stage_files
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import LockData, OnError, StageStatus
 from tests import helpers
+from tests.remote import test_prompts as prompt_rows
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Generator, Iterable
@@ -3481,6 +3484,131 @@ async def test_a_cached_chain_settles_every_stage_without_a_worker(
     assert sorted(events.completed()) == sorted((name, StageStatus.CACHED) for name in names)
     assert sorted(call.args[0] for call in settles.call_args_list) == sorted(names)
     assert pool is None, "a cached chain made a worker pool"
+
+
+@pytest.mark.anyio
+async def test_a_runs_settles_read_their_mfa_prompts_off_the_runs_loop_under_the_runs_stop(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
+) -> None:
+    """A run on the main thread's loop settles each stage on a thread of its own, where a
+    credential prompt that thread's requests ask (``prompts.Asker``, as a remote's asker asks
+    it) reads on a prompt thread of its own, neither the loop's nor the settle's
+    (``prompts.on_the_main_loop``), here with no terminal through ``getpass``, under the stop
+    the run gives its settles, which is set as the run ends. Every stage is cached, so no worker
+    starts."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
+    names = [_HELPER_FIRST, _HELPER_OTHER]
+    for stage_name in names:
+        _helper_current_lock(tmp_path, pipeline, stage_name)
+    asked_on = list[str]()
+
+    def prompter(_prompt: str) -> str:
+        asked_on.append(threading.current_thread().name)
+        return "123456"
+
+    prompt_rows._helper_without_terminal(monkeypatch)
+    monkeypatch.setattr(getpass, "getpass", prompter)
+    routes = mocker.spy(prompts, "on_the_main_loop")
+    real = settle.settle_stage
+    stops = list[object]()
+
+    def asking(stage_name: str, *args: Any, **kwargs: Any) -> settle.Settled:
+        stops.append(kwargs["stop"])
+        show = prompts.where_shown()
+        if show is not None:
+            prompts.Asker(show).ask("MFA code: ")
+        return real(stage_name, *args, **kwargs)
+
+    monkeypatch.setattr(settle, "settle_stage", asking)
+
+    async with Engine(pipeline=pipeline) as engine:
+        with anyio.fail_after(30):
+            results = await _helper_orchestrate(engine, tmp_path, on_error=OnError.FAIL)
+
+    (stop,) = set(stops)
+    assert _helper_statuses(results) == dict.fromkeys(names, (StageStatus.CACHED, "unchanged"))
+    assert asked_on == ["pivot-mfa-prompt", "pivot-mfa-prompt"], (
+        "a settle's MFA prompt read on the run's loop or on the settle's thread"
+    )
+    assert [call.args for call in routes.call_args_list] == [(stop,), (stop,)], (
+        "a settle's prompts showed under another stop than the one its settle was given"
+    )
+    assert isinstance(stop, threading.Event) and stop.is_set(), "the run did not set that stop"
+
+
+@pytest.mark.anyio
+async def test_a_settles_held_mfa_prompt_holds_back_no_other_stages_completion(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """first's settle asks an MFA code (``prompts.Asker`` under ``prompts.on_the_main_loop``, as
+    a remote's row read asks it) at a pseudo-terminal that stands for ``/dev/tty``. other asks
+    no code and settles only once that prompt shows; the prompt's user types the code only once
+    the run reported other's completion, or after 5 s. The run reports other's completion while
+    first's prompt reads, and the code then lets first settle, its completion reported after
+    other's. Every stage is cached, so no worker starts."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
+    names = [_HELPER_FIRST, _HELPER_OTHER]
+    for stage_name in names:
+        _helper_current_lock(tmp_path, pipeline, stage_name)
+    terminal = prompt_rows._Terminal()
+    monkeypatch.setattr(os, "open", terminal.at_dev_tty(os.open))
+    real = settle.settle_stage
+    codes = list[str]()
+    shown = threading.Event()
+
+    def asking(stage_name: str, *args: Any, **kwargs: Any) -> settle.Settled:
+        if stage_name == _HELPER_FIRST:
+            show = prompts.where_shown()
+            assert show is not None, "a run's settle on the main loop has no prompt route"
+            asker = prompts.Asker(show)
+            try:
+                codes.append(asker.ask("MFA code: "))
+            finally:
+                asker.end()
+        else:
+            shown.wait(5)
+        return real(stage_name, *args, **kwargs)
+
+    monkeypatch.setattr(settle, "settle_stage", asking)
+    at_code = list[list[tuple[str, types.CompletionType]]]()
+
+    try:
+        async with Engine(pipeline=pipeline) as engine:
+            events = _HelperEvents(engine)
+
+            def types_the_code_once_other_completed() -> None:
+                terminal.until(b"MFA code: ")
+                shown.set()
+                waited = time.monotonic() + 5
+                while (_HELPER_OTHER, StageStatus.CACHED) not in events.completed() and (
+                    time.monotonic() < waited
+                ):
+                    time.sleep(0.01)
+                at_code.append(events.completed())
+                terminal.type(b"123456\n")
+
+            user = threading.Thread(target=types_the_code_once_other_completed, daemon=True)
+            user.start()
+            results = dict[str, executor_core.ExecutionSummary]()
+            with anyio.fail_after(30):
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(events.capture)
+                    results = await _helper_orchestrate(engine, tmp_path, on_error=OnError.FAIL)
+                    await events.close()
+            user.join(10)
+        echo = terminal.echo()
+    finally:
+        terminal.close()
+
+    assert at_code == [[(_HELPER_OTHER, StageStatus.CACHED)]], (
+        "the run reported other's completion only once first's MFA prompt had its code"
+    )
+    assert (codes, echo) == (["123456"], "echo on")
+    assert events.completed() == [
+        (_HELPER_OTHER, StageStatus.CACHED),
+        (_HELPER_FIRST, StageStatus.CACHED),
+    ]
+    assert _helper_statuses(results) == dict.fromkeys(names, (StageStatus.CACHED, "unchanged"))
 
 
 @pytest.mark.anyio

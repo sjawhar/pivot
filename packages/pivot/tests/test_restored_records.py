@@ -6,6 +6,7 @@ which the parent's lookup and the child's import take only for a file no write c
 the run's restore of that file removes, as its prediction foresees."""
 
 import contextlib
+import dis
 import errno
 import importlib
 import importlib.machinery
@@ -21,7 +22,8 @@ import sys
 import threading
 import time
 import tracemalloc
-from typing import TYPE_CHECKING, NamedTuple, NoReturn
+import types
+from typing import TYPE_CHECKING, NamedTuple, NoReturn, override
 
 import pytest
 import xxhash
@@ -41,6 +43,8 @@ from pivot.storage import cache, lock, removal, restore_record, workspace
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+
+    from _typeshed import TraceFunction
 
 
 def _helper_objects(
@@ -473,12 +477,21 @@ class _AlarmError(Exception):
     """What a program's signal handler raises."""
 
 
+class _UnsayableError(Exception):
+    """A program's exception whose text its own code fails to give."""
+
+    @override
+    def __str__(self) -> str:
+        raise RuntimeError("the program's __str__ fails")
+
+
 @contextlib.contextmanager
-def _helper_alarm(after: float) -> "Iterator[None]":
-    """A program's `SIGALRM` handler, raising `_AlarmError` `after` seconds on."""
+def _helper_alarm(after: float, raised: BaseException | None = None) -> "Iterator[None]":
+    """A program's `SIGALRM` handler, raising `raised` (`_AlarmError` where None) `after` seconds
+    on."""
 
     def alarm(_signum: int, _frame: object) -> NoReturn:
-        raise _AlarmError
+        raise _AlarmError if raised is None else raised
 
     held = signal.signal(signal.SIGALRM, alarm)
     try:
@@ -494,27 +507,35 @@ _FIRST, _SECOND = b"VALUE = 'first'\n", b"VALUE = 'second'\n"
 _FIRST_KEY, _SECOND_KEY = (xxhash.xxh64(data).hexdigest() for data in (_FIRST, _SECOND))
 
 
+def _helper_two_records(root: pathlib.Path) -> tuple[list[str], dict[str, str]]:
+    """The paths of two restored files under `root`, of `_FIRST` and `_SECOND`, which only a
+    download publishes, and a child's records of them."""
+    paths = [str(root / "first.py"), str(root / "second.py")]
+    return paths, {
+        path: restored_records.record(0o100444, restored_records.digest_payload(key))
+        for path, key in zip(paths, (_FIRST_KEY, _SECOND_KEY), strict=True)
+    }
+
+
 class _TwoFiles(NamedTuple):
-    """A child's backend asking for the restored files `paths`, of `_FIRST` and `_SECOND`, on
-    pipes the test answers: the read end of its asks and the write end of its answers."""
+    """A child's backend asking for the restored files `paths` (`_helper_two_records`) on pipes
+    the test answers: the read end of its asks and the write end of its answers; and the child's
+    own write end of its asks."""
 
     backend: restored_records.RecordsBackend
     paths: list[str]
     asks: int
     answers: int
+    child_asks: int
 
 
 @contextlib.contextmanager
 def _helper_two_files(root: pathlib.Path) -> "Iterator[_TwoFiles]":
-    paths = [str(root / "first.py"), str(root / "second.py")]
-    records = {
-        path: restored_records.record(0o100444, restored_records.digest_payload(key))
-        for path, key in zip(paths, (_FIRST_KEY, _SECOND_KEY), strict=True)
-    }
+    paths, records = _helper_two_records(root)
     (asks_read, asks_write), (answers_read, answers_write) = os.pipe(), os.pipe()
     backend = restored_records.RecordsBackend(records, path_walk, (asks_write, answers_read))
     try:
-        yield _TwoFiles(backend, paths, asks_read, answers_write)
+        yield _TwoFiles(backend, paths, asks_read, answers_write, asks_write)
     finally:
         for fd in (asks_read, asks_write, answers_read, answers_write):
             with contextlib.suppress(OSError):
@@ -579,25 +600,80 @@ def test_an_own_ask_cut_off_leaves_no_answer_to_a_later_ask_and_is_named_by_what
     assert (named, capfd.readouterr().err) == (expected, f"\n{expected}\n")
 
 
+@pytest.mark.parametrize("again", [False, True], ids=["cut-once", "cut-again-after-it"])
 def test_an_own_ask_a_programs_signal_cuts_off_while_it_waits_for_the_pipes_is_named(
-    tmp_path: pathlib.Path, capfd: pytest.CaptureFixture[str]
+    tmp_path: pathlib.Path, capfd: pytest.CaptureFixture[str], again: bool
 ) -> None:
     """Another thread's own ask holds the pipes, its answer still to come, when a program's
     `SIGALRM` handler raises out of the main thread's ask, which waits for them: that read got no
     answer either, so the child names it, once, in its report and on standard error; the other
-    ask then gets its own answer."""
+    ask then gets its own answer. Where the handler then cuts off a second ask waiting so, by
+    another exception, the first read cut stays the one the child names, in its report and on
+    the one line on standard error."""
     with _helper_two_files(tmp_path) as two:
         other, got = _helper_asking(two.backend, pathlib.Path(two.paths[0]))
         other.start()
         holding = os.read(two.asks, 4096)
         with _helper_alarm(0.2), pytest.raises(_AlarmError):
             two.backend.read_bytes(two.paths[1])
+        if again:
+            with _helper_alarm(0.2, _AlarmError("a second cut")), pytest.raises(_AlarmError):
+                two.backend.read_bytes(two.paths[1])
         os.write(two.answers, _helper_framed(_FIRST))
         other.join(5)
         named = two.backend.failed_read()
 
     expected = _helper_unanswered(two.paths[1], "_AlarmError")
     assert (holding, got) == (_FIRST_KEY.encode() + b"\n", [_FIRST])
+    assert (named, capfd.readouterr().err) == (expected, f"\n{expected}\n")
+
+
+@pytest.mark.parametrize(
+    ("raised", "what"),
+    [
+        pytest.param(
+            _AlarmError("a message\non two lines"),
+            "_AlarmError: a message on two lines",
+            id="a-message-on-two-lines",
+        ),
+        pytest.param(
+            _UnsayableError(), "_UnsayableError", id="a-message-its-own-code-fails-to-give"
+        ),
+    ],
+)
+def test_an_own_ask_cut_off_is_named_on_one_line_whatever_the_error_that_cut_it_says(
+    tmp_path: pathlib.Path, capfd: pytest.CaptureFixture[str], raised: BaseException, what: str
+) -> None:
+    """A program's `SIGALRM` handler raises out of the child's own ask an exception whose
+    message holds a line break, or whose `__str__` raises: the program gets its own exception,
+    and the child names the read by its path and the exception's type, with the message on one
+    line where it gives one, alike in its report and on standard error, where the parent's
+    reading of a child that gave no report finds the whole line (`view_finder.named_failure`)."""
+    with _helper_two_files(tmp_path) as two:
+        with _helper_alarm(0.2, raised), pytest.raises(type(raised)):
+            two.backend.read_bytes(two.paths[0])
+        named = two.backend.failed_read()
+
+    expected = _helper_unanswered(two.paths[0], what)
+    stderr = capfd.readouterr().err.encode()
+    assert (named, view_finder.named_failure(None, stderr)) == (expected, expected)
+
+
+def test_a_programs_own_timeout_error_cutting_off_an_own_ask_names_it_and_no_slow_answer(
+    tmp_path: pathlib.Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """The child's own asks are due 5 s on when a program's `SIGALRM` handler raises its own
+    `TimeoutError` out of an ask waiting for its answer, long before then: the read fails, and the
+    child names it by that error's type and message, in its report and on standard error, not as
+    an answer that did not come in time, which would blame Pivot's answer for being slow."""
+    with _helper_two_files(tmp_path) as two:
+        two.backend.bound_asks(time.monotonic() + 5)
+        raised = TimeoutError("the program's deadline passed")
+        with _helper_alarm(0.2, raised), pytest.raises(OSError):
+            two.backend.read_bytes(two.paths[0])
+        named = two.backend.failed_read()
+
+    expected = _helper_unanswered(two.paths[0], "TimeoutError: the program's deadline passed")
     assert (named, capfd.readouterr().err) == (expected, f"\n{expected}\n")
 
 
@@ -627,28 +703,307 @@ def test_a_forked_copy_asking_on_pipes_of_its_own_names_only_a_cut_on_those(
     assert named == (_helper_unanswered(two.paths[1], "_AlarmError") if after else None)
 
 
-def test_a_report_waits_for_each_own_ask_still_out_on_any_thread(tmp_path: pathlib.Path) -> None:
-    """The child's own asks are bounded 1 s on. An own ask holds the pipes while another
-    thread's waits for them; once the first let them go, the report waits for the second,
-    whose answer does not come by the bound, and names that read, not leaving it out."""
+def test_a_forked_copy_asking_on_pipes_of_its_own_bounds_its_asks_and_waits_for_them_as_before(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The child's own asks are bounded 1 s on; then it asks on new pipes, as a forked copy does
+    once the process that forked it hands it a relay's (`ask_through`), and a thread's ask there
+    still waits for its answer when the copy's report is asked for: the copy waits for that ask
+    no later than the bound, and names its read, as the child would have."""
     with _helper_two_files(tmp_path) as two:
-        parent = two.backend._parent
-        assert parent is not None
         started = time.monotonic()
         two.backend.bound_asks(started + 1)
-        queued, got = _helper_asking(two.backend, pathlib.Path(two.paths[1]))
-        with parent.lock:
-            queued.start()
-            ends = time.monotonic() + 5
-            while parent.out._out == 0 and time.monotonic() < ends:
-                time.sleep(0.005)
-        named = two.backend.failed_read()
-        waited = time.monotonic() - started
-        queued.join(5)
+        (asks_read, asks_write), (answers_read, answers_write) = os.pipe(), os.pipe()
+        try:
+            two.backend.ask_through((asks_write, answers_read))
+            asking, got = _helper_asking(two.backend, pathlib.Path(two.paths[1]))
+            asking.start()
+            asked = os.read(asks_read, 4096)
+            named = two.backend.failed_read()
+            waited = time.monotonic() - started
+            asking.join(5)
+        finally:
+            for fd in (asks_read, asks_write, answers_read, answers_write):
+                os.close(fd)
 
+    assert asked == _SECOND_KEY.encode() + b"\n"
     assert named == restored_records.SLOW_READ.format(two.paths[1])
     assert [type(error) for error in got] == [OSError]
     assert 0.9 < waited < 3, waited
+
+
+def test_a_child_given_its_asks_due_time_in_its_ask_field_waits_for_an_answer_no_later(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A new interpreter a child starts reads in its ask field (`asking`) the descriptors it asks
+    the child on and the time their answers are due, the child's own report's: a thread's ask
+    whose answer does not come by then fails, and the report names that read."""
+    paths, records = _helper_two_records(tmp_path)
+    (asks_read, asks_write), (answers_read, answers_write) = os.pipe(), os.pipe()
+    try:
+        section = restored_records.asking(
+            restored_records.fields(records, None),
+            (asks_write, answers_read),
+            time.monotonic() + 0.5,
+        )
+        backend = restored_records.RecordsBackend.read(iter(section), path_walk)
+        asking, got = _helper_asking(backend, pathlib.Path(paths[0]))
+        asking.start()
+        asking.join(3)
+        by_the_bound = list(got)
+        named = backend.failed_read()
+    finally:
+        for fd in (asks_read, asks_write, answers_read, answers_write):
+            os.close(fd)
+
+    assert [type(error) for error in by_the_bound] == [OSError]
+    assert named == restored_records.SLOW_READ.format(paths[0])
+
+
+def test_a_report_waits_for_each_own_ask_still_out_on_any_thread(tmp_path: pathlib.Path) -> None:
+    """The child's own asks are bounded 1.5 s on. A thread's own ask holds the pipes, its answer
+    still to come, while another thread's waits for them, when the report is asked for; the
+    first ask's answer comes 0.2 s later, and the report waits for the second, whose answer does
+    not come by the bound, and names that read, not leaving it out."""
+    with _helper_two_files(tmp_path) as two:
+        started = time.monotonic()
+        two.backend.bound_asks(started + 1.5)
+        holding, held = _helper_asking(two.backend, pathlib.Path(two.paths[0]))
+        holding.start()
+        asked = os.read(two.asks, 4096)
+        queued, got = _helper_asking(two.backend, pathlib.Path(two.paths[1]))
+        queued.start()
+        queued.join(0.2)
+        answering = threading.Timer(0.2, os.write, (two.answers, _helper_framed(_FIRST)))
+        answering.start()
+        named = two.backend.failed_read()
+        waited = time.monotonic() - started
+        for thread in (answering, holding, queued):
+            thread.join(5)
+
+    assert (asked, held) == (_FIRST_KEY.encode() + b"\n", [_FIRST])
+    assert named == restored_records.SLOW_READ.format(two.paths[1])
+    assert [type(error) for error in got] == [OSError]
+    assert 1.4 < waited < 3.5, waited
+
+
+def _helper_fill(fd: int) -> None:
+    """Fill the pipe whose write end is `fd`, so a write there waits until it is read."""
+    os.set_blocking(fd, False)
+    try:
+        for size in (65536, 1):
+            with contextlib.suppress(BlockingIOError):
+                while True:
+                    os.write(fd, b"x" * size)
+    finally:
+        os.set_blocking(fd, True)
+
+
+def _helper_drain(fd: int) -> None:
+    """Read what the pipe whose read end is `fd` holds, without waiting for more."""
+    os.set_blocking(fd, False)
+    with contextlib.suppress(BlockingIOError):
+        while os.read(fd, 65536):
+            pass
+
+
+def _helper_report(
+    backend: restored_records.RecordsBackend, started: float, within: float
+) -> list[tuple[str | None, float]]:
+    """What the report names (`failed_read`), asked for on a thread of its own, with the time it
+    came, from `started`; none where it did not come within `within` seconds."""
+    reported = list[tuple[str | None, float]]()
+
+    def report() -> None:
+        reported.append((backend.failed_read(), time.monotonic() - started))
+
+    reporting = threading.Thread(target=report, daemon=True)
+    reporting.start()
+    reporting.join(within)
+    return list(reported)
+
+
+def test_a_report_comes_by_its_bound_while_an_own_ask_still_waits_past_it(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The child's own asks are bounded 0.5 s on, and its parent reads none of its asks, so a
+    thread's ask still waits to write its line past that time: the report comes by the bound,
+    without waiting for that ask to end, and names its read as one whose answer did not come in
+    time."""
+    with _helper_two_files(tmp_path) as two:
+        _helper_fill(two.child_asks)
+        started = time.monotonic()
+        two.backend.bound_asks(started + 0.5)
+        asking, got = _helper_asking(two.backend, pathlib.Path(two.paths[0]))
+        asking.start()
+        asking.join(0.2)
+        reported = _helper_report(two.backend, started, 3)
+        _helper_drain(two.asks)
+        asking.join(5)
+
+    assert [named for named, _came in reported] == [restored_records.SLOW_READ.format(two.paths[0])]
+    assert reported[0][1] < 1.5, reported
+    assert [type(error) for error in got] == [OSError]
+
+
+_CALLS = frozenset(dis.opmap[name] for name in ("CALL", "CALL_KW", "CALL_FUNCTION_EX"))
+
+
+class _HandlerPoints:
+    """A program's signal handler that raises `_AlarmError` once, at the `at`-th point, counted
+    from 1, of the code of `restored_records` where CPython runs a pending signal's handler on
+    the thread this traces (`trace`): a function's start, the return of a call that ran no
+    Python code, and a loop's jump back. `met` counts the points it met."""
+
+    def __init__(self, at: int) -> None:
+        self.at: int = at
+        self.met: int = 0
+        # Each frame whose last instruction was a call, until that call starts Python code.
+        self._calling: set[types.FrameType] = set()
+
+    def trace(self, frame: types.FrameType, event: str, _arg: object) -> "TraceFunction | None":
+        if self.met >= self.at:
+            return None
+        if event == "call":
+            if frame.f_back is not None:
+                self._calling.discard(frame.f_back)
+            if frame.f_code.co_filename != restored_records.__file__:
+                return None
+            frame.f_trace = self.trace
+            frame.f_trace_opcodes = True
+            self._point()
+        elif event == "opcode":
+            if frame in self._calling:
+                self._calling.discard(frame)
+                self._point()
+            opcode = frame.f_code.co_code[frame.f_lasti]
+            if opcode == dis.opmap["JUMP_BACKWARD"]:
+                self._point()
+            elif opcode in _CALLS:
+                self._calling.add(frame)
+        elif event == "exception":
+            self._calling.discard(frame)
+        return self.trace
+
+    def _point(self) -> None:
+        self.met += 1
+        if self.met == self.at:
+            raise _AlarmError
+
+
+def test_a_programs_signal_handler_raising_at_any_point_of_an_own_ask_leaves_the_report_whole(
+    tmp_path: pathlib.Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """A program's `SIGALRM` handler raises out of the child's own ask, its answer and the next
+    one written already, at one point where a pending signal's handler runs, each such point in
+    turn, the child's asks bounded 5 s on. After each, the report comes at once, and where a
+    later ask fails, as it does once an ask was cut short, the report names a read: no point of
+    an ask leaves it counted out once it left, or the read it cut unnamed. No other thread runs
+    the module's code meanwhile, which would turn the trace of that code off."""
+    wrong = list[tuple[int, list[tuple[str | None, float]], bytes | OSError]]()
+    cuts = 0
+    at = 0
+    while True:
+        at += 1
+        with _helper_two_files(tmp_path) as two:
+            os.write(two.answers, _helper_framed(_FIRST) + _helper_framed(_SECOND))
+            two.backend.bound_asks(time.monotonic() + 5)
+            points = _HandlerPoints(at)
+            previous = sys.gettrace()
+            sys.settrace(points.trace)
+            try:
+                two.backend.read_bytes(two.paths[0])
+            except (_AlarmError, OSError):
+                pass
+            finally:
+                sys.settrace(previous)
+            if points.met < at:
+                break
+            try:
+                later: bytes | OSError = two.backend.read_bytes(two.paths[1])
+            except OSError as error:
+                later = error
+            reported = _helper_report(two.backend, time.monotonic(), 2)
+        cuts += isinstance(later, OSError)
+        if not reported or (isinstance(later, OSError) and reported[0][0] is None):
+            wrong.append((at, reported, later))
+    capfd.readouterr()
+
+    assert cuts > 0, at
+    assert wrong == []
+
+
+class _LineStops:
+    """A thread's stop at the `at`-th line, counted from 1, of the code of `restored_records` it
+    runs once an exception was raised in that code (`trace`), until the test sets `go`. `stopped`
+    is set there, or once the thread's read ended where it met fewer lines; `met` counts the lines
+    it met."""
+
+    def __init__(self, at: int) -> None:
+        self.at: int = at
+        self.met: int = 0
+        self.stopped: threading.Event = threading.Event()
+        self.go: threading.Event = threading.Event()
+        self._raised: bool = False
+
+    def trace(self, frame: types.FrameType, event: str, _arg: object) -> "TraceFunction | None":
+        if event == "call":
+            return self.trace if frame.f_code.co_filename == restored_records.__file__ else None
+        if event == "exception":
+            self._raised = True
+        elif event == "line" and self._raised:
+            self.met += 1
+            if self.met == self.at:
+                self.stopped.set()
+                self.go.wait(5)
+        return self.trace
+
+    def read(self, backend: restored_records.RecordsBackend, path: str) -> None:
+        """Read `path` through `backend` on this thread, traced; the read fails once its ask was
+        cut, as the test makes it."""
+        previous = sys.gettrace()
+        sys.settrace(self.trace)
+        try:
+            backend.read_bytes(path)
+        except OSError:
+            pass
+        finally:
+            sys.settrace(previous)
+            self.stopped.set()
+
+
+def test_a_report_asked_for_at_any_line_after_an_own_ask_was_cut_names_its_read(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The child's own asks are due already, so a thread's ask for `first.py` is cut short at its
+    bound once it waits for its answer, and the report waits for no ask out. That thread stops at
+    one line of the module's code it runs after the cut, each such line in turn, while the report
+    is asked for on another thread: every time, it names that read. At no point has the ask
+    stopped counting as out before its read is kept, which would let a report that waits for the
+    asks out end without it."""
+    wrong = list[tuple[int, str | None]]()
+    at = 0
+    while True:
+        at += 1
+        with _helper_two_files(tmp_path) as two:
+            two.backend.bound_asks(time.monotonic())
+            stops = _LineStops(at)
+            asking = threading.Thread(
+                target=stops.read, args=(two.backend, two.paths[0]), daemon=True
+            )
+            asking.start()
+            assert stops.stopped.wait(5), at
+            ended = stops.met < at
+            reported = None if ended else two.backend.failed_read()
+            stops.go.set()
+            asking.join(5)
+        if ended:
+            break
+        if reported != restored_records.SLOW_READ.format(two.paths[0]):
+            wrong.append((at, reported))
+
+    assert at > 1, "the ask met no line after its cut"
+    assert wrong == []
 
 
 @contextlib.contextmanager

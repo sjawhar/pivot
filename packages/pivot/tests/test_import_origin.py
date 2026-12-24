@@ -391,16 +391,22 @@ def test_the_reporter_in_this_process_leaves_a_raising_packages_names_unknown(
         vars(importlib.machinery.PathFinder)["_path_importer_cache"],
     )
     monkeypatch.setattr(pkgutil, "extend_path", pkgutil.extend_path)
-    read_fd, write_fd = os.pipe()
+    # A file: the test reads the report only once the reporter returned, and on a pipe a report
+    # larger than the pipe holds would leave the reporter's write waiting for that read.
+    report = tmp_path / "report"
     try:
         import_origin.report_worker_origins(
-            write_fd, restored_load, restored_records, path_walk, restored_archive, origin_processes
+            os.open(report, os.O_WRONLY | os.O_CREAT | os.O_EXCL),
+            restored_load,
+            restored_records,
+            path_walk,
+            restored_archive,
+            origin_processes,
         )
     finally:
         for name in ("vr_re", "vr_re.m"):
             sys.modules.pop(name, None)
-    with os.fdopen(read_fd) as report:
-        envelope = cast("dict[str, object]", ast.literal_eval(report.read()))
+    envelope = cast("dict[str, object]", ast.literal_eval(report.read_text()))
 
     assert envelope["origins"] == {"vr_re.m": (("unknown", "RuntimeError: init fails"), False)}
 
@@ -474,6 +480,24 @@ def test_the_interpreter_keeps_the_first_read_with_no_answer_its_packages_proces
     facts.clear()
 
     assert (kept, facts.slow_read) == ("the second's", None)
+
+
+def test_the_interpreters_report_names_its_own_read_with_no_answer_ahead_of_a_packages() -> None:
+    """A package's process named a read that got no answer: the interpreter's report names it
+    where the interpreter named none of its own, and names the interpreter's own where it did
+    (`import_origin.report_worker_origins`)."""
+    restored = types.ModuleType("vr_restored")
+    vars(restored).update(PLATFORM_LIMITS=list[str](), read_answer=restored_load.read_answer)
+    facts = import_origin._Facts(restored)
+    facts.merge(
+        import_origin.Report(
+            origins={}, observed=(), conflicts=(), platform_limits=[], slow_read="the package's"
+        )
+    )
+
+    reported = [facts.report({}, own)["slow_read"] for own in (None, "its own")]
+
+    assert reported == ["the package's", "its own"]
 
 
 @pytest.mark.parametrize(

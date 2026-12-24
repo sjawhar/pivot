@@ -9,7 +9,9 @@ reads cannot be measured are noted (`Overlay.unmodelled`), at lookup or after a 
 The admission probe and worker-origin confirmation load this file before measuring imports.
 It therefore imports only built-in `errno` and already-held `sys`; its realpath walk and archive
 reader are supplied separately. Keeping the lookup and its installed import hooks together
-avoids another bootstrap file and argv entry in `view_finder.overlay_child`."""
+avoids another bootstrap file and argv entry in `view_finder.overlay_child`. State only the
+parent's lookups use lives in `archive_scope`, which the children never load, and reaches an
+overlay as its `lookups`."""
 
 import errno
 import sys
@@ -21,7 +23,7 @@ if TYPE_CHECKING:
     import importlib.machinery
     import types
     from collections.abc import Callable, Mapping, Sequence
-    from typing import Any, Protocol
+    from typing import Any, Literal, Protocol
 
     from pivot import path_walk
     from pivot.restored_archive import Members, Read
@@ -109,6 +111,26 @@ if TYPE_CHECKING:
         ) -> Callable[[], None] | None: ...
         def data_path_replaced(self) -> bool: ...
 
+    class Lookups(Protocol):
+        """The parent's lookups of the archives the run's writes restore (`archive_scope`):
+        this thread's lookup, None where none runs on it; a lookup started where none runs;
+        and that lookup ended where none ran before it (`standing`)."""
+
+        def standing(self) -> object: ...
+        def enter(self) -> None: ...
+        def leave(self, standing: object) -> None: ...
+
+    # How a lookup asks a search path entry's finder (`Overlay._route`): zipimport's own finder
+    # of an archive the writes leave untouched; a finder asked as it is; the archive the writes
+    # leave, read through the backend, by its reads, size, directory, the path zipimport names
+    # and the path inside it; or a directory the backend shows, with its loader table, and the
+    # finder held or a hook made for it, else the filesystem hook that makes one.
+    type Route = (
+        tuple[Literal["native", "as is"], Any]
+        | tuple[Literal["archive"], Read, int, Members, str, str]
+        | tuple[Literal["directory"], str, Loaders, Any, Any]
+    )
+
 
 PLATFORM_LIMIT_PREFIX = "Pivot prediction platform limit:"
 # Each platform limit this interpreter met (a child's), named in its report.
@@ -161,21 +183,34 @@ def editable_mapping(finder: object) -> dict[str, str] | None:
     return table  # pyright: ignore[reportReturnType] - every key and value was checked above
 
 
+def _hook_cells(hook: "Any") -> "dict[str, Any]":
+    """What the closure of `hook`, one `FileFinder.path_hook` made, holds, by name."""
+    return {
+        name: cell.cell_contents
+        for name, cell in zip(_PATH_HOOK_CODE.co_freevars, hook.__closure__, strict=True)
+    }
+
+
 def path_hook_loaders(hook: object) -> "Loaders | None":
     """The suffixes and loaders a filesystem finder `hook` makes tries, in its order, where `hook`
     is one `FileFinder.path_hook` made for Python's own `FileFinder` (or a subclass that keeps
     its `find_spec`); None for any other hook, which is asked as it is."""
-    held: Any = hook
-    if getattr(held, "__code__", None) is not _PATH_HOOK_CODE:
+    if getattr(hook, "__code__", None) is not _PATH_HOOK_CODE:
         return None
-    cells = dict(zip(_PATH_HOOK_CODE.co_freevars, held.__closure__, strict=True))
-    if getattr(cells["cls"].cell_contents, "find_spec", None) is not _external.FileFinder.find_spec:
+    cells = _hook_cells(hook)
+    if getattr(cells["cls"], "find_spec", None) is not _external.FileFinder.find_spec:
         return None
     return tuple(
-        (suffix, loader)
-        for loader, suffixes in cells["loader_details"].cell_contents
-        for suffix in suffixes
+        (suffix, loader) for loader, suffixes in cells["loader_details"] for suffix in suffixes
     )
+
+
+def path_hook_finder(hook: object, path: str) -> object:
+    """The finder the filesystem hook `hook` (`path_hook_loaders`) makes for the directory
+    `path`, made as the hook makes it once its check that the disk holds that directory passes,
+    so also for a directory only the run's writes make."""
+    cells = _hook_cells(hook)
+    return cells["cls"](path, *cells["loader_details"])
 
 
 def filesystem_loaders(finder: object) -> "Loaders | None":
@@ -279,11 +314,12 @@ class Overlay:
     `backend` supplies entries and bytes; `walk` resolves paths; `archive` reads ZIP bytes.
     `observe` receives lookup facts. `importer` gives each entry's held finder, defaulting to
     `PathFinder._path_importer_cache`. `asked` receives finders, hooks and loaders consulted as
-    they stand, outside recorded facts. Once installed, `unmodelled` holds notes about loaders
-    from `FileFinder` tables: class-read notes at lookup, own-`get_code` notes after loads that
-    read no bytes of the module's file through the patched `get_data` (a load `LazyLoader` defers,
-    once `run_deferred` ran it), except a note startup's code makes (`of_startup`). `noted`
-    receives each reason `unmodelled` keeps."""
+    they stand, outside recorded facts. `lookups`, given in the parent alone, runs each lookup of
+    an archive the writes restore in a scope of its own (`archive_scope`). Once installed,
+    `unmodelled` holds notes about loaders from `FileFinder` tables: class-read notes at lookup,
+    own-`get_code` notes after loads that read no bytes of the module's file through the patched
+    `get_data` (a load `LazyLoader` defers, once `run_deferred` ran it), except a note startup's
+    code makes (`of_startup`). `noted` receives each reason `unmodelled` keeps."""
 
     def __init__(
         self,
@@ -295,6 +331,7 @@ class Overlay:
         importer: "Callable[[str], Any] | None" = None,
         asked: "Callable[[str, object, str, object], None] | None" = None,
         noted: "Callable[[str], None] | None" = None,
+        lookups: "Lookups | None" = None,
     ) -> None:
         self.backend: Backend = backend
         self.observe: Callable[[str, str, object], None] | None = observe
@@ -304,6 +341,7 @@ class Overlay:
             _external.PathFinder._path_importer_cache if importer is None else importer
         )
         self._asked: Callable[[str, object, str, object], None] | None = asked
+        self._lookups: Lookups | None = lookups
         self._tool: int | None = None
         self._started: Callable[..., None] | None = None
         self._local: list[tuple[Any, int]] = []
@@ -799,6 +837,11 @@ class Overlay:
         held = self._archive_data[path] = (read, size, directory)
         return held
 
+    def _untouched(self, found: "path_walk.PathResolution") -> bool:
+        """Whether the archive the resolution `found` reaches stands and the run's writes leave
+        it as it is: zipimport's own finder, loader and readers then read it from the disk."""
+        return found.reached and not found.touched and self.backend.digest(found.path) is None
+
     def _archive_bytes(self, archive: str) -> "tuple[Read, int] | None":
         """What zipimport's member reader or directory reader opens at `archive`, as zipimport
         spells its path, while a child serves them (`restored_archive.serve_data`): the reads and
@@ -807,7 +850,7 @@ class Overlay:
         zipimport's own reader opens on the disk. Raises the `OSError` an open of the path meets
         once those writes ran."""
         found = self.resolution(self._absolute(archive))
-        if found.reached and not found.touched and self.backend.digest(found.path) is None:
+        if self._untouched(found):
             return None
         if not found.reached:
             raise _open_error(found.looked or errno.ENOENT, archive)
@@ -825,20 +868,46 @@ class Overlay:
     def entry_spec(
         self, entry: str, name: str, finder: "Any", target: object = None
     ) -> "importlib.machinery.ModuleSpec | None":
-        """The spec the entry `entry`'s finder `finder` gives `name`: zipimport's own finder and
-        loader for an archive that stands and the writes leave untouched, which package readers
-        identify by class, and for any archive where the program replaced zipimport code on the
-        data path (`Archives.data_path_replaced`), which then reads the archive from the disk as
-        it stood before the run (the accepted file-read case); for an archive the writes change
-        or one that no longer stands, the answer of a held zipimport finder no path hook makes
-        for `entry` read through the backend (`_held_archive_spec`), and for no finder or another
-        zipimport finder, the finder a new worker's path hooks make, read through the backend
-        (`_hooked_spec`); Python's filesystem finder's lookup read through the backend; and any
-        other finder asked as it is."""
+        """The spec the entry `entry`'s finder `finder` gives `name`, asked as `_route` says."""
+        match self._route(entry, finder, name):
+            case ("native", finder):
+                return finder.find_spec(name, target)
+            case ("as is", finder):
+                return finder.find_spec(name, target)
+            case ("archive", read, size, members, archive, inside):
+                return self._archive_spec(read, size, members, archive, inside, name)
+            case ("directory", directory, loaders, _, _):
+                return self._directory_spec(directory, name, loaders)
+            case None:
+                return None
+
+    def _route(self, entry: str, finder: "Any", name: str) -> "Route | None":
+        """How a lookup of `name` asks the finder `finder` held for search path entry `entry`
+        (None where none is), as the run's earlier writes leave the entry, for `entry_spec` and
+        `get_importer` alike, so that `pkgutil`'s importer of an entry follows what a lookup
+        through it reads:
+
+        - zipimport's own finder and loader for an archive that stands and the writes leave
+          untouched, which package readers identify by class, and for any archive where the
+          program replaced zipimport code on the data path (`Archives.data_path_replaced`),
+          which then reads the archive from the disk as it stood before the run (the accepted
+          file-read case);
+        - for an archive the writes change or one that no longer stands, a held zipimport finder
+          no path hook makes for `entry` reads the archive that stands at its path once the run
+          drops its directory (`importlib.invalidate_caches`), read through the backend, and
+          finds nothing where none does, as zipimport finds nothing in an archive whose
+          directory it cannot read;
+        - Python's filesystem finder of a directory the backend shows reads it through the
+          backend, and any other held finder is asked as it is;
+        - otherwise, the finder a new worker's path hooks make: the first hook in
+          `sys.path_hooks` that takes the entry, as the import system asks them, zipimport's
+          where a file stands at or above it (`_archive`) and Python's filesystem hook's where it
+          is a directory, each read through the backend, and any other asked as it is,
+          zipimport's too where the program replaced zipimport code on the data path."""
         if is_zipimporter(finder):
             archive = self._absolute(finder.archive)
             found = self.resolution(archive)
-            if found.reached and not found.touched and self.backend.digest(found.path) is None:
+            if self._untouched(found):
                 self._as_it_is("zipimporter", finder, name)
                 if self.observe is not None:
                     # zipimport's own loader reads the directory: this lookup reads none. An
@@ -848,110 +917,69 @@ class Overlay:
                         self._archive_reads(found.path)
                     except OSError:
                         pass
-                return finder.find_spec(name, target)
+                return ("native", finder)
             if self._archives.data_path_replaced():
                 self._as_it_is("zipimporter", finder, name)
-                return finder.find_spec(name, target)
+                return ("as is", finder)
             if not hooks_make_archive_finder(finder, entry):
-                return self._held_archive_spec(finder, archive, name)
-        if finder is None or is_zipimporter(finder):
-            return self._hooked_spec(entry, name, target)
-        loaders = filesystem_loaders(finder)
-        if loaders is None:
-            self._as_it_is("path entry finder", finder, name)
-            return finder.find_spec(name, target)
-        if not self.is_dir(finder.path):
-            return self._hooked_spec(entry, name, target)
-        return self._directory_spec(finder.path, name, loaders)
-
-    def _held_archive_spec(
-        self, finder: "Any", archive: str, name: str
-    ) -> "importlib.machinery.ModuleSpec | None":
-        """What zipimport's finder `finder` of the archive at `archive`, held for a search path
-        entry no path hook makes it for, answers once the run drops its directory
-        (`importlib.invalidate_caches`), where the run's writes change that archive or it no
-        longer stands: `name` below its prefix in the archive that stands there, read through the
-        backend; None where none does, as zipimport finds nothing in an archive whose directory
-        it cannot read."""
-        held = self._held_archive_table(archive)
-        if held is None:
-            return None
-        read, size, members = held
-        return self._archive_spec(
-            read,
-            size,
-            members,
-            finder.archive,
-            finder.prefix.rstrip("/"),
-            name,
-            restored=self._archive_bytes,
-        )
-
-    def _hooked_spec(
-        self, entry: str, name: str, target: object
-    ) -> "importlib.machinery.ModuleSpec | None":
-        """What the finder a new worker's path hooks make for `entry`, as the run's earlier writes
-        leave it, answers: the first hook in `sys.path_hooks` that takes it, as the import system
-        asks them; zipimport's where a file stands at or above it (`_archive`) and
-        `FileFinder.path_hook`'s where it is a directory, each read through the backend, any
-        other asked as it is, zipimport's too where the program replaced zipimport code on the
-        data path (`Archives.data_path_replaced`)."""
+                held = self._held_archive_table(archive)
+                if held is None:
+                    return None
+                read, size, members = held
+                return ("archive", read, size, members, finder.archive, finder.prefix.rstrip("/"))
+        elif finder is not None:
+            loaders = filesystem_loaders(finder)
+            if loaders is None:
+                self._as_it_is("path entry finder", finder, name)
+                return ("as is", finder)
+            if self.is_dir(finder.path):
+                return ("directory", finder.path, loaders, finder, None)
         directory = self._absolute(entry)
         for hook in tuple(sys.path_hooks):
             if hook is _zipimport.zipimporter and not self._archives.data_path_replaced():
-                archive = self._archive(entry)
-                if archive is None:
+                taken = self._archive(entry)
+                if taken is None:
                     continue
-                spelled, inside, read, size, members = archive
-                return self._archive_spec(
-                    read, size, members, spelled, inside, name, restored=self._archive_bytes
-                )
+                spelled, inside, read, size, members = taken
+                return ("archive", read, size, members, spelled, inside)
             loaders = path_hook_loaders(hook)
             if loaders is not None:
                 if not self.is_dir(directory):
                     continue
-                return self._directory_spec(directory, name, loaders)
+                return ("directory", directory, loaders, None, hook)
             self._as_it_is("path hook", hook, name)
             try:
-                finder: Any = hook(entry)
+                made: Any = hook(entry)
             except ImportError:
                 continue
-            loaders = filesystem_loaders(finder)
-            if is_zipimporter(finder) or loaders is None:
-                self._as_it_is("path entry finder", finder, name)
-                return finder.find_spec(name, target)
+            loaders = filesystem_loaders(made)
+            if is_zipimporter(made) or loaders is None:
+                self._as_it_is("path entry finder", made, name)
+                return ("as is", made)
             # A filesystem finder of a path that is no directory finds nothing, as
             # `_directory_spec` answers for it.
-            return self._directory_spec(finder.path, name, loaders)
+            return ("directory", made.path, loaders, made, None)
         return None
 
     def _archive_spec(
-        self,
-        read: "Read",
-        size: int,
-        members: "Members",
-        archive: str,
-        inside: str,
-        name: str,
-        *,
-        restored: "Callable[[str], tuple[Read, int] | None]",
+        self, read: "Read", size: int, members: "Members", archive: str, inside: str, name: str
     ) -> "importlib.machinery.ModuleSpec | None":
-        """`Archives.spec_from_table`, as `_held_archive_spec` and `_hooked_spec` ask it. A
-        parent's lookup installs no hooks, so while it runs, `pkgutil` answers as `install`
-        patches it on this thread alone (`_PARENT_LOOKUPS`): a program's finder that asks
-        `pkgutil` during it gets the importer the run's writes leave (`get_importer`), every other
-        thread gets `pkgutil`'s own answer, and nothing stays patched after the last lookup."""
-        if self._reads is not None:
-            return self._archives.spec_from_table(
-                read, size, members, archive, inside, name, restored=restored
-            )
-        _PARENT_LOOKUPS.enter(self)
+        """`Archives.spec_from_table` of the archive `archive` names, the bytes the run's writes
+        leave at another path read as `_archive_bytes` gives them. A parent's lookup runs in a
+        scope of its own (`lookups`), whose directory cache zipimport's code reads, so nothing
+        of Pivot's process changes for it; every change of state it makes is inside the `try`,
+        so an interrupt anywhere before the program's code runs leaves none."""
+        lookups = self._lookups
+        standing = None if lookups is None else lookups.standing()
         try:
+            if lookups is not None:
+                lookups.enter()
             return self._archives.spec_from_table(
-                read, size, members, archive, inside, name, restored=restored
+                read, size, members, archive, inside, name, restored=self._archive_bytes
             )
         finally:
-            _PARENT_LOOKUPS.exit()
+            if lookups is not None:
+                lookups.leave(standing)
 
     def _held_archive_table(self, archive: str) -> "tuple[Read, int, Members] | None":
         """The reads, size and directory of the archive that stands at `archive` once the run's
@@ -963,58 +991,34 @@ class Overlay:
         return self._zip_table(mode, reached)
 
     def get_importer(self, path_item: object) -> object:
-        """`pkgutil.get_importer(path_item)` as the run's earlier writes leave the entry, with no
-        write to `sys.path_importer_cache`: for zipimport's finder of an archive the writes
-        change or that no longer stands, held or one a new worker's path hooks make, this
-        module's loader of the restored table (`Archives.loader_from_table`), as `entry_spec`
-        answers a lookup; any other held importer as it is, zipimport's too where the program
-        replaced zipimport code on the data path; and for none held, the first path hook that
-        takes the entry, Python's filesystem hook only where the backend shows a directory."""
+        """`pkgutil.get_importer(path_item)` as the run's earlier writes leave the entry, asked as
+        a lookup asks it (`_route`): for an archive the writes change or that no longer stands,
+        this module's loader of the restored table (`Archives.loader_from_table`); for a
+        directory the backend shows that no held finder serves, the finder Python's filesystem
+        hook makes for it (`path_hook_finder`), a directory only the writes make included. In a
+        child, the held importer is read as `pkgutil` reads it, with no hook run on a miss, and
+        an importer the hooks give is cached as `pkgutil` caches it, where nothing is cached for
+        the entry: so a `None` the child cached for it stays."""
         entry = _external._os.fspath(path_item)
         if isinstance(entry, bytes):
             entry = entry.decode(sys.getfilesystemencoding(), sys.getfilesystemencodeerrors())
-        finder = self._importer(entry)
-        replaced = self._archives.data_path_replaced()
-        if finder is not None and (replaced or not is_zipimporter(finder)):
-            if not is_zipimporter(finder) and filesystem_loaders(finder) is None:
-                self._as_it_is("path entry finder", finder, entry)
-            return finder
-        if finder is not None:
-            archive = self._absolute(finder.archive)
-            found = self.resolution(archive)
-            if found.reached and not found.touched and self.backend.digest(found.path) is None:
-                return finder
-            if not hooks_make_archive_finder(finder, entry):
-                held = self._held_archive_table(archive)
-                if held is None:
-                    return None
-                read, size, members = held
-                return self._archives.loader_from_table(
-                    read,
-                    size,
-                    members,
-                    finder.archive,
-                    finder.prefix.rstrip("/"),
-                    restored=self._archive_bytes,
+        child = self._reads is not None
+        finder = sys.path_importer_cache.get(entry) if child else self._importer(entry)
+        importer: Any
+        match self._route(entry, finder, entry):
+            case ("native" | "as is", importer):
+                pass
+            case ("archive", read, size, members, archive, inside):
+                importer = self._archives.loader_from_table(
+                    read, size, members, archive, inside, restored=self._archive_bytes
                 )
-        for hook in tuple(sys.path_hooks):
-            if hook is _zipimport.zipimporter and not replaced:
-                taken = self._archive(entry)
-                if taken is None:
-                    continue
-                spelled, inside, read, size, members = taken
-                return self._archives.loader_from_table(
-                    read, size, members, spelled, inside, restored=self._archive_bytes
-                )
-            if path_hook_loaders(hook) is None:
-                self._as_it_is("path hook", hook, entry)
-            elif not self.is_dir(self._absolute(entry)):
-                continue
-            try:
-                return hook(entry)
-            except ImportError:
-                continue
-        return None
+            case ("directory", _, _, held, hook):
+                importer = held if hook is None else path_hook_finder(hook, entry)
+            case None:
+                return None
+        if child:
+            sys.path_importer_cache.setdefault(entry, importer)
+        return importer
 
     def _directory_spec(
         self, directory: str, name: str, loaders: "Loaders"
@@ -1442,91 +1446,6 @@ class Overlay:
             # read of its module runs is outside the imports this overlay judges.
             self._deferred.clear()
             self._archive_data.clear()
-
-
-class _ParentLookups:
-    """`pkgutil` while the parent's archive lookups run on any thread (`Overlay._archive_spec`):
-    its `get_importer` and `extend_path` answer, on a thread whose lookup runs, as the innermost
-    lookup's overlay does (`Overlay.get_importer`, `Overlay.extend_path`), and on every other
-    thread as the value they replaced. Until `pkgutil` loads, its import is wrapped to patch it
-    then, as `install` does (`Overlay._install_observer`). As the last lookup ends, each name
-    that still holds its wrapper holds what it replaced again."""
-
-    def __init__(self) -> None:
-        self._lock: Any = _thread.RLock()
-        self._local: Any = _thread._local()
-        self._count: int = 0
-        self._patched: list[tuple[dict[str, object], str, object, object]] = []
-        self._loading: tuple[Any, Any] | None = None
-
-    def enter(self, overlay: Overlay) -> None:
-        """Count a lookup of `overlay` in on this thread."""
-        overlays: list[Overlay] | None = getattr(self._local, "overlays", None)
-        if overlays is None:
-            overlays = self._local.overlays = []
-        overlays.append(overlay)
-        with self._lock:
-            self._count += 1
-            if self._count > 1:
-                return
-            held = sys.modules.get("pkgutil")
-            if held is not None:
-                self._patch(held)
-                return
-            find_and_load = _bootstrap._find_and_load_unlocked
-
-            def loaded(name: str, import_: "Any") -> "Any":
-                module = find_and_load(name, import_)
-                if name == "pkgutil":
-                    with self._lock:
-                        if self._count:
-                            self._patch(module)
-                return module
-
-            self._loading = (find_and_load, loaded)
-            vars(_bootstrap)["_find_and_load_unlocked"] = loaded
-
-    def exit(self) -> None:
-        """Count this thread's innermost lookup out (`enter`)."""
-        self._local.overlays.pop()
-        with self._lock:
-            self._count -= 1
-            if self._count:
-                return
-            for names, name, previous, wrapper in reversed(self._patched):
-                if names.get(name) is wrapper:
-                    names[name] = previous
-            self._patched.clear()
-            if self._loading is not None:
-                original, wrapper = self._loading
-                if vars(_bootstrap).get("_find_and_load_unlocked") is wrapper:
-                    vars(_bootstrap)["_find_and_load_unlocked"] = original
-                self._loading = None
-
-    def _patch(self, module: "types.ModuleType") -> None:
-        # A program's own module of that name is imported as the run imports it.
-        if self._patched or getattr(module, "__file__", None) != _STDLIB_PKGUTIL:
-            return
-        names = vars(module)
-        for name in ("extend_path", "get_importer"):
-            previous = names[name]
-            wrapper = self._through(name, previous)
-            self._patched.append((names, name, previous, wrapper))
-            names[name] = wrapper
-
-    def _through(self, name: str, previous: "Any") -> "Callable[..., object]":
-        local = self._local
-
-        def through(*arguments: object, **keywords: object) -> object:
-            overlays: list[Overlay] | None = getattr(local, "overlays", None)
-            if not overlays:
-                return previous(*arguments, **keywords)
-            return getattr(overlays[-1], name)(*arguments, **keywords)
-
-        return through
-
-
-_PARENT_LOOKUPS = _ParentLookups()
 
 
 class _EntryFinder:

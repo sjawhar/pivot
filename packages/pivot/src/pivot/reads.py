@@ -28,7 +28,6 @@ process is that stage's.
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
 import contextlib
 import os
 import threading
@@ -37,7 +36,7 @@ from typing import TYPE_CHECKING, final
 from pivot import exceptions, project, stage_io, types
 from pivot import state_dir as state_dir_mod
 from pivot.remote import config as remote_config
-from pivot.remote import s3_loop, sync
+from pivot.remote import prompts, sync
 from pivot.storage import cache, lock, state
 
 if TYPE_CHECKING:
@@ -95,18 +94,20 @@ def run_async[T](make: Callable[[], Coroutine[object, object, T]]) -> T:
     """Run the coroutine ``make`` returns to completion from synchronous code. A read may come
     from a coroutine (a stage's helper under ``asyncio.run``), where this thread already runs an
     event loop that a second loop may not join, so the coroutine then runs on a thread of its
-    own while this one waits, and this one shows the MFA prompts of its S3 requests meanwhile
-    (``s3_loop.asked_while_waiting``): a Ctrl-C there reaches the prompt as it would had the
-    coroutine run here."""
+    own while this one waits, and this one shows the credential prompts of its requests
+    meanwhile (``prompts.run_while_waiting``): a Ctrl-C there reaches the prompt as it would had
+    the coroutine run here."""
     try:
         _ = asyncio.get_running_loop()
     except RuntimeError:
-        return asyncio.run(make())
-    with (
-        concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool,
-        s3_loop.asked_while_waiting() as waiter,
-    ):
-        return waiter.wait(pool.submit(waiter.run, lambda: asyncio.run(make())))
+        loop_running = False
+    else:
+        loop_running = True
+    if loop_running:
+        return prompts.run_while_waiting(lambda: asyncio.run(make()))
+    # Run outside the `except` block, so an error the read raises, and the traceback a logged
+    # failure of it prints, carry no context of the check above.
+    return asyncio.run(make())
 
 
 def output_hash(

@@ -665,19 +665,25 @@ def test_a_package_whose_process_cannot_start_is_unanswered(
         vars(importlib.machinery.PathFinder)["_path_importer_cache"],
     )
     monkeypatch.setattr(pkgutil, "extend_path", pkgutil.extend_path)
-    read_fd, write_fd = os.pipe()
+    # A file: the test reads the report only once the reporter returned, and on a pipe a report
+    # larger than the pipe holds would leave the reporter's write waiting for that read.
+    report = tmp_path / "report"
     if made is not None:
         monkeypatch.setattr(os, "pipe", _helper_refusing_pipes(made[relayed]))
     try:
         import_origin.report_worker_origins(
-            write_fd, restored_load, restored_records, path_walk, restored_archive, origin_processes
+            os.open(report, os.O_WRONLY | os.O_CREAT | os.O_EXCL),
+            restored_load,
+            restored_records,
+            path_walk,
+            restored_archive,
+            origin_processes,
         )
     finally:
         for pair in pipes:
             os.close(pair[0])
             os.close(pair[1])
-    with os.fdopen(read_fd) as report:
-        envelope = cast("dict[str, object]", ast.literal_eval(report.read()))
+    envelope = cast("dict[str, object]", ast.literal_eval(report.read_text()))
 
     assert sorted(os.listdir("/proc/self/fd")) == opened
     reported = cast("dict[str, tuple[tuple[str, ...], bool]]", envelope["origins"])
@@ -740,12 +746,13 @@ def test_an_interrupt_as_a_process_starts_leaves_no_process_running(
         vars(importlib.machinery.PathFinder)["_path_importer_cache"],
     )
     monkeypatch.setattr(pkgutil, "extend_path", pkgutil.extend_path)
-    read_fd, write_fd = os.pipe()
+    # The null device, which takes a report of any size at once: nothing reads this one.
+    report_fd = os.open(os.devnull, os.O_WRONLY)
     began = time.monotonic()
     try:
         with pytest.raises(KeyboardInterrupt):
             import_origin.report_worker_origins(
-                write_fd,
+                report_fd,
                 restored_load,
                 restored_records,
                 path_walk,
@@ -755,8 +762,7 @@ def test_an_interrupt_as_a_process_starts_leaves_no_process_running(
         elapsed = time.monotonic() - began
         running = [pid for pid in started if _helper_running(pid)]
     finally:
-        os.close(read_fd)
-        os.close(write_fd)
+        os.close(report_fd)
         for pid in [pid for pid in started if _helper_running(pid)]:
             os.kill(pid, signal.SIGKILL)
             os.waitpid(pid, 0)

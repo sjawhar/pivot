@@ -2125,17 +2125,23 @@ def test_the_confirming_interpreter_imports_the_package_as_a_worker_does(
     monkeypatch.setattr(pkgutil, "extend_path", pkgutil.extend_path)
     for name in ("vr_pp", "vr_pp.ns"):
         monkeypatch.delitem(sys.modules, name, raising=False)
-    read_fd, write_fd = os.pipe()
+    # A file: the test reads the report only once the reporter returned, and on a pipe a report
+    # larger than the pipe holds would leave the reporter's write waiting for that read.
+    report = tmp_path / "report"
     try:
         import_origin.report_worker_origins(
-            write_fd, restored_load, restored_records, path_walk, restored_archive, origin_processes
+            os.open(report, os.O_WRONLY | os.O_CREAT | os.O_EXCL),
+            restored_load,
+            restored_records,
+            path_walk,
+            restored_archive,
+            origin_processes,
         )
     finally:
         for name in ("vr_pp", "vr_pp.ns"):
             sys.modules.pop(name, None)
-    with os.fdopen(read_fd) as report:
-        envelope = cast("dict[str, object]", ast.literal_eval(report.read()))
-        reported = cast("dict[str, tuple[object, bool]]", envelope["origins"])
+    envelope = cast("dict[str, object]", ast.literal_eval(report.read_text()))
+    reported = cast("dict[str, tuple[object, bool]]", envelope["origins"])
 
     if portions:
         assert reported["vr_pp.ns"] == (_helper_ns(root, *portions), False)

@@ -54,6 +54,9 @@ def test_it():
   standard-library `ForkingPickler` and joblib's `CustomizablePickler` when loaded, removing hooks
   absent before the test. This includes joblib first loaded during the test. The fixture does not
   import joblib itself.
+- `restore_zip_directory_cache` puts zipimport's directory cache back after each test: the same
+  dict, holding the entries it held before the test, so an archive a test reads or a child's
+  overlay caches leaves no directory for a later test.
 
 **Never** manually reset these in individual tests or create duplicate fixtures. For a project of your own, use `set_project_root`, `pipeline_dir`, `mock_discovery`, or `isolated_pivot_dir(runner, tmp_path)` in place of `runner.isolated_filesystem()`.
 

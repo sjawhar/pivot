@@ -1,9 +1,8 @@
 """The process's one event loop of S3 requests, on a daemon thread of its own, that every
 `storage.S3Remote` call opening a client runs on (`run_on_s3_loop`), whichever thread or loop asks
-for it; the lock each remote opens its clients under there (`client_lock`); and the relay of the
-MFA prompts their credentials ask for to a thread that takes Ctrl-C where one waits for the
-request: the thread that asked for it, the thread that waits for that one (`asked_while_waiting`),
-or the main thread's loop (`prompts_on_the_main_loop`). It knows nothing of S3 objects."""
+for it; the lock each remote opens its clients under there (`client_lock`); and the hand-off of the
+MFA prompts their credentials ask for to where Pivot shows them (`prompts`), never that daemon
+thread. It knows nothing of S3 objects."""
 
 from __future__ import annotations
 
@@ -13,17 +12,17 @@ import concurrent.futures
 import contextlib
 import contextvars
 import getpass
+import logging
 import os
-import queue
-import signal
 import threading
 import weakref
 from typing import TYPE_CHECKING
 
 from pivot import exceptions
+from pivot.remote import prompts
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine, Iterator
+    from collections.abc import Callable, Coroutine
 
     from aiobotocore.session import AioSession
 
@@ -36,8 +35,8 @@ class _S3Loop:
 
     Each remote opens clients under one lock (`client_lock`), and its refreshable credentials
     use locks on this loop too. Network waits let other requests run. An MFA prompt blocks this
-    loop until the asking thread supplies the code (`_Asking`). Once the process ends, the loop
-    accepts no more requests."""
+    loop until the thread that shows it supplies the code, or the request is given up
+    (`prompts.Asker`). Once the process ends, the loop accepts no more requests."""
 
     def __init__(self) -> None:
         self.pid: int = os.getpid()
@@ -183,210 +182,28 @@ def client_lock(owner: object) -> asyncio.Lock:
     return here.client_lock(owner)
 
 
-class _NotShownError(EOFError):
-    """An MFA prompt that never showed: the asker gave the request up, or its loop ended, first."""
+def _kept(record: logging.LogRecord) -> bool:
+    """Whether aiobotocore's credentials log keeps `record`: all but its warning that a refresh
+    failed where the failure is a prompt an interrupt or a stop ended (`prompts.StoppedError`),
+    which is the program stopping the request, not a failure of its credentials."""
+    error = record.exc_info[1] if record.exc_info else None
+    return not (
+        isinstance(error, prompts.StoppedError)
+        and str(record.msg).startswith("Refreshing temporary credentials failed")
+    )
 
 
-type _Show = Callable[[concurrent.futures.Future[str], str], object]
-"""Shows the prompt for an answer on the thread that takes it (`_prompt_for`), from any thread;
-`RuntimeError` where that thread takes prompts no more."""
+logging.getLogger("aiobotocore.credentials").addFilter(_kept)
 
-
-class _Asking:
-    """The asker of an S3 request the loop of S3 requests runs, which asks the MFA code the
-    request's credentials need on a thread that can take Ctrl-C (`_prompted`): a prompt on the
-    daemon thread of the loop of S3 requests would get no Ctrl-C and be left reading with echo
-    off as the process ends. It shows on the thread of the loop that asked, or on the thread
-    that waits for that loop's thread (`asked_while_waiting`), or on the main thread's loop
-    (`prompts_on_the_main_loop`). Ctrl-C reaches only the main thread: there, `getpass` restores
-    the terminal's echo as the interrupt ends the prompt, though under `asyncio.run` only the
-    second Ctrl-C does, the first cancelling the main task while `getpass`'s read goes on. A
-    prompt on any other thread gets no Ctrl-C; on one the process does not wait for at its end,
-    echo stays off if it ends at the prompt, else it comes back once the user presses Enter. The
-    loop of S3 requests, and so every S3 request of the process, waits for the code; once the
-    asker gave the request up before the prompt showed, or an interrupt ended the prompt before
-    it gave its code, no code is waited for. So a program whose asking thread blocks on a second
-    S3 request while its first request's MFA prompt waits to run on that thread hangs every S3
-    request of the process: no Pivot caller blocks a loop's thread on an S3 request while that
-    loop has one of its own outstanding."""
-
-    def __init__(self, show: _Show) -> None:
-        self._show: _Show = show
-        self._lock: threading.Lock = threading.Lock()
-        self._answers: list[concurrent.futures.Future[str]] = []
-        self._ended: bool = False
-
-    def ask(self, prompt: str) -> str:
-        """The code `prompt` asks for, asked on the thread that shows the prompt
-        (`_prompt_for`); `_NotShownError` where the prompt never showed there."""
-        answer = concurrent.futures.Future[str]()
-        with self._lock:
-            if self._ended:
-                raise _NotShownError("the S3 request that needs an MFA code was given up")
-            self._answers.append(answer)
-        try:
-            self._show(answer, prompt)
-        except RuntimeError as error:
-            raise _NotShownError("the thread that shows the prompt takes it no more") from error
-        try:
-            return answer.result()
-        except concurrent.futures.CancelledError as error:
-            raise _NotShownError("the S3 request that needs an MFA code was given up") from error
-
-    def end(self, _request: object) -> None:
-        """The asker has the request's outcome, or gave it up: no code is waited for but one a
-        prompt is showing. It runs on the thread that shows the prompts, or once the request
-        ended, which a prompt still showing keeps from happening; so an answer still running
-        there belongs to a prompt an interrupt ended before it gave its code, and nothing else
-        would ever end it."""
-        with self._lock:
-            self._ended = True
-            answers = list(self._answers)
-        for answer in answers:
-            if not answer.cancel() and not answer.done():
-                answer.set_exception(EOFError("the MFA prompt ended with no code"))
-
-
-_asking: contextvars.ContextVar[_Asking | None] = contextvars.ContextVar(
+_asking: contextvars.ContextVar[prompts.Asker | None] = contextvars.ContextVar(
     "pivot_s3_asking", default=None
 )
 
-# Where the prompts of S3 requests made in this context show, where not on the thread of the
-# loop that asked for them (`run_on_s3_loop`)
-_shown_by: contextvars.ContextVar[_Show | None] = contextvars.ContextVar(
-    "pivot_s3_prompts_shown_by", default=None
-)
-
-
-def _prompt_for(answer: concurrent.futures.Future[str], prompt: str) -> None:
-    """On the thread that shows the prompt: give `answer` the code `getpass` reads for `prompt`,
-    which the asker can no longer give up once it shows; where the prompt fails, fail `answer`
-    with why, and let an interrupt go on there. An interrupt after the prompt returned leaves
-    `answer` to the end of what showed it: the asker's (`_Asking.end`), the waiting thread's
-    (`_Waiter.end`) or the main loop's prompt (`_prompt_taking_the_interrupt`)."""
-    if not answer.set_running_or_notify_cancel():
-        return
-    try:
-        code = getpass.getpass(prompt)
-    except (KeyboardInterrupt, SystemExit):
-        answer.set_exception(EOFError("the MFA prompt ended with no code"))
-        raise
-    except BaseException as error:  # noqa: BLE001 - only interrupts escape the callback
-        answer.set_exception(error)
-        return
-    answer.set_result(code)
-
-
-def _prompt_taking_the_interrupt(answer: concurrent.futures.Future[str], prompt: str) -> None:
-    """On the main thread: `_prompt_for`, where the first Ctrl-C ends the read with the
-    terminal's echo restored and then reaches the handler the program had installed, as a
-    Ctrl-C at no prompt would. That handler may only note the interrupt for the loop this runs
-    on (asyncio's runner cancels its main task), which a prompt blocking that loop would keep
-    reading through. An answer the interrupt left running, landing after `getpass` returned,
-    fails here: its asker waits on another thread, whose end this interrupt never reaches. A
-    disposition the program does not handle in Python is left as it is."""
-    handler = signal.getsignal(signal.SIGINT)
-    if not callable(handler):
-        _prompt_for(answer, prompt)
-        return
-    signal.signal(signal.SIGINT, signal.default_int_handler)
-    try:
-        _prompt_for(answer, prompt)
-    except KeyboardInterrupt:
-        interrupted = True
-        if not answer.done():
-            answer.set_exception(EOFError("the MFA prompt ended with no code"))
-    else:
-        interrupted = False
-    finally:
-        signal.signal(signal.SIGINT, handler)
-    if interrupted:
-        handler(signal.SIGINT, None)
-
-
-@contextlib.contextmanager
-def prompts_on_the_main_loop() -> Iterator[None]:
-    """In this block, on the main thread's running loop: the MFA prompts of S3 requests made in
-    its context, from threads it hands work to included, show on that loop
-    (`_prompt_taking_the_interrupt`), where the first Ctrl-C ends them. Off the main thread it
-    changes nothing."""
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
-    loop = asyncio.get_running_loop()
-
-    def show(answer: concurrent.futures.Future[str], prompt: str) -> None:
-        loop.call_soon_threadsafe(_prompt_taking_the_interrupt, answer, prompt)
-
-    token = _shown_by.set(show)
-    try:
-        yield
-    finally:
-        _shown_by.reset(token)
-
-
-class _Waiter:
-    """A thread that waits for work it handed to a thread of its own (`asked_while_waiting`):
-    the MFA prompts of that work's S3 requests show on it while it waits (`wait`), under its own
-    handling of Ctrl-C, as they would had the work run there."""
-
-    def __init__(self) -> None:
-        self._lock: threading.Lock = threading.Lock()
-        self._asked: queue.SimpleQueue[tuple[concurrent.futures.Future[str], str] | None] = (
-            queue.SimpleQueue()
-        )
-        self._answers: list[concurrent.futures.Future[str]] = []
-        self._ended: bool = False
-
-    def _show(self, answer: concurrent.futures.Future[str], prompt: str) -> None:
-        with self._lock:
-            if self._ended:
-                raise RuntimeError("the thread that waited for the S3 request waits no more")
-            self._answers.append(answer)
-            self._asked.put((answer, prompt))
-
-    def run[T](self, work: Callable[[], T]) -> T:
-        """What `work` gives, run on the thread it was handed to, its S3 requests' prompts shown
-        on this waiter."""
-        token = _shown_by.set(self._show)
-        try:
-            return work()
-        finally:
-            _shown_by.reset(token)
-
-    def wait[T](self, done: concurrent.futures.Future[T]) -> T:
-        """What `done` gives, showing each prompt asked meanwhile on this thread."""
-        done.add_done_callback(lambda _done: self._asked.put(None))
-        while (asked := self._asked.get()) is not None:
-            _prompt_for(*asked)
-        return done.result()
-
-    def end(self) -> None:
-        """Show no more prompts: one waiting fails as given up, and one an interrupt ended
-        before it gave its code fails as ended (`_Asking.end`)."""
-        with self._lock:
-            self._ended = True
-            answers = list(self._answers)
-        for answer in answers:
-            if not answer.cancel() and not answer.done():
-                answer.set_exception(EOFError("the MFA prompt ended with no code"))
-
-
-@contextlib.contextmanager
-def asked_while_waiting() -> Iterator[_Waiter]:
-    """A waiter for work this thread hands to a thread of its own (`_Waiter`): run the work
-    with `run`, wait for it with `wait`. As the block ends, however it ends, the waiter shows
-    no more prompts, so the work's S3 requests wait for none this thread no longer reads."""
-    waiter = _Waiter()
-    try:
-        yield waiter
-    finally:
-        waiter.end()
-
 
 def _prompted(prompt: str) -> str:
-    """The MFA code an assume-role profile's credentials need, asked through the request's
-    asker (`_Asking`), here where none did."""
+    """The MFA code an assume-role profile's credentials need, on the loop of S3 requests, asked
+    through the request's asker (`prompts.Asker`), here where none did. That loop, and so every
+    S3 request of the process, waits while it is asked."""
     asking = _asking.get()
     return getpass.getpass(prompt) if asking is None else asking.ask(prompt)
 
@@ -408,21 +225,22 @@ def _asks_mfa(session: AioSession) -> bool:
     return False
 
 
-def asked_on_the_asking_thread(session: AioSession) -> bool:
-    """Have `session` ask the MFA code of an assume-role profile through `_prompted`, and give
-    whether its profile asks one (`_asks_mfa`). botocore takes a prompter only as it makes the
-    provider, which aiobotocore makes with none, so the provider's own is replaced before the
-    session first resolves credentials. A botocore whose provider keeps it under another name
-    raises `RuntimeError` where the profile asks an MFA code: setting the old name would change
-    nothing, and every prompt would go back to the daemon thread of the loop of S3 requests."""
+def asks_mfa_through_pivot(session: AioSession) -> bool:
+    """Have `session` ask the MFA code of an assume-role profile through `_prompted`, shown where
+    Pivot shows a request's prompts (`prompts`), and give whether its profile asks one
+    (`_asks_mfa`). botocore takes a prompter only as it makes the provider, which aiobotocore
+    makes with none, so the provider's own is replaced before the session first resolves
+    credentials. A botocore whose provider keeps it under another name raises `RuntimeError`
+    where the profile asks an MFA code: setting the old name would change nothing, and every
+    prompt would show on the daemon thread of the loop of S3 requests, which no Ctrl-C reaches."""
     asks = _asks_mfa(session)
     resolver = session.get_component("credential_provider")
     assume_role = resolver.get_provider("assume-role")
     if "_prompter" not in vars(assume_role):
         if asks:
             raise RuntimeError(
-                "botocore's assume-role provider keeps no `_prompter` here, so Pivot cannot ask "
-                + "an MFA code on the thread that asked for the S3 request"
+                "botocore's assume-role provider keeps no `_prompter` here, so Pivot cannot show "
+                + "its MFA prompt where Ctrl-C reaches it"
             )
         return False
     assume_role._prompter = _prompted
@@ -432,20 +250,20 @@ def asked_on_the_asking_thread(session: AioSession) -> bool:
 async def run_on_s3_loop[T](make: Callable[[], Coroutine[object, object, T]]) -> T:
     """What the coroutine `make` makes gives, made only once this process's loop of S3 requests
     stands (`_s3_loop_here`) and run on it, whichever loop awaits it, which asks any MFA code the
-    request needs (`_Asking`): on the thread this context names (`_shown_by`), else this loop's;
-    a `RemoteError` where the loop of S3 requests cannot start or ended. A caller cancelled while
-    it waits cancels the request, and its cancellation goes on only once the request ended: a
-    download's staged file is removed, and no progress callback or result of the request comes,
-    after it."""
+    request needs through its asker (`prompts.Asker`): shown where this context names
+    (`prompts.where_shown`), else on this loop's thread; a `RemoteError` where the loop of S3
+    requests cannot start or ended. A caller cancelled while it waits cancels the request, and
+    its cancellation goes on only once the request ended: a download's staged file is removed,
+    and no progress callback or result of the request comes, after it."""
     s3_loop = _s3_loop_here()
     caller = asyncio.get_running_loop()
     if caller is s3_loop.loop:
         return await make()
 
     def on_this_loop(answer: concurrent.futures.Future[str], prompt: str) -> None:
-        caller.call_soon_threadsafe(_prompt_for, answer, prompt)
+        caller.call_soon_threadsafe(prompts.prompt_for, answer, prompt)
 
-    asking = _Asking(_shown_by.get() or on_this_loop)
+    asking = prompts.Asker(prompts.where_shown() or on_this_loop)
     token = _asking.set(asking)
     try:
         request = s3_loop.run(make())
@@ -456,7 +274,7 @@ async def run_on_s3_loop[T](make: Callable[[], Coroutine[object, object, T]]) ->
     try:
         return await asyncio.shield(outcome)
     except asyncio.CancelledError:
-        asking.end(None)
+        asking.end()
         request.cancel()
         while not outcome.done():
             with contextlib.suppress(asyncio.CancelledError):

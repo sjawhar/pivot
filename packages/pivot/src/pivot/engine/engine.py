@@ -76,7 +76,7 @@ from pivot.engine.types import (
 )
 from pivot.executor import core as executor_core
 from pivot.executor import settle, worker
-from pivot.remote import protocol, run_cache, s3_loop
+from pivot.remote import prompts, protocol, run_cache
 from pivot.storage import artifact_lock, cache, disk, lock, run_writes
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
@@ -3334,9 +3334,10 @@ class Engine:
         Whatever happens, a handle no worker took is let go, the stage stops counting as
         settling, and the main loop's wait is woken (``_notify_progress``); unless the task ends
         the run, the next ready stages are started. The settle runs on one of the run's own
-        threads (``_RunScope.settle_limiter``), and an MFA prompt its remote read asks shows on
-        the run's loop where that loop runs on the main thread, whose first Ctrl-C ends it
-        (``s3_loop.prompts_on_the_main_loop``), as it did in a worker. A stage the settle caches
+        threads (``_RunScope.settle_limiter``), and a credential prompt its remote read asks
+        reads on a thread of its own while the run's loop goes on, where that loop runs on the
+        main thread, under the run's stop (``prompts.on_the_main_loop``): the first Ctrl-C ends
+        it and stops the run, and no later prompt of the run shows. A stage the settle caches
         records its decided result for the stages that read its outputs
         (``_RunScope.decided_results``), which each settle takes its dependency hashes from.
 
@@ -3349,7 +3350,7 @@ class Engine:
         settled: settle.Settled | None = None
         try:
             try:
-                with s3_loop.prompts_on_the_main_loop():
+                with prompts.on_the_main_loop(self._settle_stop):
                     settled = await anyio.to_thread.run_sync(
                         functools.partial(
                             settle.settle_stage,

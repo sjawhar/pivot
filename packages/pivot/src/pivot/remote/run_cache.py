@@ -690,17 +690,21 @@ async def fetch_row(
 
 
 async def _until_stopped[T](work: Coroutine[object, object, T], stop: threading.Event) -> T:
-    """What ``work`` returns, or ``exceptions.RunStopped`` once ``stop`` is set, ``work``
-    cancelled and ended first, its remote requests with it (an S3 request on the process's loop
-    of them ends before its caller's cancellation goes on, ``s3_loop.run_on_s3_loop``): no
-    object it downloads is published after the ``RunStopped``."""
+    """What ``work`` returns, or ``exceptions.RunStopped`` once ``stop`` is set, also where
+    ``work`` ended as it was set: a Ctrl-C at a run's credential prompt sets ``stop`` before it
+    fails the request (``prompts.on_the_main_loop``), and that failure is no miss of the row.
+    ``work`` is cancelled and ended first, its remote requests with it (an S3 request on the
+    process's loop of them ends before its caller's cancellation goes on,
+    ``s3_loop.run_on_s3_loop``): no object it downloads is published after the ``RunStopped``."""
     task = asyncio.ensure_future(work)
     while not stop.is_set():
         done, _ = await asyncio.wait({task}, timeout=_STOP_POLL_SECONDS)
-        if done:
+        if done and not stop.is_set():
             return task.result()
     task.cancel()
     await asyncio.wait({task})
+    if not task.cancelled():
+        _ = task.exception()
     raise exceptions.RunStopped("stopped while reading a run-cache row from the remote")
 
 

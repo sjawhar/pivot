@@ -23,9 +23,10 @@ import types
 import urllib.error
 import urllib.request
 import uuid
+import zipimport
 from collections.abc import AsyncGenerator, Callable, Generator
 from multiprocessing import reduction
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import _pytest.assertion.rewrite as pytest_rewrite
 import click.testing
@@ -339,7 +340,31 @@ def _record_assertion_rewritten_test_source(request: pytest.FixtureRequest) -> N
 
 
 @pytest.fixture(autouse=True)
-def restore_stage_pool_picklers(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
+def restore_zip_directory_cache() -> Generator[None]:
+    """Give the next test zipimport's directory cache as this test found it.
+
+    zipimport keeps the directory of each archive it reads in one module-level dict for the life
+    of the process. Left behind, an archive a test makes, or the restored directory a child's
+    overlay puts there, stays in every later test of the worker, which then reads that path
+    through the left directory, and the dict grows with each test. The cache is the dict object
+    the test started with, holding the entries it held, by identity: a key the test added goes,
+    and one it replaced or removed comes back. ``restore_stage_pool_picklers`` requests this
+    fixture, so the cache is put back after the test's ``monkeypatch`` changes are undone and
+    its import session ends.
+    """
+    names: dict[str, object] = zipimport.__dict__
+    cache = cast("dict[str, object]", names["_zip_directory_cache"])
+    entries = dict(cache)
+    yield
+    names["_zip_directory_cache"] = cache
+    cache.clear()
+    cache.update(entries)
+
+
+@pytest.fixture(autouse=True)
+def restore_stage_pool_picklers(
+    restore_zip_directory_cache: None, monkeypatch: pytest.MonkeyPatch
+) -> Generator[None]:
     """Restore pool pickler hooks without importing optional joblib.
 
     The test's ``monkeypatch`` changes are undone first, so an undo cannot reinstall a hook or

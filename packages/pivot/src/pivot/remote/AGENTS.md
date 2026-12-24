@@ -33,24 +33,37 @@ Tests: `uv run pytest packages/pivot/tests/remote -n auto`.
   for each transfer (`keys.transfer_thread`), awaited to its end even on a cancel, so no
   `finally` closes a file or lets go of a lock that thread still uses, and a failed transfer's
   cleanup needs no new thread; the end of the process waits for none of those threads. An
-  assume-role profile's MFA
-  prompt is asked on a thread that takes Ctrl-C where one waits for the request
-  (`s3_loop.asked_on_the_asking_thread`), not on the loop's daemon thread, and every S3 request
-  of the process waits while it is asked: the thread whose loop asked; for work
-  `reads.run_async` hands to its pool thread, the thread that called it, inside its wait
-  (`s3_loop.asked_while_waiting`); for a run's settle reads, the run's loop where it runs on the
-  main thread (`s3_loop.prompts_on_the_main_loop`). Ctrl-C reaches only the main thread: there
-  it ends the prompt with the terminal's echo restored, though under `asyncio.run` only the
-  second Ctrl-C does (the first cancels the main task while `getpass`'s read goes on), except a
-  settle's prompt on the run's loop, which the first Ctrl-C ends before the run's own handler
-  takes it, as a worker's prompt was ended. A prompt on another thread (a child's object read,
-  a run whose loop is off the main thread, a stage's own thread) gets no Ctrl-C; echo comes back
-  once the user presses Enter where the process waits for that thread, and stays off if the
-  process ends at a prompt on a daemon thread. A program whose asking thread blocks on a second
-  S3 request while its first request's MFA prompt waits to run on that thread hangs every S3
-  request of the process; no Pivot caller does. A botocore whose assume-role provider keeps no
-  `_prompter` refuses an S3 remote whose profile asks an MFA code. `s3_loop` knows nothing of S3
-  objects; keep the loop, its fork reset and the prompt relay there. One client per method call
+  assume-role profile's MFA prompt is shown where Ctrl-C ends it
+  (`s3_loop.asks_mfa_through_pivot`), never on the loop's daemon thread, and every S3 request of
+  the process waits while it is asked. Where it shows is backend-neutral and lives in
+  `prompts`, which the engine and `reads` use; only `storage` and `s3_loop` import `s3_loop`. It
+  shows on the thread whose loop asked; for work `reads.run_async` hands to a thread of its
+  own, on the thread that called it, inside its wait (`prompts.run_while_waiting`); for a run's
+  settle reads, where the run's loop runs on the main thread, on a thread of its own for each
+  prompt, one at a time in the order asked, so the run reports the stages that end and starts
+  the ready ones while it reads (`prompts.on_the_main_loop`, given the run's stop). Pivot's own
+  reader reads that prompt at `/dev/tty` with echo off as `getpass` does, waiting on the
+  terminal and on wakes (`prompts._typed`); with no terminal, `getpass` reads it on that
+  thread, and a stop gives its answer up without waiting for it. Ctrl-C reaches only the main
+  thread: there it ends the prompt with the terminal's echo restored, though under
+  `asyncio.run` only the second Ctrl-C does (the first cancels the main task while `getpass`'s
+  read goes on), except a settle's prompt, which the first Ctrl-C ends, and a stage helper's
+  read in a worker, whose SIGINT handler ends it at the first. The SIGINT handler the run's
+  loop sets while a settle's prompt reads takes no lock, as the main thread may hold any (the
+  run's stop's among them): it only writes a byte that wakes the prompt's reader, or the loop,
+  which sets the run's stop before the prompt's answer fails, so no later prompt of the run
+  shows. A prompt an interrupt or a stop ended fails its request with no failed refresh logged
+  (`prompts.StoppedError`, `s3_loop._kept`), and a row read that stop ended reports no miss
+  (`run_cache.fetch_row`). The first settle of an answer stands, so a code typed into a prompt
+  whose request was given up goes nowhere. A prompt on any other thread (a child's object
+  read, a run whose loop is off the main thread, a thread a stage itself starts) gets no
+  Ctrl-C; echo comes back once the user presses Enter where the process waits for that thread,
+  and stays off if the process ends at a prompt on a daemon thread. A program whose showing
+  thread blocks on a second request while its first request's prompt waits to run on that
+  thread hangs every S3 request of the process; no Pivot caller does. A botocore whose
+  assume-role provider keeps no `_prompter` refuses an S3 remote whose profile asks an MFA
+  code. `s3_loop` knows nothing of S3 objects; keep the loop and its fork reset there, and
+  where prompts show in `prompts`. One client per method call
   (`async with self._client()`), shared by a batch's concurrent tasks. Type the client as
   `types_aiobotocore_s3.S3Client`, imported under `TYPE_CHECKING` (stubs:
   `types-aioboto3[all]`, a dev dependency), not `Any`.
@@ -89,6 +102,10 @@ Tests: `uv run pytest packages/pivot/tests/remote -n auto`.
   Application Default Credentials; `STORAGE_EMULATOR_HOST` points it at an emulator.
 - An error names the action, the location and the fix (the variable to set or the command to
   run), as `github.py` and `gcs._AUTH_ERROR_MESSAGE` do.
+- A run's settle reads its rows in Pivot's own process inside `library_logs.held_back`, and the
+  CLI's stderr handler filters with `library_logs.shown`: no library's record from that read
+  reaches the terminal, at any level or verbosity, as a stage's worker process sends none to
+  stderr. Pivot's own records still show, and other commands' reads are not held back.
 
 ## Test fixtures
 

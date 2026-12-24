@@ -464,6 +464,27 @@ async def test_a_blocking_step_sees_the_context_of_the_task_that_awaits_it(
     assert seen == ["first step", "second step"]
 
 
+def test_a_blocking_step_given_after_its_transfer_ended_still_runs() -> None:
+    """A task made in a transfer (`keys.transfer_thread`) that outlives it gives a blocking step
+    (`keys.to_its_end`) once the transfer's thread was ended: the step runs, on a thread of its
+    own, and its awaiter gets what it returns within 10 s."""
+    ran = list[str]()
+
+    async def late_step() -> str:
+        return await keys.to_its_end(lambda: "ran")
+
+    async def outlives_its_transfer() -> None:
+        with keys.transfer_thread():
+            context = contextvars.copy_context()
+        ran.append(await asyncio.create_task(late_step(), context=context))
+
+    stepping = threading.Thread(target=lambda: asyncio.run(outlives_its_transfer()), daemon=True)
+    stepping.start()
+    stepping.join(10)
+
+    assert ran == ["ran"], "a step given after its transfer ended never ran"
+
+
 def _helper_started(monkeypatch: pytest.MonkeyPatch) -> list[threading.Thread]:
     """Each thread this process starts from here on, in order."""
     started = list[threading.Thread]()
@@ -556,7 +577,12 @@ async def test_an_s3_uploads_reads_run_on_one_daemon_thread(
         async def create_multipart_upload(self, **_arguments: object) -> dict[str, str]:
             return {"UploadId": "upload"}
 
-        async def upload_part(self, *, Body: bytes, **_arguments: object) -> dict[str, str]:  # noqa: N803 - S3's argument name
+        async def upload_part(
+            self,
+            *,
+            Body: bytes,  # noqa: N803 - S3's argument name
+            **_arguments: object,
+        ) -> dict[str, str]:
             sent.append(Body)
             return {"ETag": str(len(sent))}
 
