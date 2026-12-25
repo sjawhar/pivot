@@ -3356,10 +3356,10 @@ def test_an_untouched_archive_the_path_hooks_take_is_read_through_the_view_with_
     """A parent's lookup of `vr_hooked` through the search path entry of `lib.zip`, which the
     run's writes leave untouched and for which no finder is held, so zipimport's path hook takes
     it, reads the archive through the view with Pivot's own loader over a table of the lookup's
-    own, as every parent lookup through the path hooks does: it gives what a zipimporter held for
-    the entry gives, the module's origin and source, records what that lookup records, the
-    archive's entry and bytes, and asks nothing as it is, where the held finder is asked as it
-    stands."""
+    own, as every parent lookup through the path hooks does where the program replaced no
+    zipimport code on the data path: it gives what a zipimporter held for the entry gives, the
+    module's origin and source, records what that lookup records, the archive's entry and bytes,
+    and asks nothing as it is, where the held finder is asked as it stands."""
     archive = tmp_path / "lib.zip"
     archive.write_bytes(_helper_hooked_archive("disk"))
 
@@ -3477,11 +3477,13 @@ print(json.dumps(found))
 _CHANGED_MEMBERS = ("vr_gone", "vr_kept", "vr_added")
 
 
-def _helper_new_worker_answers(archive: pathlib.Path) -> dict[str, object]:
+def _helper_new_worker_answers(
+    archive: pathlib.Path, names: tuple[str, ...] = _CHANGED_MEMBERS
+) -> dict[str, object]:
     """What a new worker's import system, in an interpreter of its own, gives for each module of
-    `_CHANGED_MEMBERS` through the search path entry of `archive`."""
+    `names` through the search path entry of `archive`."""
     done = subprocess.run(
-        [sys.executable, "-c", _NEW_WORKER_READ, str(archive), *_CHANGED_MEMBERS],
+        [sys.executable, "-c", _NEW_WORKER_READ, str(archive), *names],
         check=True,
         capture_output=True,
         text=True,

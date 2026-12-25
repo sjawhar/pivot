@@ -12,30 +12,32 @@ reaches a handler that filters with `shown` (the CLI's stderr handler), at any l
 handler of the program's own that does not filter with `shown` still gets them. Pivot's own
 records, and every record logged outside such a read, still show.
 
-The lines are taken by one handler on the root logger (`_TAKEN`), which stands there only while
-a read is open. Each read, at its start, adds it where the root lacks it, a program having taken
-it off included, and the last open read to end takes it off again, keeping every handler the
-program added or put in place meanwhile. While a read is open, `logging.basicConfig` without
-`force` configures nothing, since the root then holds a handler, and each logging call walks its
-record's way to the root (`_alone`); where `_TAKEN` is the one handler on that way, `_unhandled`
-does what Python 3.13's `Logger.callHandlers` does with a record no handler took, and a later
-Python's change there is not followed. Pivot's own changes of the root's handlers, the CLI's
-setup and put-back (`cli._setup_logging`, `cli._plain_logs`), keep `_TAKEN` on it exactly while
-a read is open (`set_handlers`).
+The lines are taken by one handler on the root logger (`_TAKEN`). Each read, at its start, adds
+it where the root lacks it, a program having taken it off included, and the last open read to
+end takes it off again, keeping every handler the program added or put in place meanwhile; the
+CLI's setup and put-back of the root's handlers (`cli._setup_logging`, `cli._plain_logs`) leave
+it on the list they give the root where a read is open then, and only there (`set_handlers`).
+While a read is open, `logging.basicConfig` without `force` configures nothing, since the root
+then holds a handler, and a record no other handler on its way to the root takes is handled as
+Python 3.13's `Logger.callHandlers` handles one no handler took (`_unhandled`), walked from the
+logger whose `callHandlers` hands it on (`_handing`); a later Python's change there is not followed.
 
 A program that puts in place root handlers without `_TAKEN` while a read is open, as
 `logging.basicConfig(force=True)` does, keeps no line of that read's later library records:
-they go to the handlers it put on the root, or, where it put none, to stderr through
-`logging.lastResort` at WARNING and above, and none reaches the stage; the next read to open puts
-`_TAKEN` back. A program that saves the root's handlers while a read is open and puts them back
-once it has ended brings `_TAKEN` back with no read open, and it stays until the next read ends,
-so `logging.basicConfig` without `force` configures nothing meanwhile."""
+they go to the handlers it put on the root; where it put none, nowhere for a library whose
+loggers hold a handler of their own, as botocore's, boto3's and s3transfer's hold a
+`NullHandler`, and to stderr through `logging.lastResort` at WARNING and above for any other;
+none reaches the stage. The next read to open puts `_TAKEN` back. A program that saves the
+root's handlers while a read is open and puts them back once it has ended brings `_TAKEN` back
+with no read open, and it stays until the next read ends, so `logging.basicConfig` without
+`force` configures nothing meanwhile."""
 
 from __future__ import annotations
 
 import contextlib
 import contextvars
 import copy
+import inspect
 import logging
 import sys
 from typing import TYPE_CHECKING, cast, override
@@ -71,7 +73,10 @@ def kept_for_stage() -> Iterator[list[str]]:
         finally:
             _stage_lines.reset(token)
     finally:
-        _end_read(read)
+        # The token goes first, here and not in `_end_read`: an interrupt can land as a call
+        # begins, and one landing as `_end_read` began would leave the read open for good
+        _TAKEN.reads.discard(read)
+        _end_read()
 
 
 def shown(record: logging.LogRecord) -> bool:
@@ -94,9 +99,10 @@ class _Taking(logging.Handler):
 
     def __init__(self) -> None:
         super().__init__()
-        # The blocks of `kept_for_stage` open in the process, each by a token of its own, under
-        # `_LOGGING_LOCK`: a block's end takes away only its own, so a block that raised as it
-        # opened or ended leaves no read open
+        # The blocks of `kept_for_stage` open in the process, each by a token of its own, added
+        # under `_LOGGING_LOCK` and discarded first as its block ends, so a block that raised as
+        # it opened or ended leaves no read open. An interrupt landing just after that discard
+        # can leave `_TAKEN` on the root with no read open, until the next read ends.
         self.reads: set[object] = set()
 
     @override
@@ -113,8 +119,9 @@ class _Taking(logging.Handler):
                         copied.exc_text = None
                     lines.append(_FORMATTER.format(copied))
             return
-        if _alone(record):
-            _unhandled(record)
+        handing = _handing(record)
+        if _alone(handing):
+            _unhandled(record, handing)
 
 
 _TAKEN = _Taking()
@@ -131,16 +138,15 @@ def _open_read(read: object) -> None:
         if _TAKEN not in root.handlers:
             # A new list, never `addHandler` or `removeHandler` on the old one: a logging call
             # walking the root's handlers on another thread keeps the list it walks, where a
-            # change of that list in place makes it skip a handler
+            # change of that list in place makes it skip a handler or reach one twice
             root.handlers = [*root.handlers, _TAKEN]
 
 
-def _end_read(read: object) -> None:
-    """Count `read` ended, and, where it was the last open, take `_TAKEN` alone off the root, in
-    a new list as `_open_read` puts it on."""
+def _end_read() -> None:
+    """Where no read is open, take `_TAKEN` alone off the root, in a new list as `_open_read`
+    puts it on."""
     root = logging.getLogger()
     with _LOGGING_LOCK:
-        _TAKEN.reads.discard(read)
         if not _TAKEN.reads and _TAKEN in root.handlers:
             root.handlers = [handler for handler in root.handlers if handler is not _TAKEN]
 
@@ -148,25 +154,52 @@ def _end_read(read: object) -> None:
 def set_handlers(
     logger: logging.Logger, handlers: list[logging.Handler], held: list[logging.Handler]
 ) -> None:
-    """Make `handlers`, a list of `logger`'s handlers a caller kept or the one it holds, its list,
-    filled in place with `held`, under logging's module lock, as `_end_read` changes the root's.
-    On the root, `_TAKEN` is on it exactly where a read is open now: a list kept while a read was
-    open and put back once none is would leave `_TAKEN` with no read to take it off, and one
-    kept before a read opened, or put in place while it is open, would take it off that read."""
+    """Make `held` `logger`'s handlers, under logging's module lock. `handlers` is a list of
+    `logger`'s handlers a caller kept, or the one `logger` holds now. One `logger` no longer
+    holds is filled with `held` and given back, so the caller's list object comes back. Where
+    `logger` holds it, `logger` gets a new list, as `_open_read` gives the root one, since a
+    logging call on another thread may be walking it. On the root, `_TAKEN` is on the list
+    exactly where a read is open now: a list kept while a read was open and put back once none
+    is would leave `_TAKEN` with no read to take it off, and one kept before a read opened, or
+    put in place while it is open, would take it off that read."""
     with _LOGGING_LOCK:
         if logger is logging.root:
             kept = [handler for handler in held if handler is not _TAKEN]
             held = [*kept, _TAKEN] if _TAKEN.reads else kept
-        handlers[:] = held
-        logger.handlers = handlers
+        if handlers is logger.handlers:
+            logger.handlers = [*held]
+        else:
+            handlers[:] = held
+            logger.handlers = handlers
 
 
-def _alone(record: logging.LogRecord) -> bool:
-    """Whether `_TAKEN` is the one handler on the way from `record`'s logger to the root, walked
-    as `logging.Logger.callHandlers` walks it. It runs under `_TAKEN`'s lock, so it takes no
-    logging module lock: `logging.config.dictConfig` takes the module lock and then each
-    handler's, and `logging.getLogger(name)` would take them in the other order."""
-    logger: logging.Logger | None = _logger_of(record.name)
+def _handing(record: logging.LogRecord) -> logging.Logger:
+    """The logger whose `callHandlers` hands `record` to `_TAKEN`, where Python's walk starts: the
+    nearest calling frame whose `record` is this record and whose `self` is a logger. This reads
+    CPython 3.13's frames: its `logging.Logger.callHandlers(self, record)`, and the CLI's
+    `cli._own_emit.call_handlers`, which stands in for it with the same parameters, hold the
+    logger as `self` and the record as `record`; a dispatcher that names them otherwise is not
+    found. Where no frame is one, as for a handler a program calls itself, it is the logger
+    `record`'s name gives (`_logger_of`). It runs under `_TAKEN`'s lock, so it takes no logging
+    module lock: `logging.config.dictConfig` takes the module lock and then each handler's, and
+    `logging.getLogger(name)` would take them in the other order."""
+    frame = inspect.currentframe()
+    try:
+        while frame is not None:
+            if frame.f_locals.get("record") is record:
+                handing = frame.f_locals.get("self")
+                if isinstance(handing, logging.Logger):
+                    return handing
+            frame = frame.f_back
+    finally:
+        # The frame refers to this call's own frame, which holds it
+        del frame
+    return _logger_of(record.name)
+
+
+def _alone(logger: logging.Logger | None) -> bool:
+    """Whether `_TAKEN` is the one handler on the way from `logger` to the root, walked as
+    `logging.Logger.callHandlers` walks it."""
     while logger is not None:
         if any(handler is not _TAKEN for handler in logger.handlers):
             return False
@@ -177,8 +210,7 @@ def _alone(record: logging.LogRecord) -> bool:
 def _logger_of(name: object) -> logging.Logger:
     """The logger `name` names, else the nearest one above that name, which `logging.getLogger`
     would make that logger's parent, else the root, as for a record `logging.makeLogRecord` makes
-    with no name. It makes no logger, so a program's record that names none, handed to the
-    nearest logger above its name, is walked as Python walks it."""
+    with no name. It makes no logger."""
     while isinstance(name, str) and name:
         found = logging.Logger.manager.loggerDict.get(name)
         if isinstance(found, logging.Logger):
@@ -187,19 +219,19 @@ def _logger_of(name: object) -> logging.Logger:
     return logging.root
 
 
-def _unhandled(record: logging.LogRecord) -> None:
-    """What Python 3.13's `logging.Logger.callHandlers` does with `record` where it finds no
-    handler: `logging.lastResort` as it stands now handles it, or, where that is None, one
-    warning that no handler could be found is written, the logger's name as Python writes it.
-    The CLI's own `callHandlers` (`cli._own_emit.call_handlers`) escapes that name, but this runs
-    only where `_TAKEN` is the one handler on the record's way, which no CLI invocation leaves,
-    as its stderr handler stays on the root."""
+def _unhandled(record: logging.LogRecord, logger: logging.Logger) -> None:
+    """What Python 3.13's `logging.Logger.callHandlers` does with `record`, handed to `logger`,
+    where it finds no handler: `logging.lastResort` as it stands now handles it, or, where that
+    is None, one warning that no handler could be found is written, `logger`'s name as Python
+    writes it. The CLI's own `callHandlers` (`cli._own_emit.call_handlers`) escapes that name,
+    but this runs only where `_TAKEN` is the one handler on the record's way, which no CLI
+    invocation leaves, as its stderr handler stays on the root."""
     resort = logging.lastResort
     if resort:
         if record.levelno >= resort.level:
             resort.handle(record)
     elif logging.raiseExceptions and not logging.Logger.manager.emittedNoHandlerWarning:
-        sys.stderr.write(f'No handlers could be found for logger "{record.name}"\n')
+        sys.stderr.write(f'No handlers could be found for logger "{logger.name}"\n')
         logging.Logger.manager.emittedNoHandlerWarning = True
 
 

@@ -354,17 +354,13 @@ def spec_from_table(
     `Loader`, which reads only the members a module's code is selected from. `restored` resolves
     another path where program code rebinds the loader's archive, None for standalone bytes.
 
-    While a parent's lookup runs on this thread (`archive_scope`), the finder the program is
-    handed is a loader made for this lookup. zipimport's code over that loader reads the lookup's
-    own directory cache (`_cache`), which holds a copy of the table of the archive's restored
-    bytes made for this lookup: program code inside the lookup, whatever name of the import
-    system reaches it, may edit that copy through the loader as the run's program edits the cache
-    its zipimport reads. Outside any lookup the loader reads a table of its own, made when first
-    asked (`Loader._made_table`), so what a program that keeps the loader does to it, during the
-    lookup or after it, reaches neither the table `members` keeps, which each lookup copies, nor
-    another lookup, and Pivot's own reads through the loader after the lookup find the archive's
-    table as the restore leaves it, as no stage's run asks a finder another stage's program
-    changed."""
+    While a parent's lookup runs on this thread (`archive_scope`), zipimport's code over the loader
+    the program is handed reads the lookup's own directory cache (`_cache`), a copy of the
+    archive's restored table that program code inside the lookup, by any name of the import
+    system, may edit through the loader as the run's program edits its zipimport's cache. Outside
+    a lookup the loader reads a table of its own (`Loader._made_table`), so nothing a program does
+    through zipimport's methods of a loader it keeps, or the entries they give, reaches the table
+    each lookup copies or another lookup; Pivot's own reads find it as the run's writes leave it."""
     cache = _lookup_cache()
     if cache is None:
         return _loader(read, size, members, archive, inside, restored=restored).find_spec(name)
@@ -531,12 +527,9 @@ class _Table(dict[str, "tuple[object, ...]"]):
         return self.disk() if data_path_replaced() else self._restored
 
     def copied(self) -> "_Table":
-        """This table with restored entries of its own, so no edit of either reaches the other."""
-        made = _Table.__new__(_Table)
-        made._archive = self._archive
-        made._restored = dict(self._restored)
-        made._disk = None
-        return made
+        """This table with restored entries of its own, so no edit of either, an entry's
+        attributes included, reaches the other."""
+        return _Table(self._archive, self._restored)
 
     def __contains__(self, key: object) -> bool:
         return key in self.face()
@@ -919,11 +912,9 @@ _BLOCK = 2**16
 
 class _RestoredFile:
     """The restored bytes of an archive as zipimport reads its file: positioned reads, with a
-    file's error for a position before its start. A read smaller than `_BLOCK` takes that many
-    bytes from its position at once and later reads inside them take none: zipimport reads an
-    archive's directory a few dozen bytes at a time, and each read of a file through a view
-    opens it again, so its directory costs a few reads of the archive, whatever its member
-    count."""
+    file's error for a position before its start. A read under `_BLOCK` reads that block once,
+    as zipimport reads a directory a few dozen bytes at a time and a read through a view opens
+    the file again each time."""
 
     __slots__: "tuple[str, ...]" = ("_at", "_held", "_held_at", "_read", "_size")
 

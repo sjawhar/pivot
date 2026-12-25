@@ -193,6 +193,45 @@ def test_a_settle_prompt_at_a_terminal_that_takes_no_output_yet_shows_and_reads_
     assert terminal.taken(prompt + b"\r\n").endswith(prompt + b"\r\n")
 
 
+def _helper_holds_output_after_the_prompt(
+    terminal: pseudo_terminal.Terminal, prompt: bytes
+) -> None:
+    """A user at `terminal` who, once `prompt` shows, lets its output queue fill
+    (`_helper_output_held`), types a code, and reads what the terminal holds only once a wait of
+    the reader passed (`_PAST_A_WAIT_S`), until the end of the prompt's line shows."""
+    if not terminal.until(prompt):
+        return
+    shown = len(terminal.screen)
+    _helper_output_held(terminal)
+    terminal.type(b"123456\n")
+    time.sleep(_PAST_A_WAIT_S)
+    terminal.until(b"\r\n", after=shown)
+
+
+def test_a_settle_prompt_at_a_terminal_that_takes_no_output_after_the_prompt_reads_the_code(
+    terminal: pseudo_terminal.Terminal,
+) -> None:
+    """The terminal takes no output once a settle's prompt showed, its queue full while its user
+    reads none of it (`_helper_holds_output_after_the_prompt`), as after Ctrl-S: the end of the
+    prompt's line waits for the user, who reads what the terminal holds only once the code was
+    typed and a wait of the reader passed, and the code is the answer, echo on after, as
+    `getpass` waits there. An error that ended the prompt is the answer compared."""
+    prompt = _PROMPT.encode()
+    user = threading.Thread(
+        target=_helper_holds_output_after_the_prompt, args=(terminal, prompt), daemon=True
+    )
+    user.start()
+    try:
+        answer: object = asyncio.run(_helper_ask(threading.Event(), _PROMPT))
+    except Exception as error:  # noqa: BLE001 - the error is the answer compared
+        answer = type(error).__name__
+    user.join(2 * _BOUND_S)
+
+    assert (answer, terminal.echo()) == ("123456", "echo on"), (
+        "the end of a prompt's line at a terminal that took no output did not wait for it"
+    )
+
+
 def test_a_settle_prompt_reads_while_the_runs_loop_goes_on(
     terminal: pseudo_terminal.Terminal,
 ) -> None:
@@ -1334,14 +1373,29 @@ def _helper_refused_echo_off(fd: int, when: int, changed: list[Any]) -> None:
     _TCSETATTR(fd, when, changed)
 
 
+def _helper_refused_every_set(_fd: int, _when: int, _changed: list[Any]) -> None:
+    """`termios.tcsetattr` refusing, with `termios.error`, every change of the terminal's
+    attributes, as a terminal whose attributes cannot be set at all."""
+    raise termios.error(errno.EIO, os.strerror(errno.EIO))
+
+
+@pytest.mark.parametrize(
+    "refused",
+    [
+        pytest.param(_helper_refused_echo_off, id="echo-off-refused"),
+        pytest.param(_helper_refused_every_set, id="every-set-refused"),
+    ],
+)
 @pytest.mark.parametrize("named", _NAMED)
 def test_a_prompt_whose_reader_cannot_set_stdins_terminal_falls_back_to_getpass_as_a_runs_does(
     monkeypatch: pytest.MonkeyPatch,
     terminal_on_stdin: pseudo_terminal.Terminal,
     named: Callable[[pytest.MonkeyPatch, str], None],
+    refused: Callable[[int, int, list[Any]], None],
 ) -> None:
     """No `/dev/tty` opens, but stdin is a terminal, which opens by its name or does not, whose
-    attributes the reader of a prompt cannot set (`termios.error` as it turns echo off): a
+    attributes the reader of a prompt cannot set (`termios.error` as it turns echo off, alone or
+    with every other change, where the reader then puts back nothing it did not change): a
     prediction's prompt (`_helper_predicted`) falls back to `getpass`, here a stand-in that gives
     a code, as a run's settle prompt does, each answered with the stand-in's code, the terminal's
     attributes as they were. An error that ended a prompt is the answer compared."""
@@ -1349,7 +1403,7 @@ def test_a_prompt_whose_reader_cannot_set_stdins_terminal_falls_back_to_getpass_
     named(monkeypatch, os.ttyname(made.tty))
     attributes = termios.tcgetattr(made.tty)
     asked, answers = list[str](), list[object]()
-    monkeypatch.setattr(termios, "tcsetattr", _helper_refused_echo_off)
+    monkeypatch.setattr(termios, "tcsetattr", refused)
     monkeypatch.setattr(getpass, "getpass", functools.partial(_helper_getpass_giving_a_code, asked))
     for ask in (
         lambda: _helper_predicted(_PROMPT),
@@ -1378,9 +1432,9 @@ def test_a_predictions_prompt_where_dev_tty_opens_leaves_the_read_to_getpass(
 ) -> None:
     """`/dev/tty` opens (fixture `terminal`), and stdin is a terminal of its own: a prediction's
     prompt (`_helper_predicted`) leaves the read to `getpass`, which reads at `/dev/tty` there,
-    here a stand-in that gives a code: the stand-in is asked and its code is the answer, and
-    stdin's terminal is not read, a line typed there still waiting and its attributes as they
-    were."""
+    here a stand-in that gives a code: the stand-in is asked and its code is the answer, stdin's
+    terminal is not read, a line typed there still waiting and its attributes as they were, and
+    the `/dev/tty` opened to tell is closed again."""
     on_stdin, asked = pseudo_terminal.Terminal(), list[str]()
     monkeypatch.setattr(getpass, "getpass", functools.partial(_helper_getpass_giving_a_code, asked))
     with (
@@ -1389,15 +1443,18 @@ def test_a_predictions_prompt_where_dev_tty_opens_leaves_the_read_to_getpass(
     ):
         monkeypatch.setattr(sys, "stdin", stdin)
         attributes = termios.tcgetattr(on_stdin.tty)
+        before = _helper_descriptors_on(terminal)
         on_stdin.type(b"999999\n")
         answer = _helper_predicted(_PROMPT)
         waiting = _helper_waiting_input(on_stdin)
         after = termios.tcgetattr(on_stdin.tty)
+        left = _helper_descriptors_on(terminal) - before
 
     assert (answer, asked, waiting) == ("123456", [_PROMPT], b"999999\n"), (
         "a prediction's prompt read stdin's terminal where /dev/tty opens"
     )
     assert after == attributes, "a prediction's prompt changed stdin's terminal"
+    assert left == set(), "a prediction's prompt left the /dev/tty it opened to tell open"
 
 
 @pytest.mark.parametrize("named", _NAMED)

@@ -132,28 +132,36 @@ class ViewBackend:
         table: Callable[[restored_archive.Read, int], restored_archive.Members | None],
     ) -> tuple[object, restored_archive.Read, int, Callable[[], restored_archive.Members | None]]:
         """The archive at `path`: the answer of its bytes fact, its reads, its size and its
-        directory as `table` reads it, once first asked (`restored_load.Backend`). Each read takes
-        only the bytes it asks for (`_reads`), so a lookup reads the archive's end and directory
-        once and then only the members it selects, as zipimport does. Only an observer of the
-        lookup's facts records the answer, which needs every byte of the archive, so it is read
-        only where `facts` is given, and is None where nothing records it: through the disk, the
-        archive's bytes, as `Overlay.fact` asks them again; through a prediction's view, their
-        digest, read a chunk at a time. Through a prediction's view the answer and the directory
-        are kept while the view stands as it is (`lock.kept_answers`), as zipimport keeps an
+        directory as `table` reads it, once first asked (`restored_load.Backend`). Only an
+        observer of the lookup's facts records the answer, which needs every byte of the archive,
+        so it is read only where `facts` is given, and is None where nothing records it. Through
+        the disk, the answer is the archive's bytes, as `Overlay.fact` asks them again, and the
+        reads and size are served from them, so one read of the file gives all three; with no
+        observer, each read takes only the bytes it asks for (`_range`), so a lookup reads the
+        archive's end and directory and then only the members it selects, as zipimport does.
+        Through a prediction's view, the answer is the digest of the archive's bytes, read a
+        chunk at a time with its size, and the answer, the size and the directory read just after
+        them are kept while the view stands as it is (`lock.kept_answers`), as zipimport keeps an
         archive's directory, so a later lookup reads only the members it selects, through the
         view (`View.open_regular`): the disk's file, or the object a restore leaves there."""
         if self.foresee is None:
-            read, size = self._reads(path), self._size(path)
             answer = None if self._facts is None else self.read_bytes(path)
+            if answer is None:
+                read, size = self._range(path)
+            else:
+                read, size = restored_archive.reads_of(answer), len(answer)
             return answer, read, size, functools.cache(functools.partial(table, read, size))
         restored = self._restored(path)
         kept = lock.kept_answers(self.foresee)
         if restored is None:
-            read, size = self._reads(path), self._size(path)
-            answer = kept.get(("archive", path))
-            if answer is None and self._facts is not None:
-                answer = kept[("archive", path)] = self._bytes_digest(path)
-            key = ("archive directory", path, None)
+            read = self._reads(path)
+            held = kept.get(("archive", path))
+            if held is None and self._facts is not None:
+                held = kept[("archive", path)] = self._digest_and_size(path)
+            answer, size = (
+                (None, self._size(path)) if held is None else cast("tuple[str, int]", held)
+            )
+            key = ("archive directory", path, answer)
         else:
             record = restored.file()
             if record is None:
@@ -175,9 +183,14 @@ class ViewBackend:
 
         return answer, read, size, directory
 
+    def _range(self, path: str) -> tuple[restored_archive.Read, int]:
+        """The reads by offset and size of the file a read of `path` reaches through the view,
+        each opening it again, as zipimport reads an archive's members, and its size."""
+        return self._reads(path), self._size(path)
+
     def _reads(self, path: str) -> restored_archive.Read:
         """The reads by offset and size of the file a read of `path` reaches through the view,
-        each opening it again, as zipimport reads an archive's members."""
+        each opening it again."""
         view = self.view
 
         def read(offset: int, size: int) -> bytes:
@@ -192,14 +205,16 @@ class ViewBackend:
         with open(self.view.open_regular(path), "rb") as file:
             return file.seek(0, os.SEEK_END)
 
-    def _bytes_digest(self, path: str) -> str:
+    def _digest_and_size(self, path: str) -> tuple[str, int]:
         """The digest an import fact gives the bytes of the file a read of `path` reaches
-        through the view (`fingerprint.import_answer`), read a chunk at a time."""
+        through the view (`fingerprint.import_answer`), and their size, read a chunk at a time."""
         digest = xxhash.xxh64()
+        size = 0
         with open(self.view.open_regular(path), "rb") as file:
             while chunk := file.read(cache.CHUNK_SIZE):
                 digest.update(chunk)
-        return digest.hexdigest()
+                size += len(chunk)
+        return digest.hexdigest(), size
 
     def _object_reads(self, path: str, key: str) -> tuple[restored_archive.Read, int]:
         """The reads and size of the object `key` a restore leaves at `path`, as
@@ -209,7 +224,7 @@ class ViewBackend:
         held = self.foresee.published.object_bytes(key)
         if held is not None:
             return restored_archive.reads_of(held), len(held)
-        return self._reads(path), self._size(path)
+        return self._range(path)
 
     def extension(self, path: str) -> str | None:
         """None: the parent's lookup runs no module it finds, so it makes no copy to run one."""

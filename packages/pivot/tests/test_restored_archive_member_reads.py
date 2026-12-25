@@ -1125,15 +1125,19 @@ def test_rebinding_a_loader_before_zipimport_first_reads_it_uses_the_new_archive
     assert predicted == ran == expected
 
 
+@pytest.mark.parametrize(
+    "rebind", ["to-a-restored-other", "to-a-restored-other-then-a-resource-read"]
+)
 @pytest.mark.parametrize("process", sorted(replacement_rows._PROCESSES))
 def test_a_loader_a_held_finder_no_hook_makes_gives_reads_the_restored_archive_it_is_rebound_to(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, process: str
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, process: str, rebind: str
 ) -> None:
     """Startup holds for lib.zip a finder of the program's own subclass of zipimport's, which no
     path hook makes, so the lookup asks it. The program rebinds the loader it gives to other.zip,
-    which the run's writes restore too, and reads data.txt: the bytes the writes leave in
-    other.zip, in a child and in Pivot's own process, as the run's held finder reads them."""
-    program, other, expected = _REBINDS["to-a-restored-other"]
+    which the run's writes restore too, and reads data.txt, through `get_data` or its resource
+    reader: the bytes the writes leave in other.zip, in a child and in Pivot's own process, as
+    the run's held finder reads them."""
+    program, other, expected = _REBINDS[rebind]
     answers = {
         form: _helper_held_loader_answer(
             tmp_path / form, form, monkeypatch, program, other=other, held=True
@@ -2928,8 +2932,10 @@ def test_a_finder_the_program_keeps_from_one_stages_lookup_edits_no_later_stages
     `rr_lookup`, a replaced `ModuleSpec.__init__` keeps the finder it is handed; the program
     later drops `rr_extra.py` through that finder outside any lookup of lib.zip: on its own
     thread once the lookup ended, or inside a later parent lookup through a plain directory.
-    The second stage's lookup of `rr_extra`, whose run never dropped it, finds it, as a new
-    worker does: the kept finder holds a table of the first lookup's own."""
+    The second stage's lookup of `rr_extra`, whose run never dropped it, gives the origin a new
+    worker's import system gives for it through lib.zip (what stands there and what the restore
+    leaves both hold `rr_extra`): outside a lookup the kept finder reads a table of its own,
+    which no later lookup copies."""
     monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
     archive = tmp_path / "lib.zip"
     archive.write_bytes(replacement_rows._helper_stored(_WITH_EXTRA))
@@ -2947,13 +2953,72 @@ def test_a_finder_the_program_keeps_from_one_stages_lookup_edits_no_later_stages
     first = _helper_kept_lookup(overlay, archive)
     edit(overlay, tmp_path, kept, pending)
     second = _helper_kept_lookup(overlay, archive, "rr_extra")
+    worker = restored_rows._helper_new_worker_answers(archive, ("rr_extra",))["rr_extra"]
 
-    assert (first, [type(finder) for finder in kept], pending, second) == (
+    assert (first, [type(finder) for finder in kept], pending) == (
         str(archive / "rr_lookup.py"),
         [restored_archive.Loader],
         [],
-        str(archive / "rr_extra.py"),
     )
+    assert [second] == cast("list[object]", worker)[:1]
+
+
+def _helper_entry_reading_init(
+    spec: object,
+    name: str,
+    loader: object,
+    *args: object,
+    entries: list[Any],
+    reads: list[object],
+    **keywords: object,
+) -> None:
+    """A program's `ModuleSpec.__init__`: Python's, then, handed a zipimport finder for
+    `rr_lookup`, it keeps the entry of pad.txt that finder's `_get_files()` gives (`entries`) and
+    reads pad.txt with zipimport's own member reader and that entry (`reads`)."""
+    _OWN_SPEC_INIT(spec, name, loader, *args, **keywords)
+    if name == "rr_lookup" and isinstance(loader, zipimport.zipimporter):
+        finder = cast("Any", loader)
+        entry = finder._get_files()["pad.txt"]
+        entries.append(entry)
+        reads.append(_helper_outcome(lambda: _OWN_MEMBER_READ(finder.archive, entry)))
+
+
+@pytest.mark.parametrize(
+    "overlay_of",
+    [
+        pytest.param(_helper_parent_overlay, id="records"),
+        pytest.param(_helper_view_overlay, id="view"),
+    ],
+)
+def test_an_entry_one_stages_finder_gives_and_the_program_edits_is_no_later_stages_entry(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    overlay_of: "Callable[[pathlib.Path, pathlib.Path], restored_load.Overlay]",
+) -> None:
+    """lib.zip, which the run's writes restore, is looked up in two stages one after the other
+    through one parent overlay. In each lookup, a replaced `ModuleSpec.__init__` takes pad.txt's
+    entry from the finder it is handed and reads pad.txt with zipimport's own member reader and
+    that entry: the disk's pad.txt, as a start before the run reads it (the accepted file-read
+    case). Between the stages the program sets the `archive` of the entry it took in the first.
+    The second stage's entry is one of its own, so its read gives the first one's, never the
+    restored table's offsets in the disk's bytes."""
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    archive = tmp_path / "lib.zip"
+    archive.write_bytes(replacement_rows._helper_stored(_LOOKUP_STANDING))
+    overlay = overlay_of(tmp_path, archive)
+    entries = list[Any]()
+    reads = list[object]()
+    monkeypatch.setattr(
+        importlib.machinery.ModuleSpec,
+        "__init__",
+        functools.partialmethod(_helper_entry_reading_init, entries=entries, reads=reads),
+    )
+
+    _helper_kept_lookup(overlay, archive)
+    entries[0].archive = str(tmp_path / "elsewhere.zip")
+    _helper_kept_lookup(overlay, archive)
+
+    assert reads == [_LOOKUP_STANDING["pad.txt"], _LOOKUP_STANDING["pad.txt"]]
 
 
 def _helper_placing_spec(

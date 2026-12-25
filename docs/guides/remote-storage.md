@@ -555,10 +555,12 @@ itself and edits the line as Linux's terminal does: erase, kill, word erase, lit
 terminal's end-of-line characters, and Ctrl-D, which on an empty line ends the input. A literal
 next before Ctrl-C, Ctrl-\, Ctrl-Z, Ctrl-S or Ctrl-Q does not make that key text there: the
 terminal still acts on it. On macOS, `^T` and `^R` are typed as text there, and word erase takes a
-word as Linux does, not up to the last blank. A hangup of that terminal is not seen on macOS, nor
-on gVisor on any route. Such a process mostly has no controlling terminal, so neither a hangup nor
-a `^C` typed at that terminal reaches it: the terminal takes the `^C` and signals its own
-foreground process group. The prompt then waits for a line, the end of input, a SIGINT sent to the
+word as Linux does, not up to the last blank. On Linux the prompt there sees a hangup of that
+terminal as the end of input; on macOS, where `poll` cannot wait on a terminal, and on gVisor on
+any route, it does not. Such a process mostly has no controlling terminal, so a hangup sends it no
+SIGHUP, and a `^C` typed at that terminal reaches it neither as a signal nor as a key: the
+terminal takes the `^C` and signals its own foreground process group. Where the prompt sees no
+hangup, it waits for a line, the end of input, a SIGINT sent to the
 process, or, in a `pivot repro`, the run's stop.
 
 **GCS** uses Application Default Credentials:

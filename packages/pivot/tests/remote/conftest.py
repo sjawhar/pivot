@@ -1,22 +1,25 @@
-"""Shared fixtures for remote storage tests: S3 against moto, GCS against fake-gcs-server, and
-the process's terminal (`terminal`, `pseudo_terminal.Terminal`), the only terminal a row reads
-besides one it makes itself (`_no_terminal`)."""
+"""Shared fixtures for remote storage tests: S3 against moto, GCS against fake-gcs-server, the
+process's terminal (`terminal`, `pseudo_terminal.Terminal`), the only terminal a row reads
+besides one it makes itself (`_no_terminal`), and the settle reads a row leaves open
+(`_reads_closed`)."""
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 
 import aiohttp
 import pytest
 from gcloud.aio import storage as gcloud_storage
 
+from pivot import library_logs
 from pivot.cli import helpers as cli_helpers
 from pivot.remote import gcs
 from pivot.remote import storage as remote_mod
 from tests.remote import pseudo_terminal
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Iterator
 
 terminal = pseudo_terminal.terminal
 
@@ -31,6 +34,19 @@ def _no_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
     (`terminal.read_code_at_stdin`). A row's own terminal stands in for both: the `terminal`
     fixture's pseudo-terminal is `/dev/tty`, and a row may put one on stdin."""
     pseudo_terminal.without_terminal(monkeypatch)
+
+
+@pytest.fixture(autouse=True)
+def _reads_closed() -> Iterator[None]:
+    """Fail the row that leaves a settle read open (`library_logs.kept_for_stage`), and close
+    what it left: the reads open are counted for the whole process, so a reader a row left
+    hanging fails that row and no later one."""
+    yield
+    left = len(library_logs._TAKEN.reads)
+    library_logs._TAKEN.reads.clear()
+    root = logging.getLogger()
+    root.handlers = [handler for handler in root.handlers if handler is not library_logs._TAKEN]
+    assert left == 0, f"the row left {left} settle read(s) open"
 
 
 @pytest.fixture(autouse=True)

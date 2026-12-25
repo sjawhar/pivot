@@ -1064,9 +1064,10 @@ stands, is read through the view: as that
 finder reads it once the run drops its directory, where no path hook makes it for the entry
 (its own archive and prefix; nothing where no archive stands there), else as the finder a new
 worker's path hooks make;
-any other entry, an archive the run's writes leave untouched included, is read through the
-view alone, an archive with Pivot's own loader over a table of the lookup's own, as the
-finder a new worker's path hooks make
+any other entry, an archive the run's writes leave untouched included, where the program
+replaced no zipimport code on the data path, is read through the view alone, an archive with
+Pivot's own loader over a table of the lookup's own, as the finder a new worker's path hooks
+make
 would read it (`view_finder._held_finder`, `restored_load.Overlay._route`; a third-party
 hook is asked as it is), whether or not this process holds that finder yet, or dropped it since
 (an import session's end drops the project's). The view keeps an archive's bytes for every
@@ -1353,7 +1354,7 @@ Limits of the comparison:
   handed to the program is a loader made for the lookup, so a rebinding of its `archive` or `prefix`
   reaches no later lookup; it (`importer._get_files()`, `invalidate_caches()`) reads and edits that
   copy, as the run's finder edits the cache its zipimport reads, whatever name of the import system
-  reaches the program's code. No edit made through it, during the lookup or after it, reaches another lookup, another stage's prediction or another thread: outside the lookup the loader reads a table of its own (`Loader._made_table`), and no other lookup reads the table it held in the lookup, and zipimport, its cache object and `pkgutil` keep their objects.
+  reaches the program's code. No edit made through zipimport's methods of that loader, or the entries they give, during the lookup or after it, reaches another lookup, another stage's prediction or another thread: zipimport's code over it reads the lookup's copy while the lookup runs, and outside the lookup the loader reads a table of its own (`Loader._made_table`). zipimport, its cache object and `pkgutil` keep their objects.
   Each read of a table of restored bytes, one zipimport's code reads again after
   `invalidate_caches()` or after the finder is rebound to another restored archive included, gives
   the entries a reader reads then: the disk's while the program's replacement of zipimport code on

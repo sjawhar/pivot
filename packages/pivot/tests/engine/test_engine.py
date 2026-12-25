@@ -7568,6 +7568,110 @@ async def test_a_stage_started_while_its_settle_ahead_reads_shows_its_lines_once
     assert _HELPER_LATE not in pool.submitted, pool.submitted
 
 
+def _helper_out_of_descriptors(path: str) -> os.stat_result:
+    """A stat refused for want of file descriptors."""
+    raise OSError(errno.EMFILE, os.strerror(errno.EMFILE), path)
+
+
+def _helper_archive_removed(path: str) -> os.stat_result:
+    """A stat of a module inside the archive `lib.zip`, which was removed between the member's
+    stat and the archive's: the member's finds a file where a directory should be, every other
+    finds nothing."""
+    if path.endswith(os.path.join("lib.zip", "mod.py")):
+        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), path)
+    raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+
+
+@final
+class _HelperStatOs:
+    """`os` as `worker_pool` uses it, with `stat` standing in for `os.stat`."""
+
+    def __init__(self, stat: Callable[[str], os.stat_result]) -> None:
+        self.stat = stat
+
+    def __getattr__(self, name: str) -> Any:  # noqa: ANN401 - forwards to `os`
+        return getattr(os, name)
+
+
+@final
+class _HelperRecordUnderStat:
+    """A pool's record of a worker's user-code files: `WorkerPool`'s own, of `real`, run while
+    each `os.stat` `worker_pool` makes gives what `stat` does; each report is noted."""
+
+    def __init__(
+        self, real: worker_pool_mod.WorkerPool, stat: Callable[[str], os.stat_result]
+    ) -> None:
+        self._real = real
+        self._stat = stat
+        self.reports = list[list[str]]()
+
+    def __call__(self, paths: list[str]) -> None:
+        with pytest.MonkeyPatch.context() as patched:
+            patched.setattr(worker_pool_mod, "os", _HelperStatOs(self._stat))
+            self._real.record_user_code_files(paths)
+        self.reports.append(paths)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "stat",
+    [
+        pytest.param(_helper_out_of_descriptors, id="descriptors-exhausted"),
+        pytest.param(_helper_archive_removed, id="archive-removed"),
+    ],
+)
+async def test_a_stage_whose_user_code_files_no_stat_reaches_completes_and_the_run_ends(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stat: Callable[[str], os.stat_result],
+) -> None:
+    """first's worker returns a result that reports a module of the archive `lib.zip` as a
+    user-code file it imported, and every `os.stat` the pool's record of that report makes
+    fails: the process is out of file descriptors, or the archive was removed between the
+    member's stat and its own. The pool records the report as `WorkerPool` does; first
+    completes, and the run ends with both stages ran."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
+    names = [_HELPER_FIRST, _HELPER_OTHER]
+    settles = _HelperSettles({name: functools.partial(_helper_settled_run, name) for name in names})
+    monkeypatch.setattr(settle, "settle_stage", settles)
+    reporting = concurrent.futures.Future[types.StageResult]()
+    reporting.set_result(
+        types.StageResult(
+            status=StageStatus.RAN,
+            reason="worker completed",
+            input_hash=None,
+            output_lines=[],
+            user_code_files=[str(tmp_path / "lib.zip" / "mod.py")],
+        )
+    )
+    record = _HelperRecordUnderStat(worker_pool_mod.WorkerPool(), stat)
+    pool = _HelperRunPool(futures={_HELPER_FIRST: reporting})
+    monkeypatch.setattr(pool, "record_user_code_files", record)
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+
+    async with Engine(pipeline=pipeline) as engine:
+        events = _HelperEvents(engine)
+        results = dict[str, executor_core.ExecutionSummary]()
+        ended = "did not end"
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                try:
+                    results = await _helper_orchestrate(engine, tmp_path)
+                except Exception as error:  # noqa: BLE001 - the row names what ended the run
+                    ended = type(error).__name__
+                else:
+                    ended = "returned"
+                await events.close()
+
+    assert (ended, sorted(events.completed())) == (
+        "returned",
+        sorted((name, StageStatus.RAN) for name in names),
+    ), "first never completed, or the run did not end"
+    assert record.reports == [[str(tmp_path / "lib.zip" / "mod.py")]]
+    assert _helper_statuses(results) == dict.fromkeys(names, (StageStatus.RAN, "worker completed"))
+
+
 def _helper_late_cached_reading(
     _tmp_path: pathlib.Path, _late_key: str, note: pathlib.Path
 ) -> settle.Settled:

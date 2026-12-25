@@ -298,6 +298,7 @@ def _helper_through_the_view(stores: lock.ForeseenStores) -> lock.ForeseenStores
     return stores
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads the /proc process table")
 @pytest.mark.parametrize(
     "foresee_of",
     [
@@ -305,15 +306,15 @@ def _helper_through_the_view(stores: lock.ForeseenStores) -> lock.ForeseenStores
         pytest.param(_helper_through_the_view, id="view"),
     ],
 )
-def test_a_lookup_in_a_large_untouched_archive_reads_only_its_directory_and_the_member_it_selects(
+def test_a_lookup_in_a_large_untouched_archive_reads_its_directory_not_the_whole_archive(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     foresee_of: "Callable[[lock.ForeseenStores], lock.ForeseenStores | None]",
 ) -> None:
     """A lookup of `vr_za` through a search path archive the run's writes leave untouched, of
     16 MiB and 2,000 other members, with no observer of its facts, through the disk or through a
-    prediction's view, reads the archive's end, its directory and the member it selects, not the
-    whole archive: under 1 MiB, whatever the archive's member count."""
+    prediction's view, reads the archive's end and its directory, not the whole archive: under
+    1 MiB."""
     root = tmp_path.resolve()
     members = {f"vr_pad/{index}.txt": b"" for index in range(2000)}
     members |= {"vr_za.py": b"A = 1\n", "large.bin": b"x" * 2**24}
@@ -329,6 +330,54 @@ def test_a_lookup_in_a_large_untouched_archive_reads_only_its_directory_and_the_
     assert found is not None and found.origin == str(archive / "vr_za.py")
     assert type(found.loader) is restored_archive.Loader
     assert read < 2**20, read
+
+
+def _helper_rewriting_first(
+    backend: view_finder.ViewBackend,
+    path: str,
+    *,
+    held: "Callable[[view_finder.ViewBackend, str], bytes]",
+    archive: pathlib.Path,
+    data: bytes,
+) -> bytes:
+    """`ViewBackend.read_bytes`, where `archive` is rewritten as `data`, of another length, just
+    before the read: an edit outside the run's writes while a lookup reads the archive."""
+    if path == str(archive):
+        archive.write_bytes(data)
+    return held(backend, path)
+
+
+def test_an_observed_lookup_through_the_disk_reads_an_archive_rewritten_as_it_reads_as_one_file(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An observed lookup of `vr_za` through the disk, as a worker's lookup makes it, through a
+    search path archive the run's writes leave untouched, which is rewritten with another length
+    just as the lookup reads its bytes, takes the archive's size, directory and bytes fact from
+    that one read: it finds the module in the rewritten archive and records that archive's
+    bytes, rather than reading the new file with the old file's size."""
+    root = tmp_path.resolve()
+    archive, _key, _stores = _helper_untouched_archive(root, {"vr_za.py": b"A = 1\n"})
+    rewritten = replacement_rows._helper_stored({"vr_pad.txt": b"x" * 1000, "vr_za.py": b"A = 2\n"})
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    sys.path_importer_cache.pop(str(archive), None)
+    monkeypatch.setattr(
+        view_finder.ViewBackend,
+        "read_bytes",
+        functools.partialmethod(
+            _helper_rewriting_first,
+            held=view_finder.ViewBackend.read_bytes,
+            archive=archive,
+            data=rewritten,
+        ),
+    )
+    facts = dict[tuple[str, str], object]()
+
+    found = view_finder.find_spec(
+        "vr_za", [str(archive)], None, observe=functools.partial(_helper_noting_fact, facts)
+    )
+
+    assert found is not None and found.origin == str(archive / "vr_za.py")
+    assert facts[("bytes", str(archive))] == rewritten
 
 
 class _HeldArchiveFinder(zipimport.zipimporter):

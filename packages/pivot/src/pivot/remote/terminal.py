@@ -263,45 +263,53 @@ def _on_terminal(tty: int, encoding: str, text: str) -> None:
 
 
 @contextlib.contextmanager
-def _opened() -> Iterator[_Opened]:
-    """The terminal `getpass` reads at, closed as the block ends, or as an interrupt ends it,
-    where it was opened anew: `/dev/tty`, written to directly; else the terminal on stdin
-    (`_at_stdin`). `NoTerminalError` where no `/dev/tty` opens and stdin is no terminal."""
-    tty = -1
+def _open(path: str | None) -> Iterator[int | None]:
+    """The terminal at `path` opened anew for reading and writing, as `getpass` opens `/dev/tty`,
+    or None where there is no `path` or it does not open; closed as the block ends, however it
+    ends, but for an interrupt that lands as the open itself returns, before its descriptor is
+    held, which no code can close."""
+    tty = None
     try:
-        with contextlib.suppress(OSError):
-            tty = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
-        if tty < 0:
+        if path is not None:
+            with contextlib.suppress(OSError):
+                tty = os.open(path, os.O_RDWR | os.O_NOCTTY)
+        yield tty
+    finally:
+        if tty is not None:
+            os.close(tty)
+
+
+@contextlib.contextmanager
+def _opened() -> Iterator[_Opened]:
+    """The terminal `getpass` reads at: `/dev/tty`, opened anew (`_open`) and written to directly;
+    else the terminal on stdin (`_at_stdin`). `NoTerminalError` where no `/dev/tty` opens and
+    stdin is no terminal."""
+    with _open("/dev/tty") as tty:
+        if tty is None:
             with _at_stdin() as at_stdin:
                 yield at_stdin
         else:
             encoding = locale.getpreferredencoding(False)
             yield tty, functools.partial(_on_terminal, tty, encoding), True
-    finally:
-        if tty >= 0:
-            os.close(tty)
 
 
 @contextlib.contextmanager
 def _at_stdin() -> Iterator[_Opened]:
-    """The terminal on stdin, with text on stderr, opened anew by its name and closed as the block
-    ends, or as an interrupt ends it, or stdin's own descriptor, which `getpass` reads there,
-    where it does not open so (no name is found for it, the open is refused, no descriptor is
-    left). `NoTerminalError` where stdin is no terminal."""
+    """The terminal on stdin, with text on stderr, opened anew by its name (`_open`), or stdin's
+    own descriptor, which `getpass` reads there, where it does not open so (no name is found for
+    it, the open is refused, no descriptor is left). `NoTerminalError` where stdin is no
+    terminal."""
     try:
         stdin = sys.stdin.fileno()
     except (AttributeError, ValueError, OSError) as error:
         raise NoTerminalError from error
     if not os.isatty(stdin):
         raise NoTerminalError
-    named = -1
-    try:
-        with contextlib.suppress(OSError):
-            named = os.open(os.ttyname(stdin), os.O_RDWR | os.O_NOCTTY)
-        yield (named, _on_stderr, True) if named >= 0 else (stdin, _on_stderr, False)
-    finally:
-        if named >= 0:
-            os.close(named)
+    name = None
+    with contextlib.suppress(OSError):
+        name = os.ttyname(stdin)
+    with _open(name) as named:
+        yield (stdin, _on_stderr, False) if named is None else (named, _on_stderr, True)
 
 
 def read_code(prompt: str, woken: int, interrupts: int) -> str:
@@ -329,16 +337,9 @@ def read_code_at_stdin(prompt: str) -> str | None:
             return None
     except (AttributeError, ValueError, OSError):
         return None
-    dev_tty = -1
-    try:
-        dev_tty = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
-    except OSError:
-        pass
-    finally:
-        if dev_tty >= 0:
-            os.close(dev_tty)
-    if dev_tty >= 0:
-        return None
+    with _open("/dev/tty") as dev_tty:
+        if dev_tty is not None:
+            return None
     # Never readable while it reads: it serves as both the wake and the pipe of Ctrl-Cs
     never = Wake()
     try:

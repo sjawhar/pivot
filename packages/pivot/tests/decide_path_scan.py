@@ -112,12 +112,14 @@ weak reference ``fingerprint._ExpectedDefaults`` holds). A read is also:
 - a name a function, one around it, a class body or the module's top binds to a read taken by
   its name (``getattr(finder, "find_spec")``, by a binding statement, ``bound_to``), called or
   held as a value, a read of that name, and a path hook, a name one of them binds to one hook of
-  ``sys.path_hooks`` (``_path_hooks``: by a loop over them, over a name bound to them, over a
-  slice of them or over a call that may give them back, ``copy.copy(...)`` or ``tuple(...)``
-  but not ``len(...)``, ``for i, hook in enumerate(...)``, an unpacking, or an assignment of one
-  taken out of them), called or held (``hook(entry)``, ``map(hook, entries)``, ``lambda
-  hook=hook: hook(entry)``), or one taken out of them in place (``sys.path_hooks[0]``,
-  ``next(iter(sys.path_hooks))``), which makes a search path entry's finder as the disk stands,
+  ``sys.path_hooks``, also taken by that name as text (``_path_hooks``: by a loop over them,
+  over a name bound to them, over a slice of them, over a call of one of their methods, or over
+  a call given them as any argument that may give them back, ``copy.copy(...)``,
+  ``tuple(...)`` or ``zip(...)`` but not ``len(...)``, each name of a loop's tuple but
+  ``enumerate``'s count, an unpacking, or an assignment of one taken out of them), called or
+  held (``hook(entry)``, ``map(hook, entries)``, ``lambda hook=hook: hook(entry)``), or one
+  taken out of them in place (``sys.path_hooks[0]``, ``next(iter(sys.path_hooks))``), which
+  makes a search path entry's finder as the disk stands,
   but compared; a function keeps each such name of the function or the module's top around it,
   a path hook's and a name bound to the path hooks included, unless a parameter or a binding of
   its own hides it (``restored_archive._served_reader``'s ``own``), which a comprehension's loop
@@ -1459,24 +1461,33 @@ _NO_HOOKS = frozenset(
 
 
 def _holds_path_hooks(node: ast.expr, lists: frozenset[str]) -> bool:
-    """Whether ``node`` may hold the path hooks: ``sys.path_hooks`` (an attribute of that name),
-    a name of ``lists`` (bound to them, ``_hook_lists``), a call whose last positional argument
-    holds them, which may give them back (``tuple(...)``, ``filter(None, ...)``,
-    ``copy.copy(...)``, ``collections.deque(...)``, a helper of the module's), but one of
-    ``_NO_HOOKS``, a call of their ``copy``, a slice of them (``sys.path_hooks[1:]``), or a
+    """Whether ``node`` may hold the path hooks: ``sys.path_hooks`` (an attribute of that name,
+    or taken by that name as text: ``getattr(sys, 'path_hooks')``, ``vars(sys)['path_hooks']``),
+    a name of ``lists`` (bound to them, ``_hook_lists``), a call of one of their methods
+    (``sys.path_hooks.copy()``, ``.__iter__()``), a call given them as any argument, by place or
+    by keyword, which may give them back (``tuple(...)``, ``filter(None, ...)``,
+    ``copy.copy(...)``, ``zip(range(9), ...)``, a helper of the module's), unless it calls one of
+    ``_NO_HOOKS`` (``len(sys.path_hooks)``), a slice of them (``sys.path_hooks[1:]``), or a
     display that unpacks them (``[*sys.path_hooks]``)."""
     match node:
-        case ast.Attribute(attr="path_hooks"):
+        case (
+            ast.Attribute(attr="path_hooks")
+            | ast.Call(func=ast.Name(id="getattr"), args=[_, ast.Constant(value="path_hooks"), *_])
+            | ast.Subscript(slice=ast.Constant(value="path_hooks"))
+        ):
             return True
         case ast.Name(id=name):
             return name in lists
         case ast.Call(func=ast.Name(id=name)) if name in _NO_HOOKS:
             return False
-        case (
-            ast.Call(args=[*_, held])
-            | ast.Call(func=ast.Attribute(value=held, attr="copy"), args=[])
-            | ast.Subscript(value=held, slice=ast.Slice())
-        ):
+        case ast.Call(func=ast.Attribute(value=held)) if _holds_path_hooks(held, lists):
+            return True
+        case ast.Call(args=args, keywords=keywords):
+            return any(
+                _holds_path_hooks(part.value if isinstance(part, ast.Starred) else part, lists)
+                for part in [*args, *(keyword.value for keyword in keywords)]
+            )
+        case ast.Subscript(value=held, slice=ast.Slice()):
             return _holds_path_hooks(held, lists)
         case ast.List(elts=parts) | ast.Tuple(elts=parts) | ast.Set(elts=parts):
             return any(
@@ -1489,11 +1500,15 @@ def _holds_path_hooks(node: ast.expr, lists: frozenset[str]) -> bool:
 
 def _takes_path_hook(node: ast.expr, lists: frozenset[str]) -> bool:
     """Whether ``node`` takes one path hook out of them (``_holds_path_hooks``): by its place
-    (``sys.path_hooks[0]``), or as the next of them (``next(iter(sys.path_hooks))``)."""
+    (``sys.path_hooks[0]``), as the next of them (``next(iter(sys.path_hooks))``), or by their
+    ``pop`` (``sys.path_hooks.pop()``)."""
     match node:
         case ast.Subscript(value=held, slice=place) if not isinstance(place, ast.Slice):
             return _holds_path_hooks(held, lists)
-        case ast.Call(func=ast.Name(id="next"), args=[held, *_]):
+        case (
+            ast.Call(func=ast.Name(id="next"), args=[held, *_])
+            | ast.Call(func=ast.Attribute(value=held, attr="pop"))
+        ):
             return _holds_path_hooks(held, lists)
         case _:
             return False
@@ -1531,12 +1546,14 @@ def _hook_lists(nodes: Sequence[ast.AST], outer: frozenset[str]) -> frozenset[st
 def _path_hooks(nodes: Iterable[ast.AST], lists: frozenset[str]) -> frozenset[str]:
     """The names ``nodes`` bind to one path hook: a loop's (a ``for``, or a comprehension's)
     over them (``_holds_path_hooks``, with the names ``lists`` holds: ``for hook in
-    sys.path_hooks``, the second of ``for i, hook in enumerate(sys.path_hooks)``), a binding
-    statement's (``bound_to``) of one taken out of them (``_takes_path_hook``: ``hook =
-    sys.path_hooks[0]``), or the unstarred names of an unpacking of them (``first, *rest =
-    sys.path_hooks``). Each call of a path hook makes a search path entry's finder as the disk
-    stands (``zipimporter`` reads the archive's directory as it is made): a read, called or held
-    as a value, which its taker may call (``map(hook, entries)``)."""
+    sys.path_hooks``), each name a loop's tuple binds over them but the count of
+    ``enumerate`` (``for i, hook in enumerate(sys.path_hooks)``, both names of ``for i, hook in
+    zip(range(9), sys.path_hooks)``), a binding statement's (``bound_to``) of one taken out of
+    them (``_takes_path_hook``: ``hook = sys.path_hooks[0]``), or the unstarred names of an
+    unpacking of them (``first, *rest = sys.path_hooks``). Each call of a path hook makes a
+    search path entry's finder as the disk stands (``zipimporter`` reads the archive's directory
+    as it is made): a read, called or held as a value, which its taker may call (``map(hook,
+    entries)``)."""
     found = set[str]()
     for node in nodes:
         for target, value in bound_to(node):
@@ -1557,17 +1574,14 @@ def _path_hooks(nodes: Iterable[ast.AST], lists: frozenset[str]) -> frozenset[st
             ) if _holds_path_hooks(held, lists):
                 found.add(name)
             case (
-                ast.For(target=ast.Tuple(elts=[_, ast.Name(id=name)]), iter=enumerated)
-                | ast.AsyncFor(target=ast.Tuple(elts=[_, ast.Name(id=name)]), iter=enumerated)
-                | ast.comprehension(target=ast.Tuple(elts=[_, ast.Name(id=name)]), iter=enumerated)
-            ) if (
-                isinstance(enumerated, ast.Call)
-                and isinstance(enumerated.func, ast.Name)
-                and enumerated.func.id == "enumerate"
-                and enumerated.args
-                and _holds_path_hooks(enumerated.args[0], lists)
-            ):
-                found.add(name)
+                ast.For(target=ast.Tuple(elts=parts), iter=held)
+                | ast.AsyncFor(target=ast.Tuple(elts=parts), iter=held)
+                | ast.comprehension(target=ast.Tuple(elts=parts), iter=held)
+            ) if _holds_path_hooks(held, lists):
+                counted = isinstance(held, ast.Call) and ast.unparse(held.func) == "enumerate"
+                found.update(
+                    part.id for part in parts[1 if counted else 0 :] if isinstance(part, ast.Name)
+                )
             case _:
                 pass
     return frozenset(found)
@@ -2942,14 +2956,20 @@ _OPENERS = frozenset({"open", "fdopen", "TemporaryFile", "NamedTemporaryFile"})
 
 def _opened_files(nodes: Sequence[ast.AST]) -> frozenset[str]:
     """The names a function whose own nodes are ``nodes`` binds to a file it opens
-    (``_OPENERS``), by an assignment or a ``with``."""
+    (``_OPENERS``), by a binding statement (``bound_to``) or a ``with``."""
     found = set[str]()
     for node in nodes:
+        for target, value in bound_to(node):
+            match target, value:
+                case ast.Name(id=name), ast.Call(func=func) if (
+                    decide_path_resolution.decorator_name(func) in _OPENERS
+                ):
+                    found.add(name)
+                case _:
+                    pass
         match node:
-            case (
-                ast.Assign(targets=[ast.Name(id=name)], value=ast.Call(func=func))
-                | ast.NamedExpr(target=ast.Name(id=name), value=ast.Call(func=func))
-                | ast.withitem(context_expr=ast.Call(func=func), optional_vars=ast.Name(id=name))
+            case ast.withitem(
+                context_expr=ast.Call(func=func), optional_vars=ast.Name(id=name)
             ) if decide_path_resolution.decorator_name(func) in _OPENERS:
                 found.add(name)
             case _:

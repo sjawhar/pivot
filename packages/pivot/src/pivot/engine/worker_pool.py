@@ -148,6 +148,7 @@ class WorkerPool:
             functools.partial(refuse_hidden_dependencies, loader_modules, foresee=None)
         )
         self._max_workers = max(self._max_workers, max_workers)
+        stamped_files = self._stamped_files()
         executor = self._executor
         fresh_workers = True
         if executor is None:
@@ -156,7 +157,7 @@ class WorkerPool:
             )
         elif (
             self._idle_timeout_s != idle_timeout_s
-            or self._has_stale_user_code()
+            or self._has_stale_user_code(stamped_files)
             or self._sources_token != loaded_source.token()
             or not executor_core.is_executor_usable(executor, self._max_workers)
         ):
@@ -168,7 +169,7 @@ class WorkerPool:
         if not executor_core.is_executor_usable(executor, self._max_workers):
             executor = self._replace_executor(idle_timeout_s)
         if fresh_workers:
-            self._restamp_user_code_files()
+            self._restamp_user_code_files(stamped_files)
         self._stamp_coordinator_user_code()
         self._executor = executor
         self._sources_token = loaded_source.token()
@@ -192,7 +193,7 @@ class WorkerPool:
         self._max_workers = max(self._max_workers, max_workers)
         self._executor = self._replace_executor(self._idle_timeout_s, warm_workers=max_workers)
         self._sources_token = loaded_source.token()
-        self._restamp_user_code_files()
+        self._restamp_user_code_files(self._stamped_files())
 
     def _replace_executor(
         self, idle_timeout_s: float | None, *, warm_workers: int = 0
@@ -244,9 +245,9 @@ class WorkerPool:
 
         It reads no file, as the engine records a stage's report before it completes the stage:
         each run's start maps every reported file to the one stamped for it. A file mapped to one
-        Pivot had not stamped before the workers started may have changed in between, so it marks
-        them stale, and the next run replaces them after stamping it. Files already stamped are
-        compared when the next run starts.
+        Pivot had not stamped before the worker imported it may have changed in between, so it
+        marks the workers stale, and the next run replaces them after stamping it. Files already
+        stamped are compared when the next run starts.
         """
         self._reported_files.update(paths)
 
@@ -254,10 +255,13 @@ class WorkerPool:
         """Replace the workers before the next run: a task ended without reporting its imports."""
         self._code_changed = True
 
-    def _has_stale_user_code(self) -> bool:
+    def _has_stale_user_code(self, stamped_files: set[str]) -> bool:
+        """Whether the workers may hold code other than the user code on the disk: a worker
+        reported a file with no stamp from before it imported it, a task reported none, or a
+        stamped file changed. `stamped_files` is this start's `_stamped_files()`."""
         return (
             self._code_changed
-            or not self._stamped_files() <= self._user_code_files.keys()
+            or not stamped_files <= self._user_code_files.keys()
             or any(_file_stamp(path) != stamp for path, stamp in self._user_code_files.items())
         )
 
@@ -266,9 +270,10 @@ class WorkerPool:
         a module whose archive no stat reached once maps to that archive once a stat does."""
         return {_stamped_file(path) for path in self._reported_files}
 
-    def _restamp_user_code_files(self) -> None:
-        """Stamp every known user-code file before fresh workers can import it."""
-        self._user_code_files = {path: _file_stamp(path) for path in self._stamped_files()}
+    def _restamp_user_code_files(self, stamped_files: set[str]) -> None:
+        """Stamp every known user-code file, `stamped_files` as `_stamped_files()` gives them,
+        before fresh workers can import it."""
+        self._user_code_files = {path: _file_stamp(path) for path in stamped_files}
         self._code_changed = False
 
     def _stamp_coordinator_user_code(self) -> None:
