@@ -339,12 +339,16 @@ def _helper_rewriting_before(
     held: "Callable[[view_finder.ViewBackend, str], bytes]",
     archive: pathlib.Path,
     data: bytes,
+    read: list[bytes],
 ) -> bytes:
     """`ViewBackend.read_bytes`, where `archive` is rewritten as `data`, of another length, just
-    before the read: an edit outside the run's writes while a lookup reads the archive."""
+    before the read, and the returned bytes are recorded in `read`."""
     if path == str(archive):
         archive.write_bytes(data)
-    return held(backend, path)
+    answer = held(backend, path)
+    if path == str(archive):
+        read.append(answer)
+    return answer
 
 
 def _helper_rewriting_after(
@@ -354,27 +358,29 @@ def _helper_rewriting_after(
     held: "Callable[[view_finder.ViewBackend, str], bytes]",
     archive: pathlib.Path,
     data: bytes,
+    read: list[bytes],
 ) -> bytes:
     """`ViewBackend.read_bytes`, where `archive` is rewritten as `data`, of another length, just
-    after the read: an edit outside the run's writes while a lookup reads the archive."""
+    after the read, and the returned bytes are recorded in `read`."""
     answer = held(backend, path)
     if path == str(archive):
+        read.append(answer)
         archive.write_bytes(data)
     return answer
 
 
 @pytest.mark.parametrize(
-    ("rewriting", "reads_the_new_file"),
+    ("rewriting", "source"),
     [
-        pytest.param(_helper_rewriting_before, True, id="before-the-read"),
-        pytest.param(_helper_rewriting_after, False, id="after-the-read"),
+        pytest.param(_helper_rewriting_before, "A = 2\n", id="before-the-read"),
+        pytest.param(_helper_rewriting_after, "A = 1\n", id="after-the-read"),
     ],
 )
 def test_an_observed_lookup_through_the_disk_reads_an_archive_rewritten_as_it_reads_as_one_file(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     rewriting: "Callable[..., bytes]",
-    reads_the_new_file: bool,
+    source: str,
 ) -> None:
     """An observed lookup of `vr_za` through the disk, as a worker's lookup makes it, through a
     search path archive the run's writes leave untouched, which is rewritten with another length
@@ -384,15 +390,19 @@ def test_an_observed_lookup_through_the_disk_reads_an_archive_rewritten_as_it_re
     new file's directory and source beside the old file's bytes."""
     root = tmp_path.resolve()
     archive, _key, _stores = _helper_untouched_archive(root, {"vr_za.py": b"A = 1\n"})
-    standing = archive.read_bytes()
     rewritten = replacement_rows._helper_stored({"vr_pad.txt": b"x" * 1000, "vr_za.py": b"A = 2\n"})
     monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
     sys.path_importer_cache.pop(str(archive), None)
+    read = list[bytes]()
     monkeypatch.setattr(
         view_finder.ViewBackend,
         "read_bytes",
         functools.partialmethod(
-            rewriting, held=view_finder.ViewBackend.read_bytes, archive=archive, data=rewritten
+            rewriting,
+            held=view_finder.ViewBackend.read_bytes,
+            archive=archive,
+            data=rewritten,
+            read=read,
         ),
     )
     facts = dict[tuple[str, str], object]()
@@ -401,12 +411,15 @@ def test_an_observed_lookup_through_the_disk_reads_an_archive_rewritten_as_it_re
         "vr_za", [str(archive)], None, observe=functools.partial(_helper_noting_fact, facts)
     )
 
-    source, data = ("A = 2\n", rewritten) if reads_the_new_file else ("A = 1\n", standing)
     assert found is not None and isinstance(found.loader, restored_archive.Loader)
-    assert (found.origin, found.loader.get_source("vr_za"), facts[("bytes", str(archive))]) == (
+    assert (
+        found.origin,
+        found.loader.get_source("vr_za"),
+        [facts[("bytes", str(archive))]],
+    ) == (
         str(archive / "vr_za.py"),
         source,
-        data,
+        read,
     )
 
 

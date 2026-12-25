@@ -7607,12 +7607,13 @@ async def test_a_stage_whose_user_code_files_no_stat_reaches_completes_and_the_r
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """first's worker returns a result that reports a module of the archive `lib.zip` as a
-    user-code file it imported, and every `os.stat` the pool's record of that report could make
-    is refused for want of file descriptors. The pool records the report as `WorkerPool` does,
-    which stats nothing, as each run's start maps the files; first completes, and the run ends
-    with both stages run. One case covers every way a stat can fail, as the record makes no stat
-    to fail: a record that made one would end the run with this stat's error, or, where it
-    swallowed that error, still leave the stat noted, so the row fails either way."""
+    user-code file it imported, and every call to `worker_pool.os.stat` while the pool records
+    that report is refused for want of file descriptors. The pool records the report as
+    `WorkerPool` does, which stats nothing, as each run's start maps the files; first completes,
+    and the run ends with both stages run. One case checks this boundary: a call through it
+    would end the run with this stat's error or, where it swallowed that error, still leave the
+    stat noted, so the row fails either way. Reads through `os.path` or `pathlib` are not
+    intercepted."""
     pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
     names = [_HELPER_FIRST, _HELPER_OTHER]
     settles = _HelperSettles({name: functools.partial(_helper_settled_run, name) for name in names})

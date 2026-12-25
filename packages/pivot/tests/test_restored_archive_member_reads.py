@@ -3017,12 +3017,14 @@ def _helper_deleting(entry: Any, name: str) -> None:
 
 
 def _helper_edit_outcome(edit: "Callable[[Any], None]", entry: object) -> object:
-    """None where `edit` of `entry` passes, else its error's type, message and attribute name,
-    and whether the error names `entry` itself as its object."""
+    """None where `edit` of `entry` passes, else its error's type and message, with an
+    `AttributeError`'s attribute name and whether it names `entry` itself as its object."""
     try:
         edit(entry)
     except AttributeError as error:
         return type(error).__name__, str(error), error.name, error.obj is entry
+    except Exception as error:  # noqa: BLE001 - a wrong error is compared with the run's
+        return type(error).__name__, str(error)
     return None
 
 

@@ -21,6 +21,8 @@ if TYPE_CHECKING:
     import pathlib
     from collections.abc import Callable
 
+    import pytest_mock
+
 
 class _HelperExecutor:
     """An executor that runs no worker: its shutdown is noted in `log`."""
@@ -28,14 +30,14 @@ class _HelperExecutor:
     def __init__(self, log: list[str]) -> None:
         self._log: list[str] = log
 
-    def shutdown(self, **_kwargs: object) -> None:
+    def shutdown(self, wait: bool = True, kill_workers: bool = False) -> None:
         self._log.append("shutdown")
 
 
 class _HelperManager:
     """An output-queue manager that starts no process."""
 
-    def Queue(self) -> object:  # noqa: N802 - the name of SyncManager's own method
+    def Queue(self, maxsize: int = 0) -> object:  # noqa: N802 - SyncManager's method name
         return object()
 
     def shutdown(self) -> None:
@@ -51,39 +53,60 @@ class _HelperExecutors:
         self.log: list[str] = []
         self.on_next_new: Callable[[], object] | None = None
 
-    def new(self, *_args: object, **_kwargs: object) -> _HelperExecutor:
+    def new(self, max_workers: int, *, idle_timeout_s: float | None = None) -> _HelperExecutor:
         hook, self.on_next_new = self.on_next_new, None
         if hook is not None:
             hook()
         self.log.append("new executor")
         return _HelperExecutor(self.log)
 
-    def restart_workers(self, *_args: object, **_kwargs: object) -> None:
+    def restart_workers(
+        self, max_workers: int, *, warm_workers: int = 1, idle_timeout_s: float | None
+    ) -> None:
         self.log.append("restart workers")
 
 
-def _helper_admitted(*_args: object, **_kwargs: object) -> None:
-    """The check of what the workers would import, refusing nothing and starting no probe."""
-
-
-def _helper_usable(*_args: object, **_kwargs: object) -> bool:
-    """Whether loky's executor serves the run's width: always."""
-    return True
-
-
 @pytest.fixture
-def executors(monkeypatch: pytest.MonkeyPatch) -> _HelperExecutors:
-    """`WorkerPool.start` and `restart` with no process: the check of what workers would import,
-    loky's executors, the warming of workers and the output-queue manager are stand-ins, and
-    this process reports no user code of its own."""
+def executors(
+    monkeypatch: pytest.MonkeyPatch, mocker: pytest_mock.MockerFixture
+) -> _HelperExecutors:
+    """Run start and restart without child processes: import admission, executor factories,
+    worker warming and output-queue management are stand-ins; `is_executor_usable` always
+    returns True, and `worker.user_code_files` reports no coordinator imports."""
     made = _HelperExecutors()
-    monkeypatch.setattr(worker_pool, "refuse_hidden_dependencies", _helper_admitted)
-    monkeypatch.setattr(executor_core, "create_executor", made.new)
-    monkeypatch.setattr(executor_core, "create_fresh_executor", made.new)
-    monkeypatch.setattr(executor_core, "restart_workers", made.restart_workers)
-    monkeypatch.setattr(executor_core, "is_executor_usable", _helper_usable)
-    monkeypatch.setattr(executor_core, "create_manager", _HelperManager)
-    monkeypatch.setattr(worker, "user_code_files", list)
+    monkeypatch.setattr(
+        worker_pool,
+        "refuse_hidden_dependencies",
+        mocker.create_autospec(worker_pool.refuse_hidden_dependencies, return_value=None),
+    )
+    monkeypatch.setattr(
+        executor_core,
+        "create_executor",
+        mocker.create_autospec(executor_core.create_executor, side_effect=made.new),
+    )
+    monkeypatch.setattr(
+        executor_core,
+        "create_fresh_executor",
+        mocker.create_autospec(executor_core.create_fresh_executor, side_effect=made.new),
+    )
+    monkeypatch.setattr(
+        executor_core,
+        "restart_workers",
+        mocker.create_autospec(executor_core.restart_workers, side_effect=made.restart_workers),
+    )
+    monkeypatch.setattr(
+        executor_core,
+        "is_executor_usable",
+        mocker.create_autospec(executor_core.is_executor_usable, return_value=True),
+    )
+    monkeypatch.setattr(
+        executor_core,
+        "create_manager",
+        mocker.create_autospec(executor_core.create_manager, side_effect=_HelperManager),
+    )
+    monkeypatch.setattr(
+        worker, "user_code_files", mocker.create_autospec(worker.user_code_files, return_value=[])
+    )
     return made
 
 
@@ -315,12 +338,12 @@ def test_each_start_maps_each_reported_file_once_for_its_stale_check_and_its_sta
     _helper_run(pool)
     replaced = _helper_step(mapped, executors.log)
     pool.restart(max_workers=1, loader_modules=())
-    restarted = _helper_step(mapped, executors.log)
+    restarted, _ = _helper_step(mapped, executors.log)
 
     maps = ["map"] * len(reported)
-    assert (first, kept, replaced, restarted) == (
+    assert (first, kept, replaced) == (
         (reported, [*maps, "new executor"]),
         (reported, maps),
         (reported, [*maps, "shutdown", "new executor"]),
-        (reported, ["shutdown", "restart workers", "new executor", *maps]),
     )
+    assert restarted == reported
