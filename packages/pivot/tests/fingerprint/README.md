@@ -214,6 +214,9 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   zipimporter's lookup reads no directory through Pivot's table; a later one, with no finder held,
   reads that table once and gives Pivot's own loader, as every parent lookup through the path hooks
   does.
+  A lookup of one member of a 16 MiB untouched archive with 2,000 other members, through the disk or
+  a view, with no observer, reads under 1 MiB; with an observer, as the predictions' module lookups
+  make it, it reads the archive with Pivot's loader and records the archive's digest.
 - **`../test_view_finder_left_process.py`** - A child whose report comes back once it ended,
   while a process it started keeps copies of the ask pipes open. A release pipe controls that
   process, and EOF on its exit pipe confirms that it ended.
@@ -347,23 +350,17 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   copy of their text), and show the failed refresh's warning without the loop check's traceback; one
   Ctrl-C at the first of two settles' prompts ends `pivot repro` with no other prompt and nothing on
   stderr after it.
-- **`../remote/test_library_logs.py`** - A run's settle read shows no library record on the CLI's
-  stderr at any level, `--verbose` too, and keeps a library WARNING for the stage's output; a
-  restoring `pivot repro` prints no library line its rerun does not; through a credential process
-  whose advisory refresh fails once, the installed CLI shows the WARNING as `main` does (streamed
-  with `--show-output`, under a stage that ran, never under a restored stage or in a JSON event),
-  and INFO records on no stream; with `--verbose`, a restoring `pivot repro`, plain or with
-  `--show-output`, prints the lines `main` prints: the libraries' DEBUG lines of opening the remote
-  as the command starts and none of the row read, whose credential providers, the IMDS endpoint
-  among them, are built as its client opens. Two settle reads at once each keep their own WARNING's
-  line, though one read's block ends while a handler ahead of the read's own handles the other's
-  record. A program that set up no logging keeps its last resort, Python's or one it put in place,
-  printing every record but a read's library records, Pivot's own inside the read included, and
-  Pivot's and a library's records logged with no read open, before a read and once it ended. A
-  library record that its logger's filter drops, or whose logger does not propagate, gives the stage
-  no line; the last resort prints the second, as outside a read. A record made with
-  `logging.makeLogRecord` inside a read raises nothing. A read's line carries Python's traceback of
-  a library record, and a handler of the program's own, ahead of the read's handler or after it,
+- **`../remote/test_library_logs.py`** - A settle read's block in a program's own process. Two
+  settle reads at once each keep their own WARNING's line, though one read's block ends while a
+  handler ahead of the read's own handles the other's record. A program that set up no logging keeps
+  its last resort, Python's or one it put in place, printing every record but a read's library
+  records, Pivot's own inside the read included, and Pivot's and a library's records logged with no
+  read open, before a read and once it ended. A library record that its logger's filter drops, or
+  whose logger does not propagate, gives the stage no line; the last resort prints the second, as
+  outside a read. A record made with `logging.makeLogRecord` inside a read raises nothing; a record
+  named by no logger, handed outside a read to the nearest logger above its name, reaches the last
+  resort only where Python's own handling does. A read's line carries Python's traceback of a
+  library record, and a handler of the program's own, ahead of the read's handler or after it,
   writes the traceback its own formatter gives. With `logging.lastResort` None, a record no handler
   takes while a read is open gives Python's one warning that no handler could be found. A program
   that hands records to another thread through a `QueueHandler` filtered with `library_logs.shown`
@@ -371,15 +368,27 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   process that, between two reads, replaces the record factory, puts back the factory it saved, or
   takes every handler off the root leaves the second read's capture on. The reads' handler stands on
   the root only while a read is open. With two reads overlapping, a WARNING logged after the first
-  ended still gives the second its line, and the root then holds the program's handlers alone. A
-  handler the program adds during a read, or a list of handlers it puts in place, stays after the
-  read. `logging.basicConfig` after a read ended sets up the program's handler. A record another
-  thread logs as a read ends still reaches each root handler. `logging.config.dictConfig` run while
-  the reads' handler handles another thread's record ends (a program in its own process). A library
-  record whose message cannot take its arguments gives the stage no line and raises into no read, so
-  `pivot repro` runs the stage with the outcome and reason `pivot status` gives it, and `pivot repro
-  --show-output` streams under the stage the line of the WARNING that formats, and none of the
-  other.
+  ended still gives the second its line, and the root then holds the program's handlers alone; a
+  read that opens while another is open puts back the handler a program took off. A handler the
+  program adds during a read, or a list of handlers it puts in place, stays after the read.
+  `logging.basicConfig` after a read ended sets up the program's handler, also after a read whose
+  block raised as it opened or as it ended. The CLI run in process keeps the lines of an embedder's
+  open read, and leaves no reads' handler once that read ended. A record another thread logs as a
+  read ends still reaches each root handler. A read's start and end wait while another thread holds
+  logging's module lock. `logging.config.dictConfig` run while the reads' handler handles another
+  thread's record ends (a program in its own process).
+- **`../remote/test_run_library_logs.py`** - A run's settle read shows no library record on the
+  CLI's stderr at any level, `--verbose` too, and keeps a library WARNING for the stage's output; a
+  restoring `pivot repro` prints no library line its rerun does not; through a credential process
+  whose advisory refresh fails once, the installed CLI shows the WARNING as `main` does (streamed
+  with `--show-output`, under a stage that ran, never under a restored stage or in a JSON event),
+  and INFO records on no stream; with `--verbose`, a restoring `pivot repro`, plain or with
+  `--show-output`, prints the lines `main` prints: the libraries' DEBUG lines of opening the remote
+  as the command starts and none of the row read, whose credential providers, the IMDS endpoint
+  among them, are built as its client opens. A library record whose message cannot take its
+  arguments gives the stage no line and raises into no read, so `pivot repro` runs the stage with
+  the outcome and reason `pivot status` gives it, and `pivot repro --show-output` streams under the
+  stage the line of the WARNING that formats, and none of the other.
 - **`../remote/test_s3_loop.py`** - The process's one loop of S3 requests and where their MFA
   prompts show: a child forked while a parent request holds its remote's client lock opens its own
   client before the parent lets that lock go; the end of the process waits for no stuck request, and
@@ -448,7 +457,13 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   after; Ctrl-D fails the answer with `getpass`'s own `EOFError`, not as a stop, leaving the prompt
   alone on the terminal with echo on; while a prompt reads, the run's loop runs its tasks; two
   settles that ask at once show their prompts one at a time in the order asked, each code answering
-  its own prompt; one Ctrl-C at the main thread while a prompt reads ends it within 5 s with echo
+  its own prompt; a terminal that takes no output as a prompt shows, its queue full until the
+  user reads it, gets the prompt once the user reads, and the code typed after it is the answer,
+  as `getpass` waits there; a settle's prompt read at `/dev/tty`, or at stdin's terminal opened
+  by its name, closes the descriptor its reader opened once a code, the end of input or a Ctrl-C
+  ends the read, echo on, and an interrupt that lands once the reader opened `/dev/tty`, as it
+  looks up the encoding it shows the prompt in, leaves no descriptor open either; one Ctrl-C at
+  the main thread while a prompt reads ends it within 5 s with echo
   on, sets the run's stop, reaches the program's own SIGINT handler once (the handler again after
   the run), and fails that answer and one asked behind it as stopped, the second never shown; with
   no terminal and stdin at EOF the prompt is `getpass`'s fallback, with its `GetPassWarning` from
@@ -677,27 +692,31 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   its rebind of the cache name, a padding member it shortens in the finder's table and then reads
   through the finder, which reads that many restored bytes, its rebinding of the finder to an
   untouched archive and a read through it, which reads that archive on the disk, and an in-place
-  edit, as the run's does, the loader's `_toc` unchanged, whether that code replaced zipimport's
-  `find_spec` or the import system's `spec_from_loader`; a member reader of the program's own that
-  opens the archive reads the disk's member with the disk's table, also once the program invalidated
-  the finder or rebound it to another restored archive, so zipimport's code reads the table again;
-  afterwards only the keys added during the lookup are removed. An interrupt anywhere before a
-  parent lookup runs program code leaves nothing installed, and a parent lookup's directory cache
-  that an interrupt leaves on the thread gives way to the next lookup, which reads and fills a cache
-  of its own, leaves the one left behind as it was, and leaves no cache behind. Of two parent
-  lookups that overlap on two threads, through a restored archive or one the run's writes leave
-  untouched, its directory in zipimport's cache in Pivot's process or not, a member the program
-  drops through the first one's finder once the second runs is gone for the first and found by the
-  second, both asked while both run; and a dropped member, or a rebinding of the finder's `prefix`
-  and then its `archive`, during a stage's lookup, by either route, through an overlay built over
-  records or by the parent's view (`view_finder.overlay`), with or without an observer of its facts,
-  or over writes that leave the archive untouched, its directory in zipimport's cache or not, is not
-  seen by the next stage's. Inside a parent lookup through an untouched archive whose directory
-  zipimport's cache in Pivot's process holds, a member the program drops, through the finder a
-  replaced `ModuleSpec.__init__` is handed or in that cache from a program path hook ahead of
-  zipimport's, while another thread's lookup of that member is held inside zipimport's finder, is
-  still found by that lookup, as a new worker finds it; and a member's path the program rewrites
-  there in one stage's lookup is not the next stage's origin. A loader held from lookup that the
+  edit, as the run's does, each read the program makes through the finder compared with the run's
+  read, the accepted file-read case apart, the loader's `_toc` unchanged, whether that code replaced
+  zipimport's `find_spec` or the import system's `spec_from_loader`; a member reader of the
+  program's own that opens the archive reads the disk's member with the disk's table, also once the
+  program invalidated the finder or rebound it to another restored archive, so zipimport's code
+  reads the table again; afterwards only the keys added during the lookup are removed. An interrupt
+  anywhere before a parent lookup runs program code leaves nothing installed, and a parent lookup's
+  directory cache that an interrupt leaves on the thread gives way to the next lookup, which reads
+  and fills a cache of its own, leaves the one left behind as it was, and leaves no cache behind. Of
+  two parent lookups that overlap on two threads, through a restored archive or one the run's writes
+  leave untouched, its directory in zipimport's cache in Pivot's process or not, a member the
+  program drops through the first one's finder once the second runs is gone for the first and found
+  by the second, both asked while both run; and a dropped member, or a rebinding of the finder's
+  `prefix` and then its `archive`, during a stage's lookup, by either route, through an overlay
+  built over records or by the parent's view (`view_finder.overlay`), with or without an observer of
+  its facts, or over writes that leave the archive untouched, its directory in zipimport's cache or
+  not, is not seen by the next stage's. Inside a parent lookup through an untouched archive whose
+  directory zipimport's cache in Pivot's process holds, a member the program drops, through the
+  finder a replaced `ModuleSpec.__init__` is handed or in that cache from a program path hook ahead
+  of zipimport's, while another thread's lookup of that member runs, is still found by that lookup,
+  as a new worker finds it; and a member's path the program rewrites there in one stage's lookup is
+  not the next stage's origin. A finder a stage's lookup hands the program, which the program keeps
+  and edits after the lookup or inside a later parent lookup through a plain directory, of a
+  restored or an untouched archive, through records or a view, edits no table a later stage's lookup
+  reads. A loader held from lookup that the
   program rebinds to a removed archive fails as the run's does. A loader given by a held subclass of
   zipimport's finder, which no path hook makes, reads the restored other.zip once the program
   rebinds it there, as the run does. In a child, `pkgutil.get_importer` of a directory the writes

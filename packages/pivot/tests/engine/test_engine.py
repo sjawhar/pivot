@@ -3645,14 +3645,16 @@ async def test_one_ctrl_c_at_a_settles_mfa_prompt_ends_it_with_echo_restored_and
     The prompt ends with the terminal echoing again; the run's stop is set before first's answer
     fails, so first's read ends as a row read that the stop ends (``exceptions.RunStopped``) and
     first ends cancelled; the program's own SIGINT handler takes the Ctrl-C once and stands
-    again after the run. Every stage's lock matches, so no worker starts. The prompt's wait for
-    its answer is bounded (``pseudo_terminal.answers_bounded``), so a Ctrl-C that never ends it
-    fails the row."""
+    again after the run. Every stage's lock matches, so no worker starts, which the row checks
+    first. The prompt's wait for its answer is bounded (``pseudo_terminal.answers_bounded``), so
+    a Ctrl-C that never ends it fails the row."""
     pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
     pseudo_terminal.answers_bounded(monkeypatch)
     names = [_HELPER_FIRST, _HELPER_OTHER]
     for stage_name in names:
         _helper_current_lock(tmp_path, pipeline, stage_name)
+    pool = _HelperRunPool()
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
     real = settle.settle_stage
     stopped_at_failure, taken, at_ctrl_c = list[bool](), list[int](), list[str]()
 
@@ -3710,13 +3712,14 @@ async def test_one_ctrl_c_at_a_settles_mfa_prompt_ends_it_with_echo_restored_and
     finally:
         signal.signal(signal.SIGINT, before)
 
-    assert at_ctrl_c == ["echo off", "echo on"], "the prompt went on reading after the Ctrl-C"
-    assert (stopped_at_failure, taken, after) == ([True], [signal.SIGINT], program)
-    assert terminal.opened_on == ["pivot-credential-prompt"]
+    assert (pool.starts, pool.submitted) == (0, []), "a worker started"
     assert _helper_statuses(results) == {
         _HELPER_FIRST: (StageStatus.CANCELLED, "cancelled"),
         _HELPER_OTHER: (StageStatus.CACHED, "unchanged"),
     }
+    assert at_ctrl_c == ["echo off", "echo on"], "the prompt went on reading after the Ctrl-C"
+    assert (stopped_at_failure, taken, after) == ([True], [signal.SIGINT], program)
+    assert terminal.opened_on == ["pivot-credential-prompt"]
 
 
 def _helper_pivots_filter(_monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3727,6 +3730,10 @@ def _helper_no_filter(monkeypatch: pytest.MonkeyPatch) -> None:
     """aiobotocore's credentials logger without Pivot's filter, so its record of a refresh that a
     prompt's Ctrl-C ended reaches the root logger."""
     monkeypatch.setattr(logging.getLogger("aiobotocore.credentials"), "filters", [])
+
+
+def _helper_ignored_signal(_signum: int, _frame: object) -> None:
+    """The program's own SIGINT handler, which does nothing."""
 
 
 @pytest.mark.anyio
@@ -3754,11 +3761,11 @@ async def test_one_ctrl_c_at_a_settle_reads_mfa_prompt_gives_its_stage_no_line_o
     run's prompt (``prompts.on_the_main_loop``), at a pseudo-terminal that stands for
     ``/dev/tty``; other's lock matches, so it reads no row. Its user presses Ctrl-C once, a
     SIGINT to the main thread, while the prompt reads: the prompt ends with echo back on and the
-    run stops, so first ends cancelled and no worker starts. aiobotocore logs that the mandatory
-    refresh failed, with the prompt's ``prompts.StoppedError``: Pivot's filter on its logger
-    drops that record (``s3_loop._kept``), so first shows no line in the run's ``log_line``
-    events, which ``--show-output`` prints; with the filter taken out, the record gives first
-    its line."""
+    run stops, so first ends cancelled and no worker starts, which the row checks first.
+    aiobotocore logs that the mandatory refresh failed, with the prompt's
+    ``prompts.StoppedError``: Pivot's filter on its logger drops that record
+    (``s3_loop._kept``), so first shows no line in the run's ``log_line`` events, which
+    ``--show-output`` prints; with the filter taken out, the record gives first its line."""
     pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
     pseudo_terminal.answers_bounded(monkeypatch)
     _helper_current_lock(tmp_path, pipeline, _HELPER_OTHER)
@@ -3768,11 +3775,7 @@ async def test_one_ctrl_c_at_a_settle_reads_mfa_prompt_gives_its_stage_no_line_o
     filtered(monkeypatch)
     pool = _HelperRunPool()
     monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
-
-    def program(_signum: int, _frame: object) -> None:
-        pass
-
-    before = signal.signal(signal.SIGINT, program)
+    before = signal.signal(signal.SIGINT, _helper_ignored_signal)
     try:
         async with Engine(pipeline=pipeline) as engine:
             events = _HelperEvents(engine)
@@ -3791,15 +3794,15 @@ async def test_one_ctrl_c_at_a_settle_reads_mfa_prompt_gives_its_stage_no_line_o
     finally:
         signal.signal(signal.SIGINT, before)
 
-    assert (terminal.at_ctrl_c(), terminal.opened_on) == (
-        ["echo off", "echo on"],
-        ["pivot-credential-prompt"],
-    ), "the Ctrl-C did not end the prompt while it read"
+    assert (pool.starts, pool.submitted) == (0, []), "a worker started"
     assert _helper_statuses(results) == {
         _HELPER_FIRST: (StageStatus.CANCELLED, "cancelled"),
         _HELPER_OTHER: (StageStatus.CACHED, "unchanged"),
     }
-    assert (pool.starts, pool.submitted) == (0, []), "a worker started"
+    assert (terminal.at_ctrl_c(), terminal.opened_on) == (
+        ["echo off", "echo on"],
+        ["pivot-credential-prompt"],
+    ), "the Ctrl-C did not end the prompt while it read"
     assert [
         (event["stage"], event["line"].splitlines()[0])
         for event in events.events
@@ -7229,6 +7232,11 @@ class _HelperStatesAt(logging.Handler):
             self.states.append(self._announced)
 
 
+def _helper_late_missed() -> settle.Settled:
+    """late's settle that sends it to run, its row read having found no row."""
+    return _helper_settled_run(_HELPER_LATE)._replace(remote_miss=_HELPER_ROW_MISS)
+
+
 @pytest.mark.anyio
 async def test_a_stage_settles_ahead_while_every_worker_is_busy_and_starts_as_one_frees(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -7252,9 +7260,7 @@ async def test_a_stage_settles_ahead_while_every_worker_is_busy_and_starts_as_on
         {
             **{name: functools.partial(_helper_settled_run, name) for name in names},
             _HELPER_EXTRA: _extra,
-            _HELPER_LATE: lambda: _helper_settled_run(_HELPER_LATE)._replace(
-                remote_miss=_HELPER_ROW_MISS
-            ),
+            _HELPER_LATE: _helper_late_missed,
         },
         logged={_HELPER_LATE: [_HELPER_ROW_WARNING]},
     )

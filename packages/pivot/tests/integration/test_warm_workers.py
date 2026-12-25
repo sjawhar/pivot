@@ -427,18 +427,27 @@ def _helper_write_archive(archive: pathlib.Path, module_name: str, value: str) -
         written.writestr(f"{module_name}_helper.py", f"VALUE = {value!r}\n")
 
 
+def _helper_rewrite_archive(archive: pathlib.Path, module_name: str) -> None:
+    """Write `archive` again, its module giving a longer value."""
+    _helper_write_archive(archive, module_name, "bravo, written longer")
+
+
+def _helper_leave_archive(_archive: pathlib.Path, _module_name: str) -> None:
+    """Leave `archive` as it was written."""
+
+
 @pytest.mark.parametrize(
-    ("edits", "replaced", "archive_reads"),
+    ("edit", "replaced", "archive_reads"),
     [
-        pytest.param(("bravo, written longer",), (True, "bravo, written longer"), 2, id="edited"),
-        pytest.param((), (False, "alpha"), 1, id="unchanged"),
+        pytest.param(_helper_rewrite_archive, (True, "bravo, written longer"), 2, id="edited"),
+        pytest.param(_helper_leave_archive, (False, "alpha"), 1, id="unchanged"),
     ],
 )
 def test_an_edit_of_an_archive_a_worker_imported_from_replaces_it_before_the_next_run(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     mocker: MockerFixture,
-    edits: tuple[str, ...],
+    edit: Callable[[pathlib.Path, str], None],
     replaced: tuple[bool, str],
     archive_reads: int,
 ) -> None:
@@ -464,8 +473,7 @@ def test_an_edit_of_an_archive_a_worker_imported_from_replaces_it_before_the_nex
         members = {str(archive / f"{module_name}{end}.py") for end in ("", "_helper")}
         assert (first_value, members <= set(files)) == ("alpha", True)
 
-        for value in edits:
-            _helper_write_archive(archive, module_name, value)
+        edit(archive, module_name)
         pool.end_run()
         reads = mocker.spy(pathlib.Path, "read_bytes")
         _helper_start_run(pool, 1)

@@ -475,7 +475,9 @@ def _plain_logs() -> Generator[None]:
     escapes outside text in Python's default stderr reports; custom error handlers stay. Of the
     newly attached handlers, only those whose own type is a ``logging.Handler`` subclass are
     closed. Each hook found replaced by other code stays, and a nested invocation restores the
-    outer one's hooks, handler lists and levels.
+    outer one's hooks, handler lists and levels. Each list is put back under logging's module
+    lock, the root's with the handler of a settle read only where a read is open then
+    (``library_logs.set_handlers``).
     """
     loggers = _loggers()
     previous_handlers = {logger: (logger.handlers, logger.handlers.copy()) for logger in loggers}
@@ -507,10 +509,9 @@ def _plain_logs() -> Generator[None]:
             )
             if logger in previous_handlers:
                 original, contents = previous_handlers[logger]
-                original[:] = contents
-                logger.handlers = original
+                library_logs.set_handlers(logger, original, contents)
             else:
-                logger.handlers.clear()
+                library_logs.set_handlers(logger, logger.handlers, [])
             level = previous_levels.get(logger, logging.NOTSET)
             if logger.level != level:
                 logger.setLevel(level)
@@ -738,7 +739,7 @@ def _setup_logging(verbose: bool, quiet: bool) -> None:
     handler.addFilter(library_logs.shown)
     # The invocation detaches an embedder's handlers without closing resources it still owns.
     root = logging.getLogger()
-    root.handlers[:] = [handler]
+    library_logs.set_handlers(root, root.handlers, [handler])
     root.setLevel(level)
     # watchfiles logs every batch of changes it sees, so a log of the session's own output kept
     # inside the watched project would log its own writes without end

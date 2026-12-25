@@ -23,7 +23,8 @@ later prompt of that run shows; `_Terminal._interrupted` says how. A prompt on a
 gets no Ctrl-C: echo comes back once the user presses Enter where the process waits for that
 thread. Where the process ends at a prompt on a daemon thread, echo stays off, and a prompt that
 reads stdin's own descriptor also leaves its terminal non-canonical (`VMIN` and `VTIME` 0,
-literal next disabled), so a read there no longer waits for a line."""
+literal next disabled), so until something sets that terminal's mode again a read there returns
+at once with nothing, which a program takes as the end of its input."""
 
 from __future__ import annotations
 

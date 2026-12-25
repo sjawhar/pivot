@@ -563,7 +563,7 @@ def required(function: Function) -> list[ast.arg]:
     ]
 
 
-def _inner_qualname(qualname: str, in_function: bool, name: str) -> str:
+def inner_qualname(qualname: str, in_function: bool, name: str) -> str:
     """The qualified name of ``name`` defined where the qualified name is ``qualname``, a
     function's where ``in_function``."""
     if not qualname:
@@ -1820,7 +1820,7 @@ def run_branch(test: ast.expr, scope: Scope, resolution: Resolution) -> bool | N
     return None if given is None else given == isinstance(op, ast.Is)
 
 
-def _evaluated_outside(node: Definition) -> list[ast.expr]:
+def evaluated_outside(node: Definition) -> list[ast.expr]:
     """The parts of a definition evaluated in the scope around it: its decorators, and a class's
     bases and keywords."""
     if isinstance(node, ast.ClassDef):
@@ -1830,7 +1830,7 @@ def _evaluated_outside(node: Definition) -> list[ast.expr]:
 
 def _parts_run_where_defined(node: Definition | ast.Lambda) -> list[ast.expr]:
     """The parts of a definition Python runs where it stands, not when it is called: a
-    function's or a class's decorators, a class's bases and keywords (``_evaluated_outside``), a
+    function's or a class's decorators, a class's bases and keywords (``evaluated_outside``), a
     function's or a lambda's defaults, and a function's signature annotations
     (``signature_annotations``)."""
     match node:
@@ -1840,9 +1840,9 @@ def _parts_run_where_defined(node: Definition | ast.Lambda) -> list[ast.expr]:
                 *(default for default in arguments.kw_defaults if default is not None),
             ]
         case ast.ClassDef():
-            return _evaluated_outside(node)
+            return evaluated_outside(node)
         case _:
-            return [*_evaluated_outside(node), *defaults(node), *signature_annotations(node)]
+            return [*evaluated_outside(node), *defaults(node), *signature_annotations(node)]
 
 
 def _parts_run_here(node: ast.AST) -> Sequence[ast.AST]:
@@ -1908,9 +1908,9 @@ def walk(node: ast.AST, scope: Scope, visitor: Visitor) -> None:
     whether the run alone takes it."""
     match node:
         case ast.FunctionDef() | ast.AsyncFunctionDef() | ast.ClassDef():
-            for outer in _evaluated_outside(node):
+            for outer in evaluated_outside(node):
                 walk(outer, scope, visitor)
-            qualname = _inner_qualname(scope.qualname, scope.in_function, node.name)
+            qualname = inner_qualname(scope.qualname, scope.in_function, node.name)
             if isinstance(node, ast.ClassDef):
                 inner = scope._replace(
                     qualname=qualname, in_function=False, owner=qualname, run=False

@@ -355,23 +355,24 @@ def spec_from_table(
     another path where program code rebinds the loader's archive, None for standalone bytes.
 
     While a parent's lookup runs on this thread (`archive_scope`), the finder the program is
-    handed is a loader made for this lookup, so nothing the program does to it, a rebinding of
-    its `archive` or `prefix` included, reaches a later lookup, as no stage's run asks a finder
-    another stage's program changed. zipimport's code over that loader reads the lookup's own
-    directory cache (`_cache`), which holds a copy of the table of the archive's restored bytes
-    made for this lookup: program code inside the lookup, whatever name of the import system
-    reaches it, may edit that table through the loader as the run's program edits the cache its
-    zipimport reads, and no edit reaches the table `members` keeps, which the lookup's loader
-    reads outside any lookup, or another lookup."""
+    handed is a loader made for this lookup. zipimport's code over that loader reads the lookup's
+    own directory cache (`_cache`), which holds a copy of the table of the archive's restored
+    bytes made for this lookup: program code inside the lookup, whatever name of the import
+    system reaches it, may edit that copy through the loader as the run's program edits the cache
+    its zipimport reads. Outside any lookup the loader reads a table of its own, made when first
+    asked (`Loader._made_table`), so what a program that keeps the loader does to it, during the
+    lookup or after it, reaches neither the table `members` keeps, which each lookup copies, nor
+    another lookup, and Pivot's own reads through the loader after the lookup find the archive's
+    table as the restore leaves it, as no stage's run asks a finder another stage's program
+    changed."""
     cache = _lookup_cache()
     if cache is None:
         return _loader(read, size, members, archive, inside, restored=restored).find_spec(name)
     made = members.tables.get(archive)
     if made is None:
         made = members.tables[archive] = _restored_table(archive, members)
-    loader = Loader(read, size, members, archive, inside, restored=restored, table=made)
     cache[archive] = made.copied()
-    return loader.find_spec(name)
+    return Loader(read, size, members, archive, inside, restored=restored).find_spec(name)
 
 
 def _loader(
@@ -606,10 +607,11 @@ class _Table(dict[str, "tuple[object, ...]"]):
 
 
 class Loader(_ZIPIMPORTER):
-    """zipimport's finder and loader of an archive the run's writes restore, read from the
-    restored bytes as `read` reads them, or, where the program replaced zipimport code on the data
-    path (`data_path_replaced`), from the archive on the disk as it stood before the run, its
-    table and bytes alike.
+    """zipimport's finder and loader of an archive a lookup reads through Pivot's backend: in a
+    child, one the run's writes restore, and in Pivot's own process also one they leave as it
+    stands on the disk, read from the bytes they leave there as `read` reads them, or, where the
+    program replaced zipimport code on the data path (`data_path_replaced`), from the archive on
+    the disk as it stood before the run, its table and bytes alike.
 
     A zipimporter, so the import system, code that tests a module's loader for one, and a
     program's replacement of zipimport's functions or methods ask it what they ask zipimport's
@@ -620,8 +622,8 @@ class Loader(_ZIPIMPORTER):
     zipimport's convention. `archive` names the archive as the finder whose lookup this loader
     stands for names it: as the search path entry spells it for the finder zipimport's path hook
     makes, and as held for a held finder's; a program may rebind it, as it may a zipimporter's.
-    `table`, where given, is its table of the restored bytes, which another loader of that
-    archive made (`spec_from_table`)."""
+    In Pivot's own process outside a lookup it reads a table of its own of the archive it was
+    made for (`_made_table`), which no other loader or lookup reads."""
 
     archive: str
     prefix: str
@@ -643,7 +645,6 @@ class Loader(_ZIPIMPORTER):
         inside: str,
         *,
         restored: "Restored | None",
-        table: "_Table | None" = None,
     ) -> None:
         self.archive = archive
         self.prefix = inside + "/" if inside else ""
@@ -652,7 +653,7 @@ class Loader(_ZIPIMPORTER):
         self._read = read
         self._size = size
         self._members = members
-        self._toc = table
+        self._toc = None
         self._space = None
         self._resources = None
 
@@ -711,7 +712,7 @@ class Loader(_ZIPIMPORTER):
         return files.face() if isinstance(files, _Table) else files
 
     def _made_table(self) -> "_Table":
-        """The table of the restored bytes of the archive this loader was made for, given it or
+        """The table of the restored bytes of the archive this loader was made for, of its own,
         made once first asked (`_restored_table`)."""
         if self._toc is None:
             self._toc = _restored_table(self._made_for, self._members)
@@ -913,16 +914,25 @@ class _RestoredIo:
         return getattr(_IO, name)
 
 
+_BLOCK = 2**16
+
+
 class _RestoredFile:
     """The restored bytes of an archive as zipimport reads its file: positioned reads, with a
-    file's error for a position before its start."""
+    file's error for a position before its start. A read smaller than `_BLOCK` takes that many
+    bytes from its position at once and later reads inside them take none: zipimport reads an
+    archive's directory a few dozen bytes at a time, and each read of a file through a view
+    opens it again, so its directory costs a few reads of the archive, whatever its member
+    count."""
 
-    __slots__: "tuple[str, ...]" = ("_at", "_read", "_size")
+    __slots__: "tuple[str, ...]" = ("_at", "_held", "_held_at", "_read", "_size")
 
     def __init__(self, read: "Read", size: int) -> None:
         self._read: Read = read
         self._size: int = size
         self._at: int = 0
+        self._held: bytes = b""
+        self._held_at: int = 0
 
     def __enter__(self) -> "_RestoredFile":
         return self
@@ -944,10 +954,18 @@ class _RestoredFile:
         return at
 
     def read(self, size: int = -1) -> bytes:
+        at = self._at
         if size < 0:
-            size = max(self._size - self._at, 0)
-        data = self._read(self._at, size)
-        self._at += len(data)
+            size = max(self._size - at, 0)
+        start = at - self._held_at
+        if start >= 0 and start + size <= len(self._held):
+            data = self._held[start : start + size]
+        elif size >= _BLOCK:
+            data = self._read(at, size)
+        else:
+            self._held, self._held_at = self._read(at, _BLOCK), at
+            data = self._held[:size]
+        self._at = at + len(data)
         return data
 
 

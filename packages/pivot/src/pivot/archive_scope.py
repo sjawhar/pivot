@@ -1,9 +1,12 @@
 """The parent's lookup of an archive through Pivot's own loader (`restored_archive.Loader`), on one
-thread (`restored_load.Overlay._archive_spec`): every archive the path hooks take, and one a held
-finder no path hook makes reads once the run's writes change it. Each such lookup has a directory
+thread (`restored_load.Overlay._archive_spec`): every archive the path hooks take, unless the
+program replaced zipimport code on the data path, and one a held finder no path hook makes reads
+once the run's writes change it. Each such lookup has a directory
 cache of its own (`restored_archive.LOOKUP`), which zipimport's code over Pivot's namespaces reads
-while the lookup runs (`restored_archive._cache`), so that nothing the program does through the
-finder the lookup hands it reaches another thread, a later lookup or the program after it in
+while the lookup runs (`restored_archive._cache`), holding a copy of the archive's table made for
+that lookup, which the finder the lookup hands the program also holds
+(`restored_archive.spec_from_table`): nothing the program does through that finder, during the
+lookup or after it, reaches another lookup, on this thread or another, or anything else of
 Pivot's process. Program code that runs inside the lookup and reads or edits zipimport's
 directory cache itself, or asks `pkgutil`, acts on that process as it stands (the case of a
 finder that is not Python's own). Only Pivot's own process imports this module, which an overlay

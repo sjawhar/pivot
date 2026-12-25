@@ -3427,18 +3427,17 @@ def _helper_compile_handed_on(patch: pytest.MonkeyPatch) -> None:
         pytest.param(_helper_compile_handed_on, id="zipimport-compile-source"),
     ],
 )
-def test_a_hooked_lookup_of_an_untouched_archive_reads_a_table_of_its_own_where_program_code_runs(
+def test_a_hooked_lookup_of_an_untouched_archive_keeps_pivots_loader_with_off_path_code_replaced(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     replace: "Callable[[pytest.MonkeyPatch], None]",
 ) -> None:
-    """The program replaced code a lookup through zipimport's own finder runs: zipimport's
-    `find_spec`, the import system's `spec_from_loader`, or a zipimport function off the data
-    path, each handing on to Python's own. A parent's lookup of `vr_hooked` through the search
+    """The program replaced code off the data path that a lookup through zipimport's finder
+    runs: zipimport's `find_spec`, the import system's `spec_from_loader`, or a zipimport
+    function, each handing on to Python's own. A parent's lookup of `vr_hooked` through the search
     path entry of `lib.zip`, which the run's writes leave untouched and for which no finder is
-    held, reads the archive with Pivot's own loader, through a table of the lookup's own, which
-    no edit that code makes through the finder reaches past the lookup, and gives the archive's
-    module as it stands."""
+    held, reads the archive with Pivot's own loader, over a copy of the archive's table made for
+    that lookup, and gives the archive's module as it stands."""
     archive = tmp_path / "lib.zip"
     archive.write_bytes(_helper_hooked_archive("disk"))
     replace(monkeypatch)

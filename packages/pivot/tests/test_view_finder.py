@@ -4,13 +4,13 @@ it starts with them (`overlay_child`), and its own lookups through a prediction'
 
 import contextlib
 import errno
+import functools
 import importlib.machinery
 import os
 import pathlib
 import sys
 import threading
 import tracemalloc
-import zipfile
 import zipimport
 from typing import TYPE_CHECKING
 
@@ -282,8 +282,98 @@ def test_later_lookups_through_a_view_read_only_the_members_of_a_search_path_arc
     assert peak < 2**20, peak
 
 
+def _helper_bytes_read() -> int:
+    """The bytes this process has read through system calls so far (Linux's `rchar`)."""
+    with open("/proc/self/io") as counts:
+        return int(counts.readline().split()[1])
+
+
+def _helper_through_the_disk(stores: lock.ForeseenStores) -> None:
+    """No prediction's view: a lookup reads the disk, as the pool's start check asks it."""
+    del stores
+
+
+def _helper_through_the_view(stores: lock.ForeseenStores) -> lock.ForeseenStores:
+    """The prediction's view `stores` itself."""
+    return stores
+
+
+@pytest.mark.parametrize(
+    "foresee_of",
+    [
+        pytest.param(_helper_through_the_disk, id="disk"),
+        pytest.param(_helper_through_the_view, id="view"),
+    ],
+)
+def test_a_lookup_in_a_large_untouched_archive_reads_only_its_directory_and_the_member_it_selects(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    foresee_of: "Callable[[lock.ForeseenStores], lock.ForeseenStores | None]",
+) -> None:
+    """A lookup of `vr_za` through a search path archive the run's writes leave untouched, of
+    16 MiB and 2,000 other members, with no observer of its facts, through the disk or through a
+    prediction's view, reads the archive's end, its directory and the member it selects, not the
+    whole archive: under 1 MiB, whatever the archive's member count."""
+    root = tmp_path.resolve()
+    members = {f"vr_pad/{index}.txt": b"" for index in range(2000)}
+    members |= {"vr_za.py": b"A = 1\n", "large.bin": b"x" * 2**24}
+    archive, _key, stores = _helper_untouched_archive(root, members)
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    sys.path_importer_cache.pop(str(archive), None)
+    foresee = foresee_of(stores)
+
+    before = _helper_bytes_read()
+    found = view_finder.find_spec("vr_za", [str(archive)], foresee)
+    read = _helper_bytes_read() - before
+
+    assert found is not None and found.origin == str(archive / "vr_za.py")
+    assert type(found.loader) is restored_archive.Loader
+    assert read < 2**20, read
+
+
 class _HeldArchiveFinder(zipimport.zipimporter):
     """zipimport's finder, held for an archive where no hook of `sys.path_hooks` makes it."""
+
+
+def _helper_noting_fact(
+    facts: dict[tuple[str, str], object], op: str, key: str, answer: object
+) -> None:
+    """An observer of a lookup's facts that keeps the first answer of each in `facts`."""
+    facts.setdefault((op, key), answer)
+
+
+@pytest.mark.parametrize(
+    "foresee_of",
+    [
+        pytest.param(_helper_through_the_disk, id="disk"),
+        pytest.param(_helper_through_the_view, id="view"),
+    ],
+)
+def test_an_observed_lookup_in_an_untouched_archive_reads_it_with_pivots_loader(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    foresee_of: "Callable[[lock.ForeseenStores], lock.ForeseenStores | None]",
+) -> None:
+    """A lookup of `vr_za` with an observer of its facts, as the predictions' module lookups
+    make it, through the disk or a prediction's view, through a search path archive the run's
+    writes leave untouched and for which this process holds no finder, reads the archive with
+    Pivot's own loader and records the digest of the archive's bytes as its bytes fact."""
+    root = tmp_path.resolve()
+    archive, key, stores = _helper_untouched_archive(root, {"vr_za.py": b"A = 1\n"})
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    sys.path_importer_cache.pop(str(archive), None)
+    facts = dict[tuple[str, str], object]()
+
+    found = view_finder.find_spec(
+        "vr_za",
+        [str(archive)],
+        foresee_of(stores),
+        observe=functools.partial(_helper_noting_fact, facts),
+    )
+
+    assert found is not None and found.origin == str(archive / "vr_za.py")
+    assert type(found.loader) is restored_archive.Loader
+    assert fingerprint.import_answer("bytes", facts[("bytes", str(archive))]) == key
 
 
 def test_a_held_zipimporters_lookup_keeps_no_directory_a_later_lookup_lacks(
@@ -297,18 +387,16 @@ def test_a_held_zipimporters_lookup_keeps_no_directory_a_later_lookup_lacks(
     parent through the path hooks does, reading that table once, and finds the module."""
     root = tmp_path.resolve()
     archive = root / "lib.zip"
-    with zipfile.ZipFile(archive, "w") as written:
-        written.writestr("vr_zk.py", "VALUE = 1\n")
+    archive.write_bytes(replacement_rows._helper_stored({"vr_zk.py": b"VALUE = 1\n"}))
     monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
     sys.path_importer_cache[str(archive)] = _HeldArchiveFinder(str(archive))
     stores = lock.ForeseenStores(cache.Published(root / "cache"), workspace.Foreseen.empty())
     tables = mocker.spy(restored_archive, "table")
     facts = dict[tuple[str, str], object]()
 
-    def observe(op: str, key: str, answer: object) -> None:
-        facts.setdefault((op, key), answer)
-
-    held = view_finder.find_spec("vr_zk", [str(archive)], stores, observe=observe)
+    held = view_finder.find_spec(
+        "vr_zk", [str(archive)], stores, observe=functools.partial(_helper_noting_fact, facts)
+    )
     held_tables = tables.call_count
     del sys.path_importer_cache[str(archive)]
     hooked = view_finder.find_spec("vr_zk", [str(archive)], stores)
@@ -333,8 +421,7 @@ def _helper_inside_archive(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) 
     entry, which zipimport's hook takes."""
     del monkeypatch
     root.mkdir()
-    with zipfile.ZipFile(root / "a.zip", "w") as archive:
-        archive.writestr("sub/vr_ff.py", "VALUE = 1\n")
+    (root / "a.zip").write_bytes(replacement_rows._helper_stored({"sub/vr_ff.py": b"VALUE = 1\n"}))
     return root / "a.zip" / "sub"
 
 

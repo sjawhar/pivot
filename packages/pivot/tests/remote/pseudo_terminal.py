@@ -207,12 +207,19 @@ def for_a_row(made: Terminal) -> Iterator[Terminal]:
         made.close()
 
 
-@pytest.fixture
-def terminal(monkeypatch: pytest.MonkeyPatch) -> Iterator[Terminal]:
-    """A `Terminal` that is this process's `/dev/tty` for the test (`for_a_row`)."""
+@contextlib.contextmanager
+def as_dev_tty(monkeypatch: pytest.MonkeyPatch) -> Iterator[Terminal]:
+    """A `Terminal` that is this process's `/dev/tty` for one row (`for_a_row`)."""
     made = Terminal()
     monkeypatch.setattr(os, "open", made.at_dev_tty(os.open))
     with for_a_row(made):
+        yield made
+
+
+@pytest.fixture
+def terminal(monkeypatch: pytest.MonkeyPatch) -> Iterator[Terminal]:
+    """A `Terminal` that is this process's `/dev/tty` for the test (`as_dev_tty`)."""
+    with as_dev_tty(monkeypatch) as made:
         yield made
 
 

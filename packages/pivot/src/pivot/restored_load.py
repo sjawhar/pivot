@@ -5,7 +5,9 @@ run's writes leave (`restored_records.RecordsBackend`). In a child, an archive t
 untouched keeps zipimport's finder and loader; in the parent, every archive the path hooks take is
 read through the backend, while a zipimporter the parent holds and its hooks would not make is
 asked as it stands where the writes leave its archive untouched. An archive the writes change
-loads from their bytes (`restored_archive`).
+loads from their bytes (`restored_archive`). Where the program replaced zipimport code on the data
+path, zipimport's finders are asked as they stand, in a child and the parent alike, and read the
+disk as it stood before the run (the accepted file-read case).
 File loaders read changed paths through the backend. Loaders from a `FileFinder` table whose
 reads cannot be measured are noted (`Overlay.unmodelled`), at lookup or after a watched load.
 
@@ -331,7 +333,8 @@ class Overlay:
     `PathFinder._path_importer_cache`. `asked` receives finders, hooks and loaders consulted as
     they stand, outside recorded facts. `lookups`, given in the parent alone, runs each lookup of
     an archive through Pivot's own loader in a scope of its own (`archive_scope`); in the parent,
-    every archive the path hooks take is looked up so (`_archive`). Once installed,
+    every archive the path hooks take is looked up so (`_archive`), unless the program replaced
+    zipimport code on the data path. Once installed,
     `unmodelled` holds notes about loaders from `FileFinder` tables: class-read notes at lookup,
     own-`get_code` notes after loads that read no bytes of the module's file through the patched
     `get_data` (a load `LazyLoader` defers, once `run_deferred` ran it), except a note startup's
@@ -449,7 +452,12 @@ class Overlay:
         before it records one is the answer."""
         asked = _Asked(op)
         again = Overlay(
-            self.backend, self._walk, self._archives, observe=asked, importer=self._importer
+            self.backend,
+            self._walk,
+            self._archives,
+            observe=asked,
+            importer=self._importer,
+            lookups=self._lookups,
         )
         try:
             again._ask(op, key)

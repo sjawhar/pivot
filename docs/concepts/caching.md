@@ -662,12 +662,14 @@ hook makes, through zipimport's cache in that child, as the run's imports read
 it: the child is a new interpreter for each check, so that cache holds only what
 its own imports read, and a program's edit of it is followed. In Pivot's own
 process, every lookup of an archive through the path hooks, one the run leaves
-untouched included, reads the archive through the view with Pivot's own loader
-over a table made for that lookup, and the finder handed to the program is that
-loader: it reads and edits that lookup's table, so the edit is followed as the
-run follows it, and nothing the program does through it, a rebinding of its
-`archive` or `prefix` included, reaches a lookup on another thread or in a later
-stage. Program code inside the lookup that reads or edits zipimport's cache
+untouched included, unless the program replaced zipimport code on the data path
+(as above), reads the archive through the view with Pivot's own loader over a
+table made for that lookup, and the finder handed to the program is that loader:
+it reads and edits that lookup's table, so the edit is followed as the run
+follows it, and nothing the program does through it, during the lookup or after
+it, a rebinding of its `archive` or `prefix` included, reaches a lookup on
+another thread or in a later stage: outside the lookup that loader reads a table
+of its own. Program code inside the lookup that reads or edits zipimport's cache
 itself, or asks `pkgutil`, acts on Pivot's process as it stands, and the
 prediction does not follow it. A zipimporter that process already holds in
 `sys.path_importer_cache`, where the path hooks would not make that same finder,
@@ -675,14 +677,14 @@ is asked as it stands, so it reads zipimport's cache in Pivot's process as the
 program left it. A replaced `find_spec` that rebinds its `prefix` or `archive`
 in one stage's lookup therefore carries to the next stage's prediction, and an
 edit of that cache on another thread reaches its lookup. In a child, `pkgutil`'s
-importer for a path entry follows the run's writes, a directory they create
-included, and so does its listing of a restored archive. A path entry the
-program itself marks as having no finder (`None` in `sys.path_importer_cache`,
-under the key each reader uses: the working directory for the entry `''` in an
-import, the entry as spelled for `pkgutil`) gives none in a child, for its
-imports and `pkgutil` alike, as in the run; where the child's own import system
-had marked that entry, at its start or at a lookup, and no
-`importlib.invalidate_caches()` has dropped that mark since (the program
+importer for a path entry follows the run's
+writes, a directory they create included, and so does its listing of a restored
+archive. A path entry the program itself marks as having no finder (`None` in
+`sys.path_importer_cache`, under the key each reader uses: the working directory
+for the entry `''` in an import, the entry as spelled for `pkgutil`) gives none
+in a child, for its imports and `pkgutil` alike, as in the run; where the
+child's own import system had marked that entry, at its start or at a lookup,
+and no `importlib.invalidate_caches()` has dropped that mark since (the program
 dropping or overwriting the entry in `sys.path_importer_cache` itself does not),
 the child cannot tell the two apart and follows the run's writes. Its listing of
 a plain directory, and a direct call of the finder it gives for one, read the

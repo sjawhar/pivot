@@ -49,35 +49,25 @@ def _file_stamp(path: str) -> _FileStamp | None:
 def _stamped_file(path: str) -> str:
     """The file whose stamp stands for user-code file `path`: `path` itself, or, for a module
     zipimport loaded, which reports `<archive>/<member>` as its file where no stat reaches, its
-    archive (`_archive_of`), so an edit of the archive replaces the workers that imported from it
-    and each archive is stamped once however many modules came from it. A path no stat reaches
-    for another cause stands for itself, and stamps as unreadable."""
-    try:
-        os.stat(path)
-    except NotADirectoryError:
-        try:
-            return _archive_of(path)
-        except NotADirectoryError:
-            return path
-    except OSError as e:
-        if e.errno in (errno.EMFILE, errno.ENFILE):
-            raise
-    return path
-
-
-def _archive_of(path: str) -> str:
-    """The archive file `path`, a path inside a file, names: its first ancestor a stat reaches.
-    `NotADirectoryError` where no ancestor up to the root is reached."""
+    archive, the first ancestor a stat reaches, so an edit of the archive replaces the workers that
+    imported from it and each archive is stamped once however many modules came from it. A path
+    no stat reaches for another cause, an archive removed since its member's stat included, stands
+    for itself, and stamps as unreadable. Running out of file descriptors propagates."""
+    reached = path
     while True:
-        parent = os.path.dirname(path)
-        if parent == path:
-            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), path)
         try:
-            os.stat(parent)
+            os.stat(reached)
         except NotADirectoryError:
-            path = parent
+            parent = os.path.dirname(reached)
+            if parent == reached:
+                return path
+            reached = parent
+        except OSError as e:
+            if e.errno in (errno.EMFILE, errno.ENFILE):
+                raise
+            return path
         else:
-            return parent
+            return reached
 
 
 if typing.TYPE_CHECKING:
@@ -129,6 +119,9 @@ class WorkerPool:
     _keepalives: dict[str, tuple[float, int]] = field(default_factory=dict)
     # Ping futures are grouped by parent so completion and shutdown cancel queued pings.
     _pings: dict[str, list[concurrent.futures.Future[None]]] = field(default_factory=dict)
+    # Each user-code file a worker or this process reported
+    _reported_files: set[str] = field(default_factory=set)
+    # The stamp of each file stamped for a reported one, as the workers last started read it
     _user_code_files: dict[str, _FileStamp | None] = field(default_factory=dict)
     _code_changed: bool = False
     # `loaded_source.token()` when this pool's workers were started: they hold those digests.
@@ -249,34 +242,43 @@ class WorkerPool:
     def record_user_code_files(self, paths: list[str]) -> None:
         """Record the user-code files a worker reports having imported.
 
-        A file Pivot had not stamped before the worker imported it may have changed in between,
-        so its first report marks the workers stale; the next run replaces them after stamping
-        it. Files already stamped are compared when the next run starts.
+        It reads no file, as the engine records a stage's report before it completes the stage:
+        each run's start maps every reported file to the one stamped for it. A file mapped to one
+        Pivot had not stamped before the workers started may have changed in between, so it marks
+        them stale, and the next run replaces them after stamping it. Files already stamped are
+        compared when the next run starts.
         """
-        for path in map(_stamped_file, paths):
-            if path not in self._user_code_files:
-                self._user_code_files[path] = None
-                self._code_changed = True
+        self._reported_files.update(paths)
 
     def mark_workers_unverified(self) -> None:
         """Replace the workers before the next run: a task ended without reporting its imports."""
         self._code_changed = True
 
     def _has_stale_user_code(self) -> bool:
-        return self._code_changed or any(
-            _file_stamp(path) != stamp for path, stamp in self._user_code_files.items()
+        return (
+            self._code_changed
+            or not self._stamped_files() <= self._user_code_files.keys()
+            or any(_file_stamp(path) != stamp for path, stamp in self._user_code_files.items())
         )
+
+    def _stamped_files(self) -> set[str]:
+        """The file stamped for each reported user-code file, mapped again at each run's start, so
+        a module whose archive no stat reached once maps to that archive once a stat does."""
+        return {_stamped_file(path) for path in self._reported_files}
 
     def _restamp_user_code_files(self) -> None:
         """Stamp every known user-code file before fresh workers can import it."""
-        self._user_code_files = {path: _file_stamp(path) for path in self._user_code_files}
+        self._user_code_files = {path: _file_stamp(path) for path in self._stamped_files()}
         self._code_changed = False
 
     def _stamp_coordinator_user_code(self) -> None:
         """Stamp the user code this process imported, before this run's workers can import it."""
-        for path in map(_stamped_file, worker.user_code_files()):
-            if path not in self._user_code_files:
-                self._user_code_files[path] = _file_stamp(path)
+        for path in worker.user_code_files():
+            if path not in self._reported_files:
+                self._reported_files.add(path)
+                stamped = _stamped_file(path)
+                if stamped not in self._user_code_files:
+                    self._user_code_files[stamped] = _file_stamp(stamped)
 
     def output_queue(self) -> mp.Queue[OutputMessage]:
         """Return the worker output queue."""

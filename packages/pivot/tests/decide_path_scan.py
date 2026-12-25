@@ -110,23 +110,24 @@ weak reference ``fingerprint._ExpectedDefaults`` holds). A read is also:
   ``operator.methodcaller('fork')(os)``), but one bound to a name, each call of which is the read
   (below), or compared, which calls nothing;
 - a name a function, one around it, a class body or the module's top binds to a read taken by
-  its name (``getattr(finder, "find_spec")``, by ``=`` or ``:=``), called or held as a value, a
-  read of that name, and a path hook, a name one of them binds to one hook of ``sys.path_hooks``
-  (``_path_hooks``: a loop over them, a copy, a slice or a name bound to them, ``for i, hook in
-  enumerate(...)``, an unpacking, an assignment of one taken out of them), called or held
-  (``hook(entry)``, ``map(hook, entries)``, ``lambda hook=hook: hook(entry)``), or one taken out
-  of them in place (``sys.path_hooks[0]``, ``next(iter(sys.path_hooks))``), which makes a search
-  path entry's finder as the disk stands, but compared; a function keeps each such name of the
-  function or the module's top around it, a path hook's and a name bound to the path hooks
-  included, unless a parameter or a binding of its own hides it
-  (``restored_archive._served_reader``'s ``own``), which a comprehension's loop variable is not,
-  and a class body each of the function or the module's top around it, which a lambda's body, a
-  later part of a generator expression or a comprehension's part but its first iterable there
-  sees in place of the class's own; but in a lambda's body a name its parameters take, and in a
-  comprehension's part but its first iterable a name its loops bind, is their own, called or
-  held as a value: a path hook where one of the comprehension's loops binds it to one hook of
-  ``sys.path_hooks`` (``[hook(entry) for hook in sys.path_hooks]``), and there alone, and
-  otherwise no read, whatever the code around binds it to;
+  its name (``getattr(finder, "find_spec")``, by a binding statement, ``bound_to``), called or
+  held as a value, a read of that name, and a path hook, a name one of them binds to one hook of
+  ``sys.path_hooks`` (``_path_hooks``: by a loop over them, over a name bound to them, over a
+  slice of them or over a call that may give them back, ``copy.copy(...)`` or ``tuple(...)``
+  but not ``len(...)``, ``for i, hook in enumerate(...)``, an unpacking, or an assignment of one
+  taken out of them), called or held (``hook(entry)``, ``map(hook, entries)``, ``lambda
+  hook=hook: hook(entry)``), or one taken out of them in place (``sys.path_hooks[0]``,
+  ``next(iter(sys.path_hooks))``), which makes a search path entry's finder as the disk stands,
+  but compared; a function keeps each such name of the function or the module's top around it,
+  a path hook's and a name bound to the path hooks included, unless a parameter or a binding of
+  its own hides it (``restored_archive._served_reader``'s ``own``), which a comprehension's loop
+  variable is not, and a class body each of the function or the module's top around it, which a
+  lambda's body, a later part of a generator expression or a comprehension's part but its first
+  iterable there sees in place of the class's own; but in a lambda's body a name its parameters
+  take, and in a comprehension's part but its first iterable a name its loops bind, is their
+  own, called or held as a value: a path hook where one of the comprehension's loops binds it to
+  one hook of ``sys.path_hooks`` (``[hook(entry) for hook in sys.path_hooks]``), and there alone,
+  and otherwise no read, whatever the code around binds it to;
 - a read held as a value, at the expression that names it (``filter(os.path.isfile, paths)``,
   ``sorted(paths, key=os.path.getmtime)``), but a view's own method and a method or field of a
   class of pivot the scan can tell, a raw read a module binds at its top to a name, in any block
@@ -136,7 +137,7 @@ weak reference ``fingerprint._ExpectedDefaults`` holds). A read is also:
   its name as text too (``held = getattr(os, 'lstat')``) or by an import from a module outside
   pivot, keyed by the name it imports as written (``from os import lstat as stat_of``: ``lstat
   as stat_of``), since a call through the class's attribute is not followed; and a call of a
-  name a function, a class body or its module at its top binds to a read, by ``=`` or ``:=``
+  name a function, a class body or its module at its top binds to a read, by a binding statement
   (``stat_of = os.lstat``) or by an import from a module outside pivot under any name (``from
   os import lstat as stat_of``);
 - a function's or a lambda's parameter default that names a read
@@ -793,6 +794,23 @@ def _module_names(
     )
 
 
+def bound_to(node: ast.AST) -> list[tuple[ast.expr, ast.expr]]:
+    """Each target ``node`` binds by a binding statement, with the value it binds there: each
+    target of an assignment, an annotated assignment's that gives a value, a ``:=``'s; none for
+    any other node. The scans' readers of names bound to a module, a read or the path hooks all
+    take their bindings here."""
+    match node:
+        case ast.Assign(targets=targets, value=value):
+            return [(target, value) for target in targets]
+        case (
+            ast.AnnAssign(target=target, value=ast.expr() as value)
+            | ast.NamedExpr(target=target, value=value)
+        ):
+            return [(target, value)]
+        case _:
+            return []
+
+
 def _module_binding(node: ast.AST, state: Bindings) -> dict[str, frozenset[str]]:
     """The module bindings (``_module_names``) after ``node``, a statement that holds no block
     or a ``:=``, runs from ``state``: an import binds a name to the module outside pivot it names
@@ -819,24 +837,19 @@ def _module_binding(node: ast.AST, state: Bindings) -> dict[str, frozenset[str]]
                 else:
                     found[name] = frozenset({f"{module}.{alias.name}"})
             return found
-        case ast.Assign(targets=targets, value=value):
-            names = [target.id for target in targets if isinstance(target, ast.Name)]
-        case (
-            ast.AnnAssign(target=ast.Name(id=name), value=ast.expr() as value)
-            | ast.NamedExpr(target=ast.Name(id=name), value=value)
-        ):
-            names = [name]
+        case _ if bound := bound_to(node):
+            names = [target.id for target, _ in bound if isinstance(target, ast.Name)]
+            return decide_path_resolution.rebound(
+                state,
+                names,
+                frozenset(
+                    module
+                    for module in _module_of(bound[0][1], state)
+                    if module in MODULE_READS or module in _MADE_BY
+                ),
+            )
         case _:
             return dict(state)
-    return decide_path_resolution.rebound(
-        state,
-        names,
-        frozenset(
-            module
-            for module in _module_of(value, state)
-            if module in MODULE_READS or module in _MADE_BY
-        ),
-    )
 
 
 _MADE_BY: Mapping[str, str] = {
@@ -1352,23 +1365,17 @@ def _read_aliases(
     modules: Callable[[ast.AST], Bindings] | None,
     tables: frozenset[str],
 ) -> frozenset[str]:
-    """The names ``nodes`` (a function's own nodes, or a module's top) bind, by ``=`` or ``:=``,
-    to a read or write taken by its name as text (``_takes_read``, with the module bindings
+    """The names ``nodes`` (a function's own nodes, or a module's top) bind (``bound_to``) to a
+    read or write taken by its name as text (``_takes_read``, with the module bindings
     ``modules`` gives where each is made, and ``tables``: ``find = getattr(finder, "find_spec",
     None)``), each call of which is that read or write."""
     found = set[str]()
     for node in nodes:
-        match node:
-            case ast.Assign(targets=targets, value=value) if _takes_read(
+        for target, value in bound_to(node):
+            if isinstance(target, ast.Name) and _takes_read(
                 value, names, None if modules is None else modules(node), tables
             ):
-                found.update(target.id for target in targets if isinstance(target, ast.Name))
-            case ast.NamedExpr(target=ast.Name(id=target), value=value) if _takes_read(
-                value, names, None if modules is None else modules(node), tables
-            ):
-                found.add(target)
-            case _:
-                pass
+                found.add(target.id)
     return frozenset(found)
 
 
@@ -1376,24 +1383,21 @@ def _named_aliases(
     statements: Iterable[ast.AST], names: frozenset[str], modules: Callable[[ast.AST], Bindings]
 ) -> dict[str, ast.Attribute | None]:
     """The names ``statements`` (a function's own nodes, or a module's top) bind to a read held
-    as a value, each call of which is that read, with the attribute each is bound to: by ``=`` or
-    ``:=`` to an attribute that names one (``stat_of = os.lstat``, ``start = o.fork`` where the
-    module bindings ``modules`` gives there bind ``o`` to ``os``), or, with None, by an import
-    from a module outside pivot, under its own name or another (``from os import lstat as
-    stat_of``)."""
+    as a value, each call of which is that read, with the attribute each is bound to: by a
+    binding statement (``bound_to``) to an attribute that names one (``stat_of = os.lstat``,
+    ``start = o.fork`` where the module bindings ``modules`` gives there bind ``o`` to ``os``),
+    or, with None, by an import from a module outside pivot, under its own name or another
+    (``from os import lstat as stat_of``)."""
     found = dict[str, ast.Attribute | None]()
     for node in statements:
+        for target, value in bound_to(node):
+            if (
+                isinstance(target, ast.Name)
+                and isinstance(value, ast.Attribute)
+                and _names_a_read(value, names, modules(node))
+            ):
+                found[target.id] = value
         match node:
-            case ast.Assign(targets=targets, value=ast.Attribute() as value) if _names_a_read(
-                value, names, modules(node)
-            ):
-                found.update(
-                    (target.id, value) for target in targets if isinstance(target, ast.Name)
-                )
-            case ast.NamedExpr(target=ast.Name(id=target), value=ast.Attribute() as value) if (
-                _names_a_read(value, names, modules(node))
-            ):
-                found[target] = value
             case ast.ImportFrom(module=str(module), names=aliases, level=0) if (
                 module.partition(".")[0] != "pivot"
             ):
@@ -1448,27 +1452,29 @@ def _scope_names(nodes: Sequence[ast.AST]) -> frozenset[str]:
     return frozenset(name for name, count in bound.items() if count > targets.get(name, 0))
 
 
-_HOOK_COPIES = frozenset(
-    {"filter", "frozenset", "iter", "list", "reversed", "set", "sorted", "tuple"}
+_NO_HOOKS = frozenset(
+    {"all", "any", "bool", "callable", "hash", "id", "isinstance", "len", "repr", "str", "type"}
 )
-"""The builtins whose call gives again the elements of its last positional argument, copied,
-filtered or in another order (``tuple(sys.path_hooks)``, ``filter(None, sys.path_hooks)``)."""
+"""The builtins whose call on the path hooks gives no hook of them (``len(sys.path_hooks)``)."""
 
 
 def _holds_path_hooks(node: ast.expr, lists: frozenset[str]) -> bool:
-    """Whether ``node`` holds the path hooks: ``sys.path_hooks`` (an attribute of that name), a
-    name of ``lists`` (bound to them, ``_hook_lists``), a copy of them (``_HOOK_COPIES``,
-    ``sys.path_hooks.copy()``), a slice of them (``sys.path_hooks[1:]``), or a display that
-    unpacks them (``[*sys.path_hooks]``)."""
+    """Whether ``node`` may hold the path hooks: ``sys.path_hooks`` (an attribute of that name),
+    a name of ``lists`` (bound to them, ``_hook_lists``), a call whose last positional argument
+    holds them, which may give them back (``tuple(...)``, ``filter(None, ...)``,
+    ``copy.copy(...)``, ``collections.deque(...)``, a helper of the module's), but one of
+    ``_NO_HOOKS``, a call of their ``copy``, a slice of them (``sys.path_hooks[1:]``), or a
+    display that unpacks them (``[*sys.path_hooks]``)."""
     match node:
         case ast.Attribute(attr="path_hooks"):
             return True
         case ast.Name(id=name):
             return name in lists
-        case ast.Call(func=ast.Name(id=copy), args=[*_, held]) if copy in _HOOK_COPIES:
-            return _holds_path_hooks(held, lists)
+        case ast.Call(func=ast.Name(id=name)) if name in _NO_HOOKS:
+            return False
         case (
-            ast.Call(func=ast.Attribute(value=held, attr="copy"), args=[])
+            ast.Call(args=[*_, held])
+            | ast.Call(func=ast.Attribute(value=held, attr="copy"), args=[])
             | ast.Subscript(value=held, slice=ast.Slice())
         ):
             return _holds_path_hooks(held, lists)
@@ -1494,36 +1500,28 @@ def _takes_path_hook(node: ast.expr, lists: frozenset[str]) -> bool:
 
 
 def _hook_lists(nodes: Sequence[ast.AST], outer: frozenset[str]) -> frozenset[str]:
-    """The names ``nodes`` (a function's own nodes, a class body's or the module's top) bind to
-    the path hooks (``_holds_path_hooks``), by ``=``, an annotated one or ``:=``
-    (``hooks = sys.path_hooks``), the starred part of an unpacking among them (``first, *rest =
-    sys.path_hooks``), with ``outer``'s, each followed through the names bound before it."""
+    """The names ``nodes`` (a function's own nodes, a class body's or the module's top) bind
+    (``bound_to``) to the path hooks (``_holds_path_hooks``: ``hooks = sys.path_hooks``), and
+    the starred part of an unpacking of them (``first, *rest = sys.path_hooks``), with
+    ``outer``'s, each followed through the names bound before it."""
     found = frozenset(outer)
     while True:
         more = set(found)
         for node in nodes:
-            match node:
-                case ast.Assign(targets=targets, value=value) if _holds_path_hooks(value, found):
-                    for target in targets:
-                        match target:
-                            case ast.Name(id=name):
-                                more.add(name)
-                            case ast.Tuple(elts=parts) | ast.List(elts=parts):
-                                more.update(
-                                    part.value.id
-                                    for part in parts
-                                    if isinstance(part, ast.Starred)
-                                    and isinstance(part.value, ast.Name)
-                                )
-                            case _:
-                                pass
-                case (
-                    ast.AnnAssign(target=ast.Name(id=name), value=ast.expr() as value)
-                    | ast.NamedExpr(target=ast.Name(id=name), value=value)
-                ) if _holds_path_hooks(value, found):
-                    more.add(name)
-                case _:
-                    pass
+            for target, value in bound_to(node):
+                if not _holds_path_hooks(value, found):
+                    continue
+                match target:
+                    case ast.Name(id=name):
+                        more.add(name)
+                    case ast.Tuple(elts=parts) | ast.List(elts=parts):
+                        more.update(
+                            part.value.id
+                            for part in parts
+                            if isinstance(part, ast.Starred) and isinstance(part.value, ast.Name)
+                        )
+                    case _:
+                        pass
         grown = frozenset(more)
         if grown == found:
             return found
@@ -1533,14 +1531,24 @@ def _hook_lists(nodes: Sequence[ast.AST], outer: frozenset[str]) -> frozenset[st
 def _path_hooks(nodes: Iterable[ast.AST], lists: frozenset[str]) -> frozenset[str]:
     """The names ``nodes`` bind to one path hook: a loop's (a ``for``, or a comprehension's)
     over them (``_holds_path_hooks``, with the names ``lists`` holds: ``for hook in
-    sys.path_hooks``, the second of ``for i, hook in enumerate(sys.path_hooks)``), an
-    assignment's of one taken out of them (``_takes_path_hook``: ``hook = sys.path_hooks[0]``),
-    or the unstarred names of an unpacking among them (``first, *rest = sys.path_hooks``). Each
-    call of a path hook makes a search path entry's finder as the disk stands (``zipimporter``
-    reads the archive's directory as it is made): a read, called or held as a value, which its
-    taker may call (``map(hook, entries)``)."""
+    sys.path_hooks``, the second of ``for i, hook in enumerate(sys.path_hooks)``), a binding
+    statement's (``bound_to``) of one taken out of them (``_takes_path_hook``: ``hook =
+    sys.path_hooks[0]``), or the unstarred names of an unpacking of them (``first, *rest =
+    sys.path_hooks``). Each call of a path hook makes a search path entry's finder as the disk
+    stands (``zipimporter`` reads the archive's directory as it is made): a read, called or held
+    as a value, which its taker may call (``map(hook, entries)``)."""
     found = set[str]()
     for node in nodes:
+        for target, value in bound_to(node):
+            match target:
+                case ast.Name(id=name) if _takes_path_hook(value, lists):
+                    found.add(name)
+                case ast.Tuple(elts=parts) | ast.List(elts=parts) if _holds_path_hooks(
+                    value, lists
+                ):
+                    found.update(part.id for part in parts if isinstance(part, ast.Name))
+                case _:
+                    pass
         match node:
             case (
                 ast.For(target=ast.Name(id=name), iter=held)
@@ -1559,21 +1567,6 @@ def _path_hooks(nodes: Iterable[ast.AST], lists: frozenset[str]) -> frozenset[st
                 and enumerated.args
                 and _holds_path_hooks(enumerated.args[0], lists)
             ):
-                found.add(name)
-            case ast.Assign(targets=targets, value=value) if _takes_path_hook(value, lists):
-                found.update(target.id for target in targets if isinstance(target, ast.Name))
-            case ast.Assign(targets=targets, value=value) if _holds_path_hooks(value, lists):
-                found.update(
-                    part.id
-                    for target in targets
-                    if isinstance(target, ast.Tuple | ast.List)
-                    for part in target.elts
-                    if isinstance(part, ast.Name)
-                )
-            case (
-                ast.AnnAssign(target=ast.Name(id=name), value=ast.expr() as value)
-                | ast.NamedExpr(target=ast.Name(id=name), value=value)
-            ) if _takes_path_hook(value, lists):
                 found.add(name)
             case _:
                 pass
@@ -2322,10 +2315,8 @@ class _ReadScan:
                 return False
             case ast.Compare():
                 return False
-            case ast.NamedExpr(target=ast.Name()):
-                return in_class
-            case ast.Assign(targets=targets):
-                return in_class or not all(isinstance(target, ast.Name) for target in targets)
+            case parent if parent is not None and (bound := bound_to(parent)):
+                return in_class or not all(isinstance(target, ast.Name) for target, _ in bound)
             case _:
                 return True
 
@@ -2338,7 +2329,7 @@ class _ReadScan:
         or a constant's does not (``subprocess.PIPE``), or one its module lists by name, a starter
         class included (``multiprocessing.Process``, ``_HELD_CLASSES``: ``subprocess.Popen``). Its
         callers leave out a part of an annotation that only names a type (``_names_raw_read``),
-        and ``raw_aliases`` gives only the value of an ``=`` or a ``:=``, which is none."""
+        and ``raw_aliases`` gives only the value of a binding statement, which is none."""
         receiver, name = node.value, node.attr
         modules = self.modules_at(node, scope)
         if name in _KEYWORD_ONLY_READS or not (

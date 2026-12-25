@@ -542,8 +542,9 @@ prompt keeps reading, and the second ends the prompt with terminal echo restored
 calls `read_by_hash` in its worker ends the prompt at the first Ctrl-C. A prompt that no Ctrl-C
 reaches, such as one on a thread a program started, ends when you press Enter. If the process
 ends while that prompt reads on a daemon thread, terminal echo stays off, and a prompt that
-reads stdin itself (below) also leaves the terminal non-canonical, so reads there no longer wait
-for a line until something resets it (`stty sane`).
+reads stdin itself (below) also leaves the terminal non-canonical: until something resets it
+(`stty sane`), a read there returns at once with nothing, which a program takes as the end of
+its input.
 
 Where no `/dev/tty` opens and stdin is a terminal, every prompt reads the code as a `pivot repro`
 prompt does there, at the terminal opened by its name or at stdin itself: one in `pivot status`, a
@@ -555,9 +556,10 @@ terminal's end-of-line characters, and Ctrl-D, which on an empty line ends the i
 next before Ctrl-C, Ctrl-\, Ctrl-Z, Ctrl-S or Ctrl-Q does not make that key text there: the
 terminal still acts on it. On macOS, `^T` and `^R` are typed as text there, and word erase takes a
 word as Linux does, not up to the last blank. A hangup of that terminal is not seen on macOS, nor
-on gVisor on any route, so the prompt waits for Ctrl-C or, in a `pivot repro`, for the run's stop;
-such a process mostly has no controlling terminal, so the hangup sends it no SIGHUP. Linux's rule
-that a NUL ends a line where `VEOL` is unset does not apply there.
+on gVisor on any route. Such a process mostly has no controlling terminal, so neither a hangup nor
+a `^C` typed at that terminal reaches it: the terminal takes the `^C` and signals its own
+foreground process group. The prompt then waits for a line, the end of input, a SIGINT sent to the
+process, or, in a `pivot repro`, the run's stop.
 
 **GCS** uses Application Default Credentials:
 
