@@ -5145,13 +5145,6 @@ def test_a_class_body_addition_that_binds_overlay_state_or_makes_one_fails_the_g
 
 
 _PINNED_PARAMETERS = {("remote/terminal.py", "_open", "path"): ["parameter"]}
-"""Each name a listed read reads whose binding the guard pins, by module, function and name, with
-how that function binds it (``_helper_name_bindings``): ``_open``'s ``os.open(path, ...)``
-(``TERMINAL_PATH``) opens what its caller gives only while ``path`` is bound as its parameter
-alone, so the callers' keys (``_open('/dev/tty')``, ``TERMINAL``) pin the path it opens. Any
-other binding of it in ``_open`` (an assignment, an augmented one, a ``:=``, a loop, a ``with``
-or an ``except`` target, a ``global``) keeps the listed key's text while it opens another path
-(the limit ``OUTSIDE`` names)."""
 
 
 def _helper_pinned_parameters(
@@ -5681,28 +5674,32 @@ def test_a_subclass_of_a_read_that_lets_its_base_read_is_reported(
 
 
 @pytest.mark.parametrize(
-    ("source", "reaching"),
+    ("source", "subclasses", "named_readers"),
     [
         pytest.param(
             "class Kept(restored_archive.Loader):\n    def get_data(self, pathname):\n"
             + "        return super(restored_archive.Loader, self).get_data(pathname)\n",
             ["Kept"],
+            [],
             id="a-subclass-of-the-loader-in-another-module-reaching-zipimporters-through-super",
         ),
         pytest.param(
             "class Kept(restored_archive.Loader):\n    def get_data(self, pathname):\n"
             + "        return super().get_data(pathname)\n",
             ["Kept"],
+            [],
             id="a-subclass-of-the-loader-in-another-module-calling-super",
         ),
         pytest.param(
             "def peek(loader, name):\n"
             + "    return restored_archive._ZIPIMPORTER.get_data(loader, name)\n",
+            [],
             ["peek"],
             id="a-function-of-another-module-calling-zipimporters-through-the-loaders-module",
         ),
         pytest.param(
             "class Kept(restored_archive.Loader):\n    pass\n",
+            [],
             [],
             id="control-a-subclass-of-the-loader-in-another-module",
         ),
@@ -5713,7 +5710,8 @@ def test_a_subclass_of_a_reads_subclass_in_another_module_is_held_too(
     reads: dict[str, Reads],
     read_contexts: dict[str, ReadContext],
     source: str,
-    reaching: list[str],
+    subclasses: list[str],
+    named_readers: list[str],
 ) -> None:
     """A class of another guarded module whose base is ``restored_archive.Loader`` is held as
     ``Loader`` is (``_helper_reaching_subclasses``, given the reads of every module's classes),
@@ -5730,10 +5728,12 @@ def test_a_subclass_of_a_reads_subclass_in_another_module_is_held_too(
     tree = ast.parse("from pivot import restored_archive\n\n\n" + source)
     found = decide_path_scan.module_reads(read_contexts["view_finder.py"], tree)
 
-    assert [
-        *_helper_reaching_subclasses(tree, found, outer).reaching,
-        *_helper_base_reads_named(tree),
-    ] == reaching, "a subclass of the loader in another module runs none of zipimporter's code"
+    assert _helper_reaching_subclasses(tree, found, outer).reaching == subclasses, (
+        "report each subclass that reaches the loader's reading code in another module"
+    )
+    assert _helper_base_reads_named(tree) == named_readers, (
+        "report each function that names zipimport's reading methods through the loader's module"
+    )
 
 
 _HELD_METHOD = (

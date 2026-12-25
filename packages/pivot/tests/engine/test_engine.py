@@ -84,7 +84,7 @@ from tests import helpers
 from tests.remote import moto_remote, pseudo_terminal
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping
+    from collections.abc import Awaitable, Callable, Collection, Generator, Iterable, Mapping
 
     from anyio.streams.memory import MemoryObjectSendStream
     from pytest_mock import MockerFixture
@@ -3257,7 +3257,13 @@ class _HelperRefusal:
         self.refused = threading.Event()
         self._lock = threading.Lock()
 
-    def __call__(self, *_args: object) -> None:
+    def __call__(
+        self,
+        root: pathlib.Path | None,
+        loader_modules: Collection[str],
+        children: Mapping[str, admission.ChildModules],
+        foresee: lock.ForeseenStores | None,
+    ) -> None:
         error = exceptions.HiddenDependencyError(_HELPER_HIDDEN)
         with self._lock:
             self.raised.append(error)
@@ -3291,7 +3297,13 @@ class _HelperRunPool:
         self._queue = _HelperOutputQueue()
         self._shutdown = threading.Event()
 
-    async def start(self, **_options: object) -> None:
+    async def start(
+        self,
+        *,
+        max_workers: int,
+        loader_modules: Collection[str],
+        idle_timeout_s: float | None = None,
+    ) -> None:
         self.starts += 1
         if self._on_start is not None:
             await self._on_start()
@@ -6355,7 +6367,12 @@ async def test_a_run_cancelled_while_the_pool_spawns_its_output_manager_ends_aft
     spawn_may_end = threading.Event()
     submitted = list[object]()
 
-    def _check(*_args: object) -> None:
+    def _check(
+        root: pathlib.Path | None,
+        loader_modules: Collection[str],
+        children: Mapping[str, admission.ChildModules],
+        foresee: lock.ForeseenStores | None,
+    ) -> None:
         order.append("check")
 
     def _held_spawn() -> _HelperManager:

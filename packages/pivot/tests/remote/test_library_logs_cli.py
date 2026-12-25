@@ -224,9 +224,17 @@ def test_the_cli_setting_up_while_another_thread_handles_a_reads_record_gives_it
     started_with = root.handlers
     walked = [*started_with]
     untouched = logging.getLogger("library.reads").handlers
-    with conftest.isolated_pivot_dir(runner, tmp_path):
-        runner.invoke(cli.cli, ["--quiet", "list"])
+    try:
+        with conftest.isolated_pivot_dir(runner, tmp_path) as project:
+            (project / "pipeline.py").write_text(_EMPTY_PIPELINE)
+            result = runner.invoke(cli.cli, ["--quiet", "list"])
+        released = done.is_set()
+    finally:
+        done.set()
+        reader.join(10)
 
+    assert result.exit_code == 0, result.output
+    assert released, "the CLI setup did not release the read before cleanup"
     assert pausing.let_go, "the row did not let the record go on"
     assert not reader.is_alive(), "the read's thread did not end"
     assert kept == ["WARNING: X: logged as the CLI sets up"]
@@ -238,6 +246,7 @@ def _helper_reading_then_setting_up(
     reader: threading.Thread,
     go: threading.Event,
     done: threading.Event,
+    paused: list[bool],
     verbose: bool,
     quiet: bool,
 ) -> None:
@@ -245,10 +254,12 @@ def _helper_reading_then_setting_up(
     handler (`go`), then the CLI's setup of its logging; the record then goes on (`done`) and the
     read ends."""
     reader.start()
-    go.wait(10)
-    _SETUP_LOGGING(verbose, quiet)
-    done.set()
-    reader.join(10)
+    try:
+        paused.append(go.wait(10))
+        _SETUP_LOGGING(verbose, quiet)
+    finally:
+        done.set()
+        reader.join(10)
 
 
 @pytest.mark.parametrize(
@@ -282,7 +293,8 @@ def test_a_read_opened_in_the_cli_keeps_one_line_of_a_record_walking_as_the_cli_
         args=(kept, "X: logged as the CLI sets up"),
         daemon=True,
     )
-    setting_up = functools.partial(_helper_reading_then_setting_up, reader, go, done)
+    started = list[bool]()
+    setting_up = functools.partial(_helper_reading_then_setting_up, reader, go, done, started)
     monkeypatch.setattr(cli, "_setup_logging", setting_up)
 
     with conftest.isolated_pivot_dir(runner, tmp_path) as project:
@@ -290,6 +302,7 @@ def test_a_read_opened_in_the_cli_keeps_one_line_of_a_record_walking_as_the_cli_
         result = runner.invoke(cli.cli, ["--quiet", "list"])
 
     assert result.exit_code == 0, result.output
+    assert started == [True], "the reader did not pause before the CLI set up logging"
     assert (go.is_set(), pausing.let_go) == (True, True), (
         "the record did not pause, or was not let go on"
     )

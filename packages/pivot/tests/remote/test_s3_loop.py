@@ -43,6 +43,8 @@ if TYPE_CHECKING:
     import types
     from collections.abc import Callable, Coroutine, Iterator, Mapping
 
+    from _typeshed import TraceFunction
+
 # The MFA codes moto's STS refuses, or answers only once the test lets it (`_helper_sts`).
 _REFUSED_CODE, _HELD_CODE = "000000", "222222"
 
@@ -673,11 +675,55 @@ def _helper_tracing() -> Iterator[None]:
     def untraced(_frame: types.FrameType, _event: str, _arg: object) -> None:
         return None
 
+    previous = sys.gettrace()
     sys.settrace(untraced)
     try:
         yield
     finally:
-        sys.settrace(None)
+        sys.settrace(previous)
+
+
+def _helper_trace_target() -> str:
+    return "traced"
+
+
+def _helper_trace_interrupted() -> str:
+    prompter = _helper_interrupted_as_it_returns([], threading.current_thread().name)
+    code = prompter("MFA code: ")
+    return code
+
+
+@pytest.mark.parametrize(
+    ("work", "ending"),
+    [
+        pytest.param(_helper_trace_target, contextlib.nullcontext(), id="normal"),
+        pytest.param(
+            _helper_trace_interrupted, pytest.raises(KeyboardInterrupt), id="trace-raises"
+        ),
+    ],
+)
+def test_tracing_helper_restores_recording_of_later_calls(
+    work: Callable[[], str], ending: contextlib.AbstractContextManager[object]
+) -> None:
+    recorded = list[str]()
+
+    def recording(frame: types.FrameType, event: str, _arg: object) -> TraceFunction | None:
+        if frame.f_code is _helper_trace_target.__code__:
+            recorded.append(event)
+            return recording
+        return None
+
+    previous = sys.gettrace()
+    sys.settrace(recording)
+    try:
+        with ending, _helper_tracing():
+            work()
+        recorded.clear()
+        assert _helper_trace_target() == "traced"
+    finally:
+        sys.settrace(previous)
+
+    assert recorded == ["call", "line", "return"]
 
 
 def _helper_pool_threads_left() -> list[str]:

@@ -81,8 +81,8 @@ LOOKUP = _thread._local()
 # the archive as the run leaves it. Pivot cannot tell a replacement of such a name that hands each
 # read on to zipimport's own from one that opens the file itself, so where the program replaced any,
 # the importer reads the archive as the disk stood before the run, its table and bytes alike
-# (`data_path_replaced`). Off the data path are `_unpack_uint16`, `_unpack_uint32`, `_unpack_uint64`,
-# `_get_decompress_func`, `_compile_source`, `_normalize_line_endings`,
+# (`data_path_replaced`). Off the data path are `_unpack_uint16`, `_unpack_uint32`,
+# `_unpack_uint64`, `_get_decompress_func`, `_compile_source`, `_normalize_line_endings`,
 # `_get_mtime_and_size_of_source`, `find_spec`, `is_package` and `exec_module`
 # (Python's `_LoaderBasics.exec_module`), and every name not listed: zipimport's own code for each
 # opens no file and hands Pivot no table or bytes. A replacement of one keeps the run's answer
@@ -875,8 +875,8 @@ class _RestoredIo:
         self._restored: Restored | None = restored
 
     def found(self, path: str) -> "tuple[Read, int] | None":
-        """The reads and size `open_code` of `path` uses for bytes as the run leaves them; None where
-        it opens the disk. Raises the error `restored` raises for `path`."""
+        """The reads and size `open_code` of `path` uses for bytes as the run leaves them; None
+        where it opens the disk. Raises the error `restored` raises for `path`."""
         if path == self._archive:
             return self._read, self._size
         return None if self._restored is None else self._restored(path)
@@ -897,8 +897,8 @@ _BLOCK = 2**16
 
 
 class _RestoredFile:
-    """An archive's bytes as the run leaves them, read as a file by zipimport: positioned reads, with
-    a file's error for a position before its start. A read under `_BLOCK` reads that block once,
+    """An archive's bytes as the run leaves them, read as a file by zipimport: positioned reads,
+    with a file's error for a position before its start. A read under `_BLOCK` reads that block once,
     as zipimport reads a directory a few dozen bytes at a time and a read through a view opens
     the file again each time."""
 

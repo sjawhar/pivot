@@ -171,6 +171,11 @@ Use one-shot fault injection so cleanup can finish without a second injected int
 - Critical files (100%): `fingerprint.py`, `lock.py`, `dag.py`, `scheduler.py`
 - CLI/explain: 80-85% acceptable
 
+Tests that install a trace callback save `sys.gettrace()` and restore it in `finally`, including
+when the callback raises. Clearing it instead disables coverage collection for later tests on
+the same worker thread. Keep the previous callback on new threads too: coverage may install
+one through the thread startup hook.
+
 ## Fingerprint Tests
 
 All fingerprint tests live in `tests/fingerprint/`. Before modifying fingerprinting behavior, consult `tests/fingerprint/README.md` for the change detection matrix. Update it when adding tests.

@@ -3395,6 +3395,7 @@ def test_an_interrupt_anywhere_before_a_parent_lookup_runs_program_code_leaves_n
     while True:
         reached.clear()
         overlay = _helper_parent_overlay(tmp_path, archive)
+        previous = sys.gettrace()
         sys.settrace(_helper_interrupting(after, reached))
         try:
             overlay.path_spec("rr_lookup", [str(archive)])
@@ -3402,7 +3403,7 @@ def test_an_interrupt_anywhere_before_a_parent_lookup_runs_program_code_leaves_n
         except KeyboardInterrupt:
             interrupted = True
         finally:
-            sys.settrace(None)
+            sys.settrace(previous)
         state = (
             _helper_directory_cache() is cache,
             _helper_untouched_modules(),

@@ -320,11 +320,12 @@ def _helper_paused_once(
         return None
 
     def calling() -> None:
+        previous = sys.gettrace()
         sys.settrace(global_trace)
         try:
             given.append(call())
         finally:
-            sys.settrace(None)
+            sys.settrace(previous)
 
     thread = threading.Thread(target=calling)
     thread.start()
