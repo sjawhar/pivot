@@ -216,9 +216,9 @@ def test_a_settle_prompt_at_a_terminal_that_takes_no_output_after_the_prompt_rea
 ) -> None:
     """The terminal takes no output once a settle's prompt showed, its queue full while its user
     reads none of it (`_helper_holds_output_after_the_prompt`), as after Ctrl-S: the end of the
-    prompt's line waits for the user, who reads what the terminal holds only once the code was
-    read and echo is on again, and the code is the answer, echo on after, as
-    `getpass` waits there. An error that ended the prompt is the answer compared."""
+    prompt's line waits for the user, who reads what the terminal holds only once the code was read
+    and echo is on again, and the code is the answer, echo on after, as `getpass` waits there. An
+    error that ended the prompt is the answer compared."""
     prompt = _PROMPT.encode()
     user = threading.Thread(
         target=_helper_holds_output_after_the_prompt, args=(terminal, prompt), daemon=True

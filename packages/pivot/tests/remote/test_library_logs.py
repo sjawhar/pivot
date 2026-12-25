@@ -26,6 +26,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from types import TracebackType
 
+    from tests.remote.conftest import ModuleLockHolder
+
 
 class _Shown(logging.Handler):
     """A root handler that filters as the CLI's stderr handler does (`library_logs.shown`): the
@@ -43,19 +45,53 @@ class _Shown(logging.Handler):
 
 class _Ending(logging.Handler):
     """A root handler of the program's that, as it handles the record whose message is `message`,
-    lets another read's block end (`leave`) and waits until it has (`left`)."""
+    lets another read's block end (`leave`) and waits until it has (`left`). `other_left` is
+    whether that wait ended by `left`, which the row asserts, as an assertion here would fail the
+    logging call, not the row."""
 
     def __init__(self, message: str, leave: threading.Event, left: threading.Event) -> None:
         super().__init__()
         self._message: str = message
         self._leave: threading.Event = leave
         self._left: threading.Event = left
+        self.other_left: bool | None = None
 
     @override
     def emit(self, record: logging.LogRecord) -> None:
         if record.getMessage() == self._message:
             self._leave.set()
-            assert self._left.wait(10), "the other read's block did not end"
+            self.other_left = self._left.wait(10)
+
+
+def _helper_read_held_open(
+    opened: threading.Event, may_end: threading.Event, ended: threading.Event, kept: list[str]
+) -> None:
+    """A settle read that tells `opened` once its block is open and ends once `may_end` is set;
+    its lines go on `kept`, and then it tells `ended`."""
+    with library_logs.kept_for_stage() as lines:
+        opened.set()
+        may_end.wait(10)
+    kept.extend(lines)
+    ended.set()
+
+
+def _helper_read_logging(kept: list[str], message: str) -> None:
+    """A settle read whose library logs a WARNING of `message`; its lines go on `kept`."""
+    with library_logs.kept_for_stage() as lines:
+        logging.getLogger("library.reads").warning(message)
+    kept.extend(lines)
+
+
+def _helper_read_logging_when_let(
+    opened: threading.Event, may_log: threading.Event, kept: list[str], message: str
+) -> None:
+    """A settle read that tells `opened` once its block is open, and whose library logs a
+    WARNING of `message` once `may_log` is set; its lines go on `kept`."""
+    with library_logs.kept_for_stage() as lines:
+        opened.set()
+        may_log.wait(10)
+        logging.getLogger("library.reads").warning(message)
+    kept.extend(lines)
 
 
 def test_a_library_warning_of_a_settle_read_keeps_its_line_while_another_reads_block_ends(
@@ -69,33 +105,26 @@ def test_a_library_warning_of_a_settle_read_keeps_its_line_while_another_reads_b
     root = logging.getLogger()
     a_in, a_leave, a_left = threading.Event(), threading.Event(), threading.Event()
     shown = _Shown()
-    monkeypatch.setattr(root, "handlers", [shown, _Ending("B: a library warning", a_leave, a_left)])
+    ending = _Ending("B: a library warning", a_leave, a_left)
+    monkeypatch.setattr(root, "handlers", [shown, ending])
     caplog.set_level(logging.INFO)
-    kept: dict[str, list[str]] = {}
-
-    def read_a() -> None:
-        with library_logs.kept_for_stage() as lines:
-            a_in.set()
-            a_leave.wait(10)
-        kept["a"] = lines
-        a_left.set()
-
-    def read_b() -> None:
-        with library_logs.kept_for_stage() as lines:
-            logging.getLogger("botocore.credentials").warning("B: a library warning")
-        kept["b"] = lines
-
-    a = threading.Thread(target=read_a, daemon=True)
+    kept_a, kept_b = list[str](), list[str]()
+    a = threading.Thread(
+        target=_helper_read_held_open, args=(a_in, a_leave, a_left, kept_a), daemon=True
+    )
     a.start()
     assert a_in.wait(10), "read A's block did not open"
-    b = threading.Thread(target=read_b, daemon=True)
+    b = threading.Thread(
+        target=_helper_read_logging, args=(kept_b, "B: a library warning"), daemon=True
+    )
     b.start()
     b.join(10)
     a_leave.set()
     a.join(10)
 
+    assert ending.other_left, "read A's block did not end"
     assert not (a.is_alive() or b.is_alive()), "a read's thread did not end"
-    assert kept == {"a": [], "b": ["WARNING: B: a library warning"]}
+    assert (kept_a, kept_b) == ([], ["WARNING: B: a library warning"])
     assert shown.messages == []
 
 
@@ -111,24 +140,16 @@ def test_the_reads_handler_stands_on_the_root_until_the_last_open_read_ends(
     caplog.set_level(logging.INFO)
     a_in, b_in, a_out = threading.Event(), threading.Event(), threading.Event()
     kept = list[str]()
-
-    def read_a() -> None:
-        with library_logs.kept_for_stage():
-            a_in.set()
-            b_in.wait(10)
-        a_out.set()
-
-    def read_b() -> None:
-        with library_logs.kept_for_stage() as lines:
-            b_in.set()
-            a_out.wait(10)
-            logging.getLogger("library.reads").warning("B: logged after A ended")
-        kept.extend(lines)
-
-    a = threading.Thread(target=read_a, daemon=True)
+    a = threading.Thread(
+        target=_helper_read_held_open, args=(a_in, b_in, a_out, list[str]()), daemon=True
+    )
     a.start()
     assert a_in.wait(10), "read A's block did not open"
-    b = threading.Thread(target=read_b, daemon=True)
+    b = threading.Thread(
+        target=_helper_read_logging_when_let,
+        args=(b_in, a_out, kept, "B: logged after A ended"),
+        daemon=True,
+    )
     b.start()
     b.join(10)
     a.join(10)
@@ -320,13 +341,9 @@ def test_a_record_handled_on_another_thread_as_a_read_ends_reaches_each_root_han
     ending = _Ending("X: logged as the read ends", leave, left)
     after = _Shown()
 
-    def read() -> None:
-        with library_logs.kept_for_stage():
-            opened.set()
-            leave.wait(10)
-        left.set()
-
-    reader = threading.Thread(target=read, daemon=True)
+    reader = threading.Thread(
+        target=_helper_read_held_open, args=(opened, leave, left, list[str]()), daemon=True
+    )
     reader.start()
     assert opened.wait(10), "the read's block did not open"
     root.addHandler(ending)
@@ -340,6 +357,7 @@ def test_a_record_handled_on_another_thread_as_a_read_ends_reaches_each_root_han
     other.join(10)
     reader.join(10)
 
+    assert ending.other_left, "the read did not end"
     assert not (other.is_alive() or reader.is_alive()), "a thread did not end"
     assert after.messages == ["X: logged as the read ends"], "the record skipped a root handler"
     assert root.handlers == [ending, after]
@@ -348,39 +366,53 @@ def test_a_record_handled_on_another_thread_as_a_read_ends_reaches_each_root_han
 def test_a_reads_start_and_end_wait_while_another_thread_holds_loggings_module_lock(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
-    hold_the_module_lock: Callable[[], tuple[threading.Thread, threading.Event]],
+    hold_the_module_lock: Callable[[], ModuleLockHolder],
+    reaching_the_module_lock: Callable[[], threading.Event],
 ) -> None:
     """Another thread holds logging's module lock, as `logging.getLogger` does while it makes a
-    logger. A settle read's block opens only once that thread lets the lock go, and, the lock
-    held again, ends only once it is let go: the reads' handler goes on and off the root under
-    the lock `logging.Logger.addHandler` and `logging.basicConfig` take."""
+    logger. Once a settle read's start has begun to take that lock, its block has not opened, and
+    it opens once the lock is let go; the lock held again, once the read's end has begun to take
+    it, the read has not ended, and it ends once the lock is let go: the reads' handler goes on
+    and off the root under the lock `logging.Logger.addHandler` and `logging.basicConfig` take."""
     root = logging.getLogger()
     monkeypatch.setattr(root, "handlers", [])
     caplog.set_level(logging.WARNING)
     opened, may_end, ended = threading.Event(), threading.Event(), threading.Event()
-
-    def read() -> None:
-        with library_logs.kept_for_stage():
-            opened.set()
-            may_end.wait(10)
-        ended.set()
-
-    holder, release = hold_the_module_lock()
-    reader = threading.Thread(target=read, daemon=True)
+    at_the_start = hold_the_module_lock()
+    start_reached = reaching_the_module_lock()
+    reader = threading.Thread(
+        target=_helper_read_held_open, args=(opened, may_end, ended, list[str]()), daemon=True
+    )
     reader.start()
-    opened_while_held = opened.wait(0.3)
-    release.set()
-    holder.join(10)
-    assert opened.wait(10), "the read's block did not open"
-    holder, release = hold_the_module_lock()
+    start_reached_the_lock = start_reached.wait(10)
+    opened_while_held = opened.is_set()
+    at_the_start.release.set()
+    at_the_start.thread.join(10)
+    opened_once_let_go = opened.wait(10)
+    at_the_end = hold_the_module_lock()
+    end_reached = reaching_the_module_lock()
     may_end.set()
-    ended_while_held = ended.wait(0.3)
-    release.set()
-    holder.join(10)
+    end_reached_the_lock = end_reached.wait(10)
+    ended_while_held = ended.is_set()
+    at_the_end.release.set()
+    at_the_end.thread.join(10)
     reader.join(10)
 
-    assert not (holder.is_alive() or reader.is_alive()), "a thread did not end"
-    assert (opened_while_held, ended_while_held) == (False, False)
+    assert not any(
+        thread.is_alive() for thread in (at_the_start.thread, at_the_end.thread, reader)
+    ), "a thread did not end"
+    assert (opened_while_held, opened_once_let_go, ended_while_held, ended.is_set()) == (
+        False,
+        True,
+        False,
+        True,
+    )
+    assert (start_reached_the_lock, end_reached_the_lock) == (True, True), (
+        "the read's start or end did not take logging's module lock"
+    )
+    assert (at_the_start.let_go, at_the_end.let_go) == (True, True), (
+        "the row did not let logging's module lock go"
+    )
     assert root.handlers == []
 
 
@@ -394,6 +426,20 @@ def _helper_programs_last_resort(monkeypatch: pytest.MonkeyPatch, err: io.String
     resort = logging.StreamHandler(err)
     resort.setLevel(logging.WARNING)
     monkeypatch.setattr(logging, "lastResort", resort)
+
+
+def _helper_read_logging_own_then_library(
+    inside: threading.Event, logged: threading.Event, waited: list[bool], kept: list[str]
+) -> None:
+    """A settle read that tells `inside` once its block is open and, once `logged` is set, logs
+    a warning of Pivot's own and then one of a library; whether its wait ended by `logged` goes
+    on `waited`, and its lines on `kept`."""
+    with library_logs.kept_for_stage() as lines:
+        inside.set()
+        waited.append(logged.wait(10))
+        logging.getLogger("pivot.remote.run_cache").warning("own, inside the block")
+        logging.getLogger("library.reads").warning("library, inside the block")
+    kept.extend(lines)
 
 
 @pytest.mark.parametrize(
@@ -424,17 +470,12 @@ def test_a_program_with_no_logging_set_up_prints_every_record_but_a_reads_librar
     logging.getLogger("pivot.remote.run_cache").warning("own, before the block")
     logging.getLogger("library.reads").warning("library, before the block")
     inside, logged = threading.Event(), threading.Event()
-    kept: list[str] = []
-
-    def read() -> None:
-        with library_logs.kept_for_stage() as lines:
-            inside.set()
-            assert logged.wait(10), "the other thread's records were not logged"
-            logging.getLogger("pivot.remote.run_cache").warning("own, inside the block")
-            logging.getLogger("library.reads").warning("library, inside the block")
-        kept.extend(lines)
-
-    reader = threading.Thread(target=read, daemon=True)
+    waited, kept = list[bool](), list[str]()
+    reader = threading.Thread(
+        target=_helper_read_logging_own_then_library,
+        args=(inside, logged, waited, kept),
+        daemon=True,
+    )
     reader.start()
     assert inside.wait(10), "the read's block did not open"
     logging.getLogger("pivot.engine.engine").warning("p/other: remote run cache miss")
@@ -450,6 +491,7 @@ def test_a_program_with_no_logging_set_up_prints_every_record_but_a_reads_librar
     logging.getLogger("pivot.remote.run_cache").warning("own, after the block")
     logging.getLogger("library.reads").warning("library, after the block")
 
+    assert waited == [True], "the other thread's records were not logged"
     assert not (other.is_alive() or reader.is_alive()), "a thread did not end"
     assert err.getvalue().splitlines() == [
         "own, before the block",

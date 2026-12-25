@@ -218,11 +218,12 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   reads under 1 MiB; with an observer, as the predictions' module lookups make it, it reads the
   archive with Pivot's loader and records the archive's bytes as its bytes fact through the disk,
   or their digest through a view. An observed lookup through the disk of an archive rewritten with
-  another length just after it reads the archive's bytes takes the archive's size, directory,
-  member and bytes fact from that one read: it finds the module, its source and the bytes it
-  records in the archive as that read gave it. Through a view, an observed lookup after an
+  another length just before or just after it reads the archive's bytes takes the archive's size,
+  directory, member and bytes fact from that one read: it finds the module, its source and the bytes
+  it records in the archive as that read gave it. Through a view, an observed lookup after an
   unobserved one and a rewrite of the archive records the new file's digest and finds what a new
-  worker finds, and a first observed lookup opens the archive as often as an unobserved one.
+  worker finds, and a first observed lookup opens the archive through the view as often as an
+  unobserved one, and at least once.
 - **`../test_view_finder_left_process.py`** - A child whose report comes back once it ended,
   while a process it started keeps copies of the ask pipes open. A release pipe controls that
   process, and EOF on its exit pipe confirms that it ended.
@@ -366,18 +367,20 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   outside a read. A record made with `logging.makeLogRecord` inside a read raises nothing; a record
   a program makes and hands to a logger while a read is open, outside its block (the nearest logger
   above a name no logger has, the root, or a logger its name does not give), reaches the last resort
-  exactly where Python's own handling does. A record named by no logger that a program hands straight to the reads' handler is walked from the nearest logger above its name, else the root, so a handler there keeps the last resort from printing it. A read's line carries Python's traceback of a library
-  record, and a handler of the program's own, ahead of the read's handler or after it, writes the
-  traceback its own formatter gives. With `logging.lastResort` None, a record no handler takes while
-  a read is open gives Python's one warning that no handler could be found, naming the logger the
-  record was handed to. A program that hands records to another thread through a `QueueHandler`
-  filtered with `library_logs.shown` keeps a read's library records from the handler behind its
-  `QueueListener`. A program in its own process that, between two reads, replaces the record
-  factory, puts back the factory it saved, or takes every handler off the root leaves the second
-  read's capture on. The last read to end takes the reads' handler off the root. With two reads
-  overlapping, a WARNING logged after the first ended still gives the second its line, and the root
-  then holds the program's handlers alone; a read that opens while another is open puts back the
-  handler a program took off. A handler the program adds during a read, or a list of handlers it
+  exactly where Python's own handling does. A record named by no logger that a program hands
+  straight to the reads' handler is walked from the nearest logger above its name, else the root, so
+  a handler there keeps the last resort from printing it. A read's line carries Python's traceback
+  of a library record, and a handler of the program's own, ahead of the read's handler or after it,
+  writes the traceback its own formatter gives. With `logging.lastResort` None, a record no handler
+  takes while a read is open gives Python's one warning that no handler could be found, naming the
+  logger the record was handed to. A program that hands records to another thread through a
+  `QueueHandler` filtered with `library_logs.shown` keeps a read's library records from the handler
+  behind its `QueueListener`. A program in its own process that, between two reads, replaces the
+  record factory, puts back the factory it saved, or takes every handler off the root leaves the
+  second read's capture on. The last read to end takes the reads' handler off the root. With two
+  reads overlapping, a WARNING logged after the first ended still gives the second its line, and the
+  root then holds the program's handlers alone; a read that opens while another is open puts back
+  the handler a program took off. A handler the program adds during a read, or a list of handlers it
   puts in place, stays after the read. `logging.basicConfig` after a read ended sets up the
   program's handler, also after a read whose block raised as it opened or as it ended. A record
   another thread logs as a read ends still reaches each root handler. A read's start and end wait
@@ -386,16 +389,21 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
 - **`../remote/test_library_logs_cli.py`** - A settle read's block while the program runs Pivot's
   CLI in its own process. The CLI keeps the lines of an embedder's open read, and leaves no reads'
   handler once that read ended. A library record another thread is handling as the CLI sets up its
-  logging, whether the root's list shrinks or grows, gives the read one line; so does one a read opened inside the CLI logs, walking the list that read gave the root, as the CLI sets up; a record whose walk of
-  the root's list began before the CLI ran reaches each handler after the one it paused in; and a
-  read ending just as the CLI starts or sets up its logging leaves a walk under way its list. The
-  CLI changes no handler list in place, gives the root back its own list where nothing changed and a
-  new one otherwise, and keeps the reads' handler in its place, so a program's redacting handler
-  after it does not redact the read's line. The CLI's put-back of the root's handlers waits while
-  another thread holds logging's module lock; a logger first made during the CLI is emptied with a
-  new list, so a record another thread is handling through it still reaches each of its handlers;
-  and a start interrupted before it reached a logger leaves that logger its own list. A record the
-  CLI's own dispatcher hands the reads' handler is walked from the logger it was handed to.
+  logging, whether the root's list shrinks or grows, gives the read one line; so does a record
+  logged by a read opened inside the CLI, which walks the list that read gave the root as the CLI
+  sets up; a record whose walk of the root's list began before the CLI ran reaches each handler
+  after the one it paused in; and a read ending just as the CLI starts or sets up its logging leaves
+  a walk under way its list, and the root's list it then gets lacks the reads' handler. The CLI
+  changes no handler list in place, gives the root back its own list where nothing changed and a new
+  one otherwise, and keeps the reads' handler in its place, so a program's redacting handler after
+  it does not redact the read's line. A handler the program adds to a logger during the CLI goes on
+  the list the CLI gave that logger as it started, so a walk of that logger's list begun before the
+  CLI does not reach it, and the logger holds its own list again afterwards. The CLI's put-back of
+  the root's handlers waits while another thread holds logging's module lock; a logger first made
+  during the CLI is emptied with a new list, so a record another thread is handling through it still
+  reaches each of its handlers; and a start interrupted before it reached a logger leaves that
+  logger its own list. A record the CLI's own dispatcher hands the reads' handler is walked from the
+  logger it was handed to.
 - **`../remote/test_run_library_logs.py`** - A run's settle read shows no library record on the
   CLI's stderr at any level, `--verbose` too, and keeps a library WARNING for the stage's output; a
   restoring `pivot repro` prints no library line its rerun does not; through a credential process
@@ -470,9 +478,9 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   `pytest -s` too, so where Pivot's prompter is not the one asked, botocore's own `getpass` reads no
   developer's terminal, and a row's `getpass` stand-in is asked rather than stdin's terminal read;
   the `terminal` fixture's pseudo-terminal is `/dev/tty` for a row that asks for it.
-  Every row of `tests/remote/`, and `../test_object_answers.py`'s read row, is checked for a settle
-  read it leaves open: the `reads_closed` fixture (`tests/conftest.py`) fails that row by an error
-  at its teardown and closes the read, so no later row inherits it.
+  Every row of the suite is checked for a settle read it leaves open: the autouse `reads_closed`
+  fixture (`tests/conftest.py`) fails that row by an error at its teardown and closes the read, so
+  no later row inherits it.
 - **`../remote/test_prompts.py`** - A run's settle prompts (`prompts.on_the_main_loop`), at a
   pseudo-terminal that stands for `/dev/tty`: a code typed is the answer, and the terminal shows
   what `getpass` shows for the same prompt and code (the prompt, then the end of the line), echo on
@@ -484,9 +492,9 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   as `getpass` waits there; a terminal whose queue fills once the prompt showed holds the end of the
   prompt's line until the user reads, and the code is still the answer; a settle's prompt read at
   `/dev/tty`, or at stdin's terminal opened by its name, closes the descriptor its reader opened
-  once a code, the end of input or a Ctrl-C ends the read, echo on, and an interrupt that lands once
-  the reader opened `/dev/tty` or as the open's suppressing block ends, as it looks up the
-  encoding it shows the prompt in, leaves no descriptor open either; one Ctrl-C at the main thread
+  once a code, the end of input or a Ctrl-C ends the read, echo on; an interrupt that lands just
+  after the reader opened `/dev/tty`, as the open's suppressing block ends, or as it looks up the
+  encoding it shows the prompt in leaves no descriptor open either; one Ctrl-C at the main thread
   while a prompt reads ends it within 5 s with echo on, sets the run's stop, reaches the program's
   own SIGINT handler once (the handler again after the run), and fails that answer and one asked
   behind it as stopped, the second never shown; with no terminal and stdin at EOF the prompt is
@@ -780,10 +788,10 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   finds nothing (the accepted file-read case), while the import system's lookup through the overlay
   finds the module the writes make. An entry a stage's finder gives, of lib.zip restored or left as
   it stands, through records or a view, refuses the program's set or deletion of its `archive` or
-  `member` with the error the run's entry, a plain tuple, raises, so the later stage's read through
-  zipimport's own member reader gives the disk's pad.txt as the first did. A held finder's loader
-  rebound to a restored other.zip reads it through `get_data` and through its resource reader alike,
-  in a child and in Pivot's own process.
+  `member` with the error the run's entry, a plain tuple, raises, the entry itself named as the
+  error's object, so the later stage's read through zipimport's own member reader gives the disk's
+  pad.txt as the first did. A held finder's loader rebound to a restored other.zip reads it through
+  `get_data` and through its resource reader alike, in a child and in Pivot's own process.
 - **`../test_restored_load.py`** - The shared import lookup of predictions (`restored_load.Overlay`)
   over a child's records (`restored_records`) and the parent's view (`view_finder`): restored source
   runs and inspects itself as the same file's import does, an invalid one fails alike; a package

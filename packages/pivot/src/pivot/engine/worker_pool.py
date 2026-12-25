@@ -30,7 +30,8 @@ _FileStamp = tuple[int, int, int, int, int] | typing.Literal["under a file"]
 
 
 def _file_stamp(path: str) -> _FileStamp | None:
-    """Return the stat signature and content digest of a user-code file, or None if unreadable.
+    """Return the stat signature and content digest of a user-code file, "under a file" where a
+    file stands in its path, or None if it is unreadable.
 
     The digest catches an edit that leaves every timestamp unchanged: a filesystem with coarse
     timestamps, or one whose server clock lags, can stamp an edit with the time it already had.
@@ -57,7 +58,7 @@ def _stamped_file(path: str) -> str:
     archive, the first ancestor a stat reaches, so an edit of the archive replaces the workers that
     imported from it and each archive is stamped once however many modules came from it. A path
     no stat reaches for another cause, an archive removed since its member's stat included, stands
-    for itself, and stamps as unreadable. Running out of file descriptors propagates."""
+    for itself. Running out of file descriptors propagates."""
     reached = path
     while True:
         try:

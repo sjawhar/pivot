@@ -7,6 +7,7 @@ own, still shows its libraries' lines on stderr."""
 from __future__ import annotations
 
 import asyncio
+import functools
 import getpass
 import json
 import logging
@@ -91,6 +92,19 @@ async def _helper_logging_as_it_resolves(session: aiobotocore.session.AioSession
     return await _GET_CREDENTIALS(session)
 
 
+def _helper_noting(
+    handler: cli._StderrHandler,
+    noted: list[tuple[str, int, str]],
+    write: bool,
+    record: logging.LogRecord,
+) -> None:
+    """`cli._StderrHandler.emit` as a row stands it in: note `record` on `noted`, by logger,
+    level and message, and, where `write`, write it to stderr as the handler does."""
+    noted.append((record.name, record.levelno, record.getMessage()))
+    if write:
+        logging.StreamHandler.emit(handler, record)
+
+
 @pytest.mark.parametrize(
     ("read", "profile", "verbose", "libraries_shown"),
     [
@@ -123,12 +137,10 @@ def test_a_runs_settle_read_of_its_remote_shows_no_library_line(
     moto_remote.use_profile(tmp_path / "aws", monkeypatch, moto_remote.MFA_PROFILES, profile)
     url = moto_remote.s3(moto_services, monkeypatch).url
     shown = list[tuple[str, int, str]]()
-
-    def recorded(_handler: logging.Handler, record: logging.LogRecord) -> None:
-        shown.append((record.name, record.levelno, record.getMessage()))
-
     monkeypatch.setattr(getpass, "getpass", _helper_answered)
-    monkeypatch.setattr(cli._StderrHandler, "emit", recorded)
+    monkeypatch.setattr(
+        cli._StderrHandler, "emit", functools.partialmethod(_helper_noting, shown, False)
+    )
     monkeypatch.setattr(
         aiobotocore.session.AioSession, "get_credentials", _helper_logging_as_it_resolves
     )
@@ -159,12 +171,9 @@ def _helper_written(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, int, str
     """Each record the stderr handler a command sets up (`cli._setup_logging`) writes from now
     on, by logger, level and message; each is still written to stderr."""
     written = list[tuple[str, int, str]]()
-
-    def recorded(handler: cli._StderrHandler, record: logging.LogRecord) -> None:
-        written.append((record.name, record.levelno, record.getMessage()))
-        logging.StreamHandler.emit(handler, record)
-
-    monkeypatch.setattr(cli._StderrHandler, "emit", recorded)
+    monkeypatch.setattr(
+        cli._StderrHandler, "emit", functools.partialmethod(_helper_noting, written, True)
+    )
     return written
 
 

@@ -170,16 +170,17 @@ def tmp_path(tmp_path: pathlib.Path) -> Generator[pathlib.Path]:
     owner_access.restore_owner_access(tmp_path)
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def reads_closed() -> Generator[None]:
-    """Fail the row that leaves a settle read open (`library_logs.kept_for_stage`), and close
+    """Fail each row that leaves a settle read open (`library_logs.kept_for_stage`), and close
     what it left: the reads open are counted for the whole process, so a reader a row left
     hanging fails that row, by an error at its teardown, and no later one."""
     yield
     left = len(library_logs._TAKEN.reads)
     library_logs._TAKEN.reads.clear()
     root = logging.getLogger()
-    root.handlers = [handler for handler in root.handlers if handler is not library_logs._TAKEN]
+    if library_logs._TAKEN in root.handlers:
+        root.handlers = [handler for handler in root.handlers if handler is not library_logs._TAKEN]
     assert left == 0, f"the row left {left} settle read(s) open"
 
 

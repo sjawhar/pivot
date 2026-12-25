@@ -305,10 +305,11 @@ def _at_stdin() -> Iterator[_Opened]:
         raise NoTerminalError from error
     if not os.isatty(stdin):
         raise NoTerminalError
-    name = None
-    with contextlib.suppress(OSError):
-        name = os.ttyname(stdin)
-    with _open(name) as named:
+    try:
+        opened = _open(os.ttyname(stdin))
+    except OSError:
+        opened = _open(None)
+    with opened as named:
         yield (stdin, _on_stderr, False) if named is None else (named, _on_stderr, True)
 
 

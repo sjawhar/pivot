@@ -479,8 +479,8 @@ def _plain_logs() -> Generator[None]:
     logging call on another thread may be walking it. Each logger gets a new list as the
     invocation starts, so nothing in it changes the kept list; at its end each gets the kept list
     back where that list holds what it is to hold, else a new list. The root's lists hold the
-    handler of a settle read in the place it stood where a read is open then, and lack it where
-    none is (``library_logs.set_handlers``).
+    handler of a settle read exactly where a read is open then, in the place it stood in the list
+    given, else after the rest (``library_logs.set_handlers``).
     """
     loggers = _loggers()
     previous_handlers = {logger: (logger.handlers, logger.handlers.copy()) for logger in loggers}

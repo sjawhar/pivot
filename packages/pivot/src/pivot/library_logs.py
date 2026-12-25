@@ -15,25 +15,28 @@ records, and every record logged outside such a read, still show.
 The lines are taken by one handler on the root logger (`_TAKEN`). Each read, at its start, adds
 it where the root lacks it, a program having taken it off included, and the last open read to
 end takes it off again, keeping every handler the program added or put in place meanwhile; the
-CLI's start, setup and put-back of the handlers (`cli._plain_logs`, `cli._setup_logging`) leave
-it on the root's list where a read is open then, in the place it stood, and only there
-(`set_handlers`). While a read is open, `logging.basicConfig` without `force` configures
-nothing, since the root then holds a handler, and each record that reaches `_TAKEN` pays two
-walks: up the stack to the logger whose `callHandlers` hands it on, the whole stack where none
-does (`_handing`), and from that logger to the root (`_alone`). A record no other handler on
-that way takes is handled as Python 3.13's `Logger.callHandlers` handles one no handler took
-(`_unhandled`), from the logger the record's name gives where no `callHandlers` hands it on; a
-later Python's change there is not followed.
+CLI's start, setup and put-back of the handlers (`cli._plain_logs`, `cli._setup_logging`) keep
+it on the root's list exactly where a read is open then, in the place it stood in the list they
+give the root, else after the rest (`set_handlers`). While a read is open, `logging.basicConfig`
+without `force` configures nothing, since the root then holds a handler, and each record that
+reaches `_TAKEN`, but a library record logged in a read, pays two walks: up the stack to the
+logger whose `callHandlers` hands it on, the whole stack where none does (`_handing`), and from
+that logger toward the root, as far as the first logger that holds another handler (`_alone`).
+A record no other handler on that way takes is handled as Python 3.13's `Logger.callHandlers`
+handles one no handler took (`_unhandled`), from the logger the record's name gives where no
+`callHandlers` hands it on; a later Python's change there is not followed.
 
 A program that puts in place root handlers without `_TAKEN` while a read is open, as
-`logging.basicConfig(force=True)` does, keeps no line of that read's later library records:
-they go to the handlers it put on the root; where it put none, nowhere for a library whose
-loggers hold a handler of their own, as botocore's, boto3's and s3transfer's hold a
-`NullHandler`, and to stderr through `logging.lastResort` at WARNING and above for any other;
-none reaches the stage. The next read to open puts `_TAKEN` back. A program that saves the
-root's handlers while a read is open and puts them back once it has ended brings `_TAKEN` back
-with no read open, and it stays until the next read ends, so `logging.basicConfig` without
-`force` configures nothing meanwhile."""
+`logging.basicConfig(force=True)` does, keeps no line of the library records that read logs
+until `_TAKEN` is back: they go to the handlers it put on the root; where it put none, nowhere
+for a library whose loggers hold a handler of their own, as botocore's, boto3's and
+s3transfer's hold a `NullHandler`, and to stderr through `logging.lastResort` at WARNING and
+above for any other; none reaches the stage. The next read to open puts `_TAKEN` back, and so
+does a CLI invocation in the process while the read is open. A program that saves the root's
+handlers while a read is open and puts them back once it has ended brings `_TAKEN` back with no
+read open, and it stays until the next read ends or a CLI invocation in the process starts or
+sets up its logging, each of which takes it off where no read is open, so
+`logging.basicConfig` without `force` configures nothing meanwhile."""
 
 from __future__ import annotations
 

@@ -3016,6 +3016,16 @@ def _helper_deleting(entry: Any, name: str) -> None:
     delattr(entry, name)
 
 
+def _helper_edit_outcome(edit: "Callable[[Any], None]", entry: object) -> object:
+    """None where `edit` of `entry` passes, else its error's type, message and attribute name,
+    and whether the error names `entry` itself as its object."""
+    try:
+        edit(entry)
+    except AttributeError as error:
+        return type(error).__name__, str(error), error.name, error.obj is entry
+    return None
+
+
 @pytest.mark.parametrize(
     "edit",
     [
@@ -3046,8 +3056,9 @@ def test_an_entry_one_stages_finder_gives_refuses_the_programs_edit_as_the_runs_
     entry: the disk's pad.txt, as a start before the run reads it (the accepted file-read case).
     Between the stages the program sets or deletes the `archive` or the `member` of the entry it
     took in the first; that raises what the same edit of the run's entry, a plain tuple of
-    zipimport's own directory reader, raises, so the second stage's read gives the first one's,
-    never the restored table's offsets in the disk's bytes or the disk's rr_lookup.py."""
+    zipimport's own directory reader, raises, the entry itself named as the error's object, so the
+    second stage's read gives the first one's, never the restored table's offsets in the disk's
+    bytes or the disk's rr_lookup.py."""
     monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
     archive = tmp_path / "lib.zip"
     archive.write_bytes(replacement_rows._helper_stored(_LOOKUP_STANDING))
@@ -3061,10 +3072,10 @@ def test_an_entry_one_stages_finder_gives_refuses_the_programs_edit_as_the_runs_
     )
 
     _helper_kept_lookup(overlay, archive)
-    edited = _helper_outcome(lambda: edit(entries[0]))
+    edited = _helper_edit_outcome(edit, entries[0])
     _helper_kept_lookup(overlay, archive)
     ran_entry = cast("dict[str, object]", _OWN_READ_DIRECTORY(str(archive)))["pad.txt"]
-    ran = _helper_outcome(lambda: edit(ran_entry))
+    ran = _helper_edit_outcome(edit, ran_entry)
 
     assert (edited, reads) == (ran, [_LOOKUP_STANDING["pad.txt"], _LOOKUP_STANDING["pad.txt"]])
 

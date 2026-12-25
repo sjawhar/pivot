@@ -407,7 +407,6 @@ def _helper_library_then_failed_reads(key: str) -> bytes | None:
     raise ValueError(f"no reader for {key}")
 
 
-@pytest.mark.usefixtures("reads_closed")
 def test_a_failed_reads_warning_shows_where_a_run_keeps_its_libraries_records_for_the_stage(
     tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
 ) -> None:

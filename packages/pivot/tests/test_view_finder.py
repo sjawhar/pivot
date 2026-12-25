@@ -332,6 +332,21 @@ def test_a_lookup_in_a_large_untouched_archive_reads_its_directory_not_the_whole
     assert read < 2**20, read
 
 
+def _helper_rewriting_before(
+    backend: view_finder.ViewBackend,
+    path: str,
+    *,
+    held: "Callable[[view_finder.ViewBackend, str], bytes]",
+    archive: pathlib.Path,
+    data: bytes,
+) -> bytes:
+    """`ViewBackend.read_bytes`, where `archive` is rewritten as `data`, of another length, just
+    before the read: an edit outside the run's writes while a lookup reads the archive."""
+    if path == str(archive):
+        archive.write_bytes(data)
+    return held(backend, path)
+
+
 def _helper_rewriting_after(
     backend: view_finder.ViewBackend,
     path: str,
@@ -348,15 +363,25 @@ def _helper_rewriting_after(
     return answer
 
 
+@pytest.mark.parametrize(
+    ("rewriting", "reads_the_new_file"),
+    [
+        pytest.param(_helper_rewriting_before, True, id="before-the-read"),
+        pytest.param(_helper_rewriting_after, False, id="after-the-read"),
+    ],
+)
 def test_an_observed_lookup_through_the_disk_reads_an_archive_rewritten_as_it_reads_as_one_file(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rewriting: "Callable[..., bytes]",
+    reads_the_new_file: bool,
 ) -> None:
     """An observed lookup of `vr_za` through the disk, as a worker's lookup makes it, through a
     search path archive the run's writes leave untouched, which is rewritten with another length
-    just after the lookup reads its bytes, takes the archive's size, directory, member and bytes
-    fact from that one read: it finds the module, its source and the bytes it records in the
-    archive as that read gave it, never the new file read at the old one's size, nor the new
-    file's directory and source beside the old file's bytes."""
+    just before or just after the lookup reads its bytes, takes the archive's size, directory,
+    member and bytes fact from that one read: it finds the module, its source and the bytes it
+    records in the archive as that read gave it, never one file read at the other's size, nor the
+    new file's directory and source beside the old file's bytes."""
     root = tmp_path.resolve()
     archive, _key, _stores = _helper_untouched_archive(root, {"vr_za.py": b"A = 1\n"})
     standing = archive.read_bytes()
@@ -367,10 +392,7 @@ def test_an_observed_lookup_through_the_disk_reads_an_archive_rewritten_as_it_re
         view_finder.ViewBackend,
         "read_bytes",
         functools.partialmethod(
-            _helper_rewriting_after,
-            held=view_finder.ViewBackend.read_bytes,
-            archive=archive,
-            data=rewritten,
+            rewriting, held=view_finder.ViewBackend.read_bytes, archive=archive, data=rewritten
         ),
     )
     facts = dict[tuple[str, str], object]()
@@ -379,11 +401,12 @@ def test_an_observed_lookup_through_the_disk_reads_an_archive_rewritten_as_it_re
         "vr_za", [str(archive)], None, observe=functools.partial(_helper_noting_fact, facts)
     )
 
+    source, data = ("A = 2\n", rewritten) if reads_the_new_file else ("A = 1\n", standing)
     assert found is not None and isinstance(found.loader, restored_archive.Loader)
     assert (found.origin, found.loader.get_source("vr_za"), facts[("bytes", str(archive))]) == (
         str(archive / "vr_za.py"),
-        "A = 1\n",
-        standing,
+        source,
+        data,
     )
 
 
@@ -479,9 +502,9 @@ def test_an_observed_lookup_through_a_view_opens_an_archive_as_often_as_an_unobs
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A first lookup of `vr_za` through a prediction's view of lib.zip, which the run's writes
-    leave untouched, opens the archive as many times with an observer of its facts as without
-    one: the observed lookup takes the archive's size from the read that digests its bytes, and
-    opens it for no size of its own."""
+    leave untouched, opens the archive through the view (`View.open_regular`), and as many times
+    with an observer of its facts as without one: the observed lookup takes the archive's size
+    from the read that digests its bytes, and opens it for no size of its own."""
     root = tmp_path.resolve()
     archive, _key, _stores = _helper_untouched_archive(root, {"vr_za.py": b"A = 1\n"})
     monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
@@ -506,7 +529,7 @@ def test_an_observed_lookup_through_a_view_opens_an_archive_as_often_as_an_unobs
 
     origin = str(archive / "vr_za.py")
     assert [answers[False][0], answers[True][0]] == [origin, origin]
-    assert answers[True][1] == answers[False][1], answers
+    assert answers[True][1] == answers[False][1] > 0, answers
 
 
 def test_a_held_zipimporters_lookup_keeps_no_directory_a_later_lookup_lacks(

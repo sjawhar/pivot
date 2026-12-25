@@ -71,11 +71,9 @@ _OWN: "dict[str, Any]" = {
 }
 _GET_DATA_CODE = getattr(_OWN["_get_data"], "__code__", None)
 # What each child's overlay installed (`serve_data`) and has not taken back: zipimport's member
-# reader and directory reader as it serves them, by zipimport's name, each standing for
-# zipimport's own
+# and directory readers as it serves them, by zipimport's name, each standing for its own
 _SERVED: "list[dict[str, Callable[..., Any]]]" = []
-# The directory cache of this thread's parent lookup, as `cache`, which `archive_scope` sets while
-# the lookup runs
+# This thread's parent lookup's directory cache, as `cache`, which `archive_scope` sets
 LOOKUP = _thread._local()
 # zipimport's names on the data path: each whose own code, called through a reference the program
 # captured, opens the archive's file, itself or through zipimport's own `_get_data`,
@@ -90,11 +88,9 @@ LOOKUP = _thread._local()
 # listed: zipimport's own code for each opens no file and hands Pivot no table or bytes, so a
 # replacement of one keeps the run's answer wherever it leaves the archive's reads to zipimport's
 # code. `zipimporter.invalidate_caches` is one of them: zipimport's own drops the entry of the
-# directory cache the model reads (`Loader.invalidate_caches`). In Pivot's own process, program
-# code that runs inside a lookup and edits zipimport's directory cache or asks `pkgutil` acts on
-# the process as it stands, which the lookup does not follow (the case of a finder that is not
-# Python's own). A replacement off the path that opens the file itself, at offsets it was handed,
-# reads the disk with the restored table (the accepted file-read case).
+# directory cache the model reads (`Loader.invalidate_caches`). A replacement off the path that
+# opens the file itself, at offsets it was handed, reads the disk with the restored table (the
+# accepted file-read case).
 _DATA_PATH = (
     "_io",  # opens the archive's file
     "_read_directory",  # opens it to read its table
@@ -126,8 +122,7 @@ _DATA_PATH_HELD = tuple(_HOLDERS.get(name, (False, name, _REPLACED)) for name in
 
 
 def _holds_own(name: str) -> bool:
-    """Whether zipimport holds its own value of `name` (`_OWN`); never for a name it defined
-    none of, or whose value was already replaced as this module was imported."""
+    """Whether zipimport holds the value `_OWN` gives for `name`, never one marked `_REPLACED`."""
     held = _HOLDERS.get(name)
     if held is None:
         return False
@@ -146,9 +141,8 @@ def serve_data(restored: "Restored") -> "Callable[[], None] | None":
     program's replacement of zipimport code on the data path stands): one it held already for
     such an archive, read off the disk before this overlay was installed, is read again from
     those bytes, and one of an archive the writes remove is dropped. Give the function that sets
-    zipimport's own back where each name still holds the served reader. None where the program
-    replaced zipimport's member reader: that replacement runs as it is, reading what it reads
-    (the accepted file-read case)."""
+    zipimport's own back where each name still holds the served reader; None where the program
+    replaced zipimport's member reader, which then runs as it is (the accepted file-read case)."""
     if not _holds_own("_get_data"):
         return None
     names = vars(_zipimport)
@@ -187,9 +181,8 @@ def _served_reader(restored: "Restored") -> "MemberRead":
     """zipimport's member reader while a child's overlay is installed (`serve_data`): a function
     named as zipimport's own, which reads an entry over the bytes the run's writes leave at the
     archive's path as zipimport spells it (`restored`; `_Namespace`) where `_reads_restored` says
-    so, and any other entry with zipimport's own reader as it is, which reads the disk. A
-    relative path is read against the working directory of each read, as zipimport's open of it
-    is."""
+    so, and any other entry with zipimport's own reader as it is, which reads the disk. A relative
+    path is read against the working directory of each read, as zipimport's open of it is."""
     own = _OWN["_get_data"]
     held = dict[tuple[str, str], "MemberRead"]()
 
@@ -215,15 +208,14 @@ def _served_reader(restored: "Restored") -> "MemberRead":
 
 def _served_directory(restored: "Restored") -> "DirectoryRead":
     """zipimport's directory reader as Pivot serves it, named as zipimport's own: while a child's
-    overlay is installed (`serve_data`), and over the namespace of an archive the run's writes
-    restore (`_Namespace`), where `restored` is that namespace's `_io`. It reads the directory of
-    an archive whose bytes `restored` gives, those the run's writes leave at the path as
-    zipimport spells it, as a `_Table` of those bytes (`_restored_directory`), so the cache
-    zipimport's code reads holds the directory the run's holds and a program's read or edit of it
-    is followed; while the program's replacement of zipimport code on the data path stands, the
-    disk's side of that table is read at once, and an archive the writes remove is read on the
-    disk, each as zipimport's own reads it. Any other archive it reads with zipimport's own
-    reader as it is, which reads the disk."""
+    overlay is installed (`serve_data`), and over an archive's namespace (`_Namespace`), where
+    `restored` is that namespace's `_io`. It reads the directory of an archive whose bytes
+    `restored` gives, those the run's writes leave at the path as zipimport spells it, as a
+    `_Table` of those bytes (`_restored_directory`), so the cache zipimport's code reads holds the
+    directory the run's holds and a program's read or edit of it is followed; while the program's
+    replacement of zipimport code on the data path stands, the disk's side of that table is read
+    at once, and an archive the writes remove is read on the disk, each as zipimport's own reads
+    it. Any other archive it reads with zipimport's own reader as it is, which reads the disk."""
     own = _OWN["_read_directory"]
 
     def _read_directory(archive: str) -> "dict[str, tuple[object, ...]]":
@@ -411,12 +403,10 @@ def loader_from_table(
 
 
 def data_path_replaced() -> bool:
-    """Whether the program replaced zipimport code on the data path (`_DATA_PATH`): the importer
-    then reads an archive the run's writes change as the disk stood before the run, its table
-    and bytes alike, through zipimport as it is (the accepted file-read case), even where the
-    replacement hands its reads on to zipimport's own, which Pivot cannot tell from code that
-    opens the file itself. A replacement of the C `_io` module's `open_code` is such a replacement
-    too. The member and directory readers `serve_data` installed stand for zipimport's own."""
+    """Whether the program replaced zipimport code on the data path (`_DATA_PATH`), the C `_io`
+    module's `open_code` included: the importer then reads each archive as the disk stood before
+    the run, its table and bytes alike, through zipimport as it is (the accepted file-read case).
+    The member and directory readers `serve_data` installed stand for zipimport's own."""
     if _IO.open_code is not _OPEN_CODE:
         return True
     names = vars(_zipimport)
@@ -482,15 +472,15 @@ def _restored_table(archive: str, members: "Members") -> "_Table":
 
 
 class _Table(dict[str, "tuple[object, ...]"]):
-    """zipimport's directory of an archive the run's writes touch, as the served directory reader
-    reads it from the bytes those writes leave (`_served_directory`) or a loader from its own
-    bytes (`Loader._get_files`): each member's entry an `_Entry` of that archive (`restored`),
-    read from those bytes with Pivot's own `_io` of them, whatever `_io` zipimport holds
+    """zipimport's directory of an archive as the run's writes leave it, as the served directory
+    reader reads it from those bytes (`_served_directory`) or a loader from its own
+    (`Loader._get_files`): each member's entry an `_Entry` of that archive (`restored`), read from
+    those bytes with Pivot's own `_io` of them, whatever `_io` zipimport holds
     (`_Namespace.read_restored`). While the program's replacement of zipimport code on the data
     path stands (`data_path_replaced`), each read and edit of it is of the disk's directory of
     that path, read by zipimport's own reader as it is (`disk`), and once the replacement is gone,
-    of the restored entries again, as they were: a reader is handed the disk's entries while it
-    reads the disk's bytes, and never one file's table with the other's bytes. Its own items stay
+    of its own entries again, as they were: a reader is handed the disk's entries while it reads
+    the disk's bytes, and never one file's table with the other's bytes. Its own items stay
     empty, as zipimport's code and a program read it through its methods."""
 
     __slots__: "tuple[str, ...]" = ("_archive", "_disk", "_restored")
@@ -524,7 +514,8 @@ class _Table(dict[str, "tuple[object, ...]"]):
         return self.disk() if data_path_replaced() else self._restored
 
     def copied(self) -> "_Table":
-        """This table with a directory of its own; the entries both hold take no edit (`_Entry`)."""
+        """This table with a directory of its own; the entries both hold refuse attribute edits,
+        those around the refusal `_Entry` names excepted."""
         made = _Table.__new__(_Table)
         made._archive, made._restored, made._disk = self._archive, dict(self._restored), None
         return made
@@ -703,8 +694,8 @@ class Loader(_ZIPIMPORTER):
         return files.face() if isinstance(files, _Table) else files
 
     def _made_table(self) -> "_Table":
-        """The table of the restored bytes of the archive this loader was made for, of its own,
-        made once first asked (`_restored_table`)."""
+        """The table of its own of the archive this loader was made for, as the run's writes
+        leave it, made once first asked (`_restored_table`)."""
         if self._toc is None:
             self._toc = _restored_table(self._made_for, self._members)
         return self._toc
@@ -727,11 +718,11 @@ class Loader(_ZIPIMPORTER):
 
     def get_resource_reader(self, fullname: str) -> "importlib.resources.abc.TraversableResources":
         """zipimport's resource reader (`zipimporter.get_resource_reader`) of the archive
-        `archive` names, its files read from the restored bytes of the archive this loader was
-        made for, or those `restored` supplies at another path; a program's replacement, run as
-        it is; or zipimport's own, which reads the archive on the disk, for any other archive and
-        where the program replaced other zipimport code on the data path (`data_path_replaced`),
-        as it stood before the run."""
+        `archive` names, its files read from the bytes the run's writes leave at the archive this
+        loader was made for, or those `restored` supplies at another path; a program's
+        replacement, run as it is; or zipimport's own, which reads the archive on the disk, for any
+        other archive and where the program replaced other zipimport code on the data path
+        (`data_path_replaced`), as it stood before the run."""
         if not _holds_own("zipimporter.get_resource_reader"):
             return self._through("get_resource_reader", fullname)
         if data_path_replaced():
@@ -959,31 +950,39 @@ class _RestoredFile:
 
 
 class _Entry(tuple[object, ...]):
-    """A member's entry in the file table of the archive at `archive` the run's writes restore
-    (`Loader._get_files`, `_served_directory`), for the member `member`, which the served reader
-    (`_served_reader`) reads from the bytes those writes leave. zipimport's own `_get_data`
-    unpacks it as it stands, with the offsets it holds, as the run's zipimport reads whatever file
-    it opens at them, except where it opens that same archive on the disk itself (as program code
-    calls it in Pivot's own process, which serves no reader, or over a program's own `_io`): there
-    it reads the disk's own entry for the member, as a start before the run reads it (the
-    accepted file-read case), so the restored table's offsets never meet the bytes that stood
-    before the run. Where no file stands, that read meets the error of its open, as zipimport's
-    own read does; where the disk's table lacks the member, the `KeyError` its lookup raises.
+    """The entry of member `member` in a file table of the archive at `archive` as the run's writes
+    leave it (`Loader._get_files`, `_served_directory`), which `_served_reader` reads from those
+    bytes. zipimport's own `_get_data` unpacks it as it stands, as the run's zipimport reads
+    whatever file it opens at the offsets it holds, except where it opens that same archive on
+    the disk itself (as program code calls it in Pivot's own process, which serves no reader, or
+    over a program's own `_io`): there it reads the disk's own entry for the member, as a start
+    before the run reads it (the accepted file-read case), so the table's offsets never meet the
+    bytes that stood before the run. Where no file stands, that read meets the error of its open,
+    as zipimport's own read does; where the disk's table lacks the member, its lookup's `KeyError`.
 
-    Each unpacking reads its caller's frame, an accepted cost: `_get_data` is given an entry and
-    no table, so only the entry tells a read of the restored bytes from one of the disk; only a
-    member read unpacks it in zipimport's code or Pivot's. An entry refuses attribute sets and
-    deletions as the run's tuples do, so the tables of one archive share it (`_Table.copied`); only
-    a write to its `__dict__`, which those tuples lack (`object.__setattr__`), reaches them all."""
+    Each unpacking reads its caller's frame, an accepted cost: `_get_data` is given an entry and no
+    table, so only the entry tells a read of the restored bytes from one of the disk; only a member
+    read unpacks it in zipimport's code or Pivot's. An entry refuses attribute sets and deletions as
+    the run's tuples do, so a table and its copies share it (`_Table.copied`); an edit around that
+    (`entry.__dict__[...]`, `vars(entry)[...]`, `object.__setattr__(entry, ...)`) reaches them all,
+    an accepted limit."""
 
     archive: str
     member: str
 
     def __setattr__(self, name: str, value: object) -> None:
-        setattr((), name, value)
+        self._refuse(setattr, name, value)
 
     def __delattr__(self, name: str) -> None:
-        delattr((), name)
+        self._refuse(delattr, name)
+
+    def _refuse(self, edit: "Callable[..., None]", *arguments: object) -> None:
+        """Raise the error `edit` of the run's plain tuple raises, with this entry its object."""
+        try:
+            edit((), *arguments)
+        except AttributeError as error:
+            error.obj = self if error.obj is not None else None
+            raise
 
     def __iter__(self) -> "Iterator[object]":
         frame = sys._getframe(1)  # pyright: ignore[reportPrivateUsage] - the reading frame decides which file the read opens

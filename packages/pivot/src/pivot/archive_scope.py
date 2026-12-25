@@ -6,12 +6,13 @@ once the run's writes change it. Each such lookup has a directory cache of its o
 runs (`restored_archive._cache`), holding a copy of the archive's table made for that lookup, which
 zipimport's code over the finder the lookup hands the program reads there
 (`restored_archive.spec_from_table`): nothing the program does through zipimport's methods of that
-finder, or the entries they give, a write to an entry's `__dict__` excepted
-(`restored_archive._Entry`), during the lookup or after it, reaches another lookup, on this thread
-or another. Program code that runs inside the lookup and reads or edits zipimport's directory
-cache itself, or asks `pkgutil`, acts on that process as it stands (the case of a finder that is
-not Python's own). Only Pivot's own process imports this module, which an overlay takes as its
-`lookups` (`restored_load.Lookups`): a child's overlay serves zipimport's real cache
+finder, or the entries they give, during the lookup or after it, reaches another lookup, on this
+thread or another, except an edit around an entry's refusal of sets, an accepted limit
+(`entry.__dict__[...]`, `vars(entry)[...]` or `object.__setattr__(entry, ...)`;
+`restored_archive._Entry`). Program code that runs inside the lookup and reads or edits zipimport's
+directory cache itself, or asks `pkgutil`, acts on that process as it stands (the case of a finder
+that is not Python's own). Only Pivot's own process imports this module, which an overlay takes as
+its `lookups` (`restored_load.Lookups`): a child's overlay serves zipimport's real cache
 (`restored_archive.serve_data`), which its lookups share as the run's imports do."""
 
 from pivot import restored_archive

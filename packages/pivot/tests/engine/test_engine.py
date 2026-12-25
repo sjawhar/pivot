@@ -7568,20 +7568,6 @@ async def test_a_stage_started_while_its_settle_ahead_reads_shows_its_lines_once
     assert _HELPER_LATE not in pool.submitted, pool.submitted
 
 
-def _helper_out_of_descriptors(path: str) -> os.stat_result:
-    """A stat refused for want of file descriptors."""
-    raise OSError(errno.EMFILE, os.strerror(errno.EMFILE), path)
-
-
-def _helper_archive_removed(path: str) -> os.stat_result:
-    """A stat of a module inside the archive `lib.zip`, which was removed between the member's
-    stat and the archive's: the member's finds a file where a directory should be, every other
-    finds nothing."""
-    if path.endswith(os.path.join("lib.zip", "mod.py")):
-        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), path)
-    raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
-
-
 @final
 class _HelperStatOs:
     """`os` as `worker_pool` uses it, with `stat` standing in for `os.stat`."""
@@ -7596,48 +7582,37 @@ class _HelperStatOs:
 @final
 class _HelperRecordUnderStat:
     """A pool's record of a worker's user-code files: `WorkerPool`'s own, of `real`, run while
-    each `os.stat` `worker_pool` makes gives what `stat` does; each report and each path the
-    record stats are noted."""
+    each `os.stat` `worker_pool` makes is refused for want of file descriptors, which
+    `worker_pool` passes on to its caller; each report and each path the record stats are
+    noted."""
 
-    def __init__(
-        self, real: worker_pool_mod.WorkerPool, stat: Callable[[str], os.stat_result]
-    ) -> None:
+    def __init__(self, real: worker_pool_mod.WorkerPool) -> None:
         self._real = real
-        self._stat = stat
         self.reports = list[list[str]]()
         self.statted = list[str]()
 
-    def _noted_stat(self, path: str) -> os.stat_result:
+    def _refused_stat(self, path: str) -> os.stat_result:
         self.statted.append(path)
-        return self._stat(path)
+        raise OSError(errno.EMFILE, os.strerror(errno.EMFILE), path)
 
     def __call__(self, paths: list[str]) -> None:
         with pytest.MonkeyPatch.context() as patched:
-            patched.setattr(worker_pool_mod, "os", _HelperStatOs(self._noted_stat))
+            patched.setattr(worker_pool_mod, "os", _HelperStatOs(self._refused_stat))
             self._real.record_user_code_files(paths)
         self.reports.append(paths)
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    "stat",
-    [
-        pytest.param(_helper_out_of_descriptors, id="descriptors-exhausted"),
-        pytest.param(_helper_archive_removed, id="archive-removed"),
-    ],
-)
 async def test_a_stage_whose_user_code_files_no_stat_reaches_completes_and_the_run_ends(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    stat: Callable[[str], os.stat_result],
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """first's worker returns a result that reports a module of the archive `lib.zip` as a
-    user-code file it imported, and every `os.stat` the pool's record of that report would make
-    fails: the process is out of file descriptors, or the archive was removed between the
-    member's stat and its own. The pool records the report as `WorkerPool` does, which stats
-    nothing, so the run's start maps the files later; first completes, and the run ends with both
-    stages run. A record that stats again fails the row whether its stat's failure ends the run
-    or is swallowed."""
+    user-code file it imported, and every `os.stat` the pool's record of that report could make
+    is refused for want of file descriptors. The pool records the report as `WorkerPool` does,
+    which stats nothing, as each run's start maps the files; first completes, and the run ends
+    with both stages run. One case covers every way a stat can fail, as the record makes no stat
+    to fail: a record that made one would end the run with this stat's error, or, where it
+    swallowed that error, still leave the stat noted, so the row fails either way."""
     pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
     names = [_HELPER_FIRST, _HELPER_OTHER]
     settles = _HelperSettles({name: functools.partial(_helper_settled_run, name) for name in names})
@@ -7652,7 +7627,7 @@ async def test_a_stage_whose_user_code_files_no_stat_reaches_completes_and_the_r
             user_code_files=[str(tmp_path / "lib.zip" / "mod.py")],
         )
     )
-    record = _HelperRecordUnderStat(worker_pool_mod.WorkerPool(), stat)
+    record = _HelperRecordUnderStat(worker_pool_mod.WorkerPool())
     pool = _HelperRunPool(futures={_HELPER_FIRST: reporting})
     monkeypatch.setattr(pool, "record_user_code_files", record)
     monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)

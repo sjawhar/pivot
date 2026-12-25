@@ -132,20 +132,20 @@ class ViewBackend:
         table: Callable[[restored_archive.Read, int], restored_archive.Members | None],
     ) -> tuple[object, restored_archive.Read, int, Callable[[], restored_archive.Members | None]]:
         """The archive at `path`: the answer of its bytes fact, its reads, its size and its
-        directory as `table` reads it, once first asked (`restored_load.Backend`). Only an
-        observer of the lookup's facts records the answer, which needs every byte of the archive,
-        so it is read only where `facts` is given, and is None where nothing records it. Through
-        the disk, the answer is the archive's bytes, as `Overlay.fact` asks them again, and the
-        reads and size are served from them, so one read of the file gives all three; with no
-        observer, each read takes only the bytes it asks for (`_reads`), so a lookup reads the
-        archive's end and directory and then only the members it selects, as zipimport does.
-        Through a prediction's view, each read takes only the bytes it asks for too; an observed
-        lookup's answer is the digest of the archive's bytes, read a chunk at a time with their
-        size, and the answer and that size are kept while the view stands as it is
-        (`lock.kept_answers`), as is the directory read under that answer, or under None by a
-        lookup no observer watches, as zipimport keeps an archive's directory, so a later lookup
-        reads only the members it selects, through the view (`View.open_regular`): the disk's
-        file, or the object a restore leaves there."""
+        directory as `table` reads it, once first asked (`restored_load.Backend`). Through the
+        disk, only an observer of the lookup's facts records the answer, the archive's bytes, as
+        `Overlay.fact` asks them again: they are read only where `facts` is given, and the reads
+        and size are served from them, so one read of the file gives all three; with no observer,
+        the answer is None and each read takes only the bytes it asks for (`_reads`), so a lookup
+        reads the archive's end and directory and then only the members it selects, as zipimport
+        does. Through a prediction's view, each read takes only the bytes it asks for too, and the
+        answer is the digest of the archive's bytes: of one a restore leaves, its record's hash,
+        read from nothing; of one the run's writes leave untouched, the digest the first observed
+        lookup reads a chunk at a time with their size, both kept while the view stands as it is
+        (`lock.kept_answers`), and None until one is read. The directory is kept under that
+        answer, as zipimport keeps an archive's directory, so a later lookup that gives the same
+        answer reads only the members it selects, through the view (`View.open_regular`): the
+        disk's file, or the object a restore leaves there."""
         if self.foresee is None:
             if self._facts is None:
                 answer, (read, size) = None, self._reads(path)

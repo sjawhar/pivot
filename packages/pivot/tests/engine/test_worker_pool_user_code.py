@@ -9,10 +9,12 @@ import os
 import zipfile
 from typing import TYPE_CHECKING, Any
 
+import anyio
 import pytest
 
 from pivot.engine import worker_pool
 from pivot.engine.worker_pool import WorkerPool
+from pivot.executor import core as executor_core
 from pivot.executor import worker
 
 if TYPE_CHECKING:
@@ -20,20 +22,98 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
-def _helper_no_descriptors(*_args: object, **_kwargs: object) -> os.stat_result:
-    """A stat that finds no file descriptor free."""
-    raise OSError(errno.EMFILE, "Too many open files")
+class _HelperExecutor:
+    """An executor that runs no worker: its shutdown is noted in `log`."""
+
+    def __init__(self, log: list[str]) -> None:
+        self._log: list[str] = log
+
+    def shutdown(self, **_kwargs: object) -> None:
+        self._log.append("shutdown")
 
 
+class _HelperManager:
+    """An output-queue manager that starts no process."""
+
+    def Queue(self) -> object:  # noqa: N802 - the name of SyncManager's own method
+        return object()
+
+    def shutdown(self) -> None:
+        pass
+
+
+class _HelperExecutors:
+    """Stand-ins for loky's executors and for the workers a restart warms. `log` notes, in order,
+    each executor made, each shut down and each warming of workers; `on_next_new`, where set,
+    runs once, as the next executor is made."""
+
+    def __init__(self) -> None:
+        self.log: list[str] = []
+        self.on_next_new: Callable[[], object] | None = None
+
+    def new(self, *_args: object, **_kwargs: object) -> _HelperExecutor:
+        hook, self.on_next_new = self.on_next_new, None
+        if hook is not None:
+            hook()
+        self.log.append("new executor")
+        return _HelperExecutor(self.log)
+
+    def restart_workers(self, *_args: object, **_kwargs: object) -> None:
+        self.log.append("restart workers")
+
+
+def _helper_admitted(*_args: object, **_kwargs: object) -> None:
+    """The check of what the workers would import, refusing nothing and starting no probe."""
+
+
+def _helper_usable(*_args: object, **_kwargs: object) -> bool:
+    """Whether loky's executor serves the run's width: always."""
+    return True
+
+
+@pytest.fixture
+def executors(monkeypatch: pytest.MonkeyPatch) -> _HelperExecutors:
+    """`WorkerPool.start` and `restart` with no process: the check of what workers would import,
+    loky's executors, the warming of workers and the output-queue manager are stand-ins, and
+    this process reports no user code of its own."""
+    made = _HelperExecutors()
+    monkeypatch.setattr(worker_pool, "refuse_hidden_dependencies", _helper_admitted)
+    monkeypatch.setattr(executor_core, "create_executor", made.new)
+    monkeypatch.setattr(executor_core, "create_fresh_executor", made.new)
+    monkeypatch.setattr(executor_core, "restart_workers", made.restart_workers)
+    monkeypatch.setattr(executor_core, "is_executor_usable", _helper_usable)
+    monkeypatch.setattr(executor_core, "create_manager", _HelperManager)
+    monkeypatch.setattr(worker, "user_code_files", list)
+    return made
+
+
+def _helper_run(pool: WorkerPool) -> None:
+    """Start a run on `pool` and end it, as the engine does around each run."""
+    anyio.run(functools.partial(pool.start, max_workers=1, loader_modules=()))
+    pool.end_run()
+
+
+def _helper_no_descriptors(error: int, *_args: object, **_kwargs: object) -> os.stat_result:
+    """A stat that finds no file descriptor free: `error` is `EMFILE` for the process's limit,
+    `ENFILE` for the system's."""
+    raise OSError(error, os.strerror(error))
+
+
+@pytest.mark.parametrize(
+    "error", [pytest.param(errno.EMFILE, id="EMFILE"), pytest.param(errno.ENFILE, id="ENFILE")]
+)
 @pytest.mark.parametrize("stamp", [worker_pool._file_stamp, worker_pool._stamped_file])
 def test_running_out_of_descriptors_is_no_unreadable_user_code_file(
-    monkeypatch: pytest.MonkeyPatch, stamp: Callable[[str], object]
+    monkeypatch: pytest.MonkeyPatch, stamp: Callable[[str], object], error: int
 ) -> None:
-    """Running out of descriptors as a user-code file is stamped, or mapped to the file stamped
-    for it, propagates rather than reading as an unreadable (changed) file."""
-    monkeypatch.setattr(os, "stat", _helper_no_descriptors)
-    with pytest.raises(OSError, match="Too many open files"):
+    """Running out of descriptors, in the process or in the system, as a user-code file is
+    stamped, or mapped to the file stamped for it, propagates rather than reading as an
+    unreadable (changed) file."""
+    monkeypatch.setattr(os, "stat", functools.partial(_helper_no_descriptors, error))
+    with pytest.raises(OSError) as raised:
         stamp(__file__)
+
+    assert raised.value.errno == error, "the stat's own error did not propagate"
 
 
 def _helper_archive_member(tmp_path: pathlib.Path) -> tuple[pathlib.Path, str]:
@@ -68,70 +148,78 @@ def _helper_ended(call: Callable[[], object]) -> object:
         return type(error).__name__
 
 
-def test_an_archive_removed_after_its_members_stat_stamps_the_member_as_unreadable(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+def test_an_archive_whose_stat_fails_after_its_members_as_a_start_maps_it_replaces_the_workers(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, executors: _HelperExecutors
 ) -> None:
-    """A worker reports a module zipimport loaded from `lib.zip`, and the archive is removed
-    between the stat of the member's file and the stat of the archive as the next run maps and
-    stamps what the workers imported: the member stands for itself, so the workers are stale,
-    and its stamp reads it as unreadable, raising nothing."""
+    """A worker reports a module zipimport loaded from `lib.zip`, and as the next start maps what
+    the workers imported, the archive's stat fails as a removed file's does, just after the
+    stat of the member's file: the start raises nothing, and as no stamp from before the workers
+    imported the module covers it, it replaces them."""
     archive, member = _helper_archive_member(tmp_path)
-    monkeypatch.setattr(os, "stat", functools.partial(_helper_stat_failing, str(archive), os.stat))
     pool = WorkerPool()
+    _helper_run(pool)
     pool.record_user_code_files([member])
-    stamped = pool._stamped_files()
-    stale = _helper_ended(lambda: pool._has_stale_user_code(stamped))
-    restamped = _helper_ended(lambda: pool._restamp_user_code_files(stamped))
+    monkeypatch.setattr(os, "stat", functools.partial(_helper_stat_failing, str(archive), os.stat))
+    started = _helper_ended(functools.partial(_helper_run, pool))
 
-    assert (stamped, stale, restamped) == ({member}, True, None)
+    assert (started, executors.log) == (None, ["new executor", "shutdown", "new executor"])
 
 
 def test_recording_a_workers_user_code_files_reads_no_file(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, executors: _HelperExecutors
 ) -> None:
     """The engine records a stage's reported user-code files before it completes the stage, so
     the record reads no file: running out of descriptors as it would stat the module's file, or
-    its archive, raises nothing there, and the next run's start finds the workers stale."""
+    its archive, raises nothing there, and the next run's start replaces the workers."""
     _, member = _helper_archive_member(tmp_path)
     pool = WorkerPool()
+    _helper_run(pool)
     with monkeypatch.context() as patched:
-        patched.setattr(os, "stat", _helper_no_descriptors)
-        recorded = _helper_ended(lambda: pool.record_user_code_files([member, __file__]))
+        patched.setattr(os, "stat", functools.partial(_helper_no_descriptors, errno.EMFILE))
+        recorded = _helper_ended(functools.partial(pool.record_user_code_files, [member, __file__]))
+    _helper_run(pool)
 
-    assert (recorded, pool._has_stale_user_code(pool._stamped_files())) == (None, True)
+    assert (recorded, executors.log) == (None, ["new executor", "shutdown", "new executor"])
 
 
 def test_a_newly_reported_module_of_an_archive_already_stamped_leaves_the_workers_current(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, executors: _HelperExecutors
 ) -> None:
     """A worker reports a second module of an archive whose stamp was taken before it imported
-    it: the stamp covers it, so the workers stay current until the archive changes."""
+    it: the stamp covers it, so the next start keeps the workers, and the start after the
+    archive changes replaces them."""
     archive, member = _helper_archive_member(tmp_path)
     pool = WorkerPool()
     pool.record_user_code_files([member])
-    pool._restamp_user_code_files(pool._stamped_files())
+    _helper_run(pool)
     pool.record_user_code_files([str(archive / "other.py")])
-    current = not pool._has_stale_user_code(pool._stamped_files())
+    _helper_run(pool)
+    kept = executors.log.copy()
     archive.write_bytes(archive.read_bytes() + b"\0")
+    _helper_run(pool)
 
-    assert (current, pool._has_stale_user_code(pool._stamped_files())) == (True, True)
+    assert (kept, executors.log) == (
+        ["new executor"],
+        ["new executor", "shutdown", "new executor"],
+    )
 
 
 def test_an_archive_gone_as_the_pool_starts_marks_the_workers_stale_once_it_is_back(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, executors: _HelperExecutors
 ) -> None:
     """The pool's start stamps a module this process imported from `lib.zip` while the archive's
     stat fails just after the member's: the start raises nothing, so no stage fails, and once the
     archive's stat succeeds again the module maps to the archive, which no stamp covers, so the
-    next run replaces the workers."""
+    next start replaces the workers."""
     archive, member = _helper_archive_member(tmp_path)
     monkeypatch.setattr(worker, "user_code_files", lambda: [member])
     pool = WorkerPool()
     with monkeypatch.context() as patched:
         patched.setattr(os, "stat", functools.partial(_helper_stat_failing, str(archive), os.stat))
-        started = _helper_ended(pool._stamp_coordinator_user_code)
+        started = _helper_ended(functools.partial(_helper_run, pool))
+    _helper_run(pool)
 
-    assert (started, pool._has_stale_user_code(pool._stamped_files())) == (None, True)
+    assert (started, executors.log) == (None, ["new executor", "shutdown", "new executor"])
 
 
 def _helper_no_directory(
@@ -164,20 +252,75 @@ def test_a_path_whose_every_ancestor_is_no_directory_stands_for_itself(
 
 
 def test_an_archive_written_back_after_the_starts_mapping_and_gone_again_marks_the_workers_stale(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, executors: _HelperExecutors
 ) -> None:
-    """A start maps a module this process reported from `lib.zip` while the archive is absent, so
-    the module stands for itself; the archive is written back before the start stamps what fresh
-    workers may import, and is gone again by the next start. The fresh workers may hold the
-    written-back archive's code, so the next start finds them stale."""
+    """A start maps a module a worker reported from `lib.zip` while the archive is absent, so the
+    module stands for itself; the archive is written back as the start makes its fresh workers,
+    before it stamps what they may import, and is gone again by the next start. The fresh
+    workers may hold the written-back archive's code, so the next start replaces them."""
     archive, member = _helper_archive_member(tmp_path)
     data = archive.read_bytes()
     archive.unlink()
     pool = WorkerPool()
     pool.record_user_code_files([member])
-    stamped = pool._stamped_files()
-    archive.write_bytes(data)
-    pool._restamp_user_code_files(stamped)
+    executors.on_next_new = functools.partial(archive.write_bytes, data)
+    _helper_run(pool)
     archive.unlink()
+    _helper_run(pool)
 
-    assert (stamped, pool._has_stale_user_code(pool._stamped_files())) == ({member}, True)
+    assert executors.log == ["new executor", "shutdown", "new executor"]
+
+
+def _helper_mapping(
+    mapped: list[str], log: list[str], stamped_file: Callable[[str], str], path: str
+) -> str:
+    """`stamped_file(path)`, noting `path` in `mapped` and the mapping in `log`."""
+    mapped.append(path)
+    log.append("map")
+    return stamped_file(path)
+
+
+def _helper_step(mapped: list[str], log: list[str]) -> tuple[list[str], list[str]]:
+    """The paths mapped, sorted, and what `log` noted, since the last step; both are cleared."""
+    step = (sorted(mapped), log.copy())
+    mapped.clear()
+    log.clear()
+    return step
+
+
+def test_each_start_maps_each_reported_file_once_for_its_stale_check_and_its_stamps(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, executors: _HelperExecutors
+) -> None:
+    """A start maps each reported user-code file to the file stamped for it once, before it
+    decides whether to keep the workers, so the stale check and the stamps of fresh workers use
+    one mapping, whether the start makes the first workers, keeps them or replaces them; a
+    restart maps each file once to stamp its fresh workers."""
+    archive, member = _helper_archive_member(tmp_path)
+    plain = tmp_path / "plain.py"
+    plain.write_text("X = 1\n")
+    reported = sorted([member, str(archive / "other.py"), str(plain)])
+    mapped = list[str]()
+    monkeypatch.setattr(
+        worker_pool,
+        "_stamped_file",
+        functools.partial(_helper_mapping, mapped, executors.log, worker_pool._stamped_file),
+    )
+    pool = WorkerPool()
+    pool.record_user_code_files(reported)
+    _helper_run(pool)
+    first = _helper_step(mapped, executors.log)
+    _helper_run(pool)
+    kept = _helper_step(mapped, executors.log)
+    plain.write_text("X = 2\n")
+    _helper_run(pool)
+    replaced = _helper_step(mapped, executors.log)
+    pool.restart(max_workers=1, loader_modules=())
+    restarted = _helper_step(mapped, executors.log)
+
+    maps = ["map"] * len(reported)
+    assert (first, kept, replaced, restarted) == (
+        (reported, [*maps, "new executor"]),
+        (reported, maps),
+        (reported, [*maps, "shutdown", "new executor"]),
+        (reported, ["shutdown", "restart workers", "new executor", *maps]),
+    )
