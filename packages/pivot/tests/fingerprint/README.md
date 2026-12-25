@@ -2,6 +2,12 @@
 
 This directory contains all tests for Pivot's automatic code change detection (fingerprinting) system.
 
+## Suite-wide test isolation
+
+The autouse `reads_closed` fixture in `tests/conftest.py` checks every row of the Pivot suite
+for settle reads left open. A leaked read fails the row at teardown. The fixture clears its
+read state and removes its root handler so no later row inherits it.
+
 ## Test Files
 
 Source-backed temporary-module fixtures run through Pivot's recording loader before execution,
@@ -393,7 +399,8 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   logged by a read opened inside the CLI, which walks the list that read gave the root as the CLI
   sets up; a record whose walk of the root's list began before the CLI ran reaches each handler
   after the one it paused in; and a read ending just as the CLI starts or sets up its logging leaves
-  a walk under way its list, and the root's list it then gets lacks the reads' handler. The CLI
+  a walk under way its list; once the program removes its own and the CLI's handlers, plain
+  `logging.basicConfig` sets up a handler, with no reads' handler left to prevent it. The CLI
   changes no handler list in place, gives the root back its own list where nothing changed and a new
   one otherwise, and keeps the reads' handler in its place, so a program's redacting handler after
   it does not redact the read's line. A handler the program adds to a logger during the CLI goes on
@@ -478,9 +485,6 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   `pytest -s` too, so where Pivot's prompter is not the one asked, botocore's own `getpass` reads no
   developer's terminal, and a row's `getpass` stand-in is asked rather than stdin's terminal read;
   the `terminal` fixture's pseudo-terminal is `/dev/tty` for a row that asks for it.
-  Every row of the suite is checked for a settle read it leaves open: the autouse `reads_closed`
-  fixture (`tests/conftest.py`) fails that row by an error at its teardown and closes the read, so
-  no later row inherits it.
 - **`../remote/test_prompts.py`** - A run's settle prompts (`prompts.on_the_main_loop`), at a
   pseudo-terminal that stands for `/dev/tty`: a code typed is the answer, and the terminal shows
   what `getpass` shows for the same prompt and code (the prompt, then the end of the line), echo on
@@ -492,9 +496,9 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   as `getpass` waits there; a terminal whose queue fills once the prompt showed holds the end of the
   prompt's line until the user reads, and the code is still the answer; a settle's prompt read at
   `/dev/tty`, or at stdin's terminal opened by its name, closes the descriptor its reader opened
-  once a code, the end of input or a Ctrl-C ends the read, echo on; an interrupt that lands just
-  after the reader opened `/dev/tty`, as the open's suppressing block ends, or as it looks up the
-  encoding it shows the prompt in leaves no descriptor open either; one Ctrl-C at the main thread
+  once a code, the end of input or a Ctrl-C ends the read, echo on; an interrupt that lands as
+  the suppressing block around the `/dev/tty` open ends, or during the lookup of the encoding
+  used for the prompt, leaves no descriptor open either; one Ctrl-C at the main thread
   while a prompt reads ends it within 5 s with echo on, sets the run's stop, reaches the program's
   own SIGINT handler once (the handler again after the run), and fails that answer and one asked
   behind it as stopped, the second never shown; with no terminal and stdin at EOF the prompt is

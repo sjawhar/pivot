@@ -60,6 +60,8 @@ def test_it():
   the same object, as the test left it), no reader of a child's overlay left installed, and no
   parent archive lookup left running on the thread, so an archive a test reads or a child's
   overlay caches leaves no directory for a later test.
+- `reads_closed` fails a test that leaves a settle read open, then clears the leaked read state
+  and removes its root handler. It covers the Pivot suite; pivot-tui uses its own conftest.
 
 **Never** manually reset these in individual tests or create duplicate fixtures. For a project of your own, use `set_project_root`, `pipeline_dir`, `mock_discovery`, or `isolated_pivot_dir(runner, tmp_path)` in place of `runner.isolated_filesystem()`.
 

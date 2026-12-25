@@ -1,7 +1,7 @@
 """Shared fixtures for remote storage tests: S3 against moto, GCS against fake-gcs-server, the
 process's terminal (`terminal`, `pseudo_terminal.Terminal`), the only terminal a row reads
 besides one it makes itself (`_no_terminal`), a thread that holds logging's module lock
-(`hold_the_module_lock`), and the begun takings of that lock by `library_logs`
+(`hold_the_module_lock`), and an event set as `library_logs` begins to take that lock
 (`reaching_the_module_lock`)."""
 
 from __future__ import annotations

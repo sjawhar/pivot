@@ -64,13 +64,18 @@ class _Ending(logging.Handler):
 
 
 def _helper_read_held_open(
-    opened: threading.Event, may_end: threading.Event, ended: threading.Event, kept: list[str]
+    opened: threading.Event,
+    may_end: threading.Event,
+    ended: threading.Event,
+    waited: list[bool],
+    kept: list[str],
 ) -> None:
     """A settle read that tells `opened` once its block is open and ends once `may_end` is set;
-    its lines go on `kept`, and then it tells `ended`."""
+    whether its wait ended by `may_end` goes on `waited`, its lines on `kept`, then it tells
+    `ended`. The row checks the wait, as an assertion here would fail only this thread."""
     with library_logs.kept_for_stage() as lines:
         opened.set()
-        may_end.wait(10)
+        waited.append(may_end.wait(10))
     kept.extend(lines)
     ended.set()
 
@@ -83,13 +88,18 @@ def _helper_read_logging(kept: list[str], message: str) -> None:
 
 
 def _helper_read_logging_when_let(
-    opened: threading.Event, may_log: threading.Event, kept: list[str], message: str
+    opened: threading.Event,
+    may_log: threading.Event,
+    waited: list[bool],
+    kept: list[str],
+    message: str,
 ) -> None:
     """A settle read that tells `opened` once its block is open, and whose library logs a
-    WARNING of `message` once `may_log` is set; its lines go on `kept`."""
+    WARNING of `message` once `may_log` is set; whether its wait ended by `may_log` goes on
+    `waited`, and its lines on `kept`. The row checks the wait outside this thread."""
     with library_logs.kept_for_stage() as lines:
         opened.set()
-        may_log.wait(10)
+        waited.append(may_log.wait(10))
         logging.getLogger("library.reads").warning(message)
     kept.extend(lines)
 
@@ -109,8 +119,9 @@ def test_a_library_warning_of_a_settle_read_keeps_its_line_while_another_reads_b
     monkeypatch.setattr(root, "handlers", [shown, ending])
     caplog.set_level(logging.INFO)
     kept_a, kept_b = list[str](), list[str]()
+    waited = list[bool]()
     a = threading.Thread(
-        target=_helper_read_held_open, args=(a_in, a_leave, a_left, kept_a), daemon=True
+        target=_helper_read_held_open, args=(a_in, a_leave, a_left, waited, kept_a), daemon=True
     )
     a.start()
     assert a_in.wait(10), "read A's block did not open"
@@ -122,6 +133,7 @@ def test_a_library_warning_of_a_settle_read_keeps_its_line_while_another_reads_b
     a_leave.set()
     a.join(10)
 
+    assert waited == [True], "read A ended before it was let go"
     assert ending.other_left, "read A's block did not end"
     assert not (a.is_alive() or b.is_alive()), "a read's thread did not end"
     assert (kept_a, kept_b) == ([], ["WARNING: B: a library warning"])
@@ -140,20 +152,24 @@ def test_the_reads_handler_stands_on_the_root_until_the_last_open_read_ends(
     caplog.set_level(logging.INFO)
     a_in, b_in, a_out = threading.Event(), threading.Event(), threading.Event()
     kept = list[str]()
+    waited_a, waited_b = list[bool](), list[bool]()
     a = threading.Thread(
-        target=_helper_read_held_open, args=(a_in, b_in, a_out, list[str]()), daemon=True
+        target=_helper_read_held_open, args=(a_in, b_in, a_out, waited_a, list[str]()), daemon=True
     )
     a.start()
     assert a_in.wait(10), "read A's block did not open"
     b = threading.Thread(
         target=_helper_read_logging_when_let,
-        args=(b_in, a_out, kept, "B: logged after A ended"),
+        args=(b_in, a_out, waited_b, kept, "B: logged after A ended"),
         daemon=True,
     )
     b.start()
     b.join(10)
     a.join(10)
 
+    assert (waited_a, waited_b) == ([True], [True]), (
+        "read A ended before B opened, or B logged before A ended"
+    )
     assert not (a.is_alive() or b.is_alive()), "a read's thread did not end"
     assert kept == ["WARNING: B: logged after A ended"], "B's line was lost once A ended"
     assert shown.messages == []
@@ -338,11 +354,12 @@ def test_a_record_handled_on_another_thread_as_a_read_ends_reaches_each_root_han
     monkeypatch.setattr(root, "handlers", [])
     caplog.set_level(logging.INFO)
     leave, left, opened = threading.Event(), threading.Event(), threading.Event()
+    waited = list[bool]()
     ending = _Ending("X: logged as the read ends", leave, left)
     after = _Shown()
 
     reader = threading.Thread(
-        target=_helper_read_held_open, args=(opened, leave, left, list[str]()), daemon=True
+        target=_helper_read_held_open, args=(opened, leave, left, waited, list[str]()), daemon=True
     )
     reader.start()
     assert opened.wait(10), "the read's block did not open"
@@ -357,6 +374,7 @@ def test_a_record_handled_on_another_thread_as_a_read_ends_reaches_each_root_han
     other.join(10)
     reader.join(10)
 
+    assert waited == [True], "the read ended before the record reached the ending handler"
     assert ending.other_left, "the read did not end"
     assert not (other.is_alive() or reader.is_alive()), "a thread did not end"
     assert after.messages == ["X: logged as the read ends"], "the record skipped a root handler"
@@ -378,10 +396,13 @@ def test_a_reads_start_and_end_wait_while_another_thread_holds_loggings_module_l
     monkeypatch.setattr(root, "handlers", [])
     caplog.set_level(logging.WARNING)
     opened, may_end, ended = threading.Event(), threading.Event(), threading.Event()
+    waited = list[bool]()
     at_the_start = hold_the_module_lock()
     start_reached = reaching_the_module_lock()
     reader = threading.Thread(
-        target=_helper_read_held_open, args=(opened, may_end, ended, list[str]()), daemon=True
+        target=_helper_read_held_open,
+        args=(opened, may_end, ended, waited, list[str]()),
+        daemon=True,
     )
     reader.start()
     start_reached_the_lock = start_reached.wait(10)
@@ -410,6 +431,7 @@ def test_a_reads_start_and_end_wait_while_another_thread_holds_loggings_module_l
     assert (start_reached_the_lock, end_reached_the_lock) == (True, True), (
         "the read's start or end did not take logging's module lock"
     )
+    assert waited == [True], "the read ended before the row let it go"
     assert (at_the_start.let_go, at_the_end.let_go) == (True, True), (
         "the row did not let logging's module lock go"
     )
