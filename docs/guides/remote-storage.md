@@ -560,8 +560,8 @@ terminal as the end of input; on macOS, where `poll` cannot wait on a terminal, 
 any route, it does not. Such a process mostly has no controlling terminal, so a hangup sends it no
 SIGHUP, and a `^C` typed at that terminal reaches it neither as a signal nor as a key: the
 terminal takes the `^C` and signals its own foreground process group. Where the prompt sees no
-hangup, it waits for a line, the end of input, a SIGINT sent to the
-process, or, in a `pivot repro`, the run's stop.
+hangup, it waits for a line, the end of input, a SIGINT sent to the process, or, in a `pivot repro`,
+the run's stop.
 
 **GCS** uses Application Default Credentials:
 

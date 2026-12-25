@@ -2904,13 +2904,34 @@ def _helper_untouched_view_overlay(
     )
 
 
+@pytest.fixture(scope="module")
+def new_worker_extra(tmp_path_factory: pytest.TempPathFactory) -> dict[str, object]:
+    """The origin a new worker's import system gives `rr_extra` through `<directory>/lib.zip`,
+    relative to that directory, where lib.zip holds `_WITH_EXTRA`, as it stands ("untouched"),
+    and `_LOOKUP_FRESH`, as the restore leaves it ("restored"): one interpreter for each."""
+    found = dict[str, object]()
+    for writes, members in (("untouched", _WITH_EXTRA), ("restored", _LOOKUP_FRESH)):
+        directory = tmp_path_factory.mktemp(writes)
+        archive = directory / "lib.zip"
+        archive.write_bytes(replacement_rows._helper_stored(members))
+        answer = restored_rows._helper_new_worker_answers(archive, ("rr_extra",))["rr_extra"]
+        origin = cast("list[object]", answer)[0] if isinstance(answer, list) else answer
+        found[writes] = _helper_relative(origin, directory)
+    return found
+
+
+def _helper_relative(origin: object, root: pathlib.Path) -> object:
+    """`origin` relative to `root`, or what a lookup gave where it is no path."""
+    return str(pathlib.Path(origin).relative_to(root)) if isinstance(origin, str) else origin
+
+
 @pytest.mark.parametrize(
-    "overlay_of",
+    ("overlay_of", "writes"),
     [
-        pytest.param(_helper_parent_overlay, id="restored-records"),
-        pytest.param(_helper_view_overlay, id="restored-view"),
-        pytest.param(_helper_untouched_overlay, id="untouched-records"),
-        pytest.param(_helper_untouched_view_overlay, id="untouched-view"),
+        pytest.param(_helper_parent_overlay, "restored", id="restored-records"),
+        pytest.param(_helper_view_overlay, "restored", id="restored-view"),
+        pytest.param(_helper_untouched_overlay, "untouched", id="untouched-records"),
+        pytest.param(_helper_untouched_view_overlay, "untouched", id="untouched-view"),
     ],
 )
 @pytest.mark.parametrize(
@@ -2924,7 +2945,9 @@ def test_a_finder_the_program_keeps_from_one_stages_lookup_edits_no_later_stages
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     overlay_of: "Callable[[pathlib.Path, pathlib.Path], restored_load.Overlay]",
+    writes: str,
     edit: "Callable[[restored_load.Overlay, pathlib.Path, list[Any], list[Callable[[], None]]], None]",
+    new_worker_extra: dict[str, object],
 ) -> None:
     """lib.zip, which the run's writes restore or leave as it stands, holds `rr_lookup` and
     `rr_extra`. Two stages are predicted one after the other through one parent overlay, over
@@ -2933,9 +2956,9 @@ def test_a_finder_the_program_keeps_from_one_stages_lookup_edits_no_later_stages
     later drops `rr_extra.py` through that finder outside any lookup of lib.zip: on its own
     thread once the lookup ended, or inside a later parent lookup through a plain directory.
     The second stage's lookup of `rr_extra`, whose run never dropped it, gives the origin a new
-    worker's import system gives for it through lib.zip (what stands there and what the restore
-    leaves both hold `rr_extra`): outside a lookup the kept finder reads a table of its own,
-    which no later lookup copies."""
+    worker's import system gives for it through lib.zip as the run's writes leave it
+    (`new_worker_extra`): outside a lookup the kept finder reads a table of its own, which no
+    later lookup copies."""
     monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
     archive = tmp_path / "lib.zip"
     archive.write_bytes(replacement_rows._helper_stored(_WITH_EXTRA))
@@ -2953,14 +2976,13 @@ def test_a_finder_the_program_keeps_from_one_stages_lookup_edits_no_later_stages
     first = _helper_kept_lookup(overlay, archive)
     edit(overlay, tmp_path, kept, pending)
     second = _helper_kept_lookup(overlay, archive, "rr_extra")
-    worker = restored_rows._helper_new_worker_answers(archive, ("rr_extra",))["rr_extra"]
 
     assert (first, [type(finder) for finder in kept], pending) == (
         str(archive / "rr_lookup.py"),
         [restored_archive.Loader],
         [],
     )
-    assert [second] == cast("list[object]", worker)[:1]
+    assert _helper_relative(second, tmp_path) == new_worker_extra[writes]
 
 
 def _helper_entry_reading_init(
@@ -2983,25 +3005,49 @@ def _helper_entry_reading_init(
         reads.append(_helper_outcome(lambda: _OWN_MEMBER_READ(finder.archive, entry)))
 
 
+def _helper_setting(entry: Any, name: str) -> None:
+    """A program's set of the attribute `name` of a zipimport directory entry, to the member name
+    of lib.zip's other module."""
+    setattr(entry, name, "rr_lookup.py")
+
+
+def _helper_deleting(entry: Any, name: str) -> None:
+    """A program's deletion of the attribute `name` of a zipimport directory entry."""
+    delattr(entry, name)
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        pytest.param(functools.partial(change, name=name), id=f"{verb}-{name}")
+        for change, verb in ((_helper_setting, "set"), (_helper_deleting, "delete"))
+        for name in ("archive", "member")
+    ],
+)
 @pytest.mark.parametrize(
     "overlay_of",
     [
-        pytest.param(_helper_parent_overlay, id="records"),
-        pytest.param(_helper_view_overlay, id="view"),
+        pytest.param(_helper_parent_overlay, id="restored-records"),
+        pytest.param(_helper_view_overlay, id="restored-view"),
+        pytest.param(_helper_untouched_overlay, id="untouched-records"),
+        pytest.param(_helper_untouched_view_overlay, id="untouched-view"),
     ],
 )
-def test_an_entry_one_stages_finder_gives_and_the_program_edits_is_no_later_stages_entry(
+def test_an_entry_one_stages_finder_gives_refuses_the_programs_edit_as_the_runs_does(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     overlay_of: "Callable[[pathlib.Path, pathlib.Path], restored_load.Overlay]",
+    edit: "Callable[[Any], None]",
 ) -> None:
-    """lib.zip, which the run's writes restore, is looked up in two stages one after the other
-    through one parent overlay. In each lookup, a replaced `ModuleSpec.__init__` takes pad.txt's
-    entry from the finder it is handed and reads pad.txt with zipimport's own member reader and
-    that entry: the disk's pad.txt, as a start before the run reads it (the accepted file-read
-    case). Between the stages the program sets the `archive` of the entry it took in the first.
-    The second stage's entry is one of its own, so its read gives the first one's, never the
-    restored table's offsets in the disk's bytes."""
+    """lib.zip, which the run's writes restore or leave as it stands, is looked up in two stages
+    one after the other through one parent overlay, over records of those writes or through a
+    prediction's view. In each lookup, a replaced `ModuleSpec.__init__` takes pad.txt's entry
+    from the finder it is handed and reads pad.txt with zipimport's own member reader and that
+    entry: the disk's pad.txt, as a start before the run reads it (the accepted file-read case).
+    Between the stages the program sets or deletes the `archive` or the `member` of the entry it
+    took in the first; that raises what the same edit of the run's entry, a plain tuple of
+    zipimport's own directory reader, raises, so the second stage's read gives the first one's,
+    never the restored table's offsets in the disk's bytes or the disk's rr_lookup.py."""
     monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
     archive = tmp_path / "lib.zip"
     archive.write_bytes(replacement_rows._helper_stored(_LOOKUP_STANDING))
@@ -3015,10 +3061,12 @@ def test_an_entry_one_stages_finder_gives_and_the_program_edits_is_no_later_stag
     )
 
     _helper_kept_lookup(overlay, archive)
-    entries[0].archive = str(tmp_path / "elsewhere.zip")
+    edited = _helper_outcome(lambda: edit(entries[0]))
     _helper_kept_lookup(overlay, archive)
+    ran_entry = cast("dict[str, object]", _OWN_READ_DIRECTORY(str(archive)))["pad.txt"]
+    ran = _helper_outcome(lambda: edit(ran_entry))
 
-    assert reads == [_LOOKUP_STANDING["pad.txt"], _LOOKUP_STANDING["pad.txt"]]
+    assert (edited, reads) == (ran, [_LOOKUP_STANDING["pad.txt"], _LOOKUP_STANDING["pad.txt"]])
 
 
 def _helper_placing_spec(

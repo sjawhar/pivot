@@ -71,35 +71,37 @@ Tests: `uv run pytest packages/pivot/tests/remote -n auto`.
   run), as `github.py` and `gcs._AUTH_ERROR_MESSAGE` do.
 - A run's settle reads its rows in Pivot's own process inside `library_logs.kept_for_stage`. A
   handler on the root logger (`library_logs._TAKEN`: each read's start adds it where the root lacks
-  it, and the last open read's end takes it alone off; the CLI's setup of its logging and its
-  put-back of the handlers it found leave it on the list they give the root where a read is open
-  then, and only there, each giving a logger a new list rather than changing the one a logging call
-  on another thread may be walking, `library_logs.set_handlers`) takes each library record that
-  reaches the root as a stage's worker's root handler takes a record its code logs. A record at
-  WARNING or above becomes a line of the stage's output, in the form that worker gives a record its
-  code logs. The line goes on the settle's own list (`settle.settle_stage`'s `remote_logs`), which
-  the engine sends as `log_line` events once the stage has started. The CLI's stderr handler filters
-  with `library_logs.shown`, so no library record of the read reaches stderr, at any level or
-  verbosity. Where `_TAKEN` is the only handler on a record's way to the root, it passes the records
-  `shown` keeps to `logging.lastResort`, as Python's `Logger.callHandlers` would. `shown` decides in
-  the context of the logging call, so a program that hands records to another thread filters the
-  handler that takes them on the logging call's thread (`logging.handlers.QueueHandler`). A record a
+  it, and the last open read's end takes it alone off; the CLI's start, setup and put-back of the
+  handlers leave it on the root's list where a read is open then, in the place it stood, and take it
+  off where none is, and none of them changes a handler list in place, as a logging call on another
+  thread may be walking it, `library_logs.set_handlers`) takes each library record that reaches the
+  root as a stage's worker's root handler takes a record its code logs. A record at WARNING or above
+  becomes a line of the stage's output, in the form that worker gives a record its code logs. The
+  line goes on the settle's own list (`settle.settle_stage`'s `remote_logs`), which the engine sends
+  as `log_line` events once the stage has started. The CLI's stderr handler filters with
+  `library_logs.shown`, so no library record of the read reaches stderr, at any level or verbosity.
+  Where `_TAKEN` is the only handler on a record's way to the root, it passes the records `shown`
+  keeps to `logging.lastResort`, as Python's `Logger.callHandlers` would. `shown` decides in the
+  context of the logging call, so a program that hands records to another thread filters the handler
+  that takes them on the logging call's thread (`logging.handlers.QueueHandler`). A record a
   logger's filter drops, or one that does not propagate, gives no line. A prompt an interrupt or a
   stop ended fails its request with no failed refresh logged or shown under its stage
   (`prompts.StoppedError`, `s3_loop._kept`). Pivot's own records still show, and other commands'
   reads keep their libraries' lines on stderr. While a read is open, `logging.basicConfig` without
-  `force` configures nothing and a record no other handler takes is walked to the root from the
-  logger whose `callHandlers` hands it on, as Python's own walk is (`library_logs._handing`). Root
-  handlers a program puts in place without `_TAKEN` during a read take that read's later library
-  records; where it put none, a library whose loggers hold a handler of their own (botocore's,
-  boto3's and s3transfer's `NullHandler`) prints nothing, and any other library's records of WARNING
-  and above reach stderr through `logging.lastResort`; none reaches the stage, and the next read
-  puts `_TAKEN` back. A program that saves the root's handlers while a read is open and puts them
-  back after it ends brings `_TAKEN` back with no read open, until the next read ends, and
-  `logging.basicConfig` without `force` configures nothing until then. `_TAKEN`'s emit takes no
-  logging module lock (`library_logs._alone`), since
-  `logging.config.dictConfig` takes the
-  module lock before each handler's.
+  `force` configures nothing, and each record that reaches `_TAKEN` pays two walks: up the stack to
+  the logger whose `callHandlers` hands it on, the whole stack where none does
+  (`library_logs._handing`), and from that logger to the root (`library_logs._alone`). A record no
+  other handler on that way takes reaches `logging.lastResort` as in Python; where no `callHandlers`
+  hands it on, its way starts at the logger its name gives. Root handlers a program puts in place
+  without `_TAKEN` during a read take that read's later library records; where it put none, a
+  library whose loggers hold a handler of their own (botocore's, boto3's and s3transfer's
+  `NullHandler`) prints nothing, and any other library's records of WARNING and above reach stderr
+  through `logging.lastResort`; none reaches the stage, and the next read puts `_TAKEN` back. A
+  program that saves the root's handlers while a read is open and puts them back after it ends
+  brings `_TAKEN` back with no read open, until the next read ends, and `logging.basicConfig`
+  without `force` configures nothing until then. `_TAKEN`'s emit takes no logging module lock
+  (`library_logs._handing`), since `logging.config.dictConfig` takes the module lock before each
+  handler's.
 
 ## Test fixtures
 

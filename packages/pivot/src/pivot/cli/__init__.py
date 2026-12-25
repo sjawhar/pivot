@@ -475,10 +475,12 @@ def _plain_logs() -> Generator[None]:
     escapes outside text in Python's default stderr reports; custom error handlers stay. Of the
     newly attached handlers, only those whose own type is a ``logging.Handler`` subclass are
     closed. Each hook found replaced by other code stays, and a nested invocation restores the
-    outer one's hooks, handler lists and levels. Each logger holds a new list with the same
-    handlers during the invocation, so nothing in it changes the list kept in place, and gets the
-    kept list back, filled again, under logging's module lock, the root's with the handler of a
-    settle read only where a read is open then (``library_logs.set_handlers``).
+    outer one's hooks, handler lists and levels. No handler list is changed in place, since a
+    logging call on another thread may be walking it. Each logger gets a new list as the
+    invocation starts, so nothing in it changes the kept list; at its end each gets the kept list
+    back where that list holds what it is to hold, else a new list. The root's lists hold the
+    handler of a settle read in the place it stood where a read is open then, and lack it where
+    none is (``library_logs.set_handlers``).
     """
     loggers = _loggers()
     previous_handlers = {logger: (logger.handlers, logger.handlers.copy()) for logger in loggers}
@@ -498,8 +500,8 @@ def _plain_logs() -> Generator[None]:
         previous_hooks.append(vars(owner)[name])
     _install_log_hooks()
     try:
-        for logger, (original, contents) in previous_handlers.items():
-            library_logs.set_handlers(logger, original, contents)
+        for logger, (_original, contents) in previous_handlers.items():
+            library_logs.set_handlers(logger, [*contents], contents)
         yield
     finally:
         for (owner, name, hook), previous in zip(_LOG_HOOKS, previous_hooks, strict=True):

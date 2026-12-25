@@ -267,7 +267,7 @@ def _open(path: str | None) -> Iterator[int | None]:
     """The terminal at `path` opened anew for reading and writing, as `getpass` opens `/dev/tty`,
     or None where there is no `path` or it does not open; closed as the block ends, however it
     ends, but for an interrupt that lands as the open itself returns, before its descriptor is
-    held, which no code can close."""
+    held, which this code cannot close."""
     tty = None
     try:
         if path is not None:

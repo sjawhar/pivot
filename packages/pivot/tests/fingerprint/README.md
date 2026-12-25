@@ -216,9 +216,13 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   does where the program replaced no zipimport code on the data path. A lookup of one member of a 16
   MiB untouched archive with 2,000 other members, through the disk or a view, with no observer,
   reads under 1 MiB; with an observer, as the predictions' module lookups make it, it reads the
-  archive with Pivot's loader and records the archive's digest. An observed lookup through the disk
-  of an archive rewritten with another length as it is read takes the archive's size, directory and
-  bytes fact from that one read and finds the module in the rewritten archive.
+  archive with Pivot's loader and records the archive's bytes as its bytes fact through the disk,
+  or their digest through a view. An observed lookup through the disk of an archive rewritten with
+  another length just after it reads the archive's bytes takes the archive's size, directory,
+  member and bytes fact from that one read: it finds the module, its source and the bytes it
+  records in the archive as that read gave it. Through a view, an observed lookup after an
+  unobserved one and a rewrite of the archive records the new file's digest and finds what a new
+  worker finds, and a first observed lookup opens the archive as often as an unobserved one.
 - **`../test_view_finder_left_process.py`** - A child whose report comes back once it ended,
   while a process it started keeps copies of the ask pipes open. A release pipe controls that
   process, and EOF on its exit pipe confirms that it ended.
@@ -360,33 +364,38 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   read open, before a read and once it ended. A library record that its logger's filter drops, or
   whose logger does not propagate, gives the stage no line; the last resort prints the second, as
   outside a read. A record made with `logging.makeLogRecord` inside a read raises nothing; a record
-  a program makes and hands to a logger outside a read (the nearest logger above a name no logger
-  has, the root, or a logger its name does not give) reaches the last resort exactly where Python's
-  own handling does. The same holds for a record the CLI's own dispatcher hands the reads' handler
-  while the CLI runs inside a read: it is walked from the logger it was handed to. A read's line
-  carries Python's traceback of a library record, and a handler of the program's own, ahead of the
-  read's handler or after it, writes the traceback its own formatter gives. With
-  `logging.lastResort` None, a record no handler takes while a read is open gives Python's one
-  warning that no handler could be found. A program that hands records to another thread through a
-  `QueueHandler` filtered with `library_logs.shown` keeps a read's library records from the handler
-  behind its `QueueListener`. A program in its own process that, between two reads, replaces the
-  record factory, puts back the factory it saved, or takes every handler off the root leaves the
-  second read's capture on. The reads' handler stands on the root only while a read is open. With
-  two reads overlapping, a WARNING logged after the first ended still gives the second its line, and
-  the root then holds the program's handlers alone; a read that opens while another is open puts
-  back the handler a program took off. A handler the program adds during a read, or a list of
-  handlers it puts in place, stays after the read. `logging.basicConfig` after a read ended sets up
-  the program's handler, also after a read whose block raised as it opened or as it ended. The CLI
-  run in process keeps the lines of an embedder's open read, and leaves no reads' handler once that
-  read ended. A library record another thread is handling as the CLI sets up its logging, whether
-  the root's list shrinks or grows, gives the read one line, and the CLI then gives the root back
-  the list it held. The CLI's put-back of the root's handlers waits while another thread holds
-  logging's module lock, and a logger first made during the CLI is emptied with a new list, so a
-  record another thread is handling through it still reaches each of its handlers. A record another
-  thread logs as a
-  read ends still reaches each root handler. A read's start and end wait while another thread holds
-  logging's module lock. `logging.config.dictConfig` run while the reads' handler handles another
-  thread's record ends (a program in its own process).
+  a program makes and hands to a logger while a read is open, outside its block (the nearest logger
+  above a name no logger has, the root, or a logger its name does not give), reaches the last resort
+  exactly where Python's own handling does. A record named by no logger that a program hands straight to the reads' handler is walked from the nearest logger above its name, else the root, so a handler there keeps the last resort from printing it. A read's line carries Python's traceback of a library
+  record, and a handler of the program's own, ahead of the read's handler or after it, writes the
+  traceback its own formatter gives. With `logging.lastResort` None, a record no handler takes while
+  a read is open gives Python's one warning that no handler could be found, naming the logger the
+  record was handed to. A program that hands records to another thread through a `QueueHandler`
+  filtered with `library_logs.shown` keeps a read's library records from the handler behind its
+  `QueueListener`. A program in its own process that, between two reads, replaces the record
+  factory, puts back the factory it saved, or takes every handler off the root leaves the second
+  read's capture on. The last read to end takes the reads' handler off the root. With two reads
+  overlapping, a WARNING logged after the first ended still gives the second its line, and the root
+  then holds the program's handlers alone; a read that opens while another is open puts back the
+  handler a program took off. A handler the program adds during a read, or a list of handlers it
+  puts in place, stays after the read. `logging.basicConfig` after a read ended sets up the
+  program's handler, also after a read whose block raised as it opened or as it ended. A record
+  another thread logs as a read ends still reaches each root handler. A read's start and end wait
+  while another thread holds logging's module lock. `logging.config.dictConfig` run while the reads'
+  handler handles another thread's record ends (a program in its own process).
+- **`../remote/test_library_logs_cli.py`** - A settle read's block while the program runs Pivot's
+  CLI in its own process. The CLI keeps the lines of an embedder's open read, and leaves no reads'
+  handler once that read ended. A library record another thread is handling as the CLI sets up its
+  logging, whether the root's list shrinks or grows, gives the read one line; so does one a read opened inside the CLI logs, walking the list that read gave the root, as the CLI sets up; a record whose walk of
+  the root's list began before the CLI ran reaches each handler after the one it paused in; and a
+  read ending just as the CLI starts or sets up its logging leaves a walk under way its list. The
+  CLI changes no handler list in place, gives the root back its own list where nothing changed and a
+  new one otherwise, and keeps the reads' handler in its place, so a program's redacting handler
+  after it does not redact the read's line. The CLI's put-back of the root's handlers waits while
+  another thread holds logging's module lock; a logger first made during the CLI is emptied with a
+  new list, so a record another thread is handling through it still reaches each of its handlers;
+  and a start interrupted before it reached a logger leaves that logger its own list. A record the
+  CLI's own dispatcher hands the reads' handler is walked from the logger it was handed to.
 - **`../remote/test_run_library_logs.py`** - A run's settle read shows no library record on the
   CLI's stderr at any level, `--verbose` too, and keeps a library WARNING for the stage's output; a
   restoring `pivot repro` prints no library line its rerun does not; through a credential process
@@ -461,8 +470,9 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   `pytest -s` too, so where Pivot's prompter is not the one asked, botocore's own `getpass` reads no
   developer's terminal, and a row's `getpass` stand-in is asked rather than stdin's terminal read;
   the `terminal` fixture's pseudo-terminal is `/dev/tty` for a row that asks for it.
-  No row leaves a settle read open: `conftest._reads_closed` fails the row that does and closes what
-  it left, so no later row inherits it.
+  Every row of `tests/remote/`, and `../test_object_answers.py`'s read row, is checked for a settle
+  read it leaves open: the `reads_closed` fixture (`tests/conftest.py`) fails that row by an error
+  at its teardown and closes the read, so no later row inherits it.
 - **`../remote/test_prompts.py`** - A run's settle prompts (`prompts.on_the_main_loop`), at a
   pseudo-terminal that stands for `/dev/tty`: a code typed is the answer, and the terminal shows
   what `getpass` shows for the same prompt and code (the prompt, then the end of the line), echo on
@@ -475,59 +485,59 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   prompt's line until the user reads, and the code is still the answer; a settle's prompt read at
   `/dev/tty`, or at stdin's terminal opened by its name, closes the descriptor its reader opened
   once a code, the end of input or a Ctrl-C ends the read, echo on, and an interrupt that lands once
-  the reader opened `/dev/tty`, as it looks up the encoding it shows the prompt in, leaves no
-  descriptor open either; one Ctrl-C at the main thread while a prompt reads ends it within 5 s with
-  echo on, sets the run's stop, reaches the program's own SIGINT handler once (the handler again
-  after the run), and fails that answer and one asked behind it as stopped, the second never shown;
-  with no terminal and stdin at EOF the prompt is `getpass`'s fallback, with its `GetPassWarning`
-  from where `getpass` warns, its 'Warning: Password input may be echoed.' line and the prompt on
-  stderr, and its `EOFError`, each as `getpass` gives them. One Ctrl-C landing on the main thread
-  while it holds the lock of the run's stop, as inside `stop.set()` or `stop.wait()`, returns from
-  the handler before a SIGALRM 5 s later would end its wait, and the program's handler takes it
-  once; once the lock is let go, the prompt ends within 5 s with echo on, the run's stop set and the
-  answer failed as stopped. With a stop that takes 0.2 s to set, the request finds the stop set once
-  its answer fails after one Ctrl-C. With every descriptor of the read numbered 1024 or above, the
-  terminal's and its pipes', a code typed is the answer, echo on after, as `getpass` reads it there.
-  A descriptor the read cannot make (EMFILE from `os.pipe` on the reader's thread or, for the pipe
-  of Ctrl-Cs, on the loop's, or from `os.dup` on the loop's), or a pipe of Ctrl-Cs the loop cannot
-  watch (ENOSPC from `add_reader`), fails the answer with that error within 5 s, the run's stop
-  clear, no descriptor left open. Settles that ask no code open no descriptor for prompts. With no
-  `/dev/tty` but a terminal on stdin, whether it opens by its name or not (no name found, the open
-  refused with EACCES, EMFILE), where Pivot reads stdin's own descriptor, and whether `poll` shows
-  the terminal's input or answers `POLLNVAL` for it at once, as macOS's does (`_PollOfNoTerminal`):
-  a code is the answer with the prompt and its newline on stderr, as `getpass` reads it; a stop of a
-  second prompt, past the reader's first wait, ends its read within 5 s with echo on and its
-  reader's thread done, its answer stopped; on stdin's own descriptor Ctrl-D fails the answer with
-  `EOFError` as `getpass` does, and one Ctrl-C at the main thread ends the read within 5 s with echo
-  on, the run's stop set, the program's handler taking it once and the answer stopped; stdin's
-  description is blocking while each prompt reads and after, and the terminal's attributes after
-  equal those before. A line typed there is edited as Linux's canonical read edits it: erase (with
-  `IUTF8`, a whole UTF-8 character), kill, word erase (whose letters past ASCII are Latin-1's from
-  0xC0 only), literal next, Ctrl-D on text (which hands it on) and on an empty line after text, an
-  erase after text handed on, a carriage return, `VEOL` and `VEOL2` as the end of line, and with
-  `IEXTEN` off word erase and literal next as text, and a NUL where `VEOL` is unset as text the next
-  erase takes. On either stdin route, with stdin's description left non-blocking by another program,
-  where `getpass` reading stdin ends with `EOFError` before any key, a prediction's prompt (its
-  request read with `reads.run_async`, as `pivot status` reads a row, its code asked on the loop of
-  S3 requests as botocore asks it) and a run's settle prompt give the same answer for a code typed
-  and for a lone Ctrl-D, each read only once the keys were pressed, each showing the same on stderr,
-  with echo on, the description still non-blocking and the terminal's attributes as before; a
-  prediction's prompt whose pipe cannot be made (EMFILE from `os.pipe`) fails its request with that
-  error and leaves no descriptor on the terminal open; where the reader cannot set stdin's
-  terminal's attributes (`termios.error` as it turns echo off, or at every change of its
-  attributes), a prediction's prompt falls back to `getpass` as a run's settle prompt does, both
-  answered with a `getpass` stand-in's code and the terminal's attributes as before; where
-  `/dev/tty` opens and stdin is a terminal of its own, a prediction's prompt leaves the read to
-  `getpass` (the stand-in is asked) and the `/dev/tty` opened to tell is closed again, and stdin's
-  terminal is not read, a line typed there still waiting and its attributes
-  as before; an interrupt that lands as the reader sets the terminal's attributes leaves them as
-  they were, echo on; one Ctrl-C at the main thread under Python's own handler ends a prediction's
-  prompt there with `KeyboardInterrupt` out of the wait, its answer stopped and echo on, as it ended
-  `getpass`'s read. An interrupt as `prompt_for` turns its answer running fails that answer as
-  stopped. A second interrupt that lands as `prompt_for` fails the answer of a request whose prompt
-  a waiting thread shows (`run_while_waiting`) leaves that answer running; the end of the wait fails
-  it as stopped, so the request ends within 5 s and the interrupt goes on. Every wait in this file
-  for an answer is bounded to 10 s (`answers_bounded`, which calls
+  the reader opened `/dev/tty` or as the open's suppressing block ends, as it looks up the
+  encoding it shows the prompt in, leaves no descriptor open either; one Ctrl-C at the main thread
+  while a prompt reads ends it within 5 s with echo on, sets the run's stop, reaches the program's
+  own SIGINT handler once (the handler again after the run), and fails that answer and one asked
+  behind it as stopped, the second never shown; with no terminal and stdin at EOF the prompt is
+  `getpass`'s fallback, with its `GetPassWarning` from where `getpass` warns, its 'Warning: Password
+  input may be echoed.' line and the prompt on stderr, and its `EOFError`, each as `getpass` gives
+  them. One Ctrl-C landing on the main thread while it holds the lock of the run's stop, as inside
+  `stop.set()` or `stop.wait()`, returns from the handler before a SIGALRM 5 s later would end its
+  wait, and the program's handler takes it once; once the lock is let go, the prompt ends within 5 s
+  with echo on, the run's stop set and the answer failed as stopped. With a stop that takes 0.2 s to
+  set, the request finds the stop set once its answer fails after one Ctrl-C. With every descriptor
+  of the read numbered 1024 or above, the terminal's and its pipes', a code typed is the answer,
+  echo on after, as `getpass` reads it there. A descriptor the read cannot make (EMFILE from
+  `os.pipe` on the reader's thread or, for the pipe of Ctrl-Cs, on the loop's, or from `os.dup` on
+  the loop's), or a pipe of Ctrl-Cs the loop cannot watch (ENOSPC from `add_reader`), fails the
+  answer with that error within 5 s, the run's stop clear, no descriptor left open. Settles that ask
+  no code open no descriptor for prompts. With no `/dev/tty` but a terminal on stdin, whether it
+  opens by its name or not (no name found, the open refused with EACCES, EMFILE), where Pivot reads
+  stdin's own descriptor, and whether `poll` shows the terminal's input or answers `POLLNVAL` for it
+  at once, as macOS's does (`_PollOfNoTerminal`): a code is the answer with the prompt and its
+  newline on stderr, as `getpass` reads it; a stop of a second prompt, past the reader's first wait,
+  ends its read within 5 s with echo on and its reader's thread done, its answer stopped; on stdin's
+  own descriptor Ctrl-D fails the answer with `EOFError` as `getpass` does, and one Ctrl-C at the
+  main thread ends the read within 5 s with echo on, the run's stop set, the program's handler
+  taking it once and the answer stopped; stdin's description is blocking while each prompt reads and
+  after, and the terminal's attributes after equal those before. A line typed there is edited as
+  Linux's canonical read edits it: erase (with `IUTF8`, a whole UTF-8 character), kill, word erase
+  (whose letters past ASCII are Latin-1's from 0xC0 only), literal next, Ctrl-D on text (which hands
+  it on) and on an empty line after text, an erase after text handed on, a carriage return, `VEOL`
+  and `VEOL2` as the end of line, and with `IEXTEN` off word erase and literal next as text, and a
+  NUL where `VEOL` is unset as text the next erase takes. On either stdin route, with stdin's
+  description left non-blocking by another program, where `getpass` reading stdin ends with
+  `EOFError` before any key, a prediction's prompt (its request read with `reads.run_async`, as
+  `pivot status` reads a row, its code asked on the loop of S3 requests as botocore asks it) and a
+  run's settle prompt give the same answer for a code typed and for a lone Ctrl-D, each read only
+  once the keys were pressed, each showing the same on stderr, with echo on, the description still
+  non-blocking and the terminal's attributes as before; a prediction's prompt whose pipe cannot be
+  made (EMFILE from `os.pipe`) fails its request with that error and leaves no descriptor on the
+  terminal open; where the reader cannot set stdin's terminal's attributes (`termios.error` as it
+  turns echo off, or at every change of its attributes), a prediction's prompt falls back to
+  `getpass` as a run's settle prompt does, both answered with a `getpass` stand-in's code and the
+  terminal's attributes as before; where `/dev/tty` opens and stdin is a terminal of its own, a
+  prediction's prompt leaves the read to `getpass` (the stand-in is asked) and the `/dev/tty` opened
+  to tell is closed again, and stdin's terminal is not read, a line typed there still waiting and
+  its attributes as before; an interrupt that lands as the reader sets the terminal's attributes
+  leaves them as they were, echo on; one Ctrl-C at the main thread under Python's own handler ends a
+  prediction's prompt there with `KeyboardInterrupt` out of the wait, its answer stopped and echo
+  on, as it ended `getpass`'s read. An interrupt as `prompt_for` turns its answer running fails that
+  answer as stopped. A second interrupt that lands as `prompt_for` fails the answer of a request
+  whose prompt a waiting thread shows (`run_while_waiting`) leaves that answer running; the end of
+  the wait fails it as stopped, so the request ends within 5 s and the interrupt goes on. Every wait
+  in this file for an answer is bounded to 10 s (`answers_bounded`, which calls
   `pseudo_terminal.answers_bounded`, the bound on `Future.result`), so a route that leaves an answer
   unsettled fails its row with `TimeoutError` in seconds; a prediction's prompt, which reads on the
   main thread with nothing to wake it, is bounded by a SIGALRM at 10 s, so a reader that reads on
@@ -731,48 +741,49 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   not the next stage's origin. A finder a stage's lookup hands the program, which the program keeps
   and edits after the lookup or inside a later parent lookup through a plain directory, of a
   restored or an untouched archive, through records or a view, edits no table a later stage's lookup
-  reads. A loader held from lookup that the
-  program rebinds to a removed archive fails as the run's does. A loader given by a held subclass of
-  zipimport's finder, which no path hook makes, reads the restored other.zip once the program
-  rebinds it there, as the run does. In a child, `pkgutil.get_importer` of a directory the writes
-  make gives its `FileFinder`, and of one they remove gives none; an untouched archive's importer is
-  noted and its bytes recorded; `pkgutil` caches the importer it gives for an archive the run
-  creates as the run does; `pkgutil.iter_modules` of an archive restored where none stood, or over
-  one zipimport's finder holds, or over a directory whose filesystem finder the child holds, lists
-  the restored modules, and a value held for the entry stays there, as `pkgutil` leaves it; once
-  `pkgutil.get_importer` gave its importer, zipimport's directory cache holds the restored archive's
-  table, as the run's zipimporter leaves it; a third-party importer held for the entry is asked as
-  it is. In a child, a `None` the program caches for a search path entry, a standing directory or
-  one only the run's writes make, makes an import, a lookup through that path,
-  `pkgutil.get_importer` and `pkgutil.extend_path` skip the entry, as the run does, also where the
-  child's own import system had cached a `None` there before the program called
-  `importlib.invalidate_caches()`; a `None` the child's own import system caches at a lookup is not
-  the program's; and a `None` the program caches for the working directory makes an import and a
-  lookup through the entry `''` skip it, while `pkgutil`, which keys `''` as spelled, finds it, as
-  in the run. While a parent lookup is held, another thread's import from the archive,
-  `pkgutil.get_importer` and listing give the answers they give with no lookup running, a lookup
-  that runs no program code changes nothing, and two parent lookups overlapping on two threads each
-  list their own restored modules and leave zipimport's cache object and contents and `pkgutil` as
-  they were, while both lookups run and after. A child's overlay sets both zipimport readers back as
-  it closes, and a later lookup reads the disk's archive into a plain directory. A loader rebound
-  before its first read to an archive the run also restores reads that archive's restored bytes, in
-  both process forms. In a child, `pkgutil`'s importer of a restored archive, rebound to another
-  restored archive, reads that archive's restored bytes through its resource reader. zipimport's own
-  member reader, given a held loader's restored entry, reads the disk's own entry for the member,
-  whether or not the program dropped the archive's cached directory. In Pivot's own process, a held
-  zipimport finder that no path hook makes is asked of the archive the writes leave: it finds a
-  module the restore adds, and nothing where the archive is removed. A held loader whose `get_data`
-  defaults the program sets in place after a read takes the new defaults on its next read. What the
-  program puts in place of zipimport's directory cache, `pkgutil.get_importer` or
-  `pkgutil.extend_path` during a parent lookup still stands after the lookup. In a child, the
-  filesystem finder `pkgutil.get_importer` gives for a directory only the run's writes make, called
-  directly by program code, reads the disk as it stood before the run and finds nothing (the
-  accepted file-read case), while the import system's lookup through the overlay finds the module
-  the writes make.
-  An entry a stage's finder gives, whose attributes the program sets after the lookup, is no later
-  stage's entry: the later stage's read through zipimport's own member reader gives the disk's
-  pad.txt as the first did. A held finder's loader rebound to a restored other.zip reads it through
-  `get_data` and through its resource reader alike, in a child and in Pivot's own process.
+  reads: the later stage finds `rr_extra` where a new worker finds it in lib.zip as the run's writes
+  leave it. A loader held from lookup that the program rebinds to a removed archive fails as the
+  run's does. A loader given by a held subclass of zipimport's finder, which no path hook makes,
+  reads the restored other.zip once the program rebinds it there, as the run does. In a child,
+  `pkgutil.get_importer` of a directory the writes make gives its `FileFinder`, and of one they
+  remove gives none; an untouched archive's importer is noted and its bytes recorded; `pkgutil`
+  caches the importer it gives for an archive the run creates as the run does;
+  `pkgutil.iter_modules` of an archive restored where none stood, or over one zipimport's finder
+  holds, or over a directory whose filesystem finder the child holds, lists the restored modules,
+  and a value held for the entry stays there, as `pkgutil` leaves it; once `pkgutil.get_importer`
+  gave its importer, zipimport's directory cache holds the restored archive's table, as the run's
+  zipimporter leaves it; a third-party importer held for the entry is asked as it is. In a child, a
+  `None` the program caches for a search path entry, a standing directory or one only the run's
+  writes make, makes an import, a lookup through that path, `pkgutil.get_importer` and
+  `pkgutil.extend_path` skip the entry, as the run does, also where the child's own import system
+  had cached a `None` there before the program called `importlib.invalidate_caches()`; a `None` the
+  child's own import system caches at a lookup is not the program's; and a `None` the program caches
+  for the working directory makes an import and a lookup through the entry `''` skip it, while
+  `pkgutil`, which keys `''` as spelled, finds it, as in the run. While a parent lookup is held,
+  another thread's import from the archive, `pkgutil.get_importer` and listing give the answers they
+  give with no lookup running, a lookup that runs no program code changes nothing, and two parent
+  lookups overlapping on two threads each list their own restored modules and leave zipimport's
+  cache object and contents and `pkgutil` as they were, while both lookups run and after. A child's
+  overlay sets both zipimport readers back as it closes, and a later lookup reads the disk's archive
+  into a plain directory. A loader rebound before its first read to an archive the run also restores
+  reads that archive's restored bytes, in both process forms. In a child, `pkgutil`'s importer of a
+  restored archive, rebound to another restored archive, reads that archive's restored bytes through
+  its resource reader. zipimport's own member reader, given a held loader's restored entry, reads
+  the disk's own entry for the member, whether or not the program dropped the archive's cached
+  directory. In Pivot's own process, a held zipimport finder that no path hook makes is asked of the
+  archive the writes leave: it finds a module the restore adds, and nothing where the archive is
+  removed. A held loader whose `get_data` defaults the program sets in place after a read takes the
+  new defaults on its next read. What the program puts in place of zipimport's directory cache,
+  `pkgutil.get_importer` or `pkgutil.extend_path` during a parent lookup still stands after the
+  lookup. In a child, the filesystem finder `pkgutil.get_importer` gives for a directory only the
+  run's writes make, called directly by program code, reads the disk as it stood before the run and
+  finds nothing (the accepted file-read case), while the import system's lookup through the overlay
+  finds the module the writes make. An entry a stage's finder gives, of lib.zip restored or left as
+  it stands, through records or a view, refuses the program's set or deletion of its `archive` or
+  `member` with the error the run's entry, a plain tuple, raises, so the later stage's read through
+  zipimport's own member reader gives the disk's pad.txt as the first did. A held finder's loader
+  rebound to a restored other.zip reads it through `get_data` and through its resource reader alike,
+  in a child and in Pivot's own process.
 - **`../test_restored_load.py`** - The shared import lookup of predictions (`restored_load.Overlay`)
   over a child's records (`restored_records`) and the parent's view (`view_finder`): restored source
   runs and inspects itself as the same file's import does, an invalid one fails alike; a package

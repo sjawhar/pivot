@@ -137,30 +137,30 @@ class ViewBackend:
         so it is read only where `facts` is given, and is None where nothing records it. Through
         the disk, the answer is the archive's bytes, as `Overlay.fact` asks them again, and the
         reads and size are served from them, so one read of the file gives all three; with no
-        observer, each read takes only the bytes it asks for (`_range`), so a lookup reads the
+        observer, each read takes only the bytes it asks for (`_reads`), so a lookup reads the
         archive's end and directory and then only the members it selects, as zipimport does.
-        Through a prediction's view, the answer is the digest of the archive's bytes, read a
-        chunk at a time with its size, and the answer, the size and the directory read just after
-        them are kept while the view stands as it is (`lock.kept_answers`), as zipimport keeps an
-        archive's directory, so a later lookup reads only the members it selects, through the
-        view (`View.open_regular`): the disk's file, or the object a restore leaves there."""
+        Through a prediction's view, each read takes only the bytes it asks for too; an observed
+        lookup's answer is the digest of the archive's bytes, read a chunk at a time with their
+        size, and the answer and that size are kept while the view stands as it is
+        (`lock.kept_answers`), as is the directory read under that answer, or under None by a
+        lookup no observer watches, as zipimport keeps an archive's directory, so a later lookup
+        reads only the members it selects, through the view (`View.open_regular`): the disk's
+        file, or the object a restore leaves there."""
         if self.foresee is None:
-            answer = None if self._facts is None else self.read_bytes(path)
-            if answer is None:
-                read, size = self._range(path)
+            if self._facts is None:
+                answer, (read, size) = None, self._reads(path)
             else:
+                answer = self.read_bytes(path)
                 read, size = restored_archive.reads_of(answer), len(answer)
             return answer, read, size, functools.cache(functools.partial(table, read, size))
         restored = self._restored(path)
         kept = lock.kept_answers(self.foresee)
         if restored is None:
-            read = self._reads(path)
             held = kept.get(("archive", path))
             if held is None and self._facts is not None:
                 held = kept[("archive", path)] = self._digest_and_size(path)
-            answer, size = (
-                (None, self._size(path)) if held is None else cast("tuple[str, int]", held)
-            )
+            answer, size = (None, None) if held is None else cast("tuple[str, int]", held)
+            read, size = self._reads(path, size)
             key = ("archive directory", path, answer)
         else:
             record = restored.file()
@@ -183,27 +183,21 @@ class ViewBackend:
 
         return answer, read, size, directory
 
-    def _range(self, path: str) -> tuple[restored_archive.Read, int]:
+    def _reads(self, path: str, size: int | None = None) -> tuple[restored_archive.Read, int]:
         """The reads by offset and size of the file a read of `path` reaches through the view,
-        each opening it again, as zipimport reads an archive's members, and its size."""
-        return self._reads(path), self._size(path)
-
-    def _reads(self, path: str) -> restored_archive.Read:
-        """The reads by offset and size of the file a read of `path` reaches through the view,
-        each opening it again."""
+        each opening it again, as zipimport reads an archive's members, and its size: `size`
+        where given, the size of the bytes a digest read, else the file's as it is opened now."""
         view = self.view
 
-        def read(offset: int, size: int) -> bytes:
+        def read(offset: int, count: int) -> bytes:
             with open(view.open_regular(path), "rb") as file:
                 file.seek(offset)
-                return file.read(size)
+                return file.read(count)
 
-        return read
-
-    def _size(self, path: str) -> int:
-        """The size of the file a read of `path` reaches through the view."""
-        with open(self.view.open_regular(path), "rb") as file:
-            return file.seek(0, os.SEEK_END)
+        if size is None:
+            with open(view.open_regular(path), "rb") as file:
+                size = file.seek(0, os.SEEK_END)
+        return read, size
 
     def _digest_and_size(self, path: str) -> tuple[str, int]:
         """The digest an import fact gives the bytes of the file a read of `path` reaches
@@ -224,7 +218,7 @@ class ViewBackend:
         held = self.foresee.published.object_bytes(key)
         if held is not None:
             return restored_archive.reads_of(held), len(held)
-        return self._range(path)
+        return self._reads(path)
 
     def extension(self, path: str) -> str | None:
         """None: the parent's lookup runs no module it finds, so it makes no copy to run one."""

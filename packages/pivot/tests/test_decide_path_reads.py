@@ -27,7 +27,7 @@ import copy
 import pathlib
 import sys
 import zipimport
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import pytest
 
@@ -110,7 +110,8 @@ MODULES = (
 prediction, or how a prediction ends (the pool's start check, ``executor/admission.py``, which
 ``cli/helpers.py`` gives a prediction's foresight), or whose opens a prediction reaches though
 they read no workspace path (``remote/terminal.py``: a remote read's credential prompt opens
-the process's terminal), so each such open is named where it is made."""
+the process's terminal), so each such open is named, with the path it opens, where that path
+is given (``TERMINAL``, ``TERMINAL_PATH``)."""
 NAMES = frozenset(
     {
         "_get_data",
@@ -375,7 +376,10 @@ NATIVE_ARCHIVE = (
     + "touch, and finds no digest the backend holds for it (``Overlay._untouched``, "
     + "``_NATIVE_TEST``); the hook's finder only where, too, the lookup is given no ``lookups`` "
     + "(``_NATIVE_ROUTES``), which only a child's overlay is (``_OVERLAYS``). A changed archive, "
-    + "and every archive on the parent's hook route, reads through the backend. "
+    + "and every archive on the parent's hook route, reads through the backend, unless the "
+    + "program replaced zipimport code on the data path (``Archives.data_path_replaced``): then "
+    + "zipimport's finder, held or made by its own hook, is asked as it is and reads the disk as "
+    + "it stood before the run (the accepted file-read case). "
     + "``test_the_native_archive_exceptions_are_the_calls_their_tests_guard`` holds "
     + "``_untouched``'s test and each route's test by their conditions, in any order or grouping "
     + "(``_helper_conditions``), and the two calls the exception names (``DELEGATED_CONTENT``) "
@@ -466,18 +470,18 @@ RESTORED_TABLE = (
     + "served directory reader puts such a table (``_Table``) in zipimport's shared directory "
     + "cache for each archive the run's writes touch, so the program's reads and edits of that "
     + "cache are followed. A parent's lookup of an archive on the hook route, untouched or not, "
-    + "or of a touched one a held finder names (``spec_from_table``; a held zipimport finder of "
-    + "an untouched archive is asked as it stands, ``NATIVE_ARCHIVE``) gives zipimport's code a "
-    + "directory cache of the lookup's own (``restored_archive.LOOKUP.cache``, which "
-    + "``archive_scope`` sets while the lookup runs) holding a copy of the restored table "
-    + "made for that lookup, so the lookup follows the program's edit as the run's does and no "
-    + "edit reaches the loader's own table, another lookup or another thread; with no lookup "
-    + "running (a child, whose overlay alone is given no ``lookups``: ``_OVERLAYS``), "
-    + "``spec_from_table`` asks a loader of the restored table, and outside a lookup Pivot's "
-    + "own process reads each loader's own table. A rebound ``Loader.archive`` also asks the "
-    + "callback first; an untouched archive falls back to zipimport's own disk table, member "
-    + "reader or resource reader. Resource readers of restored archives read an in-memory "
-    + "ZipFile built from the callback's bytes. "
+    + "or of a touched one a held finder names, where the program replaced no zipimport code on "
+    + "the data path (``spec_from_table``; a held zipimport finder of an untouched archive is "
+    + "asked as it stands, ``NATIVE_ARCHIVE``), gives zipimport's code a directory cache of the "
+    + "lookup's own (``restored_archive.LOOKUP.cache``, which ``archive_scope`` sets while the "
+    + "lookup runs) holding a copy of the archive's table made for that lookup, so the lookup "
+    + "follows the program's edit as the run's does and no edit reaches the loader's own table, "
+    + "another lookup or another thread; with no lookup running (a child, whose overlay alone "
+    + "is given no ``lookups``: ``_OVERLAYS``), ``spec_from_table`` asks a loader of the "
+    + "restored table, and outside a lookup Pivot's own process reads each loader's own table. "
+    + "A rebound ``Loader.archive`` also asks the callback first; an untouched archive falls "
+    + "back to zipimport's own disk table, member reader or resource reader. Resource readers "
+    + "of restored archives read an in-memory ZipFile built from the callback's bytes. "
     + "Where the program replaces zipimport code on its data path (``data_path_replaced``: its "
     + "``_io``, the C ``open_code`` attribute, a module-level reader, or a loader method that "
     + "reads or hands out a table or bytes, which ``Loader._through`` then calls as it stands), "
@@ -605,12 +609,18 @@ REMOTE_STATE = (
     + "of a run comes before the update, push or pull it reports."
 )
 TERMINAL = (
-    "It opens the process's terminal to read a credential prompt's code (``remote.terminal``): "
-    + "``/dev/tty``, as ``getpass`` opens it, or, where that does not open and stdin is a "
-    + "terminal, that terminal by the name the kernel gives it (``os.ttyname``), never a "
-    + "workspace or cache path, and no write of a run lands on a terminal device. A prediction "
-    + "and its run read the code the same way, so the same keys give each the same answer for a "
-    + "remote row."
+    "It opens the process's terminal to read a credential prompt's code (``remote.terminal``), "
+    + "giving the opener the terminal's path (``_open``, ``TERMINAL_PATH``): ``/dev/tty``, as "
+    + "``getpass`` opens it, or, where that does not open and stdin is a terminal, that terminal "
+    + "by the name the kernel gives it (``os.ttyname``), never a workspace or cache path, and no "
+    + "write of a run lands on a terminal device. A prediction and its run read the code the same "
+    + "way, so the same keys give each the same answer for a remote row."
+)
+TERMINAL_PATH = (
+    "It opens the path its caller gives for reading and writing, as ``getpass`` opens "
+    + "``/dev/tty`` (``remote.terminal._open``). It reads no workspace or cache path only where "
+    + "its caller gives it a terminal's, so each call is a read in its caller, listed there by "
+    + "its text, the path as written included (``TERMINAL``)."
 )
 
 REASONS: tuple[str, ...] = (
@@ -657,6 +667,7 @@ REASONS: tuple[str, ...] = (
     START_REFUSAL,
     REMOTE_STATE,
     TERMINAL,
+    TERMINAL_PATH,
 )
 """Each reason a function may make reads outside the view for. A reason answers for the reads
 a prediction makes in the function: those of a workspace path, or, where it reads none, the
@@ -674,12 +685,14 @@ CALLER_REASONS = frozenset(
         WORKER_CONFIRM,
         CONFIRM_PROCESS,
         LOCK_PROBE,
+        TERMINAL_PATH,
     }
 )
 """The reasons whose claim holds only where the function is called: no prediction calls it, it
 runs at the start, the record's end or in the interpreter that confirms a worker's imports, a
 read through the view in its caller came first, its caller gives what it reads by in place of
-the disk, or its caller gives that interpreter the changes its view records. A call of a
+the disk, its caller gives that interpreter the changes its view records, or its caller gives
+the terminal's path it opens. A call of a
 function listed with one, or of a function of a module outside ``MODULES`` that reads, that
 passes it no view, is a read outside the view in the caller too (``decide_path_scan.readers``).
 A reason is prose, so a reader classes it here and in the sets below; the caller reason test
@@ -721,7 +734,7 @@ it, it runs at the start, at the record's end, or in the interpreter that confir
 imports. A view its caller gives it answers for none of them, so such a call is a read in the
 caller still (``decide_path_scan.ReadContext.unanswered``), which answers for it. With
 ``CALLER_CHECKS`` and the reasons a caller answers for by what it gives (``DISK_DEFAULT``'s
-parameter, ``WORKER_CONFIRM``'s changes), they are every caller reason
+parameter, ``WORKER_CONFIRM``'s changes, ``TERMINAL_PATH``'s path), they are every caller reason
 (``test_each_caller_reason_rests_on_a_check_a_place_or_what_the_caller_gives``)."""
 
 OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
@@ -1132,7 +1145,10 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         },
     },
     "remote/terminal.py": {
-        "_open": {"os.open(path, os.O_RDWR | os.O_NOCTTY)": TERMINAL},
+        "_at_stdin": {"_open(name)": TERMINAL},
+        "_open": {"os.open(path, os.O_RDWR | os.O_NOCTTY)": TERMINAL_PATH},
+        "_opened": {"_open('/dev/tty')": TERMINAL},
+        "read_code_at_stdin": {"_open('/dev/tty')": TERMINAL},
     },
     "remote/run_cache.py": {
         "_fetch_row": {
@@ -1794,6 +1810,7 @@ NOT_CONTENT = frozenset(
         PROBE_DISK,
         REMOTE_STATE,
         TERMINAL,
+        TERMINAL_PATH,
     }
 )
 """The reasons a named exception (``EXCEPTIONS``) may rest on: each a read of no workspace or cache
@@ -2617,12 +2634,19 @@ CHILD_CACHES = (
 )
 TERMINAL_OPEN = (
     "It opens the process's terminal for reading and writing, to show a credential prompt and "
-    + "read its code (``remote.terminal``): ``/dev/tty``, as ``getpass`` opens it, or, where that "
-    + "does not open and stdin is a terminal, that terminal by its name (``os.ttyname``). It "
-    + "writes to that terminal only the prompt and its line's end, and sets the terminal's modes "
-    + "for the read, which it puts back: echo off, as ``getpass`` sets it, and on stdin's own "
-    + "descriptor non-canonical input too, as the reader edits the line itself there. It writes "
-    + "no workspace or cache path."
+    + "read its code (``remote.terminal``), giving the opener the terminal's path (``_open``, "
+    + "``TERMINAL_PATH_OPEN``): ``/dev/tty``, as ``getpass`` opens it, or, where that does not "
+    + "open and stdin is a terminal, that terminal by its name (``os.ttyname``). It writes to "
+    + "that terminal only the prompt and its line's end, and sets the terminal's modes for the "
+    + "read, which it puts back: echo off, as ``getpass`` sets it, and on stdin's own descriptor "
+    + "non-canonical input too, as the reader edits the line itself there. It writes no "
+    + "workspace or cache path."
+)
+TERMINAL_PATH_OPEN = (
+    "It opens the path its caller gives for reading and writing (``remote.terminal._open``). It "
+    + "writes no workspace or cache path only where its caller gives it a terminal's, so each "
+    + "call is a write in its caller (``TERMINAL_OPEN``), whose read of it ``TERMINAL`` lists by "
+    + "its text."
 )
 
 WRITE_REASONS: tuple[str, ...] = (
@@ -2635,20 +2659,24 @@ WRITE_REASONS: tuple[str, ...] = (
     DATABASE_WRITE,
     HANDLE_RELEASE,
     TERMINAL_OPEN,
+    TERMINAL_PATH_OPEN,
 )
 """Each reason a function may make writes outside a foreseen write point for."""
 
-WRITE_CALLER_REASONS = frozenset({RUN_ONLY, TURNED_OFF, DATABASE_WRITE})
+WRITE_CALLER_REASONS = frozenset({RUN_ONLY, TURNED_OFF, DATABASE_WRITE, TERMINAL_PATH_OPEN})
 """The write reasons whose claim holds only where the function is called: no prediction calls it,
-each caller withholds what its writes need, or each caller decides what it writes. A call of a
-function listed with one is a write in the caller too; a function listed with any other write reason
-(``FLOCK_PROBE``, ``CONTROL_WRITES``, ``TEMPORARY_FILES``, ``CHILD_CACHES``, ``HANDLE_RELEASE``,
-``TERMINAL_OPEN``) holds it wherever it is called, so its callers answer for nothing
-(``decide_path_scan.write_helpers``)."""
+each caller withholds what its writes need, or each caller decides what it writes (a terminal's
+path included). A call of a function listed with one is a write in the caller too; a function
+listed with any other write reason (``FLOCK_PROBE``, ``CONTROL_WRITES``, ``TEMPORARY_FILES``,
+``CHILD_CACHES``, ``HANDLE_RELEASE``, ``TERMINAL_OPEN``) holds it wherever it is called, so its
+callers answer for nothing (``decide_path_scan.write_helpers``)."""
 
 WRITES_OUTSIDE: dict[str, dict[str, str]] = {
     "remote/terminal.py": {
-        "_open": TERMINAL_OPEN,
+        "_at_stdin": TERMINAL_OPEN,
+        "_open": TERMINAL_PATH_OPEN,
+        "_opened": TERMINAL_OPEN,
+        "read_code_at_stdin": TERMINAL_OPEN,
     },
     "storage/store.py": {
         "WorkspaceStore._remove_checked": RUN_ONLY,
@@ -3249,12 +3277,13 @@ def _helper_added(before: Iterable[Call], after: Iterable[Call]) -> list[str]:
     return sorted(added.elements())
 
 
-def _helper_function(tree: ast.Module, qualname: str) -> Function:
-    """The function ``tree`` defines under the qualified name ``qualname`` (``StageLock._load``,
-    ``outer.<locals>.inner``), found by its parts, scanning nothing."""
+def _helper_definition(tree: ast.Module, qualname: str) -> ast.AST:
+    """The function or class ``tree`` defines under the qualified name ``qualname``
+    (``StageLock._load``, ``outer.<locals>.inner``), found by its parts, scanning nothing; the
+    module itself for ``""``."""
     body: list[ast.stmt] = tree.body
-    found: ast.AST | None = None
-    for part in qualname.replace(".<locals>.", ".").split("."):
+    found: ast.AST = tree
+    for part in qualname.replace(".<locals>.", ".").split(".") if qualname else []:
         found = next(
             statement
             for statement in body
@@ -3262,6 +3291,13 @@ def _helper_function(tree: ast.Module, qualname: str) -> Function:
             and statement.name == part
         )
         body = found.body
+    return found
+
+
+def _helper_function(tree: ast.Module, qualname: str) -> Function:
+    """The function ``tree`` defines under the qualified name ``qualname``
+    (``_helper_definition``)."""
+    found = _helper_definition(tree, qualname)
     assert isinstance(found, ast.FunctionDef | ast.AsyncFunctionDef), f"{qualname} is a function"
     return found
 
@@ -3740,8 +3776,9 @@ def test_each_caller_reason_rests_on_a_check_a_place_or_what_the_caller_gives() 
     on a check its caller makes through the view (``CALLER_CHECKS``), on where it runs
     (``PLACE_REASONS``, which a view given answers for none of), or on what its caller gives in
     place of the disk (a parameter's own value, ``DISK_DEFAULT``; the changes its view records,
-    ``WORKER_CONFIRM``), one alone: a caller reason the guard gains is read as one of them."""
-    given = frozenset({DISK_DEFAULT, WORKER_CONFIRM})
+    ``WORKER_CONFIRM``; the terminal's path, ``TERMINAL_PATH``), one alone: a caller reason the
+    guard gains is read as one of them."""
+    given = frozenset({DISK_DEFAULT, WORKER_CONFIRM, TERMINAL_PATH})
     keys = _helper_reason_keys()
 
     assert (
@@ -3957,7 +3994,8 @@ untouched, and of the finder zipimport's own hook makes (``Overlay._archive``) w
 lookup is given no ``lookups``, which only a child's overlay is (``_OVERLAYS``): a new
 interpreter, whose zipimport cache holds what its own imports read and which its lookups share
 as the run's imports do. The parent's lookup, given ``archive_scope``, reads every archive on
-the hook route through the backend."""
+the hook route through the backend, unless the program replaced zipimport code on the data path,
+where zipimport's own hook makes the finder, asked as it is."""
 
 
 def _helper_conditions(test: ast.expr) -> frozenset[str]:
@@ -4395,21 +4433,29 @@ name of the function whose code makes it (``""`` for the module's top), with the
 the lookups it is given (``importer``, ``lookups``) as ``ast.unparse`` writes them. The parent's
 (``view_finder._overlay``) gives both: its lookups of an archive go through Pivot's loader in a
 scope of their own (``archive_scope``), so its ``_archive`` makes no native route, and its
-finders are those this process holds (``_held_finder``: what ``sys.path_importer_cache`` holds,
-and None where it holds nothing), where ``Overlay.__init__``'s default
-(``PathFinder._path_importer_cache``, which ``PROBE_DISK`` names for a child) runs the path
-hooks and caches the finder they make where none is held. A fact asked again
-(``Overlay.fact``) gives its overlay's own. The confirming interpreter's gives neither: it is a
-new interpreter, whose lookups through zipimport's own hook read as its imports do. The probe's
-gives neither as well, in the text of the program that child runs
+finders are those this process holds (``_held_finder``: what ``sys.path_importer_cache`` holds
+for an absolute entry, and None for a relative one, where it holds nothing, or where the path
+hooks make that same finder, so the overlay asks the one a new worker's hooks make), where
+``Overlay.__init__``'s default (``PathFinder._path_importer_cache``, which ``PROBE_DISK`` names
+for a child) runs the path hooks and caches the finder they make where none is held. A fact
+asked again (``Overlay.fact``) gives its overlay's own. The confirming interpreter's gives
+neither: it is a new interpreter, whose lookups through zipimport's own hook read as its
+imports do. The probe's gives neither as well, in the text of the program that child runs
 (``admission._CHILD_PROBE_PROGRAM``), which no scan parses."""
 
 _OVERLAY_NAMES = {
-    ("view_finder.py", "_held_finder"): ["def"],
-    ("view_finder.py", "archive_scope"): ["import"],
+    ("restored_load.py", "Overlay.__init__", "_external"): [],
+    ("restored_load.py", "Overlay.__init__", "importer"): ["parameter"],
+    ("restored_load.py", "Overlay.__init__", "lookups"): ["parameter"],
+    ("view_finder.py", "", "_held_finder"): ["def"],
+    ("view_finder.py", "", "archive_scope"): ["import"],
 }
-"""How its module binds each name a construction of ``_OVERLAYS`` gives as an argument: by its
-import or its definition alone, so the parent's construction gives what those name."""
+"""How each name the finders and the lookups of an overlay come from is bound
+(``_helper_name_bindings``), by module, scope and name: each plain name a construction of
+``_OVERLAYS`` gives through its whole module (scope ``""``), by its import or its definition
+alone, so the parent's construction gives what those name; and each name a value
+``_OVERLAY_STATE`` binds reads, through the function that binds it, where ``importer`` and
+``lookups`` are its parameters alone, so the overlay keeps what its construction gives."""
 
 _OVERLAY_STATE = {
     "restored_load.py": {
@@ -4421,11 +4467,38 @@ _OVERLAY_STATE = {
     }
 }
 """Each binding of an overlay's ``_importer`` or ``_lookups``, by module and function, with the
-value it binds: ``Overlay.__init__`` binds what the construction gives, and nothing else binds
-either."""
+text of the value it binds: ``Overlay.__init__`` binds the names its construction gives, as
+``_OVERLAY_NAMES`` pins them there, and nothing else binds either."""
 
 _GIVEN = frozenset({"importer", "lookups"})
 """The arguments of ``restored_load.Overlay`` that ``_OVERLAYS`` pins."""
+
+
+class _Overlays(NamedTuple):
+    """What the guard finds of the overlays of the decide path (``_helper_module_overlays``)."""
+
+    made: dict[tuple[str, str], list[dict[str, str]]]
+    """Each construction of ``restored_load.Overlay``, keyed as ``_OVERLAYS`` keys it."""
+    names: dict[tuple[str, str, str], list[str]]
+    """How each name its finders and lookups come from is bound, keyed as ``_OVERLAY_NAMES``
+    keys it."""
+    state: dict[str, dict[str, list[str]]]
+    """Each binding of an overlay's ``_importer`` or ``_lookups``, keyed as ``_OVERLAY_STATE``
+    keys it."""
+
+
+def _helper_self_class(node: ast.AST) -> bool:
+    """Whether ``node`` calls the class of ``self`` or ``cls`` (``type(self)(...)``,
+    ``self.__class__(...)``, ``cls(...)``), which makes an overlay in ``Overlay``'s methods."""
+    match node:
+        case ast.Call(
+            func=ast.Call(func=ast.Name(id="type"), args=[ast.Name(id="self")])
+            | ast.Attribute(value=ast.Name(id="self"), attr="__class__")
+            | ast.Name(id="cls")
+        ):
+            return True
+        case _:
+            return False
 
 
 def _helper_makes_overlay(node: ast.AST) -> bool:
@@ -4433,22 +4506,17 @@ def _helper_makes_overlay(node: ast.AST) -> bool:
     call it or to hold it: by that name, however its module is reached
     (``restored_load.Overlay``, ``restored.Overlay`` where a function is given the module,
     ``Overlay`` inside it), by that name as text (``globals()['Overlay']``, ``getattr(module,
-    'Overlay')``), or, inside a method, as the class of ``self`` (``type(self)(...)``,
-    ``self.__class__(...)``, which only ``restored_load``'s ``Overlay`` calls)."""
+    'Overlay')``), or as the class of ``self`` or ``cls`` (``_helper_self_class``)."""
     match node:
         case (
             ast.Name(id="Overlay", ctx=ast.Load())
             | ast.Attribute(attr="Overlay", ctx=ast.Load())
             | ast.Subscript(slice=ast.Constant(value="Overlay"))
             | ast.Call(func=ast.Name(id="getattr"), args=[_, ast.Constant(value="Overlay"), *_])
-            | ast.Call(
-                func=ast.Call(func=ast.Name(id="type"), args=[ast.Name(id="self")])
-                | ast.Attribute(value=ast.Name(id="self"), attr="__class__")
-            )
         ):
             return True
         case _:
-            return False
+            return _helper_self_class(node)
 
 
 def _helper_binds_state(node: ast.AST) -> bool:
@@ -4470,30 +4538,33 @@ def _helper_binds_state(node: ast.AST) -> bool:
             return False
 
 
-def _helper_state_text(node: ast.AST, parent: ast.AST | None) -> str:
+def _helper_state_value(node: ast.AST, parent: ast.AST | None) -> tuple[str, ast.expr | None]:
     """How ``node``, which binds an overlay's ``_importer`` or ``_lookups``
     (``_helper_binds_state``), binds it, with ``parent`` the node that holds it: the target and
-    the value of a binding statement, ``def`` and the name of a function, or the statement or
-    call that holds it."""
+    the value of a binding statement, with that value; ``def`` and the name of a function; or
+    the statement or call that holds it."""
     match node, parent:
         case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name), _:
-            return f"def {name}"
+            return f"def {name}", None
         case _, ast.Assign(value=value) | ast.AnnAssign(value=value) | ast.AugAssign(
             value=value
         ) if value is not None:
-            return f"{ast.unparse(node)} = {ast.unparse(value)}"
+            return f"{ast.unparse(node)} = {ast.unparse(value)}", value
         case _, None:
-            return ast.unparse(node)
+            return ast.unparse(node), None
         case _:
-            return ast.unparse(parent)
+            return ast.unparse(parent), None
 
 
-def _helper_name_bindings(tree: ast.Module, name: str) -> list[str]:
-    """How ``tree`` binds ``name`` anywhere: by an ``import``, a ``def`` or a ``class``, a
-    binding of a value (an assignment, a loop, an ``except``'s name, a ``del``), a parameter, or
-    a ``global`` or ``nonlocal`` statement."""
+def _helper_name_bindings(scope: ast.AST, name: str) -> list[str]:
+    """How ``scope`` (a module, or a function) binds ``name`` anywhere in it: by an ``import``, a
+    ``def`` or a ``class``, a binding of a value (an assignment, a loop, an ``except``'s name, a
+    ``case`` capture, a ``del``, a subscript by the name as text: ``globals()['name'] = ...``), a
+    keyword (``globals().update(name=...)``), the name as text elsewhere
+    (``globals().update({'name': ...})``, ``setattr(module, 'name', ...)``), a parameter, or a
+    ``global`` or ``nonlocal`` statement."""
     kinds = list[str]()
-    for node in ast.walk(tree):
+    for node in ast.walk(scope):
         match node:
             case ast.Import(names=aliases) | ast.ImportFrom(names=aliases):
                 kinds.extend(
@@ -4505,10 +4576,19 @@ def _helper_name_bindings(tree: ast.Module, name: str) -> list[str]:
                 kinds.append("def")
             case ast.ClassDef(name=bound) if bound == name:
                 kinds.append("class")
-            case ast.Name(id=bound, ctx=ast.Store() | ast.Del()) if bound == name:
+            case (
+                ast.Name(id=bound, ctx=ast.Store() | ast.Del())
+                | ast.ExceptHandler(name=bound)
+                | ast.MatchAs(name=bound)
+                | ast.MatchStar(name=bound)
+                | ast.MatchMapping(rest=bound)
+                | ast.Subscript(slice=ast.Constant(value=bound), ctx=ast.Store() | ast.Del())
+            ) if bound == name:
                 kinds.append("bound")
-            case ast.ExceptHandler(name=bound) if bound == name:
-                kinds.append("bound")
+            case ast.keyword(arg=bound) if bound == name:
+                kinds.append("keyword")
+            case ast.Constant(value=bound) if bound == name:
+                kinds.append("text")
             case ast.arg(arg=bound) if bound == name:
                 kinds.append("parameter")
             case ast.Global(names=names) | ast.Nonlocal(names=names) if name in names:
@@ -4518,66 +4598,79 @@ def _helper_name_bindings(tree: ast.Module, name: str) -> list[str]:
     return sorted(kinds)
 
 
-def _helper_overlays(
-    sources: Mapping[str, ast.Module],
-) -> tuple[
-    dict[tuple[str, str], list[dict[str, str]]],
-    dict[tuple[str, str], list[str]],
-    dict[str, dict[str, list[str]]],
-]:
-    """Each construction of ``restored_load.Overlay`` in ``sources`` (``_helper_makes_overlay``),
-    keyed as ``_OVERLAYS`` keys it, with the arguments of ``_GIVEN`` it gives as written and
-    ``**`` for each mapping it unpacks there, or, where the class is held and not called there,
-    ``held`` and how it is held; how the module of each binds each plain name given as one of
-    those arguments (``_helper_name_bindings``), keyed as ``_OVERLAY_NAMES`` keys it; and each
-    binding of an overlay's ``_importer`` or ``_lookups`` (``_helper_binds_state``), keyed as
-    ``_OVERLAY_STATE`` keys it, with the value it binds."""
-    made = dict[tuple[str, str], list[dict[str, str]]]()
-    names = dict[tuple[str, str], list[str]]()
-    state = dict[str, dict[str, list[str]]]()
-    for module, tree in sorted(sources.items()):
-        parents = {
-            id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)
-        }
-        places = dict[str, list[ast.AST]]()
-        _helper_places(tree, "", False, _helper_makes_overlay, places)
-        for qualname, nodes in places.items():
-            entries = made.setdefault((module, qualname), [])
-            for node in nodes:
-                parent = parents.get(id(node))
-                call = (
-                    parent
-                    if isinstance(parent, ast.Call) and parent.func is node
-                    else node
-                    if isinstance(node, ast.Call) and not isinstance(node.func, ast.Name)
-                    else None
-                )
-                if call is None:
-                    entries.append({"held": ast.unparse(parent or node)})
-                    continue
-                given = [
-                    keyword
-                    for keyword in call.keywords
-                    if keyword.arg is None or keyword.arg in _GIVEN
-                ]
-                entries.append(
-                    {
-                        "**" if keyword.arg is None else keyword.arg: ast.unparse(keyword.value)
-                        for keyword in given
-                    }
-                )
-                for keyword in given:
-                    if isinstance(keyword.value, ast.Name):
-                        names[(module, keyword.value.id)] = _helper_name_bindings(
-                            tree, keyword.value.id
-                        )
-        bound = dict[str, list[ast.AST]]()
-        _helper_places(tree, "", False, _helper_binds_state, bound)
-        for qualname, nodes in bound.items():
-            state.setdefault(module, {})[qualname] = sorted(
-                _helper_state_text(node, parents.get(id(node))) for node in nodes
+def _helper_module_overlays(module: str, tree: ast.Module) -> _Overlays:
+    """What ``tree``, the module ``module``, holds of the overlays (``_Overlays``): each
+    construction of ``restored_load.Overlay`` (``_helper_makes_overlay``; through the class of
+    ``self`` or ``cls``, in ``Overlay``'s methods alone), with the arguments of ``_GIVEN`` it
+    gives as written and ``**`` for each mapping it unpacks there, or, where the class is held
+    and not called there, ``held`` and how it is held; how the module binds each plain name
+    given as one of those arguments; each binding of an overlay's ``_importer`` or ``_lookups``
+    (``_helper_binds_state``) with the value it binds; and how the function that binds it binds
+    each name that value reads (``_helper_name_bindings``)."""
+    found = _Overlays({}, {}, {})
+    parents = {id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    places = dict[str, list[ast.AST]]()
+    _helper_places(tree, "", False, _helper_makes_overlay, places)
+    for qualname, nodes in places.items():
+        entries = list[dict[str, str]]()
+        for node in nodes:
+            if _helper_self_class(node) and (
+                module != "restored_load.py" or qualname.partition(".")[0] != "Overlay"
+            ):
+                continue
+            parent = parents.get(id(node))
+            if isinstance(parent, ast.Call) and parent.func is node:
+                call = parent
+            elif isinstance(node, ast.Call) and not isinstance(node.func, ast.Name):
+                call = node
+            else:
+                entries.append({"held": ast.unparse(parent or node)})
+                continue
+            given = [
+                keyword for keyword in call.keywords if keyword.arg is None or keyword.arg in _GIVEN
+            ]
+            entries.append(
+                {
+                    "**" if keyword.arg is None else keyword.arg: ast.unparse(keyword.value)
+                    for keyword in given
+                }
             )
-    return made, names, state
+            for keyword in given:
+                if isinstance(keyword.value, ast.Name):
+                    found.names[(module, "", keyword.value.id)] = _helper_name_bindings(
+                        tree, keyword.value.id
+                    )
+        if entries:
+            found.made[(module, qualname)] = entries
+    bound = dict[str, list[ast.AST]]()
+    _helper_places(tree, "", False, _helper_binds_state, bound)
+    for qualname, nodes in bound.items():
+        texts = list[str]()
+        for node in nodes:
+            text, value = _helper_state_value(node, parents.get(id(node)))
+            texts.append(text)
+            if value is None:
+                continue
+            scope = _helper_definition(tree, qualname)
+            for name in sorted({part.id for part in ast.walk(value) if isinstance(part, ast.Name)}):
+                found.names[(module, qualname, name)] = _helper_name_bindings(scope, name)
+        found.state.setdefault(module, {})[qualname] = sorted(texts)
+    return found
+
+
+def _helper_overlays(modules: Mapping[str, _Overlays]) -> _Overlays:
+    """What ``modules``, each module's own (``_helper_module_overlays``), hold together."""
+    found = _Overlays({}, {}, {})
+    for overlays in modules.values():
+        found.made.update(overlays.made)
+        found.names.update(overlays.names)
+        found.state.update(overlays.state)
+    return found
+
+
+@pytest.fixture(scope="module")
+def module_overlays(sources: dict[str, ast.Module]) -> dict[str, _Overlays]:
+    return {module: _helper_module_overlays(module, tree) for module, tree in sources.items()}
 
 
 @pytest.mark.parametrize(
@@ -4746,10 +4839,41 @@ def _helper_overlays(
             False,
             id="the-parents-lookups-rebound-where-its-overlay-is-made",
         ),
+        pytest.param(
+            "restored_load.py",
+            "Overlay.__init__",
+            [
+                (
+                    "    self._lookups: Lookups | None = lookups",
+                    "    lookups = None\n    self._lookups: Lookups | None = lookups",
+                )
+            ],
+            False,
+            id="every-overlay-made-with-its-lookups-parameter-rebound",
+        ),
+        pytest.param(
+            "restored_load.py",
+            "Overlay.__init__",
+            [("    self._importer: ", "    importer = None\n    self._importer: ")],
+            False,
+            id="every-overlay-made-with-its-finders-parameter-rebound",
+        ),
+        pytest.param(
+            "restored_load.py",
+            "Overlay._route",
+            [
+                (
+                    "self._archive(entry)",
+                    "cls(self.backend, self._walk, self._archives)._archive(entry)",
+                )
+            ],
+            False,
+            id="the-route-asks-an-overlay-of-clss-class-built-without-lookups",
+        ),
     ],
 )
 def test_each_overlay_is_given_the_lookups_and_finders_of_its_process(
-    sources: dict[str, ast.Module],
+    module_overlays: dict[str, _Overlays],
     module: str,
     function: str,
     changes: list[tuple[str, str]],
@@ -4758,20 +4882,28 @@ def test_each_overlay_is_given_the_lookups_and_finders_of_its_process(
     """Each construction of ``restored_load.Overlay`` on the decide path gives the finders and
     the lookups ``_OVERLAYS`` names for it, each plain name it gives is bound in its module as
     ``_OVERLAY_NAMES`` says, and only ``Overlay.__init__`` binds an overlay's ``_importer`` and
-    ``_lookups``, to what the construction gives (``_OVERLAY_STATE``): the native route's test
-    (``_HOOKS_FINDER``) reads a lookup given no ``lookups`` as a child's, which holds only while
-    the parent gives every overlay it builds its lookups. Fails here: a construction added by the
-    class's name, by that name as text or through the class of ``self``, or the class held,
-    under another name or given to a call, anywhere on the decide path; an argument dropped or
-    given another value; a name given bound again in its module; ``_importer`` or ``_lookups``
-    bound to another value or elsewhere, by its name as text or as a keyword too, or a name of
-    theirs bound in a class body. Not seen here: a module off the decide path, and code that
-    reaches the attributes by no name of theirs (``vars(self).update(dict.fromkeys([key]))``);
-    the behaviour rows of ``test_view_finder`` hold what the parent's lookup of an untouched
-    archive gives."""
-    found = _helper_overlays({**sources, module: _helper_mutated(module, function, changes)})
+    ``_lookups``, to the value ``_OVERLAY_STATE`` writes, whose names that function binds as
+    ``_OVERLAY_NAMES`` says: the native route's test (``_HOOKS_FINDER``) reads a lookup given
+    no ``lookups`` as a child's, which holds only while the parent gives every overlay it builds
+    its lookups. Fails here: a construction added by the class's name, by that name as text, or
+    through the class of ``self`` or ``cls`` in ``Overlay``'s methods, or the class held, under
+    another name or given to a call, anywhere on the decide path; an argument dropped or given
+    another value; a name given bound again in its module, by a binding statement, as text, as
+    a keyword or by a ``case`` capture too; ``_importer`` or ``_lookups`` bound to another value
+    or elsewhere, by its name as text or as a keyword too, or a name of theirs bound in a class
+    body; a name the value they are bound to reads bound again in ``Overlay.__init__``. Not seen
+    here: a module off the decide path; code that reaches the attributes or the names by no
+    name of theirs (``vars(self).update(dict.fromkeys([key]))``); and a value that reads a name
+    of the module that a function other than its binder binds (``global``). The behaviour rows
+    of ``test_view_finder`` hold what the parent's lookup of an untouched archive gives."""
+    found = _helper_overlays(
+        {
+            **module_overlays,
+            module: _helper_module_overlays(module, _helper_mutated(module, function, changes)),
+        }
+    )
 
-    assert (found == (_OVERLAYS, _OVERLAY_NAMES, _OVERLAY_STATE)) == held, (
+    assert (found == _Overlays(_OVERLAYS, _OVERLAY_NAMES, _OVERLAY_STATE)) == held, (
         f"give each overlay its process's finders and lookups, as _OVERLAYS names: {found}"
     )
 
@@ -4786,20 +4918,83 @@ def test_each_overlay_is_given_the_lookups_and_finders_of_its_process(
             False,
             id="the-parents-finders-defined-again-at-the-top",
         ),
+        pytest.param(
+            "globals()['archive_scope'] = None\n",
+            False,
+            id="the-parents-lookups-rebound-by-name-as-text",
+        ),
+        pytest.param(
+            "globals().update(archive_scope=None)\n",
+            False,
+            id="the-parents-lookups-rebound-by-keyword",
+        ),
+        pytest.param(
+            "match None:\n    case archive_scope:\n        pass\n",
+            False,
+            id="the-parents-lookups-rebound-by-a-capture",
+        ),
     ],
 )
 def test_a_name_the_parents_overlay_is_given_rebound_at_its_modules_top_fails_the_guard(
-    sources: dict[str, ast.Module], added: str, held: bool
+    module_overlays: dict[str, _Overlays], added: str, held: bool
 ) -> None:
     """The plain names ``view_finder._overlay`` gives the parent's overlay (``archive_scope``,
     ``_held_finder``) are bound by their import and their definition alone (``_OVERLAY_NAMES``):
     a binding added at the module's top, which changes no text of the construction, fails."""
     tree = decide_path_resolution.parse("view_finder.py")
     tree.body.extend(ast.parse(added).body)
-    found = _helper_overlays({**sources, "view_finder.py": tree})
+    found = _helper_overlays(
+        {**module_overlays, "view_finder.py": _helper_module_overlays("view_finder.py", tree)}
+    )
 
-    assert (found == (_OVERLAYS, _OVERLAY_NAMES, _OVERLAY_STATE)) == held, (
-        f"bind each name the parent's overlay is given once, as _OVERLAY_NAMES says: {found[1]}"
+    assert (found == _Overlays(_OVERLAYS, _OVERLAY_NAMES, _OVERLAY_STATE)) == held, (
+        f"bind each name the parent's overlay is given once, as _OVERLAY_NAMES says: {found.names}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("added", "held"),
+    [
+        pytest.param(
+            "_other = None\n\ndef _held(self):\n    return None\n",
+            True,
+            id="control-other-names-bound-in-the-overlays-class-body",
+        ),
+        pytest.param("_lookups = None\n", False, id="the-lookups-bound-in-the-overlays-class-body"),
+        pytest.param(
+            "_importer = property(lambda self: None)\n",
+            False,
+            id="the-finders-bound-to-a-property-in-the-overlays-class-body",
+        ),
+        pytest.param(
+            "@property\ndef _lookups(self):\n    return None\n",
+            False,
+            id="the-lookups-defined-as-a-method-of-the-overlay",
+        ),
+        pytest.param(
+            "def _importer(self, entry):\n    return None\n",
+            False,
+            id="the-finders-defined-as-a-method-of-the-overlay",
+        ),
+    ],
+)
+def test_the_overlays_lookups_or_finders_bound_in_its_class_body_fail_the_guard(
+    module_overlays: dict[str, _Overlays], added: str, held: bool
+) -> None:
+    """A binding of ``_lookups`` or ``_importer`` in ``Overlay``'s class body, a ``def`` of that
+    name included, would answer for what ``Overlay.__init__`` binds (``_OVERLAY_STATE``), so it
+    fails here; other names bound there do not."""
+    tree = decide_path_resolution.parse("restored_load.py")
+    overlay = next(
+        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Overlay"
+    )
+    overlay.body[1:1] = ast.parse(added).body
+    found = _helper_overlays(
+        {**module_overlays, "restored_load.py": _helper_module_overlays("restored_load.py", tree)}
+    )
+
+    assert (found == _Overlays(_OVERLAYS, _OVERLAY_NAMES, _OVERLAY_STATE)) == held, (
+        f"bind an overlay's lookups and finders in Overlay.__init__ alone: {found.state}"
     )
 
 
@@ -4878,6 +5073,9 @@ _BASE_READS = {"zipimporter": _ZIPIMPORTER_READS}
 """Each read held as a value a class of pivot may take as its base, by its name, with the methods
 of it whose code reads (``_ZIPIMPORTER_READS``); of any other such base, its ``__init__``."""
 
+_BASE_METHODS = frozenset({"__init__"}).union(*_BASE_READS.values())
+"""Every method name ``_BASE_READS`` gives a read, ``__init__`` included."""
+
 
 def test_the_zipimporter_methods_the_guard_names_are_those_that_read() -> None:
     """``_ZIPIMPORTER_READS`` is each method of the interpreter's ``zipimport.zipimporter`` whose
@@ -4924,18 +5122,31 @@ def _helper_read_name(tree: ast.Module, base: ast.expr) -> str:
             return ast.unparse(base)
 
 
-def _helper_reaching_subclasses(tree: ast.Module, found: Reads) -> list[str]:
-    """The name of each class of ``tree`` with a base the scan reads as a read held as a value
-    there (``found``: ``restored_archive.Loader``, whose base is zipimport's path hook), or a
-    base that is such a class of ``tree``, which lets a method of that read whose code reads
+class _Subclasses(NamedTuple):
+    """The classes of a module whose base is a read held as a value
+    (``_helper_reaching_subclasses``)."""
+
+    reaching: list[str]
+    """The name of each that lets a reading method of that read run for it."""
+    reads: dict[str, set[str]]
+    """The reads each, by its name, has as a base, directly or through a class between."""
+
+
+def _helper_reaching_subclasses(
+    tree: ast.Module, found: Reads, outer: Mapping[str, set[str]] | None = None
+) -> _Subclasses:
+    """Each class of ``tree`` with a base the scan reads as a read held as a value there
+    (``found``: ``restored_archive.Loader``, whose base is zipimport's path hook), or a base that
+    is such a class, of ``tree`` or of another module (``outer``, by the class's name, however
+    its module is reached), and which of them lets a method of that read whose code reads
     (``_BASE_READS``) run for it: by defining none of its own of that name (of a direct base
-    only, since a class between holds its own), by calling ``super()``, or by naming the
-    method on the read itself (``_ZIPIMPORTER.get_source``, ``getattr(_ZIPIMPORTER,
-    'get_source')``)."""
+    only, since a class between holds its own), by calling ``super()``, or by naming the method
+    on the read itself (``_helper_names_a_base_read``)."""
     held = {(call.line, call.call) for calls in found.raw.values() for call in calls}
     classes = [node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)]
+    known = dict(outer or {})
     reads_of = dict[str, set[str]]()
-    found_classes = list[str]()
+    reaching = list[str]()
     while True:
         more = False
         for node in classes:
@@ -4948,63 +5159,91 @@ def _helper_reaching_subclasses(tree: ast.Module, found: Reads) -> list[str]:
             }
             names = direct.union(
                 *(
-                    reads_of[base.id]
+                    known[base.id if isinstance(base, ast.Name) else base.attr]
                     for base in node.bases
-                    if isinstance(base, ast.Name) and base.id in reads_of
+                    if isinstance(base, ast.Name | ast.Attribute)
+                    and (base.id if isinstance(base, ast.Name) else base.attr) in known
                 )
             )
             if not names:
                 continue
             more = True
-            reads_of[node.name] = names
+            reads_of[node.name] = known[node.name] = names
             own = {
                 member.name
                 for member in node.body
                 if isinstance(member, ast.FunctionDef | ast.AsyncFunctionDef)
             }
             left = frozenset[str]().union(*(_BASE_READS.get(name, {"__init__"}) for name in direct))
-            reading = frozenset[str]().union(
-                *(_BASE_READS.get(name, {"__init__"}) for name in names)
-            )
             if left - own or any(
-                _helper_names_a_base_read(tree, part, names, reading) for part in ast.walk(node)
+                isinstance(part, ast.Call)
+                and isinstance(part.func, ast.Name)
+                and part.func.id == "super"
+                or _helper_names_a_base_read(tree, part, names)
+                for part in ast.walk(node)
             ):
-                found_classes.append(node.name)
+                reaching.append(node.name)
         if not more:
-            return sorted(found_classes)
+            return _Subclasses(sorted(reaching), reads_of)
 
 
-def _helper_names_a_base_read(
-    tree: ast.Module, node: ast.AST, bases: set[str], reading: frozenset[str]
-) -> bool:
-    """Whether ``node``, in the body of a class whose held bases are the reads ``bases`` and
-    whose base reads ``reading`` (``_helper_reaching_subclasses``), runs one of them: a call of
-    ``super``, or one of ``reading`` named on a read of ``bases`` as an attribute or as text."""
+def _helper_names_a_base_read(tree: ast.Module, node: ast.AST, bases: Collection[str]) -> bool:
+    """Whether ``node`` names, on a read of ``bases`` (``_helper_read_name``: ``_ZIPIMPORTER``,
+    ``zipimport.zipimporter``), a method of it whose code reads (``_BASE_READS``): as an
+    attribute (``_ZIPIMPORTER.get_source``), by its name as text (``getattr(_ZIPIMPORTER,
+    'get_source')``), or out of its namespace (``_ZIPIMPORTER.__dict__['get_source']``,
+    ``vars(_ZIPIMPORTER)['get_source']``)."""
     match node:
-        case ast.Call(func=ast.Name(id="super")):
-            return True
-        case ast.Attribute(value=receiver, attr=name) if name in reading:
-            return _helper_read_name(tree, receiver) in bases
-        case ast.Call(
-            func=ast.Name(id="getattr"), args=[receiver, ast.Constant(value=str(name)), *_]
-        ) if name in reading:
-            return _helper_read_name(tree, receiver) in bases
+        case (
+            ast.Attribute(value=receiver, attr=name)
+            | ast.Call(
+                func=ast.Name(id="getattr"), args=[receiver, ast.Constant(value=str(name)), *_]
+            )
+            | ast.Subscript(
+                value=ast.Attribute(value=receiver, attr="__dict__")
+                | ast.Call(func=ast.Name(id="vars"), args=[receiver]),
+                slice=ast.Constant(value=str(name)),
+            )
+        ) if name in _BASE_METHODS:
+            read = _helper_read_name(tree, receiver)
+            return read in bases and name in _BASE_READS.get(read, {"__init__"})
         case _:
             return False
+
+
+def _helper_base_reads_named(tree: ast.Module) -> list[str]:
+    """The qualified name of each function of ``tree``, or ``""`` for its top, whose code names
+    a reading method on a read ``_BASE_READS`` lists (``_helper_names_a_base_read``), which runs
+    that read's reading code where no call the guard holds stands, a class's base or not."""
+    found = dict[str, list[ast.AST]]()
+    _helper_places(
+        tree, "", False, lambda node: _helper_names_a_base_read(tree, node, _BASE_READS), found
+    )
+    return sorted(found)
 
 
 def test_no_subclass_of_a_read_lets_its_base_read(
     sources: dict[str, ast.Module], reads: dict[str, Reads]
 ) -> None:
-    """A class of a guarded module whose base is a read held as a value defines its own of each
-    method of that base whose code reads (``_BASE_READS``: for ``restored_archive.Loader``, a
-    zipimporter, ``_ZIPIMPORTER_READS``) and calls no ``super()``: a method it left to its base,
-    or reached through ``super()``, would run the base's reading code where no call the guard
-    holds stands."""
+    """A class of a guarded module whose base is a read held as a value, or a class of any
+    guarded module that has such a class as its base, defines its own of each method of that
+    read whose code reads (``_BASE_READS``: for ``restored_archive.Loader``, a zipimporter,
+    ``_ZIPIMPORTER_READS``), calls no ``super()`` and names none on the read itself; and no
+    function of a guarded module names one on the read either: a method a class left to its
+    base, or reached through ``super()`` or on the read, would run the read's code where no call
+    the guard holds stands."""
+    outer = dict[str, set[str]]()
+    for module in MODULES:
+        outer.update(_helper_reaching_subclasses(sources[module], reads[module]).reads)
     reaching = {
-        module: names
+        module: found
         for module in MODULES
-        if (names := _helper_reaching_subclasses(sources[module], reads[module]))
+        if (
+            found := [
+                *_helper_reaching_subclasses(sources[module], reads[module], outer).reaching,
+                *_helper_base_reads_named(sources[module]),
+            ]
+        )
     }
 
     assert reaching == {}, (
@@ -5069,7 +5308,7 @@ _GET_SOURCE = "return self._through('get_source', fullname)"
             [(_GET_SOURCE, "return _ZIPIMPORTER.get_source(self, fullname)")],
             [],
             "",
-            ["Loader"],
+            ["Loader", "Loader.get_source"],
             id="the-loaders-get-source-calls-its-bases",
         ),
         pytest.param(
@@ -5077,7 +5316,7 @@ _GET_SOURCE = "return self._through('get_source', fullname)"
             [(_GET_SOURCE, "return getattr(_ZIPIMPORTER, 'get_source')(self, fullname)")],
             [],
             "",
-            ["Loader"],
+            ["Loader", "Loader.get_source"],
             id="the-loaders-get-source-takes-its-bases-by-name",
         ),
         pytest.param(
@@ -5095,8 +5334,32 @@ _GET_SOURCE = "return self._through('get_source', fullname)"
             [],
             "class Kept(Loader):\n    def get_data(self, pathname):\n"
             + "        return _ZIPIMPORTER.get_data(self, pathname)\n",
-            ["Kept"],
+            ["Kept", "Kept.get_data"],
             id="a-subclass-of-the-loader-calling-zipimporters",
+        ),
+        pytest.param(
+            "Loader.get_source",
+            [(_GET_SOURCE, "return _ZIPIMPORTER.__dict__['get_source'](self, fullname)")],
+            [],
+            "",
+            ["Loader", "Loader.get_source"],
+            id="the-loaders-get-source-takes-its-bases-out-of-its-namespace",
+        ),
+        pytest.param(
+            "Loader.__init__",
+            [],
+            [],
+            "def peek(loader, name):\n    return _ZIPIMPORTER.get_source(loader, name)\n",
+            ["peek"],
+            id="a-function-of-the-module-calling-zipimporters",
+        ),
+        pytest.param(
+            "Loader.__init__",
+            [],
+            [],
+            "def peek(loader, name):\n    return vars(_ZIPIMPORTER)['get_data'](loader, name)\n",
+            ["peek"],
+            id="a-function-of-the-module-taking-zipimporters-out-of-its-namespace",
         ),
         pytest.param(
             "Loader.__init__",
@@ -5118,9 +5381,11 @@ def test_a_subclass_of_a_read_that_lets_its_base_read_is_reported(
 ) -> None:
     """``restored_archive.Loader`` answers each reading method of zipimporter with its own: one
     whose ``__init__`` calls zipimporter's, that lacks its own ``get_data``, ``get_code`` or
-    ``get_source``, or whose method calls zipimporter's on the class, by attribute or by name as
-    text, and a subclass of it that reaches zipimporter's through ``super`` or on the class,
-    where zipimporter's would run and read the archive, is reported."""
+    ``get_source``, or whose method calls zipimporter's on the class, by attribute, by name as
+    text or out of its namespace, a subclass of it that reaches zipimporter's through ``super``
+    or on the class, and a function of the module that calls zipimporter's on the class (by its
+    qualified name, beside the class), where zipimporter's would run and read the archive, is
+    reported."""
     module = "restored_archive.py"
     tree = _helper_mutated(module, function, changes)
     loader = next(
@@ -5134,8 +5399,46 @@ def test_a_subclass_of_a_read_that_lets_its_base_read_is_reported(
     tree.body.extend(ast.parse(added).body)
     found = decide_path_scan.module_reads(read_contexts[module], tree)
 
-    assert _helper_reaching_subclasses(tree, found) == reaching, (
-        "a subclass of zipimport's hook runs none of its base's reading code"
+    assert [
+        *_helper_reaching_subclasses(tree, found).reaching,
+        *_helper_base_reads_named(tree),
+    ] == reaching, "a subclass of zipimport's hook runs none of its base's reading code"
+
+
+@pytest.mark.parametrize(
+    ("source", "reaching"),
+    [
+        pytest.param(
+            "class Kept(restored_archive.Loader):\n    def get_data(self, pathname):\n"
+            + "        return super().get_data(pathname)\n",
+            ["Kept"],
+            id="a-subclass-of-the-loader-in-another-module-reaching-zipimporters",
+        ),
+        pytest.param(
+            "class Kept(restored_archive.Loader):\n    pass\n",
+            [],
+            id="control-a-subclass-of-the-loader-in-another-module",
+        ),
+    ],
+)
+def test_a_subclass_of_a_reads_subclass_in_another_module_is_held_too(
+    sources: dict[str, ast.Module],
+    reads: dict[str, Reads],
+    read_contexts: dict[str, ReadContext],
+    source: str,
+    reaching: list[str],
+) -> None:
+    """A class of another guarded module whose base is ``restored_archive.Loader`` is held as
+    ``Loader`` is (``_helper_reaching_subclasses``, given the reads of every module's classes):
+    one that reaches zipimporter's code through ``super()`` is reported there."""
+    outer = _helper_reaching_subclasses(
+        sources["restored_archive.py"], reads["restored_archive.py"]
+    ).reads
+    tree = ast.parse(source)
+    found = decide_path_scan.module_reads(read_contexts["view_finder.py"], tree)
+
+    assert _helper_reaching_subclasses(tree, found, outer).reaching == reaching, (
+        "a subclass of the loader in another module runs none of zipimporter's reading code"
     )
 
 
@@ -6297,7 +6600,8 @@ function that returns a view."""
             id="control-a-count-of-the-path-hooks",
         ),
         pytest.param(
-            "def f(entry):\n    for hook in copy.copy(sys.path_hooks):\n        return hook(entry)\n",
+            "def f(entry):\n    for hook in copy.copy(sys.path_hooks):\n"
+            + "        return hook(entry)\n",
             ["hook"],
             id="a-path-hook-of-a-copy-the-copy-module-makes",
         ),
@@ -6313,7 +6617,8 @@ function that returns a view."""
             id="a-path-hook-of-what-a-helper-gives-for-them",
         ),
         pytest.param(
-            "def f(entry):\n    for hook in ordered(sys.path_hooks, 1):\n        return hook(entry)\n",
+            "def f(entry):\n    for hook in ordered(sys.path_hooks, 1):\n"
+            + "        return hook(entry)\n",
             ["hook"],
             id="a-path-hook-of-what-a-helper-gives-for-them-not-last",
         ),
@@ -6330,7 +6635,8 @@ function that returns a view."""
             id="a-path-hook-a-zips-loop-binds",
         ),
         pytest.param(
-            "def f(entry):\n    for hook in getattr(sys, 'path_hooks'):\n        return hook(entry)\n",
+            "def f(entry):\n    for hook in getattr(sys, 'path_hooks'):\n"
+            + "        return hook(entry)\n",
             ["hook"],
             id="a-path-hook-of-them-taken-by-name-as-text",
         ),
@@ -6340,9 +6646,33 @@ function that returns a view."""
             id="a-path-hook-of-them-taken-from-the-modules-namespace",
         ),
         pytest.param(
-            "def f(entry):\n    for hook in sys.path_hooks.__iter__():\n        return hook(entry)\n",
+            "def f(entry):\n    for hook in sys.path_hooks.__iter__():\n"
+            + "        return hook(entry)\n",
             ["hook"],
             id="a-path-hook-of-their-own-iterator",
+        ),
+        pytest.param(
+            "def f(entry):\n"
+            + "    for i, (j, hook) in enumerate(zip(range(9), sys.path_hooks)):\n"
+            + "        return hook(entry)\n",
+            ["hook"],
+            id="a-path-hook-a-nested-loop-tuple-binds",
+        ),
+        pytest.param(
+            "def f(entry):\n    hook = random.choice(sys.path_hooks)\n    return hook(entry)\n",
+            ["random.choice(sys.path_hooks)", "hook"],
+            id="a-path-hook-one-call-picks-out-of-them",
+        ),
+        pytest.param(
+            "def f(entry):\n    hook = operator.itemgetter(0)(sys.path_hooks)\n"
+            + "    return hook(entry)\n",
+            ["operator.itemgetter(0)(sys.path_hooks)", "hook"],
+            id="a-path-hook-an-item-getter-takes-out-of-them",
+        ),
+        pytest.param(
+            "def f(entry):\n    hook = sys.path_hooks.__getitem__(0)\n    return hook(entry)\n",
+            ["sys.path_hooks.__getitem__(0)", "hook"],
+            id="a-path-hook-taken-by-their-item-method",
         ),
         pytest.param(
             "def f(entry):\n    for i, hook in enumerate(sys.path_hooks):\n        return i\n",
@@ -7898,6 +8228,76 @@ def test_a_write_added_to_a_decide_path_function_fails_the_guard(
     assert added == {(module, function): [call]}, (
         f"a {call} added to {module}: {function} fails the guard there alone"
     )
+
+
+_ON_TERMINAL_OPENS = (
+    "    _written(tty, ",
+    "    with _open(text) as held:\n        pass\n    _written(tty, ",
+)
+"""The change that makes ``terminal._on_terminal``, which opens nothing, call
+``terminal._open``."""
+
+
+@pytest.mark.parametrize(
+    ("module", "function", "changes", "added"),
+    [
+        pytest.param(
+            "remote/terminal.py",
+            "_on_terminal",
+            [_ON_TERMINAL_OPENS],
+            [("remote/terminal.py", "_on_terminal", "_open")],
+            id="another-function-of-the-terminal-opens-a-path",
+        ),
+        pytest.param(
+            "view_finder.py",
+            "_held_finder",
+            [
+                (
+                    "    if not os.path.isabs(entry):",
+                    "    from pivot.remote import terminal\n"
+                    + "    with terminal._open(entry) as held:\n"
+                    + "        pass\n"
+                    + "    if not os.path.isabs(entry):",
+                )
+            ],
+            [("view_finder.py", "_held_finder", "terminal._open")],
+            id="a-decide-path-module-opens-a-path-through-the-terminals-opener",
+        ),
+        pytest.param(
+            "remote/terminal.py",
+            "_opened",
+            [("_open('/dev/tty')", "_open('dvc.lock')")],
+            [],
+            id="control-a-listed-caller-given-another-path-which-the-read-guard-holds",
+        ),
+    ],
+)
+def test_a_new_caller_of_the_terminals_opener_fails_the_write_guard(
+    writes: dict[str, Writes],
+    write_contexts: dict[str, WriteContext],
+    module: str,
+    function: str,
+    changes: list[tuple[str, str]],
+    added: list[tuple[str, str, str]],
+) -> None:
+    """``remote.terminal._open`` opens for writing the path its caller gives
+    (``TERMINAL_PATH_OPEN``, a write caller reason), so a function that comes to call it, in the
+    terminal's module or another, makes a write the write guard names there. The write guard
+    keys a listed caller by its function, not by the path it gives, which the read guard pins by
+    the call's text (``TERMINAL``)."""
+    changed = {
+        **writes,
+        module: decide_path_scan.module_writes(
+            write_contexts[module], _helper_mutated(module, function, changes)
+        ),
+    }
+
+    before = _helper_unlisted(writes, WRITES_OUTSIDE)
+    after = _helper_unlisted(changed, WRITES_OUTSIDE)
+
+    assert [
+        (*key, found.call) for key in sorted(after.keys() - before.keys()) for found in after[key]
+    ] == added, f"a new caller of the terminal's opener in {module}: {function} is named there"
 
 
 @pytest.mark.parametrize(
@@ -11297,6 +11697,56 @@ which a mutation calls."""
                 ),
             )
         ],
+        pytest.param(
+            "remote/terminal.py",
+            "_opened",
+            [("_open('/dev/tty')", "_open('dvc.lock')")],
+            True,
+            id="the-terminals-opener-given-a-workspace-path",
+        ),
+        pytest.param(
+            "remote/terminal.py",
+            "read_code_at_stdin",
+            [("_open('/dev/tty')", "_open('.pivot/cache/files/ab/cdef')")],
+            True,
+            id="the-terminal-test-given-a-cache-path",
+        ),
+        pytest.param(
+            "remote/terminal.py",
+            "_at_stdin",
+            [("_open(name)", "_open('dvc.lock')")],
+            True,
+            id="stdins-terminal-opened-at-a-workspace-path",
+        ),
+        pytest.param(
+            "remote/terminal.py",
+            "_on_terminal",
+            [_ON_TERMINAL_OPENS],
+            True,
+            id="another-function-of-the-terminal-opens-a-path",
+        ),
+        pytest.param(
+            "view_finder.py",
+            "_held_finder",
+            [
+                (
+                    "    if not os.path.isabs(entry):",
+                    "    from pivot.remote import terminal\n"
+                    + "    with terminal._open(entry) as held:\n"
+                    + "        os.read(held, 10)\n"
+                    + "    if not os.path.isabs(entry):",
+                )
+            ],
+            True,
+            id="a-decide-path-module-opens-a-path-through-the-terminals-opener",
+        ),
+        pytest.param(
+            "remote/terminal.py",
+            "_opened",
+            [("getpreferredencoding(False)", "getpreferredencoding(True)")],
+            False,
+            id="control-the-terminals-opener-given-the-terminal",
+        ),
     ],
 )
 def test_a_changed_read_is_reported_and_its_control_is_not(

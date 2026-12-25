@@ -1069,7 +1069,8 @@ def handle_record(self: logging.Handler, record: logging.LogRecord) -> bool | lo
 
 def call_handlers(self: logging.Logger, record: logging.LogRecord) -> None:
     """Python 3.13 Logger.callHandlers, changing only dispatch to each handler's handle and the
-    logger's name, outside text, escaped in the warning that no handler was found."""
+    logger's name, outside text, escaped in the warning that no handler was found. Keep its
+    parameters named ``self`` and ``record``: ``library_logs._handing`` finds this frame by them."""
     current: logging.Logger | None = self
     found = 0
     while current:

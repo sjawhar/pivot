@@ -3461,8 +3461,8 @@ def _helper_members_archive(members: "Mapping[str, str]") -> bytes:
     return held.getvalue()
 
 
-# What a new worker's import system gives for each module of `_CHANGED_MEMBERS` through the search
-# path entry `sys.argv[1]`: its origin and source, None where it finds none, or the error
+# What a new worker's import system gives for each module named in `sys.argv[2:]` through the
+# search path entry `sys.argv[1]`: its origin and source, None where it finds none, or the error
 _NEW_WORKER_READ = """
 import importlib.machinery, json, sys
 found = {}

@@ -15,12 +15,15 @@ records, and every record logged outside such a read, still show.
 The lines are taken by one handler on the root logger (`_TAKEN`). Each read, at its start, adds
 it where the root lacks it, a program having taken it off included, and the last open read to
 end takes it off again, keeping every handler the program added or put in place meanwhile; the
-CLI's setup and put-back of the root's handlers (`cli._setup_logging`, `cli._plain_logs`) leave
-it on the list they give the root where a read is open then, and only there (`set_handlers`).
-While a read is open, `logging.basicConfig` without `force` configures nothing, since the root
-then holds a handler, and a record no other handler on its way to the root takes is handled as
-Python 3.13's `Logger.callHandlers` handles one no handler took (`_unhandled`), walked from the
-logger whose `callHandlers` hands it on (`_handing`); a later Python's change there is not followed.
+CLI's start, setup and put-back of the handlers (`cli._plain_logs`, `cli._setup_logging`) leave
+it on the root's list where a read is open then, in the place it stood, and only there
+(`set_handlers`). While a read is open, `logging.basicConfig` without `force` configures
+nothing, since the root then holds a handler, and each record that reaches `_TAKEN` pays two
+walks: up the stack to the logger whose `callHandlers` hands it on, the whole stack where none
+does (`_handing`), and from that logger to the root (`_alone`). A record no other handler on
+that way takes is handled as Python 3.13's `Logger.callHandlers` handles one no handler took
+(`_unhandled`), from the logger the record's name gives where no `callHandlers` hands it on; a
+later Python's change there is not followed.
 
 A program that puts in place root handlers without `_TAKEN` while a read is open, as
 `logging.basicConfig(force=True)` does, keeps no line of that read's later library records:
@@ -39,6 +42,7 @@ import contextvars
 import copy
 import inspect
 import logging
+import operator
 import sys
 from typing import TYPE_CHECKING, cast, override
 
@@ -102,7 +106,8 @@ class _Taking(logging.Handler):
         # The blocks of `kept_for_stage` open in the process, each by a token of its own, added
         # under `_LOGGING_LOCK` and discarded first as its block ends, so a block that raised as
         # it opened or ended leaves no read open. An interrupt landing just after that discard
-        # can leave `_TAKEN` on the root with no read open, until the next read ends.
+        # can leave `_TAKEN` on the root with no read open, until the next read ends or a CLI
+        # invocation starts (`cli._plain_logs` takes it off where no read is open).
         self.reads: set[object] = set()
 
     @override
@@ -154,23 +159,26 @@ def _end_read() -> None:
 def set_handlers(
     logger: logging.Logger, handlers: list[logging.Handler], held: list[logging.Handler]
 ) -> None:
-    """Make `held` `logger`'s handlers, under logging's module lock. `handlers` is a list of
-    `logger`'s handlers a caller kept, or the one `logger` holds now. One `logger` no longer
-    holds is filled with `held` and given back, so the caller's list object comes back. Where
-    `logger` holds it, `logger` gets a new list, as `_open_read` gives the root one, since a
-    logging call on another thread may be walking it. On the root, `_TAKEN` is on the list
-    exactly where a read is open now: a list kept while a read was open and put back once none
-    is would leave `_TAKEN` with no read to take it off, and one kept before a read opened, or
-    put in place while it is open, would take it off that read."""
+    """Make `held` `logger`'s handlers, under logging's module lock, changing no list in place,
+    as `_open_read` changes none: a logging call on another thread may be walking any list
+    `logger` has held, and a change in place makes it skip a handler or reach one twice.
+    `handlers`, a list of `logger`'s handlers a caller kept or the one `logger` holds now, is
+    `logger`'s list afterwards where it already holds `held`, the same handlers in the same order,
+    so a caller's list object comes back where nothing changed; otherwise `logger` gets a new
+    list. On the root, `_TAKEN` is on the list exactly where a read is open now, where `held` has
+    it while one is, else after the rest: a list kept while a read was open and put back once
+    none is would leave `_TAKEN` with no read to take it off, and one kept before a read opened,
+    or put in place while it is open, would take it off that read."""
     with _LOGGING_LOCK:
         if logger is logging.root:
-            kept = [handler for handler in held if handler is not _TAKEN]
-            held = [*kept, _TAKEN] if _TAKEN.reads else kept
-        if handlers is logger.handlers:
-            logger.handlers = [*held]
-        else:
-            handlers[:] = held
+            if not _TAKEN.reads:
+                held = [handler for handler in held if handler is not _TAKEN]
+            elif not any(handler is _TAKEN for handler in held):
+                held = [*held, _TAKEN]
+        if len(handlers) == len(held) and all(map(operator.is_, handlers, held)):
             logger.handlers = handlers
+        else:
+            logger.handlers = [*held]
 
 
 def _handing(record: logging.LogRecord) -> logging.Logger:
@@ -178,8 +186,9 @@ def _handing(record: logging.LogRecord) -> logging.Logger:
     nearest calling frame whose `record` is this record and whose `self` is a logger. This reads
     CPython 3.13's frames: its `logging.Logger.callHandlers(self, record)`, and the CLI's
     `cli._own_emit.call_handlers`, which stands in for it with the same parameters, hold the
-    logger as `self` and the record as `record`; a dispatcher that names them otherwise is not
-    found. Where no frame is one, as for a handler a program calls itself, it is the logger
+    logger as `self` and the record as `record`. A dispatcher that names them otherwise is passed
+    over for the frame that called it, as `Logger.handle(self, record)`, which gives the same
+    logger. Where no frame is one, as for a handler a program calls itself, it is the logger
     `record`'s name gives (`_logger_of`). It runs under `_TAKEN`'s lock, so it takes no logging
     module lock: `logging.config.dictConfig` takes the module lock and then each handler's, and
     `logging.getLogger(name)` would take them in the other order."""

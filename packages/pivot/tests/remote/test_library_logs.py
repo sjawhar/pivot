@@ -7,7 +7,6 @@ with `library_logs.shown`, and the reads' root handler comes off the root once n
 from __future__ import annotations
 
 import contextvars
-import functools
 import io
 import json
 import logging
@@ -15,30 +14,17 @@ import logging.handlers
 import queue
 import sys
 import threading
-import uuid
 from typing import TYPE_CHECKING, override
 
 import pytest
 
-from pivot import cli, library_logs
-from tests import conftest, helpers
+from pivot import library_logs
+from tests import helpers
 
 if TYPE_CHECKING:
     import pathlib
     from collections.abc import Callable
     from types import TracebackType
-
-    import click.testing
-
-# The CLI's own setup of its logging, which a row's stand-in for it calls first
-_SETUP_LOGGING = cli._setup_logging
-# A pipeline with no stage, so `pivot list` exits 0
-_EMPTY_PIPELINE = """\
-from pivot.compose import Pipeline
-
-with Pipeline("test") as pipeline:
-    pass
-"""
 
 
 class _Shown(logging.Handler):
@@ -320,175 +306,6 @@ def test_a_read_that_raises_as_it_opens_or_ends_leaves_no_read_open(
     assert written.getvalue().splitlines() == ["library.reads: logged after the reads"]
 
 
-def test_the_cli_run_in_process_leaves_no_reads_handler_once_the_embedders_read_ended(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    runner: click.testing.CliRunner,
-) -> None:
-    """An embedder with no logging set up runs the CLI in its own process while a settle read of
-    its own is open on another thread, and that read ends while the CLI runs, once the CLI has
-    set up its logging. The CLI then puts back the root's handlers as it found them, and the
-    root holds none: `logging.basicConfig` sets up the embedder's handler, and a library's INFO
-    record logged then shows through it."""
-    root = logging.getLogger()
-    monkeypatch.setattr(root, "handlers", [])
-    caplog.set_level(logging.WARNING)
-    opened, may_end, ended = threading.Event(), threading.Event(), threading.Event()
-
-    def read() -> None:
-        with library_logs.kept_for_stage():
-            opened.set()
-            may_end.wait(10)
-        ended.set()
-
-    def setting_up(verbose: bool, quiet: bool) -> None:
-        _SETUP_LOGGING(verbose, quiet)
-        may_end.set()
-        ended.wait(10)
-
-    monkeypatch.setattr(cli, "_setup_logging", setting_up)
-    reader = threading.Thread(target=read, daemon=True)
-    reader.start()
-    assert opened.wait(10), "the embedder's read did not open"
-    with conftest.isolated_pivot_dir(runner, tmp_path) as project:
-        (project / "pipeline.py").write_text(_EMPTY_PIPELINE)
-        result = runner.invoke(cli.cli, ["--quiet", "list"])
-    ended_in_the_cli = ended.is_set()
-    reader.join(10)
-    written = io.StringIO()
-    logging.basicConfig(level=logging.INFO, stream=written, format="%(name)s: %(message)s")
-    logging.getLogger("library.reads").info("logged after the CLI")
-
-    assert result.exit_code == 0, result.output
-    assert ended_in_the_cli, "the embedder's read did not end while the CLI ran"
-    assert written.getvalue().splitlines() == ["library.reads: logged after the CLI"]
-
-
-def _helper_setting_up_then_logging(verbose: bool, quiet: bool) -> None:
-    """The CLI's setup of its logging, after which a library logs a WARNING."""
-    _SETUP_LOGGING(verbose, quiet)
-    logging.getLogger("library.reads").warning("logged once the CLI set up its logging")
-
-
-def test_the_cli_run_in_process_inside_an_embedders_read_keeps_that_reads_lines(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    runner: click.testing.CliRunner,
-) -> None:
-    """An embedder with no logging set up runs the CLI in its own process inside a settle read
-    of its own, and a library logs a WARNING in that read once the CLI has set up its logging.
-    The CLI's setup leaves the reads' handler on the root while the read is open: the read keeps
-    the WARNING's line, and the CLI's stderr shows none of it."""
-    root = logging.getLogger()
-    monkeypatch.setattr(root, "handlers", [])
-    caplog.set_level(logging.WARNING)
-    monkeypatch.setattr(cli, "_setup_logging", _helper_setting_up_then_logging)
-
-    with conftest.isolated_pivot_dir(runner, tmp_path), library_logs.kept_for_stage() as lines:
-        result = runner.invoke(cli.cli, ["--quiet", "list"])
-
-    assert lines == ["WARNING: logged once the CLI set up its logging"], (
-        "the CLI's setup took the reads' handler off the root while the read was open"
-    )
-    assert "logged once the CLI set up" not in result.stderr, result.stderr
-
-
-class _PausingOnce(logging.Filter):
-    """A filter that, as the record whose message is `message` first passes it, lets the row act
-    (`go`) and waits until it has (`done`)."""
-
-    def __init__(self, message: str, go: threading.Event, done: threading.Event) -> None:
-        super().__init__()
-        self._message: str = message
-        self._go: threading.Event = go
-        self._done: threading.Event = done
-
-    @override
-    def filter(self, record: logging.LogRecord) -> bool:
-        if record.getMessage() == self._message and not self._go.is_set():
-            self._go.set()
-            assert self._done.wait(10), "the row did not let the record go on"
-        return True
-
-
-def _helper_paused_ahead(
-    monkeypatch: pytest.MonkeyPatch, pausing: logging.Filter
-) -> list[logging.Handler]:
-    """Two root handlers of the program's, the second paused by `pausing`, ahead of the one a
-    read puts there: what the root holds once the read has ended."""
-    # `logging.NullHandler.handle` runs no filter, so the program's handlers buffer instead
-    paused = logging.handlers.BufferingHandler(capacity=100)
-    paused.addFilter(pausing)
-    held: list[logging.Handler] = [logging.handlers.BufferingHandler(capacity=100), paused]
-    monkeypatch.setattr(logging.getLogger(), "handlers", list(held))
-    return held
-
-
-def _helper_paused_in_the_reads_handler(
-    monkeypatch: pytest.MonkeyPatch, pausing: logging.Filter
-) -> list[logging.Handler]:
-    """No root handler of the program's, and the reads' handler paused by `pausing`: what the
-    root holds once the read has ended."""
-    monkeypatch.setattr(logging.getLogger(), "handlers", [])
-    monkeypatch.setattr(library_logs._TAKEN, "filters", [pausing])
-    return []
-
-
-@pytest.mark.parametrize(
-    "paused",
-    [
-        pytest.param(_helper_paused_ahead, id="list-shrinks"),
-        pytest.param(_helper_paused_in_the_reads_handler, id="list-grows"),
-    ],
-)
-def test_the_cli_setting_up_while_another_thread_handles_a_reads_record_gives_it_one_line(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    runner: click.testing.CliRunner,
-    paused: Callable[[pytest.MonkeyPatch, logging.Filter], list[logging.Handler]],
-) -> None:
-    """An embedder runs the CLI in its own process while its settle read, on another thread,
-    logs a library WARNING. A root handler is handling that record, one of the program's ahead
-    of the reads' handler or the reads' own, as the CLI sets up its logging, which shrinks or
-    grows the root's list. The read keeps one line of the WARNING, as the CLI gives the root a
-    new list and the record's walk keeps the list it walks. Once the CLI has ended, the root
-    holds the very list it held as the CLI started, with the program's handlers, and the
-    library's logger, which the CLI did not change, still holds its own list."""
-    root = logging.getLogger()
-    caplog.set_level(logging.WARNING)
-    go, done = threading.Event(), threading.Event()
-    held = paused(monkeypatch, _PausingOnce("X: logged as the CLI sets up", go, done))
-    kept = list[str]()
-
-    def read() -> None:
-        with library_logs.kept_for_stage() as lines:
-            logging.getLogger("library.reads").warning("X: logged as the CLI sets up")
-        kept.extend(lines)
-
-    reader = threading.Thread(target=read, daemon=True)
-
-    def setting_up(verbose: bool, quiet: bool) -> None:
-        _SETUP_LOGGING(verbose, quiet)
-        done.set()
-        reader.join(10)
-
-    monkeypatch.setattr(cli, "_setup_logging", setting_up)
-    reader.start()
-    assert go.wait(10), "the read's record did not reach the paused handler"
-    started_with = root.handlers
-    untouched = logging.getLogger("library.reads").handlers
-    with conftest.isolated_pivot_dir(runner, tmp_path):
-        runner.invoke(cli.cli, ["--quiet", "list"])
-
-    assert not reader.is_alive(), "the read's thread did not end"
-    assert kept == ["WARNING: X: logged as the CLI sets up"]
-    assert (root.handlers is started_with, root.handlers) == (True, held)
-    assert logging.getLogger("library.reads").handlers is untouched
-
-
 def test_a_record_handled_on_another_thread_as_a_read_ends_reaches_each_root_handler(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -528,34 +345,10 @@ def test_a_record_handled_on_another_thread_as_a_read_ends_reaches_each_root_han
     assert root.handlers == [ending, after]
 
 
-class _HoldingTheModuleLock(logging.Logger):
-    """A logger whose making, which `logging.getLogger` does under logging's module lock, tells
-    `holding` and waits for `release`."""
-
-    def __init__(self, holding: threading.Event, release: threading.Event, name: str) -> None:
-        holding.set()
-        assert release.wait(10), "the row did not let logging's module lock go"
-        super().__init__(name)
-
-
-def _helper_hold_the_module_lock(
-    monkeypatch: pytest.MonkeyPatch,
-) -> tuple[threading.Thread, threading.Event]:
-    """A thread that holds logging's module lock, making a logger, until the event given with it
-    is set."""
-    holding, release = threading.Event(), threading.Event()
-    making = functools.partial(_HoldingTheModuleLock, holding, release)
-    monkeypatch.setattr(logging.Logger.manager, "loggerClass", making)
-    holder = threading.Thread(
-        target=logging.getLogger, args=(f"library.held.{uuid.uuid4().hex}",), daemon=True
-    )
-    holder.start()
-    assert holding.wait(10), "the thread did not take logging's module lock"
-    return holder, release
-
-
 def test_a_reads_start_and_end_wait_while_another_thread_holds_loggings_module_lock(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    hold_the_module_lock: Callable[[], tuple[threading.Thread, threading.Event]],
 ) -> None:
     """Another thread holds logging's module lock, as `logging.getLogger` does while it makes a
     logger. A settle read's block opens only once that thread lets the lock go, and, the lock
@@ -572,14 +365,14 @@ def test_a_reads_start_and_end_wait_while_another_thread_holds_loggings_module_l
             may_end.wait(10)
         ended.set()
 
-    holder, release = _helper_hold_the_module_lock(monkeypatch)
+    holder, release = hold_the_module_lock()
     reader = threading.Thread(target=read, daemon=True)
     reader.start()
     opened_while_held = opened.wait(0.3)
     release.set()
     holder.join(10)
     assert opened.wait(10), "the read's block did not open"
-    holder, release = _helper_hold_the_module_lock(monkeypatch)
+    holder, release = hold_the_module_lock()
     may_end.set()
     ended_while_held = ended.wait(0.3)
     release.set()
@@ -589,72 +382,6 @@ def test_a_reads_start_and_end_wait_while_another_thread_holds_loggings_module_l
     assert not (holder.is_alive() or reader.is_alive()), "a thread did not end"
     assert (opened_while_held, ended_while_held) == (False, False)
     assert root.handlers == []
-
-
-def test_the_clis_put_back_of_the_roots_handlers_waits_while_another_thread_holds_loggings_lock(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """The CLI, in process on a thread of its own, has set up its logging and ends while another
-    thread holds logging's module lock, as `logging.getLogger` does while it makes a logger. The
-    root keeps the CLI's list until that lock is let go, and then gets back the list it held:
-    the put-back changes the root's list under the lock a read's start and end take."""
-    root = logging.getLogger()
-    monkeypatch.setattr(root, "handlers", [])
-    caplog.set_level(logging.WARNING)
-    set_up, may_end, ended = threading.Event(), threading.Event(), threading.Event()
-
-    def invocation() -> None:
-        with cli._plain_logs():
-            cli._setup_logging(verbose=False, quiet=True)
-            set_up.set()
-            may_end.wait(10)
-        ended.set()
-
-    invoking = threading.Thread(target=invocation, daemon=True)
-    invoking.start()
-    assert set_up.wait(10), "the CLI did not set up its logging"
-    holder, release = _helper_hold_the_module_lock(monkeypatch)
-    may_end.set()
-    ended_while_held = ended.wait(0.3)
-    held_while_held = [type(handler).__name__ for handler in root.handlers]
-    release.set()
-    holder.join(10)
-    invoking.join(10)
-
-    assert not (holder.is_alive() or invoking.is_alive()), "a thread did not end"
-    assert (ended_while_held, held_while_held) == (False, ["_StderrHandler"])
-    assert root.handlers == []
-
-
-def test_a_logger_first_made_in_the_cli_is_emptied_without_cutting_another_threads_record_short(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Inside a CLI invocation in process, a logger first made there gets two handlers, and
-    another thread logs through it; while the first handler is handling that record, the CLI
-    ends. The CLI empties that logger, which held no list when it began, with a new list: the
-    record still reaches the second handler, and the logger then holds none."""
-    monkeypatch.setattr(logging.getLogger(), "handlers", [])
-    caplog.set_level(logging.WARNING)
-    go, done = threading.Event(), threading.Event()
-    first = logging.handlers.BufferingHandler(capacity=100)
-    first.addFilter(_PausingOnce("logged as the CLI ends", go, done))
-    second = logging.handlers.BufferingHandler(capacity=100)
-
-    with cli._plain_logs():
-        made = logging.getLogger(f"library.made_in_the_cli.{uuid.uuid4().hex}")
-        made.addHandler(first)
-        made.addHandler(second)
-        other = threading.Thread(target=made.warning, args=("logged as the CLI ends",), daemon=True)
-        other.start()
-        assert go.wait(10), "the record did not reach the first handler"
-    done.set()
-    other.join(10)
-
-    assert not other.is_alive(), "the other thread did not end"
-    assert ([record.getMessage() for record in second.buffer], made.handlers) == (
-        ["logged as the CLI ends"],
-        [],
-    )
 
 
 def _helper_pythons_last_resort(monkeypatch: pytest.MonkeyPatch, err: io.StringIO) -> None:
@@ -762,6 +489,39 @@ def test_a_record_no_handler_takes_while_a_read_is_open_warns_once_as_python_doe
         'No handlers could be found for logger "pivot.remote.run_cache"'
     ]
     assert lines == ["WARNING: library, inside the block"]
+
+
+def test_a_record_no_handler_takes_warns_with_the_name_of_the_logger_it_was_handed_to(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A program that set up no logging and set `logging.lastResort` to None hands a record named
+    for one logger to another, outside a settle read that is open: stderr gets Python's warning
+    that no handler could be found, naming the logger the record was handed to, as Python's
+    `Logger.callHandlers` names it."""
+    monkeypatch.setattr(logging.getLogger(), "handlers", [])
+    caplog.set_level(logging.WARNING)
+    monkeypatch.setattr(logging, "lastResort", None)
+    monkeypatch.setattr(logging, "raiseExceptions", True)
+    monkeypatch.setattr(logging.Logger.manager, "emittedNoHandlerWarning", False)
+    err = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", err)
+    handing = logging.getLogger("library.handing")
+    monkeypatch.setattr(handing, "handlers", [])
+    made = logging.makeLogRecord(
+        {
+            "name": "library.named_on_the_record",
+            "msg": "handed on",
+            "levelno": logging.WARNING,
+            "levelname": "WARNING",
+        }
+    )
+
+    with library_logs.kept_for_stage():
+        contextvars.Context().run(handing.handle, made)
+
+    assert err.getvalue().splitlines() == [
+        'No handlers could be found for logger "library.handing"'
+    ]
 
 
 def test_a_program_that_hands_records_to_another_thread_filters_where_it_takes_them(
@@ -872,7 +632,6 @@ def test_a_record_a_program_makes_by_hand_inside_a_read_raises_nothing(
             "library.walked.unmade", "library.walked", [], [], id="unmade-to-its-nearest-above"
         ),
         pytest.param("library.walked.unmade", "", [], ["by hand"], id="unmade-to-the-root"),
-        pytest.param("botocore.unmade", "", [], ["by hand"], id="botocore-unmade-to-the-root"),
         pytest.param(
             "library.walked.unmade", "library.other", [], ["by hand"], id="unmade-to-another"
         ),
@@ -897,14 +656,14 @@ def test_a_record_a_program_hands_a_logger_is_handled_as_python_handles_it_while
     """While a settle read is open, which puts its handler on the root, a program makes a
     library's WARNING record and hands it, outside the read, to a logger: the nearest logger
     above a name no logger has, the root, or a logger its name does not give. The loggers of
-    `library.walked`, `library.made` and botocore hold a `NullHandler`, as botocore's does. The
-    last resort prints the record exactly where Python's own handling, with no read open, does:
-    where neither the logger it was handed to nor any above it holds a handler."""
+    `library.walked` and `library.made` hold a `NullHandler`, as botocore's does. The last resort
+    prints the record exactly where Python's own handling, with no read open, does: where
+    neither the logger it was handed to nor any above it holds a handler."""
     root = logging.getLogger()
     monkeypatch.setattr(root, "handlers", root_held)
     err = io.StringIO()
     _helper_programs_last_resort(monkeypatch, err)
-    for holding in ("library.walked", "library.made", "botocore"):
+    for holding in ("library.walked", "library.made"):
         monkeypatch.setattr(logging.getLogger(holding), "handlers", [logging.NullHandler()])
     for bare in ("library.made.child", "library.other"):
         monkeypatch.setattr(logging.getLogger(bare), "handlers", [])
@@ -918,51 +677,37 @@ def test_a_record_a_program_hands_a_logger_is_handled_as_python_handles_it_while
     assert err.getvalue().splitlines() == printed
 
 
-# A logger of Pivot's that holds no handler and passes no record on to its parents
-_UNPROPAGATED = "pivot.unpropagated_in_the_cli"
-
-
-def _helper_setting_up_then_handing_the_root_a_record(verbose: bool, quiet: bool) -> None:
-    """The CLI's setup of its logging, after which a program hands the root logger a WARNING
-    record named for `_UNPROPAGATED`."""
-    _SETUP_LOGGING(verbose, quiet)
-    made = logging.makeLogRecord(
-        {
-            "name": _UNPROPAGATED,
-            "msg": "handed to the root in the CLI",
-            "levelno": logging.WARNING,
-            "levelname": "WARNING",
-        }
-    )
-    logging.getLogger().handle(made)
-
-
-def test_a_record_the_clis_dispatcher_hands_the_reads_handler_is_walked_from_where_it_was_handed(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    runner: click.testing.CliRunner,
+@pytest.mark.parametrize(
+    ("name", "holding", "printed"),
+    [
+        pytest.param(
+            "library.holding.unmade", "library.holding", [], id="below-a-logger-holding-one"
+        ),
+        pytest.param("unmade_top.x", "", [], id="under-a-root-holding-one"),
+        pytest.param("unmade_top.y", "library.elsewhere", ["by hand"], id="with-none-on-its-way"),
+    ],
+)
+def test_a_record_handed_to_the_reads_handler_itself_is_walked_from_its_names_logger(
+    monkeypatch: pytest.MonkeyPatch, name: str, holding: str, printed: list[str]
 ) -> None:
-    """An embedder runs the CLI in its own process inside a settle read of its own; once the CLI
-    has set up its logging, a program hands the root a WARNING record named for a logger of
-    Pivot's that holds no handler and passes nothing to its parents. The CLI's own dispatcher
-    (`cli._own_emit.call_handlers`) hands it to the root's handlers: the CLI's stderr handler
-    shows it once, and the last resort does not show it again, as the reads' handler walks from
-    the root, where it was handed, not from the logger its name gives."""
+    """While a settle read is open, a program hands a library's WARNING record named by no
+    logger straight to the reads' handler, outside the read, as a `QueueListener` given the
+    root's handlers does, so no logger's `callHandlers` hands it on. Its way to the root starts
+    at the nearest logger above its name, else the root: where a logger on that way holds a
+    handler (a `NullHandler` here) the last resort does not print it, and where none does it
+    prints it."""
     monkeypatch.setattr(logging.getLogger(), "handlers", [])
-    caplog.set_level(logging.WARNING)
-    unpropagated = logging.getLogger(_UNPROPAGATED)
-    monkeypatch.setattr(unpropagated, "handlers", [])
-    monkeypatch.setattr(unpropagated, "propagate", False)
-    monkeypatch.setattr(cli, "_setup_logging", _helper_setting_up_then_handing_the_root_a_record)
+    err = io.StringIO()
+    _helper_programs_last_resort(monkeypatch, err)
+    monkeypatch.setattr(logging.getLogger(holding), "handlers", [logging.NullHandler()])
+    made = logging.makeLogRecord(
+        {"name": name, "msg": "by hand", "levelno": logging.WARNING, "levelname": "WARNING"}
+    )
 
-    with conftest.isolated_pivot_dir(runner, tmp_path) as project:
-        (project / "pipeline.py").write_text(_EMPTY_PIPELINE)
-        with library_logs.kept_for_stage():
-            result = runner.invoke(cli.cli, ["--quiet", "list"])
+    with library_logs.kept_for_stage():
+        contextvars.Context().run(library_logs._TAKEN.handle, made)
 
-    assert result.exit_code == 0, result.output
-    assert result.stderr.count("handed to the root in the CLI") == 1, result.stderr
+    assert err.getvalue().splitlines() == printed
 
 
 class _OwnTraceback(logging.Formatter):

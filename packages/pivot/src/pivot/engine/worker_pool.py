@@ -26,7 +26,7 @@ _logger = logging.getLogger(__name__)
 # How long hard_cancel waits for a SIGKILLed worker to be reaped; it never blocks pivot's exit.
 _KILLED_WORKER_JOIN_S = 5.0
 
-_FileStamp = tuple[int, int, int, int, int]
+_FileStamp = tuple[int, int, int, int, int] | typing.Literal["under a file"]
 
 
 def _file_stamp(path: str) -> _FileStamp | None:
@@ -34,11 +34,16 @@ def _file_stamp(path: str) -> _FileStamp | None:
 
     The digest catches an edit that leaves every timestamp unchanged: a filesystem with coarse
     timestamps, or one whose server clock lags, can stamp an edit with the time it already had.
-    Running out of file descriptors is not an unreadable file, so it propagates.
+    A path no stat reaches because a file stands where a directory of it would (a module of an
+    archive no earlier stat reached) stamps as "under a file", not as unreadable, so the workers
+    are found stale once that file is gone. Running out of file descriptors is not an unreadable
+    file, so it propagates.
     """
     try:
         stat = os.stat(path)
         digest = xxhash.xxh64_intdigest(pathlib.Path(path).read_bytes())
+    except NotADirectoryError:
+        return "under a file"
     except OSError as e:
         if e.errno in (errno.EMFILE, errno.ENFILE):
             raise
@@ -121,7 +126,8 @@ class WorkerPool:
     _pings: dict[str, list[concurrent.futures.Future[None]]] = field(default_factory=dict)
     # Each user-code file a worker or this process reported
     _reported_files: set[str] = field(default_factory=set)
-    # The stamp of each file stamped for a reported one, as the workers last started read it
+    # The stamp of each file stamped for a reported one, taken as workers last started, or as a
+    # start that kept them first found that file
     _user_code_files: dict[str, _FileStamp | None] = field(default_factory=dict)
     _code_changed: bool = False
     # `loaded_source.token()` when this pool's workers were started: they hold those digests.

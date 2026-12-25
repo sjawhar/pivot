@@ -1,25 +1,27 @@
 """Shared fixtures for remote storage tests: S3 against moto, GCS against fake-gcs-server, the
 process's terminal (`terminal`, `pseudo_terminal.Terminal`), the only terminal a row reads
-besides one it makes itself (`_no_terminal`), and the settle reads a row leaves open
-(`_reads_closed`)."""
+besides one it makes itself (`_no_terminal`), the settle reads a row leaves open
+(`_reads_closed`), and a thread that holds logging's module lock (`hold_the_module_lock`)."""
 
 from __future__ import annotations
 
+import functools
 import logging
+import threading
+import uuid
 from typing import TYPE_CHECKING
 
 import aiohttp
 import pytest
 from gcloud.aio import storage as gcloud_storage
 
-from pivot import library_logs
 from pivot.cli import helpers as cli_helpers
 from pivot.remote import gcs
 from pivot.remote import storage as remote_mod
 from tests.remote import pseudo_terminal
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Iterator
+    from collections.abc import AsyncGenerator, Callable
 
 terminal = pseudo_terminal.terminal
 
@@ -37,16 +39,39 @@ def _no_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _reads_closed() -> Iterator[None]:
-    """Fail the row that leaves a settle read open (`library_logs.kept_for_stage`), and close
-    what it left: the reads open are counted for the whole process, so a reader a row left
-    hanging fails that row and no later one."""
-    yield
-    left = len(library_logs._TAKEN.reads)
-    library_logs._TAKEN.reads.clear()
-    root = logging.getLogger()
-    root.handlers = [handler for handler in root.handlers if handler is not library_logs._TAKEN]
-    assert left == 0, f"the row left {left} settle read(s) open"
+def _reads_closed(reads_closed: None) -> None:
+    """Every row of `tests/remote/` fails where it leaves a settle read open (`reads_closed`)."""
+
+
+class _HoldingTheModuleLock(logging.Logger):
+    """A logger whose making, which `logging.getLogger` does under logging's module lock, tells
+    `holding` and waits for `release`."""
+
+    def __init__(self, holding: threading.Event, release: threading.Event, name: str) -> None:
+        holding.set()
+        assert release.wait(10), "the row did not let logging's module lock go"
+        super().__init__(name)
+
+
+def _hold(monkeypatch: pytest.MonkeyPatch) -> tuple[threading.Thread, threading.Event]:
+    holding, release = threading.Event(), threading.Event()
+    making = functools.partial(_HoldingTheModuleLock, holding, release)
+    monkeypatch.setattr(logging.Logger.manager, "loggerClass", making)
+    holder = threading.Thread(
+        target=logging.getLogger, args=(f"library.held.{uuid.uuid4().hex}",), daemon=True
+    )
+    holder.start()
+    assert holding.wait(10), "the thread did not take logging's module lock"
+    return holder, release
+
+
+@pytest.fixture
+def hold_the_module_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Callable[[], tuple[threading.Thread, threading.Event]]:
+    """Start a thread that holds logging's module lock, making a logger, until the event given
+    with it is set; each call starts another."""
+    return functools.partial(_hold, monkeypatch)
 
 
 @pytest.fixture(autouse=True)

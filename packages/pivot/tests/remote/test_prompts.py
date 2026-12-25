@@ -197,14 +197,17 @@ def _helper_holds_output_after_the_prompt(
     terminal: pseudo_terminal.Terminal, prompt: bytes
 ) -> None:
     """A user at `terminal` who, once `prompt` shows, lets its output queue fill
-    (`_helper_output_held`), types a code, and reads what the terminal holds only once a wait of
-    the reader passed (`_PAST_A_WAIT_S`), until the end of the prompt's line shows."""
+    (`_helper_output_held`), types a code, and reads what the terminal holds only once the
+    reader turned echo back on (or `_BOUND_S` passed), its read done and the end of the prompt's
+    line to write, until that end of line shows."""
     if not terminal.until(prompt):
         return
     shown = len(terminal.screen)
     _helper_output_held(terminal)
     terminal.type(b"123456\n")
-    time.sleep(_PAST_A_WAIT_S)
+    reading = time.monotonic() + _BOUND_S
+    while terminal.echo() == "echo off" and time.monotonic() < reading:
+        time.sleep(0.01)
     terminal.until(b"\r\n", after=shown)
 
 
@@ -214,7 +217,7 @@ def test_a_settle_prompt_at_a_terminal_that_takes_no_output_after_the_prompt_rea
     """The terminal takes no output once a settle's prompt showed, its queue full while its user
     reads none of it (`_helper_holds_output_after_the_prompt`), as after Ctrl-S: the end of the
     prompt's line waits for the user, who reads what the terminal holds only once the code was
-    typed and a wait of the reader passed, and the code is the answer, echo on after, as
+    read and echo is on again, and the code is the answer, echo on after, as
     `getpass` waits there. An error that ended the prompt is the answer compared."""
     prompt = _PROMPT.encode()
     user = threading.Thread(
@@ -1303,19 +1306,47 @@ def _helper_interrupted_lookup(_do_setlocale: bool = True) -> str:
     raise KeyboardInterrupt
 
 
-def test_an_interrupt_once_the_reader_opened_dev_tty_leaves_no_descriptor_open(
-    monkeypatch: pytest.MonkeyPatch,
+class _HelperSuppressInterrupted:
+    """`contextlib.suppress`, whose block, where it ends with no error, ends with an interrupt
+    instead, as a SIGINT that lands as `__exit__` runs, a call of Python's, raises there."""
+
+    def __init__(self, *kinds: type[BaseException]) -> None:
+        self._kinds: tuple[type[BaseException], ...] = kinds
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(
+        self, kind: type[BaseException] | None, _error: object, _traceback: object
+    ) -> bool:
+        if kind is None:
+            raise KeyboardInterrupt
+        return issubclass(kind, self._kinds)
+
+
+@pytest.mark.parametrize(
+    ("owner", "name", "interrupted"),
+    [
+        pytest.param(contextlib, "suppress", _HelperSuppressInterrupted, id="as-its-open-ends"),
+        pytest.param(
+            locale, "getpreferredencoding", _helper_interrupted_lookup, id="once-it-is-open"
+        ),
+    ],
+)
+def test_an_interrupt_as_the_reader_opens_dev_tty_leaves_no_descriptor_open(
+    monkeypatch: pytest.MonkeyPatch, owner: object, name: str, interrupted: object
 ) -> None:
-    """`/dev/tty` opens (`pseudo_terminal.as_dev_tty`): an interrupt that lands once the reader of
-    a prompt there opened it, as the encoding it shows the prompt in is looked up
-    (`_helper_interrupted_lookup`), raises out of the read (`terminal.read_code`), and no
-    descriptor on the terminal is left open."""
+    """`/dev/tty` opens (`pseudo_terminal.as_dev_tty`): an interrupt that lands as the reader of a
+    prompt there opens it, as the block that suppresses a refused open ends
+    (`_HelperSuppressInterrupted`), or once it is open, as the encoding the prompt is shown in is
+    looked up (`_helper_interrupted_lookup`), raises out of the read (`terminal.read_code`), and
+    no descriptor on the terminal is left open."""
     with pseudo_terminal.as_dev_tty(monkeypatch) as made:
         before = _helper_descriptors_on(made)
         wake = terminal.Wake()
         try:
-            with monkeypatch.context() as interrupted:
-                interrupted.setattr(locale, "getpreferredencoding", _helper_interrupted_lookup)
+            with monkeypatch.context() as interrupting:
+                interrupting.setattr(owner, name, interrupted)
                 with pytest.raises(KeyboardInterrupt):
                     terminal.read_code(_PROMPT, wake.fd, wake.fd)
         finally:
@@ -1366,16 +1397,20 @@ def _helper_getpass_giving_a_code(asked: list[str], prompt: str) -> str:
     return "123456"
 
 
-def _helper_refused_echo_off(fd: int, when: int, changed: list[Any]) -> None:
-    """`termios.tcsetattr` refusing, with `termios.error`, to turn echo off."""
+def _helper_refused_echo_off(calls: list[bool], fd: int, when: int, changed: list[Any]) -> None:
+    """`termios.tcsetattr`, `calls` bound, refusing with `termios.error` to turn echo off; each
+    call notes in `calls` whether it asked for echo on."""
+    calls.append(bool(changed[3] & termios.ECHO))
     if not changed[3] & termios.ECHO:
         raise termios.error(errno.EIO, os.strerror(errno.EIO))
     _TCSETATTR(fd, when, changed)
 
 
-def _helper_refused_every_set(_fd: int, _when: int, _changed: list[Any]) -> None:
-    """`termios.tcsetattr` refusing, with `termios.error`, every change of the terminal's
-    attributes, as a terminal whose attributes cannot be set at all."""
+def _helper_refused_every_set(calls: list[bool], _fd: int, _when: int, changed: list[Any]) -> None:
+    """`termios.tcsetattr`, `calls` bound, refusing with `termios.error` every change of the
+    terminal's attributes, as a terminal whose attributes cannot be set at all; each call notes
+    in `calls` whether it asked for echo on."""
+    calls.append(bool(changed[3] & termios.ECHO))
     raise termios.error(errno.EIO, os.strerror(errno.EIO))
 
 
@@ -1391,19 +1426,19 @@ def test_a_prompt_whose_reader_cannot_set_stdins_terminal_falls_back_to_getpass_
     monkeypatch: pytest.MonkeyPatch,
     terminal_on_stdin: pseudo_terminal.Terminal,
     named: Callable[[pytest.MonkeyPatch, str], None],
-    refused: Callable[[int, int, list[Any]], None],
+    refused: Callable[[list[bool], int, int, list[Any]], None],
 ) -> None:
     """No `/dev/tty` opens, but stdin is a terminal, which opens by its name or does not, whose
     attributes the reader of a prompt cannot set (`termios.error` as it turns echo off, alone or
-    with every other change, where the reader then puts back nothing it did not change): a
-    prediction's prompt (`_helper_predicted`) falls back to `getpass`, here a stand-in that gives
-    a code, as a run's settle prompt does, each answered with the stand-in's code, the terminal's
-    attributes as they were. An error that ended a prompt is the answer compared."""
+    with every other change): a prediction's prompt (`_helper_predicted`) falls back to
+    `getpass`, here a stand-in that gives a code, as a run's settle prompt does, each answered
+    with the stand-in's code; each prompt's reader asked once, to turn echo off, and put back
+    nothing, as it changed nothing, so the terminal echoes as before. An error that ended a
+    prompt is the answer compared."""
     made = terminal_on_stdin
     named(monkeypatch, os.ttyname(made.tty))
-    attributes = termios.tcgetattr(made.tty)
-    asked, answers = list[str](), list[object]()
-    monkeypatch.setattr(termios, "tcsetattr", refused)
+    asked, answers, calls = list[str](), list[object](), list[bool]()
+    monkeypatch.setattr(termios, "tcsetattr", functools.partial(refused, calls))
     monkeypatch.setattr(getpass, "getpass", functools.partial(_helper_getpass_giving_a_code, asked))
     for ask in (
         lambda: _helper_predicted(_PROMPT),
@@ -1417,7 +1452,9 @@ def test_a_prompt_whose_reader_cannot_set_stdins_terminal_falls_back_to_getpass_
     assert (answers, asked) == (["123456", "123456"], [_PROMPT, _PROMPT]), (
         "a prompt whose reader could not set the terminal did not fall back to getpass"
     )
-    assert (made.echo(), termios.tcgetattr(made.tty)) == ("echo on", attributes)
+    assert (calls, made.echo()) == ([False, False], "echo on"), (
+        "a prompt's reader put back attributes it did not change"
+    )
 
 
 def _helper_waiting_input(terminal: pseudo_terminal.Terminal) -> bytes:

@@ -1,6 +1,5 @@
 # pyright: reportImplicitOverride=false
-# This module imports only `sys`, so its dict subclasses cannot mark their overrides with
-# `typing.override`.
+# This module imports only `sys`, so its overrides cannot be marked with `typing.override`.
 import sys
 
 # Children load this helper before measuring imports; importing typing would change that snapshot.
@@ -37,8 +36,7 @@ _REPLACED = object()
 
 
 def _own(value: object, name: str) -> "Any":
-    """`value` where it is zipimport's own function `name` (its qualified name), else
-    `_REPLACED`."""
+    """`value` where it is zipimport's own function of qualified name `name`, else `_REPLACED`."""
     if getattr(value, "__globals__", None) is vars(_zipimport) and (
         getattr(value, "__qualname__", None) == name
     ):
@@ -355,12 +353,13 @@ def spec_from_table(
     another path where program code rebinds the loader's archive, None for standalone bytes.
 
     While a parent's lookup runs on this thread (`archive_scope`), zipimport's code over the loader
-    the program is handed reads the lookup's own directory cache (`_cache`), a copy of the
-    archive's restored table that program code inside the lookup, by any name of the import
-    system, may edit through the loader as the run's program edits its zipimport's cache. Outside
-    a lookup the loader reads a table of its own (`Loader._made_table`), so nothing a program does
-    through zipimport's methods of a loader it keeps, or the entries they give, reaches the table
-    each lookup copies or another lookup; Pivot's own reads find it as the run's writes leave it."""
+    the program is handed reads the lookup's own directory cache (`_cache`), a copy of the archive's
+    table that program code inside the lookup, by any name of the import system, may edit through
+    the loader as the run's program edits its zipimport's cache. Outside a lookup the loader reads a
+    table of its own (`Loader._made_table`), so nothing a program does through zipimport's methods
+    of a loader it keeps, or the entries they give, a write past an entry's refusal excepted
+    (`_Entry`), reaches the table each lookup copies or another lookup; Pivot's own reads find it
+    as the run's writes leave it."""
     cache = _lookup_cache()
     if cache is None:
         return _loader(read, size, members, archive, inside, restored=restored).find_spec(name)
@@ -459,8 +458,8 @@ class _Archive:
 
 class _Members(dict[str, "tuple[object, ...]"]):
     """zipimport's directory of an archive (`table`); the loader of each finder a child makes for
-    it, by its archive's path and the path inside it (`_loader`); and the table of its restored
-    bytes that each parent lookup copies, by its archive's path (`spec_from_table`)."""
+    it, by its archive's path and the path inside it (`_loader`); and the table each parent lookup
+    copies, of the bytes the run's writes leave, by its archive's path (`spec_from_table`)."""
 
     __slots__: "tuple[str, ...]" = ("loaders", "tables")
 
@@ -471,8 +470,8 @@ class _Members(dict[str, "tuple[object, ...]"]):
 
 
 def _restored_table(archive: str, members: "Members") -> "_Table":
-    """The table of the restored bytes of the archive at `archive`, whose directory is `members`
-    (`table`): each entry names its member under that path."""
+    """The table of the archive at `archive` as the run's writes leave it, whose directory is
+    `members` (`table`): each entry names its member under that path."""
     return _Table(
         archive,
         {
@@ -502,10 +501,8 @@ class _Table(dict[str, "tuple[object, ...]"]):
         self._restored: dict[str, tuple[object, ...]] = {}
         self._disk: dict[str, tuple[object, ...]] | None = None
         for name, entry in files.items():
-            held = _Entry(entry)
-            held.archive = archive
-            held.member = name
-            self._restored[name] = held
+            held = self._restored[name] = _Entry(entry)
+            vars(held).update(archive=archive, member=name)
 
     def disk(self, *, raising: bool = False) -> "dict[str, tuple[object, ...]]":
         """The disk's directory of the archive's path, read by zipimport's own reader when first
@@ -527,9 +524,10 @@ class _Table(dict[str, "tuple[object, ...]"]):
         return self.disk() if data_path_replaced() else self._restored
 
     def copied(self) -> "_Table":
-        """This table with restored entries of its own, so no edit of either, an entry's
-        attributes included, reaches the other."""
-        return _Table(self._archive, self._restored)
+        """This table with a directory of its own; the entries both hold take no edit (`_Entry`)."""
+        made = _Table.__new__(_Table)
+        made._archive, made._restored, made._disk = self._archive, dict(self._restored), None
+        return made
 
     def __contains__(self, key: object) -> bool:
         return key in self.face()
@@ -972,12 +970,20 @@ class _Entry(tuple[object, ...]):
     before the run. Where no file stands, that read meets the error of its open, as zipimport's
     own read does; where the disk's table lacks the member, the `KeyError` its lookup raises.
 
-    Each unpacking reads its caller's frame, an accepted cost: zipimport's `_get_data` is given
-    an entry and no table, so only the entry, as it is unpacked, can tell a read of the restored
-    bytes from one of the disk, and the cost falls only on member reads of a restored archive."""
+    Each unpacking reads its caller's frame, an accepted cost: `_get_data` is given an entry and
+    no table, so only the entry tells a read of the restored bytes from one of the disk; only a
+    member read unpacks it in zipimport's code or Pivot's. An entry refuses attribute sets and
+    deletions as the run's tuples do, so the tables of one archive share it (`_Table.copied`); only
+    a write to its `__dict__`, which those tuples lack (`object.__setattr__`), reaches them all."""
 
     archive: str
     member: str
+
+    def __setattr__(self, name: str, value: object) -> None:
+        setattr((), name, value)
+
+    def __delattr__(self, name: str) -> None:
+        delattr((), name)
 
     def __iter__(self) -> "Iterator[object]":
         frame = sys._getframe(1)  # pyright: ignore[reportPrivateUsage] - the reading frame decides which file the read opens

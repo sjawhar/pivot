@@ -666,13 +666,14 @@ untouched included, unless the program replaced zipimport code on the data path
 (as above), reads the archive through the view with Pivot's own loader over a
 table made for that lookup, and the finder handed to the program is that loader:
 it reads and edits that lookup's table, so the edit is followed as the run
-follows it, and nothing the program does through zipimport's methods of it, or
-the entries they give, during the lookup or after it, a rebinding of its
-`archive` or `prefix` included, reaches a lookup on another thread or in a later
-stage: outside the lookup that loader reads a table of its own. Program code
-inside the lookup that reads or edits zipimport's cache itself, or asks
-`pkgutil`, acts on Pivot's process as it stands, and the prediction does not
-follow it. A zipimporter that process already holds in
+follows it. A rebinding of its `archive` or `prefix` reaches no lookup on
+another thread or in a later stage, and neither does anything the program does
+through zipimport's methods of it, or the entries they give, during the lookup
+or after it, a write to an entry's `__dict__` excepted (the run's entries, plain
+tuples, have none): outside the lookup that loader reads a table of its own.
+Program code inside the lookup that reads or edits zipimport's cache itself, or
+asks `pkgutil`, acts on Pivot's process as it stands, and the prediction does
+not follow it. A zipimporter that process already holds in
 `sys.path_importer_cache`, where the path hooks would not make that same finder,
 is asked as it stands, so it reads zipimport's cache in Pivot's process as the
 program left it. A replaced `find_spec` that rebinds its `prefix` or `archive`

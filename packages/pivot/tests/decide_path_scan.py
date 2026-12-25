@@ -115,21 +115,22 @@ weak reference ``fingerprint._ExpectedDefaults`` holds). A read is also:
   ``sys.path_hooks``, also taken by that name as text (``_path_hooks``: by a loop over them,
   over a name bound to them, over a slice of them, over a call of one of their methods, or over
   a call given them as any argument that may give them back, ``copy.copy(...)``,
-  ``tuple(...)`` or ``zip(...)`` but not ``len(...)``, each name of a loop's tuple but
-  ``enumerate``'s count, an unpacking, or an assignment of one taken out of them), called or
-  held (``hook(entry)``, ``map(hook, entries)``, ``lambda hook=hook: hook(entry)``), or one
-  taken out of them in place (``sys.path_hooks[0]``, ``next(iter(sys.path_hooks))``), which
-  makes a search path entry's finder as the disk stands,
-  but compared; a function keeps each such name of the function or the module's top around it,
-  a path hook's and a name bound to the path hooks included, unless a parameter or a binding of
-  its own hides it (``restored_archive._served_reader``'s ``own``), which a comprehension's loop
-  variable is not, and a class body each of the function or the module's top around it, which a
-  lambda's body, a later part of a generator expression or a comprehension's part but its first
-  iterable there sees in place of the class's own; but in a lambda's body a name its parameters
-  take, and in a comprehension's part but its first iterable a name its loops bind, is their
-  own, called or held as a value: a path hook where one of the comprehension's loops binds it to
-  one hook of ``sys.path_hooks`` (``[hook(entry) for hook in sys.path_hooks]``), and there alone,
-  and otherwise no read, whatever the code around binds it to;
+  ``tuple(...)`` or ``zip(...)`` but not ``len(...)``, each name of a loop's tuple, nested ones
+  included, but ``enumerate``'s count, an unpacking, or an assignment of one taken out of them),
+  called or held (``hook(entry)``, ``map(hook, entries)``, ``lambda hook=hook: hook(entry)``),
+  or one taken out of them in place (``sys.path_hooks[0]``, ``next(iter(sys.path_hooks))``,
+  ``random.choice(...)``, ``.pop()``: ``_takes_path_hook``), which makes a search path entry's
+  finder as the disk stands, but compared; a function keeps each such name of the function or
+  the module's top around it, a path hook's and a name bound to the path hooks included, unless
+  a parameter or a binding of its own hides it (``restored_archive._served_reader``'s ``own``),
+  which a comprehension's loop variable is not, and a class body each of the function or the
+  module's top around it, which a lambda's body, a later part of a generator expression or a
+  comprehension's part but its first iterable there sees in place of the class's own; but in a
+  lambda's body a name its parameters take, and in a comprehension's part but its first
+  iterable a name its loops bind, is their own, called or held as a value: a path hook where
+  one of the comprehension's loops binds it to one hook of ``sys.path_hooks`` (``[hook(entry)
+  for hook in sys.path_hooks]``), and there alone, and otherwise no read, whatever the code
+  around binds it to;
 - a read held as a value, at the expression that names it (``filter(os.path.isfile, paths)``,
   ``sorted(paths, key=os.path.getmtime)``), but a view's own method and a method or field of a
   class of pivot the scan can tell, a raw read a module binds at its top to a name, in any block
@@ -1463,12 +1464,12 @@ _NO_HOOKS = frozenset(
 def _holds_path_hooks(node: ast.expr, lists: frozenset[str]) -> bool:
     """Whether ``node`` may hold the path hooks: ``sys.path_hooks`` (an attribute of that name,
     or taken by that name as text: ``getattr(sys, 'path_hooks')``, ``vars(sys)['path_hooks']``),
-    a name of ``lists`` (bound to them, ``_hook_lists``), a call of one of their methods
-    (``sys.path_hooks.copy()``, ``.__iter__()``), a call given them as any argument, by place or
-    by keyword, which may give them back (``tuple(...)``, ``filter(None, ...)``,
-    ``copy.copy(...)``, ``zip(range(9), ...)``, a helper of the module's), unless it calls one of
-    ``_NO_HOOKS`` (``len(sys.path_hooks)``), a slice of them (``sys.path_hooks[1:]``), or a
-    display that unpacks them (``[*sys.path_hooks]``)."""
+    a name of ``lists`` (bound to them, ``_hook_lists``), a slice of them
+    (``sys.path_hooks[1:]``), a display that unpacks them (``[*sys.path_hooks]``), a call of one
+    of their methods (``sys.path_hooks.copy()``, ``.__iter__()``), or a call given them as any
+    argument, by place or by keyword, which may give them back (``tuple(...)``,
+    ``filter(None, ...)``, ``copy.copy(...)``, ``zip(range(9), ...)``, a helper of the
+    module's); a call of one of ``_NO_HOOKS`` holds none (``len(sys.path_hooks)``)."""
     match node:
         case (
             ast.Attribute(attr="path_hooks")
@@ -1498,16 +1499,29 @@ def _holds_path_hooks(node: ast.expr, lists: frozenset[str]) -> bool:
             return False
 
 
+_ONE_HOOK = frozenset({"choice", "max", "min", "next"})
+"""The functions whose call on the path hooks gives one of them (``random.choice(...)``,
+``next(iter(...))``), called by that name, however its module is reached."""
+
+
 def _takes_path_hook(node: ast.expr, lists: frozenset[str]) -> bool:
     """Whether ``node`` takes one path hook out of them (``_holds_path_hooks``): by its place
-    (``sys.path_hooks[0]``), as the next of them (``next(iter(sys.path_hooks))``), or by their
-    ``pop`` (``sys.path_hooks.pop()``)."""
+    (``sys.path_hooks[0]``, ``sys.path_hooks.__getitem__(0)``, ``operator.itemgetter(0)(...)``),
+    by their ``pop`` (``sys.path_hooks.pop()``), or by a call of one of ``_ONE_HOOK``
+    given them first (``next(iter(sys.path_hooks))``, ``random.choice(sys.path_hooks)``)."""
     match node:
         case ast.Subscript(value=held, slice=place) if not isinstance(place, ast.Slice):
             return _holds_path_hooks(held, lists)
+        case ast.Call(func=ast.Name(id=name) | ast.Attribute(attr=name), args=[held, *_]) if (
+            name in _ONE_HOOK
+        ):
+            return _holds_path_hooks(held, lists)
         case (
-            ast.Call(func=ast.Name(id="next"), args=[held, *_])
-            | ast.Call(func=ast.Attribute(value=held, attr="pop"))
+            ast.Call(func=ast.Attribute(value=held, attr="pop" | "__getitem__"))
+            | ast.Call(
+                func=ast.Call(func=ast.Name(id="itemgetter") | ast.Attribute(attr="itemgetter")),
+                args=[held],
+            )
         ):
             return _holds_path_hooks(held, lists)
         case _:
@@ -1546,11 +1560,11 @@ def _hook_lists(nodes: Sequence[ast.AST], outer: frozenset[str]) -> frozenset[st
 def _path_hooks(nodes: Iterable[ast.AST], lists: frozenset[str]) -> frozenset[str]:
     """The names ``nodes`` bind to one path hook: a loop's (a ``for``, or a comprehension's)
     over them (``_holds_path_hooks``, with the names ``lists`` holds: ``for hook in
-    sys.path_hooks``), each name a loop's tuple binds over them but the count of
-    ``enumerate`` (``for i, hook in enumerate(sys.path_hooks)``, both names of ``for i, hook in
-    zip(range(9), sys.path_hooks)``), a binding statement's (``bound_to``) of one taken out of
-    them (``_takes_path_hook``: ``hook = sys.path_hooks[0]``), or the unstarred names of an
-    unpacking of them (``first, *rest = sys.path_hooks``). Each call of a path hook makes a
+    sys.path_hooks``), each name a loop's tuple binds over them, nested tuples included, but the
+    count of ``enumerate`` (``for i, hook in enumerate(sys.path_hooks)``, both names of ``for i,
+    hook in zip(range(9), sys.path_hooks)``), a binding statement's (``bound_to``) of one taken
+    out of them (``_takes_path_hook``: ``hook = sys.path_hooks[0]``), or the unstarred names of
+    an unpacking of them (``first, *rest = sys.path_hooks``). Each call of a path hook makes a
     search path entry's finder as the disk stands (``zipimporter`` reads the archive's directory
     as it is made): a read, called or held as a value, which its taker may call (``map(hook,
     entries)``)."""
@@ -1578,9 +1592,16 @@ def _path_hooks(nodes: Iterable[ast.AST], lists: frozenset[str]) -> frozenset[st
                 | ast.AsyncFor(target=ast.Tuple(elts=parts), iter=held)
                 | ast.comprehension(target=ast.Tuple(elts=parts), iter=held)
             ) if _holds_path_hooks(held, lists):
-                counted = isinstance(held, ast.Call) and ast.unparse(held.func) == "enumerate"
+                match held:
+                    case ast.Call(func=ast.Name(id="enumerate")):
+                        bound = parts[1:]
+                    case _:
+                        bound = parts
                 found.update(
-                    part.id for part in parts[1 if counted else 0 :] if isinstance(part, ast.Name)
+                    name.id
+                    for part in bound
+                    for name in ast.walk(part)
+                    if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store)
                 )
             case _:
                 pass

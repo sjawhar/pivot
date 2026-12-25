@@ -7596,7 +7596,8 @@ class _HelperStatOs:
 @final
 class _HelperRecordUnderStat:
     """A pool's record of a worker's user-code files: `WorkerPool`'s own, of `real`, run while
-    each `os.stat` `worker_pool` makes gives what `stat` does; each report is noted."""
+    each `os.stat` `worker_pool` makes gives what `stat` does; each report and each path the
+    record stats are noted."""
 
     def __init__(
         self, real: worker_pool_mod.WorkerPool, stat: Callable[[str], os.stat_result]
@@ -7604,10 +7605,15 @@ class _HelperRecordUnderStat:
         self._real = real
         self._stat = stat
         self.reports = list[list[str]]()
+        self.statted = list[str]()
+
+    def _noted_stat(self, path: str) -> os.stat_result:
+        self.statted.append(path)
+        return self._stat(path)
 
     def __call__(self, paths: list[str]) -> None:
         with pytest.MonkeyPatch.context() as patched:
-            patched.setattr(worker_pool_mod, "os", _HelperStatOs(self._stat))
+            patched.setattr(worker_pool_mod, "os", _HelperStatOs(self._noted_stat))
             self._real.record_user_code_files(paths)
         self.reports.append(paths)
 
@@ -7626,10 +7632,12 @@ async def test_a_stage_whose_user_code_files_no_stat_reaches_completes_and_the_r
     stat: Callable[[str], os.stat_result],
 ) -> None:
     """first's worker returns a result that reports a module of the archive `lib.zip` as a
-    user-code file it imported, and every `os.stat` the pool's record of that report makes
+    user-code file it imported, and every `os.stat` the pool's record of that report would make
     fails: the process is out of file descriptors, or the archive was removed between the
-    member's stat and its own. The pool records the report as `WorkerPool` does; first
-    completes, and the run ends with both stages ran."""
+    member's stat and its own. The pool records the report as `WorkerPool` does, which stats
+    nothing, so the run's start maps the files later; first completes, and the run ends with both
+    stages run. A record that stats again fails the row whether its stat's failure ends the run
+    or is swallowed."""
     pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
     names = [_HELPER_FIRST, _HELPER_OTHER]
     settles = _HelperSettles({name: functools.partial(_helper_settled_run, name) for name in names})
@@ -7668,7 +7676,7 @@ async def test_a_stage_whose_user_code_files_no_stat_reaches_completes_and_the_r
         "returned",
         sorted((name, StageStatus.RAN) for name in names),
     ), "first never completed, or the run did not end"
-    assert record.reports == [[str(tmp_path / "lib.zip" / "mod.py")]]
+    assert (record.reports, record.statted) == ([[str(tmp_path / "lib.zip" / "mod.py")]], [])
     assert _helper_statuses(results) == dict.fromkeys(names, (StageStatus.RAN, "worker completed"))
 
 
