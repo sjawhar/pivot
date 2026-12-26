@@ -208,7 +208,7 @@ direct producers that must finish first, not every stale ancestor, and, for a
 stage that reads a path an existing instance of a waiting mapped stage holds,
 that mapped stage.
 
-Local rows are always considered when eligible. The query predicts with the
+The query predicts with the
 options of the run it predicts (below): a watch or serve session reads no remote
 run-cache row, whatever `remote.run_cache` says, and a one-shot `--tui` run reads
 none either; under that run's `--no-commit` the query plans a run that commits

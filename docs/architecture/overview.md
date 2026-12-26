@@ -185,7 +185,6 @@ Lock files use relative paths for portability across machines.
 `pivot.skip.decide` supplies execution and predictions with one outcome:
 `skip`, `restore`, `run_cache`, `run`, `cannot_run` or `waits`. The coordinator
 settles under artifact locks; a worker only executes an already-decided run.
-Local rows are always considered when eligible, remote rows only when opted in.
 No skip state is kept apart from the lock and the run cache. See
 [The skip decision](../concepts/caching.md#the-skip-decision).
 
