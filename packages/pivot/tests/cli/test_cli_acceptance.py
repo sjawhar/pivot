@@ -2406,10 +2406,9 @@ def test_repro_rebuilds_a_pivot_033_lock_and_keeps_the_empty_dirs_it_did_not_rec
     """A directory output whose lock pivot 0.3.3 wrote lists only its files, while its tree on
     disk holds empty directories. Pivot reads each such lock as it is, warning once that it is
     from an older pivot; the output is not restored to the lock, which would delete the
-    directories while every stage stayed cached. The stage runs (or takes its outputs from a
-    run-cache entry that records the directories), both locks and the committed listing come
-    back byte for byte as a fresh build writes them, and the consumer reads the tree a fresh
-    build makes."""
+    directories while every stage stayed cached. The producer runs even if a local run-cache
+    entry records the directories, both locks and the committed listing come back byte for
+    byte as a fresh build writes them, and the consumer reads the tree a fresh build makes."""
     home = tmp_path / "home"
     (tmp_path / "project").mkdir()
     root = _project(tmp_path / "project", home, {"pipeline.py": _EMPTY_DIRS_PIPELINE})
@@ -2430,19 +2429,16 @@ def test_repro_rebuilds_a_pivot_033_lock_and_keeps_the_empty_dirs_it_did_not_rec
     status_proc = helpers.run_pivot(root, home, "status", "--explain", "--json")
     helpers.ok(status_proc)
     status = {s["name"]: s for s in json.loads(status_proc.stdout)["stages"]}
-    if state == "run-cache-kept":
-        # The fresh build filed each stage's run-cache entry, which records the directories
-        assert {name: (s["status"], s["reason"]) for name, s in status.items()} == dict.fromkeys(
-            ("empty/make", "empty/pack"), ("cached", "local run cache")
-        ), status
-    else:
-        assert {name: s["status"] for name, s in status.items()} == {
-            "empty/make": "stale",
-            "empty/pack": "stale",
-        }, status
-        assert status["empty/make"]["reason"].startswith(
-            "Output holds empty directories its lock does not record"
-        ), status
+    assert {name: s["status"] for name, s in status.items()} == {
+        "empty/make": "stale",
+        "empty/pack": "stale",
+    }, status
+    assert status["empty/make"]["outcome"] == "run", status
+    assert status["empty/make"]["reason"].startswith(
+        "Output holds empty directories its lock does not record"
+    ), status
+    assert status["empty/pack"]["outcome"] == "waits", status
+    assert status["empty/pack"]["upstream_stale"] == ["empty/make"], status
     warning = "was written by an older pivot; pivot reads it as it is"
     assert " ".join(status_proc.stderr.split()).count(warning) == 2, status_proc.stderr
 

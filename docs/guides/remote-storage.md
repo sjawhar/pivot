@@ -239,13 +239,15 @@ remote holds these rows beside the cache objects, so in a clone at any path, a s
 file matches is restored with no run when its code, params and inputs are the ones a run on
 another machine had.
 
-Local rows are always considered when eligible, for execution and predictions.
-`--remote-run-cache` or `remote.run_cache: true` adds remote rows; it does not
-enable local caching. A matching lock is checked first. Only when no local row
-is filed at the key may the remote be read. A filed but unusable local row
-makes the stage run with the lock comparison's reason, without probing the
-remote. `pivot run` and `pivot.api.stage_decisions(single_stage=True)` read no
-remote row, whatever the setting.
+Local rows are considered when eligible and no lock matches, for execution
+and predictions. `--remote-run-cache` or `remote.run_cache: true` adds remote
+rows; it does not enable local caching. A matching lock is checked first:
+unavailable locked outputs make the stage run without reading either row
+tier. Only when no local row is filed at the key may the remote be read.
+A filed but unusable local row makes the stage run with the lock comparison's
+reason, without probing the remote. `pivot run` and
+`pivot.api.stage_decisions(single_stage=True)` read no remote row, whatever
+the setting.
 
 On the machine that ran the pipeline, push each stage's objects, then its row:
 

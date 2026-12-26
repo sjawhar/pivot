@@ -43,10 +43,21 @@ import pytest
 import yaml
 
 import pivot
-from pivot import api, compose, discovery, parameters, run_history, skip, stage_def, types
+from pivot import (
+    api,
+    compose,
+    decision_inputs,
+    discovery,
+    explain,
+    parameters,
+    run_history,
+    skip,
+    stage_def,
+    types,
+)
 from pivot.engine import agent_rpc, engine, sinks, sources
 from pivot.remote import keys
-from pivot.storage import cache, disk, listing, lock, state
+from pivot.storage import cache, disk, listing, lock, naming, state
 from tests import buckets, editable_finders, helpers
 from tests.cli import keep_going_agreement
 from tests.cli import test_cli_params as params_tests
@@ -1231,6 +1242,7 @@ _FINDER_TESTS = (
 _C_TESTS_ROWS = frozenset(
     {
         "test_a_variant_is_decided_on_every_surface_as_its_run_decides",
+        "test_a_matching_lock_with_lost_output_does_not_restore_a_different_local_row",
         "test_params_a_b_a_with_an_output_the_cache_lacks_is_run",
         "test_a_remote_row_is_run_cache_from_the_remote",
         "test_a_remote_row_without_the_remote_tier_is_run",
@@ -1410,6 +1422,14 @@ _REACHES: dict[str, dict[str, frozenset[str]]] = {
             {"fault: an expansion its steps refuse", _KEEP_GOING}
         ),
     },
+    "test_a_matching_lock_with_lost_output_does_not_restore_a_different_local_row": {
+        "cached-b-at-the-same-key": frozenset(
+            {
+                "fault: a matching lock loses its output while its local row restores other bytes",
+                "mode: pivot run with a matching lock and lost output",
+            }
+        ),
+    },
 }
 
 _FULL = tuple(
@@ -1478,6 +1498,9 @@ _FIXED: dict[str, frozenset[str]] = {
     ),
     "test_a_mapped_stage_whose_expansion_its_steps_refuse_cannot_run": frozenset(
         {"a_key_that_cannot_name_a_stage"}
+    ),
+    "test_a_matching_lock_with_lost_output_does_not_restore_a_different_local_row": frozenset(
+        {"cached-b-at-the-same-key"}
     ),
 }
 
@@ -4171,6 +4194,150 @@ def test_pivot_run_after_an_upstream_output_edited_by_hand_is_run(
     _outcome(predicted, {"test/b": "run"})
     assert_agree(predicted, _run(root, targets=["test/b"], run_mode=True))
     assert output.read_text() == "hand edited"
+
+
+@pytest.mark.parametrize(
+    "surfaces",
+    _cases(
+        "test_a_matching_lock_with_lost_output_does_not_restore_a_different_local_row",
+        [pytest.param(id="cached-b-at-the-same-key")],
+    ),
+)
+def test_a_matching_lock_with_lost_output_does_not_restore_a_different_local_row(
+    tmp_path: pathlib.Path, seeds: _Seeds, surfaces: tuple[str, ...]
+) -> None:
+    """A matching lock loses a, while a usable local row at the same input key holds b: every
+    prediction and both run commands run the unchanged stage, producing a, never restoring b.
+    Verify fails for the lost output, and commit refuses to record an absent workspace output."""
+    root, run_keys = seeds.copy(tmp_path)
+    name = "test/value"
+    key = run_keys[name]
+    local_key = run_history.local_run_cache_key(key)
+    locked = shared._lock_data(root, name)
+    (original,) = locked["output_hashes"].values()
+    entry = run_history.deserialize_run_cache_entry(shared._local_row(root, name))
+    workspace = helpers.workspace_store(root, {})
+    with _loaded(root) as pipeline:
+        info = pipeline.get_stage(name)
+        computed = api.stage_fingerprint(name, info)
+        stage = skip.DecisionStage.of(
+            info,
+            fingerprint=computed.manifest,
+            unsafe_fingerprint=computed.unsafe,
+            overrides=None,
+        )
+        params = parameters.get_effective_params(stage.params_instance, name)
+    (ref,) = stage.outs
+    assert not stage.incremental and not stage.unsafe_fingerprint
+    assert run_history.run_cache_restores(stage.outs)
+    output = workspace.resolve_display_path(ref)
+    assert output.read_text() == "a"
+    _lost_output(root, name)
+    output.write_text("b")
+    prepared = workspace.prepare_commit(ref, output, state_dir=root / ".pivot")
+    with naming.naming_unit(root / ".pivot/cache", project=(root, root / ".pivot")):
+        cached = workspace.finish_commit(ref, output, prepared, state_dir=root / ".pivot")
+        entry["output_hashes"] = [
+            run_history.output_hash_to_entry(types.identity_key(ref.identity), cached)
+        ]
+        with state.StateDB(root / ".pivot") as db:
+            db.apply_deferred_writes(
+                name,
+                types.DeferredWrites(run_cache_input_hash=local_key, run_cache_entry=entry),
+            )
+    output.unlink()
+    assert cached["hash"] != original["hash"]
+    assert cache.get_cache_path(root / ".pivot/cache/files", cached["hash"]).read_text() == "b"
+    body = shared._local_row(root, name)
+    assert run_history.deserialize_run_cache_entry(body) == entry
+    with state.StateDB(root / ".pivot", readonly=True) as db:
+        assert db.list_run_cache_rows() == [(f"{name}:{local_key}", body)]
+        assert decision_inputs.run_cache_row(db, name, local_key) == entry
+        observer = decision_inputs.Observer(
+            workspace,
+            db,
+            state_dir=root / ".pivot",
+            project_root=root,
+            tracked=explain.UNTRACKED,
+            view=disk.DISK,
+            published=cache.Published(workspace.cache_dir),
+        )
+        dependencies = observer.dependency_hashes(stage, locked, waiting=False)
+        assert dependencies.missing == dependencies.unreadable == []
+        comparison = skip.check_stage(
+            locked, stage.fingerprint, params, dependencies.hashes, [ref.identity]
+        )
+        assert not comparison["changed"]
+        assert (
+            run_history.stage_run_key(
+                stage.fingerprint, params, stage.deps.values(), dependencies.hashes, stage.outs
+            )
+            == key
+        )
+        assert observer.unavailable_reads(locked) is None
+        unavailable = observer.outputs(stage, locked)
+        assert not unavailable.available
+        assert unavailable.unavailable == [ref]
+        found = observer.local_row(stage, local_key, params=params, hashes=dependencies.hashes)
+        assert isinstance(found, skip.RowFound)
+        assert found.entry == entry
+        assert found.output_hashes == {types.identity_key(ref.identity): cached}
+    assert shared._lock_data(root, name) == locked
+    assert not output.exists()
+    assert not cache.get_cache_path(root / ".pivot/cache/files", original["hash"]).exists()
+
+    predicted = _prediction(root, surfaces=surfaces)
+    _outcome(predicted, {name: "run"})
+    _reason(predicted, name, "Outputs missing from cache")
+    assert {rows[name].run_key for rows in predicted.values()} == {key}
+    assert isinstance(predicted, _Predicted)
+    assert predicted.rows["status"][name]["recovery"] == "pull_outputs"
+    direct = _prediction(root, targets=[name], run_mode=True, surfaces=surfaces)
+    _outcome(direct, {name: "run"})
+    _reason(direct, name, "Outputs missing from cache")
+    assert {rows[name].run_key for rows in direct.values()} == {key}
+    for prediction in (predicted, direct):
+        assert isinstance(prediction, _Predicted)
+        assert "  Reason: Outputs missing from cache" in prediction.commands["explain_text"].stderr
+
+    copied = tmp_path / "commit-and-run"
+    shutil.copytree(root, copied, symlinks=True)
+    before = _project_state(copied)
+    verified = _cli(copied, "verify", "--json")
+    assert verified.returncode == 1, verified.stdout + verified.stderr
+    assert [
+        (row["name"], row["status"], row["reason"]) for row in json.loads(verified.stdout)["stages"]
+    ] == [(name, "failed", "Outputs missing from cache")]
+    assert _project_state(copied) == before
+    before_locks = _lock_files(copied)
+    committed = _cli(copied, "commit")
+    assert committed.returncode == 1, committed.stdout + committed.stderr
+    assert "Failed 1 stage(s)" in committed.stdout
+    commit_output = " ".join((committed.stdout + committed.stderr).split())
+    assert "output missing: test/value" in commit_output
+    assert _lock_files(copied) == before_locks
+    assert shared._local_row(copied, name) == body
+    assert not (copied / "data/test/value.txt").exists()
+    direct_ran = _run(copied, targets=[name], run_mode=True)
+    assert_agree(direct, direct_ran)
+    assert direct_ran == {name: Seen("run", key, [])}
+    assert (copied / "data/test/value.txt").read_text() == "a"
+    assert isinstance(direct_ran, _Ran)
+    assert [
+        (event["stage"], event["status"])
+        for event in direct_ran.events
+        if event["type"] == "stage_complete"
+    ] == [(name, "ran")]
+    ran = _run(root)
+    assert_agree(predicted, ran)
+    assert ran == {name: Seen("run", key, [])}
+    assert output.read_text() == "a"
+    assert isinstance(ran, _Ran)
+    assert [
+        (event["stage"], event["status"])
+        for event in ran.events
+        if event["type"] == "stage_complete"
+    ] == [(name, "ran")]
 
 
 def _commit_project(tmp_path: pathlib.Path) -> pathlib.Path:

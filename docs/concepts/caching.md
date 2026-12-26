@@ -880,7 +880,7 @@ so no confirmation it keeps answers from a file a write since changed.
 |---------|---------|
 | `skip` | The lock matches and workspace outputs need no restore. |
 | `restore` | The lock matches, but missing or edited outputs must be restored from the local cache. |
-| `run_cache` | A local or requested remote run-cache row can restore the stage without executing it. |
+| `run_cache` | No lock matches, and a local or requested remote run-cache row can restore the stage without executing it. |
 | `run` | Execute the stage function. |
 | `cannot_run` | Invalid params, missing or unreadable inputs, an output link the check cannot read, or a refusal prevent execution. |
 | `waits` | A prediction needs direct input producers to finish, or a mapped stage that waits to expand and that the run can still expand, whose existing instances hold a path the stage reads, before it can decide the stage's inputs. |
@@ -926,10 +926,11 @@ summaries, the RPC answer for a mapped stage) counts it where it counts a
    `skip` or `restore`; edited outputs are restored, not accepted as new results.
    An output holding a link the check cannot read gives `cannot_run` naming the
    link: a run or a restore would replace it. Missing cache objects or
-   unrecorded empty directories can require `run`. An eligible local row may
-   still restore them, but a matching lock never falls back to a remote row.
-5. Otherwise, try an eligible local run-cache row. Only when no local row is
-   filed at that key, and no lock matches, try the remote row when opted in.
+   unrecorded empty directories require `run`, retaining the output-loss
+   reason and applicable recovery. A matching lock reads neither local nor
+   remote run-cache rows, even if a row can restore different cached outputs.
+5. When no lock matches, try an eligible local run-cache row. Only when no
+   local row is filed at that key, try the remote row when opted in.
    A filed local row that cannot restore the stage (`skip.LocalRow.UNUSABLE`)
    gives `run` with the lock comparison's reason; it never triggers a remote
    lookup. A usable row gives `run_cache`, with `source` `local` or `remote`.
@@ -1142,11 +1143,12 @@ entry. Delete it (see [A Cache Several Projects Share](#a-cache-several-projects
 ### `pivot status --explain`
 
 Shows whether `pivot repro` would run, restore or skip each stage and why.
-It always considers local run-cache rows; `--remote-run-cache` (or
-`remote.run_cache: true`) adds remote rows. A row hit is a restore, not an
-execution: text says `RESTORE (local run cache)` or
-`RESTORE (remote run cache)`. A matching lock whose outputs need repair says
-`RESTORE`; a matching workspace says `SKIP`.
+Local run-cache rows are considered only when no lock matches;
+`--remote-run-cache` (or `remote.run_cache: true`) adds remote rows when no
+local row is filed. A row hit is a restore, not an execution: text says
+`RESTORE (local run cache)` or `RESTORE (remote run cache)`. A matching lock
+whose outputs can be repaired from the cache says `RESTORE`; unavailable
+locked outputs require `run`. A matching workspace says `SKIP`.
 
 `pivot repro --dry-run` prints `would skip`, `would restore`, `would run`,
 `would fail` or `would wait`. Its `--explain` takes precedence over `--dry-run`.

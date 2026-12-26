@@ -345,8 +345,8 @@ def decide(  # noqa: PLR0913 - the stage and its observations beside where its p
     waits_on: Sequence[str] = (),
     recovering: Collection[str] = (),
 ) -> Decision:
-    """Decide one stage: validate inputs, compare its lock, then try local and remote rows. A
-    stage that waits on producers (``waits_on``) keeps its own recovery only where each of them
+    """Decide one stage: validate inputs, compare its lock, then try rows only if no lock matches.
+    A stage that waits on producers (``waits_on``) keeps its own recovery only where each of them
     comes up to date without running (``recovering``: those of them that have a recovery)."""
     params = effective_params(stage, force=force)
     if isinstance(params, Decision):
@@ -510,13 +510,13 @@ def decide(  # noqa: PLR0913 - the stage and its observations beside where its p
 
     row = None
     miss = None
-    if eligible:
+    if eligible and not matching_lock:
         local = observer.local_row(
             stage, run_history.local_run_cache_key(run_key), params=params, hashes=hashes
         )
         if isinstance(local, RowFound):
             row = local
-        elif local is None and not matching_lock:
+        elif local is None:
             # Only a key with no local row filed reads the remote: a filed row that cannot
             # restore the stage leaves it to run, for the reason the lock gave.
             remote = observer.remote_row(stage, run_key, params=params, hashes=hashes)

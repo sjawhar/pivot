@@ -1017,10 +1017,12 @@ outside the selected targets from workspace bytes; with no targets, the API
 decides as `pivot run` with every stage named, so a reader of a stage that runs
 waits on it. `pivot commit` decides each stage alone from the workspace bytes.
 
-Local rows are always considered when eligible. Only a key with no filed
-local row may read the remote; a filed but unusable local row leaves the stage
-to run. `--remote-run-cache` or `remote.run_cache: true` enables remote row
-reads for one-shot `repro` and its predictions. `pivot run` never reads them.
+Local rows are considered when eligible and no lock matches. A matching lock
+whose outputs are unavailable makes the stage run, without reading either
+row tier. Only a key with no filed local row may read the remote; a filed but
+unusable local row leaves the stage to run. `--remote-run-cache` or
+`remote.run_cache: true` enables remote row reads for one-shot `repro` and its
+predictions. `pivot run` never reads them.
 Predictions use `remote.run_cache.lookup_row` without downloading objects into
 the cache, foreseeing each download `fetch_row` makes there: where staging an
 object in the cache would fail, the prediction names the run's miss (`object …

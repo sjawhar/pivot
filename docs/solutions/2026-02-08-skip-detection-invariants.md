@@ -33,10 +33,11 @@ different serialized types invalidate a stage even when Python equates them.
 The dependency records include each single file's executable bit.
 
 An eligible local run-cache row can restore a previous configuration after
-params or inputs change back. Predictions always consider local rows. Only
-when none is filed at the key may the requested remote row be read; a filed
-but unusable local row leaves the stage to run. Output cache flags remain part
-of the run key.
+params or inputs change back. Execution and predictions consider rows only
+when no lock matches; unavailable locked outputs require execution, not a
+different cached result. Only when no local row is filed at the key may the
+requested remote row be read; a filed but unusable local row leaves the stage
+to run. Output cache flags remain part of the run key.
 
 ### Coordinator settles; worker runs
 

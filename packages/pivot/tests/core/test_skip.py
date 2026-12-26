@@ -1415,32 +1415,17 @@ def test_decide_reads_no_row_for_an_ineligible_stage(cause: _Cause) -> None:
 
 
 @pytest.mark.parametrize(
-    ("local_row", "expected"),
+    "local_row",
     [
-        pytest.param(
-            _helper_local_row, ("run_cache", "local run cache", "local", None), id="local-row"
-        ),
-        pytest.param(
-            _helper_no_row,
-            ("run", explain_mod.OUTPUTS_MISSING_REASON, None, Recovery.PULL_OUTPUTS),
-            id="no-local-row",
-        ),
-        pytest.param(
-            _helper_unusable_row,
-            ("run", explain_mod.OUTPUTS_MISSING_REASON, None, Recovery.PULL_OUTPUTS),
-            id="unusable-local-row",
-        ),
+        pytest.param(_helper_local_row, id="local-row"),
+        pytest.param(_helper_no_row, id="no-local-row"),
+        pytest.param(_helper_unusable_row, id="unusable-local-row"),
     ],
 )
-def test_decide_lost_outputs_take_the_local_row_and_never_the_remote(
+def test_decide_lost_outputs_run_without_reading_rows(
     local_row: Callable[[], skip.RowFound | skip.LocalRow | None],
-    expected: tuple[str, str, str | None, Recovery | None],
 ) -> None:
-    """Step 9: the lock matches, but the output neither matches it nor can be restored from the
-    cache. The stage's local run-cache row, read at the local key of its run key, restores it
-    when there is one that can; without one the stage runs for the observer's reason, with
-    `pivot pull` as its recovery. The remote's row is never read, though it would restore the
-    stage."""
+    """A matching lock whose outputs are lost runs without consulting either run cache."""
     stage = _helper_stage()
     key = _RUN_KEY
     observer = _Observer(
@@ -1452,9 +1437,101 @@ def test_decide_lost_outputs_take_the_local_row_and_never_the_remote(
     outcome, reason, source, run_key, waits_on = _helper_decided(decision)
     explanation = decision.explanation
     recovery = explanation["recovery"] if "recovery" in explanation else None
-    assert (outcome, reason, source, recovery) == expected
+    assert (outcome, reason, source, recovery) == (
+        "run",
+        explain_mod.OUTPUTS_MISSING_REASON,
+        None,
+        Recovery.PULL_OUTPUTS,
+    )
     assert (run_key, waits_on) == (key, [])
-    assert _helper_rows_read(observer) == [("local_row", run_history.local_run_cache_key(key))]
+    assert (decision.row, decision.miss) == (None, None)
+    assert _helper_rows_read(observer) == []
+
+
+def test_decide_lost_locked_output_runs_despite_a_usable_persisted_row(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A cached output B at the same input key cannot replace a matching lock's lost output A."""
+    workspace = helpers.workspace_store(tmp_path, {})
+    files = workspace.cache_dir
+    assert files is not None
+    state_dir = tmp_path / ".pivot"
+    stage = _helper_stage(deps={})
+    key = _NO_DEPS_RUN_KEY
+    input_hash = run_history.local_run_cache_key(key)
+    output = workspace.resolve_display_path(_OUT_REF)
+    output.parent.mkdir(parents=True)
+    output.write_bytes(b"A\n")
+
+    with state.StateDB(state_dir) as db:
+        locked_a = workspace.hash_artifact(_OUT_REF, db, view=disk.DISK, published=None)
+        lock_data = _helper_last_lock(dep_hashes={})
+        lock_data["output_hashes"] = {_OUTPUT: locked_a}
+        lock_data["output_paths"] = stage_files.lock_output_paths(stage.outs, workspace, tmp_path)
+        stage_lock = lock.StageLock(_STAGE, lock.get_stages_dir(state_dir))
+        stage_lock.write(lock_data)
+        locked = lock.StageLock(_STAGE, lock.get_stages_dir(state_dir)).read(foresee=None)
+        assert locked == lock_data
+        assert locked is not None
+        assert (
+            run_history.stage_run_key(
+                locked["code_manifest"],
+                locked["params"],
+                stage.deps.values(),
+                locked["dep_hashes"],
+                stage.outs,
+            )
+            == key
+        )
+        assert not skip.check_stage(locked, stage.fingerprint, _PARAMS, {}, [_OUTPUT])["changed"]
+
+        output.unlink()
+        output.write_bytes(b"B\n")
+        cached_b = cache.save_to_cache(output, files, checkout_mode=cache.CheckoutMode.COPY)
+        _helper_file_usable_row(db, input_hash, cached_b)
+        output.unlink()
+        assert locked_a["hash"] != cached_b["hash"]
+        assert not output.exists()
+        assert not cache.get_cache_path(files, locked_a["hash"]).exists()
+        assert cache.get_cache_path(files, cached_b["hash"]).read_bytes() == b"B\n"
+
+        observer = decision_inputs.Observer(
+            workspace,
+            db,
+            state_dir=state_dir,
+            project_root=tmp_path,
+            tracked=explain_mod.UNTRACKED,
+            published=cache.Published(files),
+            view=disk.DISK,
+        )
+        lost = observer.outputs(stage, locked)
+        assert not lost.available
+        assert lost.unavailable == [_OUT_REF]
+        row = observer.local_row(stage, input_hash, params=dict(_PARAMS), hashes={})
+        assert isinstance(row, skip.RowFound)
+        assert db.lookup_run_cache(_STAGE, input_hash) == row.entry
+        assert row.output_hashes == {_STAGE: cached_b}
+        assert row.lock_data["output_hashes"] == {_OUTPUT: cached_b}
+        assert (
+            run_history.stage_run_key(
+                row.lock_data["code_manifest"],
+                row.lock_data["params"],
+                stage.deps.values(),
+                row.lock_data["dep_hashes"],
+                stage.outs,
+            )
+            == key
+        )
+        without_lock = skip.decide(stage, None, observer, force=False)
+        assert _helper_decided(without_lock) == ("run_cache", "local run cache", "local", key, [])
+        assert without_lock.row == row
+
+        decision = skip.decide(stage, locked, observer, force=False)
+
+    assert _helper_decided(decision) == ("run", explain_mod.OUTPUTS_MISSING_REASON, None, key, [])
+    assert (decision.row, decision.miss, decision.to_restore) == (None, None, [])
+    assert "recovery" in decision.explanation
+    assert decision.explanation["recovery"] is Recovery.PULL_OUTPUTS
 
 
 @pytest.mark.parametrize(

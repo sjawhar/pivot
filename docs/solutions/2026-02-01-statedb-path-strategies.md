@@ -11,9 +11,9 @@ symptoms: ["duplicate cache entries", "symlink path confusion", "slow warm hash 
 
 StateDB holds no output or dependency generation state, so its artifact-identity
 keys are no StateDB pattern to implement. Skip decisions use
-`pivot.skip.decide`: lock comparison, an eligible local row, then a requested
-remote row only when no local row is filed. The file-hash path and inode-index
-lessons below apply.
+`pivot.skip.decide`: lock comparison, then, when no lock matches, an eligible
+local row and a requested remote row only when no local row is filed. The
+file-hash path and inode-index lessons below apply.
 
 ## Problem
 

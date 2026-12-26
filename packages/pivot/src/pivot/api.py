@@ -150,10 +150,10 @@ def stage_decisions(
     """Predict each stage in execution order without running or restoring it.
 
     ``skip`` means its lock and workspace outputs match; ``restore`` restores outputs from the
-    cache under a matching lock; ``run_cache`` restores a matching local or remote row. ``run``
-    executes code, ``cannot_run`` names a refusal, and ``waits`` needs other stages first: its
-    direct producers, or a mapped stage that waits, which the run can still expand, whose
-    existing instance holds a path it reads.
+    cache under a matching lock. Only when no lock matches may ``run_cache`` restore a local or
+    remote row; unavailable locked outputs require ``run``. ``run`` executes code, ``cannot_run``
+    names a refusal, and ``waits`` needs other stages first: its direct producers, or a mapped
+    stage that waits, which the run can still expand, whose existing instance holds a path it reads.
     Where ``pivot repro`` refuses before any stage on the project's state directory (no state
     database there and none can be made, as for a ``core.state_dir`` path that cannot be a
     directory), every stage is ``cannot_run`` with that error as its reason. A state database

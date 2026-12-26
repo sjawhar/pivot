@@ -398,9 +398,9 @@ pivot run STAGES... [OPTIONS]
 | `--checkout-missing` | Restore tracked files from cache before running. `--dry-run` and `--explain` restore nothing and decide each stage as if each tracked file that the restore brings back were present, as for `pivot repro`, with the same two exceptions, for import finders and for files that the code a child interpreter runs reads itself, its startup code included |
 | `--all` | Run stages across all pipelines in the project. A failed pipeline load is reported on stderr and makes an otherwise successful command exit 1. |
 
-`run` always considers eligible local run-cache rows and never reads remote
-rows. `--dry-run` and `--explain` require targets, like execution, and hash
-workspace bytes for inputs that no selected target produces. They
+`run` considers eligible local run-cache rows only when no lock matches and
+never reads remote rows. `--dry-run` and `--explain` require targets, like
+execution, and hash workspace bytes for inputs that no selected target produces. They
 do not add upstream stages. They decide the targets in the run's order, so a
 selected consumer waits on a selected stage it reads from that must run, in
 whatever order the targets are given. Mapped templates and their instances
@@ -493,8 +493,9 @@ are `skip`, `restore`, `run_cache`, `run`, `cannot_run` and `waits`:
 | `cannot_run` | `WILL FAIL` | `would fail` |
 | `waits` | `WAITS` | `would wait` |
 
-`restore` repairs outputs under a matching lock; `run_cache` selects a previous
-run's row and can replace a mismatching lock. Explain text prints
+`restore` repairs outputs under a matching lock; unavailable locked outputs
+require `run`, without reading a run-cache row. `run_cache` selects a previous
+run's row only when no lock matches. Explain text prints
 `Run key: <64-hex>` after `Status:` when inputs are known. Invalid params,
 missing or unreadable inputs, and waiting stages have a null key. Dry-run text
 prints the reason in parentheses, not the run key.
