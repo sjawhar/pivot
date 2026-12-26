@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import errno
 import os
+import threading
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
 import xxhash
@@ -20,6 +23,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from pytest_mock import MockerFixture
+    from types_aiobotocore_s3 import S3Client
 
 # -----------------------------------------------------------------------------
 # Hash to Key Conversion Tests
@@ -432,3 +436,191 @@ async def test_atomic_download_without_hard_links(
     if inode is not None:
         assert dest.stat().st_ino == inode, "the existing cache entry must not be replaced"
     assert [p.name for p in tmp_path.iterdir() if p.name != cache._PREFIX_LOCK] == ["entry"]
+
+
+_SET_BY_THE_TASK: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "pivot_test_set_by_the_task", default="unset"
+)
+
+
+@pytest.mark.parametrize("in_transfer", [False, True], ids=["own-thread", "transfer-thread"])
+async def test_a_blocking_step_sees_the_context_of_the_task_that_awaits_it(
+    in_transfer: bool,
+) -> None:
+    """A blocking step (`keys.to_its_end`) runs on another thread with the `ContextVar` values
+    of the task that awaits it, on a thread of its own or on a transfer's one thread
+    (`keys.transfer_thread`), there each step with the values set before it was asked, not
+    those of the thread's start."""
+    scope = keys.transfer_thread() if in_transfer else contextlib.nullcontext()
+    seen = list[str]()
+    with scope:
+        for value in ("first step", "second step"):
+            token = _SET_BY_THE_TASK.set(value)
+            try:
+                seen.append(await keys.to_its_end(_SET_BY_THE_TASK.get))
+            finally:
+                _SET_BY_THE_TASK.reset(token)
+
+    assert seen == ["first step", "second step"]
+
+
+def test_a_blocking_step_given_after_its_transfer_ended_still_runs() -> None:
+    """A task made in a transfer (`keys.transfer_thread`) that outlives it gives a blocking step
+    (`keys.to_its_end`) once the transfer's thread was ended: the step runs, on a thread of its
+    own, and its awaiter gets what it returns within 10 s."""
+    ran = list[str]()
+
+    async def late_step() -> str:
+        return await keys.to_its_end(lambda: "ran")
+
+    async def outlives_its_transfer() -> None:
+        with keys.transfer_thread():
+            context = contextvars.copy_context()
+        ran.append(await asyncio.create_task(late_step(), context=context))
+
+    stepping = threading.Thread(target=lambda: asyncio.run(outlives_its_transfer()), daemon=True)
+    stepping.start()
+    stepping.join(10)
+
+    assert ran == ["ran"], "a step given after its transfer ended never ran"
+
+
+def _helper_started(monkeypatch: pytest.MonkeyPatch) -> list[threading.Thread]:
+    """Each thread this process starts from here on, in order."""
+    started = list[threading.Thread]()
+    start = threading.Thread.start
+
+    def counted(thread: threading.Thread) -> None:
+        started.append(thread)
+        start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", counted)
+    return started
+
+
+def _helper_chunks(*chunks: bytes) -> Callable[[], Awaitable[bytes]]:
+    """A reader of a download's body that gives `chunks` in turn, then b""."""
+    left = [*chunks, b""]
+
+    async def read_chunk() -> bytes:
+        return left.pop(0)
+
+    return read_chunk
+
+
+@pytest.mark.parametrize("overwrite", [True, False], ids=["download_file", "download_batch"])
+async def test_a_downloads_blocking_steps_run_on_one_daemon_thread(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, overwrite: bool
+) -> None:
+    """A download's staging, each write of its body (`stream_to_fd`), its placing and its cleanup
+    run on one thread it starts, not on the loop's thread, and a daemon thread, which the end of
+    the process does not wait for, as it waits for the loop of S3 requests only up to its close
+    limit; the end of the process joins each thread of the loop's shared pool
+    (`concurrent.futures.thread`), however long its step blocks."""
+    dest = tmp_path / "dest"
+    started = _helper_started(monkeypatch)
+
+    async def download_verified(staged: pathlib.Path) -> None:
+        fd = os.open(staged, os.O_WRONLY)
+        try:
+            await keys.stream_to_fd(_helper_chunks(b"first ", b"second ", b"third"), fd)
+        finally:
+            os.close(fd)
+
+    await keys.atomic_download(dest, download_verified, overwrite=overwrite, readonly=False)
+
+    assert dest.read_bytes() == b"first second third"
+    assert [(thread is threading.current_thread(), thread.daemon) for thread in started] == [
+        (False, True)
+    ]
+
+
+@pytest.mark.parametrize("overwrite", [True, False], ids=["download_file", "download_batch"])
+async def test_a_failed_download_whose_cleanup_could_start_no_thread_fails_with_its_own_error(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, overwrite: bool
+) -> None:
+    """The system refuses every thread once a download's bytes fail their check: its cleanup
+    runs on the thread the download started first, so the download fails with the hash mismatch,
+    not the refused thread, and leaves nothing behind."""
+    dest = tmp_path / "dest"
+    start = threading.Thread.start
+    refusing = threading.Event()
+
+    def refused(thread: threading.Thread) -> None:
+        if refusing.is_set():
+            raise RuntimeError("can't start new thread")
+        start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", refused)
+
+    async def mismatched(staged: pathlib.Path) -> None:
+        staged.write_bytes(b"partial")
+        refusing.set()
+        raise exceptions.RemoteError("Hash mismatch: expected …")
+
+    with pytest.raises(exceptions.RemoteError, match="Hash mismatch"):
+        await keys.atomic_download(dest, mismatched, overwrite=overwrite, readonly=True)
+
+    assert [p.name for p in tmp_path.iterdir() if p.name != cache._PREFIX_LOCK] == []
+
+
+async def test_an_s3_uploads_reads_run_on_one_daemon_thread(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A multipart upload's reads of its file, here three parts of at most 4 bytes, run on one
+    daemon thread the upload starts."""
+    source = tmp_path / "source"
+    source.write_bytes(b"0123456789")
+    sent = list[bytes]()
+
+    class Parts:
+        async def create_multipart_upload(self, **_arguments: object) -> dict[str, str]:
+            return {"UploadId": "upload"}
+
+        async def upload_part(
+            self,
+            *,
+            Body: bytes,  # noqa: N803 - S3's argument name
+            **_arguments: object,
+        ) -> dict[str, str]:
+            sent.append(Body)
+            return {"ETag": str(len(sent))}
+
+        async def complete_multipart_upload(self, **_arguments: object) -> None:
+            pass
+
+    monkeypatch.setattr(storage, "STREAM_CHUNK_SIZE", 4)
+    started = _helper_started(monkeypatch)
+
+    await storage._stream_upload(cast("S3Client", cast("object", Parts())), "bucket", "key", source)
+
+    assert sent == [b"0123", b"4567", b"89"]
+    assert [thread.daemon for thread in started] == [True]
+
+
+async def test_stream_to_fd_keeps_every_byte_when_the_file_takes_only_part_of_each_write(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A download's digest is of the bytes it received, so the file must keep every one of them
+    where each write takes fewer than it was given."""
+    payload = bytes(range(256))
+    dest = tmp_path / "dest"
+    dest.touch()
+    write = os.write
+    accepted = list[int]()
+
+    def short_write(fd: int, data: bytes) -> int:
+        count = write(fd, data[:3])
+        accepted.append(count)
+        return count
+
+    monkeypatch.setattr(os, "write", short_write)
+    fd = os.open(dest, os.O_WRONLY)
+    try:
+        digest = await keys.stream_to_fd(_helper_chunks(payload), fd)
+    finally:
+        os.close(fd)
+
+    assert dest.read_bytes() == payload
+    assert digest == xxhash.xxh64(payload).hexdigest()
+    assert accepted[:1] == [3]

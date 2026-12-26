@@ -63,9 +63,7 @@ import multiprocessing.process
 import os
 import pathlib
 import re
-import subprocess
 import sys
-import tempfile
 import threading
 import time
 import tokenize
@@ -80,18 +78,28 @@ import immutables
 # `fingerprint` imports this module; the cycle resolves through `sys.modules`. A local import
 # would run inside the worker's import hook, which calls `record_modules`, and recurse.
 from pivot import (
+    depth_bound,
     fingerprint,
     gc_guard,
     import_origin,
+    origin_processes,
+    restored_load,
+    restored_records,
     skip,
     source_compilation,
     source_provenance,
     source_retirement,
     source_types,
+    view_finder,
 )
+from pivot.storage import run_writes
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+
+    from pivot import state_dir as state_dir_mod
+    from pivot.storage import lock
+
 
 logger = logging.getLogger(__name__)
 
@@ -268,13 +276,31 @@ def _authority(
 
 # The unreadable modules whose reason this process has logged (`check_stage`).
 _warned = set[str]()
-# What a worker imports for each module name, and the file as the import would locate it
-# (`worker_spec`), by name, `sys.path` and the working directory (a relative entry names a
-# directory under it); `prune` forgets them when the session ends.
-_worker_specs = dict[tuple[str, tuple[object, ...], str], WorkerSpec]()
-# What a new interpreter started as a worker starts reported for each module name (`_confirm`),
-# by name, the worker's `sys.path` and the working directory; `prune` forgets them.
-_confirmed = dict[tuple[str, tuple[str, ...], str], import_origin.Origin | None]()
+
+
+class _Confirmation(NamedTuple):
+    """One confirmed origin, every filesystem observation made by its interpreter, and the
+    generation of the run's writes it was made at (`run_writes.disk_writes`)."""
+
+    origin: tuple[import_origin.Origin | None, bool]
+    reads: tuple[tuple[str, str, object], ...]
+    writes: int
+
+
+# The worker path, changed entries and disk lookup choose a report; a changed file is keyed by
+# its object's digest, not by where its interpreter reads the bytes (`restored_records
+# .confirmation_key`). Its interpreter's observed reads must still answer as they did, and no
+# write of the run may have come since, before that report can be reused (`_confirm`).
+_confirmed = dict[
+    tuple[
+        str,
+        tuple[str, ...],
+        str,
+        import_origin.Origin | None,
+        tuple[tuple[str, str], ...],
+    ],
+    _Confirmation,
+]()
 # The `sys.path` and working directory for which this session already confirmed every suspected
 # module the program held (`_held_suspects`); `prune` forgets them.
 _confirmed_held = set[tuple[tuple[object, ...], str]]()
@@ -287,6 +313,34 @@ _held: Mapping[str, types.ModuleType] = {}
 # Whether this process was forked without exec from one that imported this module: it holds
 # modules its parent loaded before this process started (`_note_fork`).
 _forked = False
+
+
+@dataclasses.dataclass(slots=True)
+class Confirmations:
+    """Whether a worker-import check inside `confirmations` took a confirming interpreter's
+    report (`_confirm`), kept or new."""
+
+    reached: bool = False
+
+
+_confirmations: contextvars.ContextVar[Confirmations | None] = contextvars.ContextVar(
+    "loaded_source_confirmations", default=None
+)
+
+
+@contextlib.contextmanager
+def confirmations() -> Iterator[Confirmations]:
+    """Note whether a worker-import check inside the block took a confirming interpreter's
+    report. That interpreter's own code can read any file, which nothing records, so a
+    fingerprint whose check took one holds only at the generation of the run's writes read
+    before it was computed (`registry.StageRegistry.ensure_fingerprint`)."""
+    noted = Confirmations()
+    token = _confirmations.set(noted)
+    try:
+        yield noted
+    finally:
+        _confirmations.reset(token)
+
 
 # Manifest key kinds whose entry hashes code or a value of a user module. `ext:` records a
 # function by name only (its body is not hashed), and `module:` only marks an import as covered.
@@ -311,8 +365,8 @@ _CODE_KINDS = frozenset(
 _CHANGE_TIME_SLACK_NS = 2_000_000_000
 
 # On Linux, the wall clock less the boot clock when this module was imported: the wall-clock time
-# of boot as the wall clock read then. `_process_start_ns` takes the smaller of it and the value
-# now, so a forward step of the wall clock after the import cannot move the start later.
+# of boot as the wall clock read then, which gives the latest bound of the start
+# (`_process_start_ns`); the smaller of it and the value now gives the earliest.
 _WALL_AT_BOOT_ON_IMPORT_NS = (
     time.time_ns() - time.clock_gettime_ns(time.CLOCK_BOOTTIME) if sys.platform == "linux" else 0
 )
@@ -859,12 +913,19 @@ def record_unseen_modules() -> None:
 
 def _unseen_reason(why: str) -> str:
     """Why Pivot cannot trust a module no recorder saw compile, for `why`, and what to do."""
-    return (
+    cause = (
         "pivot did not see it compile (it was imported before pivot installed its recorder, by "
         + "sitecustomize, a .pth file or the program that runs pivot, or by a loader the "
         + "recorder does not wrap), and cannot show that its file holds the code it runs, "
-        + f"because {why}. Fix: import it from the pipeline or from a stage instead, with no "
-        + "import hook that loads it with its own loader"
+        + f"because {why}"
+    )
+    if why in _RUN_AGAIN:
+        # The recent edit is the cause, not where the module is imported: `why` says to run again.
+        return cause
+    return (
+        cause
+        + ". Fix: import it from the pipeline or from a stage instead, with no import hook that "
+        + "loads it with its own loader"
     )
 
 
@@ -961,7 +1022,6 @@ def prune() -> None:
             ),
             work,
         )
-    _worker_specs.clear()
     _confirmed.clear()
     _confirmed_held.clear()
 
@@ -996,19 +1056,58 @@ def snapshot_files(module_names: Iterable[str]) -> frozenset[tuple[str, str]]:
     )
 
 
-def changed_files(snapshot: frozenset[tuple[str, str]]) -> list[str]:
-    """Find files whose current fingerprint source differs from a loaded pipeline's."""
+def user_sources() -> dict[str, tuple[str, str]]:
+    """Each recorded user module's filename and digest of the bytes loaded for it."""
+    return {
+        name: (record.filename, record.digest)
+        for name, record in snapshot().by_module.items()
+        if record.digest is not None
+    }
+
+
+def _regular_file_bytes(filename: str, view: state_dir_mod.View) -> bytes:
+    """The bytes of the regular file at ``filename`` as ``view`` reads the workspace, opened as
+    ``View.open_regular`` opens one: never a FIFO, a socket or a device, whose read could wait
+    without end.
+
+    Raises:
+        OSError: The file cannot be opened or read, or it is not a regular file.
+    """
+    with open(view.open_regular(filename), "rb") as source:
+        return source.read()
+
+
+def changed_on_disk(files: Iterable[tuple[str, str]], view: state_dir_mod.View) -> list[str]:
+    """Compare every retained baseline with its file as ``view`` reads it, reading each distinct
+    source file only once."""
+    observed = dict[str, str | None]()
+    changed = set[str]()
+    for filename, baseline in files:
+        if filename not in observed:
+            try:
+                observed[filename] = source_compilation.digest_of(
+                    _regular_file_bytes(filename, view)
+                )
+            except OSError:
+                observed[filename] = None
+        if observed[filename] != baseline:
+            changed.add(filename)
+    return sorted(changed)
+
+
+def changed_files(snapshot: frozenset[tuple[str, str]], view: state_dir_mod.View) -> list[str]:
+    """Find files whose current fingerprint source differs from a loaded pipeline's, a file no
+    record of this process holds read as ``view`` reads it."""
     changed = set[str]()
     for filename, original_digest in snapshot:
         current_digest = digest(filename)
         if current_digest is None:
-            current_digest = digest(os.path.realpath(filename))
+            current_digest = digest(view.realpath(filename))
             if current_digest is None:
-                try:
-                    with open(filename, "rb") as source:
-                        current_digest = source_compilation.digest_of(source.read())
-                except OSError:
-                    pass
+                with contextlib.suppress(OSError):
+                    current_digest = source_compilation.digest_of(
+                        _regular_file_bytes(filename, view)
+                    )
         if current_digest != original_digest:
             changed.add(filename)
     return sorted(changed)
@@ -1134,15 +1233,20 @@ def getsource(obj: Callable[..., Any] | types.CodeType, *, follow_wrapped: bool 
     return "".join(inspect.getblock(list(lines[start:])))
 
 
-def _declared_file_paths(state: source_types.Payload, paths: set[str]) -> set[str]:
-    """Select loaded spellings and their captured origins without reverse-expanding aliases."""
+def _declared_file_paths(
+    state: source_types.Payload, paths: set[str], resolve: Callable[[str], str]
+) -> set[str]:
+    """Select loaded spellings and their captured origins without reverse-expanding aliases. A
+    spelling no record names is taken at its resolution, as ``resolve`` gives it: where the
+    caller reads the workspace (``os.path.realpath`` for the disk, a prediction's view for the
+    disk as the run's earlier writes leave it)."""
     selected = set[str]()
     for path in paths:
         absolute = str(pathlib.Path(path).absolute())
         selected.update((path, absolute))
         record = state.by_file.get(path) or state.by_file.get(absolute)
         if record is None:
-            resolved = os.path.realpath(path)
+            resolved = resolve(path)
             selected.add(resolved)
             record = state.by_file.get(resolved)
         if record is not None:
@@ -1150,10 +1254,11 @@ def _declared_file_paths(state: source_types.Payload, paths: set[str]) -> set[st
     return selected
 
 
-def modules_from_files(paths: set[str]) -> set[str]:
-    """Return recorded module names selected directionally from declared file spellings."""
+def modules_from_files(paths: set[str], *, resolve: Callable[[str], str]) -> set[str]:
+    """Return recorded module names selected directionally from declared file spellings, each
+    resolved as ``resolve`` gives it (``_declared_file_paths``)."""
     state = snapshot()
-    file_paths = _declared_file_paths(state, paths)
+    file_paths = _declared_file_paths(state, paths, resolve)
     names = {state.by_file[path].module for path in file_paths if path in state.by_file}
     names.update(
         name
@@ -1169,11 +1274,12 @@ def modules_from_files(paths: set[str]) -> set[str]:
     return names
 
 
-def modules_without_one_run(paths: set[str]) -> set[str]:
-    """Return declared-file refusals from current uncertainty and persistent repeat facts."""
+def modules_without_one_run(paths: set[str], *, resolve: Callable[[str], str]) -> set[str]:
+    """Return declared-file refusals from current uncertainty and persistent repeat facts, each
+    spelling resolved as ``resolve`` gives it (``_declared_file_paths``)."""
     state = snapshot()
     named = set[str]()
-    file_paths = _declared_file_paths(state, paths)
+    file_paths = _declared_file_paths(state, paths, resolve)
     records = {
         state.by_file[path].module: state.by_file[path]
         for path in file_paths
@@ -1280,7 +1386,7 @@ def check_stage(
             records_stale = True
     if expected is not None:
         known.update(expected)
-    used = _manifest_modules(manifest, outputs, known)
+    used = manifest_modules(manifest, outputs, known)
     used.update(name for name in imported if name in known)
     native = skip.unreadable_source_modules(manifest)
     used.update(native)
@@ -1301,7 +1407,8 @@ def check_stage(
             reason = own.reason if own is not None and own.digest is None else None
             if not reason and expected is not None and name in expected:
                 reason = _record_fields(expected[name])[2]
-            _warn_unreadable(name, reason or source_provenance.UNKNOWN_SOURCE)
+            if name not in _warned:
+                _warn_unreadable(name, reason or _unrecorded_reason(name))
             continue
         if expected is None:
             if own is not None and own.digest is None:
@@ -1349,61 +1456,147 @@ def check_worker_imports(manifest: Mapping[str, str], outputs: Collection[str]) 
 
     The check is a cheap prediction (`worker_origin`), then, only for a module the prediction
     places elsewhere, a confirmation in a new interpreter started as a worker starts (`_confirm`),
-    which sees what `site`, a `sitecustomize` or a `.pth` file imports at startup. It refuses only
-    when that interpreter also places the module elsewhere. The first confirmation of a session
-    (for one `sys.path` and working directory) also confirms every other held module the
-    prediction places elsewhere (`_held_suspects`), so the stages of a session start one
-    interpreter, not one each. A module nothing would find, or whose finder raised, is left
-    alone: the worker's import fails loudly. A module the session imported itself resolved on the
-    worker's `sys.path`; one replaced in `sys.modules` during the session is not the program's any
-    more. The program's `__main__` is never compared: a worker gets its functions by value.
+    which sees what `site`, a `sitecustomize`, a `usercustomize` or a `.pth` file imports at
+    startup. It refuses only when that interpreter also places the module elsewhere, naming a
+    module that interpreter's startup imports (`site.main()`) as such. The prediction searches a
+    submodule in its package's spec's directories; that interpreter imports the package as a
+    worker does, so an `__init__` that extends its `__path__` (`pkgutil.extend_path`) counts
+    there. The first confirmation of a session (for one `sys.path` and working directory) also
+    confirms every other held module the check's stores place elsewhere (`_held_suspects`), so a
+    later check through the same changes takes its answers: a prediction starts an interpreter
+    for that first check and for each later one whose suspects no kept confirmation answers (a
+    check through other changes, or one of a module the first check's stores placed where it was
+    held), and a run one for each check that follows a write of its own. A module nothing would
+    find, or whose package's import or finder raised in that interpreter, is left alone: the
+    worker's import fails loudly. A module whose confirmation ran a module through a loader whose
+    reads Pivot cannot measure (`restored_load.Overlay.unmodelled`), or whose package's import
+    there gave no answer (its process could not start, ended with no report, ran past its
+    deadline, or had no time left to run), is placed by the prediction in this process, as where
+    no interpreter confirms, in the run and in every prediction alike; so is every module where
+    that interpreter gives no answer at all (`_confirm`'s failure), a platform limit it met or a
+    read of a restored file it got no answer to among them (`view_finder.named_failure`). A
+    module the session imported itself resolved on the worker's `sys.path`; one replaced in
+    `sys.modules` during the session is not the program's any more. The program's `__main__` is
+    never compared: a worker gets its functions by value.
+
+    The prediction reads the stage's stores (`fingerprint.scope_foresee`). The confirming
+    interpreter is given every change the run's earlier writes make, as they leave each path
+    (`view_finder.overlay_records`, run by `restored_load`): it imports each package as a worker
+    does after those writes, every file loader reading a file they change as they leave it, and
+    `pkgutil.extend_path` reading the directories and `.pkg` files as they leave them. Any other
+    file that code reads itself, outside the import system (an `__init__` that opens a data
+    file), a prediction's interpreter reads as the disk stands before the run: an accepted
+    exception (`docs/concepts/caching.md`, "The skip decision"). A confirmed executed-parent
+    answer decides; when a loader note leaves it unmodelled, this process's spec-list lookup
+    places the module instead. A worker's startup imports still win over every later path lookup.
+    The filesystem facts the shared overlay consults during parent lookups and confirming imports
+    are recorded as fingerprint evidence (`fingerprint.record_import_answer`) and kept with each
+    confirmation, so a cached fingerprint is made again once a write changes a consulted entry
+    or byte read, including the empty-overlay disk case. The files that interpreter's own code
+    reads are not recorded, so neither a kept confirmation nor a cached fingerprint whose check
+    took one (`confirmations`) is reused after a write of the run. A held namespace package
+    whose portions those writes touch has the portions the run computes again after them
+    (`view_finder.held_origin`).
     """
     held_modules = _held
     by_value = cloudpickle.list_registry_pickle_by_value()
+    foresee = fingerprint.scope_foresee()
     suspects = dict[str, import_origin.Origin]()
     for name in sorted(fingerprint.by_name_modules(manifest, outputs)):
-        if (held := _suspect_origin(name, held_modules, by_value)) is not None:
+        held = _suspect_origin(
+            name,
+            held_modules,
+            by_value,
+            worker_origin,
+            foresee,
+            observe=fingerprint.record_import_answer,
+        )
+        if held is not None:
             suspects[name] = held
     if not suspects:
         return
-    to_confirm = suspects
+    to_confirm = list(suspects)
     session_key = (tuple(sys.path), os.getcwd())
     if session_key not in _confirmed_held:
         _confirmed_held.add(session_key)
-        to_confirm = {**_held_suspects(held_modules, by_value), **suspects}
-    confirmed, failure = _confirm(sorted(to_confirm))
-    problems = list[str]()
-    for name, held in suspects.items():
-        if failure is None:
-            worker = confirmed[name]
-            if worker is None or worker[0] == "unknown" or worker == held:
-                continue
-        else:
-            worker = worker_origin(name)
-            assert worker is not None
-        problems.append(
-            f"module '{name}' is {import_origin.describe(held)} in this process, but a worker "
-            + f"would import {import_origin.describe(worker)}"
+        to_confirm = sorted({*_held_suspects(held_modules, by_value, foresee), *to_confirm})
+    with contextlib.ExitStack() as scratch:
+        confirmed, failure = _confirm(
+            to_confirm, view_finder.overlay_records(foresee, scratch), foresee
         )
+    problems = list[str]()
+    unmodelled = False
+    started = False
+    for name, held in suspects.items():
+        unconfirmed: import_origin.Origin | None = None
+        at_start = False
+        if failure is not None:
+            worker = worker_origin(name)
+        else:
+            worker, at_start = confirmed[name]
+            if worker is not None and worker[0] in ("unmodelled", "unanswered"):
+                unconfirmed, worker = worker, worker_origin(name)
+            elif worker is not None and worker[0] == "unknown":
+                continue
+        if worker is None or worker == held:
+            continue
+        placed = (
+            f"module '{name}' is {import_origin.describe(held)} in this process, but a worker's "
+            + "interpreter imports it at startup (a `.pth` file, `sitecustomize` or "
+            + f"`usercustomize`) from {import_origin.describe(worker)}, as the files stand once "
+            + "the run's earlier writes ran; where an earlier stage's output changes which file "
+            + "startup imports, the module a worker holds depends on when its process started"
+            if at_start
+            else f"module '{name}' is {import_origin.describe(held)} in this process, but a "
+            + f"worker would import {import_origin.describe(worker)}"
+        )
+        problems.append(
+            placed
+            + ("" if unconfirmed is None else f" (Pivot could not confirm this: {unconfirmed[1]})")
+        )
+        unmodelled = unmodelled or (unconfirmed is not None and unconfirmed[0] == "unmodelled")
+        started = started or at_start
     if not problems:
         return
     checked = (
         "Pivot started an interpreter as it starts a worker to confirm this"
         if failure is None
-        else f"Pivot could not start an interpreter to confirm this ({failure})"
+        else "Pivot got no answer from the interpreter it starts as it starts a worker to confirm "
+        + f"this ({failure})"
+    )
+    loader_fix = (
+        "load the module each note above names through one of Python's own file loaders, "
+        + "instead of the loader named in that note, so Pivot can confirm the worker's import; or "
+        if unmodelled
+        else ""
+    )
+    startup_fix = (
+        "keep the module that interpreter startup imports out of every stage's output, or stop "
+        + "importing it at startup; or "
+        if started
+        else ""
     )
     fingerprint.refuse(
         "; ".join(problems)
         + f". The stage would run code its fingerprint does not describe ({checked}). Fix: "
+        + loader_fix
+        + startup_fix
         + "rename one of the two modules; or, when this program imported its own module of that "
         + "name before it ran Pivot, run Pivot in a new process (the `pivot` command)."
     )
 
 
 def _suspect_origin(
-    name: str, held_modules: Mapping[str, types.ModuleType], by_value: set[str]
+    name: str,
+    held_modules: Mapping[str, types.ModuleType],
+    by_value: set[str],
+    origin_of: Callable[[str], import_origin.Origin | None],
+    foresee: lock.ForeseenStores | None,
+    *,
+    observe: Callable[[str, str, object], None] | None = None,
 ) -> import_origin.Origin | None:
-    """The origin of held module `name` when the prediction places the module a worker imports
+    """The held module's origin through `foresee` (`view_finder.held_origin`), each filesystem
+    fact its lookup reads given to `observe`, when `origin_of` places the module a worker imports
     elsewhere; None when the module is not compared, or a worker would import the same one."""
     module = sys.modules.get(name)
     if (
@@ -1413,31 +1606,41 @@ def _suspect_origin(
         or pickled_by_value(name, by_value)
     ):
         return None
-    held = import_origin.of_module(module)
-    return None if worker_origin(name) in (None, held) else held
+    held = view_finder.held_origin(module, foresee, observe=observe)
+    return None if origin_of(name) in (None, held) else held
 
 
 def _held_suspects(
-    held_modules: Mapping[str, types.ModuleType], by_value: set[str]
+    held_modules: Mapping[str, types.ModuleType],
+    by_value: set[str],
+    foresee: lock.ForeseenStores | None,
 ) -> dict[str, import_origin.Origin]:
-    """Every held module the prediction places elsewhere (`_suspect_origin`), by name: what one
-    confirmation checks for every stage of a session. A submodule of a top-level module the
-    prediction places where it is resolves in the same directories, so only the submodules of a
-    suspect top-level module, or of one the program does not hold, are predicted. This only
-    prepares the confirmations the stages' own checks read, so a module whose origin cannot be
-    read is left to them."""
+    """Every held module the check's stores `foresee` place elsewhere (`_suspect_origin`), by
+    name: what one confirmation checks for every stage of a session. A submodule of a top-level
+    module the prediction places where it is resolves in the same directories, so only the
+    submodules of a suspect top-level module, or of one the program does not hold, are predicted.
+    This only prepares the confirmations the stages' own checks read, each kept under the place
+    the check's stores give the module (`_confirm`), so a module whose origin cannot be read is
+    left to them; no answer rests on this scan, and it records no read."""
+    origin_of = functools.partial(_found_origin, foresee)
     by_top = dict[str, list[str]]()
     for name in held_modules:
         by_top.setdefault(name.partition(".")[0], []).append(name)
     suspects = dict[str, import_origin.Origin]()
     for top, names in by_top.items():
         try:
-            if top in held_modules and _suspect_origin(top, held_modules, by_value) is None:
+            if (
+                top in held_modules
+                and _suspect_origin(top, held_modules, by_value, origin_of, foresee) is None
+            ):
                 continue
             for name in names:
-                if (held := _suspect_origin(name, held_modules, by_value)) is not None:
+                if (
+                    held := _suspect_origin(name, held_modules, by_value, origin_of, foresee)
+                ) is not None:
                     suspects[name] = held
-        except Exception:  # noqa: BLE001 - a module's own attributes can raise; see above
+        except Exception as error:  # noqa: BLE001 - a module's own attributes can raise; see above
+            depth_bound.reached_if(error)
             logger.debug("Cannot predict held module %s", top, exc_info=True)
     return suspects
 
@@ -1452,15 +1655,20 @@ def pickled_by_value(name: str, registry: set[str]) -> bool:
 
 def worker_path() -> list[str]:
     """The `sys.path` a new worker searches: this process's, `""` replaced by the directory this
-    process started in (`loky.backend.spawn.get_preparation_data`), a relative entry joined to
-    the working directory, which loky gives the worker (a `FileFinder` makes its entry absolute
-    when it is created), and without the entries that are not `str`, which `PathFinder` skips."""
+    process started in, and every other entry as it stands, a relative one too
+    (`loky.backend.spawn.get_preparation_data`; the worker starts in this working directory),
+    so a path hook keyed on an entry's exact text (setuptools' editable namespace finder's
+    placeholder) takes it in the worker; without the entries that are not `str`, which
+    `PathFinder` skips."""
+    # Typed `list[str]`, but a program can put any object in `sys.path` (a `pathlib.Path`).
+    return worker_path_of(cast("Iterable[object]", sys.path))
+
+
+def worker_path_of(entries: Iterable[object]) -> list[str]:
+    """`worker_path` of the `sys.path` entries `entries`, a copy the caller took once."""
     # Typeshed does not declare `ORIGINAL_DIR`; loky reads the same attribute.
     start_dir = cast("str", vars(multiprocessing.process)["ORIGINAL_DIR"])
-    cwd = os.getcwd()
-    # Typed `list[str]`, but a program can put any object in `sys.path` (a `pathlib.Path`).
-    entries = cast("Iterable[object]", sys.path)
-    return [os.path.join(cwd, entry or start_dir) for entry in entries if isinstance(entry, str)]
+    return [entry or start_dir for entry in entries if isinstance(entry, str)]
 
 
 def worker_origin(name: str) -> import_origin.Origin | None:
@@ -1470,90 +1678,233 @@ def worker_origin(name: str) -> import_origin.Origin | None:
 
 def worker_spec(name: str) -> WorkerSpec:
     """What a worker would import for module `name` and from which file, predicted in this
-    process without importing it (`import_origin.find_spec` on `worker_path()`), found once per
-    name, `sys.path` and working directory. A worker started earlier from a warm pool keeps the
-    `sys.path` and working directory it started with."""
-    key = (name, tuple(sys.path), os.getcwd())
-    if key in _worker_specs:
-        return _worker_specs[key]
-    found = WorkerSpec(None, None)
+    process without importing it, where the stage being fingerprinted reads the workspace
+    (`find_worker_spec` through `fingerprint.scope_view`), found once per fingerprint pass and
+    recorded as a workspace read of the fingerprint (`fingerprint.located`)."""
+    return fingerprint.located(("worker", name))
+
+
+def _found_origin(foresee: lock.ForeseenStores | None, name: str) -> import_origin.Origin | None:
+    """Where a worker would import module `name` from, read through `foresee`
+    (`find_worker_spec`) and recorded as no read of a fingerprint."""
+    return find_worker_spec(name, foresee).origin
+
+
+def find_worker_spec(
+    name: str,
+    foresee: lock.ForeseenStores | None,
+    *,
+    observe: Callable[[str, str, object], None] | None = None,
+) -> WorkerSpec:
+    """What a worker would import for module `name` and from which file, predicted in this
+    process without importing it (`import_origin.find_spec` on `worker_path()`), every finder
+    reading through `foresee`, including restored archives and origin-path resolution through
+    the shared overlay. Each package is searched in its spec's directories.
+
+    `observe` is given each fact the lookup reads where it reads it: the worker path, each
+    import fact of the overlay and each of this process's import system
+    (`view_finder._LookupFacts`), and `sys.meta_path` and `sys.path_hooks` again as it ends; and
+    `("unmodelled", ...)` where it asks or makes a finder, hook or loader as it is or meets an
+    error, so its answer is the same wherever those facts answer as they did, unless it is
+    unmodelled. The pool's `sys.path` at its spawn, `.pth` files and editable finders' modules
+    are what a worker's own startup reads: this lookup reads none of them, so none is its fact."""
+    path = worker_path()
+    if observe is not None:
+        observe("worker-path", "", tuple(path))
     try:
-        spec = import_origin.find_spec(name, worker_path())
+        spec = view_finder.find_spec(name, path, foresee, observe=observe)
     except Exception as exc:  # noqa: BLE001 - a finder's error leaves the origin unknown
+        depth_bound.reached_if(exc)
         found = WorkerSpec(("unknown", f"{type(exc).__name__}: {exc}"), None)
+        if observe is not None:
+            observe("unmodelled", "error", True)
     else:
-        if spec is not None:
-            found = WorkerSpec(import_origin.of_spec(spec), import_origin.file_of_spec(spec))
-    _worker_specs[key] = found
+        if spec is None:
+            found = WorkerSpec(None, None)
+        else:
+            resolver = view_finder.overlay(foresee, observe=observe)
+            found = WorkerSpec(
+                import_origin.of_spec(spec, realpath=resolver.realpath),
+                import_origin.file_of_spec(spec),
+            )
+    if observe is not None:
+        view_finder.observe_tables(observe)
     return found
 
 
 # A new interpreter started as a loky worker starts (`python -m loky.backend.popen_loky_posix`,
-# with this process's environment and working directory): it imports what that module imports
-# before `prepare()` gives it the worker's `sys.path`, then reports from `import_origin`, loaded
-# by its file so that nothing of pivot's is imported. The report goes to the file descriptor in
-# `sys.argv[2]`, since `site`, a `sitecustomize` or a `.pth` file may write to stdout.
-_CONFIRM_PROGRAM = """\
-import sys
-import argparse, loky.backend.popen_loky_posix
+# in a worker's environment, `view_finder.worker_environment`, and this process's working
+# directory), but without site's startup (`-S`) or `PYTHONPATH`, which its report runs and puts
+# back through the shared lookup (`import_origin.report_worker_origins`): it imports what that
+# module imports before `prepare()` gives it the worker's `sys.path`, then reports from
+# `import_origin`. The process supervision it imports each package apart with, the shared
+# lookup, its record codec, path walk and archive reader are loaded by file before the report's
+# startup snapshot, so none imports pivot. The report goes to its own file descriptor in
+# `sys.argv[3]`, since startup code may write to stdout.
+_CONFIRM_PROGRAM = (
+    view_finder.RUN_FILE
+    + """\
+# Loaded first, by a read that imports nothing: it takes the program's own search path entry off
+# the path while the program loads its other helpers, whose imports a file there (a restored
+# `types.py`) would replace; site's startup puts it back (`restored_load.run_site`).
+restored = run_file("_pivot_restored_load", sys.argv[4])
+first = restored.start_path_off()
+# Before the helpers' imports, as a normal start imports these before anything else: the modules
+# whose code is startup's are those it leaves and those startup loads (`Overlay.run_startup`).
+start_held = restored.start_imports()
 import importlib.util
-spec = importlib.util.spec_from_file_location("_pivot_import_origin", sys.argv[1])
-module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(module)
-module.report_worker_origins(int(sys.argv[2]))
+
+def loaded(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+processes = loaded("_pivot_origin_processes", sys.argv[1])
+origins = loaded("_pivot_import_origin", sys.argv[2])
+records = loaded("_pivot_restored_records", sys.argv[5])
+walk = loaded("_pivot_path_walk", sys.argv[6])
+archive = loaded("_pivot_restored_archive", sys.argv[7])
+origins.report_worker_origins(
+    int(sys.argv[3]),
+    restored,
+    records,
+    walk,
+    archive,
+    processes,
+    ("argparse", "loky.backend.popen_loky_posix"),
+    first,
+    start_held,
+)
 """
-_CONFIRM_TIMEOUT_S = 120
+)
 
 
 def _confirm(
-    names: list[str],
-) -> tuple[dict[str, import_origin.Origin | None], str | None]:
-    """What an interpreter started as a worker starts reports for each of `names`
-    (`import_origin.report_worker_origins`), and None; or no results and why it could not run."""
+    names: list[str], changes: view_finder.OverlayRecords, foresee: lock.ForeseenStores | None
+) -> tuple[dict[str, tuple[import_origin.Origin | None, bool]], str | None]:
+    """Confirm `names` in a worker-started interpreter reading the run's earlier writes as
+    `changes` gives them (those of `foresee`, the stores the check reads: a prediction's view, or
+    None, the disk, for the run), through the shared overlay. A kept report is reusable only
+    while the place this process finds each module through `foresee` is the same, and every
+    entry and byte read that interpreter actually made still answers as it did, and only at the
+    generation of the run's writes it was made at: a write can change a file the interpreter's
+    own code read, which nothing records. A name whose package's import gave no report, or did
+    not run, is not kept: no read vouches for its answer, so the next check asks again. A
+    prediction makes no write; the changes its view gives the interpreter choose its report.
+    Those answers also become fingerprint evidence, on a cache hit and miss alike, including when
+    `changes` holds none. The enclosing `confirmations` notes the call."""
+    if (noted := _confirmations.get()) is not None:
+        noted.reached = True
     path = worker_path()
     cwd = os.getcwd()
-    results = dict[str, import_origin.Origin | None]()
+    # Read before the interpreter starts: a write made while it runs ends the report's reuse.
+    writes = run_writes.disk_writes()
+    reports = dict[str, tuple[import_origin.Origin | None, bool]]()
+    given = tuple(
+        sorted(
+            (path, restored_records.confirmation_key(value))
+            for path, value in changes.records.items()
+        )
+    )
+    keys = {
+        name: (name, tuple(path), cwd, find_worker_spec(name, foresee).origin, given)
+        for name in names
+    }
     missing = list[str]()
     for name in names:
-        key = (name, tuple(path), cwd)
-        if key in _confirmed:
-            results[name] = _confirmed[key]
+        cached = _confirmed.get(keys[name])
+        if (
+            cached is not None
+            and cached.writes == writes
+            and all(
+                fingerprint.import_read(op, found) == answer for op, found, answer in cached.reads
+            )
+        ):
+            reports[name] = cached.origin
         else:
             missing.append(name)
     if not missing:
-        return results, None
-    payload = "\0".join([str(len(missing)), *missing, *path])
-    with tempfile.TemporaryFile() as report:
-        try:
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    "-c",
-                    _CONFIRM_PROGRAM,
-                    import_origin.__file__,
-                    str(report.fileno()),
-                ],
-                input=os.fsencode(payload),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                pass_fds=(report.fileno(),),
-                timeout=_CONFIRM_TIMEOUT_S,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            return {}, f"{type(exc).__name__}: {exc}"
-        if proc.returncode != 0:
-            lines = proc.stderr.decode(errors="replace").strip().splitlines()
-            return {}, f"exit {proc.returncode}: {lines[-1] if lines else 'no output'}"
-        report.seek(0)
-        text = report.read()
+        return reports, None
+    # A limit the interpreter met is named whether or not it exited cleanly: its per-name
+    # handler reports the import the limit failed as an unknown origin.
+    environ = view_finder.worker_environment(os.environ)
+    values, failure = view_finder.overlay_child(
+        [
+            sys.executable,
+            "-S",
+            "-c",
+            _CONFIRM_PROGRAM,
+            origin_processes.__file__,
+            import_origin.__file__,
+        ],
+        changes,
+        [
+            str(len(missing)),
+            *missing,
+            *import_origin.deadline_fields(view_finder.CHILD_TIMEOUT_S),
+            *import_origin.environment_fields(environ),
+        ],
+        path,
+        env=environ,
+        relays=True,
+    )
+    if values is None:
+        return {}, failure
     try:
-        reported = cast("dict[str, import_origin.Origin | None]", ast.literal_eval(text.decode()))
-    except (ValueError, SyntaxError, UnicodeDecodeError) as exc:
+        reported = cast("dict[str, tuple[import_origin.Origin | None, bool]]", values["origins"])
+        observed = cast("tuple[tuple[str, str, object], ...]", values["observed"])
+        conflicts = cast("tuple[tuple[str, str], ...]", values["conflicts"])
+    except KeyError as exc:
         return {}, f"unreadable report: {exc}"
+    observed, changed = _disk_bytes(observed, foresee)
+    conflicts = (*conflicts, *changed)
+    for op, found, answer in observed:
+        fingerprint.record_import_answer(op, found, answer)
+    if conflicts:
+        fingerprint.invalidate_import_reads(conflicts)
+    reads = tuple(
+        (op, found, fingerprint.import_answer(op, answer)) for op, found, answer in observed
+    )
     for name in missing:
-        results[name] = _confirmed[(name, tuple(path), cwd)] = reported.get(name)
-    return results, None
+        origin = reported.get(name, (None, False))
+        if not conflicts and not _unanswered(origin[0]):
+            _confirmed[keys[name]] = _Confirmation(origin, reads, writes)
+        reports[name] = origin
+    return reports, None
+
+
+def _unanswered(origin: import_origin.Origin | None) -> bool:
+    """Whether `origin` is a confirmation's where its interpreter's import of the module's
+    package gave no answer (`import_origin.report_worker_origins`): nothing it read vouches for
+    it, so it is not kept, and this process's lookup places the module."""
+    return origin is not None and origin[0] == "unanswered"
+
+
+def _disk_bytes(
+    observed: tuple[tuple[str, str, object], ...], foresee: lock.ForeseenStores | None
+) -> tuple[tuple[tuple[str, str, object], ...], tuple[tuple[str, str], ...]]:
+    """The confirming interpreter's facts `observed`, each read of the disk's bytes it reports by
+    their hash (`restored_load.read_answer`) given the bytes this process reads there again
+    through `foresee`, where they hash alike; and each read whose bytes differ now, or that the
+    run's writes change (the view answers its restored object, not bytes), which those facts
+    cannot vouch for."""
+    reads = view_finder.overlay(foresee)
+    answers = list[tuple[str, str, object]]()
+    changed = list[tuple[str, str]]()
+    for op, found, answer in observed:
+        value: object = answer
+        if (
+            op == "bytes"
+            and isinstance(answer, tuple)
+            and cast("tuple[object, ...]", answer)[:1] == ("read",)
+        ):
+            value = reads.fact(op, found)
+            if not isinstance(value, bytes) or restored_load.read_answer(value) != answer:
+                changed.append((op, found))
+                continue
+        answers.append((op, found, value))
+    return tuple(answers), tuple(changed)
 
 
 def _warn_unreadable(name: str, reason: str | None) -> None:
@@ -1569,7 +1920,19 @@ def _warn_unreadable(name: str, reason: str | None) -> None:
     )
 
 
-def _manifest_modules(
+def _unrecorded_reason(name: str) -> str:
+    """Why Pivot cannot trust the code of module `name` when no record holds it: why its file
+    cannot be shown to hold the code it runs (`_verified_source`), as for a module no recorder saw
+    compile, else that nothing recorded it."""
+    module = sys.modules.get(name)
+    if not source_provenance.is_real_module(module):
+        return source_provenance.UNKNOWN_SOURCE
+    filename = _module_file(module)
+    why = None if filename is None else _verified_source(module, filename, _process_start_ns())[2]
+    return source_provenance.UNKNOWN_SOURCE if why is None else _unseen_reason(why)
+
+
+def manifest_modules(
     manifest: Mapping[str, str], outputs: Collection[str], known: set[str]
 ) -> set[str]:
     """The names in `known` whose code or values a manifest entry of one of `_CODE_KINDS` hashes.
@@ -1732,20 +2095,46 @@ def _compiled_from(code: types.CodeType, compiled: _CompiledCodes | None) -> boo
 
 
 # The parameters of each function definition in a run's verified bytes, by the first line CPython
-# gives the function's code and its name (`_definitions`).
+# gives the function's code and its name (`_parsed_source`).
 type _Definitions = Mapping[tuple[int, str], ast.arguments]
 
+_NO_DEFINITIONS: _Definitions = types.MappingProxyType({})
 
-def _definitions(tree: ast.Module | None) -> _Definitions:
-    """The parameters of each `def` in `tree`, a run's parsed bytes (None when they do not parse,
-    which leaves the table empty), by its code's first line (`_first_line`) and its name."""
+# `warnings.catch_warnings` saves the process's warning filters and puts them back after: of two
+# threads inside it at once, the one that ends last can put back filters that hold the other's
+# ignore-all filter, which then loses a user thread's warnings.
+_IGNORING_WARNINGS = threading.Lock()
+
+
+@contextlib.contextmanager
+def _syntax_warnings_ignored() -> Iterator[None]:
+    """Warnings ignored in the block, which compiles or parses a module's bytes: it must not repeat
+    the module's SyntaxWarnings, which its import showed. One thread at a time
+    (`_IGNORING_WARNINGS`)."""
+    with _IGNORING_WARNINGS, warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        yield
+
+
+@functools.lru_cache(maxsize=16)
+def _parsed_source(data: bytes) -> tuple[_Definitions, frozenset[int]]:
+    """The parameters of each `def` in `data`, a run's bytes, by its code's first line
+    (`_first_line`) and its name, and the first lines of its classes; neither when the bytes do
+    not parse. Kept by the bytes: a module no recorder saw compile is claimed again, with the
+    same bytes, at each discovery (`record_unseen_modules`)."""
+    with _syntax_warnings_ignored():
+        try:
+            tree = ast.parse(data)
+        except (SyntaxError, ValueError, UnicodeDecodeError):
+            return _NO_DEFINITIONS, frozenset()
     table = dict[tuple[int, str], ast.arguments]()
-    if tree is None:
-        return table
+    class_lines = set[int]()
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             table[(_first_line(node), node.name)] = node.args
-    return table
+        elif isinstance(node, ast.ClassDef):
+            class_lines.add(_first_line(node))
+    return types.MappingProxyType(table), frozenset(class_lines)
 
 
 def _first_line(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> int:
@@ -1807,7 +2196,10 @@ def _default_matches(value: object, expression: ast.expr) -> bool:
             literal = ast.literal_eval(expression)
     except (ValueError, TypeError, SyntaxError):
         return True
-    except (MemoryError, RecursionError):
+    except MemoryError:
+        return False
+    except RecursionError:
+        depth_bound.reached()
         return False
     with gc_guard.pause_gc():
         return _matches_literal(value, literal)
@@ -1968,22 +2360,17 @@ def _claim(
     name = loaded.module
     policy = _CLAIM_POLICIES[kind]
     assert verified_code is not None or not policy.verifies or loaded.data is None
-    # The bytes are parsed once per claim, before the publication retries: the class lines and the
-    # definitions whose defaults `_declarations` checks both come from this tree.
-    tree: ast.Module | None = None
+    # The class lines and the definitions whose defaults `_declarations` checks both come from the
+    # bytes, parsed before the publication retries.
+    definitions, parsed_lines = _NO_DEFINITIONS, frozenset[int]()
     if loaded.data is not None and (policy.verifies or verified_code is not None):
-        with contextlib.suppress(SyntaxError, ValueError, UnicodeDecodeError):
-            tree = ast.parse(loaded.data)
+        definitions, parsed_lines = _parsed_source(loaded.data)
     declarations = (
-        _declarations(module, verified_code, _definitions(tree))
+        _declarations(module, verified_code, definitions)
         if prepared is None and loaded.data is not None
         else None
     )
-    class_lines = frozenset[int]()
-    if policy.verifies and tree is not None:
-        class_lines = frozenset(
-            _first_line(node) for node in ast.walk(tree) if isinstance(node, ast.ClassDef)
-        )
+    class_lines = parsed_lines if policy.verifies else frozenset[int]()
     claim = source_types.Identity()
     new_origins = {loaded.filename, loaded.path, os.path.abspath(loaded.filename)}
     recorded_files = {loaded.filename, str(pathlib.Path(loaded.filename).absolute()), loaded.path}
@@ -2249,6 +2636,11 @@ def _no_source_file(
     *,
     origin: OriginRead | None = None,
 ) -> bool:
+    """Whether `request`'s code has no file and no module: nothing stands at its file name where
+    the stage reads the workspace (`fingerprint.located`, so a prediction reads a file the run's
+    restore leaves, as the run does after it), and no recorded or resident module names it. The
+    read comes first: inside a pass it is a memo hit, far cheaper than the search of every
+    resident module `_has_module_origin` makes."""
     if request.namespace is None:
         return False
     if origin is None:
@@ -2256,13 +2648,7 @@ def _no_source_file(
     if isinstance(origin, UnknownOrigin):
         return False
     filename = request.code.co_filename
-    try:
-        os.stat(filename)
-    except (FileNotFoundError, NotADirectoryError):
-        pass
-    except (OSError, ValueError):
-        return False
-    else:
+    if fingerprint.located(("stands", filename)):
         return False
     return not _has_module_origin(filename, state, modules)
 
@@ -2587,15 +2973,33 @@ def _module_file(module: types.ModuleType) -> str | None:
     return origin.path if isinstance(origin, KnownPath) else None
 
 
-def _process_start_ns() -> int | None:
-    """When this process started, in wall-clock nanoseconds, or None if the system does not say,
-    or this process was forked from one that imported this module: its modules were loaded before
-    it started.
+class _Start(NamedTuple):
+    """When this process started, in wall-clock nanoseconds (`_process_start_ns`), as two bounds,
+    where the wall clock did not step before this module's import. An edit made before the true
+    start reads before one clock tick (`_START_TICK_NS`) past `latest`, whatever the wall clock did
+    since. One made at or after the true start reads at or after `earliest`, which takes off the
+    wall clock's backward step since the import net of forward steps, as the clocks read when the
+    start is asked: a backward step that a later forward step took back goes unseen, and an edit
+    stamped between the two can read before `earliest`. The two bounds are one where the wall
+    clock has not stepped back since the import, net of forward steps."""
 
-    Linux gives the start in clock ticks since boot. Added to the wall-clock time of boot, the
-    smaller of its value when this module was imported and now, it lands within one tick before
-    the true start, unless the wall clock stepped forward between the start and the import of
-    this module: then it is late by the step. psutil reads it elsewhere.
+    earliest: int
+    latest: int
+
+
+def _process_start_ns() -> _Start | None:
+    """When this process started (`_Start`), or None if the system does not say, or this process
+    was forked from one that imported this module: its modules were loaded before it started.
+
+    Linux gives the start in clock ticks since boot, which lands within one tick before the true
+    start once added to the wall-clock time of boot. That time as the wall clock read it at this
+    module's import gives `latest`; the smaller of it and its value now gives `earliest`, so a
+    forward step of the wall clock since the import cannot move the start later, and a change a
+    backward step since stamps early still reads at or after the start, unless a later forward
+    step took that step back: the value now holds the net step alone. Both are read from one
+    reading of the clocks. A forward step between the start and the import makes both late by
+    the step, and a backward step there both early by it: Pivot cannot measure either. psutil
+    reads the start elsewhere, where Pivot measures no step.
     """
     if _forked:
         return None
@@ -2603,9 +3007,10 @@ def _process_start_ns() -> int | None:
         import psutil
 
         try:
-            return int(psutil.Process().create_time() * 1_000_000_000)
+            started = int(psutil.Process().create_time() * 1_000_000_000)
         except psutil.Error:
             return None
+        return _Start(started, started)
     try:
         with open("/proc/self/stat") as stat:
             fields = stat.read().rpartition(")")[2].split()
@@ -2613,7 +3018,10 @@ def _process_start_ns() -> int | None:
     except (OSError, ValueError, IndexError):
         return None
     wall_at_boot = time.time_ns() - time.clock_gettime_ns(time.CLOCK_BOOTTIME)
-    return boot_ns + min(_WALL_AT_BOOT_ON_IMPORT_NS, wall_at_boot)
+    return _Start(
+        boot_ns + min(_WALL_AT_BOOT_ON_IMPORT_NS, wall_at_boot),
+        boot_ns + _WALL_AT_BOOT_ON_IMPORT_NS,
+    )
 
 
 def _record_initial_source(
@@ -2645,7 +3053,7 @@ def _record_initial_source(
 
 
 def _verified_source(
-    module: types.ModuleType, filename: str, started: int | None
+    module: types.ModuleType, filename: str, started: _Start | None
 ) -> tuple[bytes | None, types.CodeType | None, str | None]:
     """`filename`'s bytes and the code they compile to if they are the bytes `module` was compiled
     from, else None, None and why Pivot cannot show that.
@@ -2667,10 +3075,31 @@ def _verified_source(
 
 
 _DOES_NOT_COMPILE = "its file does not compile"
+# A whole-second change time, or a forward step of the wall clock, can place an edit made after
+# the start in this window, so the text says what the change time shows, not when the edit was.
+_CHANGED_BEFORE_START = (
+    f"its file's change time is less than {_CHANGE_TIME_SLACK_NS // 1_000_000_000} s before "
+    + "this process started, too close to the start for pivot to tell whether the change came "
+    + "before it or while it runs; run again once the file has stayed unchanged that long"
+)
+# How much earlier than the true start each bound of `_process_start_ns` can be where the wall
+# clock did not step: one clock tick on Linux, which counts the start in ticks since boot;
+# elsewhere psutil's microsecond.
+_START_TICK_NS = 1_000_000_000 // os.sysconf("SC_CLK_TCK") if sys.platform == "linux" else 1_000
+# A change time from the start's earliest bound to a tick past its latest is also that of an edit
+# made just before the true start. A backward step of the wall clock between the start and this
+# module's import Pivot cannot measure: after one, such an edit is said to come after the start.
+_CHANGED_AT_START = (
+    "its file changed just before this process started or while it runs, and pivot cannot tell "
+    + "which; run again once the file has stayed unchanged for "
+    + f"{_CHANGE_TIME_SLACK_NS // 1_000_000_000} s"
+)
+_CHANGED_AFTER_START = "its file changed after this process started"
+_RUN_AGAIN = frozenset({_CHANGED_BEFORE_START, _CHANGED_AT_START})
 
 
 def _verified_file(
-    filename: str, started: int | None, *, bytecode: bool = True
+    filename: str, started: _Start | None, *, bytecode: bool = True
 ) -> tuple[bytes | None, types.CodeType | None, str | None]:
     """`filename`'s bytes when unchanged since before this process started, else None, None and
     why. With `bytecode`, also the code they compile to (`_compiled_source`), which the CPython
@@ -2679,7 +3108,7 @@ def _verified_file(
     code."""
     if started is None:
         return None, None, "pivot cannot tell when this process loaded it"
-    since = started - _CHANGE_TIME_SLACK_NS
+    since = started.earliest - _CHANGE_TIME_SLACK_NS
     try:
         with open(filename, "rb") as file:
             data = file.read()
@@ -2687,8 +3116,13 @@ def _verified_file(
         link = os.lstat(filename)
     except OSError as error:
         return None, None, f"its file cannot be read ({error.strerror})"
-    if max(source.st_ctime_ns, link.st_ctime_ns) >= since or len(data) != source.st_size:
-        return None, None, "its file changed after this process started"
+    changed = max(source.st_ctime_ns, link.st_ctime_ns)
+    if changed >= started.latest + _START_TICK_NS or len(data) != source.st_size:
+        return None, None, _CHANGED_AFTER_START
+    if changed >= started.earliest:
+        return None, None, _CHANGED_AT_START
+    if changed >= since:
+        return None, None, _CHANGED_BEFORE_START
     if not bytecode:
         return data, None, None
     compiled = functools.cache(functools.partial(_compiled_source, data, filename))
@@ -2704,9 +3138,7 @@ def _verified_file(
 def _compiled_source(data: bytes, filename: str) -> types.CodeType | None:
     """The code CPython's source file loader compiles `data` to for `filename`
     (`SourceLoader.source_to_code`), or None when it does not compile."""
-    # Compiling here must not repeat the module's SyntaxWarnings: its import showed them.
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
+    with _syntax_warnings_ignored():
         try:
             return compile(data, filename, "exec", dont_inherit=True)
         except (SyntaxError, ValueError):
@@ -2749,7 +3181,12 @@ def _bytecode_reason(
             return None
         except OSError as error:
             return f"its bytecode directory cannot be read ({error.strerror})"
-        return "its bytecode directory changed after this process started" if removed else None
+        return (
+            "its bytecode directory changed less than "
+            + f"{_CHANGE_TIME_SLACK_NS // 1_000_000_000} s before this process started, or since"
+            if removed
+            else None
+        )
     except OSError as error:
         return f"its bytecode file cannot be read ({error.strerror})"
     accepted = _bytecode_accepted(bytecode, data, source)
@@ -2765,7 +3202,10 @@ def _bytecode_reason(
         except (EOFError, TypeError, ValueError):
             pass
     if changed:
-        return "its bytecode file changed after this process started"
+        return (
+            "its bytecode file changed less than "
+            + f"{_CHANGE_TIME_SLACK_NS // 1_000_000_000} s before this process started, or since"
+        )
     return "its cached bytecode is not the code of its file"
 
 

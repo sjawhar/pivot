@@ -44,7 +44,9 @@ unexpanded, with a reason naming it in `pivot status` and `pivot list`, and `piv
 `Pipeline(name, root=None)` takes the pipeline name. A pipeline keeps its lock files and state in
 the project's configured state directory and its outputs in the project's `data/`, so `root` may
 only be the project root (the top-most directory that contains `.pivot/`) or omitted; discovery
-refuses any other `root`.
+refuses any other `root`, and so does a library run (`pivot.executor.run(pipeline=...)`) of a
+pipeline that sets one or includes one that does. `pivot.api.stage_decisions` reads the project
+at the pipeline's own root, and refuses a pipeline that includes one with another `root`.
 
 ### Where Pivot looks
 
@@ -172,15 +174,22 @@ Included stage or template metadata nested too deep for Python's stack is refuse
 naming both pipelines and the stage or template, and `include()` rolls back.
 
 A pipeline resolves `core.state_dir` when it loads, and its stages and caches
-use that directory. That includes the fallback to `.pivot` when the value, or
-the path it names, cannot be used: a pipeline loaded while the path could not
-be used (a regular file, a dangling link, a directory it cannot write) keeps
-`.pivot`. A program that loads it gets the warning a `pivot` command prints,
-once per load, so `discover_pipeline(all_pipelines=True)` prints one line per
-pipeline file it loads. A run of a loaded pipeline (`executor.run(pipeline=...)`)
-refuses when `core.state_dir` names another directory than the one the pipeline
-loaded with: after an edit of the value, of a symbolic link it names, or of
-whether the path it names can be used. The error names both directories, since
+use that directory. When the value, or the path it names, cannot be used, its
+stages record `.pivot`, and the pipeline keeps the outcome its load decided, the
+one a `pivot` command decides ([State and Cache Layout](#state-and-cache-layout)):
+a run of it (`executor.run(pipeline=...)`), `pivot.api.stage_decisions` and a
+commit of it fall back to `.pivot` where `pivot repro` falls back, and refuse
+where `pivot repro` refuses, as for a regular file, a link to a path under one,
+or a directory it cannot make. Loading it raises nothing. A program that loads
+it is told what a `pivot` command says: that `.pivot` is used where it falls
+back, and the line the run refuses with where it refuses, once per process
+while that path is unchanged on disk, so `discover_pipeline(all_pipelines=True)`
+prints one line for all the pipeline files of a project, and a later load
+prints it again only once the path has changed or been usable in between. A
+run of a loaded pipeline refuses when `core.state_dir` names another directory
+than the one the pipeline loaded with: after an edit of the value, of a
+symbolic link it names, or of whether the path it names can be used. The error
+names both directories, since
 the run would record its stages where `pivot gc` does not read them; load the
 pipeline again and run that. So `include()` likewise refuses a pipeline loaded
 before such a change into one loaded after it. Load both pipelines after the
@@ -205,18 +214,35 @@ expected string type. A command that reads or writes state does resolve it. If
 `.pivot/config.yaml` cannot be read, or its `core.state_dir` cannot be used or created as a
 writable, searchable directory (including a read-only directory), that command prints one
 warning naming the file and the problem. Pivot creates a configured state directory on its first
-write. Every state-using command that Pivot 0.5.2 ran keeps its exit code and uses the default
-`.pivot`; a state-using command that 0.5.2 failed still fails in one error line. The exception
-is a hand-edited empty value: `show` returns 0 because it reads the retained `.pivot` run
-history, and `history` reports that same history. `--quiet` silences the warning.
+write.
+
+`pivot repro` and `pivot run` open the state database to write before any stage runs. The
+commands that predict or decide such a run — `pivot status`, `pivot verify`, `pivot commit`,
+each `--dry-run` and `--explain` of `repro` and `run`, the dry run of `repro --all --keep-going`,
+and `pivot.api.stage_decisions` — resolve `core.state_dir` as that run does: they fall back to
+`.pivot` where it falls back. Where it refuses before any stage runs, because the directory it
+would open holds no state database and none can be made there, the run and those commands
+refuse in the same one error line, with no warning before it, which names `core.state_dir` and
+the cause when the configured path is at fault: `stage_decisions` names every stage `cannot_run`
+with it, and `pivot commit` records no stage. A state database there that this user cannot write
+(a read-only replica, or a read-only filesystem) refuses the run at its start, and its
+predictions and `pivot commit` with it; `pivot status`, `pivot verify` and `stage_decisions`
+read the replica and refuse nothing. Every other state-using command that
+Pivot 0.5.2 ran keeps its exit code, warns once and uses the
+default `.pivot`; one that 0.5.2 failed still fails in one error line. The exception is a
+hand-edited empty value: `show` returns 0 because it reads the retained `.pivot` run history,
+and `history` reports that same history. `--quiet` silences the warning.
 
 A command decides once, when it first resolves the value, what a path that cannot be used
 means, and every part of the command, its worker processes included, takes that answer. A
 path Pivot 0.5.2 ran such a command with — one that already holds the database and the lock
 directory 0.5.2 opened, as a state directory that lost its write permission after a run does —
 falls back to `.pivot` for everything the command writes. Any other unusable path, including one
-whose lock directory 0.5.2 would have had to create, stays the command's state directory, so a
-command that opens it fails there with 0.5.2's error, as on 0.5.2.
+whose lock directory 0.5.2 would have had to create, stays the command's state directory. A run,
+and each command that predicts or decides it, refuses there before any stage where no state
+database can be made there; a run that finds one, as in a directory that lost its write
+permission but keeps a database Pivot writes, starts there. Any other command that opens such a
+path fails there with 0.5.2's error, as on 0.5.2.
 
 The fallback decides where Pivot **writes**; it never decides where Pivot **reads** state that
 already exists, because reading needs no write permission. So one project has at most two state
@@ -253,10 +279,18 @@ and names every such `.pivot` lock with the command that removes them: `rm -r
 <project>/.pivot/stages` when every lock there is one of them, or `rm` of each one otherwise,
 run before moving any other lock out of `.pivot/stages`.
 
-Each of these warnings reports one cause, once per command. The notice about an ignored global
-`core.state_dir`, the notice about locks in `.pivot` and the notice about older `.pivot` locks
-report different facts, so a command can print more than one; a project value or path that
-cannot be used is the one exception, as its warning replaces the global notice.
+Each of these warnings reports one cause, once per command. Every warning a read gives about a
+file (a stage lock, a committed listing, a `.pvt` file, `.pivotignore`, a cache tree, a config
+file, or the path `core.state_dir` names) is given once per process while that file is
+unchanged on disk, and one about a file at a git commit (`pivot get --rev`, `pivot import`) once
+per process for that commit. A long-lived process (`--watch`, `--serve`, a library caller of
+`pivot.api.stage_decisions`) gives it again once the file changes, or once a read has found its
+problem gone (a permission put back, a symbolic link moved back) and the problem comes back. A
+program that calls `pivot.cli.main` more than once sees each such warning in the first call
+alone while the file is unchanged. The notice about an ignored global `core.state_dir`, the
+notice about locks in `.pivot` and the notice about older `.pivot` locks report different
+facts, so a command can print more than one; a project value or path that cannot be used is
+the one exception, as its warning replaces the global notice.
 
 ```
 <project_root>/
@@ -265,7 +299,7 @@ cannot be used is the one exception, as its warning replaces the global notice.
   <state dir>/
     cache/files/       # Content-addressable cache (shared across pipelines)
     stages/<pipeline>/ # Per-stage lock files (commit these)
-    state.lmdb/        # LMDB database (hashes, generations, run cache)
+    state.lmdb/        # LMDB database (hashes, run cache)
     locks/             # Artifact locks, and the agent socket's lock (agent.sock.lock)
   data/raw/            # Inputs you provide
   data/<pipeline>/     # Stage outputs

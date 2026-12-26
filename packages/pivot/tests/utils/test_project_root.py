@@ -1,9 +1,31 @@
 import contextlib
+import os
+import sys
+import threading
+import types
+import typing
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
 
 from pivot import exceptions, project
+
+type _Trace = Callable[[types.FrameType, str, object], _Trace | None]
+
+
+def _helper_counted_lookups(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The working directory of each walk up for a project (`find_project_root`) from now on."""
+    counted = list[str]()
+    real = project.find_project_root
+
+    def counting() -> Path:
+        counted.append(os.getcwd())
+        return real()
+
+    monkeypatch.setattr(project, "find_project_root", counting)
+    return counted
+
 
 # --- Tests for find_project_root() ---
 
@@ -154,7 +176,7 @@ def test_get_project_root_caches_result(tmp_path: Path, monkeypatch: pytest.Monk
     (tmp_path / ".pivot").mkdir()
 
     with contextlib.chdir(tmp_path):
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         root1 = project.get_project_root()
         assert root1 == tmp_path
@@ -174,13 +196,238 @@ def test_get_project_root_respects_cached_value(
     subdir.mkdir()
 
     with contextlib.chdir(tmp_path):
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
         root1 = project.get_project_root()
 
     with contextlib.chdir(subdir):
         root2 = project.get_project_root()
         assert root2 == tmp_path, "Should return cached root, not re-search"
         assert root2 is root1
+
+
+def test_no_project_is_kept_for_the_working_directory_it_was_looked_for_from_until_forget_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no `.pivot` above the working directory, `project_root_if_any` walks up once from it:
+    again from another working directory, and again from that one after `forget_root()`."""
+    first, second = tmp_path.resolve() / "first", tmp_path.resolve() / "second"
+    first.mkdir()
+    second.mkdir()
+    assert not any((parent / ".pivot").exists() for parent in tmp_path.resolve().parents)
+    looked = _helper_counted_lookups(monkeypatch)
+
+    monkeypatch.chdir(first)
+    project.forget_root()
+    found = [project.project_root_if_any(), project.project_root_if_any()]
+    monkeypatch.chdir(second)
+    found.append(project.project_root_if_any())
+    project.forget_root()
+    found.append(project.project_root_if_any())
+
+    assert found == [None] * 4
+    assert looked == [str(first), str(second), str(second)]
+
+
+@contextlib.contextmanager
+def _helper_setting(root: Path) -> Iterator[None]:
+    """`project.set_root(root)`, as the block a second thread enters (`_SecondThread`)."""
+    project.set_root(root)
+    yield
+
+
+@contextlib.contextmanager
+def _helper_forgetting(_root: Path) -> Iterator[None]:
+    """`project.forget_root()`, as the block a second thread enters (`_SecondThread`)."""
+    project.forget_root()
+    yield
+
+
+@typing.final
+class _SecondThread:
+    """A second thread inside the block `store(root)` from `start` until `leave`, with
+    `project._root_lock` replaced by a lock that reports a thread finding it held: `start`
+    returns once that thread is inside the block or waits for a lookup to release the lock."""
+
+    def __init__(
+        self,
+        store: Callable[[Path], contextlib.AbstractContextManager[None]],
+        root: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._store = store
+        self._root = root
+        self._lock = threading.Lock()
+        self._settled = threading.Event()
+        self._inside = threading.Event()
+        self._leave = threading.Event()
+        self._thread = threading.Thread(target=self._storing)
+        monkeypatch.setattr(project, "_root_lock", self)
+
+    def __enter__(self) -> None:
+        if not self._lock.acquire(blocking=False):
+            self._settled.set()
+            self._lock.acquire()
+
+    def __exit__(self, *_exc: object) -> None:
+        self._lock.release()
+
+    def _storing(self) -> None:
+        with self._store(self._root):
+            self._inside.set()
+            self._settled.set()
+            self._leave.wait(timeout=60)
+
+    def start(self) -> None:
+        self._thread.start()
+        self._settled.wait(timeout=60)
+
+    def inside(self) -> bool:
+        """Whether the second thread is inside its block."""
+        return self._inside.wait(timeout=60)
+
+    def leave(self) -> None:
+        self._leave.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=60)
+
+
+def _helper_paused_once(
+    call: Callable[[], Path | None],
+    code: types.CodeType,
+    variable: str | None,
+    pause: Callable[[], None],
+) -> list[Path | None]:
+    """What `call()` gives on a new thread (nothing where it raises), which runs `pause()` once:
+    as it enters a frame of `code` where `variable` is None, else at the first line traced in such
+    a frame with `variable` bound."""
+    given = list[Path | None]()
+    paused = list[bool]()
+
+    def local_trace(frame: types.FrameType, event: str, arg: object) -> _Trace | None:
+        if not paused and event == "line" and variable in frame.f_locals:
+            paused.append(True)
+            pause()
+        return local_trace
+
+    def global_trace(frame: types.FrameType, event: str, arg: object) -> _Trace | None:
+        if frame.f_code is not code:
+            return None
+        if variable is not None:
+            return local_trace
+        if not paused:
+            paused.append(True)
+            pause()
+        return None
+
+    def calling() -> None:
+        previous = sys.gettrace()
+        sys.settrace(global_trace)
+        try:
+            given.append(call())
+        finally:
+            sys.settrace(previous)
+
+    thread = threading.Thread(target=calling)
+    thread.start()
+    thread.join(timeout=60)
+    return given
+
+
+@pytest.mark.parametrize(
+    ("with_project", "paused_in", "variable", "store", "found_name", "held_name"),
+    [
+        pytest.param(
+            False,
+            project.find_project_root,
+            None,
+            project.bound_root,
+            None,
+            "stored",
+            id="no-project-walking-up-bound",
+        ),
+        pytest.param(
+            True,
+            project.find_project_root,
+            None,
+            project.bound_root,
+            "stored",
+            "stored",
+            id="a-project-walking-up-bound",
+        ),
+        pytest.param(
+            False,
+            project._keep_root,
+            "current",
+            project.bound_root,
+            None,
+            "stored",
+            id="no-project-keeping-bound",
+        ),
+        pytest.param(
+            True,
+            project._keep_root,
+            "current",
+            project.bound_root,
+            "work",
+            "stored",
+            id="a-project-keeping-bound",
+        ),
+        pytest.param(
+            True,
+            project._keep_root,
+            "current",
+            _helper_setting,
+            "work",
+            "stored",
+            id="a-project-keeping-set",
+        ),
+        pytest.param(
+            True,
+            project._keep_root,
+            "current",
+            _helper_forgetting,
+            "work",
+            "elsewhere",
+            id="a-project-keeping-forgotten",
+        ),
+    ],
+)
+def test_a_store_of_the_root_a_second_thread_makes_during_a_lookup_is_not_lost(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    with_project: bool,
+    paused_in: types.FunctionType,
+    variable: str | None,
+    store: Callable[[Path], contextlib.AbstractContextManager[None]],
+    found_name: str | None,
+    held_name: str,
+) -> None:
+    """A second thread stores the root (binds `stored`, sets it, or forgets the root) while a
+    lookup on another thread is paused: as it walks up from the working directory, to no project
+    (`project_root_if_any`) or to one (`get_project_root`), or once it has read the root before
+    keeping what it found. The lookup gives the stored root where it read the root after the
+    store, else what it found, the store waiting for it to keep that. Then, from another working
+    directory `elsewhere` that holds a project, the root is the stored one, or `elsewhere` after a
+    forget."""
+    work = tmp_path.resolve() / "work"
+    (work / ".pivot" if with_project else work).mkdir(parents=True)
+    for name in ("stored", "elsewhere"):
+        (tmp_path.resolve() / name / ".pivot").mkdir(parents=True)
+    assert not any((parent / ".pivot").exists() for parent in work.parents)
+    monkeypatch.chdir(work)
+    project.forget_root()
+    lookup = project.get_project_root if with_project else project.project_root_if_any
+    second = _SecondThread(store, tmp_path.resolve() / "stored", monkeypatch)
+    try:
+        found = _helper_paused_once(lookup, paused_in.__code__, variable, second.start)
+        assert second.inside()
+        monkeypatch.chdir(tmp_path / "elsewhere")
+        held = project.project_root_if_any()
+    finally:
+        second.leave()
+
+    expected = None if found_name is None else tmp_path.resolve() / found_name
+    assert [found, held] == [[expected], tmp_path.resolve() / held_name]
 
 
 # --- Tests for resolve_path() ---
@@ -207,7 +454,7 @@ def test_resolve_relative_paths(
     subdir.mkdir(parents=True)
 
     with contextlib.chdir(subdir):
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         resolved = project.resolve_path(input_path)
         expected = (tmp_path / expected_relative).resolve()
@@ -219,7 +466,7 @@ def test_resolve_absolute_path_unchanged(tmp_path: Path, monkeypatch: pytest.Mon
     (tmp_path / ".pivot").mkdir()
 
     with contextlib.chdir(tmp_path):
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         absolute_path = "/tmp/output.csv"
         resolved = project.resolve_path(absolute_path)
@@ -244,7 +491,7 @@ def test_normalize_path_preserves_symlinks(tmp_path: Path, monkeypatch: pytest.M
     data_file.write_text("test")
 
     with contextlib.chdir(tmp_path):
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         # normalize_path should preserve the symlink
         normalized = project.normalize_path("data/input.csv")
@@ -270,7 +517,7 @@ def test_normalize_path_allows_outside_project(
     symlink.symlink_to(outside_dir)
 
     with contextlib.chdir(tmp_path):
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         # Should not raise - returns normalized path preserving symlink
         normalized = project.normalize_path("link_to_outside/file.csv")
@@ -290,7 +537,7 @@ def test_normalize_path_handles_absolute_paths(
     symlink_dir.symlink_to(real_dir)
 
     with contextlib.chdir(tmp_path):
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         # Absolute path with symlink should be preserved
         abs_path = str(tmp_path / "data" / "file.csv")
@@ -313,7 +560,7 @@ def test_normalize_path_from_subdirectory(tmp_path: Path, monkeypatch: pytest.Mo
     subdir.mkdir()
 
     with contextlib.chdir(subdir):
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
 
         # Should resolve from project root (tmp_path), preserving symlink
         normalized = project.normalize_path("data/file.csv")
@@ -413,7 +660,7 @@ def test_resolve_path_for_comparison_existing_file(
     test_file.write_text("test")
 
     with contextlib.chdir(tmp_path):
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
         result = project.resolve_path_for_comparison("data.csv", "dependency")
         assert result == test_file.resolve()
 
@@ -425,7 +672,7 @@ def test_resolve_path_for_comparison_missing_file(
     (tmp_path / ".pivot").mkdir()
 
     with contextlib.chdir(tmp_path):
-        monkeypatch.setattr(project, "_project_root_cache", None)
+        project.forget_root()
         # Missing file - still resolves (Path.resolve() doesn't raise for missing files)
         result = project.resolve_path_for_comparison("missing.csv", "dependency")
         # Returns resolved path even though file doesn't exist

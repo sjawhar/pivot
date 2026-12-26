@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import functools
+import hashlib
 import json
 import os
 import pathlib
@@ -17,10 +18,10 @@ import pytest
 import yaml
 
 from conftest import isolated_pivot_dir
-from pivot import cli, compose, executor, types
+from pivot import api, cli, compose, discovery, executor, types
 from pivot.engine import agent_rpc
 from pivot.engine import engine as engine_mod
-from pivot.storage import cache, lock, state
+from pivot.storage import artifact_lock, cache, disk, lock, state
 from pivot.storage import store as store_mod
 from tests import helpers
 
@@ -112,7 +113,7 @@ def test_commit_no_args_commits_stale_stages(
     # Verify production lock was written with output hashes
     stage_lock = _process_lock(mock_discovery)
     assert stage_lock.path.exists(), "Production lock should be written"
-    lock_data = stage_lock.read()
+    lock_data = stage_lock.read(foresee=None)
     assert lock_data is not None, "Lock data should be readable"
     assert list(lock_data["output_hashes"]) == [types.ArtifactIdentity("test/process", None)], (
         "Lock should record exactly the stage's single output"
@@ -147,7 +148,7 @@ def test_commit_specific_stage_unconditionally_commits(
     assert "test/process" in result.output
 
     # Verify lock was actually re-written (not just left from previous run)
-    lock_data = stage_lock.read()
+    lock_data = stage_lock.read(foresee=None)
     assert lock_data is not None, "Lock data should be readable after re-commit"
     assert lock_data["output_hashes"], "Lock should have output hashes after re-commit"
 
@@ -245,7 +246,7 @@ def test_commit_after_no_commit_run_writes_lock(
 
     # Verify production lock was written
     assert stage_lock.path.exists(), "Lock should be written after commit"
-    lock_data = stage_lock.read()
+    lock_data = stage_lock.read(foresee=None)
     assert lock_data is not None, "Lock data should be readable"
     assert lock_data["output_hashes"], "Lock should have output hashes"
 
@@ -357,9 +358,12 @@ _HOW = [
 ]
 
 
-def _helper_no_commit_run(
-    runner: click.testing.CliRunner, root: pathlib.Path, how: _NoCommitSetup
-) -> None:
+@pytest.fixture(scope="module")
+def projects(tmp_path_factory: pytest.TempPathFactory) -> helpers.SharedProjects:
+    return helpers.SharedProjects(tmp_path_factory, "cli-commit-projects")
+
+
+def _helper_no_commit_build(root: pathlib.Path, home: pathlib.Path, how: _NoCommitSetup) -> None:
     (root / "pipeline.py").write_text(_COPY_PIPELINE)
     raw = root / "data" / "raw" / "input.txt"
     raw.parent.mkdir(parents=True)
@@ -367,13 +371,23 @@ def _helper_no_commit_run(
     for text, overrides in how.prior:
         raw.write_text(text)
         params.write_text(overrides)
-        committed = runner.invoke(cli.cli, ["repro"])
-        assert committed.exit_code == 0, committed.output
+        helpers.ok(helpers.run_pivot(root, home, "repro"))
     params.unlink(missing_ok=True)
     raw.write_text("alpha")
-    pending = runner.invoke(cli.cli, ["repro", "--no-commit"])
-    assert pending.exit_code == 0, pending.output
-    assert how.summary in pending.output, pending.output
+    pending = helpers.ok(helpers.run_pivot(root, home, "repro", "--no-commit"))
+    assert how.summary in pending, pending
+
+
+def _helper_no_commit_run(
+    projects: helpers.SharedProjects, root: pathlib.Path, how: _NoCommitSetup
+) -> None:
+    """demo/copy's `repro --no-commit` over "alpha" in ``root``, as ``how`` says, built once a
+    session (``helpers.SharedProjects.isolated_project``)."""
+    projects.isolated_project(
+        f"no-commit-after-{len(how.prior)}",
+        functools.partial(_helper_no_commit_build, how=how),
+        root,
+    )
     assert (root / "data" / "demo" / "copy.txt").read_text() == "ALPHA"
 
 
@@ -413,6 +427,7 @@ def _helper_refusal(stage: str, named: str) -> str:
 def test_commit_refuses_a_no_commit_run_whose_inputs_changed_since(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
     how: _NoCommitSetup,
     changes: dict[str, str],
     named: str,
@@ -423,7 +438,7 @@ def test_commit_refuses_a_no_commit_run_whose_inputs_changed_since(
     naming what changed, and writes no lock and no run-cache row; the next run runs the stage on
     the inputs of now."""
     with isolated_pivot_dir(runner, tmp_path) as root:
-        _helper_no_commit_run(runner, root, how)
+        _helper_no_commit_run(projects, root, how)
         lock_before = _helper_lock_bytes(root)
         rows_before = _helper_run_cache_rows(root)
         for rel, text in changes.items():
@@ -750,8 +765,9 @@ def test_commit_names_the_staging_source_gone_at_a_directory_members_rename(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A hardlink-first commit loses its staged source just before the real rename over a
-    directory member. The output and member remain, so the failure names the staging source
-    and member with the OS error, never a missing output, and writes no lock."""
+    directory member. The output and member remain, so the failure gives the OS error, which the
+    replace names by the member alone (``cache._replace_staged``: the staged name is a temporary
+    one), never a missing output, and writes no lock."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         out = _helper_tree_output(root, "hardlink, copy")
         member = out / "value.txt"
@@ -764,7 +780,7 @@ def test_commit_names_the_staging_source_gone_at_a_directory_members_rename(
         assert result.exit_code == 1, result.output
         assert removed == [staging], "the staging source was not removed at its rename"
         output = " ".join(result.output.split())
-        error = f"{os.strerror(errno.ENOENT)}: {staging} -> {member}"
+        error = f"{os.strerror(errno.ENOENT)}: {member}"
         assert f"cannot commit output demo/tree: {error} — skipping" in output, result.output
         assert "output missing" not in output, result.output
         assert out.is_dir() and not out.is_symlink(), "the output stays a directory on disk"
@@ -903,6 +919,36 @@ def test_commit_reports_output_missing_when_a_members_directory_vanishes_before_
         assert out.is_dir() and not out.is_symlink(), "the output stays a directory on disk"
         assert standing.read_bytes() == b"kept", "the surviving member keeps its bytes"
         assert cache_object.read_bytes() == b"ALPHA", "the removed member's cache bytes remain"
+        assert _helper_lock_bytes(root, "tree") is None
+
+
+def test_commit_reports_output_missing_when_a_members_directory_vanishes_at_its_replace(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A member's directory lost just before its staged entry replaces the member: the replace
+    names the member (``cache._replace_staged``), and the commit reports the output missing,
+    naming that directory as gone, as it does where the error names the staging name."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        out = _helper_tree_output(root, "hardlink, copy")
+        sub = out / "sub"
+        sub.mkdir()
+        member = (out / "value.txt").rename(sub / "value.txt")
+        _helper_member_object(root, member)
+        real_replace = cache._replace_staged
+
+        def remove_sub_then_replace(staged: pathlib.Path, path: pathlib.Path) -> None:
+            if path == member and sub.exists():
+                shutil.rmtree(sub)
+            real_replace(staged, path)
+
+        monkeypatch.setattr(cache, "_replace_staged", remove_sub_then_replace)
+
+        result = runner.invoke(cli.cli, ["commit", "demo/tree"])
+
+        assert result.exit_code == 1, result.output
+        assert not sub.exists(), "sub was not removed at its member's replace"
+        output = " ".join(result.output.split())
+        assert f"output missing: demo/tree ({sub} is gone) — skipping" in output, result.output
         assert _helper_lock_bytes(root, "tree") is None
 
 
@@ -1050,12 +1096,15 @@ def test_rpc_commit_refuses_a_no_commit_run_whose_inputs_changed_since(
 
 @pytest.mark.parametrize("how", _HOW)
 def test_commit_records_a_no_commit_run_whose_inputs_are_unchanged(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path, how: _NoCommitSetup
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
+    how: _NoCommitSetup,
 ) -> None:
     """With the inputs that `--no-commit` run read, `pivot commit` records its outputs, and the next
     run restores them from the lock."""
     with isolated_pivot_dir(runner, tmp_path) as root:
-        _helper_no_commit_run(runner, root, how)
+        _helper_no_commit_run(projects, root, how)
 
         result = runner.invoke(cli.cli, ["commit", "demo/copy"])
 
@@ -1068,13 +1117,16 @@ def test_commit_records_a_no_commit_run_whose_inputs_are_unchanged(
 
 @pytest.mark.parametrize("how", _HOW)
 def test_commit_of_outputs_edited_since_a_no_commit_run_trusts_the_user_on_new_inputs(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path, how: _NoCommitSetup
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
+    how: _NoCommitSetup,
 ) -> None:
     """Outputs edited by hand after the `--no-commit` run are not that run's, so a changed input
     does not refuse them: `pivot commit` records them against the inputs of now (the "trust me"
     commit), and the next run restores them from the lock."""
     with isolated_pivot_dir(runner, tmp_path) as root:
-        _helper_no_commit_run(runner, root, how)
+        _helper_no_commit_run(projects, root, how)
         output = root / "data" / "demo" / "copy.txt"
         output.unlink()  # a restored output links to a read-only cache object
         output.write_text("EDITED")
@@ -1089,33 +1141,38 @@ def test_commit_of_outputs_edited_since_a_no_commit_run_trusts_the_user_on_new_i
         assert output.read_text() == "EDITED"
 
 
-def _helper_stale_record(runner: click.testing.CliRunner, root: pathlib.Path) -> None:
-    """demo/copy committed over "alpha"; then a `--no-commit` run with a param that changes no
-    output, which leaves a record; then that param reverted and a run that skips the stage from its
-    lock, which leaves the record in place."""
+def _helper_stale_record_build(root: pathlib.Path, home: pathlib.Path) -> None:
     (root / "pipeline.py").write_text(_COPY_PIPELINE)
     raw = root / "data" / "raw" / "input.txt"
     raw.parent.mkdir(parents=True)
     raw.write_text("alpha")
-    assert runner.invoke(cli.cli, ["repro"]).exit_code == 0
+    helpers.ok(helpers.run_pivot(root, home, "repro"))
     params = root / "params.yaml"
     params.write_text('demo/copy:\n  note: "x"\n')
-    pending = runner.invoke(cli.cli, ["repro", "--no-commit"])
-    assert "1 ran, 0 cached" in pending.output, pending.output
+    pending = helpers.ok(helpers.run_pivot(root, home, "repro", "--no-commit"))
+    assert "1 ran, 0 cached" in pending, pending
     params.unlink()
-    skipped = runner.invoke(cli.cli, ["repro"])
-    assert "0 ran, 1 cached" in skipped.output, skipped.output
+    skipped = helpers.ok(helpers.run_pivot(root, home, "repro"))
+    assert "0 ran, 1 cached" in skipped, skipped
+
+
+def _helper_stale_record(projects: helpers.SharedProjects, root: pathlib.Path) -> None:
+    """demo/copy committed over "alpha"; then a `--no-commit` run with a param that changes no
+    output, which leaves a record; then that param reverted and a run that skips the stage from its
+    lock, which leaves the record in place; built once a session
+    (``helpers.SharedProjects.isolated_project``)."""
+    projects.isolated_project("stale-record", _helper_stale_record_build, root)
 
 
 def test_commit_records_a_stage_whose_lock_records_a_left_no_commit_runs_outputs(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, projects: helpers.SharedProjects
 ) -> None:
     """A run that skips a stage from its lock leaves an earlier `--no-commit` run's record. When
     that run wrote the outputs the lock records and the lock records the inputs of now, the outputs
     are the lock's: `pivot commit` records the stage, which retires the record, instead of refusing
     it. Running it again would only skip it again."""
     with isolated_pivot_dir(runner, tmp_path) as root:
-        _helper_stale_record(runner, root)
+        _helper_stale_record(projects, root)
 
         result = runner.invoke(cli.cli, ["commit", "demo/copy"])
 
@@ -1129,14 +1186,14 @@ def test_commit_records_a_stage_whose_lock_records_a_left_no_commit_runs_outputs
 
 
 def test_bare_commit_takes_a_stage_whose_lock_is_current_but_holds_a_no_commit_record(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, projects: helpers.SharedProjects
 ) -> None:
     """A bare `pivot commit` commits the stale stages, and a stage whose lock matches the code,
     params and inputs on disk is one of them while a `--no-commit` record is left for it: only
     hashing its outputs says whether they are that run's. It is committed, which retires the
     record, instead of being skipped with the record still in place."""
     with isolated_pivot_dir(runner, tmp_path) as root:
-        _helper_stale_record(runner, root)
+        _helper_stale_record(projects, root)
 
         result = runner.invoke(cli.cli, ["commit"])
 
@@ -1146,14 +1203,358 @@ def test_bare_commit_takes_a_stage_whose_lock_is_current_but_holds_a_no_commit_r
             assert db.get_no_commit_record("demo/copy") is None
 
 
-def test_commit_of_a_left_no_commit_record_keeps_the_code_its_lock_records(
+_DECISIONS_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, StageParams, metric, stage
+
+
+class NoteParams(StageParams):
+    note: str = ""  # changes no output
+
+
+@stage
+def same(text: str) -> str:
+    return text.upper()
+
+
+@stage
+def edited(text: str) -> str:
+    return text.upper()
+
+
+@stage
+def changed(text: str) -> str:
+    return text.upper()
+
+
+@stage
+def revisited(text: str) -> str:
+    return text.upper()
+
+
+@stage
+def recorded(text: str, params: NoteParams) -> str:
+    return text.upper()
+
+
+@stage
+def scored(text: str) -> Annotated[dict[str, int], metric]:
+    return {"chars": len(text)}
+
+
+with Pipeline("demo") as pipeline:
+    same(pipeline.input("same.txt"))
+    edited(pipeline.input("edited.txt"))
+    changed(pipeline.input("changed.txt"))
+    revisited(pipeline.input("revisited.txt"))
+    recorded(pipeline.input("recorded.txt"), params=NoteParams())
+    scored(pipeline.input("scored.txt"))
+"""
+"""Six stages, each over an input of its own, so each is decided alone."""
+
+
+def _helper_repro(runner: click.testing.CliRunner, summary: str, *options: str) -> None:
+    result = runner.invoke(cli.cli, ["repro", *options])
+    assert result.exit_code == 0, result.output
+    assert summary in result.output, result.output
+
+
+def _helper_one_stage_per_decision(runner: click.testing.CliRunner, root: pathlib.Path) -> None:
+    """Run `_DECISIONS_PIPELINE`, then leave demo/same unchanged (skip), demo/edited's output
+    edited by hand (restore), demo/changed's input edited (run), demo/revisited's input back to
+    bytes an earlier run read (run_cache), demo/recorded matching its lock while a
+    `--no-commit` run's record is left for it (skip), and demo/scored's metric output edited by
+    hand under its matching lock (run: a metric is produced, never restored)."""
+    (root / "pipeline.py").write_text(_DECISIONS_PIPELINE)
+    raw = root / "data" / "raw"
+    raw.mkdir(parents=True)
+    for name in ("same", "edited", "changed", "revisited", "recorded", "scored"):
+        (raw / f"{name}.txt").write_text(name)
+    _helper_repro(runner, "6 ran, 0 cached")
+    params = root / "params.yaml"
+    params.write_text('demo/recorded:\n  note: "x"\n')
+    _helper_repro(runner, "1 ran, 5 cached", "--no-commit")
+    params.unlink()
+    _helper_repro(runner, "0 ran, 6 cached")
+    (raw / "revisited.txt").write_text("revisited again")
+    _helper_repro(runner, "1 ran, 5 cached")
+    (raw / "revisited.txt").write_text("revisited")
+    output = root / "data" / "demo" / "edited.txt"
+    output.unlink()  # the output links to a read-only cache object
+    output.write_text("HAND EDITED")
+    (raw / "changed.txt").write_text("changed again")
+    pipeline = discovery.discover_pipeline(root)
+    assert pipeline is not None, "the project defines a pipeline"
+    metric_output = helpers.get_output_path("demo/scored", pipeline=pipeline)
+    metric_output.unlink()
+    metric_output.write_text('{"chars": 0}\n')
+
+
+def _helper_inputs_key(
+    pipeline: api.PipelineLike,
+    root: pathlib.Path,
+    stage: str,
+    params: dict[str, object],
+    *,
+    cached: bool = True,
+) -> str:
+    """The run key of the inputs of ``stage``, a stage of `_DECISIONS_PIPELINE` named for its
+    function, built here from those inputs and not by the code under test: the SHA-256 of the
+    JSON record of a run key (tests/test_run_history.py pins its encoding), holding the
+    fingerprint of the stage's code, ``params``, its one input, data/raw/<function>.txt, by that
+    input's name with the hash and executable bit of the bytes on disk there, and its one output,
+    under the stage's name, restorable from the run cache unless ``cached`` is false."""
+    function = stage.rpartition("/")[2]
+    raw = cache.hash_file_record(
+        root / "data" / "raw" / f"{function}.txt", view=disk.DISK, published=None
+    )
+    record = {
+        "code_manifest": pipeline.ensure_fingerprint(stage),
+        "deps": [[f"{function}.txt", None, raw["hash"], raw["isexec"]]],
+        "directories": "listing",
+        "files": "isexec",
+        "out_specs": [[stage, cached]],
+        "params": params,
+    }
+    return hashlib.sha256(
+        json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def test_commit_with_no_stage_named_commits_exactly_what_stage_decisions_does_not_skip_or_restore(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """A bare `pivot commit` commits each stage that `pivot.api.stage_decisions` with
+    `single_stage` and no target (as `pivot run` naming every stage decides them) neither skips
+    nor restores, a stage whose metric output was edited by hand under its matching lock
+    included, and the stage whose lock matches while it holds a `--no-commit` record. No stage
+    here reads another, so each decision is the one commit makes deciding the stage alone; where
+    one does, the decisions differ
+    (``test_commit_decides_each_stage_of_a_chain_alone_from_the_workspace_bytes``). Each lock it
+    writes records the run key of the stage's inputs on disk (``_helper_inputs_key``), which
+    `stage_decisions` gave the stage before and gives it as it skips it after. The stages it
+    skips or restores, and their locks, it leaves as they are, an output edited by hand
+    included."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_one_stage_per_decision(runner, root)
+        pipeline = discovery.discover_pipeline(root)
+        assert pipeline is not None, "the project defines a pipeline"
+        decisions = api.stage_decisions(pipeline, single_stage=True)
+        with state.StateDB(root / ".pivot", readonly=True) as db:
+            assert db.get_no_commit_record("demo/recorded") is not None
+        left = ("same", "edited")
+        locks_before = {name: _helper_lock_bytes(root, name) for name in left}
+
+        result = runner.invoke(cli.cli, ["commit"])
+
+        outcomes = {row["stage"]: row["outcome"] for row in decisions}
+        assert outcomes == {
+            "demo/same": "skip",
+            "demo/edited": "restore",
+            "demo/changed": "run",
+            "demo/revisited": "run_cache",
+            "demo/recorded": "skip",
+            "demo/scored": "run",
+        }
+        committed = {
+            stage for stage, outcome in outcomes.items() if outcome not in ("skip", "restore")
+        } | {"demo/recorded"}
+        assert result.exit_code == 0, result.output
+        keys = {
+            "demo/changed": _helper_inputs_key(pipeline, root, "demo/changed", {}),
+            "demo/revisited": _helper_inputs_key(pipeline, root, "demo/revisited", {}),
+            "demo/recorded": _helper_inputs_key(pipeline, root, "demo/recorded", {"note": ""}),
+            "demo/scored": _helper_inputs_key(pipeline, root, "demo/scored", {}, cached=False),
+        }
+        assert {row["stage"]: row["run_key"] for row in decisions if row["stage"] in committed} == (
+            keys
+        ), decisions
+        after = api.stage_decisions(pipeline, single_stage=True)
+        assert {row["stage"]: row["outcome"] for row in after} == {
+            **outcomes,
+            **dict.fromkeys(committed, "skip"),
+        }, after
+        assert {row["stage"]: row["run_key"] for row in after if row["stage"] in committed} == (
+            keys
+        ), after
+        assert {stage for stage in outcomes if f"  {stage}\n" in result.output} == committed
+        assert {name: _helper_lock_bytes(root, name) for name in left} == locks_before
+        assert (root / "data" / "demo" / "edited.txt").read_text() == "HAND EDITED"
+        with state.StateDB(root / ".pivot", readonly=True) as db:
+            assert db.get_no_commit_record("demo/recorded") is None
+
+
+_THREE_STAGE_PIPELINE = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def a(text: str) -> str:
+    return text.upper()
+
+
+@stage
+def b(text: str) -> str:
+    return text + "!"
+
+
+@stage
+def c(text: str) -> str:
+    return text + "?"
+
+
+with Pipeline("test") as pipeline:
+    c(b(a(pipeline.input("input.txt"))))
+"""
+"""test/a reads data/raw/input.txt, test/b reads test/a's output, test/c reads test/b's."""
+
+_THREE_STAGE_METRIC_PIPELINE = _THREE_STAGE_PIPELINE.replace(
+    "from pivot import Pipeline, stage",
+    "from typing import Annotated\n\nfrom pivot import Pipeline, metric, stage",
+).replace(
+    'def c(text: str) -> str:\n    return text + "?"',
+    'def c(text: str) -> Annotated[dict[str, int], metric]:\n    return {"chars": len(text)}',
+)
+
+_THREE_STAGES = ("test/a", "test/b", "test/c")
+
+
+def _helper_edit_by_hand(output: pathlib.Path) -> None:
+    output.unlink()  # the output links to a read-only cache object
+    output.write_text("HAND EDITED")
+
+
+def _helper_leave(output: pathlib.Path) -> None:
+    del output
+
+
+def _helper_edit_metric(output: pathlib.Path) -> None:
+    output.unlink()
+    output.write_text('{"chars": 0}\n')
+
+
+@pytest.mark.parametrize(
+    (
+        "pipeline_code",
+        "edited_stage",
+        "edit",
+        "alone",
+        "together",
+        "committed",
+        "a_text",
+        "edited_text",
+    ),
+    [
+        pytest.param(
+            _THREE_STAGE_PIPELINE,
+            "test/a",
+            _helper_edit_by_hand,
+            {"test/a": "restore", "test/b": "run", "test/c": "skip"},
+            {"test/a": "restore", "test/b": "skip", "test/c": "skip"},
+            {"test/b"},
+            "HAND EDITED",
+            "HAND EDITED",
+            id="a-output-edited",
+        ),
+        pytest.param(
+            _THREE_STAGE_PIPELINE,
+            "test/a",
+            _helper_leave,
+            dict.fromkeys(_THREE_STAGES, "skip"),
+            dict.fromkeys(_THREE_STAGES, "skip"),
+            set[str](),
+            "ALPHA",
+            "ALPHA",
+            id="control-no-edit",
+        ),
+        pytest.param(
+            _THREE_STAGE_METRIC_PIPELINE,
+            "test/c",
+            _helper_edit_metric,
+            {"test/a": "skip", "test/b": "skip", "test/c": "run"},
+            {"test/a": "skip", "test/b": "skip", "test/c": "run"},
+            {"test/c"},
+            "ALPHA",
+            '{"chars": 0}\n',
+            id="terminal-metric-edited",
+        ),
+    ],
+)
+def test_commit_decides_each_stage_of_a_chain_alone_from_the_workspace_bytes(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    pipeline_code: str,
+    edited_stage: str,
+    edit: Callable[[pathlib.Path], None],
+    alone: dict[str, str],
+    together: dict[str, str],
+    committed: set[str],
+    a_text: str,
+    edited_text: str,
+) -> None:
+    """Commit judges each stage against the workspace bytes without applying its producer's
+    restore. A cached output edited by hand is decided `restore`: commit neither commits its stage
+    nor restores the output, which keeps the edited bytes, and it commits the consumer whose input
+    those bytes changed. An edited terminal metric, which is not cached, is committed even when its
+    code, params, dependency hashes and output identities match the lock.
+    """
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(pipeline_code)
+        raw = root / "data" / "raw" / "input.txt"
+        raw.parent.mkdir(parents=True)
+        raw.write_text("alpha")
+        _helper_repro(runner, "3 ran, 0 cached")
+        pipeline = discovery.discover_pipeline(root)
+        assert pipeline is not None, "the project defines a pipeline"
+        output_a = helpers.get_output_path("test/a", pipeline=pipeline)
+        edited_output = helpers.get_output_path(edited_stage, pipeline=pipeline)
+        edit(edited_output)
+        decided_alone = {
+            stage: {
+                row["stage"]: row["outcome"]
+                for row in api.stage_decisions(pipeline, [stage], single_stage=True)
+            }[stage]
+            for stage in _THREE_STAGES
+        }
+        decided_together = {
+            row["stage"]: row["outcome"] for row in api.stage_decisions(pipeline, single_stage=True)
+        }
+        with state.StateDB(root / ".pivot", readonly=True) as db:
+            recorded = {
+                stage for stage in _THREE_STAGES if db.get_no_commit_record(stage) is not None
+            }
+        locks = {
+            stage: lock.StageLock(stage, root / ".pivot" / "stages").path for stage in _THREE_STAGES
+        }
+        locks_before = {stage: path.read_bytes() for stage, path in locks.items()}
+
+        result = runner.invoke(cli.cli, ["commit"])
+
+        assert result.exit_code == 0, result.output
+        assert (decided_alone, decided_together, recorded) == (alone, together, set())
+        expected = {
+            stage for stage, outcome in decided_alone.items() if outcome not in ("skip", "restore")
+        } | recorded
+        assert expected == committed
+        assert {stage for stage in _THREE_STAGES if f"  {stage}\n" in result.output} == committed, (
+            result.output
+        )
+        assert {
+            stage for stage, path in locks.items() if path.read_bytes() != locks_before[stage]
+        } == committed
+        assert output_a.read_text() == a_text
+        assert edited_output.read_text() == edited_text
+
+
+def test_commit_of_a_left_no_commit_record_keeps_the_code_its_lock_records(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, projects: helpers.SharedProjects
 ) -> None:
     """The outputs the lock records came from the code it records, so committing them over a stale
     record keeps that code, not the code on disk now: after an edit to the stage, the next run runs
     it."""
     with isolated_pivot_dir(runner, tmp_path) as root:
-        _helper_stale_record(runner, root)
+        _helper_stale_record(projects, root)
         (root / "pipeline.py").write_text(_COPY_PIPELINE.replace("text.upper()", "text.lower()"))
 
         result = runner.invoke(cli.cli, ["commit", "demo/copy"])
@@ -1253,14 +1654,17 @@ def test_commit_refuses_when_only_a_param_that_changes_no_output_differs_from_th
 
 @pytest.mark.parametrize("how", _HOW)
 def test_commit_refuses_a_no_commit_run_whose_input_mode_changed_since(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path, how: _NoCommitSetup
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
+    how: _NoCommitSetup,
 ) -> None:
     """The `--no-commit` run read input.txt without its executable bit. A `chmod` that gives the
     input that bit, its bytes the same, is an input change: `pivot commit`, named or bare,
     refuses the stage, naming the input, and writes no lock and no run-cache row; the next run
     runs the stage."""
     with isolated_pivot_dir(runner, tmp_path) as root:
-        _helper_no_commit_run(runner, root, how)
+        _helper_no_commit_run(projects, root, how)
         lock_before = _helper_lock_bytes(root)
         rows_before = _helper_run_cache_rows(root)
         raw = root / "data" / "raw" / "input.txt"
@@ -1280,13 +1684,13 @@ def test_commit_refuses_a_no_commit_run_whose_input_mode_changed_since(
 
 
 def test_commit_after_an_output_mode_edit_records_the_bit_on_disk(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, projects: helpers.SharedProjects
 ) -> None:
     """A `chmod` that gives the output of a `--no-commit` run the executable bit makes it another
     output than the run wrote, as an edit does: `pivot commit` records the output as it is on
     disk, its bit included (the "trust me" commit), and the next run is cached."""
     with isolated_pivot_dir(runner, tmp_path) as root:
-        _helper_no_commit_run(runner, root, _NoCommitSetup((), "1 ran, 0 cached"))
+        _helper_no_commit_run(projects, root, _NoCommitSetup((), "1 ran, 0 cached"))
         output = root / "data" / "demo" / "copy.txt"
         output.chmod(output.stat().st_mode | stat.S_IXUSR)
         output_hash, _ = cache.hash_file(output)
@@ -1315,6 +1719,7 @@ def test_commit_after_an_output_mode_edit_records_the_bit_on_disk(
 def test_commit_refuses_a_no_commit_record_without_bits(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
     how: _NoCommitSetup,
     removed: tuple[str, ...],
     replaced: dict[str, object],
@@ -1324,7 +1729,7 @@ def test_commit_refuses_a_no_commit_record_without_bits(
     the stage, saying that an older Pivot wrote the record, and writes no lock. A bit map that is
     not one of booleans reads as absent, so the commit refuses the same way."""
     with isolated_pivot_dir(runner, tmp_path) as root:
-        _helper_no_commit_run(runner, root, how)
+        _helper_no_commit_run(projects, root, how)
         lock_before = _helper_lock_bytes(root)
         with state.StateDB(root / ".pivot") as db:
             stored = db.get_raw(b"nocommit:demo/copy")
@@ -1398,6 +1803,22 @@ with Pipeline("demo") as pipeline:
 """
 
 
+def _helper_reported(output: str) -> dict[str, list[str]]:
+    """The stages `pivot commit`'s report lists, by the first word of the line heading their list
+    ("Committed", "Failed")."""
+    reported = dict[str, list[str]]()
+    listed: list[str] | None = None
+    for line in output.splitlines():
+        heading = line.split(" ", 1)[0]
+        if heading in ("Committed", "Failed"):
+            listed = reported.setdefault(heading, [])
+        elif listed is not None and line.startswith("  "):
+            listed.append(line.strip())
+        else:
+            listed = None
+    return reported
+
+
 @pytest.mark.parametrize("modes", ["hardlink", "symlink"])
 def test_commit_fails_only_the_stage_whose_file_its_cache_object_cannot_link(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path, modes: str
@@ -1427,8 +1848,10 @@ def test_commit_fails_only_the_stage_whose_file_its_cache_object_cannot_link(
         result = runner.invoke(cli.cli, ["commit"])
 
         assert result.exit_code == 1, result.output
-        assert "Committed 1 stage(s):\n  demo/note\n" in result.output, result.output
-        assert "Failed 1 stage(s):\n  demo/script\n" in result.output, result.output
+        assert _helper_reported(result.output) == {
+            "Committed": ["demo/note"],
+            "Failed": ["demo/script"],
+        }, result.output
         refusal = (
             f"Stage 'demo/script': cannot commit output demo/script: Cache object {cache_object} "
             + f"is recorded non-executable, but {script} needs isexec=True. — skipping"
@@ -1441,6 +1864,302 @@ def test_commit_fails_only_the_stage_whose_file_its_cache_object_cannot_link(
         assert stat.S_IMODE(cache_object.stat().st_mode) == 0o444
         assert _helper_lock_bytes(root, "script") is None
         assert _helper_lock_bytes(root, "note") is not None
+
+
+_SUFFIXED_PIPELINE = """\
+from pivot import Pipeline, StageParams, stage
+
+
+class SuffixParams(StageParams):
+    suffix: str = ""
+
+
+@stage
+def script(text: str, params: SuffixParams) -> str:
+    return text + params.suffix
+
+
+@stage
+def note(text: str, params: SuffixParams) -> str:
+    return text.upper() + params.suffix
+
+
+with Pipeline("demo") as pipeline:
+    script(pipeline.input("input.txt"), params=SuffixParams())
+    note(pipeline.input("input.txt"), params=SuffixParams())
+"""
+
+
+def _helper_suffixed_outputs(root: pathlib.Path) -> None:
+    """`_SUFFIXED_PIPELINE`, its input and both outputs on disk as a run with no params.yaml
+    writes them, and no lock."""
+    (root / "pipeline.py").write_text(_SUFFIXED_PIPELINE)
+    raw = root / "data" / "raw" / "input.txt"
+    raw.parent.mkdir(parents=True)
+    raw.write_text("echo hi\n")
+    outputs = root / "data" / "demo"
+    outputs.mkdir(parents=True)
+    (outputs / "script.txt").write_text("echo hi\n")
+    (outputs / "note.txt").write_text("ECHO HI\n")
+
+
+def _helper_invalid_params(root: pathlib.Path) -> None:
+    """params.yaml gives demo/script a value its params class rejects."""
+    (root / "params.yaml").write_text("demo/script:\n  suffix: 3\n")
+
+
+def _helper_lock_path_a_directory(root: pathlib.Path) -> None:
+    """demo/script's lock path is a directory, so its lock cannot be read."""
+    (root / ".pivot" / "stages" / "demo" / "script.lock").mkdir(parents=True)
+
+
+def _helper_kind(path: pathlib.Path) -> str:
+    """What is at ``path``: "directory", "file" or "nothing"."""
+    if path.is_dir():
+        return "directory"
+    return "file" if path.exists() else "nothing"
+
+
+@pytest.mark.parametrize(
+    ("make", "error", "script_lock"),
+    [
+        pytest.param(
+            _helper_invalid_params,
+            "Stage 'demo/script': Invalid params.yaml: field 'suffix' value 3 is invalid for "
+            + "SuffixParams:",
+            "nothing",
+            id="params_do_not_validate",
+        ),
+        pytest.param(
+            _helper_lock_path_a_directory,
+            "Stage 'demo/script': Is a directory",
+            "directory",
+            id="lock_cannot_be_read",
+        ),
+    ],
+)
+def test_commit_fails_only_the_stage_a_run_fails_alone(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    make: Callable[[pathlib.Path], None],
+    error: str,
+    script_lock: str,
+) -> None:
+    """``make`` gives demo/script params that do not validate, or a lock that cannot be read,
+    which a run fails that stage alone for. `pivot commit` fails demo/script, naming the error,
+    still commits demo/note after it, reports both and exits 1, and leaves demo/script's lock
+    path as ``make`` left it (``script_lock``): no lock is written, and a directory stays."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_suffixed_outputs(root)
+        make(root)
+
+        result = runner.invoke(cli.cli, ["commit"])
+
+        assert result.exit_code == 1, result.output
+        assert _helper_reported(result.output) == {
+            "Committed": ["demo/note"],
+            "Failed": ["demo/script"],
+        }, result.output
+        assert error in " ".join(result.output.split()), result.output
+        assert _helper_kind(root / ".pivot" / "stages" / "demo" / "script.lock") == script_lock
+        assert _helper_lock_bytes(root, "note") is not None
+
+
+def _helper_errors(stderr: str) -> list[str]:
+    return [line for line in stderr.splitlines() if line.startswith("Error: ")]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes through any file mode")
+@pytest.mark.parametrize(
+    "args",
+    [pytest.param(["commit"], id="bare"), pytest.param(["commit", "demo/script"], id="named")],
+)
+def test_commit_refuses_with_the_runs_line_where_the_state_database_cannot_be_written(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, args: list[str]
+) -> None:
+    """Both stages committed, then their input changed, and the state database's data file made
+    read-only, as in a replica copied from another user: `pivot repro` refuses before any stage
+    in one line, and `pivot commit`, bare or naming a stage, refuses with that line before it
+    records any stage."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_suffixed_outputs(root)
+        first = runner.invoke(cli.cli, ["commit"])
+        assert first.exit_code == 0, first.output
+        (root / "data" / "raw" / "input.txt").write_text("echo bye\n")
+        locks = {stage: _helper_lock_bytes(root, stage) for stage in ("script", "note")}
+        data = root / ".pivot" / "state.lmdb" / "data.mdb"
+        data.chmod(0o444)
+        try:
+            ran = runner.invoke(cli.cli, ["repro"])
+            committed = runner.invoke(cli.cli, args)
+        finally:
+            data.chmod(0o644)
+
+        refused = _helper_errors(ran.stderr)
+        assert (ran.exit_code, len(refused)) == (1, 1), ran.output
+        assert "this user cannot open the state database to write" in refused[0], ran.output
+        assert (committed.exit_code, _helper_errors(committed.stderr)) == (1, refused), (
+            committed.output
+        )
+        assert _helper_reported(committed.output) == {}, committed.output
+        assert {stage: _helper_lock_bytes(root, stage) for stage in locks} == locks
+
+
+_GROW_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, incremental, stage
+
+
+@stage
+def grow(raw: str, previous: str) -> Annotated[str, incremental]:
+    return previous + raw
+
+
+with Pipeline("p") as pipeline:
+    grow(pipeline.input("in.txt"), pipeline.previous())
+"""
+"""`p/grow` appends its input to the output it wrote last: an incremental file output."""
+
+
+def _helper_grow_lock(root: pathlib.Path) -> pathlib.Path:
+    return root / ".pivot" / "stages" / "p" / "grow.lock"
+
+
+def _helper_restart_refused(
+    runner: click.testing.CliRunner, root: pathlib.Path, *, no_commit_record: bool
+) -> None:
+    """Run `p/grow`, with ``no_commit_record`` run it again with `--no-commit` on a new input,
+    then rewrite its lock as an older pivot writes it (the same entries at the top level, under
+    schema 2), with this pivot's restart proof still beside it: each decision of `p/grow`
+    refuses it."""
+    (root / "pipeline.py").write_text(_GROW_PIPELINE)
+    raw = root / "data" / "raw" / "in.txt"
+    raw.parent.mkdir(parents=True)
+    raw.write_text("a")
+    first = runner.invoke(cli.cli, ["repro"])
+    assert first.exit_code == 0, first.output
+    if no_commit_record:
+        raw.write_text("b")
+        pending = runner.invoke(cli.cli, ["repro", "--no-commit"])
+        assert pending.exit_code == 0, pending.output
+    document = yaml.safe_load(_helper_grow_lock(root).read_text())
+    document.update(document.pop("records", {}))
+    document["schema_version"] = 2
+    _helper_grow_lock(root).write_text(yaml.safe_dump(document, sort_keys=False))
+
+
+@pytest.mark.parametrize("no_commit_record", [False, True], ids=["lock", "no-commit-record"])
+def test_bare_commit_fails_a_stage_stage_decisions_names_cannot_run(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, no_commit_record: bool
+) -> None:
+    """An older pivot rewrote `p/grow`'s lock with this pivot's restart proof beside it, with or
+    without a `--no-commit` run's record left for it: `stage_decisions` names it cannot_run. A
+    bare `pivot commit` fails it with that decision's reason, exits 1 and leaves its lock and
+    record as they were."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_restart_refused(runner, root, no_commit_record=no_commit_record)
+        pipeline = discovery.discover_pipeline(root)
+        assert pipeline is not None, "the project defines a pipeline"
+        (decided,) = api.stage_decisions(pipeline)
+        lock_before = _helper_grow_lock(root).read_bytes()
+
+        result = runner.invoke(cli.cli, ["commit"])
+
+        assert decided["outcome"] == "cannot_run", decided
+        assert result.exit_code == 1, result.output
+        assert _helper_reported(result.output) == {"Failed": ["p/grow"]}, result.output
+        flat = " ".join(result.output.split())
+        assert f"Stage 'p/grow': {' '.join(decided['reason'].split())}" in flat, result.output
+        assert _helper_grow_lock(root).read_bytes() == lock_before
+        with state.StateDB(root / ".pivot", readonly=True) as db:
+            assert (db.get_no_commit_record("p/grow") is not None) == no_commit_record
+
+
+def _helper_locks_a_file(root: pathlib.Path) -> None:
+    """A regular file stands where the state directory's artifact-lock directory goes."""
+    locks = root / ".pivot" / "locks"
+    shutil.rmtree(locks, ignore_errors=True)
+    locks.write_text("")
+
+
+def _helper_script_output_lock_a_directory(root: pathlib.Path) -> None:
+    """A directory stands where the artifact lock file of demo/script's output goes."""
+    pipeline = discovery.discover_pipeline(root)
+    assert pipeline is not None, "the project defines a pipeline"
+    outs = pipeline.get_stage("demo/script")["outs"]
+    for request in artifact_lock.expand_lock_requests({}, outs, root):
+        artifact_lock.lock_path(root / ".pivot" / "locks", request["key"]).mkdir(parents=True)
+
+
+@pytest.mark.parametrize(
+    ("make", "reported"),
+    [
+        pytest.param(
+            _helper_locks_a_file,
+            {"Failed": ["demo/script", "demo/note"]},
+            id="lock_directory_a_file",
+        ),
+        pytest.param(
+            _helper_script_output_lock_a_directory,
+            {"Committed": ["demo/note"], "Failed": ["demo/script"]},
+            id="lock_file_a_directory",
+        ),
+    ],
+)
+def test_bare_commit_fails_a_stage_whose_artifact_locks_cannot_be_taken(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    make: Callable[[pathlib.Path], None],
+    reported: dict[str, list[str]],
+) -> None:
+    """Both stages committed, then demo/note's params changed, so a bare commit takes it again,
+    and ``make`` leaves the artifact locks of demo/script, or of both stages, impossible to take:
+    a run fails each such stage where it takes them, before its decision, and `stage_decisions`
+    names it cannot_run with that error, demo/script though its lock is current. A bare
+    `pivot commit` fails each with that same reason, commits the others, exits 1 and leaves
+    demo/script's lock as it was."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_suffixed_outputs(root)
+        first = runner.invoke(cli.cli, ["commit"])
+        assert first.exit_code == 0, first.output
+        (root / "params.yaml").write_text("demo/note:\n  suffix: '!'\n")
+        script_lock = _helper_lock_bytes(root, "script")
+        make(root)
+        pipeline = discovery.discover_pipeline(root)
+        assert pipeline is not None, "the project defines a pipeline"
+        decided = {row["stage"]: row for row in api.stage_decisions(pipeline)}
+
+        result = runner.invoke(cli.cli, ["commit"])
+
+        failed = reported["Failed"]
+        assert {name: decided[name]["outcome"] for name in failed} == dict.fromkeys(
+            failed, "cannot_run"
+        ), decided
+        assert result.exit_code == 1, result.output
+        assert _helper_reported(result.output) == reported, result.output
+        flat = " ".join(result.output.split())
+        for name in failed:
+            line = f"Stage '{name}': {' '.join(decided[name]['reason'].split())}"
+            assert line in flat, result.output
+        assert _helper_lock_bytes(root, "script") == script_lock
+
+
+def test_named_commit_still_commits_a_stage_whose_lock_an_older_pivot_rewrote(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """`pivot commit p/grow` names the stage, so it records the outputs on disk without asking
+    the decision: the restart proof refuses nothing, and the lock it writes is this pivot's."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_restart_refused(runner, root, no_commit_record=False)
+
+        result = runner.invoke(cli.cli, ["commit", "p/grow"])
+
+        assert result.exit_code == 0, result.output
+        assert _helper_reported(result.output) == {"Committed": ["p/grow"]}, result.output
+        written = lock.StageLock("p/grow", _helper_grow_lock(root).parent.parent).read(foresee=None)
+        assert written is not None
+        assert "older_format" not in written, written
 
 
 # =============================================================================
@@ -1460,6 +2179,19 @@ def _helper_next_second() -> None:
         time.sleep(0.05)
 
 
+def _helper_filled_history(root: pathlib.Path, home: pathlib.Path) -> None:
+    """demo/copy run `_RETENTION` times, over another input each time, with the run history
+    kept to `_RETENTION` runs: the history is full."""
+    (root / ".pivot" / "config.yaml").write_text(f"core:\n  run_history_retention: {_RETENTION}\n")
+    (root / "pipeline.py").write_text(_ONE_INPUT_PIPELINE)
+    raw = root / "data" / "raw" / "input.txt"
+    raw.parent.mkdir(parents=True)
+    for index in range(_RETENTION):
+        raw.write_text(f"before {index}")
+        filled = helpers.ok(helpers.run_pivot(root, home, "repro"))
+        assert "1 ran, 0 cached" in filled, filled
+
+
 @pytest.mark.parametrize(
     ("target", "later_runs", "summary"),
     [
@@ -1472,6 +2204,7 @@ def _helper_next_second() -> None:
 def test_a_committed_row_lives_as_long_as_a_runs_row_of_its_age(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
     target: tuple[tuple[str, ...], ...],
     later_runs: int,
     summary: str,
@@ -1482,16 +2215,8 @@ def test_a_committed_row_lives_as_long_as_a_runs_row_of_its_age(
     `run` controls), so a return to the committed state after one later run restores the stage
     from the run cache; after retention + 1 later runs it drops both rows, and the stage runs."""
     with isolated_pivot_dir(runner, tmp_path) as root:
-        (root / ".pivot" / "config.yaml").write_text(
-            f"core:\n  run_history_retention: {_RETENTION}\n"
-        )
-        (root / "pipeline.py").write_text(_ONE_INPUT_PIPELINE)
+        projects.isolated_project("filled-history", _helper_filled_history, root)
         raw = root / "data" / "raw" / "input.txt"
-        raw.parent.mkdir(parents=True)
-        for index in range(_RETENTION):
-            raw.write_text(f"before {index}")
-            filled = runner.invoke(cli.cli, ["repro"])
-            assert "1 ran, 0 cached" in filled.output, filled.output
         raw.write_text("target")
         for args in target:
             reached = runner.invoke(cli.cli, list(args))
@@ -1507,6 +2232,107 @@ def test_a_committed_row_lives_as_long_as_a_runs_row_of_its_age(
 
         assert summary in back.output, back.output
         assert (root / "data" / "demo" / "copy.txt").read_text() == "TARGET"
+
+
+# =============================================================================
+# Mapped stages: commit removes nothing
+# =============================================================================
+
+
+# p/count is mapped over p/plan's files, each instance writing data/p/count@<key>.yaml
+_COUNTED = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, loaders, stage
+
+
+@stage
+def plan(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+@stage
+def count(entry: dict[str, int]) -> dict[str, int]:
+    return {"count": 1}
+
+
+with Pipeline("p") as pipeline:
+    count(pipeline.map(plan(pipeline.input("plan.yaml", t=dict[str, int]))))
+"""
+
+# p/count registered again under the same name with no map, reading p/plan's whole directory;
+# p/look reads what p/count@a wrote and writes a directory, and p/use is mapped over its files
+_LOOKED_OVER = """\
+import pathlib
+from typing import Annotated
+
+from pivot import Pipeline, directory, loaders, stage
+
+
+@stage
+def plan(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+@stage
+def count(files: dict[str, dict[str, int]]) -> dict[str, int]:
+    return {"count": len(files)}
+
+
+@stage
+def look(
+    seen: pathlib.Path,
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {"y.yaml": {"value": int(seen.exists())}}
+
+
+@stage
+def use(entry: dict[str, int]) -> dict[str, int]:
+    return entry
+
+
+with Pipeline("p") as pipeline:
+    count(plan(pipeline.input("plan.yaml", t=dict[str, int])))
+    use(pipeline.map(look(pipeline.input("seen", path="data/p/count@a.yaml", t=pathlib.Path))))
+"""
+
+
+def test_bare_commit_commits_a_mapped_stage_over_a_reader_of_an_old_instances_output(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """p/count was mapped over p/plan's files and is not now, so p/count@a is an instance a run
+    removes before any stage. p/look reads p/count@a's output, which `pivot commit` leaves on
+    disk, as it removes nothing: it commits p/count and p/look, then expands p/use, mapped over
+    p/look's directory, as a run would, removing nothing either, and commits p/use@y."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(_COUNTED)
+        (root / "data" / "raw").mkdir(parents=True)
+        (root / "data" / "raw" / "plan.yaml").write_text("a: 1\n")
+        (root / "data" / "p" / "plan").mkdir(parents=True)
+        (root / "data" / "p" / "plan" / "a.yaml").write_text("value: 1\n")
+        seen = root / "data" / "p" / "count@a.yaml"
+        seen.write_text("count: 1\n")
+        for target in ("p/plan", "p/count"):
+            committed = runner.invoke(cli.cli, ["commit", target])
+            assert committed.exit_code == 0, committed.output
+        (root / "pipeline.py").write_text(_LOOKED_OVER)
+        (root / "data" / "p" / "count.yaml").write_text("count: 1\n")
+        (root / "data" / "p" / "look").mkdir()
+        (root / "data" / "p" / "look" / "y.yaml").write_text("value: 1\n")
+        (root / "data" / "p" / "use@y.yaml").write_text("value: 1\n")
+
+        result = runner.invoke(cli.cli, ["commit"])
+        locks = sorted(path.name for path in (root / ".pivot" / "stages" / "p").glob("*.lock"))
+        kept = seen.is_file()
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == "Committed 3 stage(s):\n  p/count\n  p/look\n  p/use@y\n"
+    assert locks == ["count.lock", "count@a.lock", "look.lock", "plan.lock", "use@y.lock"]
+    assert kept, "commit removes no instance"
 
 
 # =============================================================================

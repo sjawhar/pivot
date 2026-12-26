@@ -17,8 +17,6 @@ Each kind of entry has a prefix constant at the top of `state.py`:
 |--------|-------------|
 | `hash:` | the absolute path as given (`os.fsencode(os.path.abspath(path))`) → `(mtime_ns, size, dev, inode)` from a `stat()` that follows symlinks, and the content hash |
 | `inode:` | `(st_dev, st_ino)` → the `hash:` key of one path with that identity; served only after the stat and the recorded path's device, inode and change time match |
-| `gen:` | artifact identity (`stage` or `stage:key`) → output generation counter |
-| `dep:` | `stage:dep_identity` → the dependency's generation when the stage ran; a file of a directory output records its directory's identity |
 | `runcache:` | `stage:input_hash` → the run's output hashes (`run_history.RunCacheEntry`), filed under the run's ID (`pivot commit`: a new ID of no recorded run; a row restored from the remote's run cache: `__remote__`) |
 | `run:` | run id → run history manifest; `StateDB.prune_runs` keeps the newest `core.run_history_retention` runs, and the `runcache:` rows `run_history.run_cache_keeps` keeps: a row no run filed (`__` prefix), a kept run's, or one whose ID carries a time no older than the oldest kept run's |
 | `sm:` | fingerprint manifest cache (stage manifests and source maps); best-effort, never needed for correctness |
@@ -28,8 +26,9 @@ Each kind of entry has a prefix constant at the top of `state.py`:
 | `nocommit:` | stage → `types.NoCommitRecord`: what the stage's outputs hold that no lock records yet |
 
 A file-hash key costs no system call to build; the stat in its value decides whether the cached
-hash still applies, so a link re-pointed at another file no longer matches. Generation keys use
-the artifact identity, so they stay the same wherever an output's path points.
+hash still applies, so a link re-pointed at another file no longer matches.
+StateDB holds no output or dependency generation state. An old lock's `dep_generations` key is
+ignored, with no migration; run-cache keys do not depend on it.
 
 A `nocommit:` record holds a `--no-commit` run's code manifest, the inputs it read (dependency
 hashes and params), its output hashes and paths, each single file's executable bit among its
@@ -39,7 +38,7 @@ inputs and outputs (`dep_isexec`, `output_isexec`), and its `reads`, for `pivot 
 that membership, never the name alone. Each writer replaces only its own keys, in one write
 transaction; a run replaces all of its keys, so an earlier run's `reads` or `instance_of` never
 stays beside a later run's outputs. A committed run that skips a stage gives each of its records
-the `instance_of` it gives the lock (`worker.record_membership`), changing no other key. A
+the `instance_of` it gives the lock (`settle.record_membership`), changing no other key. A
 `--no-commit` run of an older Pivot replaces only the keys it knows, so after switching versions,
 run the stage again with this Pivot before `pivot commit`; a record with no bit maps is an older
 Pivot's, and `pivot commit` refuses its stage. The reader validates each key on its
@@ -57,7 +56,7 @@ and `pivot gc` keeps the objects it names (`gc._run_cache_keys`). The remote's o
 
 A write waits for `StateDB._write_transaction` up to the StateDB's `write_timeout` (30 s by
 default); a best-effort hash-cache save waits `_WRITE_BACK_TIMEOUT` (2 s). The worker/coordinator
-split and the generation counters are in [Execution Model](execution.md#statedb-architecture).
+split is described in [Execution Model](execution.md#statedb-architecture).
 
 `StateDB.save_ast_hash_many` and `StateDB.put_raw_many` accept iterable rows. An empty sized
 input returns before opening a transaction. Lazy rows are consumed only inside the write
@@ -74,8 +73,8 @@ Every command that hashes, commits or restores a workspace file saves its hash, 
   `state.FileHashBatch`, which writes once per state directory. A stage output's entry goes to
   the StateDB of the output stage's state directory; any other path's to the configured one.
 - A worker returns its entries in `DeferredWrites.file_hash_entries`
-  (`cache.deferred_file_hash_entries`). In a normal run they share the run's own transaction with
-  the stage's generations; under `--no-commit` the coordinator saves them best-effort.
+  (`cache.deferred_file_hash_entries`). In a normal run they share the run's transaction with
+  its run-cache entry and other deferred records; under `--no-commit` hashes are saved best-effort.
 - Every `hash:` write also writes the `inode:` entries, after the hash entries. Which filesystems
   the identity index trusts is decided in `storage/mounts.py`, from `/proc/self/mountinfo`. A
   process reads that table once (`mounts.read_mounts`), not once per StateDB, and again only
@@ -100,8 +99,8 @@ Every command that hashes, commits or restores a workspace file saves its hash, 
 - An input hash taken from a record (a tracked directory's `.pvt`, in explain's `--allow-missing`
   fallback) goes through `WorkspaceStore.recorded_input_hash`, which filters the whole listing
   with `cache.filter_listing`. When that listing is missing, the `.pvt`'s whole hash stands.
-- A dependency on a stage's directory output is the producer's whole output hash
-  (`explain.producer_output_hashes`).
+- A dependency on a stage's directory output is the producer's whole output hash, from its
+  decided result in the run or the prediction (`decision_inputs.Producers`).
 - `push`, `fetch` and `pull` of a target transfer one set, `sync.get_target_hashes`: what
   `pivot checkout` of the target restores, the objects its lock lists under `reads`, and a mapped
   stage instance's producer listing.
@@ -115,13 +114,13 @@ Every command that hashes, commits or restores a workspace file saves its hash, 
 `track.discover_pvt_files` walks the whole project as `os.walk` does and considers every `.pvt`
 candidate. A candidate whose own sidecar name (`<name>.pvt`) exists as a directory entry is data;
 discovery reads the remaining file candidates as tracking metadata. The repro/run pre-flight
-(`executor/core.py` `verify_tracked_files`) records a memo: for
-each directory that changed at least 2 s before the walk, its subdirectory and `.pvt` names under
-its stamp (`st_dev`, `st_ino`, `st_mtime_ns`, `st_ctime_ns`). A later walk still stats each
-directory and lists only those whose stamp changed, or changed in the last 2 s. A stamp whose
-mtime and ctime are both whole seconds, or whose time does not fit signed 64-bit nanoseconds, is
-never trusted. The memo is used only where `storage/mounts.py` allows it: ext2/3/4, XFS, Btrfs,
-F2FS, ZFS, and tmpfs mounted with `inode64`.
+(`executor/core.py` `verify_tracked_files` with `writes`) records a memo: for each directory that
+changed at least 2 s before the walk, its subdirectory and `.pvt` names under its stamp
+(`st_dev`, `st_ino`, `st_mtime_ns`, `st_ctime_ns`). A later walk still stats each directory and
+lists only those whose stamp changed, or changed in the last 2 s. A stamp whose mtime and ctime
+are both whole seconds, or whose time does not fit signed 64-bit nanoseconds, is never trusted.
+The memo is used only where `storage/mounts.py` allows it: ext2/3/4, XFS, Btrfs, F2FS, ZFS, and
+tmpfs mounted with `inode64`.
 
 - Only the pre-flight writes the memo, through its descriptor under an `flock`, emptying it
   first: a walk that reads it meanwhile sees a prefix, which never parses. Every other caller only
@@ -149,9 +148,72 @@ sidecar a stage no pipeline declares records as its member (`member_skip.orphane
 A missing tracked path meets a stage's dependencies and outputs in both its forms, its absolute
 normalized path and its resolved path (`os.path.realpath`), and `Path.parts` in a `pygtrie.Trie`
 decides containment. `storage/path_forms.py` keeps the forms, the tries and the questions
-(`enclosing`, `held`, `overlapping`). Its callers are `engine/graph.py` (`_tracked_file_errors`,
-`_restore_creates`, `tracked_overlap`) and `ownership.tracked_output_refusal`; each docstring
-says its order of forms and questions.
+(`enclosing`, `held`, `overlapping`). Its callers include `engine/graph.py`
+(`_tracked_file_errors`), `ownership.tracked_output_refusal` and `workspace.Foreseen`; each
+docstring says its order of forms and questions.
+
+## The prediction's workspace view
+
+`storage/workspace.py` keeps the workspace a check reads (`state_dir.View`): the disk for the run
+(`disk.DISK`, in `storage/disk.py`, which the restore record reads the disk through as well), and
+for a prediction the disk as the run's earlier writes leave it (`workspace.Foreseen`). That view
+records each removal, restore and time set of the run (`workspace.Write`; a stage's share is
+`workspace.Effects.writes`) in the run's order, and a later walk replays a stage's writes where
+they landed (`Foreseen.apply`). Its restores are a record of their own,
+`storage/restore_record.py` (`restore_record.Restores`), with the restored entries
+(`restore_record.Restored`) and the listing rule. `storage/view_permissions.py` keeps disk
+permission reads separate: the owner write bits earlier chmods set, their status and access
+answers, and read-only mount checks.
+
+- A read whose resolution meets nothing the record holds makes the run's own call on the disk
+  (`os.stat`, `os.lstat`, `os.access`, `os.path.realpath`) for the path as given. Any other read
+  resolves the path one entry at a time through the record (`resolution.resolution`, through
+  `resolution.restored_resolution` where the record holds restores), which asks the restore
+  record what stands at each component (`Restores.mode`) and where a restore's link leads
+  (`Restores.link_target`).
+- A restored entry is keyed where its directory resolves, then its name, with how its restore
+  checks out each file (`restore_record.Checkout`: the mode, the cache object, the time a copy
+  keeps). Each symlink its checkout writes is also keyed at its target, so a read through the
+  link reaches the restore; where several restores link one cache object, removing one keeps the
+  object keyed to the last one left (`Restores.forget`). A file restore whose path already is
+  its checkout (`cache._already_checked_out`: a symlink resolving to the object, or the object's
+  own inode) leaves the entry as it stands, and the view records nothing there
+  (`Restored.unchanged`), so a read of the path finds the entry that stands, a link's own text
+  included.
+- A restored entry reads with the status its checkout leaves (`restore_record.Projected.status`):
+  a hard link is its object's inode, and the cache object or whole tree a symlink names is the
+  cache's own entry, both read on the disk; a copy is its own, writable by its owner (0o644 or
+  0o755), with the time it keeps; its size comes from its record (`Restored.size`, or its
+  listing entry), a symlink's is the length of the path it holds.
+- One query lists a directory as the run's writes leave it, `View.entries`: its names in sorted
+  name order, each with its type, from a restore's listing with the later restores inside it, less
+  each entry a later removal deletes, or from the disk less the entries the writes remove, with
+  those the restores inside it write; a directory a later restore below a removal, or below a
+  restore whose listing lacks it, makes again on its way counts. The removal model, the ownership
+  walk (`View.walk`), the lock listing and a child's records take their listings from it, and the
+  run's removal walk lists in the same order (`dir_entries.scandir_entries`). An entry whose type
+  the listing cannot read gives type 0 there: the lock listing leaves it out (`lock._listed_file`),
+  the ownership walk takes it for a file (`ownership._walk_viewed`), the run's removal walk and
+  the removal model unlink it (`removal._rmtree`, `removal._rmtree_problem`), and a child's
+  records key it (`view_finder.overlay_records`). The artifact hash lists through
+  `View.entries_strict` instead, which raises that type read's error, naming the entry, so the
+  hash fails rather than leave out a member. The run's memo walk of tracked files
+  (`track._list_directory`) lists the disk in the filesystem's own order
+  (`disk.DISK.entries_unsorted`), the order `os.walk` meets entries in.
+  `restore_record.written_listing` applies the writes inside a directory (`View.writes_inside`),
+  the shallower first, to its listing before them (a restore's or the disk walk's) for the hash
+  of a directory (`cache.hash_directory`, whose walk reads no entry a write replaces).
+  A directory made on the way to a restored entry starts empty, then receives those writes
+  once when its reader lists or hashes it.
+- A time set (`Foreseen.set_times`, `os.utime`) lands on the inode the path resolves to, so it
+  holds for each name of that inode, a hard link a later restore makes included, and for a copy
+  a later restore makes of it; on an entry only the record holds, until a later removal or
+  restore there.
+- A read that resolves through the record and does not reach its path raises the kernel's lookup
+  error (`Resolution.looked`: `ENOTDIR` past a file, `ENOENT` at a missing or removed entry), not
+  the error an open that makes the entry meets (`Resolution.made`, `View.resolve_problem`). A file
+  no restore leaves is read through the view (`View.unrestored_bytes`). An entry only the record
+  holds reports the device of the nearest directory above it that the disk can stat.
 
 ## Lock and listing files
 
@@ -167,22 +229,24 @@ says its order of forms and questions.
   wrote: `lock.SCHEMA_VERSION` stays 3, the entry reads as `isexec: None`, and `skip.check_stage`
   calls the stage changed with the reason `Lock written before Pivot recorded executable bits`
   when no other reason applies. A `.pvt` with no `isexec` reads as `false`. Every run key holds
-  each file dependency's bit and a marker of this key format (`run_history.compute_run_key`), so
+  each file dependency's bit and a marker of this key format (`run_history.stage_run_key`), so
   no local entry or remote row an older Pivot wrote is read.
 - A lock whose `schema_version` is below `lock.SCHEMA_VERSION` is read as it is, with one warning
   per process; a newer pivot's lock reads as missing.
 - A restart proof (`lock.restart_proof_path`) beside a lock an older pivot wrote means that pivot
-  may have restarted an incremental output; `lock.restart_proofs` refuses the stage in
-  `explain.get_stage_explanation` (status, verify) and in the engine before it schedules.
+  may have restarted an incremental output. One rule, `skip.restart_refusal`, refuses such a stage
+  unless forced: `skip.decide` gives it `cannot_run`, and a run refuses it before it starts any
+  stage (`incremental_checks.incremental_refusal`). Both read the proofs beside the stage's current
+  lock through `lock.current_lock_restart_reason`.
 - Directory listings stay beside the stage's current lock during a `core.state_dir` move.
   Transfer object discovery, including run-cache row pushes, passes the `StageLock` that read
   the lock to `remote.blobs.output_blobs`. If its listing is missing, a listing in the other
   state directory is used only when its bytes match the recorded hash; otherwise the cache's
   copy is read. Explain and mapped expansion locate the current lock with
   `lock.current_stages_dir`.
-- A worker that commits execution or a local/remote row restore returns `lock_written=True`.
-  The coordinator records that lock as current before mapped expansion or completion push,
-  and keeps the record until completion pushes finish. A `--no-commit` run returns no such flag.
+- A worker that commits execution, or a coordinator settle that commits a local/remote row
+  restore, returns `lock_written=True`. The coordinator records that lock as current before
+  mapped expansion or completion push, until pushes finish. `--no-commit` returns no such flag.
 - Every listing read follows `listing._resolve`: a committed listing is taken only when it hashes
   to the recorded hash and equals the cache's copy, if there is one. `listing.OnStale` chooses
   what a stale one does: `REFUSE` for `pivot verify`, `QUIET` for a stage the command does not run.
@@ -194,7 +258,11 @@ says its order of forms and questions.
   copy does not hash to the hash it is stored under, `ListingRecordMismatchError` when the bytes
   hash to the record but do not decode or do not hold its file count and size (`listing.parse`),
   and a plain `CorruptListingError` when a committed listing is refused with no cache or at once
-  (`REFUSE`). A prefix directory of the cache that cannot be searched raises its `OSError`.
+  (`REFUSE`). A prefix directory of the cache that cannot be searched raises its `OSError`. A
+  prediction passes `listing.read` its view of the cache as the run's downloads leave it
+  (`cache.Published`): where neither cache holds the listing's object, a listing an earlier row's
+  read downloaded stands in for it, past a missing or a refused committed listing, with the
+  run's warning for a stale one.
 
 ### Objects read by hash
 
@@ -202,14 +270,18 @@ A lock lists the objects its run read with `pivot.read_by_hash` (`pivot/reads.py
 top-level `reads` key, as do the run-cache entry (`RunCacheEntry.reads`) and the `nocommit:`
 record.
 
-- Every skip decision passes `reads.lock_unavailable` to `skip.check_stage` (status, explain, the
-  engine's pre-check, the worker's tier 2; tier 1 declines on it). The check is local: an object
-  the cache lacks counts as on the remote only when `remote:` records it for the remote's URL.
+- `skip.decide` obtains read availability through `decision_inputs.Observer.unavailable_reads`
+  (`reads.lock_unavailable`) before comparing a non-forced, non-waiting stage's lock.
+  `--allow-missing` does not bypass it. The check sends no remote request: a locally absent
+  object counts as on the default remote only when `remote:` records it for that remote's
+  current URL.
 - A run that fetched an object returns it in `DeferredWrites.remote_hashes`
   (`reads.Recording.fetched`), applied in the run's transaction.
-- When only unavailable reads make a stage stale and a remote may hold them
-  (`types.UnavailableReads.pullable`), `check_stage` sets `Recovery.PULL_READS`; `pivot status`
-  suggests `pivot pull` from that field.
+- When unavailable reads alone make the lock stale and a remote may hold them,
+  `check_stage` records `Recovery.PULL_READS`. `decide` keeps that recovery only when the
+  output check also permits recovery. Status can then suggest `pivot pull`.
+- `verify --allow-missing` retains the shared decision and separately batches
+  `remote.bulk_exists` for missing outputs, inputs and read objects, even indexed read objects.
 - A read names nothing until a lock does, so each commit fetches again any read object the cache
   lost (`reads.fetch_missing`) and, inside its naming unit, refuses to write a lock naming one that
   is still missing (`reads.require_cached`).
@@ -221,7 +293,7 @@ user-facing rules and their limits are under [`pivot track`](../cli/index.md#piv
 
 - Checked before anything is removed: a stage write (a stage with several outputs checks them all
   first, `worker._write_outputs_with_store` → `WorkspaceStore.refuse_output_replacements`; then
-  `WorkspaceStore.prepare_output` checks each one just before clearing it), generation, lock and
+  `WorkspaceStore.prepare_output` checks each one just before clearing it), lock-output and
   run-cache restores (`WorkspaceStore.restore_from_cache`), commits (`WorkspaceStore.prepare_commit`
   and `finish_commit`), an incremental output's restore, `checkout`, `pull` and `get --force`.
 - A stage write writes each output beside its path first (`worker._staging_path`) and replaces an
@@ -238,7 +310,7 @@ user-facing rules and their limits are under [`pivot track`](../cli/index.md#piv
   built (`_checkout_restore._restore_path_locked`, `restore._replace_checked`), and at its swap
   (`ownership.swap_refusal`, passed to `cache.restore_from_cache` as `before_swap`).
 - A swap's backup cleanup (`cache._remove_backup_left`) catches only `OutputOwnershipError`, so
-  every swap check raises that error itself (`_checkout_restore._refuse_swap`).
+  every swap check raises that error itself (`ownership.refuse_swap`).
 - A stage's own `*.pvt` members: `ownership.stage_members` decides from the lock, the hash a
   restore writes, what this run writes and the `nocommit:` record, read once per command
   (`ownership.StageClaims`). A run records the members its staged outputs hold
@@ -251,7 +323,19 @@ user-facing rules and their limits are under [`pivot track`](../cli/index.md#piv
 
 - Every file object is published by `cache.publish_cache_object` and every temporary entry made
   by `cache.staged_cache_file` or `cache._staging_in`; the sweep of `.pivot_tmp_*` entries runs at
-  most once per `_CACHE_SWEEP_INTERVAL` per prefix directory.
+  most once per `_CACHE_SWEEP_INTERVAL` per prefix directory, and sets the prefix lock's time to
+  now. A prediction of a staging (`cache.staging_problem`) tries the run's own exclusive lock
+  (`artifact_lock.exclusive_try`, through `cache._sweep_lock_free`) on the inode the lock's open
+  lands on (`Foreseen.landing`: the lock itself where the run's writes leave its way untouched, a
+  hard link's object, the cache entry a restored symlink names). A refusal skips the sweep, as NFS
+  refuses one on a file open read-only, and so does another process's lock where the writes leave
+  the lock untouched (`Foreseen.untouched`). Where no lock stands, or the open ends at an entry
+  only the record holds, it reads only the filesystem's `flock()` refusal
+  (`artifact_lock.flock_refused`). It records the sweep's removals and the time it sets on the
+  lock, where this user owns the lock's inode or may write it: on what the lock's open reached
+  before the sweep (`Foreseen.time_set`, then `Foreseen.set_times`), as the run's `os.utime` of
+  the descriptor it opened lands even where the sweep removes the entry the lock links to, so a
+  later staging in that prefix finds the lock fresh.
 - `cache._place_tree_member` places each file of a whole-directory tree, in a publish and in a
   repair: a hard link of the object when the object's executable bit is the one the listing
   records, else a private copy of it with mode 0o555 or 0o444. A link error in
@@ -287,8 +371,8 @@ user-facing rules and their limits are under [`pivot track`](../cli/index.md#piv
 - A directory restore starts from that tree only where it links the tree whole
   (`cache.restore_tree`: SYMLINK first, and links into the cache allowed or no COPY among the
   modes); `cache.missing_cache_objects`, which `pivot get` and `checkout --force` ask, reads the
-  same rule, so where links are refused and COPY is among the modes it looks up each member's
-  object, as the restore that copies it does.
+  same rule, so where links are refused and COPY is among the modes it looks up each object of
+  the restore's list (`cache.restore_objects`), as the restore that copies it does.
 - A listing is also a cache object, at the directory's hash (`listing.store_object`).
 
 ## The naming lock and the register
@@ -298,8 +382,9 @@ describes the protocol and the register as users see them. The writer side is
 `storage/naming.py`; the collector, `storage/gc.py`, imports it. Writers import only `naming`, so
 a worker never pays to import the collector.
 
-- Naming-unit sites (`naming.naming_unit`): `executor/worker.py` (commit and run-cache skip),
-  `executor/commit.py`, `cli/track.py`, `storage/restore.py` (restore from a revision) and
+- Naming-unit sites (`naming.naming_unit`): `executor/worker.py` (execution commit),
+  `executor/settle.py` (row restore), `executor/commit.py`, `cli/track.py`,
+  `storage/restore.py` (restore from a revision) and
   `naming.register_use`. `WorkspaceStore.prepare_commit` hashes and publishes before the unit
   (`cache.publish_hashed_output`); `WorkspaceStore.finish_commit` re-checks and links inside it.
 - The register and the lock files belong to the object store: `naming.store_layout` and
@@ -311,9 +396,22 @@ a worker never pays to import the collector.
   `checkout` and `pull`, `restore_outputs_to_hashes(register=…)` for a skipped stage, and
   `verify_tracked_files` for `--checkout-missing`. A restore inside a unit registers nothing more:
   a nested unit could wait on a collection that waits on the outer one.
-- Where a registration fails with `EROFS`, the process makes no link into that cache
+- Where a registration write fails with `EROFS`, the process makes no link into that cache
   (`cache.refuse_links_from`); a restore copies instead, or refuses when copy is not a checkout
   mode (`cache.refuse_unregistered_link`).
+- A naming unit and its registration run one code path (`naming._enter_unit`, `naming._register`),
+  and each write on it goes through `naming._RegistrationWrites`. A command makes the writes. A
+  prediction, which writes nothing and takes no lock, runs the same path with each write checked
+  from reads instead: a check raises the error that a read shows the write would meet, and the
+  path handles it as it handles that write's own error. So `naming.check_use` refuses where the
+  run's registration refuses, with its error, and `naming.register_refuses_links` tells whether it
+  refuses the links. A full disk, an I/O error and a change between the read and the write only
+  the write tells.
+- A run's settle passes the run's stop flag to its naming unit (`naming.register_use`,
+  `naming.naming_unit`): a wait for the naming lock while a collection holds it then ends with
+  `exceptions.RunStopped` once the run stops, every lock taken let go.
+- A run's settle passes the run's stop flag to each output's restore lock (`cache.restore_lock`):
+  a wait for it ends with `exceptions.RunStopped` once the run stops.
 - A collection reads the register with `gc.read_register` and checks every other cache a project
   lists with `gc._other_caches_reason`. It removes nothing through a path: `gc.store_snapshot`
   holds each store directory open, and `gc.execute_plan` removes through descriptors that

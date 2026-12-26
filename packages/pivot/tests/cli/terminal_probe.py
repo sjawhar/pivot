@@ -580,14 +580,14 @@ def row11_lock(probe: Probe) -> None:
     check = probe.python_code(
         root,
         (
-            "import pathlib\nfrom pivot.storage import listing, lock\n"
+            "import pathlib\nfrom pivot.storage import disk, listing, lock\n"
             "stage_lock = lock.StageLock('demo/produce', pathlib.Path('.pivot/stages'))\n"
-            "record = stage_lock.read(cache_dir=pathlib.Path('.pivot/cache/files'))\n"
+            "record = stage_lock.read(cache_dir=pathlib.Path('.pivot/cache/files'), foresee=None)\n"
             "assert record is not None\n"
             "from pivot import types\n"
             "identity = types.ArtifactIdentity('demo/produce', None)\n"
             "assert identity in record['output_hashes'], record\n"
-            "members = listing.read(stage_lock.output_listing_path(identity), record['output_hashes'][identity], pathlib.Path('.pivot/cache/files'))\n"
+            "members = listing.read(stage_lock.output_listing_path(identity), record['output_hashes'][identity], pathlib.Path('.pivot/cache/files'), view=disk.DISK, published=None)\n"
             f"assert [member['relpath'] for member in members['files']] == [{cases.HOSTILE_NAME!r}], members\n"
             f"assert pathlib.Path('data/demo/produce', {cases.HOSTILE_NAME!r}).read_bytes() == b'member bytes'\n"
         ),

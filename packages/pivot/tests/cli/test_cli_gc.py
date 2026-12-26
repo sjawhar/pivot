@@ -19,7 +19,7 @@ import yaml
 
 from pivot import display, exceptions, project, run_history, types, yaml_config
 from pivot.storage import cache, gc, lock, naming, state, track
-from tests import deep_input_support, recursion_gc_cases, recursion_gc_support
+from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support
 from tests.cli import gc_project
 
 if TYPE_CHECKING:
@@ -43,7 +43,7 @@ def shared(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> gc_projec
     space = gc_project.workspace(root, tmp_path / "shared-cache")
     monkeypatch.setenv("PIVOT_CACHE_DIR", str(space["cache_dir"]))
     monkeypatch.chdir(root)
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
     return space
 
 
@@ -742,6 +742,49 @@ def test_gc_keeps_what_a_second_projects_locks_name(
     assert result.exit_code == 0, result.output
     assert gc_project.keys(shared) == {mine, theirs}, result.output
     assert "in 2 projects" in result.output, result.output
+
+
+@pytest.mark.parametrize(
+    ("effective_reads", "status", "refused", "kept"),
+    [
+        pytest.param(True, 0, False, ("mine", "theirs"), id="only-the-effective-user-may-read"),
+        pytest.param(False, 1, True, ("mine", "theirs", "dead"), id="only-the-real-user-may-read"),
+    ],
+)
+def test_gc_asks_the_effective_user_whether_a_named_project_is_readable(
+    shared: gc_project.Workspace,
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    effective_reads: bool,
+    status: int,
+    refused: bool,
+    kept: tuple[str, ...],
+) -> None:
+    """The collection reads a `--projects` project's records with the effective user's access,
+    so it takes the project as one it can read exactly when that user may read and search the
+    project's `.pivot`, whatever the real user may do: it collects in the first case and
+    refuses, removing nothing, in the second."""
+    published = {name: gc_project.publish(shared, name) for name in ("mine", "theirs", "dead")}
+    gc_project.write_lock(shared, outs={None: types.FileHash(hash=published["mine"], isexec=False)})
+    other_root = tmp_path / "second"
+    other_root.mkdir()
+    other = gc_project.workspace(other_root, shared["cache_dir"])
+    gc_project.write_lock(
+        other,
+        stage_name="other/build",
+        outs={None: types.FileHash(hash=published["theirs"], isexec=False)},
+    )
+    helpers.access_as_a_setuid_process(
+        monkeypatch, other_root / ".pivot", os.R_OK | os.X_OK, effective_may=effective_reads
+    )
+
+    result = gc_project.run(runner, "--yes", "--grace-hours", "0", "--projects", str(other_root))
+
+    assert (result.exit_code, "is not a pivot project" in result.output) == (status, refused), (
+        result.output
+    )
+    assert gc_project.keys(shared) == {published[name] for name in kept}, result.output
 
 
 def test_gc_refuses_while_a_registered_projects_root_is_absent(

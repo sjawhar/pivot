@@ -14,10 +14,10 @@ from tests import helpers
 from tests.fingerprint import source_races
 
 from pivot import api, discovery, fingerprint, loaded_source, project, skip
-from pivot import registry as pivot_registry
+from pivot import code_files as pivot_code_files
 from pivot import types as pivot_types
 from pivot.executor import worker
-from pivot.storage import state
+from pivot.storage import disk, state
 from pivot.types import LockData, OutputMessage, StageResult, StageStatus
 
 if TYPE_CHECKING:
@@ -73,7 +73,7 @@ def _helper_cache_process(root: str, route: str, phase: str, case_name: str) -> 
         if stage is None:
             stage = source_races.load_stage(directory, monkeypatch, case.stage)
         value = stage()
-        with fingerprint.stage_fingerprint_scope("reload/stage") as scope:
+        with fingerprint.stage_fingerprint_scope("reload/stage", None) as scope:
             cached = fingerprint.get_stage_fingerprint_cached("reload/stage", stage)
         reused = not any(fingerprint._pending_manifest_writes.values())
         trust = _helper_trust(source_races.Fingerprinted(cached, scope))
@@ -231,20 +231,6 @@ _REUSE_FINGERPRINTS = (
 
 
 @pytest.mark.parametrize(("current", "reusable"), _REUSE_FINGERPRINTS)
-def test_the_generation_tier_never_reuses_an_identical_native_unreadable_fingerprint(
-    tmp_path: pathlib.Path, current: dict[str, str], reusable: bool
-) -> None:
-    """The lock already holds the same marked manifest, and every generation and input is
-    unchanged: only the mark itself can refuse reuse."""
-    (tmp_path / ".pivot" / "cache" / "files").mkdir(parents=True)
-    with state.StateDB(tmp_path / ".pivot") as database:
-        case = helpers.GenerationCase(tmp_path, database)
-        case.lock_data["code_manifest"] = dict(current)
-
-        assert case.can_skip(fingerprint=dict(current)) is reusable
-
-
-@pytest.mark.parametrize(("current", "reusable"), _REUSE_FINGERPRINTS)
 def test_the_lock_tier_never_reuses_an_identical_native_unreadable_fingerprint(
     current: dict[str, str], reusable: bool
 ) -> None:
@@ -254,9 +240,8 @@ def test_the_lock_tier_never_reuses_an_identical_native_unreadable_fingerprint(
 _LATE_MODULE = "late_helper"
 _LATE_REASON = "its loader could not supply the source it executed"
 _TIER_REUSE_REASON = {
-    "generation": "unchanged (generation)",
     "lock": "unchanged",
-    "run-cache": "unchanged (run cache)",
+    "run-cache": "local run cache",
 }
 
 
@@ -302,8 +287,6 @@ def _helper_reuse_after(
     )
     assert first["status"] == StageStatus.RAN, first["reason"]
     match tier:
-        case "generation":
-            helpers.record_dep_generation(root)
         case "run-cache":
             raw.write_text("v2")
             other = helpers.run_and_apply(
@@ -386,8 +369,8 @@ def test_no_fingerprint_loader_source_trust_precedes_every_reuse_tier(
     definition["no_fingerprint"] = True
     info["declared_code_files"] = tuple(
         str(code_file.spelled.absolute())
-        for code_file in pivot_registry.code_files(
-            stage, definition["code_deps"], tmp_path, definition["name"]
+        for code_file in pivot_code_files.code_files(
+            stage, definition["code_deps"], tmp_path, definition["name"], disk.DISK
         )
     )
     definition["deps"] = info["deps"]
@@ -408,8 +391,6 @@ def test_no_fingerprint_loader_source_trust_precedes_every_reuse_tier(
     first = helpers.run_and_apply(info, worker_env, output_queue)
     assert first["status"] == StageStatus.RAN, first["reason"]
     match tier:
-        case "generation":
-            helpers.record_dep_generation(tmp_path)
         case "run-cache":
             raw.write_text("v2")
             other = helpers.run_and_apply(info, worker_env, output_queue)
@@ -438,7 +419,7 @@ def test_no_fingerprint_loader_source_trust_precedes_every_reuse_tier(
         assert loaded_source.digests()[route.name] != clean[route.name]
     else:
         assert trust == "clean", trust
-    effective = worker._effective_source_fingerprint(info, manifest)
+    effective = worker.effective_source_fingerprint(info, manifest)
     if trust == "clean":
         assert effective == manifest
     else:
@@ -461,7 +442,7 @@ def test_no_fingerprint_loader_source_trust_precedes_every_reuse_tier(
 
 def test_current_untrusted_source_keeps_explain_diffs_and_vetoes_pull_recovery() -> None:
     marked = {"self:stage": "aaa", f"{skip.UNREADABLE_SOURCE_KEY_PREFIX}helper": ""}
-    no_lock = skip.check_stage(None, marked, {}, {}, [], explain=True)
+    no_lock = skip.check_stage(None, marked, {}, {}, [])
     assert no_lock["changed"] is True
     assert source_races.run_cache_reached(marked, None) is False
 
@@ -479,7 +460,6 @@ def test_current_untrusted_source_keeps_explain_diffs_and_vetoes_pull_recovery()
         {"alpha": 2},
         {},
         [pivot_types.ArtifactIdentity("s", "other")],
-        explain=True,
         unavailable_reads=pivot_types.UnavailableReads(reason="read object missing", pullable=True),
     )
     assert explained["changed"] is True
@@ -493,7 +473,6 @@ def test_current_untrusted_source_keeps_explain_diffs_and_vetoes_pull_recovery()
         {"alpha": 1},
         {},
         [pivot_types.ArtifactIdentity("s", "out")],
-        explain=True,
         unavailable_reads=pivot_types.UnavailableReads(reason="read object missing", pullable=True),
     )
     assert same_state["changed"] is True

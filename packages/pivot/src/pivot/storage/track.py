@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
-import functools
+import io
 import logging
 import os
 import pathlib
@@ -10,19 +10,29 @@ import shlex
 import stat
 import struct
 import time
-from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, TypedDict, TypeGuard, cast
+from typing import (
+    TYPE_CHECKING,
+    Literal,
+    NamedTuple,
+    NotRequired,
+    TextIO,
+    TypedDict,
+    TypeGuard,
+    cast,
+)
 
 import yaml
 
-from pivot import config, exceptions, gc_guard, project
-from pivot.storage import cache, listing, mounts, regular_file
+from pivot import config, exceptions, gc_guard, project, read_warnings, types
+from pivot import state_dir as state_dir_mod
+from pivot.storage import cache, disk, listing, mounts, regular_file, workspace
 
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
-    from pivot.types import HashInfo
+    from pivot.storage import state
 
 # Use union types to avoid type: ignore on fallback assignment
 _Loader: type[yaml.SafeLoader] | type[yaml.CSafeLoader]
@@ -150,9 +160,15 @@ def pvt_field_error(data: Mapping[str, object]) -> str | None:
     return None
 
 
-@functools.cache
+# The check of a .pvt's format, keying the warning about an older pivot's directory .pvt, with
+# or without a stale listing beside it (``read_warnings.warn_once``): one read finds one of the
+# two, so a listing removed and checked out again gets its own warning again.
+_FORMAT_CHECK = "format"
+
+
 def _warn_old_format(pvt_path: pathlib.Path) -> None:
-    """Warn once per process about an older directory record and how to rename or convert it."""
+    """Warn about an older directory record and how to rename or convert it, once per process
+    while the ``.pvt`` is unchanged on disk (``_FORMAT_CHECK``)."""
     data_name = _data_filename(pvt_path)
     if data_name is None:
         advice = (
@@ -165,27 +181,29 @@ def _warn_old_format(pvt_path: pathlib.Path) -> None:
             f"Run `pivot track --force {repair_path}` to convert it to a .pvt "
             + "and a committed .pvt.listing file"
         )
-    logger.warning(
-        "%s was written by an older pivot, with its files listed inside it; pivot reads that "
-        + "list as the directory's listing. %s",
-        os.path.relpath(pvt_path),
-        advice,
+    read_warnings.warn_once(
+        logger,
+        pvt_path,
+        read_warnings.mtime_ns(pvt_path),
+        f"{os.path.relpath(pvt_path)} was written by an older pivot, with its files listed "
+        + f"inside it; pivot reads that list as the directory's listing. {advice}",
+        check=_FORMAT_CHECK,
     )
 
 
-@functools.cache
 def _warn_stale_listing(pvt_path: pathlib.Path) -> None:
-    """Warn once per process for each directory .pvt an older pivot wrote over this pivot's,
-    leaving this pivot's ``.pvt.listing`` beside it, naming that file and the command that
-    removes it."""
+    """Warn about a directory .pvt an older pivot wrote over this pivot's, leaving this pivot's
+    ``.pvt.listing`` beside it, naming that file and the command that removes it, once per
+    process while the ``.pvt`` is unchanged on disk and the listing stays (``_FORMAT_CHECK``)."""
     stale = os.path.relpath(listing.tracked_listing_path(pvt_path))
-    logger.warning(
-        "%s was written by an older pivot, with its files listed inside it, and pivot reads "
-        + "that list; %s beside it is a listing this pivot wrote before, which no .pvt "
-        + "records now. Remove it with `git rm %s`",
-        os.path.relpath(pvt_path),
-        stale,
-        shlex.quote(stale),
+    read_warnings.warn_once(
+        logger,
+        pvt_path,
+        read_warnings.mtime_ns(pvt_path),
+        f"{os.path.relpath(pvt_path)} was written by an older pivot, with its files listed "
+        + f"inside it, and pivot reads that list; {stale} beside it is a listing this pivot "
+        + f"wrote before, which no .pvt records now. Remove it with `git rm {shlex.quote(stale)}`",
+        check=_FORMAT_CHECK,
     )
 
 
@@ -290,34 +308,67 @@ def write_pvt_file(pvt_path: pathlib.Path, data: PvtData) -> None:
 
 
 def _load_pvt(
-    pvt_path: pathlib.Path,
+    pvt_path: pathlib.Path, view: state_dir_mod.View, published: cache.Published | None
 ) -> tuple[PvtData, listing.DirListing | None] | str | None:
     """A .pvt file's data and, for an older pivot's directory .pvt, its inline listing (with
-    one warning per process saying how to convert it, or how to remove a stale ``.pvt.listing``
-    beside it); None if missing, invalid, or insecure; the reason a restore cannot use it when
-    its fields are read but refused (``parse_pvt``), for a caller to name.
+    one warning saying how to convert it, or how to remove a stale ``.pvt.listing`` beside it,
+    once per process while the .pvt is unchanged on disk); None if missing, unreadable, invalid,
+    or insecure; the reason a restore cannot use it when its fields are read but refused
+    (``parse_pvt``), for a caller to name. Its bytes are read through ``view`` with
+    ``published`` (``workspace.read_bytes``) and decoded as a text-mode ``open`` decodes them.
     """
     try:
-        with open(pvt_path) as f, gc_guard.pause_gc():
-            data: object = yaml.load(f, Loader=_Loader)
-    except (FileNotFoundError, PermissionError, UnicodeDecodeError, yaml.YAMLError):
+        data = workspace.read_bytes(view, pvt_path, published)
+    except (FileNotFoundError, PermissionError):
+        return None
+    return _parsed_pvt(_read_yaml(io.TextIOWrapper(io.BytesIO(data))), pvt_path, view)
+
+
+def _read_yaml(stream: TextIO) -> tuple[object] | str | None:
+    """The YAML document ``stream`` gives, alone in a tuple; None where its text does not decode
+    or parse; the reason it is refused where it nests too deep."""
+    try:
+        with gc_guard.pause_gc():
+            return (yaml.load(stream, Loader=_Loader),)
+    except (UnicodeDecodeError, yaml.YAMLError):
         return None
     except RecursionError:
         return "YAML is nested too deep"
-    parsed = parse_pvt(data)
-    if isinstance(parsed, str):
-        return parsed
-    if parsed is not None and parsed[1] is not None:
-        if listing.tracked_listing_path(pvt_path).exists():
+
+
+def _parsed_pvt(
+    loaded: tuple[object] | str | None, pvt_path: pathlib.Path, view: state_dir_mod.View
+) -> tuple[PvtData, listing.DirListing | None] | str | None:
+    """``_load_pvt``'s answer for the .pvt at ``pvt_path`` whose YAML read gave ``loaded``
+    (``_read_yaml``), the listing file beside it, which picks the notice an older pivot's .pvt
+    gets, read through ``view``."""
+    if not isinstance(loaded, tuple):
+        return loaded
+    parsed = parse_pvt(loaded[0])
+    if isinstance(parsed, tuple) and parsed[1] is not None:
+        if state_dir_mod.exists(view, listing.tracked_listing_path(pvt_path)):
             _warn_stale_listing(pvt_path)
         else:
             _warn_old_format(pvt_path)
+    else:
+        # A read of this pivot's format shows an older one named before gone.
+        read_warnings.forget(logger, pvt_path, _FORMAT_CHECK)
     return parsed
 
 
 def read_pvt_file(pvt_path: pathlib.Path) -> PvtData | None:
-    """Read .pvt manifest file; returns None if missing, invalid, or insecure."""
-    parsed = _load_pvt(pvt_path)
+    """Read the .pvt manifest file on the disk; returns None if missing, invalid, or insecure."""
+    parsed = _load_pvt(pvt_path, disk.DISK, None)
+    return parsed[0] if isinstance(parsed, tuple) else None
+
+
+def read_pvt_bytes(
+    data: bytes, pvt_path: pathlib.Path, *, view: state_dir_mod.View
+) -> PvtData | None:
+    """``read_pvt_file`` of the .pvt at ``pvt_path`` once it holds ``data``: decoded as ``open``
+    decodes that file (the locale's encoding, universal newlines), then read and checked alike,
+    the listing file beside it read through ``view``."""
+    parsed = _parsed_pvt(_read_yaml(io.TextIOWrapper(io.BytesIO(data))), pvt_path, view)
     return parsed[0] if isinstance(parsed, tuple) else None
 
 
@@ -341,15 +392,16 @@ def _data_filename(pvt_path: pathlib.Path) -> str | None:
     return name if name not in ("", ".", "..") else None
 
 
-def data_path_for(path: pathlib.Path) -> pathlib.Path | None:
+def data_path_for(path: pathlib.Path, *, view: state_dir_mod.View) -> pathlib.Path | None:
     """Resolve data or sidecar; None when a sidecar has no usable data filename.
 
-    An entry at the path's own sidecar makes it data, regardless of the entry's kind.
+    An entry at the path's own sidecar, as ``view`` reads it, makes it data, regardless of the
+    entry's kind.
     """
     if not path.name.endswith(".pvt"):
         return path
     try:
-        get_pvt_path(path).lstat()
+        view.lstat(get_pvt_path(path))
     except OSError as e:
         # Another suffix can exceed a filesystem limit on an otherwise valid sidecar.
         if e.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG):
@@ -359,32 +411,36 @@ def data_path_for(path: pathlib.Path) -> pathlib.Path | None:
     return path
 
 
-def _followed_mode(path: pathlib.Path) -> int | None:
+def _followed_mode(path: pathlib.Path, view: state_dir_mod.View) -> int | None:
     """The mode of what stands at ``path``, symlinks followed, from one ``stat``, which never
     opens the path, so a FIFO never holds it up. None where nothing does: a ``stat`` error that
-    ``Path.is_file()`` reads as "no such file" on Python 3.13 (``cache.NO_FILE_ERRNO``: nothing,
-    or a dangling or looping symlink). Any other error is raised, as that method raises it."""
+    ``Path.is_file()`` reads as "no such file" on Python 3.13 (``state_dir.NO_FILE_ERRNO``:
+    nothing, or a dangling or looping symlink). Any other error is raised, as that method raises
+    it."""
     try:
-        return os.stat(path).st_mode
+        return view.stat(path).st_mode
     except OSError as e:
-        if e.errno not in cache.NO_FILE_ERRNO:
+        if e.errno not in state_dir_mod.NO_FILE_ERRNO:
             raise
         return None
 
 
-def present_kind(path: pathlib.Path) -> Literal["file", "directory"] | None:
+def present_kind(
+    path: pathlib.Path, *, view: state_dir_mod.View
+) -> Literal["file", "directory"] | None:
     """What the tracked path ``path`` holds when it is present: a regular file or a directory,
     symlinks followed. None when it is missing, whatever else stands there: nothing, a dangling
     or looping symlink, a socket, a FIFO or a device.
 
     The one rule for whether a tracked path is present. The run's pre-flight
-    (``executor.core.verify_tracked_files``) and the dry run's view of it
-    (``executor.core.find_missing_tracked_files``) both apply it, and the missing paths they find
-    are the ones whose readers the run leaves out (``engine.graph.get_runnable_stages``), whatever
+    (``executor.core.verify_tracked_files``), each prediction's read of it (the same function
+    without ``writes``) and `pivot status`'s tracked files
+    (``status.get_tracked_files_status``) apply it, and the missing paths the first two find are
+    the ones whose readers the run leaves out (``engine.graph.get_runnable_stages``), whatever
     else an existence test says of them. One ``stat`` decides, and an error of it other than "no
     such file" is raised (``_followed_mode``).
     """
-    mode = _followed_mode(path)
+    mode = _followed_mode(path, view)
     if mode is None:
         return None
     if stat.S_ISREG(mode):
@@ -394,22 +450,79 @@ def present_kind(path: pathlib.Path) -> Literal["file", "directory"] | None:
     return None
 
 
-def occupant(path: pathlib.Path) -> str | None:
-    """What stands at the tracked path ``path``, making it missing (``present_kind``), that a
-    restore does not replace, named for a warning: "a socket", "a FIFO", "a device" or "an entry
-    that is neither a file nor a directory" (``regular_file.entry_kind``, the one naming of
-    them), each as "a symlink to ..." when ``path`` is a symlink to it. None for nothing, a
-    dangling or looping symlink, a regular file or a directory, symlinks followed.
+UNREADABLE_ERRORS = (OSError, exceptions.UnreadableLinkError)
+"""What a read of a path that is there raises where it cannot be read, once ``FileNotFoundError``
+(nothing is there) is caught first: a dependency is then unreadable
+(``stage_files.hash_dependencies``), and a tracked path is left to the stages that read it
+(``hash_tracked``)."""
+
+
+def hash_tracked(
+    path: pathlib.Path,
+    state_db: state.StateDB | None,
+    *,
+    cache_dir: pathlib.Path,
+    pending: list[tuple[pathlib.Path, os.stat_result, str]],
+    view: state_dir_mod.View,
+    published: cache.Published | None,
+) -> types.HashAndBit:
+    """The hash and executable bit of the tracked path ``path``, which the run's pre-flight
+    (``executor.core.verify_tracked_files``) and `pivot status` compare with its ``.pvt``,
+    hashed as an output is. A path is missing unless a regular file or a directory stands
+    there, symlinks followed (``present_kind``), so a FIFO or a socket is never opened.
+
+    Raises:
+        FileNotFoundError: ``path`` is missing, or went while it was hashed.
+        OSError, exceptions.UnreadableLinkError: ``UNREADABLE_ERRORS``: ``path``, or a member of
+            it, cannot be read, which makes a stage that reads it ``cannot_run``
+            (``stage_files.hash_dependencies``) and nothing else.
+    """
+    kind = present_kind(path, view=view)
+    if kind is None:
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
+    if kind == "directory":
+        record = cache.hash_directory(
+            path,
+            state_db,
+            cache_dir=cache_dir,
+            pending=pending,
+            view=view,
+            published=published,
+        )["record"]
+    else:
+        record = cache.hash_file_record(
+            path, state_db, pending=pending, view=view, published=published
+        )
+    return types.hash_and_bit(record)
+
+
+def unreadable_tracked(data_path: str, error: OSError | exceptions.UnreadableLinkError) -> str:
+    """The warning that names the tracked path ``data_path``, which cannot be read (``error``,
+    one of ``UNREADABLE_ERRORS``)."""
+    return f"Tracked file '{data_path}' cannot be read: {exceptions.describe_error(error)}"
+
+
+def occupant(path: pathlib.Path, *, view: state_dir_mod.View) -> str | None:
+    """What stands at the tracked path ``path``, read through ``view``, making it missing
+    (``present_kind``), that a restore does not replace, named for a warning: "a socket", "a
+    FIFO", "a device" or "an entry that is neither a file nor a directory"
+    (``regular_file.entry_kind``, the one naming of them), each as "a symlink to ..." when
+    ``path`` is a symlink to it. None for nothing, a dangling or looping symlink, a regular file
+    or a directory, symlinks followed.
 
     One ``stat`` decides whether such an entry stands there, as for ``present_kind``, and an
-    error of it other than "no such file" is raised (``_followed_mode``). An ``lstat``
-    (``os.path.islink``, which reads any error of it as "not a symlink") only words the name.
+    error of it other than "no such file" is raised (``_followed_mode``). An ``lstat``, any
+    error of which reads as "not a symlink", as ``os.path.islink`` reads it, only words the name.
     """
-    mode = _followed_mode(path)
+    mode = _followed_mode(path, view)
     if mode is None or stat.S_ISREG(mode) or stat.S_ISDIR(mode):
         return None
     kind = regular_file.entry_kind(mode)
-    return f"a symlink to {kind}" if os.path.islink(path) else kind
+    try:
+        linked = stat.S_ISLNK(view.lstat(path).st_mode)
+    except (OSError, ValueError):
+        linked = False
+    return f"a symlink to {kind}" if linked else kind
 
 
 class RestoreTarget(NamedTuple):
@@ -420,7 +533,7 @@ class RestoreTarget(NamedTuple):
 
 
 def restore_target(
-    pvt_path: pathlib.Path, data_path_value: str, root: pathlib.Path
+    pvt_path: pathlib.Path, data_path_value: str, root: pathlib.Path, *, view: state_dir_mod.View
 ) -> RestoreTarget:
     """What the ``path:`` value of the .pvt at ``pvt_path`` names, under ``root``.
 
@@ -432,7 +545,8 @@ def restore_target(
     - the value names no file (``''``, ``.``, ``./``): skipped, because the path it gives is the
       directory holding the .pvt, which a restore would replace with the file;
     - the file's directory really lies outside the project, through a symlink or because it
-      cannot be resolved: skipped, because a .pvt restores its file only inside the project;
+      cannot be resolved, as ``view`` resolves it: skipped, because a .pvt restores its file only
+      inside the project;
     - any other value: the file it names, with a warning that the sidecar's name does not
       identify that file. Names ``.pvt``, ``..pvt`` and ``...pvt`` give targets no usable filename.
 
@@ -450,8 +564,8 @@ def restore_target(
         return RestoreTarget(pvt_path.parent / own_name, None)
 
     data_path = pathlib.Path(os.path.normpath(pvt_path.parent / data_path_value))
-    resolved_root = root.resolve()
-    outside = project.real_location_outside(data_path.parent, resolved_root)
+    resolved_root = view.resolve(root)
+    outside = project.real_location_outside(data_path.parent, resolved_root, view=view)
     if outside is not None:
         return RestoreTarget(
             None,
@@ -545,32 +659,37 @@ def _times_trusted(dir_stat: os.stat_result, settled_before: int) -> bool:
 
 
 def _list_directory(path: str) -> tuple[list[str], list[str], bool] | None:
-    """List a directory the way ``os.walk(followlinks=False)`` descends it.
+    """List a directory the way ``os.walk(followlinks=False)`` descends it, through the disk's
+    listing in the filesystem's own order (``disk.DISK.entries_unsorted``).
 
     Returns its real subdirectories (not symlinks) and every name ending in ``.pvt``, both in
-    listing order, and whether every entry's type could be read (an entry whose type cannot be
-    read is not a subdirectory, as in ``os.walk``). None when it cannot be listed (``os.walk``
-    skips it).
+    listing order, and whether every entry's type could be read. The listing gives the same 0
+    for an entry of another type than a directory, a symlink or a regular file and for one whose
+    type cannot be read (not a subdirectory, as in ``os.walk``); only such an entry costs an
+    ``lstat`` (``_special_entry``), which tells the two apart, so a directory holding a FIFO, a
+    socket or a device is recorded and one holding an entry of unreadable type is not. None when
+    it cannot be listed (``os.walk`` skips it).
     """
-    subdirs = list[str]()
-    pvt_names = list[str]()
-    typed = True
     try:
-        with os.scandir(path) as entries:
-            for entry in entries:
-                name = entry.name
-                if name.endswith(".pvt"):
-                    pvt_names.append(name)
-                try:
-                    is_dir = entry.is_dir(follow_symlinks=False)
-                except OSError:
-                    is_dir = False
-                    typed = False
-                if is_dir:
-                    subdirs.append(name)
+        entries = disk.DISK.entries_unsorted(pathlib.Path(path))
     except OSError:
         return None
+    subdirs = [name for name, kind in entries if kind == stat.S_IFDIR]
+    pvt_names = [name for name, _ in entries if name.endswith(".pvt")]
+    typed = all(kind != 0 or _special_entry(os.path.join(path, name)) for name, kind in entries)
     return subdirs, pvt_names, typed
+
+
+def _special_entry(path: str) -> bool:
+    """Whether the entry at ``path``, to which the listing gives no type of its three, is one of
+    another type as its ``lstat`` on the disk reads it (a FIFO, a socket, a device), not one whose
+    type cannot be read: an ``lstat`` that fails, or that now reads one of those three types,
+    says the listing's answer cannot be kept."""
+    try:
+        mode = disk.DISK.lstat(path).st_mode
+    except OSError:
+        return False
+    return not (stat.S_ISDIR(mode) or stat.S_ISLNK(mode) or stat.S_ISREG(mode))
 
 
 def _pack_listing(stamp: bytes, subdirs: list[str], pvt_names: list[str]) -> bytes:
@@ -594,21 +713,22 @@ def _unpack_listing(listing: bytes) -> tuple[list[str], list[str]] | None:
 def _walk(
     root: pathlib.Path, memo: dict[str, bytes], mount_table: mounts.Mounts, *, record: bool
 ) -> tuple[list[pathlib.Path], dict[str, bytes]]:
-    """Return every .pvt candidate under root, in ``os.walk`` order, and the listings to record.
+    """Return every .pvt candidate under root, in ``os.walk`` order, and the listings to record,
+    each read on the disk itself (``disk.DISK``, ``disk.DISK.entries_unsorted``).
 
     Visits the directories ``os.walk(root, followlinks=False)`` visits, with one stat each. A
     directory is listed unless ``memo`` holds a listing under its current stamp, its filesystem is
     on the allowlist (``mounts``, read once per walk), and ``_times_trusted`` accepts its times.
     With ``record``, the second result holds the listing of every such directory whose entries'
-    types could all be read.
+    types could all be read, a FIFO's, a socket's and a device's included (``_list_directory``).
     """
     allowed_devices = dict[int, bool]()
-    real_root = os.path.realpath(root)
+    real_root = disk.DISK.realpath(root)
     settled_before = time.time_ns() - _MEMO_SETTLE_NS
     candidates = list[pathlib.Path]()
     listings = dict[str, bytes]()
     try:
-        root_stat = os.stat(root)  # os.walk lists the root through a symlink
+        root_stat = disk.DISK.stat(root)  # os.walk lists the root through a symlink
     except OSError:
         return candidates, listings
     if not stat.S_ISDIR(root_stat.st_mode):
@@ -646,7 +766,7 @@ def _walk(
         for name in reversed(subdirs):
             child = os.path.join(path, name)
             try:
-                child_stat = os.lstat(child)
+                child_stat = disk.DISK.lstat(child)
             except OSError:
                 continue
             if stat.S_ISDIR(child_stat.st_mode):  # a symlink or file now: not descended
@@ -654,28 +774,41 @@ def _walk(
     return candidates, listings
 
 
-def _warn_skipped(message: str, warned: set[str] | None) -> None:
-    """Warn with ``message``, which names a ``.pvt`` discovery leaves out and why, unless it is
-    in ``warned``, the messages this command already printed; add it there."""
-    if warned is not None:
-        if message in warned:
-            return
-        warned.add(message)
-    logger.warning(message)
+# The check discovery runs of each .pvt, keying its warnings (``read_warnings.warn_once``).
+_DISCOVERY_CHECK = "discovery"
+
+
+def _warn_skipped(pvt_path: pathlib.Path, message: str | None) -> None:
+    """Warn with ``message``, which names the ``.pvt`` at ``pvt_path`` that discovery leaves out
+    or reads with a doubt, and why, once per process while that file is unchanged on disk: a
+    command that discovers twice (a pull names what to fetch, then its checkout restores), and a
+    long-lived process that runs many commands, say it once, and again once the file changes.
+    A read that finds another problem, or none (``message`` None), shows the one before gone,
+    so it is named again if it comes back, as a symbolic link moved back out of the project."""
+    if message is None:
+        read_warnings.forget(logger, pvt_path, _DISCOVERY_CHECK)
+    else:
+        read_warnings.warn_once(
+            logger, pvt_path, read_warnings.mtime_ns(pvt_path), message, check=_DISCOVERY_CHECK
+        )
 
 
 def _read_pvt_files(
     candidates: list[pathlib.Path],
     root: pathlib.Path,
     skip: PvtSkip | None,
-    unreadable: list[tuple[pathlib.Path, str]] | None = None,
-    warned: set[str] | None = None,
+    unreadable: list[tuple[pathlib.Path, str]] | None,
+    *,
+    view: state_dir_mod.View,
+    published: cache.Published | None,
 ) -> dict[str, PvtData]:
     result = dict[str, PvtData]()
     for pvt_path in candidates:
-        if data_path_for(pvt_path) == pvt_path or not pvt_path.is_file():
+        if data_path_for(pvt_path, view=view) == pvt_path or not state_dir_mod.is_file_strict(
+            view, pvt_path
+        ):
             continue
-        parsed = _load_pvt(pvt_path)
+        parsed = _load_pvt(pvt_path, view, published)
         data = parsed[0] if isinstance(parsed, tuple) else None
         if skip is not None and skip(pvt_path, data):
             continue
@@ -683,11 +816,10 @@ def _read_pvt_files(
             reason = parsed if isinstance(parsed, str) else "invalid or unreadable tracking data"
             if unreadable is not None:
                 unreadable.append((pvt_path, reason))
-            _warn_skipped(f"Skipping {pvt_path}: {reason}", warned)
+            _warn_skipped(pvt_path, f"Skipping {pvt_path}: {reason}")
             continue
-        data_path, warning = restore_target(pvt_path, data["path"], root)
-        if warning is not None:
-            _warn_skipped(warning, warned)
+        data_path, warning = restore_target(pvt_path, data["path"], root, view=view)
+        _warn_skipped(pvt_path, warning)
         if data_path is not None:
             result[str(project.normalize_path(data_path))] = data
     return result
@@ -699,11 +831,15 @@ def refuse_unreadable_pvt_files(
     cache_dir: pathlib.Path,
     *,
     listing_errors: dict[pathlib.Path, OSError] | None = None,
+    view: state_dir_mod.View,
+    published: cache.Published,
 ) -> None:
     """Refuse damaged current-format sidecars, not foreign formats or directory payloads.
 
     Checkout calls this after ownership preflight; ordinary discovery remains permissive so
-    ownership checks and recovery can classify unreadable files before replacing anything.
+    ownership checks and recovery can classify unreadable files before replacing anything. Each
+    tracked directory's listing is read through ``view`` with the cache as ``published`` models
+    it (``tracked_members``).
 
     ``listing_errors``, which only checkout passes, holds the tracked directories whose listing
     lookup failed with an ``OSError``. A damaged sidecar whose membership in such a directory
@@ -715,7 +851,8 @@ def refuse_unreadable_pvt_files(
         if os.fspath(path) in tracked:
             continue
         try:
-            with path.open() as stream, gc_guard.pause_gc():
+            stream = io.TextIOWrapper(io.BytesIO(workspace.read_bytes(view, path, published)))
+            with gc_guard.pause_gc():
                 raw: object = yaml.load(stream, Loader=_Loader)
         except (OSError, UnicodeDecodeError, yaml.YAMLError, RecursionError):
             current_format = True
@@ -738,7 +875,9 @@ def refuse_unreadable_pvt_files(
                 break
             if data_path not in member_names:
                 try:
-                    members = tracked_members(directory, data, cache_dir)
+                    members = tracked_members(
+                        directory, data, cache_dir, published=published, view=view
+                    )
                 except OSError as error:
                     if listing_errors is None:
                         raise
@@ -976,28 +1115,39 @@ def discover_pvt_files(
     *,
     skip: PvtSkip | None = None,
     unreadable: list[tuple[pathlib.Path, str]] | None = None,
-    warned: set[str] | None = None,
+    view: state_dir_mod.View,
+    published: cache.Published | None,
 ) -> dict[str, PvtData]:
     """Find readable .pvt tracking sidecars under root, returning {data_path: PvtData}.
 
-    Finds what ``os.walk`` over the whole tree finds. Directories the memo vouches for are stat'ed
-    instead of listed. A candidate with its own sidecar entry is data; remaining file candidates
-    are read as metadata. Never writes or creates the memo: only the repro/run pre-flight does
+    Finds what ``os.walk`` over the whole tree finds, as ``view`` lists it. Where ``view`` reads
+    ``root`` and all below it as the disk itself (``View.within``: the run's view, that of every
+    command that decides no stage, and a prediction's before any write lands there), directories
+    the memo vouches for are stat'ed instead of listed, as the run's own walk reads them; else
+    every directory is listed as the run's earlier writes leave it (``View.walk``), since no
+    stamp on the disk vouches for that listing. A candidate with its own sidecar entry is data;
+    remaining file candidates are read as metadata, through ``view`` with ``published``. Never
+    writes or creates the memo: only the repro/run pre-flight does
     (``discover_pvt_files_and_update_memo``). A .pvt whose ``path:``
     names no file, or a file outside the project, is left out with a warning, so no command it
     feeds writes there (see ``restore_target``). ``skip`` receives None for unreadable files.
-    Those left out are warned about and optionally collected in ``unreadable``; the command's
-    ownership checks or ``refuse_unreadable_pvt_files`` decide whether they block its operation.
-    ``warned`` holds the warnings the command already printed: a command that discovers twice
-    (a pull names what to fetch, then its checkout restores) passes one set to both, and says
-    each thing it leaves out once.
+    Those left out are warned about, each once while its file is unchanged (``_warn_skipped``),
+    and optionally collected in ``unreadable``; the command's ownership checks or
+    ``refuse_unreadable_pvt_files`` decide whether they block its operation. A candidate whose
+    ``stat`` fails for another reason than "no such file", such as a sidecar symlink into a
+    directory this user cannot search, raises that error (``state_dir.is_file_strict``, as
+    ``Path.is_file`` on Python 3.13 raises it), so no command leaves its tracked file out without
+    a word.
     """
-    mount_table = mounts.read_mounts()
-    fd, memo = _open_memo(mount_table, write=False)
-    if fd is not None:
-        os.close(fd)
-    candidates, _ = _walk(root, _trusted_listings(memo, root), mount_table, record=False)
-    return _read_pvt_files(candidates, root, skip, unreadable, warned)
+    if view.within(root) is disk.DISK:
+        mount_table = mounts.read_mounts()
+        fd, memo = _open_memo(mount_table, write=False)
+        if fd is not None:
+            os.close(fd)
+        candidates, _ = _walk(root, _trusted_listings(memo, root), mount_table, record=False)
+    else:
+        candidates = [root / relpath for relpath, _ in view.walk(root) if relpath.endswith(".pvt")]
+    return _read_pvt_files(candidates, root, skip, unreadable, view=view, published=published)
 
 
 def discover_pvt_files_and_update_memo(
@@ -1024,7 +1174,7 @@ def discover_pvt_files_and_update_memo(
     finally:
         if fd is not None:
             os.close(fd)
-    return _read_pvt_files(candidates, root, skip)
+    return _read_pvt_files(candidates, root, skip, None, view=disk.DISK, published=None)
 
 
 def is_import(data: PvtData) -> bool:
@@ -1033,7 +1183,11 @@ def is_import(data: PvtData) -> bool:
 
 
 def discover_import_pvt_files(
-    root: pathlib.Path, *, skip: PvtSkip | None = None
+    root: pathlib.Path,
+    *,
+    skip: PvtSkip | None = None,
+    view: state_dir_mod.View,
+    published: cache.Published | None,
 ) -> dict[str, PvtData]:
     """Find import .pvt files, excluding non-imports before data-path keys are resolved.
 
@@ -1043,10 +1197,10 @@ def discover_import_pvt_files(
     def other_or_skipped(path: pathlib.Path, data: PvtData | None) -> bool:
         return (data is not None and not is_import(data)) or (skip is not None and skip(path, data))
 
-    return discover_pvt_files(root, skip=other_or_skipped)
+    return discover_pvt_files(root, skip=other_or_skipped, view=view, published=published)
 
 
-def pvt_to_hash_info(pvt_data: PvtData) -> HashInfo:
+def pvt_to_hash_info(pvt_data: PvtData) -> types.HashInfo:
     """Convert PvtData to HashInfo format for cache operations. A file .pvt written before Pivot
     recorded the executable bit reads as not executable."""
     from pivot.types import DirHash, FileHash
@@ -1064,20 +1218,31 @@ def tracked_members(
     cache_dir: pathlib.Path | None,
     *,
     on_stale: listing.OnStale = listing.OnStale.WARN,
+    published: cache.Published,
+    view: state_dir_mod.View,
 ) -> listing.DirListing:
-    """A tracked directory's listing: for a .pvt an older pivot wrote, the listing it holds
-    inline (a ``<path>.pvt.listing`` beside it is a stale one of this pivot's, and is named in
-    a warning, not read); else its committed ``<path>.pvt.listing``, or the cache's object at
-    its hash (``listing.read``, which ``on_stale`` passes on). Raises ``CorruptListingError`` or
-    ``ListingMissingError``."""
+    """A tracked directory's listing, its ``.pvt`` and committed listing read through ``view``
+    (the run's, ``disk.DISK``, or a prediction's, where what the run's writes before the
+    read remove is absent and what a restore of them writes reads as its object, with
+    ``published``): for a .pvt an older pivot wrote, the listing it holds inline (a
+    ``<path>.pvt.listing`` beside it is a stale one of this pivot's, and is named in a warning,
+    not read); else its committed ``<path>.pvt.listing``, or the cache's object at its hash as
+    the run's downloads leave it (``listing.read``, which ``on_stale`` and ``published`` pass
+    on). A ``.pvt`` whose resolution the writes remove (``View.removed``) holds no listing.
+    Raises ``CorruptListingError`` or ``ListingMissingError``."""
     from pivot.types import is_dir_hash
 
     record = pvt_to_hash_info(pvt_data)
     assert is_dir_hash(record), "only a tracked directory has a listing"
     pvt_path = get_pvt_path(data_path)
-    parsed = _load_pvt(pvt_path)
+    parsed = _load_pvt(pvt_path, view, published)
     if isinstance(parsed, tuple) and parsed[1] is not None and parsed[0]["hash"] == record["hash"]:
         return parsed[1]
     return listing.read(
-        listing.tracked_listing_path(pvt_path), record, cache_dir, on_stale=on_stale
+        listing.tracked_listing_path(pvt_path),
+        record,
+        cache_dir,
+        view=view,
+        on_stale=on_stale,
+        published=published,
     )

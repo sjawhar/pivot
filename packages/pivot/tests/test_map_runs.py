@@ -287,6 +287,28 @@ def test_a_no_commit_run_expands_too(
     assert _statuses(results) == {"p/_stage_plan": _RAN, **_chains(["a", "b"], _RAN)}, results
 
 
+def test_a_no_commit_run_expands_over_the_keys_its_producer_just_wrote(
+    set_project_root: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A committed run over keys a and b, then a new key c and a `--no-commit` run: the producer
+    runs and writes no lock, so its mapped stage expands over the files the producer left in the
+    workspace, c's among them, not over the older lock's listing."""
+    root = set_project_root
+    _project(root, monkeypatch, {"a": 1, "b": 2})
+    pipeline = _chain_pipeline(root)
+    executor.run(pipeline=pipeline)
+    _write_plan(root, {"a": 1, "b": 2, "c": 3})
+
+    results = executor.run(pipeline=pipeline, no_commit=True)
+
+    assert _statuses(results) == {
+        "p/_stage_plan": _RAN,
+        **_chains(["a", "b"], _CACHED),
+        **_chains(["c"], _RAN),
+    }, results
+    assert _read(root, "_stage_build@c") == {"built": 1003}
+
+
 def test_a_list_in_a_mapped_call_holds_the_same_keys_instance(
     set_project_root: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

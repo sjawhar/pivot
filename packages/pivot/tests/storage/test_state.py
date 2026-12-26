@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import contextlib
+import errno
+import fcntl
+import functools
 import json
 import logging
 import multiprocessing
@@ -15,7 +18,7 @@ import lmdb
 import pytest
 
 from pivot import run_history
-from pivot.storage import cache, state
+from pivot.storage import cache, disk, state
 from pivot.types import DeferredWrites, NoCommitRun
 from tests import recursion_gc_support
 
@@ -272,6 +275,50 @@ def test_state_get_many_mixed(tmp_path: pathlib.Path) -> None:
     assert results[uncached] is None
 
 
+def test_known_file_hashes_serve_only_their_stat_and_write_nothing(tmp_path: pathlib.Path) -> None:
+    """A view's known hashes answer a lookup only at the stat they were read with, the stored
+    entries answering the rest; a file replaced since by one of the same size and mtime gets no
+    hash, and neither does a file rewritten since. The view saves none."""
+    stored = tmp_path / "stored.txt"
+    stored.write_text("stored")
+    known = tmp_path / "known.txt"
+    known.write_text("known")
+    known_stat = known.stat()
+    entry = (
+        str(known),
+        known_stat.st_mtime_ns,
+        known_stat.st_size,
+        known_stat.st_dev,
+        known_stat.st_ino,
+        "known_hash",
+    )
+    replacement = tmp_path / "replacement.txt"
+
+    with state.StateDB(tmp_path) as db:
+        db.save(stored, stored.stat(), "stored_hash")
+        view = db.with_known_file_hashes([entry])
+        found = view.get_many([(known, known_stat), (stored, stored.stat())])
+        replacement.write_text("KNOWN")
+        os.utime(replacement, ns=(known_stat.st_atime_ns, known_stat.st_mtime_ns))
+        os.replace(replacement, known)
+        replaced_stat = known.stat()
+        replaced = view.get(known, replaced_stat)
+        known.write_text("rewritten since it was read")
+        rewritten = view.get(known, known.stat())
+        saved = db.get(known, known_stat)
+
+    assert found == {known: "known_hash", stored: "stored_hash"}
+    assert (replaced_stat.st_size, replaced_stat.st_mtime_ns, replaced_stat.st_dev) == (
+        known_stat.st_size,
+        known_stat.st_mtime_ns,
+        known_stat.st_dev,
+    ), "the replacement has the size and mtime the hash was read with"
+    assert replaced_stat.st_ino != known_stat.st_ino, "the replacement is a new inode"
+    assert replaced is None, "a known hash serves only the inode it was read from"
+    assert rewritten is None, "a known hash serves only the stat it was read with"
+    assert saved is None, "the view wrote nothing"
+
+
 def test_state_get_many_empty(tmp_path: pathlib.Path) -> None:
     """Batch get with empty list returns empty dict."""
     db_path = tmp_path
@@ -338,174 +385,8 @@ def test_state_raises_after_close(tmp_path: pathlib.Path) -> None:
 
 
 # -----------------------------------------------------------------------------
-# Generation tracking tests
-# -----------------------------------------------------------------------------
-
-
-def test_generation_get_nonexistent(tmp_path: pathlib.Path) -> None:
-    """Getting generation for untracked identity returns None."""
-    db_path = tmp_path
-    identity = "stage:output"
-
-    with state.StateDB(db_path) as db:
-        result = db.get_generation(identity)
-
-    assert result is None
-
-
-def test_generation_increment_creates_new(tmp_path: pathlib.Path) -> None:
-    """Incrementing untracked identity creates it with generation 1."""
-    db_path = tmp_path
-    identity = "stage:output"
-
-    with state.StateDB(db_path) as db:
-        gen = db.increment_generation(identity)
-        assert gen == 1
-        assert db.get_generation(identity) == 1
-
-
-def test_generation_increment_existing(tmp_path: pathlib.Path) -> None:
-    """Incrementing tracked identity increases generation."""
-    db_path = tmp_path
-    identity = "stage:output"
-
-    with state.StateDB(db_path) as db:
-        db.increment_generation(identity)
-        db.increment_generation(identity)
-        gen = db.increment_generation(identity)
-
-    assert gen == 3
-
-
-def test_generation_persistence(tmp_path: pathlib.Path) -> None:
-    """Generations persist across DB instances."""
-    db_path = tmp_path
-    identity = "stage:output"
-
-    with state.StateDB(db_path) as db:
-        db.increment_generation(identity)
-        db.increment_generation(identity)
-
-    with state.StateDB(db_path) as db:
-        assert db.get_generation(identity) == 2
-        gen = db.increment_generation(identity)
-        assert gen == 3
-
-
-def test_generation_get_many(tmp_path: pathlib.Path) -> None:
-    """Batch query returns generations for multiple identities."""
-    db_path = tmp_path
-    identities = [f"stage:out_{i}" for i in range(3)]
-
-    with state.StateDB(db_path) as db:
-        db.increment_generation(identities[0])
-        db.increment_generation(identities[0])
-        db.increment_generation(identities[1])
-        # identities[2] not tracked
-
-        results = db.get_many_generations(identities)
-
-    assert results[identities[0]] == 2
-    assert results[identities[1]] == 1
-    assert results[identities[2]] is None
-
-
-def test_generation_get_many_empty(tmp_path: pathlib.Path) -> None:
-    """Batch query with empty list returns empty dict."""
-    db_path = tmp_path
-
-    with state.StateDB(db_path) as db:
-        results = db.get_many_generations([])
-
-    assert results == {}
-
-
-def test_dep_generations_get_nonexistent(tmp_path: pathlib.Path) -> None:
-    """Getting dep generations for unknown stage returns None."""
-    db_path = tmp_path
-
-    with state.StateDB(db_path) as db:
-        result = db.get_dep_generations("unknown_stage")
-
-    assert result is None
-
-
-def test_dep_generations_record_and_get(tmp_path: pathlib.Path) -> None:
-    """Record and retrieve dependency generations."""
-    db_path = tmp_path
-    deps = {"upstream:out1": 5, "upstream:out2": 3}
-
-    with state.StateDB(db_path) as db:
-        db.record_dep_generations("my_stage", deps)
-        result = db.get_dep_generations("my_stage")
-
-    assert result == deps
-
-
-def test_dep_generations_update_replaces(tmp_path: pathlib.Path) -> None:
-    """Recording dep generations replaces previous values."""
-    db_path = tmp_path
-    old_deps = {"upstream:out1": 1, "upstream:out2": 2}
-    new_deps = {"upstream:out1": 5, "upstream:out3": 1}
-
-    with state.StateDB(db_path) as db:
-        db.record_dep_generations("my_stage", old_deps)
-        db.record_dep_generations("my_stage", new_deps)
-        result = db.get_dep_generations("my_stage")
-
-    assert result == new_deps, "Old deps should be replaced, not merged"
-
-
-def test_dep_generations_multiple_stages(tmp_path: pathlib.Path) -> None:
-    """Different stages have independent dep generations."""
-    db_path = tmp_path
-    stage1_deps = {"upstream:out1": 1}
-    stage2_deps = {"upstream:out2": 2, "upstream:out3": 3}
-
-    with state.StateDB(db_path) as db:
-        db.record_dep_generations("stage1", stage1_deps)
-        db.record_dep_generations("stage2", stage2_deps)
-
-        result1 = db.get_dep_generations("stage1")
-        result2 = db.get_dep_generations("stage2")
-
-    assert result1 == stage1_deps
-    assert result2 == stage2_deps
-
-
-def test_dep_generations_persistence(tmp_path: pathlib.Path) -> None:
-    """Dep generations persist across DB instances."""
-    db_path = tmp_path
-    deps = {"upstream:out": 42}
-
-    with state.StateDB(db_path) as db:
-        db.record_dep_generations("my_stage", deps)
-
-    with state.StateDB(db_path) as db:
-        result = db.get_dep_generations("my_stage")
-
-    assert result == deps
-
-
-# -----------------------------------------------------------------------------
 # Symlink handling tests
 # -----------------------------------------------------------------------------
-
-
-def test_generation_identity_is_keyed_by_producer_and_key(tmp_path: pathlib.Path) -> None:
-    """Generation tracking is keyed by artifact identity, not filesystem paths."""
-    db_path = tmp_path
-
-    with state.StateDB(db_path) as db:
-        gen1 = db.increment_generation("stage:out1")
-        assert gen1 == 1
-
-        assert db.get_generation("stage:out2") is None
-
-        gen2 = db.increment_generation("stage:out2")
-        assert gen2 == 1
-
-        assert db.get_generation("stage:out1") == 1
 
 
 # -----------------------------------------------------------------------------
@@ -778,15 +659,11 @@ def test_readonly_allows_reads(tmp_path: pathlib.Path) -> None:
     # Create data in write mode
     with state.StateDB(db_path) as db:
         db.save(test_file, file_stat, "hash123")
-        db.increment_generation("stage:output")
-        db.record_dep_generations("stage", {"upstream:out": 1})
         db.remote_hashes_add("origin", ["remote_hash"])
 
     # Verify reads work in readonly mode
     with state.StateDB(db_path, readonly=True) as db:
         assert db.get(test_file, file_stat) == "hash123"
-        assert db.get_generation("stage:output") == 1
-        assert db.get_dep_generations("stage") == {"upstream:out": 1}
         assert db.remote_hash_exists("origin", "remote_hash")
 
 
@@ -854,6 +731,121 @@ def test_open_readonly_treats_a_permission_error_before_the_mount_check(
         assert state_db is None
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes a file whatever its mode")
+@pytest.mark.parametrize(
+    ("read_only", "refusal", "message"),
+    [
+        pytest.param(
+            ("data.mdb",),
+            state.StateDBError,
+            "State database {lmdb} cannot be written by this user",
+            id="data-file",
+        ),
+        pytest.param(
+            ("data.mdb", "lock.mdb"),
+            PermissionError,
+            "[Errno 13] state database lock file is not writable: '{lmdb}/lock.mdb'",
+            id="data-and-lock-files",
+        ),
+        pytest.param(
+            ("lock.mdb",),
+            PermissionError,
+            "[Errno 13] state database lock file is not writable: '{lmdb}/lock.mdb'",
+            id="lock-file",
+        ),
+    ],
+)
+def test_a_write_open_and_its_prediction_refuse_a_database_with_one_error(
+    tmp_path: pathlib.Path,
+    read_only: tuple[str, ...],
+    refusal: type[Exception],
+    message: str,
+) -> None:
+    """The open to write of a database this user cannot write in full (``StateDB``), the run's,
+    and a prediction's check of that write reading the disk (``StateDB.write_problem``) refuse it
+    with one error: ``StateDBError`` where only the data file is not writable, as the
+    environment opens read-only, and the PermissionError naming LMDB's lock file where that file
+    is not writable, whatever the data file allows, as no open is made."""
+    with state.StateDB(tmp_path):
+        pass
+    lmdb_path = (tmp_path / "state.lmdb").resolve()
+    for name in read_only:
+        (lmdb_path / name).chmod(0o444)
+
+    predicted = state.StateDB.write_problem(tmp_path, disk.DISK)
+    with pytest.raises(refusal) as opened:
+        state.StateDB(tmp_path)
+
+    expected = message.format(lmdb=lmdb_path)
+    assert (type(predicted), str(predicted)) == (refusal, expected)
+    assert str(opened.value) == expected
+
+
+def _helper_refusing_flock(number: int, _fd: int, _operation: int) -> None:
+    """``fcntl.flock`` on a filesystem that refuses it with ``number`` (ENOSYS: Lustre without
+    `flock`; ENOLCK: NFS with no lock manager), for the run's write lock and the probe alike."""
+    raise OSError(number, os.strerror(number))
+
+
+@pytest.mark.parametrize(
+    "number",
+    [
+        pytest.param(errno.ENOLCK, id="ENOLCK"),
+        pytest.param(errno.ENOSYS, id="ENOSYS"),
+        pytest.param(errno.EOPNOTSUPP, id="EOPNOTSUPP"),
+    ],
+)
+def test_a_write_and_its_prediction_meet_one_refusal_of_flock(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, number: int
+) -> None:
+    """The database's filesystem refuses ``flock()`` with ``number``: the run's write, which
+    takes the write lock first (``StateDB._write_transaction``), fails with that refusal, and a
+    prediction's check of that write (``StateDB.write_problem``) reads the same refusal through
+    the shared probe and gives the same error."""
+    with state.StateDB(tmp_path):
+        pass
+    monkeypatch.setattr(fcntl, "flock", functools.partial(_helper_refusing_flock, number))
+
+    predicted = state.StateDB.write_problem(tmp_path, disk.DISK)
+    with state.StateDB(tmp_path) as state_db, pytest.raises(OSError) as raised:
+        state_db.apply_deferred_writes("p/s@a", DeferredWrites(clear_no_commit_record=True))
+
+    refusal = ("OSError", number, f"[Errno {number}] {os.strerror(number)}")
+    assert [_helper_said(predicted), _helper_said(raised.value)] == [refusal] * 2
+
+
+def _helper_said(error: Exception | None) -> tuple[str, int | None, str] | None:
+    """What ``error`` says: its class, its error number and its text; None for none."""
+    if error is None:
+        return None
+    return type(error).__name__, error.errno if isinstance(error, OSError) else None, str(error)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes a file whatever its mode")
+def test_a_reader_reads_files_where_the_lock_file_is_not_writable(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A replica whose LMDB lock file this user cannot write, beside a data file it can: LMDB
+    opens it to read only with that file open to write, so a reader gets no database and reads
+    the files instead (``open_readonly``), refusing nothing, with the lock file named as why."""
+    with state.StateDB(tmp_path):
+        pass
+    lmdb_path = (tmp_path / "state.lmdb").resolve()
+    (lmdb_path / "lock.mdb").chmod(0o444)
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="pivot.storage.state"),
+        state.open_readonly(tmp_path, create=False) as state_db,
+    ):
+        served = state_db
+
+    assert served is None
+    assert [record.getMessage() for record in caplog.records] == [
+        f"Reading files without the state database in {tmp_path}: [Errno 13] state database "
+        + f"lock file is not writable: '{lmdb_path}/lock.mdb'"
+    ]
+
+
 def test_readonly_blocks_save(tmp_path: pathlib.Path) -> None:
     """Readonly mode blocks save operation."""
     db_path = tmp_path
@@ -886,34 +878,6 @@ def test_readonly_blocks_save_many(tmp_path: pathlib.Path) -> None:
         pytest.raises(RuntimeError, match="readonly StateDB"),
     ):
         db.save_many([(test_file, file_stat, "hash")])
-
-
-def test_readonly_blocks_increment_generation(tmp_path: pathlib.Path) -> None:
-    """Readonly mode blocks increment_generation operation."""
-    db_path = tmp_path
-
-    with state.StateDB(db_path) as db:
-        pass  # Just create
-
-    with (
-        state.StateDB(db_path, readonly=True) as db,
-        pytest.raises(RuntimeError, match="readonly StateDB"),
-    ):
-        db.increment_generation("stage:output")
-
-
-def test_readonly_blocks_record_dep_generations(tmp_path: pathlib.Path) -> None:
-    """Readonly mode blocks record_dep_generations operation."""
-    db_path = tmp_path
-
-    with state.StateDB(db_path) as db:
-        pass  # Just create
-
-    with (
-        state.StateDB(db_path, readonly=True) as db,
-        pytest.raises(RuntimeError, match="readonly StateDB"),
-    ):
-        db.record_dep_generations("stage", {"upstream:out": 1})
 
 
 def test_readonly_blocks_remote_hashes_add(tmp_path: pathlib.Path) -> None:
@@ -990,7 +954,7 @@ def test_readonly_open_bootstraps_incomplete_lmdb_dir(
         (lmdb_dir / name).write_bytes(content)
 
     with state.StateDB(tmp_path, readonly=True) as db:
-        assert db.get_generation("stage:output") is None
+        assert db.get_raw(b"k") is None
 
 
 def _helper_open_readonly_at_barrier(state_dir: str, barrier: Barrier) -> str:
@@ -1028,51 +992,6 @@ def test_concurrent_readonly_opens_of_new_state_dir(tmp_path: pathlib.Path) -> N
 # -----------------------------------------------------------------------------
 
 
-def test_apply_deferred_writes_dep_generations(tmp_path: pathlib.Path) -> None:
-    """apply_deferred_writes records dependency generations."""
-    db_path = tmp_path
-    deferred: DeferredWrites = {"dep_generations": {"upstream:out1": 5, "upstream:out2": 3}}
-
-    with state.StateDB(db_path) as db:
-        db.apply_deferred_writes("my_stage", [], deferred)
-        result = db.get_dep_generations("my_stage")
-
-    assert result == {"upstream:out1": 5, "upstream:out2": 3}
-
-
-def test_apply_deferred_writes_output_generations(tmp_path: pathlib.Path) -> None:
-    """apply_deferred_writes increments output generations."""
-    db_path = tmp_path
-    output1 = "stage:output1"
-    output2 = "stage:output2"
-    deferred: DeferredWrites = {"increment_outputs": True}
-
-    with state.StateDB(db_path) as db:
-        # First apply - outputs should be at generation 1
-        db.apply_deferred_writes("stage", [output1, output2], deferred)
-        assert db.get_generation(output1) == 1
-        assert db.get_generation(output2) == 1
-
-        # Second apply - outputs should increment to 2
-        db.apply_deferred_writes("stage", [output1, output2], deferred)
-        assert db.get_generation(output1) == 2
-        assert db.get_generation(output2) == 2
-
-
-def test_apply_deferred_writes_skips_output_increment_when_flag_absent(
-    tmp_path: pathlib.Path,
-) -> None:
-    """Output generations should NOT be incremented when increment_outputs is absent."""
-    db_path = tmp_path
-    output1 = "stage:output1"
-    deferred: DeferredWrites = {"dep_generations": {"upstream:out": 5}}
-
-    with state.StateDB(db_path) as db:
-        db.apply_deferred_writes("stage", [output1], deferred)
-        assert db.get_generation(output1) is None
-        assert db.get_dep_generations("stage") == {"upstream:out": 5}
-
-
 def test_apply_deferred_writes_file_hash_entries(tmp_path: pathlib.Path) -> None:
     """apply_deferred_writes stores file hash entries."""
     db_path = tmp_path
@@ -1094,7 +1013,7 @@ def test_apply_deferred_writes_file_hash_entries(tmp_path: pathlib.Path) -> None
     }
 
     with state.StateDB(db_path) as db:
-        db.apply_deferred_writes("stage", [], deferred)
+        db.apply_deferred_writes("stage", deferred)
         result = db.get(file_path, file_stat)
 
     assert result == file_hash
@@ -1119,7 +1038,7 @@ def test_apply_deferred_writes_records_what_reads_fetched_in_the_remote_index(
     with state.StateDB(tmp_path) as db:
         if stored_url is not None:
             db.remote_set_url("origin", stored_url)
-        db.apply_deferred_writes("stage", [], _FETCHED)
+        db.apply_deferred_writes("stage", _FETCHED)
 
         assert db.remote_get_url("origin") == _URL
         assert db.remote_hashes_intersection(
@@ -1135,7 +1054,7 @@ def test_apply_deferred_writes_leaves_an_index_kept_for_another_url_alone(
     with state.StateDB(tmp_path) as db:
         db.remote_set_url("origin", "s3://elsewhere/cache/")
         db.remote_hashes_add("origin", ["2222222222222222"])
-        db.apply_deferred_writes("stage", [], _FETCHED)
+        db.apply_deferred_writes("stage", _FETCHED)
 
         assert db.remote_get_url("origin") == "s3://elsewhere/cache/"
         assert db.remote_hashes_intersection(
@@ -1181,7 +1100,6 @@ def test_state_cache_miss_on_another_device(tmp_path: pathlib.Path) -> None:
         db.save_many([(tmp_path / "other.txt", file_stat, "def456")])
         db.apply_deferred_writes(
             "stage",
-            [],
             {
                 "file_hash_entries": [
                     (
@@ -1235,7 +1153,7 @@ def test_apply_deferred_writes_run_cache(tmp_path: pathlib.Path) -> None:
     }
 
     with state.StateDB(db_path) as db:
-        db.apply_deferred_writes("my_stage", [], deferred)
+        db.apply_deferred_writes("my_stage", deferred)
         result = db.lookup_run_cache("my_stage", "input_hash_xyz")
 
     assert result is not None
@@ -1257,10 +1175,8 @@ def test_apply_deferred_writes_all_fields(tmp_path: pathlib.Path) -> None:
         output_hashes=[run_history.OutputHashEntry(path=str(output_path), hash="def456")],
     )
     deferred: DeferredWrites = {
-        "dep_generations": {"upstream:out": 10},
         "run_cache_input_hash": "input_abc",
         "run_cache_entry": run_cache_entry,
-        "increment_outputs": True,
         "file_hash_entries": [
             (
                 str(input_path),
@@ -1274,11 +1190,9 @@ def test_apply_deferred_writes_all_fields(tmp_path: pathlib.Path) -> None:
     }
 
     with state.StateDB(db_path) as db:
-        db.apply_deferred_writes("stage", [output_path], deferred)
+        db.apply_deferred_writes("stage", deferred)
 
         # Verify all writes applied
-        assert db.get_dep_generations("stage") == {"upstream:out": 10}
-        assert db.get_generation(output_path) == 1
         result = db.lookup_run_cache("stage", "input_abc")
         assert result is not None
         assert result["run_id"] == "run_456"
@@ -1292,7 +1206,7 @@ def test_apply_deferred_writes_empty(tmp_path: pathlib.Path) -> None:
 
     with state.StateDB(db_path) as db:
         # Should not raise
-        db.apply_deferred_writes("stage", [], deferred)
+        db.apply_deferred_writes("stage", deferred)
 
 
 def test_apply_deferred_writes_readonly_blocked(tmp_path: pathlib.Path) -> None:
@@ -1302,33 +1216,13 @@ def test_apply_deferred_writes_readonly_blocked(tmp_path: pathlib.Path) -> None:
     with state.StateDB(db_path) as db:
         pass  # Create database
 
-    deferred: DeferredWrites = {"dep_generations": {"/dep.csv": 1}}
+    deferred: DeferredWrites = {"file_hash_entries": []}
 
     with (
         state.StateDB(db_path, readonly=True) as db,
         pytest.raises(RuntimeError, match="readonly StateDB"),
     ):
-        db.apply_deferred_writes("stage", [], deferred)
-
-
-def test_apply_deferred_writes_path_too_long_dep(tmp_path: pathlib.Path) -> None:
-    """apply_deferred_writes raises PathTooLongError for long dep paths."""
-    db_path = tmp_path
-    long_path = "/" + "d" * 600  # Exceeds 511 byte limit
-    deferred: DeferredWrites = {"dep_generations": {long_path: 1}}
-
-    with state.StateDB(db_path) as db, pytest.raises(state.PathTooLongError):
-        db.apply_deferred_writes("stage", [], deferred)
-
-
-def test_apply_deferred_writes_path_too_long_output(tmp_path: pathlib.Path) -> None:
-    """apply_deferred_writes raises PathTooLongError for long output paths."""
-    db_path = tmp_path
-    long_output = "stage:" + "o" * 600
-    deferred: DeferredWrites = {"increment_outputs": True}
-
-    with state.StateDB(db_path) as db, pytest.raises(state.PathTooLongError):
-        db.apply_deferred_writes("stage", [long_output], deferred)
+        db.apply_deferred_writes("stage", deferred)
 
 
 def test_no_commit_record_is_kept_until_a_lock_clears_it(tmp_path: pathlib.Path) -> None:
@@ -1341,13 +1235,13 @@ def test_no_commit_record_is_kept_until_a_lock_clears_it(tmp_path: pathlib.Path)
         db.add_no_commit_pvt_members("s", {"data/s/a.pvt": "aaa"})
         assert db.get_no_commit_record("s") == {"pvt_members": {"data/s/a.pvt": "aaa"}}
         assert db.get_no_commit_record("other") is None
-        db.apply_deferred_writes("s", [], {"dep_generations": {"dep": 1}})
+        db.apply_deferred_writes("s", {})
         assert db.get_no_commit_record("s") == {"pvt_members": {"data/s/a.pvt": "aaa"}}
-        db.apply_deferred_writes("other", [], cleared)
+        db.apply_deferred_writes("other", cleared)
         assert db.get_no_commit_record("s") == {"pvt_members": {"data/s/a.pvt": "aaa"}}
-        db.apply_deferred_writes("s", [], cleared)
+        db.apply_deferred_writes("s", cleared)
         assert db.get_no_commit_record("s") is None
-        db.apply_deferred_writes("s", [], cleared)
+        db.apply_deferred_writes("s", cleared)
         assert db.get_no_commit_record("s") is None
 
 
@@ -1474,7 +1368,7 @@ def test_adding_pvt_members_keeps_the_record_and_its_other_fields(tmp_path: path
     }
 
     with state.StateDB(tmp_path) as db:
-        db.apply_deferred_writes("s", [], {"clear_no_commit_record": True})
+        db.apply_deferred_writes("s", {"clear_no_commit_record": True})
         assert db.get_no_commit_record("s") is None
 
 
@@ -1724,14 +1618,11 @@ def test_clear_fingerprint_caches_keeps_other_state(tmp_path: pathlib.Path) -> N
     test_file = tmp_path / "file.txt"
     test_file.write_text("content")
     file_stat = test_file.stat()
-    output_identity = "stage:output"
 
     with state.StateDB(db_path) as db:
         # Add various entry types
         db.save_ast_hash_many([_helper_ast_entry("hash_a")])
         db.save(test_file, file_stat, "file_hash")
-        db.increment_generation(output_identity)
-        db.record_dep_generations("my_stage", {"upstream:out": 5})
         db.put_raw(b"sm:my_stage\x003.13\x007", b"{}")
 
         deleted = db.clear_fingerprint_caches()
@@ -1740,8 +1631,6 @@ def test_clear_fingerprint_caches_keeps_other_state(tmp_path: pathlib.Path) -> N
 
         # Verify other entries are untouched
         assert db.get(test_file, file_stat) == "file_hash"
-        assert db.get_generation(output_identity) == 1
-        assert db.get_dep_generations("my_stage") == {"upstream:out": 5}
 
 
 def test_clear_fingerprint_caches_readonly_blocked(tmp_path: pathlib.Path) -> None:
@@ -1885,42 +1774,6 @@ def test_put_raw_overwrites_existing(tmp_path: pathlib.Path) -> None:
         db.put_raw(key, b"old_value")
         db.put_raw(key, b"new_value")
         assert db.get_raw(key) == b"new_value"
-
-
-def test_apply_deferred_writes_skips_output_increment_when_flag_false(
-    tmp_path: pathlib.Path,
-) -> None:
-    """Output generations should NOT be incremented when increment_outputs is explicitly False.
-
-    This covers the case where the worker explicitly sets increment_outputs=False
-    (as opposed to the key being absent entirely). Both should skip incrementing.
-    """
-    db_path = tmp_path
-    output1 = "stage:output1"
-    deferred: DeferredWrites = {"increment_outputs": False, "dep_generations": {"upstream:out": 5}}
-
-    with state.StateDB(db_path) as db:
-        db.apply_deferred_writes("stage", [output1], deferred)
-        assert db.get_generation(output1) is None, (
-            "Output generation should not be incremented when flag is explicitly False"
-        )
-        assert db.get_dep_generations("stage") == {"upstream:out": 5}
-
-
-def test_apply_deferred_writes_empty_output_paths_with_flag_true(
-    tmp_path: pathlib.Path,
-) -> None:
-    """increment_outputs=True with empty output_paths should not error.
-
-    A stage with no declared outputs but increment_outputs=True should
-    simply be a no-op for output generation incrementing.
-    """
-    db_path = tmp_path
-    deferred: DeferredWrites = {"increment_outputs": True}
-
-    with state.StateDB(db_path) as db:
-        # Should not raise
-        db.apply_deferred_writes("stage", [], deferred)
 
 
 def test_capacity_warning_names_pivot_gc_and_prints_one_percent_sign(
@@ -2119,7 +1972,7 @@ def test_applying_a_no_commit_record_replaces_its_keys_and_keeps_every_other(
         if stored is not None:
             db.put_raw(b"nocommit:p/use_plain", stored)
 
-        db.apply_deferred_writes("p/use_plain", [], deferred)
+        db.apply_deferred_writes("p/use_plain", deferred)
 
         raw = db.get_raw(b"nocommit:p/use_plain")
         assert raw is not None and json.loads(raw) == expected
@@ -2131,7 +1984,7 @@ def test_a_written_lock_removes_the_whole_no_commit_record(tmp_path: pathlib.Pat
     with state.StateDB(tmp_path) as db:
         db.put_raw(b"nocommit:p/use_plain", json.dumps({**_RAN, **_PVT}).encode())
 
-        db.apply_deferred_writes("p/use_plain", [], {"clear_no_commit_record": True})
+        db.apply_deferred_writes("p/use_plain", {"clear_no_commit_record": True})
 
         assert db.get_no_commit_record("p/use_plain") is None
 

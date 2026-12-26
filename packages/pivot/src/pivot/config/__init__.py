@@ -1,6 +1,8 @@
 from pivot.config.io import DEFAULT_CHECKOUT_MODE_ORDER as DEFAULT_CHECKOUT_MODE_ORDER
 from pivot.config.io import ConfigFiles as ConfigFiles
+from pivot.config.io import again_in_made_dir as again_in_made_dir
 from pivot.config.io import edit_config as edit_config
+from pivot.config.io import forget_made_dirs as forget_made_dirs
 from pivot.config.io import get_cache_dir as get_cache_dir
 from pivot.config.io import get_checkout_mode_order as get_checkout_mode_order
 from pivot.config.io import get_config_path as get_config_path
@@ -30,6 +32,7 @@ from pivot.config.io import read_config_files as read_config_files
 from pivot.config.io import refuse_workspace_paths_in_cache as refuse_workspace_paths_in_cache
 from pivot.config.io import register_cache_use as register_cache_use
 from pivot.config.io import set_config_value as set_config_value
+from pivot.config.io import stop_remembering_made_dirs as stop_remembering_made_dirs
 from pivot.config.io import unset_config_value as unset_config_value
 from pivot.config.models import CacheConfig as CacheConfig
 from pivot.config.models import CheckoutMode as CheckoutMode

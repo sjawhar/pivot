@@ -13,9 +13,8 @@ Test: `uv run pytest packages/pivot/tests/storage -n auto`.
   transaction (`StateDB.apply_deferred_writes`). Two exceptions: a worker records a `*.pvt` member
   in `nocommit:` before it writes the file (`ownership.record_members`); if that fails, the stage
   fails. A committed skip writes the stage's membership (`instance_of`) into its `nocommit:`
-  records under the artifact locks it holds (`worker.record_membership`); if that fails, it is
+  records under the artifact locks it holds (`settle.record_membership`); if that fails, it is
   logged and the stage stays skipped.
-- Dependency generations live only in StateDB (`dep:`), never in lock files.
 - Writes go through `StateDB._write_transaction`: its flock on `pivot-write.lock` only adds a
   timeout (`PivotDBWriteTimeoutError`); LMDB serializes the writers.
 - `hash:` keys are absolute paths and `inode:` keys are device and inode numbers (both describe one machine's
@@ -25,19 +24,28 @@ Test: `uv run pytest packages/pivot/tests/storage -n auto`.
 ## File-hash write-back
 - A command that reads or writes workspace files saves each file's hash: pass `pending=` to
   `cache.hash_file`/`hash_directory`, then `state.save_file_hashes` or `state.FileHashBatch`.
+  A run's predictions (`--dry-run`, `--explain`) are the exception: they take the run's own path
+  with its writes off (`writes=False`), and a hash save is one of those writes.
 - Hash-cache saves are best-effort (`state.save_best_effort`, `StateDB.save_many_best_effort`):
   a failed save never fails the command.
 
 ## Locks, listings and `.pvt` files
 - `StageLock.write` is the one writer of lock, listing and restart-proof files. Pass the cache to
-  every `StageLock.read`: it stores an older lock's inline listings there.
+  every `StageLock.read`: the run's read stores an older lock's inline listings there. A
+  prediction's read passes `foresee` (`lock.ForeseenStores`): it writes nothing and keeps those
+  listings in its walk's model of the cache (`cache.Published`), where its later reads find them.
 - A new lock key that names cache objects joins `lock._LOCK_KEYS` and the roots of
   `lock.recorded_hashes` in the same change: gc refuses a record it cannot fully read.
-- Only `WorkspaceStore.hash_artifact` passes `ignored` to `cache.hash_directory`, for a
-  `pipeline.input` directory. Outputs, tracked data and restores hash every file (a file left
-  out is lost on restore); no restore reads an `=inputs` listing.
-- `ignore.py` is a port of git's matcher; keep it a port (a regex backtracks where `dowild`
-  aborts). `packages/pivot/tests/storage/test_input_ignore_matches_git.py` compares it with git.
+- `cache.hash_directory` leaves out members (`ignored`) for one reason only: a `pipeline.input`
+  directory's `.pivotignore` rule (`WorkspaceStore.hash_artifact`). In a prediction it hashes the
+  directory as the run's earlier writes inside it leave it (`state_dir.View.writes_inside`): its walk
+  reads nothing at or below an entry a write lands at, and the writes then apply to the listing,
+  the shallower first (`restore_record.written_listing`). Outputs, tracked data and restores
+  otherwise hash every regular file and every link to a cache object (a file left out is lost on
+  restore), and raise where an entry's type cannot be read; no restore reads an `=inputs` listing.
+- `ignore.py` and `wildmatch.py` are a port of git's matcher; keep them a port (a regex backtracks
+  where `dowild` aborts). `packages/pivot/tests/storage/test_input_ignore_matches_git.py` compares
+  them with git.
 - `track.discover_pvt_files` finds every `.pvt` that `os.walk` finds: never prune it by directory
   name or stage output. Another stage's `*.pvt` members are decided from its recorded lock or its
   `--no-commit` record (`member_skip.own_member_skip`), never by importing its `pipeline.py`.

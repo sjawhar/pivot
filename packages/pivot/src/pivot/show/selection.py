@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, TypedDict
 from pivot import config, exceptions, git, loaders, project, registry, types
 from pivot.show import common
 from pivot.show import data as data_module
-from pivot.storage import cache, listing, lock, state
+from pivot.storage import cache, disk, listing, lock, state
 from pivot.types import DataFileFormat
 
 if TYPE_CHECKING:
@@ -279,10 +279,14 @@ def _head_listing(at_head: _HeadListing, record: types.DirHash) -> listing.DirLi
     none holds it."""
     if not isinstance(at_head, str):
         return at_head
-    content = git.read_file_from_revision(at_head, "HEAD")
+    content, commit = git.read_file_at_commit(at_head, "HEAD")
     try:
         return listing.read_found(
-            content, f"{at_head} at HEAD", record, config.locate_cache_dir() / "files"
+            content,
+            f"{at_head} at HEAD",
+            record,
+            config.locate_cache_dir() / "files",
+            commit=commit,
         )
     except exceptions.ListingMissingError:
         return None
@@ -335,10 +339,19 @@ def _workspace_members(
         return {}
 
     result = dict[str, tuple[str, pathlib.Path]]()
-    files = list[tuple[str, os.DirEntry[str]]]()
+    files = list[tuple[str, cache.Member]]()
     left_out = list[pathlib.Path]()
     cache_root = cache.resolve_cache_root(cache_dir)
-    cache.walk_artifact_members(os.fspath(location), "", cache_root, files, [], left_out)
+    cache.walk_artifact_members(
+        os.fspath(location),
+        "",
+        cache_root,
+        files,
+        [],
+        left_out,
+        view=disk.DISK,
+        published=None,
+    )
     members = list[tuple[str, pathlib.Path, os.stat_result]]()
     for relpath, entry in files:
         file_path = pathlib.Path(entry.path)
@@ -356,7 +369,7 @@ def _workspace_members(
         file_hash = cached.get(file_path)
         if file_hash is None:
             file_hash, _ = cache.hash_file(file_path, pending=pending)
-        if not cache.is_artifact_member_content(file_path, file_hash, cache_root):
+        if not cache.is_artifact_member_content(file_path, file_hash, cache_root, view=disk.DISK):
             left_out.append(file_path)
             continue
         result[f"{output['path']}/{relpath}"] = (file_hash, file_path)

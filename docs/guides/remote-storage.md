@@ -232,12 +232,22 @@ A target that is not a stage, stage output or tracked path fails, naming it. A p
 ## Sharing Run-Cache Rows
 
 A pull restores a stage's outputs only where a committed lock file names them. A stage's
-[run-cache](../concepts/caching.md#three-tier-skip-algorithm) row names the outputs one run of the
+[run-cache](../concepts/caching.md#the-skip-decision) row names the outputs one run of the
 stage wrote, filed under the stage's run key: a hash of its code fingerprint, params, input hashes
 (each single file's with its executable bit) and output specs. With `--remote-run-cache`, the
 remote holds these rows beside the cache objects, so in a clone at any path, a stage that no lock
 file matches is restored with no run when its code, params and inputs are the ones a run on
 another machine had.
+
+Local rows are considered when eligible and no lock matches, for execution
+and predictions. `--remote-run-cache` or `remote.run_cache: true` adds remote
+rows; it does not enable local caching. A matching lock is checked first:
+unavailable locked outputs make the stage run without reading either row
+tier. Only when no local row is filed at the key may the remote be read.
+A filed but unusable local row makes the stage run with the lock comparison's
+reason, without probing the remote. `pivot run` and
+`pivot.api.stage_decisions(single_stage=True)` read no remote row, whatever
+the setting.
 
 On the machine that ran the pipeline, push each stage's objects, then its row:
 
@@ -263,8 +273,8 @@ Run-cache rows pushed to 'origin': 2 created, 0 already on the remote, 0 repaire
 ```
 
 In another clone, see which stages the remote's rows restore (nothing is restored and nothing from the
-remote enters the cache: a directory listing the cache lacks is read from the remote into a temporary
-directory), then restore them:
+remote enters the cache or is written to disk: a directory listing the cache lacks is read from the
+remote into memory), then restore them:
 
 ```bash
 pivot status --remote-run-cache
@@ -277,16 +287,21 @@ Pipeline Status
   ⇣ 2 stages in the remote run cache: p/first, p/second
 ```
 
-`pivot status --remote-run-cache --json` gives such a stage `"reason": "remote run cache"` and
-`"source": "remote"`, and `pivot repro --dry-run --remote-run-cache` prints
-`would skip (remote run cache)` for it. `pivot pull --remote-run-cache` fetches the row of each
+`pivot status --remote-run-cache --json` gives such a stage
+`"outcome": "run_cache"`, the full `"run_key"`, `"reason": "remote run cache"`
+and a final `"source": "remote"`. `pivot repro --dry-run --remote-run-cache`
+prints `would restore (remote run cache)`; explain text says
+`RESTORE (remote run cache)`. A local row gives `run_cache` too, with reason
+`local run cache`, and is considered even without the remote option.
+`pivot pull --remote-run-cache` fetches the row of each
 stage pulled that has no lock, with the objects it names, and files it in the local run cache;
 it writes no lock and checks out nothing for that stage, and the next `pivot repro` restores it
 with no run. Its row step keeps to the pull's limit on requests at once, `--jobs`, else
 `remote.jobs`: the walk that reads each row asks whether its objects exist and reads its
 directory listings within it, and so do the walk that expands a mapped stage and the downloads
-of each row's objects. `pivot repro --remote-run-cache` keeps to neither: each worker restores
-its stage from the remote's row with the backends' default of 20 requests at once. A stage the
+of each row's objects. `pivot repro --remote-run-cache` keeps to neither:
+each coordinator settle fetches its stage's row with the backend's default of
+20 requests at once, then restores it under artifact locks. A stage the
 pull fetches no row for is named with why (the stale stage above it, or its own reason), with
 each URL's credentials shown as `***`. The pull's row line counts the stages whose rows it
 fetched, those with no row it can fetch, and those whose row it found but whose objects it could
@@ -319,12 +334,13 @@ never read
 
 - A push writes a stage's row only once the remote holds every object the row names. It asks
   the remote itself, not its local record of what the remote holds, and first sends each object
-  the remote lacks.
+  the remote lacks: from the local cache, or, for a committed directory listing the cache lacks,
+  from the listing file's bytes read into memory, storing nothing in the cache.
 - A row is written create-only (S3 `If-None-Match: *`, GCS `ifGenerationMatch=0`): the first
   writer's row stays.
 - A push that finds a row already at the key asks the remote the same way for each object that
   row names, but for the push's own objects, which it just confirmed, and sends again each one
-  the remote lacks and the local cache holds (`repaired`).
+  the remote lacks that the local cache holds, or that a committed listing gives (`repaired`).
 - A row that then still names an object the remote lacks is replaced by the push's own row,
   only while it is still the version the push read (S3 `If-Match` on its ETag, GCS
   `ifGenerationMatch` on its generation; `replaced`). A row another writer rewrites before each
@@ -345,12 +361,13 @@ never read
 - `pivot push --remote-run-cache --dry-run` decides each stage's row as the push does, by the
   same rules, and writes nothing: it sends, replaces or deletes no object or row, and stores
   nothing in the remote index or in the cache (but the inline listings of a lock an older Pivot
-  wrote, which every command that reads such a lock stores). It asks the remote itself for each
-  stage's objects, counting a committed listing the push would store in the cache as the
-  cache's, then reads the row already at the stage's key, its bytes alone, and checks it as the
+  wrote, which the run and every other command that reads such a lock store, except `pivot
+  status`, `pivot verify` and the predictions of a run). It asks the remote itself for each
+  stage's objects, counting a committed listing the cache lacks as one the push sends from
+  memory, then reads the row already at the stage's key, its bytes alone, and checks it as the
   push checks it. A directory listing that row names and the cache lacks is taken from such a
-  committed listing, else read from the remote when the remote holds it, through a temporary
-  directory that it removes; each listing is checked against the row's file count and size for
+  committed listing, else read from the remote into memory when the remote holds it, writing
+  nothing to disk; each listing is checked against the row's file count and size for
   its directory. It names on stderr each stage the push would name, in the same words, and exits
   1 where the push would fail; a row the push would leave `unreadable` is named and does not
   fail it. It does not foresee an upload or a write failing later, or another writer changing
@@ -416,14 +433,31 @@ on a row read for 60 seconds. This is not a deadline for reading the entire row.
 request up to `remote.retries` times but does not retry a stalled response body. GCS retries
 the whole read (request and body) up to `remote.retries` times.
 
-The worker that finds the remote unreachable sets a shared flag before reporting it. A worker
-that checks the flag after it is set sends no row request, even if its stage was already
-dispatched. A read that already passed the check may still send its first request and wait for
-its retries. If the worker cannot read the flag, it tries the remote anyway.
+The stage's settle that finds the remote unreachable sets a flag for the run before reporting
+it. A settle that checks the flag after it is set sends no row request. A read that already
+passed the check may still send its first request and wait for its retries.
 
 A connection the remote closes without an answer, and an answer that breaks off part-way, are
 failed requests like any other: the stage is named and runs, and the next stage asks the remote
 again. An object download whose answer times out still fails only that object.
+
+An S3 object whose restore has not completed, archived in GLACIER or DEEP_ARCHIVE or in an
+archive tier of INTELLIGENT_TIERING (Archive Access or Deep Archive Access), counts as held for
+a push, which does not send it again, but no row read can download it: `pivot repro`'s download
+is refused (403 `InvalidObjectState`), and `pivot status` and the other predictions, which read
+each object's storage class, archive tier and restore state, name the same miss. Restore the
+object (`aws s3api restore-object`), or delete it and push it again. Glacier Instant Retrieval
+objects, Intelligent-Tiering objects in its other tiers, and Cloud Storage objects in every
+storage class, serve reads at once.
+
+To read those, a prediction asks S3 about each object a row names, other than a listing, that the
+local cache lacks. Below 50 such objects it sends one HEAD each, as `pivot repro`'s check of the
+row does. From 50 up, both list each two-character key prefix once instead, and a prediction
+also sends one HEAD for each object it asks about whose listed storage class is GLACIER,
+DEEP_ARCHIVE or INTELLIGENT_TIERING, since a listing names the class but not the archive tier or
+restore state. So in a bucket that keeps its objects in Intelligent-Tiering, each prediction of
+such a row sends one HEAD per object it asks about beside the listings, where `pivot repro`
+sends none. Cloud Storage needs no such request.
 
 To clear a broken row:
 
@@ -436,9 +470,10 @@ To clear a broken row:
   code, params and inputs) and whose local run cache holds a row at that key.
 - A row that names an object the remote lost: run `pivot push --remote-run-cache <stage>` on a
   machine whose current lock of the stage is at that row's run key. The push first sends each
-  object that lock names that the remote lacks and the local cache holds, whether or not the
-  local run cache has a row at the key. With a local row there too, it then reads the remote's
-  row and sends again each object that row names that the remote lacks and the cache holds
+  object that lock names that the remote lacks and the local cache holds, or that a committed
+  listing gives, whether or not the local run cache has a row at the key. With a local row
+  there too, it then reads the remote's row and sends again each object that row names that
+  the remote lacks and the cache holds or a committed listing gives
   (`repaired`), and replaces a row that still names an object no one can send with its own
   (`replaced`).
 - An object whose bytes do not match its hash: delete the object from the remote and push it
@@ -475,6 +510,60 @@ No Pivot-specific credential configuration is needed: each cloud's standard chai
 4. SSO/profile via `AWS_PROFILE`
 
 If `aws s3 ls` works, `pivot push` works.
+
+An assume-role profile with `mfa_serial` asks for a code when a remote session first resolves
+its credentials. Predictions reuse one successful session per remote; a run opens a new session
+for each run-cache row it fetches and can ask again for each row. If an initial MFA attempt
+leaves no credentials (the prompt is abandoned, reaches EOF, fails or is interrupted, the code
+is refused, or the request is cancelled before STS answers), Pivot replaces that session before
+another client opens, so its next request can ask again. Credentials already obtained keep their
+normal refresh behavior. A code that cannot be read, for example at the end of input with no
+terminal, makes the run-cache row read a miss: the stage runs, and its reason names the error.
+Other S3 requests in the process wait while the prompt reads the code. A run's run-cache row
+reads log no line of the AWS libraries on stderr, at any level and with `--verbose` too, as a
+stage's own process logs none there. A library warning a row read logs (WARNING or above)
+belongs to its stage, as one from the stage's own process does: `--show-output` streams it under
+the stage's name once the stage has started, the report shows it under a stage that ran, and no
+`--json` event carries it. A stage that never started shows none, and Pivot prints no miss line
+for it. Records below WARNING show nowhere, and a record that a filter on the library's logger
+drops gives no line.
+
+Pivot shows the prompt where Ctrl-C can end it. A Python API call shows it on the calling
+thread, also when it is called from a running event loop. A `pivot repro` remote-run-cache
+prompt reads on a thread of its own, and prompts show one at a time. While one waits, stages
+that read no remote go on; a stage whose settle reads the remote, and every other S3 request of
+the process, waits until the code is entered or the prompt is ended. One Ctrl-C ends the prompt
+with terminal echo restored and stops the run: no other prompt of the run shows after it,
+however many stages were reading rows, and Pivot prints no miss line for the stages the Ctrl-C
+cancels, nor the warning of the credential refresh the Ctrl-C ended, on stderr or under the
+stage with `--show-output`; a stage that had started shows, with `--show-output`, the library
+warnings its row read logged before the stop. A `--watch`, `--serve` or `--tui` session reads no
+remote run cache, so it shows no such prompt. At a prompt in a command such as `pivot status` or
+`pivot repro --push`, or in a Python API call, the first Ctrl-C cancels the work while the
+prompt keeps reading, and the second ends the prompt with terminal echo restored. A stage that
+calls `read_by_hash` in its worker ends the prompt at the first Ctrl-C. A prompt that no Ctrl-C
+reaches, such as one on a thread a program started, ends when you press Enter. If the process
+ends while that prompt reads on a daemon thread, terminal echo stays off, and a prompt that
+reads stdin itself (below) also leaves the terminal non-canonical: until something resets it
+(`stty sane`), a read there returns at once with nothing, which a program takes as the end of
+its input.
+
+Where no `/dev/tty` opens and stdin is a terminal, every prompt reads the code as a `pivot repro`
+prompt does there, at the terminal opened by its name or at stdin itself: one in `pivot status`, a
+dry run or a Python API call too, where `getpass` would read stdin's own file description, so a
+code typed on a stdin another program left non-blocking is read and the same keys give each
+command the same answer. Where stdin's terminal does not open by its name, the prompt reads stdin
+itself and edits the line as Linux's terminal does: erase, kill, word erase, literal next, the
+terminal's end-of-line characters, and Ctrl-D, which on an empty line ends the input. A literal
+next before Ctrl-C, Ctrl-\, Ctrl-Z, Ctrl-S or Ctrl-Q does not make that key text there: the
+terminal still acts on it. On macOS, `^T` and `^R` are typed as text there, and word erase takes a
+word as Linux does, not up to the last blank. On Linux the prompt there sees a hangup of that
+terminal as the end of input; on macOS, where `poll` cannot wait on a terminal, and on gVisor on
+any route, it does not. Such a process mostly has no controlling terminal, so a hangup sends it no
+SIGHUP, and a `^C` typed at that terminal reaches it neither as a signal nor as a key: the
+terminal takes the `^C` and signals its own foreground process group. Where the prompt sees no
+hangup, it waits for a line, the end of input, a SIGINT sent to the process, or, in a `pivot repro`,
+the run's stop.
 
 **GCS** uses Application Default Credentials:
 

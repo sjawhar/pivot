@@ -40,13 +40,17 @@ class _FingerprintComputations:
         self.manifests = list[dict[str, str]]()
 
     def __call__(self, frame: types.FrameType, event: str, arg: object) -> None:
-        if frame.f_code is not registry._compute_fingerprint.__code__:
+        if frame.f_code is not registry._fingerprint_and_hashed.__code__:
             return
         if event == "call":
             self.calls += 1
             assert self.calls <= 2, "Formed-default lookups must finish without fingerprint retries"
-        elif event == "return" and isinstance(arg, registry.ComputedFingerprint):
-            self.manifests.append(arg.manifest)
+        elif event == "return":
+            match arg:
+                case (registry.ComputedFingerprint() as computed, dict()):
+                    self.manifests.append(computed.manifest)
+                case _:
+                    pass
 
 
 @pytest.mark.parametrize(
@@ -402,7 +406,7 @@ _HOOKED_HELPER = (
 @final
 class _CodeOutsideComputation:
     """Record each function of the module whose namespace is `namespace` that runs outside every
-    fingerprint computation (`registry._compute_fingerprint`), and count the computations."""
+    fingerprint computation (`registry._fingerprint_and_hashed`), and count the computations."""
 
     def __init__(self, namespace: object) -> None:
         self.namespace = namespace
@@ -411,7 +415,7 @@ class _CodeOutsideComputation:
         self.ran = list[str]()
 
     def __call__(self, frame: types.FrameType, event: str, arg: object) -> None:
-        if frame.f_code is registry._compute_fingerprint.__code__:
+        if frame.f_code is registry._fingerprint_and_hashed.__code__:
             if event == "call":
                 self.computations += 1
                 self.depth += 1
@@ -768,8 +772,9 @@ def test_registered_manifest_rechecks_removed_and_restored_defaults(
 
 
 # The fields of a manifest cache row (`fingerprint._cached_stage_manifest`) of the unreleased
-# schema 46, which took no `ds` read of a function's defaults.
-_SCHEMA_46_FIELDS = ("m", "s", "r", "o", "p", "w")
+# schema 46, which took no `ds` read of a function's defaults, with the user-module lookups (`u`)
+# that the reader asks again of every row.
+_SCHEMA_46_FIELDS = ("m", "s", "r", "o", "u", "p", "w")
 
 
 def _schema_46_row(stored: bytes) -> bytes:

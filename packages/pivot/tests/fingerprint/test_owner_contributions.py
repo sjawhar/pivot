@@ -87,7 +87,7 @@ def test_owner_contributions_preserve_every_body_through_facade_collisions_and_r
             expected = owners
         assert owners == expected
         fingerprint.flush_manifest_cache()
-        with fingerprint.stage_fingerprint_scope(info["name"]) as replay:
+        with fingerprint.stage_fingerprint_scope(info["name"], None) as replay:
             assert fingerprint._try_manifest_cache_hit(info["name"], stage) is not None
         assert replay["source_evidence"].contributions["func:facade.target"]["helpers"] == {
             fingerprint.hash_function_ast(getattr(helpers_module, name))

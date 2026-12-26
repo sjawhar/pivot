@@ -291,6 +291,7 @@ For details, see [TUI Architecture](tui.md).
 | Component | File |
 |-----------|------|
 | Engine class | `packages/pivot/src/pivot/engine/engine.py` |
+| Run start (the checks before the first stage, shared with each prediction) | `packages/pivot/src/pivot/engine/start.py` |
 | Scheduler | `packages/pivot/src/pivot/engine/scheduler.py` |
 | Watch coordinator | `packages/pivot/src/pivot/engine/watch.py` |
 | Worker pool | `packages/pivot/src/pivot/engine/worker_pool.py` |

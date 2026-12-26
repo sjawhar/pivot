@@ -32,7 +32,7 @@ import yaml
 from pivot import loaders, types
 from pivot.engine import agent_rpc
 from pivot.remote import keys
-from pivot.storage import cache, listing, naming, state
+from pivot.storage import cache, disk, listing, naming, state
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -69,14 +69,18 @@ def _helper_output_listing(
     lock_data = yaml.safe_load((stages / f"{stage}.lock").read_text())
     (out,) = [entry for entry in lock_data["records"]["outs"] if entry["key"] == key]
     record = types.DirHash(hash=out["listing"], size=out["size"], nfiles=out["nfiles"])
-    return listing.read(stages / f"{stage}={key or ''}.listing", record, None)
+    return listing.read(
+        stages / f"{stage}={key or ''}.listing", record, None, view=disk.DISK, published=None
+    )
 
 
 def _helper_tracked_listing(root: pathlib.Path, rel_path: str) -> listing.DirListing:
     """The committed ``<path>.pvt.listing`` of a tracked directory, checked against its .pvt."""
     pvt = yaml.safe_load((root / f"{rel_path}.pvt").read_text())
     record = types.DirHash(hash=pvt["hash"], size=pvt["size"], nfiles=pvt["nfiles"])
-    return listing.read(root / f"{rel_path}.pvt.listing", record, None)
+    return listing.read(
+        root / f"{rel_path}.pvt.listing", record, None, view=disk.DISK, published=None
+    )
 
 
 # A raw input and a metric dependency are both local; neither is ever in the remote.
@@ -2402,10 +2406,9 @@ def test_repro_rebuilds_a_pivot_033_lock_and_keeps_the_empty_dirs_it_did_not_rec
     """A directory output whose lock pivot 0.3.3 wrote lists only its files, while its tree on
     disk holds empty directories. Pivot reads each such lock as it is, warning once that it is
     from an older pivot; the output is not restored to the lock, which would delete the
-    directories while every stage stayed cached. The stage runs (or takes its outputs from a
-    run-cache entry that records the directories), both locks and the committed listing come
-    back byte for byte as a fresh build writes them, and the consumer reads the tree a fresh
-    build makes."""
+    directories while every stage stayed cached. The producer runs even if a local run-cache
+    entry records the directories, both locks and the committed listing come back byte for
+    byte as a fresh build writes them, and the consumer reads the tree a fresh build makes."""
     home = tmp_path / "home"
     (tmp_path / "project").mkdir()
     root = _project(tmp_path / "project", home, {"pipeline.py": _EMPTY_DIRS_PIPELINE})
@@ -2430,9 +2433,12 @@ def test_repro_rebuilds_a_pivot_033_lock_and_keeps_the_empty_dirs_it_did_not_rec
         "empty/make": "stale",
         "empty/pack": "stale",
     }, status
+    assert status["empty/make"]["outcome"] == "run", status
     assert status["empty/make"]["reason"].startswith(
         "Output holds empty directories its lock does not record"
     ), status
+    assert status["empty/pack"]["outcome"] == "waits", status
+    assert status["empty/pack"]["upstream_stale"] == ["empty/make"], status
     warning = "was written by an older pivot; pivot reads it as it is"
     assert " ".join(status_proc.stderr.split()).count(warning) == 2, status_proc.stderr
 

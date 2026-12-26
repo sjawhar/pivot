@@ -1,23 +1,21 @@
 """The two forms of a path, and the stored paths a path is, lies inside or holds in them.
 
-A path's forms are its absolute normalized path and its resolved path (``os.path.realpath``,
-which resolves a missing path's existing ancestors), so a path that reaches another through a
-symlink meets it in its resolved form. A ``pygtrie.Trie`` keyed by ``Path.parts`` decides
+A path's forms are its absolute normalized path and its resolved path through a view
+(``state_dir.View.resolve``: on the disk ``os.path.realpath``, which resolves a missing path's
+existing ancestors; in a prediction, as realpath resolves it once the run's earlier writes are
+made), so a path that reaches another through a symlink meets it in its resolved form, and one
+whose symlink the run removes first does not. A ``pygtrie.Trie`` keyed by ``Path.parts`` decides
 containment, never a string prefix: ``data-backup/x`` is not inside ``data``.
 
-Three of its callers compose their own order of forms and questions from these primitives,
-and say which: the missing tracked files a stage reads (``engine.graph.get_runnable_stages``,
-``_tracked_file_errors``), the restorable paths a dependency's restore changes
-(``engine.graph.tracked_overlap``), and the stage outputs a missing tracked path overlaps
-(``ownership.tracked_output_refusal``). The paths a ``--checkout-missing`` restore creates
-(``engine.graph``'s ``_restore_creates``) take only the forms and the trie from here
-(``forms``, ``forms_trie``) and ask their own question there: whether a path is or holds a
-restored path, or lies inside one whose restore creates it.
+Two of its callers compose their own order of forms and questions from these primitives, and
+say which: the missing tracked files a stage reads (``engine.graph.get_runnable_stages``,
+``_tracked_file_errors``), and the stage outputs a missing tracked path overlaps
+(``ownership.tracked_output_refusal``). A prediction's view (``storage.workspace.Foreseen``)
+keys its removals and restores in ``parts_trie``.
 """
 
 from __future__ import annotations
 
-import os
 import pathlib
 from typing import TYPE_CHECKING
 
@@ -26,16 +24,13 @@ import pygtrie
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-
-def resolved(path: pathlib.Path) -> pathlib.Path:
-    """The resolved form of ``path``: ``os.path.realpath``, which resolves a missing path's
-    existing ancestors."""
-    return pathlib.Path(os.path.realpath(path))
+    from pivot import state_dir
 
 
-def forms(path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
-    """Absolute normalized ``path`` and its resolved form (``resolved``), in that order."""
-    return path, resolved(path)
+def forms(view: state_dir.View, path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    """Absolute normalized ``path`` and its resolved form through ``view``
+    (``View.resolve``), in that order."""
+    return path, view.resolve(path)
 
 
 def parts_trie[V](entries: Iterable[tuple[pathlib.Path, V]]) -> pygtrie.Trie[V]:
@@ -44,11 +39,11 @@ def parts_trie[V](entries: Iterable[tuple[pathlib.Path, V]]) -> pygtrie.Trie[V]:
     return pygtrie.Trie((path.parts, value) for path, value in entries)
 
 
-def forms_trie(paths: Iterable[str]) -> pygtrie.Trie[str]:
+def forms_trie(view: state_dir.View, paths: Iterable[str]) -> pygtrie.Trie[str]:
     """A trie of the absolute normalized ``paths``, each keyed by the parts of both its forms
-    (``forms``) to the path itself; where a form of one path is a form of an earlier one, the
-    later path stays."""
-    return parts_trie((form, path) for path in paths for form in forms(pathlib.Path(path)))
+    through ``view`` (``forms``) to the path itself; where a form of one path is a form of an
+    earlier one, the later path stays."""
+    return parts_trie((form, path) for path in paths for form in forms(view, pathlib.Path(path)))
 
 
 def enclosing[V](trie: pygtrie.Trie[V], *paths: pathlib.Path) -> V | None:

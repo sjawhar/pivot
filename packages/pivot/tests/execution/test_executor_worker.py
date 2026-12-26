@@ -19,7 +19,7 @@ import pytest
 
 from pivot import loaders, types
 from pivot.executor import worker
-from pivot.storage import listing, store
+from pivot.storage import disk, listing, stage_files, store
 from pivot.types import OutputMessage
 
 if TYPE_CHECKING:
@@ -148,8 +148,12 @@ def test_hash_dependencies_directory_preserves_its_listing(tmp_path: pathlib.Pat
     )
 
     hashed_dirs = dict[str, listing.HashedDirectory]()
-    hashes, missing, unreadable, _ = worker.hash_dependencies(
-        {"data": ref}, store.WorkspaceStore(tmp_path, "p", {}), hashed_dirs=hashed_dirs
+    hashes, missing, unreadable, _ = stage_files.hash_dependencies(
+        {"data": ref},
+        store.WorkspaceStore(tmp_path, "p", {}),
+        hashed_dirs=hashed_dirs,
+        view=disk.DISK,
+        published=None,
     )
 
     assert missing == []
@@ -191,6 +195,7 @@ def test_stage_error_without_joblib_has_no_import_error_context(
     """Without joblib, a stage's own exception is not chained onto the joblib ImportError."""
     # A None entry in sys.modules makes `from joblib import ...` raise ImportError.
     monkeypatch.setitem(sys.modules, "joblib", None)
+    monkeypatch.setattr(worker, "_joblib_absent", False)
 
     with pytest.raises(ValueError, match="stage failed") as exc_info:
         worker._execute_with_joblib_protection(_raise_value_error, {})

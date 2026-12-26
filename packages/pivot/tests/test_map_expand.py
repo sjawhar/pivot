@@ -382,7 +382,12 @@ def test_mapped_stage_deep_params_refuses_expansion_by_name(
             allow_uncached_incremental=False,
             force=False,
         )
-        planned = expansion.plan_instances(template, [("a", "a.txt"), ("b", "b.txt")], checks)
+        planned = expansion.plan_instances(
+            template,
+            [("a", "a.txt"), ("b", "b.txt")],
+            checks,
+            foresee=None,
+        )
         assert planned == expected
         assert loaded.list_stages() == ["p/plan"]
 
@@ -498,7 +503,7 @@ def test_mapped_stage_keeps_named_parameter_copy_errors(
             force=False,
         )
         with pytest.raises(error_type, match="^parameter copy refused$"):
-            expansion.plan_instances(loaded.get_template("p/cut"), _PAIRS, checks)
+            expansion.plan_instances(loaded.get_template("p/cut"), _PAIRS, checks, foresee=None)
 
         result = runner.invoke(cli.cli, ["--quiet", "list", "--json"])
         assert result.exit_code == 0, result.output

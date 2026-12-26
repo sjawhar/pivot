@@ -11,7 +11,7 @@ import click
 from pivot import config, discovery, display, git, project
 from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
-from pivot.storage import cache, listing, member_skip, naming, ownership, state
+from pivot.storage import cache, disk, listing, member_skip, naming, ownership, state
 from pivot.storage import track as track_mod
 
 if TYPE_CHECKING:
@@ -158,7 +158,7 @@ def _track_single_path(
     # it, where no command finds it again: refuse before anything is cached or written.
     warnings = list[str]()
     if project.contains_symlink_in_path(path, project_root):
-        outside = project.real_location_outside(path.parent, project_root.resolve())
+        outside = project.real_location_outside(path.parent, project_root.resolve(), view=disk.DISK)
         if outside is not None:
             raise click.ClickException(
                 f"Cannot track '{path_str}': its .pvt would be written outside the project, "
@@ -206,7 +206,12 @@ def _track_single_path(
     listing_data: bytes | None = None
     if path.is_dir():
         hashed = cache.hash_directory(
-            path, cache_dir=cache_dir, warn_left_out_symlinks=warn_left_out_symlinks, pending=read
+            path,
+            cache_dir=cache_dir,
+            warn_left_out_symlinks=warn_left_out_symlinks,
+            pending=read,
+            view=disk.DISK,
+            published=None,
         )
         objects = [
             (path / entry["relpath"], entry["hash"], entry["isexec"])
@@ -311,7 +316,16 @@ def track(ctx: click.Context, paths: tuple[str, ...], force: bool) -> None:
     # Discover existing .pvt files: a stage's own .pvt member of its output tracks nothing
     existing_tracked = track_mod.discover_pvt_files(
         project_root,
-        skip=member_skip.own_member_skip(project_root, declared.stages, state_dir, cache_dir),
+        skip=member_skip.own_member_skip(
+            project_root,
+            declared.stages,
+            state_dir,
+            cache_dir,
+            refuse_unreadable_lock=True,
+            foresee=None,
+        ),
+        view=disk.DISK,
+        published=None,
     )
 
     read = list[tuple[pathlib.Path, os.stat_result, str]]()

@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import os
 import pathlib
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, NamedTuple, TypedDict
 
 from pivot import config, ignore, loaders, types
-from pivot.storage import cache, listing, ownership
+from pivot import state_dir as state_dir_mod
+from pivot.storage import cache, disk, listing, ownership, restore_record, run_writes, workspace
 from pivot.storage import state as state_mod
 
 if TYPE_CHECKING:
+    import threading
     from collections.abc import Callable, Iterable, Mapping
 
 
@@ -30,6 +33,15 @@ class StoreSpec(TypedDict):
     pipeline_name: str
     input_bindings: dict[str, str]
     checkout_modes: list[config.CheckoutMode]
+
+
+class _RestoreTarget(NamedTuple):
+    """What a restore of one output writes, once the checks it makes before
+    ``cache.restore_from_cache`` passed (``WorkspaceStore._restore_target``)."""
+
+    path: pathlib.Path
+    target: ownership.ForcedRestore
+    members: listing.DirListing | None
 
 
 class WorkspaceStore:
@@ -92,15 +104,24 @@ class WorkspaceStore:
         """
         return self._ignore_filter.member_filter(os.path.normpath(self._input_binding(identity)))
 
-    def _input_member_filter(self, ref: types.ArtifactRef) -> ignore.MemberFilter | None:
-        """The ``.pivotignore`` rule for the files of directory dependency ``ref``.
+    def _input_member_filter(
+        self,
+        ref: types.ArtifactRef,
+        view: state_dir_mod.View,
+        published: cache.Published | None,
+    ) -> ignore.MemberFilter | None:
+        """The ``.pivotignore`` rule for the files of directory dependency ``ref``, with
+        ``.pivotignore`` read as the run reads it at the decision, through ``view`` and the cache
+        as ``published`` leaves it (``ignore.IgnoreFilter.member_filter_through``).
 
         Only a pipeline input has one. A stage output has none: its dependency hash is the
         hash its producer records, which is cached and restored whole.
         """
         if ref.tag is not types.ArtifactTag.INPUT:
             return None
-        return self.input_member_filter(ref.identity)
+        return self._ignore_filter.member_filter_through(
+            os.path.normpath(self._input_binding(ref.identity)), view, published
+        )
 
     def _resolve_output_path(self, ref: types.ArtifactRef) -> pathlib.Path:
         # A stage asks for each output's path several times (its write, each ownership check,
@@ -146,7 +167,8 @@ class WorkspaceStore:
         """Fail before replacing these outputs removes a user's tracked path or `.pvt` sidecar.
 
         Each output's own ``*.pvt`` files are ``ownership.stage_members`` of ``claims`` (the
-        stage's) and of what this run writes there (``returned``).
+        stage's) and of what this run writes there (``returned``), read in the cache as it
+        stands: only a run or a commit writes an output, and the cache holds what it downloaded.
         """
         replacements = list[ownership.Replacement]()
         written = dict[pathlib.Path, ownership.StageMembers]()
@@ -159,6 +181,8 @@ class WorkspaceStore:
             self._project_root,
             replacements,
             lambda path: ownership.stage_members(path, claims, returned=written.get(path)),
+            published=cache.Published(self._cache_dir),
+            view=disk.DISK,
         )
 
     def _write_target(
@@ -168,9 +192,16 @@ class WorkspaceStore:
         returned: ownership.StageMembers | None,
     ) -> ownership.ForcedRestore:
         """The forced-restore target for a stage write of ``ref``: its own ``*.pvt`` files are
-        ``ownership.stage_members`` of ``claims`` and of what this run writes (``returned``)."""
+        ``ownership.stage_members`` of ``claims`` and of what this run writes (``returned``),
+        read in the cache as it stands and the workspace on the disk: only a run or a commit
+        writes an output, and the cache holds what it downloaded."""
         return self._output_target(
-            self._resolve_output_path(ref), ref.identity.producer, claims, returned
+            self._resolve_output_path(ref),
+            ref.identity.producer,
+            claims,
+            returned,
+            cache.Published(self._cache_dir),
+            disk.DISK,
         )
 
     def _output_target(
@@ -179,15 +210,21 @@ class WorkspaceStore:
         stage: str,
         claims: ownership.StageClaims | None,
         returned: ownership.StageMembers | None,
+        published: cache.Published,
+        view: state_dir_mod.View,
     ) -> ownership.ForcedRestore:
-        """The forced-restore target for replacing ``stage``'s output at ``path``."""
+        """The forced-restore target for replacing ``stage``'s output at ``path``, whose ``.pvt``
+        files are read in the cache as ``published`` leaves it (``ForcedRestore.published``) and
+        the workspace through ``view`` (``ForcedRestore.view``)."""
         target = ownership.ForcedRestore(
             replacement=ownership.stage_output(ownership.normalized(path), stage),
             restored=None,
             claims=None if claims is None else lambda: claims,
+            published=published,
+            view=view,
             written={} if returned is None else returned,
         )
-        refusal = ownership.control_path_refusal(self._project_root, [target["replacement"]])
+        refusal = ownership.control_path_refusal(self._project_root, [target["replacement"]], view)
         if refusal is not None:
             raise refusal
         target["metadata_checked"] = (self._project_root, target["replacement"]["path"])
@@ -240,23 +277,55 @@ class WorkspaceStore:
         self,
         stage: str,
         paths: list[pathlib.Path],
-        claims: ownership.StageClaims | None,
+        claims: ownership.StageClaims,
         *,
         state_dir: pathlib.Path,
     ) -> None:
         """Remove the outputs at ``paths`` of ``stage``, a stage that no longer exists (an
-        instance of a mapped stage whose key left its plan), from the workspace. Refuses before
-        it removes any of them if that would remove a user's file (``refuse_output_replacements``,
-        each path's own ``*.pvt`` files being ``ownership.stage_members`` of ``claims``); each is
-        checked again just before it is removed, as ``prepare_output`` checks it, under the
-        path's restore lock in ``state_dir``. The cache keeps every object."""
-        ownership.refuse_output_replacements(
-            self._project_root,
-            [ownership.stage_output(ownership.normalized(path), stage) for path in paths],
-            lambda path: ownership.stage_members(path, claims),
-        )
+        instance no plan holds), from the workspace, in order, each checked just before it is
+        removed as ``prepare_output`` checks it (each path's own ``*.pvt`` files being
+        ``ownership.stage_members`` of ``claims``, read in the cache as ``claims`` reads it),
+        under the path's restore lock in ``state_dir``, whose open makes the lock directory again
+        where an earlier removal took it (``cache.restore_lock``, ``config.again_in_made_dir``).
+        Its caller refuses first, before any removal, where one would remove a user's file
+        (``orphans.orphan_removal``). The cache keeps every object."""
         for path in paths:
-            self._remove_checked(self._output_target(path, stage, claims, None), path, state_dir)
+            target = self._output_target(path, stage, claims, None, claims["published"], disk.DISK)
+            self._remove_checked(target, path, state_dir)
+
+    def remove_outputs_problem(
+        self,
+        stage: str,
+        paths: list[pathlib.Path],
+        claims: ownership.StageClaims,
+        *,
+        foreseen: cache.ForeseenRestores,
+        state_dir: pathlib.Path,
+    ) -> OSError | None:
+        """The error ``remove_outputs`` of ``paths`` with its locks in ``state_dir``, the stage's
+        state directory, raises, as reads through ``foreseen.workspace`` tell, or None: each path's
+        removal in order, with its check (``cache.remove_output_problem``, in the cache as
+        ``claims`` reads it, the workspace through that view), each chmod it makes kept in that
+        view and each entry it deletes, also before it fails, joining that view as it goes. A
+        check's refusal is raised, as ``remove_outputs`` raises it."""
+        for path in paths:
+            target = self._output_target(
+                path, stage, claims, None, claims["published"], foreseen.workspace
+            )
+            removed = list[pathlib.Path]()
+            try:
+                problem = cache.remove_output_problem(
+                    path,
+                    functools.partial(ownership.refuse_swap, self._project_root, target),
+                    foreseen,
+                    removed,
+                    state_dir=state_dir,
+                )
+            finally:
+                foreseen.workspace.remove(removed)
+            if problem is not None:
+                return problem
+        return None
 
     def _remove_checked(
         self,
@@ -267,12 +336,9 @@ class WorkspaceStore:
         """Remove the entry at ``path`` (``cache.remove_output_checked``), checking what it
         removes just before as a replacement of ``target`` (``ownership.swap_refusal``)."""
 
-        def refuse_moved(entry: pathlib.Path) -> None:
-            refusal = ownership.swap_refusal(self._project_root, target, entry)
-            if refusal is not None:
-                raise refusal
-
-        cache.remove_output_checked(path, refuse_moved, state_dir)
+        cache.remove_output_checked(
+            path, functools.partial(ownership.refuse_swap, self._project_root, target), state_dir
+        )
 
     def prepare_commit(
         self,
@@ -303,9 +369,11 @@ class WorkspaceStore:
                 None,
                 cache_dir=self._cache_dir,
                 warn_left_out_symlinks=warn_left_out_symlinks,
+                view=disk.DISK,
+                published=None,
             )
         else:
-            hashed = cache.hash_file_record(path, None)
+            hashed = cache.hash_file_record(path, None, view=disk.DISK, published=None)
         if self._cache_dir is not None and ref.tag is not types.ArtifactTag.METRIC:
             # Linking to the cache replaces each workspace file (symlink mode: the directory)
             self.refuse_output_replacements(
@@ -345,31 +413,37 @@ class WorkspaceStore:
         """
         if self._cache_dir is not None and ref.tag is not types.ArtifactTag.METRIC:
             target = self._write_target(ref, claims, written)
-
-            def refuse_moved(entry: pathlib.Path) -> None:
-                refusal = ownership.swap_refusal(self._project_root, target, entry)
-                if refusal is not None:
-                    raise refusal
-
-            cache.store_hashed_output(
-                path,
-                hashed,
-                self._cache_dir,
-                self._checkout_modes,
-                state_dir=state_dir,
-                verify=True,
-                before_remove=refuse_moved,
-            )
+            # A checkout can replace only part of an output before it fails. A removal's
+            # earlier note does not cover the links made after that removal.
+            with run_writes.noting([path]):
+                cache.store_hashed_output(
+                    path,
+                    hashed,
+                    self._cache_dir,
+                    self._checkout_modes,
+                    state_dir=state_dir,
+                    verify=True,
+                    before_remove=functools.partial(
+                        ownership.refuse_swap, self._project_root, target
+                    ),
+                )
         return hashed["record"] if "listing" in hashed else hashed
 
     def cached_listing(
-        self, output_hash: types.DirHash, *, recorded_by: str = listing.LOCK_OR_PVT_RECORDS
+        self,
+        output_hash: types.DirHash,
+        *,
+        published: cache.Published | None,
+        recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
     ) -> listing.DirListing | None:
-        """The cached directory listing, or None; hash, count and size refusals name
-        ``recorded_by`` (``cache.cached_listing``)."""
+        """The cached directory listing as the run's downloads leave the cache (``published``;
+        None outside a decision), or None; hash, count and size refusals name ``recorded_by``
+        (``cache.cached_listing``)."""
         if self._cache_dir is None:
             return None
-        return cache.cached_listing(self._cache_dir, output_hash, recorded_by=recorded_by)
+        return cache.cached_listing(
+            self._cache_dir, output_hash, published=published, recorded_by=recorded_by
+        )
 
     def restore_from_cache(
         self,
@@ -381,25 +455,116 @@ class WorkspaceStore:
         members: listing.DirListing | None = None,
         claims: ownership.StageClaims | None = None,
         recorded: list[tuple[pathlib.Path, os.stat_result, str]] | None = None,
+        stop: threading.Event | None = None,
+        published: cache.Published,
     ) -> bool:
         """Restore ``ref`` from the cache, refusing a user file at the initial and swap checks.
 
         The stage's own ``*.pvt`` files are ``ownership.stage_members`` of ``claims`` and the
         restored hash, whose files a directory's listing names: ``members``, else the cache's
-        listing, read once here for the checks and the restore. ``ownership.record_restored``
-        records the ones ``output_hash`` writes that the stage's lock does not list before the
-        restore writes them. ``recorded`` is as ``cache.restore_from_cache`` says.
+        listing, read once here for the checks and the restore. The checks before any write are
+        ``_restore_target``'s (``cache.restore_preflight_problem``), which a prediction makes too,
+        reading the cache as the run's downloads leave it (``published``; the run's is empty).
+        ``ownership.record_restored`` records the ones ``output_hash`` writes that the stage's
+        lock does not list before the restore writes them. ``recorded`` and ``stop`` are as
+        ``cache.restore_from_cache`` says.
         """
+        checked = self._restore_target(ref, output_hash, members, claims, None, published)
+        if checked is None:
+            return False
+        output_path, target, members = checked
+        assert self._cache_dir is not None, "a restore target has a cache"
+        if claims is not None:
+            ownership.record_restored(
+                lambda: claims, output_path, output_hash, members, cache_dir=self._cache_dir
+            )
+        return cache.restore_from_cache(
+            output_path,
+            output_hash,
+            self._cache_dir,
+            checkout_modes=checkout_modes if checkout_modes is not None else self._checkout_modes,
+            state_dir=state_dir,
+            members=members,
+            before_swap=functools.partial(ownership.refuse_swap, self._project_root, target),
+            recorded=recorded,
+            stop=stop,
+        )
+
+    def restore_problem(
+        self,
+        ref: types.ArtifactRef,
+        output_hash: types.HashInfo,
+        *,
+        members: listing.DirListing | None = None,
+        claims: ownership.StageClaims | None = None,
+        foreseen: cache.ForeseenRestores,
+        published: cache.Published,
+    ) -> None:
+        """Raise what ``restore_from_cache`` of ``ref`` meets before it writes anything, as reads
+        tell: a prediction, which restores nothing, ends where and as the restore ends, reading
+        the cache as the run's downloads leave it (``published``). The refusal of a control path
+        or of a user's file in the output (``_output_target``,
+        ``ownership.refuse_output_replacements``), the checks the restore makes before it calls
+        ``cache.restore_from_cache`` (``cache.restore_preflight_problem``), then what that call
+        meets that a read tells (``cache.restore_problem``). Every check reads the workspace
+        through ``foreseen``'s view (``cache.ForeseenRestores.workspace``), as the run's writes
+        before it leave it; where they pass, that view records the entry the restore writes
+        (``workspace.Foreseen.restore``), with each symlink its checkout makes, which the run's
+        reads after it find."""
+        stale_cleanup = workspace.Effects.none()
+        checked = self._restore_target(
+            ref, output_hash, members, claims, foreseen, published, stale_cleanup
+        )
+        if checked is None:
+            return
+        assert self._cache_dir is not None, "a restore target has a cache"
+        found = cache.restore_problem(
+            checked.path,
+            output_hash,
+            self._cache_dir,
+            foreseen,
+            published=published,
+            members=checked.members,
+            checkout_modes=self._checkout_modes,
+            before_swap=functools.partial(
+                ownership.refuse_swap, self._project_root, checked.target
+            ),
+            stale_cleanup=stale_cleanup,
+        )
+        if not isinstance(found, restore_record.Restored):
+            raise found
+        foreseen.workspace.restore(checked.path, found)
+
+    def _restore_target(
+        self,
+        ref: types.ArtifactRef,
+        output_hash: types.HashInfo,
+        members: listing.DirListing | None,
+        claims: ownership.StageClaims | None,
+        foreseen: cache.ForeseenRestores | None,
+        published: cache.Published,
+        stale_cleanup: workspace.Effects | None = None,
+    ) -> _RestoreTarget | None:
+        """The checks a restore of ``ref`` makes before it calls ``cache.restore_from_cache``,
+        all reads (``restore_problem``), each ``.pvt`` read as the run's downloads leave the
+        cache (``published``) and the workspace through a prediction's ``foreseen`` view
+        (``cache.ForeseenRestores.workspace``; the disk for the run); ``stale_cleanup``, where
+        given, gains the entries the restore's removal of stale temporaries deletes and the write
+        bits it sets (``cache.restore_preflight_problem``). Gives what the restore writes, or None
+        where it restores nothing: no cache, a metric, a directory whose listing the cache lacks."""
         if self._cache_dir is None:
-            return False
+            return None
         if ref.tag is types.ArtifactTag.METRIC:
-            return False
+            return None
         if members is None and types.is_dir_hash(output_hash):
-            members = self.cached_listing(output_hash)
+            members = self.cached_listing(output_hash, published=published)
             if members is None:
-                return False
+                return None
+        view = disk.DISK if foreseen is None else foreseen.workspace
         output_path = self._resolve_output_path(ref)
-        target = self._output_target(output_path, ref.identity.producer, claims, None)
+        target = self._output_target(
+            output_path, ref.identity.producer, claims, None, published, view
+        )
         target["restored"] = output_hash
         replacement = target["replacement"]
         if members is not None:
@@ -410,25 +575,21 @@ class WorkspaceStore:
             lambda path: ownership.stage_members(
                 path, claims, restored=output_hash, restored_members=members
             ),
+            published=published,
+            view=view,
         )
-        if claims is not None:
-            ownership.record_restored(lambda: claims, output_path, output_hash, members)
 
-        def before_swap(entry: pathlib.Path) -> None:
-            refusal = ownership.swap_refusal(self._project_root, target, entry)
-            if refusal is not None:
-                raise refusal
-
-        return cache.restore_from_cache(
+        problem = cache.restore_preflight_problem(
             output_path,
             output_hash,
             self._cache_dir,
-            checkout_modes=checkout_modes if checkout_modes is not None else self._checkout_modes,
-            state_dir=state_dir,
-            members=members,
-            before_swap=before_swap,
-            recorded=recorded,
+            foreseen,
+            checkout_modes=self._checkout_modes,
+            stale_cleanup=stale_cleanup,
         )
+        if problem is not None:
+            raise problem
+        return _RestoreTarget(output_path, target, members)
 
     def hash_artifact(
         self,
@@ -437,40 +598,59 @@ class WorkspaceStore:
         *,
         pending: list[tuple[pathlib.Path, os.stat_result, str]] | None = None,
         hashed_dirs: dict[str, listing.HashedDirectory] | None = None,
+        published: cache.Published | None,
+        view: state_dir_mod.View,
     ) -> types.HashInfo:
-        """Hash dependency ``ref`` as it is in the workspace.
+        """Hash dependency ``ref`` as it is in the workspace, as the run's downloads leave it
+        (``published``, a decision's, ``cache.hash_directory``); a caller outside a decision (the
+        worker after a run, a commit) passes None, which answers as an empty one (the run's) does.
 
-        A directory input leaves out the files ``.pivotignore`` names (``_input_member_filter``).
+        A directory input leaves out the files ``.pivotignore`` names, read through ``view``
+        (``_input_member_filter``), and a directory is hashed as the run's earlier writes inside
+        it leave it, in their order (``cache.hash_directory`` through
+        ``state_dir.View.writes_inside``: a prediction's; the disk, ``disk.DISK``, records
+        none), each entry they remove left out unread.
         A file input that is a FIFO, a socket or a device raises ``exceptions.NotAFileError``
-        without being opened (``cache.hash_file``, by the rule ``regular_file.open_regular_file``
-        states), so the dependency is unreadable.
+        without being opened (``cache.hash_file_through``, by the rule
+        ``regular_file.open_regular_file`` states), so the dependency is unreadable.
         """
         path = self._resolve_path(ref)
-        if ref.directory is None and (ref.tag == types.ArtifactTag.DIRECTORY or path.is_dir()):
+        if ref.directory is None and (
+            ref.tag == types.ArtifactTag.DIRECTORY or state_dir_mod.is_dir_lenient(view, path)
+        ):
+            ignored = self._input_member_filter(ref, view, published)
             hashed = cache.hash_directory(
                 path,
                 state_db,
                 cache_dir=self._cache_dir,
                 pending=pending,
-                ignored=self._input_member_filter(ref),
+                ignored=ignored,
+                published=published,
+                view=view,
             )
             return _record(hashed, hashed_dirs)
-        return cache.hash_file_record(path, state_db, pending=pending)
+        return cache.hash_file_record(
+            path, state_db, pending=pending, published=published, view=view
+        )
 
     def recorded_input_hash(
         self,
         ref: types.ArtifactRef,
         recorded: types.DirHash,
         read_members: Callable[[], listing.DirListing],
+        *,
+        view: state_dir_mod.View,
+        published: cache.Published | None,
     ) -> types.DirHash:
         """The dependency hash ``hash_artifact`` gives directory input ``ref`` when it holds the
-        directory ``recorded``.
+        directory ``recorded``, through ``view`` and ``published``, as ``hash_artifact`` takes
+        them.
 
         ``recorded`` keeps every file, as a ``.pvt`` records a tracked directory; when
         ``.pivotignore`` names files of the input, the files of its listing (``read_members``,
         read only then) are taken out of it (``cache.filter_listing``).
         """
-        ignored = self._input_member_filter(ref)
+        ignored = self._input_member_filter(ref, view, published)
         if ignored is None:
             return recorded
         return cache.filter_listing(read_members(), ignored)["record"]
@@ -485,9 +665,11 @@ class WorkspaceStore:
         self,
         ref: types.ArtifactRef,
         output_hash: types.HashInfo,
-        members: listing.DirListing | None = None,
+        members: listing.DirListing | None,
+        published: cache.Published,
     ) -> bool:
-        """Return whether this output can be restored from the local cache.
+        """Whether this output can be restored from the local cache once the run's downloads ran
+        (``published``, ``cache.Published.holds``; the run's is empty): never a metric.
 
         ``members`` is a directory's listing; None reads the cache's listing object.
         """
@@ -495,12 +677,11 @@ class WorkspaceStore:
             return False
         if types.is_dir_hash(output_hash):
             if members is None:
-                members = self.cached_listing(output_hash)
+                members = self.cached_listing(output_hash, published=published)
             return members is not None and all(
-                cache.resolve_cache_object_path(self._cache_dir, entry["hash"]) is not None
-                for entry in members["files"]
+                published.holds(entry["hash"], notice=True) for entry in members["files"]
             )
-        return cache.resolve_cache_object_path(self._cache_dir, output_hash["hash"]) is not None
+        return published.holds(output_hash["hash"], notice=True)
 
     def resolve_display_path(self, ref: types.ArtifactRef) -> pathlib.Path:
         """Resolve the workspace path for an artifact, for display/CLI use.

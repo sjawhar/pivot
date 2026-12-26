@@ -35,9 +35,12 @@ too.
 
 import collections.abc
 import pathlib
+import pickle
 
 import pytest
 from tests import installed_dists, shared_namespace
+
+from pivot import exceptions
 
 # The module `helper`, in a `PYTHONPATH` entry, which the worker imports by name, with `import
 # company` alone (`_IMPORTS_THE_PACKAGE`), or with `import company.local`
@@ -706,8 +709,9 @@ def test_a_stage_whose_own_code_reads_a_part_that_cannot_be_pickled_fails_as_its
     (`company.local.value()`). cloudpickle pickles the stage function by value, and with it the
     module, which it pickles by value, as each submodule of a package the function holds that its
     own code names. `pivot repro` exits 1, and the stage fails as the pickling of its worker's call
-    fails, with loky's `Could not pickle the task to send it to the workers.`, where a plain
-    `python` run writes `local-1:client-1:value-1`."""
+    fails, with the one formatter's reason (``exceptions.describe_error``, which
+    ``decision_inputs.failed_reason`` gives) of loky's `PicklingError` (`Could not pickle the task
+    to send it to the workers.`), where a plain `python` run writes `local-1:client-1:value-1`."""
     project = shared_namespace.project_with(
         tmp_path,
         monkeypatch,
@@ -719,7 +723,10 @@ def test_a_stage_whose_own_code_reads_a_part_that_cannot_be_pickled_fails_as_its
 
     found, shown = shared_namespace.repro_outcome(project)
 
-    assert found == (1, "failed", "Could not pickle the task to send it to the workers."), shown
+    reason = exceptions.describe_error(
+        pickle.PicklingError("Could not pickle the task to send it to the workers.")
+    )
+    assert found == (1, "failed", reason), shown
 
 
 # Each case writes what a plain run of both stages in one process writes, `outputs`.

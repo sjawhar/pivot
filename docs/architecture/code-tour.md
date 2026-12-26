@@ -9,7 +9,7 @@ This guide maps Pivot's architectural concepts to actual file paths, helping you
 | `pivot repro` | `packages/pivot/src/pivot/cli/repro.py` → `Engine.run(exit_on_completion=True)` | DAG-aware batch execution |
 | `pivot run` | `packages/pivot/src/pivot/cli/run.py` → `Engine.run(exit_on_completion=True)` | Single-stage execution |
 | `pivot list` | `packages/pivot/src/pivot/cli/list_cmd.py` | Stage listing |
-| `pivot status --explain` | `packages/pivot/src/pivot/cli/status.py` → `status.get_pipeline_explanations()` | Change detection explanation |
+| `pivot status --explain` | `packages/pivot/src/pivot/cli/status.py` → `status.walk_decisions()` | Change detection explanation |
 | `pivot repro --watch` | `packages/pivot/src/pivot/cli/repro.py` → `Engine.run(exit_on_completion=False)` | Watch mode |
 
 ## Core Subsystems
@@ -70,6 +70,7 @@ This guide maps Pivot's architectural concepts to actual file paths, helping you
 **Key files:**
 
 - `packages/pivot/src/pivot/engine/engine.py` - Central coordinator (Engine class)
+- `packages/pivot/src/pivot/engine/start.py` - The checks a run makes before its first stage, which each prediction (dry run, `--explain`) makes read-only
 - `packages/pivot/src/pivot/engine/graph.py` - Bipartite artifact-stage graph
 - `packages/pivot/src/pivot/engine/types.py` - Event types and stage states
 - `packages/pivot/src/pivot/engine/sources.py` - Event sources (FilesystemSource, OneShotSource)
@@ -162,6 +163,9 @@ The TUI is a **pure RPC client** in a separate package (`pivot-tui`). It has zer
 
 - `packages/pivot/src/pivot/remote/protocol.py` - `RemoteStorage` interface and `open_remote()` factory
 - `packages/pivot/src/pivot/remote/storage.py` - S3 backend (`S3Remote`)
+- `packages/pivot/src/pivot/remote/s3_loop.py` - The process's one event loop of S3 requests, whose assume-role MFA codes are asked through `prompts`
+- `packages/pivot/src/pivot/remote/prompts.py` - Where a remote's credential prompts show, for any backend: the thread waiting for the request, the caller of `reads.run_async`, or a prompt thread of a run's own
+- `packages/pivot/src/pivot/remote/terminal.py` - The raw terminal read of a prompt's code, with echo off, that wakes and Ctrl-C can end
 - `packages/pivot/src/pivot/remote/gcs.py` - GCS backend (`GCSRemote`)
 - `packages/pivot/src/pivot/remote/keys.py` - Object key layout and download integrity checks both backends share
 - `packages/pivot/src/pivot/remote/batch.py` - Batch existence checks and transfers both backends run

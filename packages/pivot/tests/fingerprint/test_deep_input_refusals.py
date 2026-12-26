@@ -13,7 +13,7 @@ import pydantic
 import pytest
 from tests import deep_input_support, helpers, recursion_gc_support
 
-from pivot import cli, exceptions, fingerprint
+from pivot import cli, exceptions, fingerprint, registry
 from pivot.storage import state
 
 if TYPE_CHECKING:
@@ -226,8 +226,10 @@ def _helper_refusal(kind: str, depth: int) -> str:
 def _helper_chain_refusal(message: str, depth: int) -> str:
     """The exact refusal of `_CHAIN` at `depth`: each model whose own schema is too deep, from the
     outermost in, each reached through the fields of the models above it. Pydantic overflows the
-    stack at a model whose place depends on the caller's frames, so the innermost model reported
-    is read from `message`; more than one must be."""
+    stack at a model whose place depends on its release, the recursion limit and the frames below
+    the walk (the same for every stage's refusal, `depth_bound.first_at_caller_depth`), so the
+    innermost model reported is read from `message`; more than one must be."""
+    assert "Schema of 'Level" in message, f"Expected a model of the chain reported: {message!r}"
     innermost = int(message.rsplit("Schema of 'Level", 1)[-1].split("'", 1)[0])
     assert innermost < depth - 1, f"Expected each model too deep to be reported: {message!r}"
     return "\n\n".join(
@@ -442,6 +444,49 @@ def test_nested_model_chain_too_deep_for_schema_refuses_stage_by_name(
     message = str(caught.value)
     assert message == _helper_chain_refusal(message, depth), message
     deep_input_support.assert_no_generic_report(message)
+
+
+def _helper_at_depth(frames: int, call: Callable[[], object]) -> object:
+    """``call()``, made ``frames`` frames deeper than this function's own caller makes it."""
+    return call() if frames == 0 else _helper_at_depth(frames - 1, call)
+
+
+@pytest.mark.parametrize(
+    ("kind", "depth", "expected"),
+    [
+        # pydantic's schema of the chain overflows at a model that the stack below it decides,
+        # and the refusal names each model from the outermost to that one
+        pytest.param("chain", 100, str, id="chain-refused"),
+        # The hint's walk fits the recursion limit from a fresh stack, not 600 frames deeper
+        pytest.param("hint", 500, registry.ComputedFingerprint, id="hint-accepted"),
+    ],
+)
+def test_a_stage_fingerprints_alike_from_any_caller_depth(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    depth: int,
+    expected: type,
+) -> None:
+    """`registry.compute_fingerprint` gives a stage the same fingerprint, or the same refusal,
+    whatever stack asks for it, as the run's settle, a prediction's walk and `pivot status` each
+    ask from another: each part whose depth ``RecursionError`` bounds is met at the same place."""
+    module = helpers.project_module(
+        same_stat_project, _helper_source(kind, depth), name=f"{kind}_stages"
+    )
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    info = helpers.registry_stage_info(_helper_func(module))
+
+    def outcome() -> object:
+        try:
+            return registry.compute_fingerprint("api/use", info, use_manifest_cache=False)
+        except exceptions.PivotError as error:
+            return str(error)
+
+    # 600 frames of the default recursion limit of 1000
+    shallow, deep = (_helper_at_depth(frames, outcome) for frames in (0, 600))
+    assert isinstance(shallow, expected), shallow
+    assert deep == shallow, "a deeper caller met a depth bound of the walk at another place"
 
 
 def test_schema_json_payload_nested_too_deep_refuses_stage_by_name(
@@ -1124,7 +1169,7 @@ def _helper_cold_and_cached_refusals(func: Callable[..., Any]) -> list[str]:
     for _ in range(2):
         with (
             pytest.raises(exceptions.StageDefinitionError) as caught,
-            fingerprint.stage_fingerprint_scope("measure/target"),
+            fingerprint.stage_fingerprint_scope("measure/target", None),
         ):
             fingerprint.get_stage_fingerprint_cached("measure/target", func)
             queued = [
@@ -1969,7 +2014,7 @@ def test_class_source_too_deep_to_parse_after_its_hash_is_refused_beside_other_r
         else:
             with (
                 pytest.raises(exceptions.StageDefinitionError) as caught,
-                fingerprint.stage_fingerprint_scope("measure/target"),
+                fingerprint.stage_fingerprint_scope("measure/target", None),
             ):
                 fingerprint.get_stage_fingerprint_cached("measure/target", func)
             message = str(caught.value)
@@ -2270,8 +2315,19 @@ def test_default_factory_deep_source_replays_as_cache_miss(
 
 
 # ---------------------------------------------------------------------------------------------
-# CLI registry surface (pivot --quiet status --json) for W02, W03, W04, W05
+# CLI registry surface (pivot --quiet status --json, pivot --quiet repro) for W02, W03, W04, W05
 # ---------------------------------------------------------------------------------------------
+
+
+def _helper_registry_refusal(kind: str, depth: int, message: str) -> str:
+    """What a command gives for ``target`` registered as measure/target; for `_CHAIN`, the
+    innermost model too deep is read from ``message``, that command's report of it."""
+    refusal = (
+        _helper_chain_refusal(message.rstrip("\n"), depth)
+        if kind == "chain"
+        else _helper_refusal(kind, depth)
+    )
+    return "Stage 'measure/target': fingerprinting failed: " + refusal
 
 
 @pytest.mark.parametrize(
@@ -2289,7 +2345,10 @@ def test_default_factory_deep_source_replays_as_cache_miss(
 def test_status_json_deep_fingerprint_refusal_preserves_project(
     pipeline_dir: pathlib.Path, kind: str, depth: int
 ) -> None:
-    """`pivot status --json` reports registry-prefixed refusal and leaves project untouched."""
+    """`pivot status --json` names the stage ``cannot_run`` with the registry-prefixed refusal as
+    its reason and leaves the project untouched; `pivot repro --dry-run --json` names it so with
+    the same reason, word for word, and `pivot repro` fails the stage alone, ``cannot_run``, with
+    that reason."""
     lock = _helper_init_project(pipeline_dir)
     source = _helper_source(kind, depth)
     # Register before rebinding target annotations so discovery does not run the deep hint walk.
@@ -2303,19 +2362,31 @@ def test_status_json_deep_fingerprint_refusal_preserves_project(
     git_before = _helper_git_status(pipeline_dir)
     lock_before = lock.read_bytes()
 
-    result = click.testing.CliRunner().invoke(cli.cli, ["--quiet", "status", "--json"])
+    runner = click.testing.CliRunner()
+    result = runner.invoke(cli.cli, ["--quiet", "status", "--json"])
 
-    refusal = (
-        _helper_chain_refusal(result.stderr.rstrip("\n"), depth)
-        if kind == "chain"
-        else _helper_refusal(kind, depth)
-    )
-    expected = "Stage 'measure/target': fingerprinting failed: " + refusal
-    deep_input_support.assert_cli_refusal(result, expected)
+    assert result.exit_code == 0, result.output
+    rows = {row["name"]: row for row in json.loads(result.stdout)["stages"]}
+    row = rows["measure/target"]
+    expected = _helper_registry_refusal(kind, depth, row["reason"])
+    assert (row["outcome"], row["reason"]) == ("cannot_run", expected), row
     deep_input_support.assert_no_generic_report(result.stderr)
     assert _helper_snapshot(pipeline_dir) == before, "Read-only status mutated project files"
     assert _helper_git_status(pipeline_dir) == git_before, "Read-only status changed git status"
     assert lock.read_bytes() == lock_before, "Read-only status mutated untouched lock file"
+    predicted = runner.invoke(cli.cli, ["--quiet", "repro", "--dry-run", "--json"])
+    assert predicted.exit_code == 0, predicted.output
+    shown = json.loads(predicted.stdout)["stages"]["measure/target"]
+    assert (shown["outcome"], shown["reason"]) == ("cannot_run", expected), shown
+    ran = runner.invoke(cli.cli, ["--quiet", "repro", "--json"])
+    assert ran.exit_code == 1, ran.output
+    failed = helpers.completed_stages(ran.stdout)["measure/target"]
+    assert (failed["status"], failed["outcome"], failed["reason"]) == (
+        "failed",
+        "cannot_run",
+        expected,
+    ), failed
+    deep_input_support.assert_no_generic_report(ran.stderr)
 
 
 # ---------------------------------------------------------------------------------------------

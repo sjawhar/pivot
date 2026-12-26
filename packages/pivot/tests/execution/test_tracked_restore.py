@@ -1,31 +1,34 @@
 from __future__ import annotations
 
-import contextlib
 import errno
+import fcntl
 import functools
-import logging
 import os
+import pathlib
+import shutil
 import stat
+import tempfile
+import time
 from typing import TYPE_CHECKING
 
 import pytest
 import xxhash
 
 from pivot import config, exceptions, project
+from pivot import state_dir as state_dir_mod
+from pivot.compose import Pipeline, stage
+from pivot.config import io as config_io
+from pivot.engine import start
 from pivot.executor import core as executor_core
 from pivot.executor import tracked_restore
-from pivot.storage import cache, ownership, track
+from pivot.storage import cache, disk, ownership, track, workspace
+from pivot.types import OnError
 from tests import helpers
 
 if TYPE_CHECKING:
-    import pathlib
-    from collections.abc import Callable, Generator
+    from collections.abc import Callable, Generator, Mapping
 
     import click.testing
-    from pytest_mock import MockerFixture
-
-    from pivot import types
-    from pivot.storage import listing
 
 
 @pytest.fixture
@@ -45,33 +48,71 @@ def _failed(path: pathlib.Path) -> ownership.MissingTracked:
     )
 
 
-# A --checkout-missing pre-flight that leaves nothing missing
 _NONE_MISSING = ownership.MissingTracked(paths=[], checkout_attempted=True)
 
 
-@contextlib.contextmanager
-def _caught_warnings(caplog: pytest.LogCaptureFixture) -> Generator[list[str]]:
-    """The message of each warning the pre-flight's modules (``executor.core`` and the restore's,
-    ``executor.tracked_restore``) log in the block, filled in when the block ends. `pivot track`
-    sets up the CLI's logging, which takes every handler off the root logger, caplog's among
-    them, so the block puts caplog's back on for its length when it is not there."""
-    root = logging.getLogger()
-    added = caplog.handler not in root.handlers
-    if added:
-        root.addHandler(caplog.handler)
-    caught = list[str]()
-    try:
-        with caplog.at_level(logging.WARNING):
-            caplog.clear()
-            yield caught
-    finally:
-        if added:
-            root.removeHandler(caplog.handler)
-    caught.extend(
-        record.getMessage()
-        for record in caplog.records
-        if record.name in (executor_core.logger.name, tracked_restore.logger.name)
+def _predicted(
+    root: pathlib.Path, *, tolerate_failed_restore: bool = True
+) -> executor_core.MissingTrackedFiles:
+    """The --checkout-missing pre-flight as each prediction of a run in leave-out mode makes it
+    (``writes`` off), with ``tolerate_failed_restore`` as that run passes it."""
+    return executor_core.verify_tracked_files(
+        root,
+        writes=False,
+        checkout_missing=True,
+        tolerate_missing=True,
+        outputs={},
+        tolerate_failed_restore=tolerate_failed_restore,
+        links_refused=helpers.links_refused(root),
+        published=cache.Published(config.locate_cache_dir() / "files"),
+        view=disk.DISK,
     )
+
+
+def _restored(
+    root: pathlib.Path, outputs: Mapping[pathlib.Path, str] | None = None
+) -> ownership.MissingTracked:
+    """The tracked files still missing after the --checkout-missing pre-flight of a run in
+    leave-out mode, whose loaded stages write ``outputs`` (none by default)."""
+    return executor_core.verify_tracked_files(
+        root,
+        writes=True,
+        checkout_missing=True,
+        tolerate_missing=True,
+        outputs=outputs or {},
+        links_refused=helpers.links_refused(root),
+        published=cache.Published(config.locate_cache_dir() / "files"),
+        view=disk.DISK,
+    ).missing
+
+
+def _refused(root: pathlib.Path) -> executor_core.MissingTrackedFiles:
+    """The --checkout-missing pre-flight of a run outside leave-out mode, which stops on a
+    missing tracked file and on a restore that fails."""
+    return executor_core.verify_tracked_files(
+        root,
+        writes=True,
+        checkout_missing=True,
+        links_refused=helpers.links_refused(root),
+        published=cache.Published(config.locate_cache_dir() / "files"),
+        view=disk.DISK,
+    )
+
+
+def _helper_reverse_found(
+    real: Callable[..., dict[str, track.PvtData]], *args: object, **kwargs: object
+) -> dict[str, track.PvtData]:
+    """``real``'s tracked files, listed in reverse sorted order."""
+    return dict(sorted(real(*args, **kwargs).items(), reverse=True))
+
+
+def _helper_found_in_reverse(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the pre-flight find the tracked files in reverse sorted order, as a filesystem's
+    directory order may list them: a test cannot choose that order."""
+    for name in ("discover_pvt_files", "discover_pvt_files_and_update_memo"):
+        monkeypatch.setattr(
+            track, name, functools.partial(_helper_reverse_found, getattr(track, name))
+        )
 
 
 def _tracked_images(
@@ -115,17 +156,15 @@ def test_a_lost_listing_leaves_its_directory_missing_in_leave_out_mode_and_stops
         + f"not to the directory hash {record['hash']} its lock or .pvt records"
     )
 
-    with _caught_warnings(caplog) as dry_run_warnings:
-        found = executor_core.find_missing_tracked_files(pipeline_dir, checkout_missing=True)
-    with _caught_warnings(caplog) as run_warnings:
-        missing = executor_core.verify_tracked_files(
-            pipeline_dir, checkout_missing=True, tolerate_missing=True, outputs={}
-        )
+    with helpers.caught_warnings(caplog) as dry_run_warnings:
+        found = _predicted(pipeline_dir)
+    with helpers.caught_warnings(caplog) as run_warnings:
+        missing = _restored(pipeline_dir)
     with pytest.raises(exceptions.ListingUnavailableError) as exc_info:
-        executor_core.verify_tracked_files(pipeline_dir, checkout_missing=True)
+        _refused(pipeline_dir)
 
     assert found == executor_core.MissingTrackedFiles(
-        missing=_failed(images), restorable={}, restored={}
+        missing=_failed(images), restorable={}, effects=workspace.Effects.none()
     )
     assert missing == _failed(images)
     warning = f"Cannot restore {images}: {problem}. {exceptions.CorruptListingError.REMEDY}"
@@ -168,16 +207,12 @@ def test_any_other_corrupt_listing_stops_the_dry_run_as_it_stops_the_leave_out_r
             + f"directory hash {record['hash']} its lock or .pvt records"
         )
 
-    with _caught_warnings(caplog) as warnings:
+    with helpers.caught_warnings(caplog) as warnings:
         with pytest.raises(exceptions.CorruptListingError) as dry_run_error:
-            executor_core.find_missing_tracked_files(pipeline_dir, checkout_missing=True)
+            _predicted(pipeline_dir)
         with pytest.raises(exceptions.CorruptListingError) as run_error:
-            executor_core.verify_tracked_files(
-                pipeline_dir, checkout_missing=True, tolerate_missing=True, outputs={}
-            )
+            _restored(pipeline_dir)
 
-    # Each is a CorruptListingError (``pytest.raises``), of any kind but the one a leave-out
-    # restore tolerates
     assert not isinstance(dry_run_error.value, exceptions.ListingUnavailableError)
     assert not isinstance(run_error.value, exceptions.ListingUnavailableError)
     assert str(dry_run_error.value) == problem
@@ -220,20 +255,18 @@ def test_an_unreadable_cached_listing_leaves_its_directory_missing_in_leave_out_
 
     locked.chmod(0)
     try:
-        with _caught_warnings(caplog) as dry_run_warnings:
-            found = executor_core.find_missing_tracked_files(pipeline_dir, checkout_missing=True)
-        with _caught_warnings(caplog) as run_warnings:
-            missing = executor_core.verify_tracked_files(
-                pipeline_dir, checkout_missing=True, tolerate_missing=True, outputs={}
-            )
+        with helpers.caught_warnings(caplog) as dry_run_warnings:
+            found = _predicted(pipeline_dir)
+        with helpers.caught_warnings(caplog) as run_warnings:
+            missing = _restored(pipeline_dir)
         with pytest.raises((exceptions.ListingUnavailableError, PermissionError)) as exc_info:
-            executor_core.verify_tracked_files(pipeline_dir, checkout_missing=True)
+            _refused(pipeline_dir)
     finally:
         locked.chmod(mode)
-    readable = executor_core.find_missing_tracked_files(pipeline_dir, checkout_missing=True)
+    readable = _predicted(pipeline_dir)
 
     assert found == executor_core.MissingTrackedFiles(
-        missing=_failed(images), restorable={}, restored={}
+        missing=_failed(images), restorable={}, effects=workspace.Effects.none()
     )
     assert missing == _failed(images)
     assert dry_run_warnings == [f"Cannot restore {images}: {problem}"]
@@ -271,14 +304,14 @@ def test_a_failed_restore_over_an_output_is_named_as_failed_not_as_absent_from_t
 
     locked.chmod(0o555)
     try:
-        found = executor_core.find_missing_tracked_files(pipeline_dir, checkout_missing=True)
+        found = _predicted(pipeline_dir)
         with pytest.raises(exceptions.TrackedFileMissingError) as exc_info:
-            executor_core.verify_tracked_files(
-                pipeline_dir, checkout_missing=True, tolerate_missing=True, outputs=outputs
-            )
+            _restored(pipeline_dir, outputs)
     finally:
         locked.chmod(0o755)
-    dry_run_refusal = ownership.tracked_output_refusal(found.missing, outputs, pipeline_dir)
+    dry_run_refusal = ownership.tracked_output_refusal(
+        found.missing, outputs, pipeline_dir, view=disk.DISK
+    )
 
     overlap = "it is inside output 'locked' of stage 'test/locked'"
     if beside_an_absent_file:
@@ -311,13 +344,15 @@ def test_a_restore_that_cannot_write_leaves_its_path_missing_in_leave_out_mode_o
     nested: bool,
 ) -> None:
     """With checkout_missing, a missing tracked file whose object the cache holds, and whose
-    nearest existing directory above it, ``locked``, is read-only, cannot be restored. The dry
-    run's view leaves it missing, with one warning naming ``locked``; the leave-out restore
-    (tolerate_missing) tries, fails with PermissionError and leaves it missing, with one warning
-    naming the path and the error; a restore outside leave-out mode still raises the error. The
-    nested case's .pvt names ``sub/cached.csv``, whose directory ``sub`` does not exist: the
-    restore would make it in ``locked``. Once ``locked`` is writable, the path is restorable
-    and the restore brings it back."""
+    nearest existing directory above it, ``locked``, is read-only, cannot be restored, as a read
+    tells (``cache.restore_problem``, as for a stage's output). The restore plans first
+    (``tracked_restore.check_tracked``), so the dry run's view and the leave-out restore
+    (tolerate_missing) both leave it missing with the same one warning, which names ``locked``,
+    the directory this user cannot write in, not the file or the directory ``sub`` the restore
+    would make there, which does not exist; neither tries the write, and outside leave-out mode
+    both raise that error (EACCES). The nested case's .pvt names ``sub/cached.csv``, whose
+    directory ``sub`` does not exist. Once ``locked`` is writable, the path is restorable and the
+    restore brings it back."""
     locked = pipeline_dir / "locked"
     locked.mkdir()
     (locked / "cached.csv").write_text("cached data")
@@ -334,36 +369,185 @@ def test_a_restore_that_cannot_write_leaves_its_path_missing_in_leave_out_mode_o
 
     locked.chmod(0o555)
     try:
-        with _caught_warnings(caplog) as dry_run_warnings:
-            found = executor_core.find_missing_tracked_files(pipeline_dir, checkout_missing=True)
-        with _caught_warnings(caplog) as run_warnings:
-            missing = executor_core.verify_tracked_files(
-                pipeline_dir, checkout_missing=True, tolerate_missing=True, outputs={}
-            )
-        with pytest.raises(PermissionError):
-            executor_core.verify_tracked_files(pipeline_dir, checkout_missing=True)
+        with helpers.caught_warnings(caplog) as dry_run_warnings:
+            found = _predicted(pipeline_dir)
+        with helpers.caught_warnings(caplog) as run_warnings:
+            missing = _restored(pipeline_dir)
+        with pytest.raises(PermissionError) as predicted:
+            _predicted(pipeline_dir, tolerate_failed_restore=False)
+        with pytest.raises(PermissionError) as refused:
+            _refused(pipeline_dir)
     finally:
         locked.chmod(0o755)
-    writable = executor_core.find_missing_tracked_files(pipeline_dir, checkout_missing=True)
+    writable = _predicted(pipeline_dir)
 
     assert found == executor_core.MissingTrackedFiles(
-        missing=_failed(data_file), restorable={}, restored={}
+        missing=_failed(data_file), restorable={}, effects=workspace.Effects.none()
     )
+    assert (predicted.value.errno, predicted.value.filename) == (errno.EACCES, str(locked))
     assert dry_run_warnings == [f"Cannot restore {data_file}: this user cannot write in {locked}"]
     assert missing == _failed(data_file)
-    assert len(run_warnings) == 1, run_warnings
-    assert run_warnings[0].startswith(
-        f"Cannot restore {data_file}: [Errno 13] Permission denied: '{locked}/"
-    ), run_warnings
+    assert run_warnings == dry_run_warnings
+    assert str(refused.value) == str(predicted.value)
     assert not data_file.exists()
     assert list(writable.restorable) == [str(data_file)]
-    assert (
-        executor_core.verify_tracked_files(
-            pipeline_dir, checkout_missing=True, tolerate_missing=True, outputs={}
-        )
-        == _NONE_MISSING
-    )
+    assert _restored(pipeline_dir) == _NONE_MISSING
     assert data_file.read_text() == "cached data"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes in a read-only directory")
+def test_a_tracked_restore_s_chmod_carries_to_the_tracked_restores_after_it(
+    pipeline_dir: pathlib.Path, runner: click.testing.CliRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``data`` is this user's, mode 0555. Tracked ``data/a.csv`` is missing with a symlink to
+    nothing in its place, which its restore replaces, so the restore sets ``data``'s owner write
+    bit and keeps it (``cache._checkout_from_cache``); tracked ``data/b.csv``, missing with
+    nothing in its place, is restored after it, in sorted order, in the directory the first one
+    made writable. The pre-flight's plan, which the run follows and each prediction reads,
+    checks them in that order whatever order it finds them in, through one
+    ``cache.ForeseenRestores``: it brings both back, as the run does, and gives ``data`` as a
+    directory its restores make writable, which the restores after them start from."""
+    data = pipeline_dir / "data"
+    data.mkdir()
+    for name in ("a.csv", "b.csv"):
+        (data / name).write_text(name)
+        helpers.track_then_remove(runner, pipeline_dir, f"data/{name}")
+    (data / "a.csv").symlink_to(pipeline_dir / "nowhere")
+    _helper_found_in_reverse(monkeypatch)
+    data.chmod(0o555)
+    try:
+        found = _predicted(pipeline_dir)
+        missing = _restored(pipeline_dir)
+    finally:
+        data.chmod(0o755)
+
+    assert list(found.restorable) == [str(data / "a.csv"), str(data / "b.csv")]
+    assert found.effects.writable == {data}
+    assert found.missing == missing == _NONE_MISSING
+    assert [(data / name).read_text() for name in ("a.csv", "b.csv")] == ["a.csv", "b.csv"]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes in a read-only directory")
+def test_a_tracked_restore_s_chmod_reaches_no_tracked_restore_before_it(
+    pipeline_dir: pathlib.Path,
+    runner: click.testing.CliRunner,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``data`` is this user's, mode 0555. Tracked ``data/b.csv`` is missing with a symlink to
+    nothing in its place, which its restore replaces, setting ``data``'s owner write bit; tracked
+    ``data/a.csv`` is missing with nothing in its place. The run restores in sorted order, so
+    ``a.csv``'s restore, before that bit is set, cannot write in ``data``, and ``b.csv`` comes
+    back. The pre-flight's plan checks them in that order, though it finds ``b.csv`` first, and
+    agrees: the run leaves ``a.csv`` missing with one warning, and each prediction does too."""
+    data = pipeline_dir / "data"
+    data.mkdir()
+    for name in ("a.csv", "b.csv"):
+        (data / name).write_text(name)
+        helpers.track_then_remove(runner, pipeline_dir, f"data/{name}")
+    (data / "b.csv").symlink_to(pipeline_dir / "nowhere")
+    _helper_found_in_reverse(monkeypatch)
+    data.chmod(0o555)
+    try:
+        with helpers.caught_warnings(caplog) as predicted_warnings:
+            found = _predicted(pipeline_dir)
+        with helpers.caught_warnings(caplog) as run_warnings:
+            missing = _restored(pipeline_dir)
+    finally:
+        data.chmod(0o755)
+
+    assert list(found.restorable) == [str(data / "b.csv")]
+    assert found.missing == missing == _failed(data / "a.csv")
+    assert (
+        predicted_warnings
+        == run_warnings
+        == [f"Cannot restore {data / 'a.csv'}: this user cannot write in {data}"]
+    )
+    assert not os.path.lexists(data / "a.csv")
+    assert (data / "b.csv").read_text() == "b.csv"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a directory whatever its mode")
+def test_a_failed_tracked_restore_s_chmod_reaches_no_later_tracked_restore(
+    pipeline_dir: pathlib.Path, runner: click.testing.CliRunner, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``data`` is this user's, mode 0555. Tracked directory ``data/a`` is missing, and a killed
+    restore of it left its staging directory at mode 0o000: the restore's removal of it would set
+    ``data``'s owner write bit, then cannot open it and fails. Tracked file ``data/b.txt`` is
+    missing with nothing in its place. The run attempts no restore its plan fails, so ``data``
+    stays read-only and ``b.txt``'s restore cannot write there. The plan, which keeps a failed
+    path's chmods from the restores after it, agrees, and so does each prediction."""
+    data = pipeline_dir / "data"
+    (data / "a").mkdir(parents=True)
+    (data / "a" / "x.txt").write_text("x")
+    helpers.track_then_remove(runner, pipeline_dir, "data/a")
+    (data / "b.txt").write_text("b")
+    helpers.track_then_remove(runner, pipeline_dir, "data/b.txt")
+    orphan = data / f".pivot_restore_{cache._restore_target_token(data / 'a')}.d1"
+    orphan.mkdir()
+    orphan.chmod(0)
+    data.chmod(0o555)
+    try:
+        with helpers.caught_warnings(caplog) as predicted_warnings:
+            found = _predicted(pipeline_dir)
+        with helpers.caught_warnings(caplog) as run_warnings:
+            missing = _restored(pipeline_dir)
+        mode = stat.S_IMODE(data.stat().st_mode)
+    finally:
+        data.chmod(0o755)
+        orphan.chmod(0o755)
+
+    both = [str(data / "a"), str(data / "b.txt")]
+    assert (
+        found.missing
+        == missing
+        == ownership.MissingTracked(paths=both, failed=frozenset(both), checkout_attempted=True)
+    )
+    assert (found.restorable, found.effects.writable) == ({}, set())
+    assert (
+        predicted_warnings
+        == run_warnings
+        == [
+            f"Cannot restore {data / 'a'}: [Errno 13] Permission denied: {orphan!r}",
+            f"Cannot restore {data / 'b.txt'}: this user cannot write in {data}",
+        ]
+    )
+    assert mode == 0o555
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes in a read-only directory")
+def test_a_tracked_directory_restore_writes_where_its_stale_temporaries_removal_made_it_writable(
+    pipeline_dir: pathlib.Path, runner: click.testing.CliRunner, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``data`` is this user's, mode 0555, and holds a restore temporary older than an hour, an
+    empty directory. Tracked directory ``data/images`` is missing. Its restore first removes that
+    temporary, which sets ``data``'s owner write bit, then stages the directory there and restores
+    it. The plan, which foresees that removal's chmods (``cache._stale_cleanup_foreseen``),
+    agrees, and so does each prediction."""
+    data = pipeline_dir / "data"
+    images = data / "images"
+    images.mkdir(parents=True)
+    (images / "a.jpg").write_bytes(b"image1")
+    helpers.track_then_remove(runner, pipeline_dir, "data/images")
+    stale = data / ".pivot_restore_stale"
+    stale.mkdir()
+    old = time.time() - 2 * 3600
+    os.utime(stale, (old, old))
+    data.chmod(0o555)
+    try:
+        with helpers.caught_warnings(caplog) as predicted_warnings:
+            found = _predicted(pipeline_dir)
+        with helpers.caught_warnings(caplog) as run_warnings:
+            missing = _restored(pipeline_dir)
+    finally:
+        data.chmod(0o755)
+
+    assert list(found.restorable) == [str(images)]
+    assert found.effects.writable == {data}
+    assert missing == _NONE_MISSING
+    assert predicted_warnings == run_warnings == []
+    assert not stale.exists()
+    assert (images / "a.jpg").read_bytes() == b"image1"
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a cache object whatever its mode")
@@ -397,7 +581,9 @@ def test_a_restore_that_cannot_read_its_cache_object_leaves_its_path_missing_in_
     object_hash = (
         record["hash"]
         if kind == "file"
-        else track.tracked_members(data_path, record, cache_dir)["files"][0]["hash"]
+        else track.tracked_members(
+            data_path, record, cache_dir, published=cache.Published(cache_dir), view=disk.DISK
+        )["files"][0]["hash"]
     )
     cache_object = cache.get_cache_path(cache_dir, object_hash)
     locked = cache_object if unreadable == "object" else cache_object.parent
@@ -405,20 +591,18 @@ def test_a_restore_that_cannot_read_its_cache_object_leaves_its_path_missing_in_
 
     locked.chmod(0)
     try:
-        with _caught_warnings(caplog) as dry_run_warnings:
-            found = executor_core.find_missing_tracked_files(pipeline_dir, checkout_missing=True)
-        with _caught_warnings(caplog) as run_warnings:
-            missing = executor_core.verify_tracked_files(
-                pipeline_dir, checkout_missing=True, tolerate_missing=True, outputs={}
-            )
+        with helpers.caught_warnings(caplog) as dry_run_warnings:
+            found = _predicted(pipeline_dir)
+        with helpers.caught_warnings(caplog) as run_warnings:
+            missing = _restored(pipeline_dir)
         with pytest.raises(PermissionError):
-            executor_core.verify_tracked_files(pipeline_dir, checkout_missing=True)
+            _refused(pipeline_dir)
     finally:
         locked.chmod(mode)
-    readable = executor_core.find_missing_tracked_files(pipeline_dir, checkout_missing=True)
+    readable = _predicted(pipeline_dir)
 
     assert found == executor_core.MissingTrackedFiles(
-        missing=_failed(data_path), restorable={}, restored={}
+        missing=_failed(data_path), restorable={}, effects=workspace.Effects.none()
     )
     assert dry_run_warnings == [
         f"Cannot restore {data_path}: [Errno 13] Permission denied: '{cache_object}'"
@@ -430,12 +614,7 @@ def test_a_restore_that_cannot_read_its_cache_object_leaves_its_path_missing_in_
     ), run_warnings
     assert not data_path.exists()
     assert list(readable.restorable) == [str(data_path)]
-    assert (
-        executor_core.verify_tracked_files(
-            pipeline_dir, checkout_missing=True, tolerate_missing=True, outputs={}
-        )
-        == _NONE_MISSING
-    )
+    assert _restored(pipeline_dir) == _NONE_MISSING
     assert data_path.exists()
 
 
@@ -467,7 +646,9 @@ def test_a_link_only_restore_refuses_an_unreadable_object_before_opening_it(
     object_hash = (
         record["hash"]
         if kind == "file"
-        else track.tracked_members(data_path, record, cache_dir)["files"][0]["hash"]
+        else track.tracked_members(
+            data_path, record, cache_dir, published=cache.Published(cache_dir), view=disk.DISK
+        )["files"][0]["hash"]
     )
     cache_object = cache.get_cache_path(cache_dir, object_hash)
     mode = stat.S_IMODE(cache_object.stat().st_mode)
@@ -475,18 +656,16 @@ def test_a_link_only_restore_refuses_an_unreadable_object_before_opening_it(
     cache_object.chmod(0)
     try:
         with (
-            _caught_warnings(caplog) as dry_run_warnings,
+            helpers.caught_warnings(caplog) as dry_run_warnings,
             pytest.raises(exceptions.CacheModeCollisionError) as dry_run_error,
         ):
-            executor_core.find_missing_tracked_files(pipeline_dir, checkout_missing=True)
+            _predicted(pipeline_dir)
         assert not os.path.lexists(data_path)
         with (
-            _caught_warnings(caplog) as run_warnings,
+            helpers.caught_warnings(caplog) as run_warnings,
             pytest.raises(exceptions.CacheModeCollisionError) as run_error,
         ):
-            executor_core.verify_tracked_files(
-                pipeline_dir, checkout_missing=True, tolerate_missing=True, outputs={}
-            )
+            _restored(pipeline_dir)
     finally:
         cache_object.chmod(mode)
 
@@ -496,173 +675,6 @@ def test_a_link_only_restore_refuses_an_unreadable_object_before_opening_it(
     assert not os.path.lexists(data_path)
 
 
-def _helper_remove_after_availability(
-    lookup: Callable[..., list[str]],
-    cache_object: pathlib.Path,
-    output_hash: types.HashInfo,
-    members: listing.DirListing | None,
-    cache_dir: pathlib.Path,
-    *,
-    readable: bool = False,
-) -> list[str]:
-    """Remove an object after the real availability pass finds every object."""
-    missing = lookup(output_hash, members, cache_dir, readable=readable)
-    assert missing == []
-    assert not readable
-    cache_object.unlink()
-    return missing
-
-
-def test_a_link_only_restore_loses_its_file_object_between_the_predictions_passes(
-    pipeline_dir: pathlib.Path,
-    runner: click.testing.CliRunner,
-    caplog: pytest.LogCaptureFixture,
-    mocker: MockerFixture,
-) -> None:
-    """An object lost after availability leaves the file absent, as in the run, without warning."""
-    (pipeline_dir / ".pivot" / "config.yaml").write_text("cache:\n  checkout_mode: [hardlink]\n")
-    data_path = pipeline_dir / "cached.sh"
-    data_path.write_text("#!/bin/sh\necho cached\n")
-    data_path.chmod(0o755)
-    helpers.track_then_remove(runner, pipeline_dir, data_path.name)
-    record = track.read_pvt_file(track.get_pvt_path(data_path))
-    assert record is not None
-    cache_dir = pipeline_dir / ".pivot" / "cache" / "files"
-    cache_object = cache.get_cache_path(cache_dir, record["hash"])
-    mocker.patch.object(
-        cache,
-        "missing_linked_objects",
-        autospec=True,
-        side_effect=functools.partial(
-            _helper_remove_after_availability, cache.missing_linked_objects, cache_object
-        ),
-    )
-
-    with _caught_warnings(caplog) as dry_run_warnings:
-        found = executor_core.find_missing_tracked_files(pipeline_dir, checkout_missing=True)
-    with _caught_warnings(caplog) as run_warnings:
-        missing = executor_core.verify_tracked_files(
-            pipeline_dir, checkout_missing=True, tolerate_missing=True, outputs={}
-        )
-
-    expected = ownership.MissingTracked(paths=[str(data_path)], checkout_attempted=True)
-    assert found == executor_core.MissingTrackedFiles(missing=expected, restorable={}, restored={})
-    assert missing == expected
-    assert dry_run_warnings == []
-    assert run_warnings == []
-    assert not cache_object.exists()
-    assert not os.path.lexists(data_path)
-
-
-def test_a_link_only_restore_loses_its_first_member_before_a_later_collision(
-    pipeline_dir: pathlib.Path,
-    runner: click.testing.CliRunner,
-    caplog: pytest.LogCaptureFixture,
-    mocker: MockerFixture,
-) -> None:
-    """The first member's absence wins over a later collision, as in the run, without warning."""
-    (pipeline_dir / ".pivot" / "config.yaml").write_text("cache:\n  checkout_mode: [hardlink]\n")
-    data_path = pipeline_dir / "tools"
-    data_path.mkdir()
-    for name in ("a.sh", "b.sh"):
-        script = data_path / name
-        script.write_text(f"#!/bin/sh\necho {name}\n")
-        script.chmod(0o755)
-    helpers.track_then_remove(runner, pipeline_dir, data_path.name)
-    record = track.read_pvt_file(track.get_pvt_path(data_path))
-    assert record is not None
-    cache_dir = pipeline_dir / ".pivot" / "cache" / "files"
-    members = track.tracked_members(data_path, record, cache_dir)
-    assert [entry["relpath"] for entry in members["files"]] == ["a.sh", "b.sh"]
-    assert all(entry["isexec"] for entry in members["files"])
-    first_object, later_object = (
-        cache.get_cache_path(cache_dir, entry["hash"]) for entry in members["files"]
-    )
-    mocker.patch.object(
-        cache,
-        "missing_linked_objects",
-        autospec=True,
-        side_effect=functools.partial(
-            _helper_remove_after_availability, cache.missing_linked_objects, first_object
-        ),
-    )
-    mode = stat.S_IMODE(later_object.stat().st_mode)
-
-    later_object.chmod(0o444)
-    try:
-        with _caught_warnings(caplog) as dry_run_warnings:
-            try:
-                found = executor_core.find_missing_tracked_files(
-                    pipeline_dir, checkout_missing=True
-                )
-            except exceptions.CacheModeCollisionError as error:
-                found = error
-        with _caught_warnings(caplog) as run_warnings:
-            missing = executor_core.verify_tracked_files(
-                pipeline_dir, checkout_missing=True, tolerate_missing=True, outputs={}
-            )
-    finally:
-        later_object.chmod(mode)
-
-    expected = ownership.MissingTracked(paths=[str(data_path)], checkout_attempted=True)
-    assert found == executor_core.MissingTrackedFiles(missing=expected, restorable={}, restored={})
-    assert missing == expected
-    assert dry_run_warnings == []
-    assert run_warnings == []
-    assert not first_object.exists()
-    assert not os.path.lexists(data_path)
-
-
-@pytest.mark.parametrize(
-    ("swapped_in", "named"),
-    [
-        pytest.param("fifo", "a FIFO", id="fifo"),
-        pytest.param("symlink_to_device", "a device", id="symlink_to_device"),
-    ],
-)
-def test_a_cache_object_swapped_for_a_fifo_or_a_device_fails_the_predicted_restore_at_once(
-    pipeline_dir: pathlib.Path,
-    runner: click.testing.CliRunner,
-    caplog: pytest.LogCaptureFixture,
-    monkeypatch: pytest.MonkeyPatch,
-    swapped_in: str,
-    named: str,
-) -> None:
-    """With checkout_missing, the dry run's prediction of a missing tracked file's restore
-    (``check_tracked``) opens the cache object its lookup found as the restore's checkout opens
-    it, through ``regular_file.open_regular_file``: a FIFO or a device swapped in for that object
-    once the lookup found it fails the predicted restore (``Outcome.FAILED``) at once, with the
-    restore's warning naming that kind and the object, where a plain open of the FIFO waits for
-    a writer and one of ``/dev/null`` predicts a restore. Each call must return within the hard
-    timeout of ``helpers.call_without_waiting``."""
-    data_path = pipeline_dir / "cached.csv"
-    data_path.write_text("cached data")
-    helpers.track_then_remove(runner, pipeline_dir, data_path.name)
-    record = track.read_pvt_file(track.get_pvt_path(data_path))
-    assert record is not None
-    cache_root = pipeline_dir / ".pivot" / "cache"
-    cache_object = cache.get_cache_path(cache_root / "files", record["hash"])
-    helpers.swap_cache_object_after_lookup(monkeypatch, cache_object, swapped_in)
-    with _caught_warnings(caplog) as warnings:
-        check = helpers.call_without_waiting(
-            lambda: tracked_restore.check_tracked(
-                data_path,
-                record,
-                cache_root,
-                config.get_checkout_mode_order(),
-                links_refused=False,
-            ),
-            lambda: helpers.free_fifo(cache_object),
-            timeout=10,
-        )
-
-    assert check == tracked_restore.Check(tracked_restore.Outcome.FAILED, set())
-    assert warnings == [
-        f"Cannot restore {data_path}: Is {named}, not a regular file: {cache_object}"
-    ]
-
-
-# How the restore's warning names each entry ``helpers.occupy`` puts where a tracked path belongs
 _NAMED = {"socket": "a socket", "fifo": "a FIFO", "symlink_to_fifo": "a symlink to a FIFO"}
 
 
@@ -693,26 +705,21 @@ def test_an_entry_the_restore_does_not_replace_leaves_its_path_missing_in_leave_
     helpers.occupy(data_path, occupant)
     entry = stat.S_IFMT(os.lstat(data_path).st_mode)
 
-    with _caught_warnings(caplog) as dry_run_warnings:
+    with helpers.caught_warnings(caplog) as dry_run_warnings:
         found = helpers.call_without_waiting(
-            lambda: executor_core.find_missing_tracked_files(pipeline_dir, checkout_missing=True),
-            lambda: helpers.free_fifo(data_path),
+            lambda: _predicted(pipeline_dir), lambda: helpers.free_fifo(data_path)
         )
-    with _caught_warnings(caplog) as run_warnings:
+    with helpers.caught_warnings(caplog) as run_warnings:
         missing = helpers.call_without_waiting(
-            lambda: executor_core.verify_tracked_files(
-                pipeline_dir, checkout_missing=True, tolerate_missing=True, outputs={}
-            ),
-            lambda: helpers.free_fifo(data_path),
+            lambda: _restored(pipeline_dir), lambda: helpers.free_fifo(data_path)
         )
     left = stat.S_IFMT(os.lstat(data_path).st_mode)
     restored = helpers.call_without_waiting(
-        lambda: executor_core.verify_tracked_files(pipeline_dir, checkout_missing=True),
-        lambda: helpers.free_fifo(data_path),
+        lambda: _refused(pipeline_dir).missing, lambda: helpers.free_fifo(data_path)
     )
 
     assert found == executor_core.MissingTrackedFiles(
-        missing=_failed(data_path), restorable={}, restored={}
+        missing=_failed(data_path), restorable={}, effects=workspace.Effects.none()
     )
     assert missing == _failed(data_path)
     warning = (
@@ -725,3 +732,474 @@ def test_an_entry_the_restore_does_not_replace_leaves_its_path_missing_in_leave_
     assert restored == _NONE_MISSING
     restored_file = data_path if kind == "file" else data_path / "a.jpg"
     assert restored_file.read_bytes() == (b"cached data" if kind == "file" else b"image1")
+
+
+@pytest.mark.parametrize("refused", ["the cache", "another cache"])
+def test_a_predicted_restore_refuses_a_link_where_the_run_refuses_it(
+    pipeline_dir: pathlib.Path,
+    runner: click.testing.CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    refused: str,
+) -> None:
+    """With no COPY among the checkout modes, the run's restore of a missing tracked file refuses
+    its link only where the object's real path is in a cache whose links the registration refuses
+    (``cache.link_refusal``), naming that object and the path. The prediction
+    (``check_tracked``), given those caches, refuses in the same words where the run refuses, and
+    restores where the run links: an object outside the refused cache."""
+    (pipeline_dir / ".pivot" / "config.yaml").write_text("cache:\n  checkout_mode: [hardlink]\n")
+    data_path = pipeline_dir / "cached.csv"
+    data_path.write_text("cached data")
+    helpers.track_then_remove(runner, pipeline_dir, data_path.name)
+    record = track.read_pvt_file(track.get_pvt_path(data_path))
+    assert record is not None
+    cache_root = pipeline_dir / ".pivot" / "cache"
+    refused_root = cache_root if refused == "the cache" else pipeline_dir / "elsewhere"
+    refused_root.mkdir(exist_ok=True)
+    roots = cache.unregistered_roots(refused_root, (refused_root,))
+    state_dir = pipeline_dir / ".pivot"
+
+    def predicted() -> tracked_restore.Check:
+        return tracked_restore.check_tracked(
+            data_path,
+            record,
+            cache_root,
+            [config.CheckoutMode.HARDLINK],
+            foreseen=cache.ForeseenRestores(roots, workspace.Foreseen.empty(), state_dir),
+            published=cache.Published(cache_root / "files"),
+            project_root=pipeline_dir,
+            tolerate_failed=False,
+        )
+
+    def ran() -> tracked_restore.Outcome:
+        monkeypatch.setattr(cache, "_UNREGISTERED_ROOTS", dict(roots))
+        return tracked_restore.restore_tracked(
+            data_path,
+            record,
+            cache_root / "files",
+            pipeline_dir,
+            state_dir,
+            [],
+            tolerate_missing=False,
+        )
+
+    if refused == "the cache":
+        with pytest.raises(exceptions.CacheError) as foreseen:
+            predicted()
+        with pytest.raises(exceptions.CacheError) as met:
+            ran()
+        assert str(foreseen.value) == str(met.value)
+        assert str(met.value).startswith(f"Refusing to link {data_path} to "), met.value
+    else:
+        assert predicted().outcome is tracked_restore.Outcome.RESTORED
+        assert ran() is tracked_restore.Outcome.RESTORED
+        assert data_path.read_text() == "cached data"
+
+
+@pytest.fixture
+def other_device_cache(pipeline_dir: pathlib.Path) -> Generator[pathlib.Path]:
+    """A cache directory on another device than the project, configured as the project's cache
+    and removed afterwards; skips where this machine has none (``/dev/shm`` on the same device,
+    or none to write)."""
+    shm = pathlib.Path("/dev/shm")
+    if not os.access(shm, os.W_OK) or os.stat(shm).st_dev == os.stat(pipeline_dir).st_dev:
+        pytest.skip("no writable directory on another device than the project's")
+    made = pathlib.Path(tempfile.mkdtemp(dir=shm))
+    try:
+        yield made
+    finally:
+        shutil.rmtree(made, ignore_errors=True)
+
+
+@pytest.mark.parametrize("tolerate", [True, False], ids=["leave-out", "stops"])
+def test_a_hardlink_only_restore_across_devices_fails_the_prediction_as_it_fails_the_run(
+    pipeline_dir: pathlib.Path,
+    runner: click.testing.CliRunner,
+    caplog: pytest.LogCaptureFixture,
+    other_device_cache: pathlib.Path,
+    tolerate: bool,
+) -> None:
+    """The cache is on another device than the project and hard links are the only checkout
+    mode: the --checkout-missing restore of a missing tracked file fails at its one mode with
+    EXDEV (``cache._checkout_with_fallback``), naming the object and the path, and so does each
+    prediction of it (``check_tracked`` asks ``cache.restore_problem``): in leave-out mode both
+    leave the path missing with one warning naming that error; outside it both raise it."""
+    config_path = pipeline_dir / ".pivot" / "config.yaml"
+    config_path.write_text(f"cache:\n  dir: {other_device_cache}\n")
+    data_path = pipeline_dir / "cached.csv"
+    data_path.write_text("cached data")
+    helpers.track_then_remove(runner, pipeline_dir, data_path.name)
+    config_path.write_text(f"cache:\n  dir: {other_device_cache}\n  checkout_mode: [hardlink]\n")
+    config_io.clear_config_cache()
+
+    if tolerate:
+        with helpers.caught_warnings(caplog) as dry_run_warnings:
+            found = _predicted(pipeline_dir)
+        with helpers.caught_warnings(caplog) as run_warnings:
+            missing = _restored(pipeline_dir)
+        assert found.missing == missing == _failed(data_path)
+        assert len(run_warnings) == 1, run_warnings
+        assert dry_run_warnings == run_warnings
+        assert "[Errno 18]" in run_warnings[0], run_warnings
+    else:
+        with pytest.raises(OSError) as foreseen:
+            _predicted(pipeline_dir, tolerate_failed_restore=False)
+        with pytest.raises(OSError) as met:
+            _refused(pipeline_dir)
+        assert met.value.errno == errno.EXDEV
+        assert str(foreseen.value) == str(met.value)
+    assert not os.path.lexists(data_path)
+
+
+@pytest.mark.parametrize("fault", ["directory", "unopenable"])
+def test_a_restore_whose_lock_file_cannot_be_opened_fails_the_prediction_as_it_fails_the_run(
+    pipeline_dir: pathlib.Path,
+    runner: click.testing.CliRunner,
+    caplog: pytest.LogCaptureFixture,
+    fault: str,
+) -> None:
+    """The --checkout-missing restore of a missing tracked file takes a lock file of its own in
+    the state directory's ``locks`` (``cache.restore_lock``): where a directory stands at that
+    file, or this user cannot open it, the restore fails there (EISDIR, EACCES), naming the
+    file, and so does each prediction of it: in leave-out mode both leave the path missing with
+    one warning naming that error; outside it both raise it."""
+    if fault == "unopenable" and os.geteuid() == 0:
+        pytest.skip("root opens a mode-000 file")
+    data_path = pipeline_dir / "cached.csv"
+    data_path.write_text("cached data")
+    helpers.track_then_remove(runner, pipeline_dir, data_path.name)
+    lock_file = (
+        pipeline_dir
+        / ".pivot"
+        / "locks"
+        / f"{cache._RESTORE_LOCK_PREFIX}{cache._restore_target_token(data_path)}"
+    )
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    if fault == "directory":
+        lock_file.mkdir()
+    else:
+        lock_file.write_text("")
+        lock_file.chmod(0)
+
+    with helpers.caught_warnings(caplog) as dry_run_warnings:
+        found = _predicted(pipeline_dir)
+    with helpers.caught_warnings(caplog) as run_warnings:
+        missing = _restored(pipeline_dir)
+    with pytest.raises(OSError) as foreseen:
+        _predicted(pipeline_dir, tolerate_failed_restore=False)
+    with pytest.raises(OSError) as met:
+        _refused(pipeline_dir)
+
+    assert found.missing == missing == _failed(data_path)
+    assert len(run_warnings) == 1, run_warnings
+    assert dry_run_warnings == run_warnings
+    assert str(lock_file) in run_warnings[0], run_warnings
+    assert str(foreseen.value) == str(met.value)
+    assert not os.path.lexists(data_path)
+
+
+def _refuse_restore_flock(
+    refused: pathlib.Path, real: Callable[[int, int], None], fd: int, operation: int
+) -> None:
+    """Only the tracked file's restore lock sits on a filesystem that refuses flock."""
+    if operation != fcntl.LOCK_UN and os.fstat(fd).st_ino == refused.stat().st_ino:
+        raise OSError(errno.ENOLCK, os.strerror(errno.ENOLCK))
+    real(fd, operation)
+
+
+def test_a_tracked_restores_flock_refusal_fails_the_prediction_as_it_fails_the_run(
+    pipeline_dir: pathlib.Path,
+    runner: click.testing.CliRunner,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tracked file is restored once, making its restore lock, then goes missing again.
+    That lock's filesystem alone refuses flock (ENOLCK): the run and its prediction leave the
+    file missing with the same warning in leave-out mode, and raise the same refusal outside it."""
+    data_path = pipeline_dir / "cached.csv"
+    data_path.write_text("cached data")
+    helpers.track_then_remove(runner, pipeline_dir, data_path.name)
+    assert _restored(pipeline_dir) == _NONE_MISSING
+    data_path.unlink()
+    lock_file = cache._get_lock_path(data_path, pipeline_dir / ".pivot")
+    monkeypatch.setattr(
+        fcntl, "flock", functools.partial(_refuse_restore_flock, lock_file, fcntl.flock)
+    )
+
+    with helpers.caught_warnings(caplog) as dry_run_warnings:
+        found = _predicted(pipeline_dir)
+    with helpers.caught_warnings(caplog) as run_warnings:
+        missing = _restored(pipeline_dir)
+    with pytest.raises(OSError) as foreseen:
+        _predicted(pipeline_dir, tolerate_failed_restore=False)
+    with pytest.raises(OSError) as met:
+        _refused(pipeline_dir)
+
+    assert found.missing == missing == _failed(data_path)
+    warning = f"Cannot restore {data_path}: [Errno {errno.ENOLCK}] {os.strerror(errno.ENOLCK)}"
+    assert dry_run_warnings == run_warnings == [warning]
+    assert (type(foreseen.value), foreseen.value.errno, str(foreseen.value)) == (
+        type(met.value),
+        errno.ENOLCK,
+        f"[Errno {errno.ENOLCK}] {os.strerror(errno.ENOLCK)}",
+    )
+    assert not os.path.lexists(data_path)
+
+
+def test_an_invalid_tree_meets_the_restore_lock_before_its_missing_member(
+    pipeline_dir: pathlib.Path,
+    runner: click.testing.CliRunner,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The cache holds the missing tracked directory's whole tree, marked with another listing, a
+    member's object is gone and a regular file stands where the restore makes its ``locks``
+    directory. The restore starts from the tree, so it takes its lock before it finds the tree
+    unusable and looks the member up: it fails at the lock (EEXIST), and its plan fails there
+    too, in leave-out mode with the same one warning, outside it with the same error."""
+    config_path = pipeline_dir / ".pivot" / "config.yaml"
+    config_path.write_text("cache:\n  checkout_mode: [symlink, copy]\n")
+    images, record, _ = _tracked_images(runner, pipeline_dir, cached_listing=True)
+    state_dir = pipeline_dir / ".pivot"
+    cache_dir = state_dir / "cache" / "files"
+    members = track.tracked_members(
+        images, record, cache_dir, published=cache.Published(cache_dir), view=disk.DISK
+    )
+    tree = cache.tree_path(cache_dir, record["hash"])
+    tree.mkdir(parents=True)
+    shutil.copyfile(cache.get_cache_path(cache_dir, members["files"][0]["hash"]), tree / "a.jpg")
+    cache._tree_layout_marker(tree).write_bytes(b"a different canonical listing\n")
+    cache.get_cache_path(cache_dir, members["files"][0]["hash"]).unlink()
+    lock_dir = state_dir / "locks"
+    lock_dir.write_text("not a directory")
+
+    with helpers.caught_warnings(caplog) as predicted_warnings:
+        predicted = _predicted(pipeline_dir)
+    with helpers.caught_warnings(caplog) as direct_warnings:
+        direct = tracked_restore.restore_tracked(
+            images, record, cache_dir, pipeline_dir, state_dir, [], tolerate_missing=True
+        )
+    with pytest.raises(FileExistsError) as predicted_error:
+        _predicted(pipeline_dir, tolerate_failed_restore=False)
+    with pytest.raises(FileExistsError) as direct_error:
+        tracked_restore.restore_tracked(
+            images, record, cache_dir, pipeline_dir, state_dir, [], tolerate_missing=False
+        )
+
+    assert predicted.missing == _failed(images)
+    assert direct is tracked_restore.Outcome.FAILED
+    assert len(direct_warnings) == 1, direct_warnings
+    assert predicted_warnings == direct_warnings
+    assert str(lock_dir) in direct_warnings[0]
+    assert predicted_error.value.errno == direct_error.value.errno == errno.EEXIST
+    assert str(predicted_error.value) == str(direct_error.value)
+    assert not os.path.lexists(images)
+
+
+def test_a_missing_file_object_is_absent_before_the_restore_lock(
+    pipeline_dir: pathlib.Path,
+    runner: click.testing.CliRunner,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A missing tracked file's object is gone and a regular file stands where the restore makes
+    its ``locks`` directory. The restore looks the object up before it makes anything, so the
+    path is absent, with no warning, and its plan says so too, never reaching the lock."""
+    data_path = pipeline_dir / "cached.csv"
+    data_path.write_text("cached data")
+    helpers.track_then_remove(runner, pipeline_dir, data_path.name)
+    record = track.read_pvt_file(track.get_pvt_path(data_path))
+    assert record is not None
+    state_dir = pipeline_dir / ".pivot"
+    cache_dir = state_dir / "cache" / "files"
+    cache.get_cache_path(cache_dir, record["hash"]).unlink()
+    lock_dir = state_dir / "locks"
+    lock_dir.write_text("not a directory")
+
+    with helpers.caught_warnings(caplog) as predicted_warnings:
+        predicted = tracked_restore.check_tracked(
+            data_path,
+            record,
+            state_dir / "cache",
+            config.get_checkout_mode_order(),
+            foreseen=cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir),
+            published=cache.Published(cache_dir),
+            project_root=pipeline_dir,
+            tolerate_failed=False,
+        )
+    with helpers.caught_warnings(caplog) as direct_warnings:
+        direct = tracked_restore.restore_tracked(
+            data_path, record, cache_dir, pipeline_dir, state_dir, [], tolerate_missing=False
+        )
+
+    assert predicted.outcome is direct is tracked_restore.Outcome.ABSENT
+    assert predicted_warnings == direct_warnings == []
+    assert lock_dir.read_text() == "not a directory"
+    assert not os.path.lexists(data_path)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes in a read-only directory")
+def test_a_tree_link_a_read_only_directory_refuses_falls_back_to_an_absent_member(
+    pipeline_dir: pathlib.Path,
+    runner: click.testing.CliRunner,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The tracked directory data/images is missing, SYMLINK comes first, the cache holds its
+    whole tree, complete and marked, a member's object is gone, and data is read-only. A
+    tracked restore makes no stage's checks before it calls the cache's restore: it cannot make
+    the tree's symlink in data, falls back to file by file and finds the member absent. Its plan
+    follows that order: absent, with no warning, not a failure to write in data."""
+    (pipeline_dir / ".pivot" / "config.yaml").write_text(
+        "cache:\n  checkout_mode: [symlink, hardlink, copy]\n"
+    )
+    data = pipeline_dir / "data"
+    images = data / "images"
+    images.mkdir(parents=True)
+    (images / "a.jpg").write_bytes(b"image1")
+    helpers.track_then_remove(runner, pipeline_dir, "data/images")
+    record = track.read_pvt_file(track.get_pvt_path(images))
+    assert record is not None
+    state_dir = pipeline_dir / ".pivot"
+    cache_dir = state_dir / "cache" / "files"
+    scratch = pipeline_dir / "scratch"
+    scratch.mkdir()
+    (scratch / "a.jpg").write_bytes(b"image1")
+    stored = cache.save_to_cache(scratch, cache_dir, checkout_mode=cache.CheckoutMode.SYMLINK)
+    assert stored["hash"] == record["hash"]
+    cache.remove_output(scratch)
+    members = track.tracked_members(
+        images, record, cache_dir, published=cache.Published(cache_dir), view=disk.DISK
+    )
+    cache.get_cache_path(cache_dir, members["files"][0]["hash"]).unlink()
+
+    data.chmod(0o555)
+    try:
+        with helpers.caught_warnings(caplog) as predicted_warnings:
+            predicted = tracked_restore.check_tracked(
+                images,
+                record,
+                state_dir / "cache",
+                config.get_checkout_mode_order(),
+                foreseen=cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir),
+                published=cache.Published(cache_dir),
+                project_root=pipeline_dir,
+                tolerate_failed=False,
+            )
+        with helpers.caught_warnings(caplog) as direct_warnings:
+            direct = tracked_restore.restore_tracked(
+                images, record, cache_dir, pipeline_dir, state_dir, [], tolerate_missing=False
+            )
+    finally:
+        data.chmod(0o755)
+
+    assert predicted.outcome is direct is tracked_restore.Outcome.ABSENT
+    assert predicted_warnings == direct_warnings == []
+    assert not os.path.lexists(images)
+
+
+@stage
+def _helper_shout(raw: str) -> str:
+    return raw.upper()
+
+
+def test_a_library_runs_tracked_restores_are_judged_on_the_configured_caches_refusals(
+    pipeline_dir: pathlib.Path,
+    runner: click.testing.CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A library run given another cache (``cache_dir``) registers in that cache, but restores a
+    missing tracked file from the configured cache, registering there first
+    (``executor.core._restored``). Where the configured cache's registration refuses this
+    process's links (its register on a read-only mount) and no COPY is among the checkout modes,
+    that restore refuses the link: the run's start, and its prediction's, judge the restore by the
+    configured cache's refusals, not the other cache's, and refuse alike before any stage."""
+    (pipeline_dir / ".pivot" / "config.yaml").write_text("cache:\n  checkout_mode: [hardlink]\n")
+    data_path = pipeline_dir / "cached.csv"
+    data_path.write_text("cached data")
+    helpers.track_then_remove(runner, pipeline_dir, data_path.name)
+    (pipeline_dir / "raw.txt").write_text("raw")
+    other = pipeline_dir / "other-cache"
+    (other / "files").mkdir(parents=True)
+    helpers.register_on_a_read_only_mount(monkeypatch, config.locate_cache_dir())
+    with Pipeline("p", root=pipeline_dir) as pipeline:
+        _helper_shout(pipeline.input("raw.txt", path="raw.txt", t=str))
+
+    def started(*, writes: bool) -> None:
+        with state_dir_mod.entry_invocation(pipeline.resolved_state_dirs):
+            start.plan(
+                pipeline,
+                None,
+                single_stage=False,
+                force=False,
+                on_error=OnError.FAIL,
+                all_pipelines=False,
+                allow_uncached_incremental=False,
+                checkout_missing=True,
+                resource_capacity={},
+                cpu_capacity=1,
+                cache_dir=other,
+                writes=writes,
+            )
+
+    with pytest.raises(exceptions.CacheError) as foreseen:
+        started(writes=False)
+    with pytest.raises(exceptions.CacheError) as met:
+        started(writes=True)
+
+    assert str(foreseen.value) == str(met.value)
+    assert str(met.value).startswith(f"Refusing to link {data_path} to "), met.value
+    assert not os.path.lexists(data_path)
+
+
+def test_a_tree_the_restore_does_not_link_leaves_a_directory_lacking_a_member_absent(
+    pipeline_dir: pathlib.Path, runner: click.testing.CliRunner
+) -> None:
+    """With checkout_missing and SYMLINK first among the checkout modes, a missing tracked
+    directory whose whole tree the cache holds, but whose tree's marker names other listing
+    bytes, so the restore does not link it as it is, and whose member b.jpg's object is gone:
+    the restore goes file by file, finds that object missing and leaves the directory absent,
+    with no failure, and so does the dry run's view."""
+    (pipeline_dir / ".pivot" / "config.yaml").write_text(
+        "cache:\n  checkout_mode: [symlink, copy]\n"
+    )
+    config_io.clear_config_cache()
+    images = pipeline_dir / "images"
+    images.mkdir()
+    (images / "a.jpg").write_bytes(b"image1")
+    (images / "b.jpg").write_bytes(b"image2")
+    helpers.track_then_remove(runner, pipeline_dir, "images")
+    _ = helpers.cache_whole_tree_lacking(pipeline_dir, images, "b.jpg")
+    record = track.read_pvt_file(track.get_pvt_path(images))
+    assert record is not None
+    marker = cache._tree_layout_marker(
+        cache.tree_path(pipeline_dir / ".pivot" / "cache" / "files", record["hash"])
+    )
+    marker.chmod(0o644)
+    marker.write_bytes(b"another listing's bytes")
+
+    found = _predicted(pipeline_dir)
+    missing = _restored(pipeline_dir)
+
+    assert missing == ownership.MissingTracked(paths=[str(images)], checkout_attempted=True)
+    assert found.missing == missing
+    assert list(found.restorable) == []
+    assert not os.path.lexists(images)
+
+
+def test_the_leftover_a_planned_restore_clears_first_is_gone_for_the_stages_after_it(
+    pipeline_dir: pathlib.Path, runner: click.testing.CliRunner
+) -> None:
+    """A killed restore of the missing tracked file `data.csv` left its staging entry beside it.
+    The run's --checkout-missing restore clears that entry under the restore lock before it
+    checks the file out, so no stage after it finds the entry in the directory. The plan each
+    prediction makes hands that removal on with the paths it brings back, for the walk's view."""
+    path = pipeline_dir / "data.csv"
+    path.write_text("a,b\n")
+    helpers.track_then_remove(runner, pipeline_dir, "data.csv")
+    leftover = cache.restore_staging_path(path)
+    leftover.write_text("partial")
+
+    found = _predicted(pipeline_dir)
+    assert os.path.lexists(leftover), "the plan clears nothing"
+    _restored(pipeline_dir)
+
+    removals = [write.path for write in found.effects.writes if write.entry is None]
+    assert (list(found.restorable), removals) == ([str(path)], [leftover])
+    assert (os.path.lexists(leftover), path.read_text()) == (False, "a,b\n")

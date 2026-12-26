@@ -304,6 +304,17 @@ class ExecutionError(PivotError):
     """Raised when pipeline execution fails."""
 
 
+class RunStopped(BaseException):  # noqa: N818 - names the event, as KeyboardInterrupt does
+    """A stopped run ended one of its waits: a stage's settle waiting for the engine's
+    fingerprinting lock, for an artifact lock, for the cache's naming lock or turnstile (its
+    registration or a row restore), for an output's restore lock, or for the read of the stage's
+    remote run-cache row; a template's expansion waiting for an artifact lock on its producer's
+    directory; or the removal of instances no plan holds, an expansion's or the run start's,
+    waiting for an artifact lock. It is no ``Exception``, so a stage's error rule passes it as it
+    passes cancellation: a settle's stage ends cancelled, with no decision, as an expansion's
+    template does, and a removal removes no more instances."""
+
+
 class UnsendableValueError(PivotError, pickle.PicklingError):
     """Raised while the coordinator pickles a stage for its worker, before the stage runs, for an
     object the stage reads from outside its own body that the worker cannot import as the same
@@ -754,6 +765,12 @@ class UnknownTargetError(RemoteError):
 
 class ConfigError(PivotError):
     """Base class for configuration errors."""
+
+
+class ConfigReadError(ConfigError):
+    """A config file that exists cannot be opened or read. Where it is the project's own, the
+    run fails on it before any stage, so the state-directory check every surface of the run
+    makes first takes it (``state_dir.start_refusal``)."""
 
 
 class EmptyStateDirError(ConfigError):

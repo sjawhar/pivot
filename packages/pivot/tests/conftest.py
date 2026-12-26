@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
 import importlib
 import importlib.util
@@ -14,7 +15,6 @@ import pathlib
 import shutil
 import signal
 import socket
-import stat
 import subprocess
 import sys
 import tempfile
@@ -23,14 +23,17 @@ import types
 import urllib.error
 import urllib.request
 import uuid
+import zipimport
 from collections.abc import AsyncGenerator, Callable, Generator
 from multiprocessing import reduction
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import _pytest.assertion.rewrite as pytest_rewrite
 import click.testing
 import pytest
 from moto import server as moto_server
+
+from tests import owner_access
 
 # shell_isolation.py runs before the first `from pivot` below: pivot.metrics reads PIVOT_METRICS
 # when it is imported. pivot-tui's conftest loads it under the same name, so in a run of both
@@ -47,11 +50,24 @@ sys.modules[_SHELL_ISOLATION].isolate_from_shell(os.environ)
 isolate_session_home = sys.modules[_SHELL_ISOLATION].isolate_session_home
 isolate_home = sys.modules[_SHELL_ISOLATION].isolate_home
 
-from pivot import discovery, installed_distributions, loaded_source, project  # noqa: E402
+from pivot import (  # noqa: E402
+    archive_scope,
+    discovery,
+    fingerprint,
+    installed_distributions,
+    library_logs,
+    loaded_source,
+    project,
+    read_warnings,
+    restored_archive,
+    stage_code,
+)
 from pivot.compose import Pipeline  # noqa: E402
 from pivot.config import io as config_io  # noqa: E402
 from pivot.executor import core as executor_core  # noqa: E402
 from pivot.registry import PipelineLike, StageRegistry  # noqa: E402
+from pivot.storage import run_writes  # noqa: E402
+from tests import helpers  # noqa: E402
 
 _tests_dir = pathlib.Path(__file__).parent
 if str(_tests_dir) not in sys.path:
@@ -68,6 +84,8 @@ else:
 
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from pytest_mock import MockerFixture
     from types_aiobotocore_s3 import S3Client
 
@@ -149,28 +167,21 @@ def tmp_path(tmp_path: pathlib.Path) -> Generator[pathlib.Path]:
     stopped the next run that reused the same ``--basetemp`` at start.
     """
     yield tmp_path
-    restore_owner_access(tmp_path)
+    owner_access.restore_owner_access(tmp_path)
 
 
-def restore_owner_access(root: pathlib.Path) -> None:
-    """Give the owner read, write and search on ``root`` and on every directory under it.
-
-    Directories only: removing an entry needs its directory's bits, never its own, and a file can
-    be a hardlink to a file outside ``root``, which a chmod would change too. Symlinks are not
-    followed, so nothing outside ``root`` changes. A directory a straggling process removed needs
-    nothing.
-    """
-    pending = [str(root)]
-    while pending:
-        directory = pending.pop()
-        with contextlib.suppress(FileNotFoundError):
-            mode = os.lstat(directory).st_mode
-            if mode & stat.S_IRWXU != stat.S_IRWXU:
-                os.chmod(directory, mode | stat.S_IRWXU)
-            with os.scandir(directory) as entries:
-                pending.extend(
-                    entry.path for entry in entries if entry.is_dir(follow_symlinks=False)
-                )
+@pytest.fixture(autouse=True)
+def reads_closed() -> Generator[None]:
+    """Fail each row that leaves a settle read open (`library_logs.kept_for_stage`), and close
+    what it left: the reads open are counted for the whole process, so a reader a row left
+    hanging fails that row, by an error at its teardown, and no later one."""
+    yield
+    left = len(library_logs._TAKEN.reads)
+    library_logs._TAKEN.reads.clear()
+    root = logging.getLogger()
+    if library_logs._TAKEN in root.handlers:
+        root.handlers = [handler for handler in root.handlers if handler is not library_logs._TAKEN]
+    assert left == 0, f"the row left {left} settle read(s) open"
 
 
 @pytest.fixture
@@ -271,27 +282,31 @@ def reset_pivot_state(_default_project_root: pathlib.Path) -> Generator[None]:
     should use set_project_root, mock_discovery, or pipeline_dir fixtures.
 
     Tests using isolated_filesystem() that create their own .pivot should
-    reset the cache: project._project_root_cache = None
+    reset the cache: project.forget_root()
     """
-    # Direct assignment (not mocker.patch) so tests can override by setting to None
     project._project_root_cache = _default_project_root
     config_io.clear_config_cache()
     installed_distributions.reset()
+    read_warnings.reset()
     for name in _PIVOT_LOGGERS:
         logging.getLogger(name).handlers.clear()
     yield
-    project._project_root_cache = None
+    project.forget_root()
 
 
 @functools.cache
-def _assertion_source(filename: str) -> bytes | None:
+def _assertion_source(filename: str) -> bytes | str:
     # Rewriting changes code, not source ownership. Bootstrap only files unchanged since this
     # process started. pytest's rewriter compiles the source itself and writes its own cache into
     # `__pycache__` after start, so CPython's bytecode check does not apply to these modules.
     # The code passed with these bytes is the rewritten code pytest ran (`_assertion_code`).
-    return loaded_source._verified_file(
+    data, _code, why = loaded_source._verified_file(
         filename, loaded_source._process_start_ns(), bytecode=False
-    )[0]
+    )
+    if data is not None:
+        return data
+    assert why is not None, "a refused file names why"
+    return why
 
 
 @functools.cache
@@ -301,36 +316,89 @@ def _assertion_code(filename: str, config: pytest.Config) -> types.CodeType:
     return code
 
 
+def declare_rewritten_source(module: types.ModuleType, config: pytest.Config) -> None:
+    """Declare the source of ``module`` when it is a rewritten test or conftest module of this
+    package, not a test project: its file's bytes when unchanged since before this process
+    started, else why not (a file saved just before the run), which the warning of a check of a
+    stage it defines then names, as does the record a worker is sent."""
+    namespace = vars(module)
+    # Source-state regressions install their own empty authority. Bootstrap would make their
+    # unknown-code and callback controls depend on fixture ordering.
+    if namespace.get("_PIVOT_SOURCE_ISOLATION"):
+        return
+    if not isinstance(namespace.get("__loader__"), pytest_rewrite.AssertionRewritingHook):
+        return
+    filename = namespace.get("__file__")
+    if not isinstance(filename, str) or not (
+        pathlib.Path(filename).resolve().is_relative_to(_tests_dir.resolve())
+    ):
+        return
+    source = _assertion_source(filename)
+    if isinstance(source, str):
+        # The record of pytest's one run of the module, with why its source is unreadable, kept
+        # when an import session ends (`loaded_source.prune`); a second record would count a
+        # second run.
+        if loaded_source.file_record(filename) is None:
+            loaded_source.record_loaded_module(module, None, source)
+    else:
+        loaded_source._record_initial_source(
+            module, filename, source, _assertion_code(filename, config)
+        )
+
+
 @pytest.fixture(autouse=True)
 def _record_assertion_rewritten_test_source(request: pytest.FixtureRequest) -> None:
-    """Declare this package's rewritten test and conftest modules, not test projects."""
+    """Declare this package's rewritten test and conftest modules (``declare_rewritten_source``)."""
     if os.getpid() != _assertion_source_pid:
         return
-    modules = [getattr(request, "module", None), *request.config.pluginmanager.get_plugins()]
-    root = _tests_dir.resolve()
-    for module in modules:
-        if not isinstance(module, types.ModuleType):
-            continue
-        namespace = vars(module)
-        # Source-state regressions install their own empty authority. Bootstrap would make
-        # their unknown-code and callback controls depend on fixture ordering.
-        if namespace.get("_PIVOT_SOURCE_ISOLATION"):
-            continue
-        if not isinstance(namespace.get("__loader__"), pytest_rewrite.AssertionRewritingHook):
-            continue
-        filename = namespace.get("__file__")
-        if (
-            isinstance(filename, str)
-            and pathlib.Path(filename).resolve().is_relative_to(root)
-            and (data := _assertion_source(filename)) is not None
-        ):
-            loaded_source._record_initial_source(
-                module, filename, data, _assertion_code(filename, request.config)
-            )
+    for module in [getattr(request, "module", None), *request.config.pluginmanager.get_plugins()]:
+        if isinstance(module, types.ModuleType):
+            declare_rewritten_source(module, request.config)
 
 
 @pytest.fixture(autouse=True)
-def restore_stage_pool_picklers(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
+def restore_zipimport() -> Generator[None]:
+    """Give the next test zipimport as this test found it, and no parent archive lookup running.
+
+    zipimport keeps the directory of each archive it reads in one module-level dict for the life
+    of the process, and a child's overlay installs its readers in zipimport's namespace
+    (``restored_archive.serve_data``) until it closes. Left behind, an archive a test makes, a
+    table it edits in place, or the readers of an overlay a failing test never closed reach every
+    later test of the worker. Each name of zipimport's namespace gets back the value the test
+    found; the directory cache is the dict object the test started with, holding the entries it
+    held, each plain-``dict`` table with the entries it had; the served readers
+    ``restored_archive`` counts as zipimport's own are as they stood; and no parent lookup is
+    left running on this thread (``archive_scope.leave``). ``restore_stage_pool_picklers``
+    requests this fixture, so all of it is put back after the test's ``monkeypatch`` changes are
+    undone and its import session ends.
+    """
+    names: dict[str, object] = zipimport.__dict__
+    held = dict(names)
+    cache = cast("dict[str, object]", names["_zip_directory_cache"])
+    entries = {
+        key: (table, dict(cast("dict[str, object]", table)) if type(table) is dict else None)
+        for key, table in cache.items()
+    }
+    served = list(restored_archive._SERVED)
+    yield
+    for name in names.keys() - held.keys():
+        del names[name]
+    names.update(held)
+    cache.clear()
+    for key, (table, contents) in entries.items():
+        cache[key] = table
+        if contents is not None:
+            table = cast("dict[str, object]", table)
+            table.clear()
+            table.update(contents)
+    restored_archive._SERVED[:] = served
+    archive_scope.leave()
+
+
+@pytest.fixture(autouse=True)
+def restore_stage_pool_picklers(
+    restore_zipimport: None, monkeypatch: pytest.MonkeyPatch
+) -> Generator[None]:
     """Restore pool pickler hooks without importing optional joblib.
 
     The test's ``monkeypatch`` changes are undone first, so an undo cannot reinstall a hook or
@@ -361,19 +429,16 @@ def restore_stage_pool_picklers(monkeypatch: pytest.MonkeyPatch) -> Generator[No
             pickler.reducer_override = original
 
 
-@pytest.fixture(autouse=True)
-def restore_import_machinery(restore_stage_pool_picklers: None) -> Generator[None]:
-    """Give the next test the import machinery this test started with.
+@contextlib.contextmanager
+def restored_import_machinery() -> Generator[None]:
+    """Give back the import machinery the block started with (``restore_import_machinery``).
 
-    One pytest-xdist worker runs many tests in one process. A test that installs Pivot's user-code
-    loader (``discovery.install_user_code_loader``, as a worker's initializer does) or runs a
-    discovery changes process-wide import state: ``sys.meta_path``, ``sys.path_hooks``,
-    ``sys.path_importer_cache``, ``importlib.util.spec_from_file_location``, and the import
-    session a discovery leaves for fingerprinting and workers, with its records of loaded source.
-    Left behind, they change what a later test imports and fingerprints. The session is ended
-    before ``restore_stage_pool_picklers`` undoes the test's ``sys.path`` and ``sys.modules``
-    changes through ``monkeypatch``; this fixture requests that fixture for that order.
+    Closing the block's import session puts back the ``sys.path`` entries the session displaced
+    when it started (``discovery._end_import_session``), also an entry that a ``MonkeyPatch``
+    context inside the block prepended and has already removed. ``sys.path`` is restored after
+    that close, so a finished test's project root never stays on a later test's import path.
     """
+    path = list(sys.path)
     meta_path = list(sys.meta_path)
     path_hooks = list(sys.path_hooks)
     importer_cache = dict(sys.path_importer_cache)
@@ -382,11 +447,132 @@ def restore_import_machinery(restore_stage_pool_picklers: None) -> Generator[Non
     yield
     if discovery._import_session is not None and discovery._import_session is not session:
         discovery._close_import_session(discovery._import_session)
+    sys.path[:] = path
     sys.meta_path[:] = meta_path
     sys.path_hooks[:] = path_hooks
     sys.path_importer_cache.clear()
     sys.path_importer_cache.update(importer_cache)
     importlib.util.spec_from_file_location = spec_from_file_location
+
+
+@pytest.fixture(autouse=True)
+def restore_import_machinery(restore_stage_pool_picklers: None) -> Generator[None]:
+    """Give the next test the import machinery this test started with.
+
+    One pytest-xdist worker runs many tests in one process. A test that installs Pivot's user-code
+    loader (``discovery.install_user_code_loader``, as a worker's initializer does) or runs a
+    discovery changes process-wide import state: ``sys.path``, ``sys.meta_path``,
+    ``sys.path_hooks``, ``sys.path_importer_cache``, ``importlib.util.spec_from_file_location``,
+    and the import session a discovery leaves for fingerprinting and workers, with its records of
+    loaded source. Left behind, they change what a later test imports and fingerprints: a finished
+    test's root with a ``json.py`` in it shadows the module in every later worker. The session is
+    ended before ``restore_stage_pool_picklers`` undoes the test's ``sys.modules`` changes through
+    ``monkeypatch``; this fixture requests that fixture for that order.
+    """
+    with restored_import_machinery():
+        yield
+
+
+@dataclasses.dataclass(slots=True)
+class FactCheck:
+    """Check mode (``fact_check``): while ``on``, each composite read
+    ``fingerprint.located_hold`` takes by its facts (``fingerprint._facts_hold``) is also asked
+    in full and counted (``compared``), and each whose answer differs, or whose lookup now reads
+    other facts than the ones held, is described in ``differences``. A difference names an input
+    of the lookup it does not record, even where the answer happens to match. A test in a module
+    whose ``pytestmark`` turns check mode on, and that counts the lookups Pivot makes itself,
+    requests ``fact_check`` and sets ``on`` to False."""
+
+    compared: int = 0
+    differences: list[str] = dataclasses.field(default_factory=list[str])
+    on: bool = True
+
+    def compare(
+        self, read: fingerprint._Read, answer: object, facts: Mapping[fingerprint._Read, object]
+    ) -> None:
+        """Make the lookup of ``read`` in full where the active stage scope reads the workspace
+        (``fingerprint.scope_foresee``), as each lookup taken by its facts reads it
+        (``fingerprint._same_scope``), and add how its answer and the facts it reads differ from
+        ``answer`` and the held ``facts``."""
+        observed = dict[fingerprint._Read, object]()
+
+        def seen(op: str, path: str, found: object) -> None:
+            observed.setdefault(
+                fingerprint._import_fact(op, path), fingerprint.import_answer(op, found)
+            )
+
+        now = fingerprint._ask(read, fingerprint.scope_foresee(), seen)
+        held = {fact: found for fact, found in facts.items() if fact != read}
+        self.compared += 1
+        missing = object()
+        differing = sorted(
+            (str(fact), held.get(fact, missing), observed.get(fact, missing))
+            for fact in held.keys() | observed.keys()
+            if held.get(fact, missing) != observed.get(fact, missing)
+        )
+        if now != answer or differing:
+            self.differences.append(f"{read}: held {answer!r}, now {now!r}; facts {differing!r}")
+
+
+@pytest.fixture
+def fact_check(monkeypatch: pytest.MonkeyPatch) -> Generator[FactCheck]:
+    """Check mode for a test file that makes module lookups (``FactCheck``): each lookup a memo
+    takes by its facts (``fingerprint._facts_hold``, wrapped for the test) is also made in full,
+    and the test fails where its answer or the facts it reads differ from the held ones. pytest's
+    assertion rewriter, a finder of ``sys.meta_path`` Pivot does not model and a run of Pivot
+    does not have, is taken off it for the test, so a lookup reaches the facts check instead of
+    being asked again in full."""
+    check = FactCheck()
+    facts_hold = fingerprint._facts_hold
+
+    def checked(
+        memo: dict[tuple[str, int | str], fingerprint._MemoEntry] | None,
+        read: fingerprint._Read,
+        answer: object,
+        reads: Mapping[fingerprint._Read, object],
+    ) -> bool:
+        if not facts_hold(memo, read, answer, reads):
+            return False
+        if check.on:
+            assert memo is not None
+            check.compare(read, answer, memo[(f"located:{read[0]}", read[1])].reads)
+        return True
+
+    monkeypatch.setattr(fingerprint, "_facts_hold", checked)
+    monkeypatch.setattr(
+        sys,
+        "meta_path",
+        [
+            finder
+            for finder in sys.meta_path
+            if not isinstance(finder, pytest_rewrite.AssertionRewritingHook)
+        ],
+    )
+    yield check
+    assert not check.differences, check.differences
+
+
+@pytest.fixture
+def settled_around_a_note(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> Callable[[str], None]:
+    """Settle each stage of the project whose `pipeline.py` is the text given
+    (`helpers.discover_project`) inside one fingerprint pass, as a run settles stages between
+    worker results (`stage_code.stage_code`), then, after a note of the run's writes that changed
+    nothing, settle each again: each worker lookup the first settles made is then taken by its
+    facts, which check mode (`fact_check`) compares with the lookup made in full."""
+
+    def settle(pipeline_text: str) -> None:
+        pipeline = helpers.discover_project(tmp_path, monkeypatch, {}, pipeline_text)
+        root = tmp_path / "project"
+        names = sorted(pipeline.list_stages())
+        with fingerprint.fingerprint_pass():
+            for _ in range(2):
+                for name in names:
+                    stage_code.stage_code(pipeline, pipeline.get_stage(name), root, foresee=None)
+                run_writes.disk_written()
+
+    return settle
 
 
 @pytest.fixture
@@ -592,7 +778,7 @@ def pipeline_dir(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pat
     """
     (tmp_path / ".pivot").mkdir()
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
     return tmp_path
 
 
@@ -632,7 +818,7 @@ def isolated_pivot_dir(
         cwd = pathlib.Path.cwd()
         (cwd / ".pivot").mkdir()
         (cwd / ".git").mkdir()
-        project._project_root_cache = None
+        project.forget_root()
         yield cwd
 
 

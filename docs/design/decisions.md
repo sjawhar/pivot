@@ -22,16 +22,27 @@ only by the maintainer's decision, and the pull request that changes a rule says
   records the outputs on disk as current without running the stage. Today it records them
   against the inputs on disk now, also when a `--no-commit` run wrote those outputs from other
   inputs; no rule here approves that.
-- One skip decision: the code that runs stages and the commands that report whether a stage
-  would run (`pivot status`, `--explain`, `--dry-run`) use one skip-decision implementation. It
-  checks generations, then the lock file, then the run cache
-  ([Three-Tier Skip Algorithm](../concepts/caching.md#three-tier-skip-algorithm)). Pivot does
-  not follow this in full yet: the reporting commands share the lock-file comparison, but they
-  take the run-cache lookup only under `--remote-run-cache` (or `remote.run_cache: true`). There
-  they look for the local run cache's row, then the remote's, through the one function the
-  worker's run-cache tier calls (`executor.worker.take_run_cache_row`). Without it they do not,
-  so after params change and change back, `pivot status` reports a stage as stale that
-  `pivot repro` restores from the run cache without running it.
+- One skip decision: `pivot.skip.decide` is the one function that decides whether a stage
+  reruns, for execution and for `pivot status`, `--explain`, both dry runs, `pivot commit`,
+  `pivot verify`, the RPC `explain` query and `pivot.api.stage_decisions`. For the same inputs
+  and the same available bytes, each names the same outcome for each stage and input key. It
+  checks the lock file, then the run cache
+  ([The skip decision](../concepts/caching.md#the-skip-decision)). Pivot does not follow this in
+  one case yet: a prediction does not check a remote non-listing object's bytes against its
+  hash, so only `pivot repro` detects that corruption. An import finder that is neither
+  Python's nor Pivot's own, and that looks for a module's file on the disk in its own code or
+  through Python's own finder that it calls, is an accepted exception where Pivot does not model
+  its lookup: a finder on `sys.meta_path` other than setuptools' editable finder, setuptools'
+  editable finder where Pivot does not recognise its table, and a path-entry finder that a
+  third-party hook makes whose `find_spec` is not `FileFinder`'s. A prediction asks such a finder
+  as the disk stands before the run. A file that the code a prediction's child interpreter runs
+  reads itself, outside the import system (the probe of its check for hidden dependencies, or the
+  interpreter that confirms where a worker imports a module; the interpreter's startup code
+  included, the reads of `site` and of Pivot's own code in the child excepted) is an accepted
+  exception too: a prediction's child reads it as the disk stands before the run. A difference in
+  a stage's outcome or run key, or in what a prediction says the run removes or leaves, that
+  follows from either case is part of it
+  ([The skip decision](../concepts/caching.md#the-skip-decision)).
 - An output edited by hand is restored: the next `pivot repro` replaces it with the version its
   lock file records, from the cache. A metric output, which Pivot does not cache, or an output
   the cache has lost, is rebuilt by running the stage.

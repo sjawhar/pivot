@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import collections.abc
 import contextlib
+import copy
 import errno
 import fcntl
 import json
@@ -18,7 +19,7 @@ import lmdb
 
 from pivot import exceptions, run_history
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, mounts
+from pivot.storage import artifact_lock, cache, disk, mounts
 from pivot.types import FileHashEntry
 
 logger = logging.getLogger(__name__)
@@ -33,8 +34,6 @@ if TYPE_CHECKING:
 # Key prefixes for different entry types
 _HASH_PREFIX = b"hash:"  # File hash entries
 _INODE_PREFIX = b"inode:"  # File identity (st_dev, st_ino) -> hash: key of one path with it
-_GEN_PREFIX = b"gen:"  # Output generation counters (identity-based)
-_DEP_PREFIX = b"dep:"  # Stage dependency generations (identity-based)
 _REMOTE_PREFIX = b"remote:"  # Remote index entries
 _REMOTE_URL_PREFIX = b"remote_url:"  # Remote URL tracking
 _RUN_PREFIX = b"run:"  # Run history entries
@@ -77,6 +76,20 @@ def _db_full_message(path: pathlib.Path) -> str:
     return f"State cache is full ({_MAP_SIZE // (1024**3)}GB limit). Delete {path}/ to reset."
 
 
+# The file a write transaction holds its flock on, beside the database's own files
+_WRITE_LOCK = "pivot-write.lock"
+
+
+def _lmdb_path(state_dir: pathlib.Path) -> pathlib.Path:
+    """The database directory of the state directory ``state_dir``, resolved."""
+    return (state_dir / "state.lmdb").resolve()
+
+
+def _cannot_write(lmdb_path: pathlib.Path) -> StateDBError:
+    """``StateDB``'s refusal to write a database whose environment opened read-only."""
+    return StateDBError(f"State database {lmdb_path} cannot be written by this user")
+
+
 # How long a best-effort write-back waits for another process's write lock: a fraction of a
 # pivot write's own 30 s, so a busy database costs a command a missed cache entry, not a stall.
 _WRITE_BACK_TIMEOUT = 2.0
@@ -95,26 +108,31 @@ _FORK_DRAIN_TIMEOUT = 1.0
 
 @typing.final
 class _ForkGate:
-    """Allow concurrent transactions while draining them before fork."""
+    """Allow concurrent transactions while draining them before fork. A transaction holds the
+    gate with ``with _fork_gate:``, which leaves the gate it entered: a fork's child replaces
+    the module's gate (``_after_fork_child``)."""
 
     def __init__(self) -> None:
         self._condition = threading.Condition()
         self._transactions = 0
         self._forking = False
 
-    @contextlib.contextmanager
-    def transaction(self) -> Generator[None]:
+    def enter(self) -> None:
+        """Begin a transaction, waiting while a fork drains them; ``leave`` ends it."""
         with self._condition:
             while self._forking:
                 self._condition.wait()
             self._transactions += 1
-        try:
-            yield
-        finally:
-            with self._condition:
-                self._transactions -= 1
-                if self._transactions == 0:
-                    self._condition.notify_all()
+
+    def leave(self, *_: object) -> None:
+        """End a transaction ``enter`` began."""
+        with self._condition:
+            self._transactions -= 1
+            if self._transactions == 0:
+                self._condition.notify_all()
+
+    __enter__ = enter
+    __exit__ = leave
 
     def before_fork(self) -> bool:
         """Block new transactions and return whether existing ones drained."""
@@ -156,30 +174,49 @@ _fork_drained = False
 _inherited_env_paths = set[pathlib.Path]()
 
 
+def _write_refusal(
+    lmdb_path: pathlib.Path, view: state_dir_mod.View
+) -> StateDBError | PermissionError | None:
+    """Why the open to write of the database at ``lmdb_path`` is refused, as reads through
+    ``view`` tell, or None. LMDB opens a database, to read it or to write it, only with its lock
+    file open to write, so where this user cannot write that file (another user's database, a
+    read-only filesystem, a lock file left read-only), or where there is none beside a data file
+    this user cannot write, no open is made (PermissionError): a reader that LMDB opened without
+    it would not be protected from a writer, so a reader reads files instead (``open_readonly``).
+    Otherwise a data file this user cannot write opens read-only, which ``StateDB`` refuses to a
+    writer (``_cannot_write``). The one rule of the run's open (``_open_env``) and of a
+    prediction's (``StateDB.write_problem``)."""
+    lock_path = lmdb_path / "lock.mdb"
+    data_writable = view.access(lmdb_path / "data.mdb", os.W_OK)
+    if (view.lexists(lock_path) or not data_writable) and not view.access(lock_path, os.W_OK):
+        return PermissionError(
+            errno.EACCES, "state database lock file is not writable", str(lock_path)
+        )
+    return None if data_writable else _cannot_write(lmdb_path)
+
+
 def _open_env(lmdb_path: pathlib.Path) -> lmdb.Environment:
     """Open the environment shared by readonly and writable StateDBs.
 
-    It is writable when the database's files are. A database whose data file this process
-    cannot write is opened read-only, with LMDB's lock file, so its readers stay registered
-    against any writer; ``StateDB`` refuses it to a writer. A lock file this process cannot
-    write as well (another user's database, a read-only filesystem) raises PermissionError:
-    LMDB would open without it there, and a reader no writer can see is not protected from
-    one, so the caller reads files instead (``open_readonly``). Any other failure raises as
-    LMDB reports it, a damaged database included, except a damaged database whose data and
-    lock files this process can write neither: the lock-file check comes first, so that one
-    raises the PermissionError above.
+    It is writable when the database's files are. Where LMDB refuses the open and the data file
+    is there, the refusal of a write (``_write_refusal``) decides: a lock file this process
+    cannot write raises that PermissionError, so the caller reads files instead
+    (``open_readonly``); a data file this process cannot write is opened read-only, with LMDB's
+    lock file, so its readers stay registered against any writer, and ``StateDB`` refuses it to
+    a writer. Any other failure raises as LMDB reports it, a damaged database included, except a
+    damaged database whose lock file this process cannot write: the files are checked first, so
+    that one raises the PermissionError above.
     """
     try:
         return lmdb.open(str(lmdb_path), map_size=_MAP_SIZE, max_spare_txns=0)
     except lmdb.Error:
-        data_path = lmdb_path / "data.mdb"
-        if not data_path.is_file() or os.access(data_path, os.W_OK):
+        if not (lmdb_path / "data.mdb").is_file():
             raise
-        lock_path = lmdb_path / "lock.mdb"
-        if not os.access(lock_path, os.W_OK):
-            raise PermissionError(
-                errno.EACCES, "state database lock file is not writable", str(lock_path)
-            ) from None
+        refusal = _write_refusal(lmdb_path, disk.DISK)
+        if refusal is None:
+            raise
+        if isinstance(refusal, PermissionError):
+            raise refusal from None
         return lmdb.open(str(lmdb_path), map_size=_MAP_SIZE, max_spare_txns=0, readonly=True)
 
 
@@ -298,7 +335,6 @@ def _make_key_file_hash(path: str | os.PathLike[str]) -> bytes:
     ``path.stat()``, which follows them. An entry read through a link retargeted at another
     file, on this filesystem or on another one (where an inode number can repeat), no longer
     matches, and the file is hashed again. ``os.fsencode`` keeps names that are not UTF-8.
-    Contrast with _make_key_output_generation(), which keys an artifact identity.
     """
     return _HASH_PREFIX + os.fsencode(os.path.abspath(path))
 
@@ -419,14 +455,6 @@ def _identity_candidate(
 _CACHE_ERRORS = (exceptions.PivotDBWriteTimeoutError, StateDBError, lmdb.Error, OSError)
 
 
-def _make_key_output_generation(identity: str) -> bytes:
-    return _GEN_PREFIX + identity.encode()
-
-
-def _make_key_dep_generation(stage_name: str, dep_identity: str) -> bytes:
-    return _DEP_PREFIX + f"{stage_name}:{dep_identity}".encode()
-
-
 def _is_dict_of[T](value: object, kind: type[T]) -> typing.TypeGuard[dict[str, T]]:
     return isinstance(value, dict) and all(
         isinstance(key, str) and isinstance(item, kind)
@@ -540,7 +568,7 @@ class PrunePlan(typing.NamedTuple):
 
 
 class StateDB:
-    """LMDB cache of file hashes and generation counters.
+    """LMDB cache of file hashes and the pipeline state its key prefixes name.
 
     StateDB instances for one state directory share one LMDB environment within
     a process. Separate processes open independent environments and LMDB's
@@ -560,6 +588,7 @@ class StateDB:
     _write_timeout: float
     _write_lock_path: pathlib.Path
     _identity_devices: dict[int, bool]
+    _known: dict[str, FileHashEntry]
 
     def __init__(
         self,
@@ -568,21 +597,46 @@ class StateDB:
         write_timeout: float = 30.0,
     ) -> None:
         state_dir_mod.make_state_dir(state_dir)
-        lmdb_path = (state_dir / "state.lmdb").resolve()
+        lmdb_path = _lmdb_path(state_dir)
 
-        with _fork_gate.transaction():
+        with _fork_gate:
             self._shared = _acquire_shared_env(lmdb_path)
             env = self._shared["env"]
             if not readonly and env is not None and env.flags()["readonly"]:
                 _release_shared_env(lmdb_path, self._shared)
-                raise StateDBError(f"State database {lmdb_path} cannot be written by this user")
+                raise _cannot_write(lmdb_path)
         self._lmdb_path = lmdb_path
         self._owner_pid = os.getpid()
         self._closed = False
         self._readonly = readonly
         self._write_timeout = write_timeout
-        self._write_lock_path = lmdb_path / "pivot-write.lock"
+        self._write_lock_path = lmdb_path / _WRITE_LOCK
         self._identity_devices = dict[int, bool]()
+        self._known = dict[str, FileHashEntry]()
+
+    @staticmethod
+    def write_problem(
+        state_dir: pathlib.Path, view: state_dir_mod.View
+    ) -> StateDBError | OSError | None:
+        """The error a write to the database of ``state_dir``, which holds one, meets before it
+        writes, as reads through ``view`` tell, or None. The database is where ``state.lmdb``
+        resolves through ``view`` (``View.resolve``), as the run's open resolves it once the
+        run's writes before it ran: the open to write, refused as the run's open refuses it
+        (``_write_refusal``: LMDB's lock file this user cannot write, or a data file it cannot
+        write); then the write transaction's open of its write lock file to read and append,
+        made where none is (``artifact_lock.open_problem``), and its ``flock()``, where that
+        file's filesystem refuses it (``artifact_lock.flock_refused``, the refusal the run's
+        ``flock()`` raises). What only the attempt tells (another writer holding the database
+        past the wait, a full database) is the write's alone."""
+        lmdb_path = view.resolve(state_dir / "state.lmdb")
+        refusal = _write_refusal(lmdb_path, view)
+        if refusal is not None:
+            return refusal
+        write_lock = lmdb_path / _WRITE_LOCK
+        problem = artifact_lock.open_problem(write_lock, view)
+        if problem is not None:
+            return problem
+        return write_lock_refused(write_lock, view, named=False)
 
     @property
     def _env(self) -> lmdb.Environment:
@@ -617,10 +671,16 @@ class StateDB:
     @contextlib.contextmanager
     def _read_transaction(self) -> Generator[lmdb.Transaction]:
         """Begin a short read transaction while excluding fork teardown."""
-        with _fork_gate.transaction():
+        # Plain calls, not `with`: inside this generator the statement costs more than the calls,
+        # and every LMDB read passes here. The local leaves the gate it entered (`_ForkGate`).
+        gate = _fork_gate
+        gate.enter()
+        try:
             self._check_closed()
             with self._env.begin() as txn:
                 yield txn
+        finally:
+            gate.leave()
 
     @contextlib.contextmanager
     def _write_transaction(self, timeout: float = 30.0) -> Generator[lmdb.Transaction]:
@@ -646,7 +706,7 @@ class StateDB:
                         ) from None
                     time.sleep(0.01)
             try:
-                with _fork_gate.transaction():
+                with _fork_gate:
                     self._check_closed()
                     with self._env.begin(write=True) as txn:
                         yield txn
@@ -662,12 +722,24 @@ class StateDB:
         """Return cached hash if file metadata matches, else None (see ``get_many``)."""
         return self.get_many([(path, fs_stat)])[path]
 
+    def with_known_file_hashes(self, entries: collections.abc.Iterable[FileHashEntry]) -> Self:
+        """A view of this database whose file-hash lookups match ``entries`` first: hashes read
+        and not saved yet, each serving its own path at the stat fields a stored entry is
+        matched by (``_match_cached_hash``), the later of two for one path winning. They take no
+        part in identity lookups (``_make_key_file_identity``). The view shares this database's
+        environment and writes none of ``entries``: use it only while this database is open, and
+        close this database, never the view."""
+        view = copy.copy(self)
+        view._known = {**self._known, **{os.path.abspath(entry[0]): entry for entry in entries}}
+        return view
+
     def get_many(
         self, items: list[tuple[pathlib.Path, os.stat_result]]
     ) -> dict[pathlib.Path, str | None]:
         """Batch query for multiple files.
 
-        A file whose own path has no matching entry is looked up by its identity, the entry
+        A file whose own path has a known hash (``with_known_file_hashes``) at its stat takes
+        it. A file whose own path has no matching entry is looked up by its identity, the entry
         of another path that names the same inode, when its filesystem is on the allowlist
         (``_make_key_file_identity`` says when that entry is served). The transaction holds
         only the database reads; the ``stat`` that confirms each identity match comes after it.
@@ -676,6 +748,22 @@ class StateDB:
         if not items:
             return {}
         results = dict[pathlib.Path, str | None]()
+        if self._known:
+            stored = list[tuple[pathlib.Path, os.stat_result]]()
+            for path, fs_stat in items:
+                entry = self._known.get(os.path.abspath(path))
+                if entry is not None and entry[1:5] == (
+                    fs_stat.st_mtime_ns,
+                    fs_stat.st_size,
+                    fs_stat.st_dev,
+                    fs_stat.st_ino,
+                ):
+                    results[path] = entry[5]
+                else:
+                    stored.append((path, fs_stat))
+            items = stored
+            if not items:
+                return results
         by_identity = list[tuple[pathlib.Path, os.stat_result, bytes, str]]()
         # Decided before the transaction: storage.mounts reads /proc and may resolve a path, and
         # neither may run while a read transaction pins a snapshot. Each device is decided once,
@@ -906,99 +994,6 @@ class StateDB:
                         break
                     results.append((bytes(key), bytes(value)))
         return results
-
-    # -------------------------------------------------------------------------
-    # Generation tracking for O(1) skip detection
-    # -------------------------------------------------------------------------
-
-    def get_generation(self, identity: str) -> int | None:
-        """Get generation counter for an output identity. Returns None if not tracked."""
-        self._check_closed()
-        key = _make_key_output_generation(identity)
-        with self._read_transaction() as txn:
-            value = txn.get(key)
-        if value is None:
-            return None
-        return struct.unpack(">Q", value)[0]
-
-    def get_many_generations(self, identities: list[str]) -> dict[str, int | None]:
-        """Batch query for multiple identity generations."""
-        self._check_closed()
-        if not identities:
-            return {}
-        results = dict[str, int | None]()
-        with self._read_transaction() as txn:
-            for identity in identities:
-                key = _make_key_output_generation(identity)
-                value = txn.get(key)
-                if value is None:
-                    results[identity] = None
-                else:
-                    results[identity] = struct.unpack(">Q", value)[0]
-        return results
-
-    def increment_generation(self, identity: str) -> int:
-        """Increment and return new generation (creates with gen=1 if not exists)."""
-        self._check_closed()
-        self._check_write_allowed()
-        key = _make_key_output_generation(identity)
-        if len(key) > _MAX_KEY_SIZE:
-            raise PathTooLongError(
-                "Generation identity too long for tracking "
-                + f"({len(key)} bytes, max {_MAX_KEY_SIZE}): {identity}"
-            )
-        try:
-            with self._write_transaction(timeout=self._write_timeout) as txn:
-                value = txn.get(key)
-                new_gen = (struct.unpack(">Q", value)[0] + 1) if value else 1
-                txn.put(key, struct.pack(">Q", new_gen))
-        except lmdb.MapFullError as e:
-            raise self._database_full_error() from e
-        return new_gen
-
-    def get_dep_generations(self, stage_name: str) -> dict[str, int] | None:
-        self._check_closed()
-        prefix = _DEP_PREFIX + stage_name.encode() + b":"
-        results = dict[str, int]()
-        with self._read_transaction() as txn:
-            cursor = txn.cursor()
-            if cursor.set_range(prefix):
-                for key, value in cursor:
-                    if not key.startswith(prefix):
-                        break
-                    dep_identity = key[len(prefix) :].decode()
-                    generation = struct.unpack(">Q", value)[0]
-                    results[dep_identity] = generation
-        return results if results else None
-
-    def record_dep_generations(self, stage_name: str, deps: dict[str, int]) -> None:
-        """Record dependency generations after successful stage execution."""
-        self._check_closed()
-        self._check_write_allowed()
-        prefix = _DEP_PREFIX + stage_name.encode() + b":"
-        for identity in deps:
-            key = _make_key_dep_generation(stage_name, identity)
-            if len(key) > _MAX_KEY_SIZE:
-                raise PathTooLongError(
-                    "Dependency identity too long for tracking "
-                    + f"({len(key)} bytes, max {_MAX_KEY_SIZE}): {identity}"
-                )
-        try:
-            with self._write_transaction(timeout=self._write_timeout) as txn:
-                cursor = txn.cursor()
-                keys_to_delete = list[bytes]()
-                if cursor.set_range(prefix):
-                    for key, _ in cursor:
-                        if not key.startswith(prefix):
-                            break
-                        keys_to_delete.append(key)
-                for key in keys_to_delete:
-                    txn.delete(key)
-                for identity, gen in deps.items():
-                    key = _make_key_dep_generation(stage_name, identity)
-                    txn.put(key, struct.pack(">Q", gen))
-        except lmdb.MapFullError as e:
-            raise self._database_full_error() from e
 
     # -------------------------------------------------------------------------
     # Remote index: what each remote held when pivot last saw it there. A hint, which
@@ -1412,12 +1407,7 @@ class StateDB:
     # Deferred writes for multi-process safety
     # -------------------------------------------------------------------------
 
-    def apply_deferred_writes(
-        self,
-        stage_name: str,
-        output_paths: list[str],
-        deferred: DeferredWrites,
-    ) -> None:
+    def apply_deferred_writes(self, stage_name: str, deferred: DeferredWrites) -> None:
         """Apply all deferred writes in a single atomic transaction.
 
         Used by coordinator to apply writes collected from worker processes.
@@ -1427,52 +1417,8 @@ class StateDB:
         self._check_closed()
         self._check_write_allowed()
 
-        # Pre-validate key lengths before starting transaction
-        if "dep_generations" in deferred:
-            for identity in deferred["dep_generations"]:
-                key = _make_key_dep_generation(stage_name, identity)
-                if len(key) > _MAX_KEY_SIZE:
-                    raise PathTooLongError(
-                        "Dependency identity too long "
-                        + f"({len(key)} bytes, max {_MAX_KEY_SIZE}): {identity}"
-                    )
-
-        increment_outputs = "increment_outputs" in deferred and deferred["increment_outputs"]
-        if increment_outputs:
-            for identity in output_paths:
-                key = _make_key_output_generation(identity)
-                if len(key) > _MAX_KEY_SIZE:
-                    raise PathTooLongError(
-                        "Output identity too long "
-                        + f"({len(key)} bytes, max {_MAX_KEY_SIZE}): {identity}"
-                    )
-
         try:
             with self._write_transaction(timeout=self._write_timeout) as txn:
-                # Dependency generations (clear old entries first, like record_dep_generations)
-                if "dep_generations" in deferred:
-                    prefix = _DEP_PREFIX + stage_name.encode() + b":"
-                    cursor = txn.cursor()
-                    keys_to_delete = list[bytes]()
-                    if cursor.set_range(prefix):
-                        for key, _ in cursor:
-                            if not key.startswith(prefix):
-                                break
-                            keys_to_delete.append(key)
-                    for key in keys_to_delete:
-                        txn.delete(key)
-                    for identity, gen in deferred["dep_generations"].items():
-                        key = _make_key_dep_generation(stage_name, identity)
-                        txn.put(key, struct.pack(">Q", gen))
-
-                # Output generations (increment only when flag is set)
-                if increment_outputs:
-                    for identity in output_paths:
-                        key = _make_key_output_generation(identity)
-                        value = txn.get(key)
-                        current = struct.unpack(">Q", value)[0] if value else 0
-                        txn.put(key, struct.pack(">Q", current + 1))
-
                 # Run cache (only if both keys present)
                 if "run_cache_input_hash" in deferred and "run_cache_entry" in deferred:
                     key = (
@@ -1490,17 +1436,16 @@ class StateDB:
                     _put_file_hashes(txn, deferred["file_hash_entries"])
 
                 # The objects the run's reads fetched (`reads.Recording.fetched`) count as on that
-                # remote, as `pivot pull` counts what it downloads. As in `sync.check_remote_url`,
-                # a remote with no URL stored takes the fetch's; unlike it, an index kept for
-                # another URL is left alone rather than cleared: the fetch adds nothing to it.
+                # remote, as `pivot pull` counts what it downloads, where `fetch_lands` says.
                 if "remote_hashes" in deferred:
                     for fetched in deferred["remote_hashes"]:
                         url_key = _REMOTE_URL_PREFIX + fetched["name"].encode()
-                        stored_url = txn.get(url_key)
+                        stored = txn.get(url_key)
+                        stored_url = None if stored is None else stored.decode("utf-8")
+                        if not fetch_lands(stored_url, fetched["url"]):
+                            continue
                         if stored_url is None:
                             txn.put(url_key, fetched["url"].encode("utf-8"))
-                        elif stored_url.decode("utf-8") != fetched["url"]:
-                            continue
                         prefix = _REMOTE_PREFIX + fetched["name"].encode() + b":"
                         for hash_ in fetched["hashes"]:
                             txn.put(prefix + hash_.encode(), b"1")
@@ -1523,7 +1468,7 @@ class StateDB:
 
     def close(self) -> None:
         """Release this StateDB's lease on the shared environment."""
-        with _fork_gate.transaction():
+        with _fork_gate:
             if self._closed:
                 return
             self._closed = True
@@ -1548,13 +1493,28 @@ class StateDB:
             )
 
     def __enter__(self) -> Self:
-        with _fork_gate.transaction():
+        with _fork_gate:
             self._check_closed()
             self._check_capacity_warning()
         return self
 
     def __exit__(self, *_: object) -> None:
         self.close()
+
+
+def fetch_lands(stored_url: str | None, url: str) -> bool:
+    """Whether the remote index entries a fetch from the remote at ``url`` records land in an
+    index whose stored URL is ``stored_url`` (None for none): as in ``sync.check_remote_url``, a
+    remote with no URL stored takes the fetch's; unlike it, an index kept for another URL is left
+    alone rather than cleared, since the fetch adds nothing to it."""
+    return stored_url is None or stored_url == url
+
+
+def has_database(state_dir: pathlib.Path) -> bool:
+    """Whether ``state_dir`` holds a state database: the one a save without ``create`` writes.
+    False where this user cannot search the way to it, as no save or cache read can reach it
+    there (``Path.exists`` raises for that on Python 3.13; ``os.path.exists`` does not)."""
+    return os.path.exists(os.path.join(state_dir, "state.lmdb"))
 
 
 def save_best_effort(
@@ -1575,7 +1535,7 @@ def save_best_effort(
     (0 makes one attempt), a database this user cannot write, a read-only filesystem, a full
     map. Without ``create``, a state directory that has no database is left without one.
     """
-    if not create and not (state_dir / "state.lmdb").exists():
+    if not create and not has_database(state_dir):
         return False
     try:
         with StateDB(state_dir, write_timeout=timeout) as state_db:
@@ -1626,6 +1586,59 @@ def open_readonly(
         yield state_db
 
 
+def write_lock_refused(
+    write_lock: pathlib.Path, view: state_dir_mod.View, *, named: bool
+) -> OSError | None:
+    """The refusal of ``flock()`` that the database's write lock at ``write_lock`` meets where
+    that open lands through ``view``, as the shared probe reads it
+    (``artifact_lock.flock_refused``: the lock file, else an unchanged file of the nearest
+    unchanged directory above it that stands, the database's own where it is made); else None.
+    Every write to the database takes that lock first (``StateDB._write_transaction``), so where
+    it is refused, no write there can be made. With ``named``, the error names the lock file, as
+    the start's refusal does (``database_refusal``); without, it is the error the write's own
+    ``flock()`` raises, which names no file."""
+    refused = artifact_lock.flock_refused(write_lock, view)
+    if refused is None or not named:
+        return refused
+    return OSError(refused.errno, refused.strerror, os.fspath(write_lock))
+
+
+def database_refusal(state_dir: pathlib.Path) -> OSError | None:
+    """Why the start refuses the state database in ``state_dir``, as reads tell, or None: a
+    database there that this user cannot write (``state_dir.database_write_problem``), then a
+    filesystem that refuses the ``flock()`` every write takes, whether a database is there or the
+    run would make one (``write_lock_refused``, named by the lock file). The one check of the
+    run's start, each prediction that takes the start's refusals, ``pivot commit``
+    (``open_state_database``) and a watch or serve session's start, which waits for an edit."""
+    return state_dir_mod.database_write_problem(state_dir) or write_lock_refused(
+        _lmdb_path(state_dir) / _WRITE_LOCK, disk.DISK, named=True
+    )
+
+
+def open_state_database(state_dir: pathlib.Path, *, writes: bool, checked: bool = False) -> None:
+    """The start's open of the state database in ``state_dir``, which the start's state-directory
+    check found there or able to be made (``state_dir.start_refusal``): in both modes, the reads
+    that tell whether the database can be written (``database_refusal``), unless the caller made
+    them for this open and found nothing (``checked``: a watch or serve session's start, which
+    answers that refusal with its own error); with ``writes``, the open to write, which makes the
+    state directory (``state_dir.make_state_dir``) and the database where there are none. Any
+    other failure of the open is the run's alone.
+
+    Raises:
+        PermissionError: This user cannot write the database that is there.
+        OSError: The database's filesystem refuses ``flock()`` (``artifact_lock.NO_FLOCK_ERRNO``).
+    """
+    if not checked and (problem := database_refusal(state_dir)) is not None:
+        raise problem
+    if writes:
+        StateDB(state_dir).close()
+        return
+    # The same open read-only, so a database that open refuses (damaged, a FIFO in its place)
+    # stops a prediction at this step, as it stops the run
+    with open_readonly(state_dir, create=False):
+        pass
+
+
 def record_instance_of(
     state_dir: pathlib.Path,
     stage_name: str,
@@ -1642,7 +1655,7 @@ def record_instance_of(
     keep naming another stage than the one the skip found current.
 
     ``reader``, a read-only database of ``state_dir`` the caller holds open (the database the
-    skip reads its generations through), reads that directory's record, so a stage with no
+    skip was decided through), reads that directory's record, so a stage with no
     record costs one read transaction and no open. Only `instance_of` changes, and only a
     directory whose record differs is opened to write. A state database that is missing, or
     that this user cannot open to read, contributes no record and is logged at debug level by

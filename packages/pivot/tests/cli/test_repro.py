@@ -28,13 +28,14 @@ import pandas as pd
 import pytest
 import rich.live
 import watchfiles
+import yaml
 
 from conftest import isolated_pivot_dir, send_rpc
-from pivot import cli, compose, executor, loaders, types
+from pivot import api, cli, compose, discovery, exceptions, executor, loaders, types
 from pivot.cli import _run_common
 from pivot.engine import agent_rpc, engine, sinks
 from pivot.engine import types as engine_types
-from pivot.storage import cache, track
+from pivot.storage import cache, lock, track
 from tests import helpers
 from tests.cli import probe_helpers
 from tests.integration import serve_test_support
@@ -242,7 +243,7 @@ def test_repro_bare_stage_name_runs_stage_with_dependencies(
     mock_discovery: compose.Pipeline,
     runner: click.testing.CliRunner,
 ) -> None:
-    """repro resolves a bare stage name to its qualified form (names.resolve_stage_name)."""
+    """repro resolves a bare stage name to its qualified form (names.resolve_target)."""
     _register_a_b_c(mock_discovery)
 
     result = runner.invoke(cli.cli, ["repro", "stage_b"])
@@ -622,6 +623,74 @@ def test_repro_of_a_pipeline_file_refuses_a_root_below_the_project(
         assert not list(cwd.rglob("*.lock")), "no stage may run, so no lock is written"
 
 
+# A pipeline included from its own root, sub, holding only a mapped stage, whose instances would
+# keep their state in sub/.pivot
+_INCLUDED_MAPPED_ROOT_PIPELINE = """\
+import pathlib
+from typing import Annotated
+
+from pivot import Pipeline, directory, loaders, stage
+
+
+@stage
+def plan(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+@stage
+def cut(entry: dict[str, int]) -> dict[str, int]:
+    return {"cut": entry["value"] * 2}
+
+
+with Pipeline("top") as pipeline:
+    planned = plan(pipeline.input("plan.yaml", t=dict[str, int]))
+
+with Pipeline("sub", root=pathlib.Path(__file__).parent / "sub") as sub:
+    cut(sub.map(planned))
+
+pipeline.include(sub)
+"""
+
+
+def _helper_decisions_of_the_discovered_pipeline() -> None:
+    """``api.stage_decisions`` of the pipeline discovery finds in the current project."""
+    pipeline = discovery.discover_pipeline()
+    assert pipeline is not None, "the project defines a pipeline"
+    api.stage_decisions(pipeline)
+
+
+def test_repro_status_and_stage_decisions_refuse_a_mapped_stage_included_from_its_own_root(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """A pipeline included from its own root, sub, holding only a mapped stage, would keep each
+    instance's lock and StateDB in sub/.pivot, outside the project's state directory. Discovery
+    refuses it as it refuses such a plain stage (``discovery._require_project_state``), so
+    ``pivot repro``, ``pivot status`` and ``stage_decisions`` of the discovered pipeline all give
+    that one error, before any stage, writing no lock and no sub/.pivot."""
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        (cwd / "pipeline.py").write_text(_INCLUDED_MAPPED_ROOT_PIPELINE)
+        plan_input = cwd / "data" / "raw" / "plan.yaml"
+        plan_input.parent.mkdir(parents=True)
+        plan_input.write_text("a: 1\n")
+        (cwd / "sub").mkdir()
+
+        with pytest.raises(exceptions.PipelineConfigError) as decided:
+            _helper_decisions_of_the_discovered_pipeline()
+        ran = runner.invoke(cli.cli, ["repro"])
+        shown = runner.invoke(cli.cli, ["status"])
+
+        refusal = str(decided.value)
+        assert "'sub/cut'" in refusal, refusal
+        assert f"root={cwd / 'sub'}," in refusal, refusal
+        assert (ran.exit_code, shown.exit_code) == (1, 1), ran.output + shown.output
+        assert refusal in ran.output, ran.output
+        assert refusal in shown.output, shown.output
+        assert not list(lock.get_stages_dir(cwd / ".pivot").rglob("*.lock")), "no stage ran"
+        assert not (cwd / "sub" / ".pivot").exists()
+
+
 _SYMLINKED_STATE_PIPELINE = """
 from pivot.compose import Pipeline, stage
 
@@ -692,6 +761,77 @@ def test_repro_explain_allow_missing_uses_pvt_hash(
     assert result.exit_code == 0, f"Expected success, got: {result.output}"
 
 
+_GROW_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, incremental, stage
+
+
+@stage
+def grow(raw: str, previous: str) -> Annotated[str, incremental]:
+    return previous + raw
+
+
+with Pipeline("p") as pipeline:
+    grow(pipeline.input("in.txt"), pipeline.previous())
+"""
+"""`p/grow` appends its input to the output it wrote last: an incremental file output."""
+
+_REFUSED_GROW = "  - p/grow: "
+"""How a refusal starts the line that gives `p/grow`'s reason."""
+
+
+def _helper_as_an_older_pivot_wrote_it(lock_path: pathlib.Path) -> None:
+    """Rewrite a lock that records only files as an older pivot writes it: the same entries, at
+    the top level, under schema 2."""
+    document = yaml.safe_load(lock_path.read_text())
+    document.update(document.pop("records", {}))
+    document["schema_version"] = 2
+    lock_path.write_text(yaml.safe_dump(document, sort_keys=False))
+
+
+def _helper_refused_grow(result: click.testing.Result) -> tuple[int, list[str]]:
+    """A command's exit code and each reason its refusal gives for `p/grow`, once."""
+    lines = result.output.splitlines()
+    reasons = {line.removeprefix(_REFUSED_GROW) for line in lines if line.startswith(_REFUSED_GROW)}
+    return result.exit_code, sorted(reasons)
+
+
+def test_repro_dry_run_and_explain_refuse_a_restart_proof(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """An older pivot rewrote the lock of `p/grow`, an incremental stage, with this pivot's
+    restart proof still beside it. `pivot repro --dry-run` and `pivot repro --explain` refuse
+    before any stage, as `pivot repro` does, with the same reason, and nothing runs."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(_GROW_PIPELINE)
+        raw = root / "data" / "raw" / "in.txt"
+        raw.parent.mkdir(parents=True)
+        raw.write_text("a")
+        first = runner.invoke(cli.cli, ["repro"])
+        assert first.exit_code == 0, first.output
+        _helper_as_an_older_pivot_wrote_it(root / ".pivot" / "stages" / "p" / "grow.lock")
+        raw.write_text("b")
+        output = root / "data" / "p" / "grow.txt"
+        before = output.read_text()
+
+        refused = {
+            " ".join(argv): _helper_refused_grow(runner.invoke(cli.cli, argv))
+            for argv in (["repro", "--dry-run"], ["repro", "--explain"], ["repro"])
+        }
+
+        reason = lock.restarted_reason(
+            lock.StageLock("p/grow", pathlib.Path(".pivot", "stages")),
+            [pathlib.Path(".pivot", "stages", "p", "grow.incremental")],
+        )
+        assert refused == {
+            "repro --dry-run": (1, [reason]),
+            "repro --explain": (1, [reason]),
+            "repro": (1, [reason]),
+        }
+        assert output.read_text() == before, "a refused command ran p/grow"
+
+
 # =============================================================================
 # Option Validation Tests
 # =============================================================================
@@ -701,15 +841,87 @@ def test_repro_allow_missing_requires_dry_run_or_explain(
     mock_discovery: compose.Pipeline,
     runner: click.testing.CliRunner,
 ) -> None:
-    """repro --allow-missing without --dry-run or --explain errors."""
+    """repro --allow-missing without --dry-run or --explain is a usage error (exit 2): the option
+    applies only to the predictions, so no run reaches the start with it."""
     _write_input(mock_discovery)
     _register_process(mock_discovery)
 
     result = runner.invoke(cli.cli, ["repro", "--allow-missing"])
 
-    assert result.exit_code != 0
-    assert "--allow-missing" in result.output
-    assert "--dry-run" in result.output or "--explain" in result.output
+    assert result.exit_code == 2, result.output
+    assert "--allow-missing can only be used with --dry-run or --explain" in result.output
+
+
+_LEAVE_OUT_ALLOW_MISSING = "--allow-missing cannot be used with --all --keep-going"
+
+
+def _state_dir_on_a_file(root: pathlib.Path) -> None:
+    """`core.state_dir` names a regular file: the run refuses before any stage, exit 1."""
+    (root / "afile").write_text("a regular file\n")
+    (root / ".pivot" / "config.yaml").write_text("core:\n  state_dir: afile\n")
+
+
+@pytest.mark.parametrize(
+    ("args", "error"),
+    [
+        pytest.param(
+            ["--allow-missing"],
+            "--allow-missing can only be used with --dry-run or --explain",
+            id="allow-missing-in-a-run",
+        ),
+        pytest.param(
+            ["--all", "--keep-going", "--allow-missing", "--dry-run"],
+            _LEAVE_OUT_ALLOW_MISSING,
+            id="allow-missing-in-leave-out-mode",
+        ),
+        pytest.param(
+            ["--fail-fast", "--keep-going"],
+            "--fail-fast and --keep-going are mutually exclusive",
+            id="fail-fast-and-keep-going",
+        ),
+        pytest.param(
+            ["--watch", "--push"],
+            "--push and --remote-run-cache do not work with --watch, --serve or --tui",
+            id="push-in-a-session",
+        ),
+        pytest.param(
+            ["--dry-run", "--push"], "--push cannot be used with --dry-run", id="push-in-a-dry-run"
+        ),
+    ],
+)
+def test_repro_usage_error_comes_before_the_state_directory_refusal(
+    mock_discovery: compose.Pipeline,
+    runner: click.testing.CliRunner,
+    args: list[str],
+    error: str,
+) -> None:
+    """A usage error (exit 2) comes before each refusal of the run, the refusal of an unusable
+    `core.state_dir` (exit 1) included."""
+    _register_process(mock_discovery)
+    _state_dir_on_a_file(mock_discovery.root)
+
+    result = runner.invoke(cli.cli, ["repro", *args])
+
+    assert result.exit_code == 2, result.output
+    assert error in result.output, result.output
+    assert "core.state_dir" not in result.output, result.output
+
+
+@pytest.mark.parametrize("prediction", ["--dry-run", "--explain"])
+def test_repro_allow_missing_in_leave_out_mode_comes_before_the_remote_refusal(
+    mock_discovery: compose.Pipeline, runner: click.testing.CliRunner, prediction: str
+) -> None:
+    """--allow-missing in leave-out mode is a usage error (exit 2) before the run resolves its
+    remote, which refuses `--remote-run-cache` where no remote is configured (exit 1)."""
+    _register_process(mock_discovery)
+
+    result = runner.invoke(
+        cli.cli,
+        ["repro", "--all", "--keep-going", "--allow-missing", "--remote-run-cache", prediction],
+    )
+
+    assert result.exit_code == 2, result.output
+    assert _LEAVE_OUT_ALLOW_MISSING in result.output, result.output
 
 
 @pytest.mark.parametrize(
@@ -1872,15 +2084,17 @@ def test_repro_does_not_have_single_stage_option(
 def test_repro_empty_pipeline_shows_message(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
-    """repro with no stages shows appropriate message."""
+    """repro with no stages refuses before anything runs, and its dry run refuses the same
+    way."""
     with isolated_pivot_dir(runner, tmp_path):
         pathlib.Path("pipeline.py").write_text(_EMPTY_PIPELINE)
 
-        result = runner.invoke(cli.cli, ["repro", "--dry-run"])
+        ran = runner.invoke(cli.cli, ["repro"])
+        predicted = runner.invoke(cli.cli, ["repro", "--dry-run"])
 
-        # Should show "no stages" message or succeed with empty output
-        assert result.exit_code == 0, result.output
-        assert "No stages to run" in result.output
+    assert ran.exit_code == 1, ran.output
+    assert "Error:" in ran.stderr, ran.output
+    assert (predicted.exit_code, predicted.stderr) == (ran.exit_code, ran.stderr)
 
 
 # =============================================================================

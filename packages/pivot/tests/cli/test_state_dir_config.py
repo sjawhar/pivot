@@ -150,7 +150,7 @@ def test_each_in_process_invocation_reads_an_edited_state_dir(
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.delenv("PIVOT_CACHE_DIR", raising=False)
     monkeypatch.chdir(root)
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
     located_cache = mocker.spy(config, "locate_cache_dir")
 
     cli.cli.main(["status"], standalone_mode=False)
@@ -190,7 +190,7 @@ def test_init_force_preserves_external_state_dir_gitignore(
         configured_state_dir = str(external_state_dir)
     (root / ".pivot" / "config.yaml").write_text(f"core:\n  state_dir: {configured_state_dir}\n")
     monkeypatch.chdir(root)
-    project._project_root_cache = None
+    project.forget_root()
     config_io.clear_config_cache()
 
     result = runner.invoke(cli.cli, ["init", "--force"])
@@ -210,7 +210,7 @@ def test_init_force_preserves_project_root_gitignore(
     (root / ".pivot").mkdir()
     (root / ".pivot" / "config.yaml").write_text("core:\n  state_dir: .\n")
     monkeypatch.chdir(root)
-    project._project_root_cache = None
+    project.forget_root()
     config_io.clear_config_cache()
 
     result = runner.invoke(cli.cli, ["init", "--force"])
@@ -233,7 +233,7 @@ def test_init_force_preserves_symlinked_internal_state_gitignore(
     (root / ".pivot").mkdir()
     (root / ".pivot" / "config.yaml").write_text("core:\n  state_dir: state\n")
     monkeypatch.chdir(root)
-    project._project_root_cache = None
+    project.forget_root()
     config_io.clear_config_cache()
 
     result = runner.invoke(cli.cli, ["init", "--force"])
@@ -273,7 +273,7 @@ def test_init_force_preserves_existing_configured_state_ignore(
     (root / ".pivot").mkdir()
     (root / ".pivot" / "config.yaml").write_text(f"core:\n  state_dir: {configured_state_dir}\n")
     monkeypatch.chdir(root)
-    project._project_root_cache = None
+    project.forget_root()
     config_io.clear_config_cache()
 
     result = runner.invoke(cli.cli, ["init", "--force"])
@@ -310,7 +310,7 @@ def test_init_writes_gitignore_to_the_configured_state_dir(
     with runner.isolated_filesystem(temp_dir=tmp_path):
         root = pathlib.Path.cwd()
         _configure_state_dir(root)
-        project._project_root_cache = None
+        project.forget_root()
 
         result = runner.invoke(cli.cli, ["init", "--force"])
 
@@ -583,6 +583,10 @@ def test_import_normalizes_or_ignores_source_state_dir(
         assert resolved["stage"] == "test/writes_state"
 
 
+# The commit `/source` was locked at, which each read of it after resolving its ref is given.
+_SOURCE_COMMIT = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+
 def _helper_ignored_warning(shown: str) -> str:
     """The warning that ignores the core.state_dir of the source `/source`, shown as ``shown``."""
     return (
@@ -613,12 +617,15 @@ def test_import_ignores_a_source_state_dir_that_is_not_a_repo_path(
     """0.5.2 read every source's locks from `.pivot`; an unusable value is reported, not refused.
     Text is shown as the path it is meant to be, and any other value by its kind."""
     source_config = config_io.parse_config_yaml(
-        f"core:\n  state_dir: {value}\n".encode(), "source config"
+        f"core:\n  state_dir: {value}\n".encode(),
+        "source config",
+        path=".pivot/config.yaml of /source",
+        commit=_SOURCE_COMMIT,
     )
 
     with caplog.at_level(logging.WARNING, logger="pivot.import_artifact"):
         state_dir = import_artifact._remote_state_dir(
-            "/source", cast("dict[str, object]", source_config)
+            "/source", _SOURCE_COMMIT, cast("dict[str, object]", source_config)
         )
 
     assert state_dir == ".pivot"
@@ -642,7 +649,7 @@ def test_import_reads_pivot_when_the_source_names_no_state_dir(
     """A source config that names no state directory has its locks read from `.pivot`, with no
     warning."""
     with caplog.at_level(logging.WARNING, logger="pivot.import_artifact"):
-        state_dir = import_artifact._remote_state_dir("/source", source_config)
+        state_dir = import_artifact._remote_state_dir("/source", _SOURCE_COMMIT, source_config)
 
     assert state_dir == ".pivot"
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
@@ -666,7 +673,15 @@ def _helper_alias_chain_state_dir(calls: list[str]) -> dict[str, object]:
     """A source config, parsed from YAML, whose core.state_dir is an 18-level doubling alias
     chain: a list of 2**18 copies of a URL with a password."""
     text = helpers.doubling_alias_chain(18, _CREDENTIAL_TEXT) + "core:\n  state_dir: *l17\n"
-    return cast("dict[str, object]", config_io.parse_config_yaml(text.encode(), "source config"))
+    return cast(
+        "dict[str, object]",
+        config_io.parse_config_yaml(
+            text.encode(),
+            "source config",
+            path=".pivot/config.yaml of /source",
+            commit=_SOURCE_COMMIT,
+        ),
+    )
 
 
 def _helper_text_state_dir(calls: list[str]) -> dict[str, object]:
@@ -706,7 +721,7 @@ def test_import_names_a_source_state_dir_that_is_not_text_by_its_kind(
     calls = list[str]()
 
     with caplog.at_level(logging.WARNING, logger="pivot.import_artifact"):
-        found = import_artifact._remote_state_dir("/source", source_config(calls))
+        found = import_artifact._remote_state_dir("/source", _SOURCE_COMMIT, source_config(calls))
 
     assert found == state_dir
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == warnings

@@ -305,7 +305,7 @@ def test_get_pathless_old_lock_names_removed_key_and_revision(
     monkeypatch.setattr(project, "_project_root_cache", repo_path)
     _sha, output_dir = _commit_old_render_revision(runner, repo_path, commit, _OLD_RENDER_PIPELINE)
     stage_lock = lock.StageLock("rev/render", repo_path / ".pivot" / "stages")
-    lock_data = stage_lock.read()
+    lock_data = stage_lock.read(foresee=None)
     assert lock_data is not None
     assert "output_paths" in lock_data
     del lock_data["output_paths"]
@@ -643,7 +643,9 @@ def test_diff_shows_the_changed_values_of_a_one_record_output(
     output = mock_discovery.root / rel_path
     assert output.is_file(), f"the stage must write its output at {rel_path}"
     [stage_name] = results
-    lock_data = lock.StageLock(stage_name, mock_discovery.root / ".pivot" / "stages").read()
+    lock_data = lock.StageLock(stage_name, mock_discovery.root / ".pivot" / "stages").read(
+        foresee=None
+    )
     assert lock_data is not None, "the run must write the stage's lock"
     assert "output_paths" in lock_data, lock_data
     assert list(lock_data["output_paths"].values()) == [rel_path], "the lock records that path"
@@ -1134,7 +1136,7 @@ def test_get_without_prior_run_discovers_pipeline(
     monkeypatch.chdir(repo_path)
     (repo_path / ".pivot" / "cache" / "files").mkdir(parents=True)
     # Reset cache so discovery finds this project root
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
     (repo_path / ".pivot" / "stages").mkdir(parents=True)
 
     (repo_path / "pipeline.py").write_text(
@@ -1401,7 +1403,7 @@ def _helper_seed_diff(
     suffix: str,
     old: str,
 ) -> tuple[pathlib.Path, pathlib.Path]:
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
     (root / ".pivot").mkdir(exist_ok=True)
     if suffix == "json":
         (root / "pipeline.py").write_text(

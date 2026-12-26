@@ -20,7 +20,7 @@ import yaml
 
 from pivot import project
 from pivot import state_dir as state_dir_mod
-from pivot.storage import lock, state
+from pivot.storage import disk, lock, state
 from tests import helpers, state_dir_project
 
 _STALE = "also holds older locks of"
@@ -171,9 +171,9 @@ def test_a_record_opens_each_database_once_and_parses_each_lock_once(
 
     token = state_dir_mod.begin_invocation(report=False)
     try:
-        first = [lock.StageLock(name, stages_dir).read() for name in names]
+        first = [lock.StageLock(name, stages_dir).read(foresee=None) for name in names]
         first_parses, first_calls = len(parsed), list(calls)
-        second = [lock.StageLock(name, stages_dir).read() for name in names]
+        second = [lock.StageLock(name, stages_dir).read(foresee=None) for name in names]
     finally:
         state_dir_mod.end_invocation(token)
 
@@ -185,7 +185,9 @@ def test_a_record_opens_each_database_once_and_parses_each_lock_once(
     assert first == second
     assert all(data is not None for data in first)
     configured = [lock.StageLock(name, stages_dir).path for name in names]
-    assert [lock.resolve_stage_lock_path(stages_dir, name) for name in names] == configured
+    assert [
+        lock.resolve_stage_lock_path(stages_dir, name, disk.DISK, published=None) for name in names
+    ] == configured
 
 
 def test_a_record_sees_a_run_recorded_while_it_is_open(
@@ -221,11 +223,11 @@ def test_a_record_sees_a_run_recorded_while_it_is_open(
 
     token = state_dir_mod.begin_invocation(report=False)
     try:
-        before = lock.resolve_stage_lock_path(stages_dir, "test/a")
+        before = lock.resolve_stage_lock_path(stages_dir, "test/a", disk.DISK, published=None)
         (raw / "a.txt").write_text("third a\n")
         third = helpers.run_pivot(root, home, "repro")
         assert third.returncode == 0, third.stdout + third.stderr
-        after = lock.resolve_stage_lock_path(stages_dir, "test/a")
+        after = lock.resolve_stage_lock_path(stages_dir, "test/a", disk.DISK, published=None)
     finally:
         state_dir_mod.end_invocation(token)
 

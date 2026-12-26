@@ -4,11 +4,11 @@ test lays out by hand: a module file linked from one entry of the path into anot
 such an install, a module file linked to another file of the entry that holds one, a project
 file linked into such an install's package, and a module file, beside such an install, linked to
 a file of another entry that an index install's RECORD lists, a copy or a link into a cache. A
-file lies in the entry where Pivot judges it (`fingerprint.judged_file`: where the import finds
-it, or, for a project file linked into `site-packages`, where its link reaches), in each entry
-that holds a later file of its chain of links, and in the one it resolves into, and a RECORD of
-any of them lists it; where two lie in one entry, the refusal names the file where Pivot judged
-it, else the first file of its chain that lies there. No test starts a process.
+file lies in the entry where Pivot judges it (the first of `fingerprint._places`: where the
+import finds it, or, for a project file linked into `site-packages`, where its link reaches), in
+each entry that holds a later file of its chain of links, and in the one it resolves into, and a
+RECORD of any of them lists it; where two lie in one entry, the refusal names the file where
+Pivot judged it, else the first file of its chain that lies there. No test starts a process.
 
 The pure functions of `pivot.installed_distributions` are in
 `test_installed_distributions_rules.py`, and the same check over real installs in
@@ -54,10 +54,10 @@ def test_a_module_file_linked_into_another_path_entry_is_refused_beside_its_reco
     path = [str(second), str(first)]
 
     linked = installed_distributions.distribution_keys(
-        {"x": installed_dists.module_loaded_from(second / "x.py")}, path, ()
+        {"x": installed_dists.module_loaded_from(second / "x.py")}, path, (), foresee=None
     )
     found_there = installed_distributions.distribution_keys(
-        {"x": installed_dists.module_loaded_from(first / "x.py")}, path, ()
+        {"x": installed_dists.module_loaded_from(first / "x.py")}, path, (), foresee=None
     )
 
     site = os.path.realpath(first)
@@ -83,7 +83,7 @@ def test_a_module_file_linked_to_another_file_of_its_path_entry_is_refused_as_fo
     (site / "x.py").symlink_to(site / "sub" / "y.py")
 
     found = installed_distributions.distribution_keys(
-        {"x": installed_dists.module_loaded_from(site / "x.py")}, [str(site)], ()
+        {"x": installed_dists.module_loaded_from(site / "x.py")}, [str(site)], (), foresee=None
     )
 
     real_site = os.path.realpath(site)
@@ -117,6 +117,7 @@ def test_a_project_file_linked_into_a_package_of_a_recordless_install_is_refused
         {"helper": installed_dists.module_loaded_from(root / "helper.py")},
         [str(root), str(site)],
         (),
+        foresee=None,
     )
 
     real_site = os.path.realpath(site)
@@ -155,6 +156,7 @@ def test_a_module_file_linked_to_a_file_an_index_record_lists_in_another_entry_i
         {"y": installed_dists.module_loaded_from(second / "y.py")},
         [str(second), str(first)],
         (),
+        foresee=None,
     )
 
     assert found == installed_distributions.DistributionKeys({}, []), found

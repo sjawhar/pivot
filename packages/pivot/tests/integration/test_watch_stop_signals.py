@@ -537,6 +537,7 @@ if "repro" in sys.orig_argv and "--watch" in sys.orig_argv:
 # CPython reports the discarded exception after the callback returns.
 _CALLBACK_STOP_GATE = """\
 import collections
+import faulthandler
 import logging
 import os
 import pathlib
@@ -551,18 +552,47 @@ stop_delivered = False
 stop_handlers = dict()
 
 raised_exception = None
+deferred_exception = None
+# The worker's own fault file (worker-faults-<pid>.txt in the gate), which the failure message of
+# `_helper_assert_callback_stage_stopped` shows: a crash, or a main thread that a stop leaves
+# stuck past 5 s, writes every thread's stack there.
+worker_faults = None
+# The worker's own timeline (worker-signals-<pid>.txt in the gate), which that failure message
+# also shows: each signal the observers receive and each exception it raises, and each step of the
+# hold's finally, with the wall-clock time. A second signal inside the finally shows as a second
+# signal line before the handlers are put back, and one that raises after that as "raised in the
+# finally"; a worker killed early shows neither, no later step and, within 5 s of the stop, no dump.
+signal_log = None
+
+def _helper_note(what: str) -> None:
+    # One unbuffered write: a second signal inside a buffered write would raise the
+    # BufferedWriter's reentrant-call RuntimeError in the nested handler.
+    if signal_log is not None:
+        os.write(signal_log.fileno(), f"{{time.time():.6f}} {{what}}\\n".encode())
 
 def _helper_observe_stop(signum: int, frame: object) -> None:
-    global stop_delivered, raised_exception
+    global stop_delivered, raised_exception, deferred_exception
     if not stop_delivered:
-        stop_delivered = True
+        # The file first: a second stop signal before the flag is set records it again rather
+        # than leaving the flag set with no file.
         (gate / "stop-delivered").write_text(signal.Signals(signum).name)
+        stop_delivered = True
+        if worker_faults is not None:
+            faulthandler.dump_traceback_later(5, file=worker_faults)
+    _helper_note(f"signal {{signal.Signals(signum).name}}")
     try:
         stop_handlers[signum](signum, frame)
     except BaseException as exc:
         raised_exception = exc
         if not (gate / "raised-id").exists():
             (gate / "raised-id").write_text(str(id(exc)))
+        _helper_note(f"raised {{type(exc).__name__}}")
+        trace_code = getattr(sys.gettrace(), "__code__", None)
+        # CPython unsets a trace function that an exception leaves, so a stop that lands while the
+        # trace function runs is raised from the hold loop instead.
+        if trace_code is not None and getattr(frame, "f_code", None) is trace_code:
+            deferred_exception = exc
+            return
         raise
 
 
@@ -585,14 +615,28 @@ def _helper_hold_callback() -> None:
         (gate / "callback-held").write_text({callback_kind!r})
         while not stop_delivered and not (gate / "release-callback").exists():
             time.sleep(0.01)
+        if deferred_exception is not None:
+            raise deferred_exception
     finally:
-        for signum, handler in stop_handlers.items():
-            if signal.getsignal(signum) is _helper_observe_stop:
-                signal.signal(signum, handler)
-        (gate / "callback-complete").write_text("complete")
+        _helper_note("finally")
+        try:
+            for signum, handler in stop_handlers.items():
+                if signal.getsignal(signum) is _helper_observe_stop:
+                    signal.signal(signum, handler)
+            _helper_note("handlers restored")
+            (gate / "callback-complete").write_text("complete")
+            _helper_note("complete")
+            faulthandler.cancel_dump_traceback_later()
+        except BaseException as exc:
+            # A signal the restored handlers raise for, which the observers no longer see
+            _helper_note(f"raised in the finally {{type(exc).__name__}}")
+            raise
 
 
 if "loky.backend.popen_loky_posix" in sys.orig_argv:
+    worker_faults = (gate / f"worker-faults-{{os.getpid()}}.txt").open("w")
+    faulthandler.enable(file=worker_faults)
+    signal_log = (gate / f"worker-signals-{{os.getpid()}}.txt").open("w")
 {callback_hook}
 """
 
@@ -1597,6 +1641,16 @@ def _helper_logs(tmp_path: pathlib.Path) -> str:
     )
 
 
+def _helper_gate_files(gate: pathlib.Path) -> str:
+    """Each file the stage, its worker and the stop gate left in ``gate``, with its text's tail:
+    among them the worker's fault file (``_CALLBACK_STOP_GATE``) and its discarded-stop reports."""
+    return "\n".join(
+        f"{path.name}:\n{path.read_text(errors='replace')[-3000:]}"
+        for path in sorted(gate.iterdir())
+        if path.is_file()
+    )
+
+
 def _helper_wait_until(
     proc: subprocess.Popen[bytes], tmp_path: pathlib.Path, what: str, done: Callable[[], bool]
 ) -> None:
@@ -1871,7 +1925,7 @@ def _helper_assert_callback_stage_stopped(
     child_pid: int,
 ) -> None:
     """Assert bounded callback completion, process cleanup and rejection of cancelled output."""
-    logs = _helper_logs(tmp_path)
+    logs = f"{_helper_logs(tmp_path)}\ngate:\n{_helper_gate_files(gate)}"
     assert (gate / "stop-delivered").exists(), (
         f"no real stop reached the held {callback_kind}\n{logs}"
     )

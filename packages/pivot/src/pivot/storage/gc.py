@@ -47,7 +47,17 @@ import yaml
 
 from pivot import display, exceptions, gc_guard, project, run_history, yaml_config
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, listing, lock, member_skip, naming, state, track
+from pivot.storage import (
+    artifact_lock,
+    cache,
+    disk,
+    listing,
+    lock,
+    member_skip,
+    naming,
+    state,
+    track,
+)
 from pivot.storage import mounts as mounts_mod
 from pivot.types import is_dir_hash
 
@@ -903,7 +913,7 @@ def resolve_scopes(
     for path in extra:
         root = path.resolve()
         marker = root / ".pivot"
-        if not (marker.is_dir() and os.access(marker, os.R_OK | os.X_OK)):
+        if not (marker.is_dir() and state_dir_mod.effective_access(marker, os.R_OK | os.X_OK)):
             raise exceptions.CacheCollectionRefusedError(refusal_not_a_project(cache_dir, root))
         # This project's resolver, not `.pivot`, defines the current state directory. It creates
         # nothing, so a missing or unreadable directory refuses rather than looking empty.
@@ -1300,7 +1310,13 @@ def _pvt_keys(
     if not is_dir_hash(record):
         return keys
     try:
-        members = listing.read(listing.tracked_listing_path(path), record, object_root)
+        members = listing.read(
+            listing.tracked_listing_path(path),
+            record,
+            object_root,
+            view=disk.DISK,
+            published=None,
+        )
     except OSError as e:
         raise _pvt_listing_refusal(path, record["hash"], e) from e
     except (exceptions.ListingMissingError, exceptions.CorruptListingError) as e:
@@ -1772,7 +1788,7 @@ def _link_target(
     listing and each member object that listing names here (``collect_roots``; the tree itself
     is that root's to collect).
     """
-    outside = project.real_location_outside(path, resolved_root)
+    outside = project.real_location_outside(path, resolved_root, view=disk.DISK)
     real = path.resolve() if outside is None else outside
     if real.is_relative_to(resolved_objects):
         return _LinkTarget("cache", None)
@@ -1875,10 +1891,15 @@ def collect_roots(
             # Read only when a directory .pvt's listing is missing: the locks it needs are the
             # ones `member_skip` reads for every other command's discovery.
             stage_member = member_skip.own_member_skip(
-                scope["root"], {}, scope["state_dir"], object_root
+                scope["root"],
+                {},
+                scope["state_dir"],
+                object_root,
+                refuse_unreadable_lock=True,
+                foresee=None,
             )
             for pvt_path in walked.pvt_paths:
-                if track.data_path_for(pvt_path) == pvt_path:
+                if track.data_path_for(pvt_path, view=disk.DISK) == pvt_path:
                     continue
                 roots["counts"]["pvt_files"] += 1
                 with _listing_refusal(scope, "pvt"):
@@ -1976,7 +1997,7 @@ def collection_lock(snapshot: StoreSnapshot) -> Generator[None]:
                 + "Wait for it to finish. Nothing was removed."
             ) from None
         except OSError as e:
-            if e.errno in cache.NO_FLOCK_ERRNO:
+            if e.errno in artifact_lock.NO_FLOCK_ERRNO:
                 raise exceptions.CacheCollectionRefusedError(
                     f"Refusing to collect {cache_dir}: this filesystem refuses flock(), so "
                     + "the cache's locks exclude nothing here and a collection cannot safely "
@@ -2029,7 +2050,7 @@ def _prefix_locked(prefix_fd: int) -> Generator[None]:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
         except OSError as e:
-            if e.errno not in cache.NO_FLOCK_ERRNO:
+            if e.errno not in artifact_lock.NO_FLOCK_ERRNO:
                 raise
         yield
     finally:

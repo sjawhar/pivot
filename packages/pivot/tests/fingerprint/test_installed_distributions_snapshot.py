@@ -11,7 +11,7 @@ path can give a key, and the fingerprint, through the registry, of a stage that 
 installed library only in its body, whose error names the stage once before its refusals. Last,
 over files uv links into its cache (`--link-mode symlink`) and the editable layouts uv and flit's
 `install --symlink` make:
-`installed_distributions.listed_by_editable`, which reads only the RECORDs of one directory's
+`installed_distributions.editable_record_lists`, which reads only the RECORDs of one directory's
 editable installs and builds no index of the candidates; `fingerprint.is_library_file`, which
 asks it only about a file linked under a library path; the keys of a namespace package and of a
 package that holds another install's file, which are those of a venv whose files are copies; and
@@ -37,13 +37,14 @@ import sys
 import pytest
 import pytest_mock
 import xxhash
-from tests import helpers, installed_dists
+from tests import dist_reads, helpers, installed_dists
 
 from pivot import (
     api,
     exceptions,
     fingerprint,
     import_origin,
+    installed_distribution_io,
     installed_distributions,
     loaded_source,
 )
@@ -101,12 +102,11 @@ def _helper_namespace(directory: pathlib.Path) -> installed_distributions.Reache
 
 
 def _helper_real(path: pathlib.Path) -> str:
-    """`path` with its directory resolved and its last name kept
-    (`fingerprint.with_real_directory`): for a file in a site directory, the file
-    `fingerprint.judged_file` gives, in which form `fingerprint.is_library_file` asks
-    `listed_by_editable` about it and `fingerprint.add_distribution_keys` gives the first place of
+    """`path` with its directory resolved and its last name kept: for a file in a site directory,
+    the first place `fingerprint._places` gives, in which form `fingerprint.is_library_file` asks
+    the editable check about it and `fingerprint.add_distribution_keys` gives the first place of
     a module's file."""
-    return fingerprint.with_real_directory(str(path))
+    return os.path.join(os.path.realpath(path.parent), path.name)
 
 
 def _helper_value(site: pathlib.Path, files: collections.abc.Mapping[str, str | None]) -> str:
@@ -350,7 +350,9 @@ def test_distribution_keys_hash_each_reached_git_path_and_local_archive_install_
         for module in ("fixlib", "fixgit", "fixwheel")
     }
 
-    found = installed_distributions.distribution_keys(modules, [str(site)], _PIVOT_DIRS)
+    found = installed_distributions.distribution_keys(
+        modules, [str(site)], _PIVOT_DIRS, foresee=None
+    )
 
     entry_points = "fix_lib-0.1.dist-info/entry_points.txt"
     assert found == installed_distributions.DistributionKeys(
@@ -406,14 +408,20 @@ def test_a_pyc_file_outside_pycache_is_hashed_and_the_bytecode_pip_compiles_is_n
     hashed = {name: name for name in ("fixlib/__init__.py", "fixlib/core.pyc")}
     values = [_helper_value(site, hashed)]
 
-    intact = installed_distributions.distribution_keys(modules, [str(site)], _PIVOT_DIRS)
+    intact = installed_distributions.distribution_keys(
+        modules, [str(site)], _PIVOT_DIRS, foresee=None
+    )
     _helper_change_last_byte(site / compiled)
     installed_distributions.reset()
-    compiled_changed = installed_distributions.distribution_keys(modules, [str(site)], _PIVOT_DIRS)
+    compiled_changed = installed_distributions.distribution_keys(
+        modules, [str(site)], _PIVOT_DIRS, foresee=None
+    )
     _helper_change_last_byte(site / "fixlib" / "core.pyc")
     values.append(_helper_value(site, hashed))
     installed_distributions.reset()
-    core_changed = installed_distributions.distribution_keys(modules, [str(site)], _PIVOT_DIRS)
+    core_changed = installed_distributions.distribution_keys(
+        modules, [str(site)], _PIVOT_DIRS, foresee=None
+    )
 
     assert values[0] != values[1], f"one byte of core.pyc must change its value: {values}"
     keyed = [
@@ -423,13 +431,13 @@ def test_a_pyc_file_outside_pycache_is_hashed_and_the_bytecode_pip_compiles_is_n
     assert found == [keyed[0], keyed[0], keyed[1]], found
 
 
-def test_distribution_keys_read_the_files_once_per_path_and_pivot_dirs_until_reset(
+def test_distribution_keys_read_the_files_once_per_process_until_reset(
     tmp_path: pathlib.Path,
 ) -> None:
-    """The installed files are read once per process for one path and one set of pivot's
-    directories: after an edit in place, a second call gives the value of the first. `reset`
-    forgets them, and so do another path and other pivot directories; a call with no module
-    reads nothing and keeps them."""
+    """The installed files are read once per process: after an edit in place, a second call
+    gives the value of the first, also on another path and with other pivot directories, since a
+    read of the files answers by them alone. `reset` forgets them; a call with no module reads
+    nothing and keeps them."""
     venv = installed_dists.make_venv(tmp_path / "venv")
     source = installed_dists.write_library(
         tmp_path / "src", "Fix_Lib", "fixlib", installed_dists.FIXLIB_ALONE
@@ -444,36 +452,38 @@ def test_distribution_keys_read_the_files_once_per_path_and_pivot_dirs_until_res
     files = {"fixlib/__init__.py": "fixlib/__init__.py"}
     values = list[str]()
 
-    first = installed_distributions.distribution_keys(modules, path, _PIVOT_DIRS)
+    first = installed_distributions.distribution_keys(modules, path, _PIVOT_DIRS, foresee=None)
     values.append(_helper_value(site, files))
     installed_dists.replace_once(module, '"value-1"', '"value-2"')
-    again = installed_distributions.distribution_keys(modules, path, _PIVOT_DIRS)
+    again = installed_distributions.distribution_keys(modules, path, _PIVOT_DIRS, foresee=None)
+    other_path = installed_distributions.distribution_keys(
+        modules, longer_path, _PIVOT_DIRS, foresee=None
+    )
+    other_pivot = installed_distributions.distribution_keys(
+        modules, longer_path, other_dirs, foresee=None
+    )
     installed_distributions.reset()
-    after_reset = installed_distributions.distribution_keys(modules, path, _PIVOT_DIRS)
+    after_reset = installed_distributions.distribution_keys(
+        modules, path, _PIVOT_DIRS, foresee=None
+    )
     values.append(_helper_value(site, files))
+    no_module = installed_distributions.distribution_keys({}, longer_path, other_dirs, foresee=None)
     installed_dists.replace_once(module, '"value-2"', '"value-3"')
-    other_path = installed_distributions.distribution_keys(modules, longer_path, _PIVOT_DIRS)
-    values.append(_helper_value(site, files))
-    installed_dists.replace_once(module, '"value-3"', '"value-4"')
-    other_pivot = installed_distributions.distribution_keys(modules, longer_path, other_dirs)
-    values.append(_helper_value(site, files))
-    no_module = installed_distributions.distribution_keys({}, path, _PIVOT_DIRS)
-    installed_dists.replace_once(module, '"value-4"', '"value-5"')
-    kept = installed_distributions.distribution_keys(modules, longer_path, other_dirs)
+    kept = installed_distributions.distribution_keys(modules, path, _PIVOT_DIRS, foresee=None)
 
-    assert len(set(values)) == 4, f"each edit must change the file's value: {values}"
+    assert len(set(values)) == 2, f"the edit must change the file's value: {values}"
     keyed = [
         installed_distributions.DistributionKeys({"dist:fix-lib": value}, []) for value in values
     ]
-    found = [first, again, after_reset, other_path, other_pivot, no_module, kept]
+    found = [first, again, other_path, other_pivot, after_reset, no_module, kept]
     assert found == [
         keyed[0],
         keyed[0],
+        keyed[0],
+        keyed[0],
         keyed[1],
-        keyed[2],
-        keyed[3],
         installed_distributions.DistributionKeys({}, []),
-        keyed[3],
+        keyed[1],
     ], found
 
 
@@ -500,7 +510,9 @@ def test_an_index_install_whose_metadata_cannot_be_read_refuses_nothing_with_no_
         "idxlib": installed_dists.module_loaded_from(site / "idxlib" / "__init__.py"),
     }
 
-    found = installed_distributions.distribution_keys(modules, [str(site)], _PIVOT_DIRS)
+    found = installed_distributions.distribution_keys(
+        modules, [str(site)], _PIVOT_DIRS, foresee=None
+    )
 
     assert found == installed_distributions.DistributionKeys({}, []), found
 
@@ -539,6 +551,7 @@ def test_the_scan_skips_what_is_no_metadata_directory_and_reads_an_egg_info_dire
         {"fixlib": installed_dists.module_loaded_from(site / "fixlib" / "__init__.py")},
         path,
         _PIVOT_DIRS,
+        foresee=None,
     )
 
     assert found == installed_distributions.DistributionKeys(
@@ -608,7 +621,7 @@ def test_a_reached_file_no_record_lists_beside_a_recordless_install_is_refused_p
     }
 
     found = installed_distributions.distribution_keys(
-        modules, [str(site), str(second)], _PIVOT_DIRS
+        modules, [str(site), str(second)], _PIVOT_DIRS, foresee=None
     )
 
     resolved = site.resolve()
@@ -670,7 +683,9 @@ def test_a_reached_package_is_not_walked_for_a_recordless_install_in_another_pat
         "nsco": _helper_namespace(site / "nsco"),
     }
 
-    found = installed_distributions.distribution_keys(modules, [str(site), str(other)], _PIVOT_DIRS)
+    found = installed_distributions.distribution_keys(
+        modules, [str(site), str(other)], _PIVOT_DIRS, foresee=None
+    )
 
     hashed = {name: name for name in ("fixlib/__init__.py", "nsco/part/__init__.py")}
     assert found == installed_distributions.DistributionKeys(
@@ -724,7 +739,7 @@ def test_a_reached_package_is_walked_once_and_only_until_each_recordless_entry_h
     top_files = sorted(child.name for child in vendored.iterdir() if child.is_file())
     assert top_files == [".lock"], f"uv must leave .lock alone at the top of {vendored}"
     files_under = mocker.spy(installed_distributions, "_files_under")
-    real_path = mocker.spy(installed_distributions, "_real_path")
+    realpath = mocker.spy(installed_distribution_io.Reads, "realpath")
     nsco = os.path.realpath(site / "nsco")
     modules = {
         "company": installed_dists.module_loaded_from(site / "company" / "__init__.py"),
@@ -732,9 +747,9 @@ def test_a_reached_package_is_walked_once_and_only_until_each_recordless_entry_h
     }
     path = [str(site), str(vendored)]
 
-    first = installed_distributions.distribution_keys(modules, path, _PIVOT_DIRS)
+    first = installed_distributions.distribution_keys(modules, path, _PIVOT_DIRS, foresee=None)
     walked_first = [call.args[0] for call in files_under.call_args_list]
-    again = installed_distributions.distribution_keys(modules, path, _PIVOT_DIRS)
+    again = installed_distributions.distribution_keys(modules, path, _PIVOT_DIRS, foresee=None)
 
     inner = vendored.resolve()
     unlisted_lock = installed_dists.unlisted_refusal(
@@ -753,9 +768,7 @@ def test_a_reached_package_is_walked_once_and_only_until_each_recordless_entry_h
     walked = [call.args[0] for call in files_under.call_args_list]
     assert walked == walked_first, f"a second call must walk nothing: {walked}"
     under_nsco = [
-        call.args[0]
-        for call in real_path.call_args_list
-        if pathlib.Path(call.args[0]).is_relative_to(nsco)
+        call.args[1] for call in realpath.call_args_list if call.args[1].startswith(f"{nsco}/")
     ]
     assert under_nsco == [f"{nsco}/stray.py"], f"the walk must stop at stray.py: {under_nsco}"
 
@@ -782,7 +795,9 @@ def test_reached_and_required_installs_pivot_cannot_read_are_refused(
         for module in ("fixlib", "fixurl")
     }
 
-    found = installed_distributions.distribution_keys(modules, [str(site)], _PIVOT_DIRS)
+    found = installed_distributions.distribution_keys(
+        modules, [str(site)], _PIVOT_DIRS, foresee=None
+    )
 
     resolved = site.resolve()
     dist_info = f"{resolved}/fixurl-0.1.dist-info"
@@ -819,10 +834,10 @@ def test_pivots_own_distribution_gets_no_key_and_its_requirements_are_not_follow
     modules = {"pivot": installed_dists.module_loaded_from(site / "pivot" / "__init__.py")}
 
     as_pivot = installed_distributions.distribution_keys(
-        modules, [str(site)], [os.path.realpath(site / "pivot")]
+        modules, [str(site)], [os.path.realpath(site / "pivot")], foresee=None
     )
     as_library = installed_distributions.distribution_keys(
-        modules, [str(site)], [str(tmp_path / "other")]
+        modules, [str(site)], [str(tmp_path / "other")], foresee=None
     )
 
     assert as_pivot == installed_distributions.DistributionKeys({}, []), as_pivot
@@ -871,12 +886,16 @@ def test_a_listed_file_that_cannot_be_read_hashes_as_null_and_refuses_nothing(
         "fixlib/__init__.py": "fixlib/__init__.py",
         "fixlib/extra.py": "fixlib/extra.py",
     }
-    intact = installed_distributions.distribution_keys(modules, [str(site)], _PIVOT_DIRS)
+    intact = installed_distributions.distribution_keys(
+        modules, [str(site)], _PIVOT_DIRS, foresee=None
+    )
     intact_value = _helper_value(site, files)
     damage(site / "fixlib" / "extra.py")
     installed_distributions.reset()
 
-    damaged = installed_distributions.distribution_keys(modules, [str(site)], _PIVOT_DIRS)
+    damaged = installed_distributions.distribution_keys(
+        modules, [str(site)], _PIVOT_DIRS, foresee=None
+    )
 
     null_value = _helper_value(site, {**files, "fixlib/extra.py": None})
     assert intact_value != null_value, "a file hashed as null must change the value"
@@ -904,7 +923,9 @@ def test_a_record_path_holding_a_nul_character_hashes_as_null_and_refuses_nothin
     installed_dists.damage(site / "fixdep-0.1.dist-info" / "RECORD", None)
     modules = {"fixlib": installed_dists.module_loaded_from(site / "fixlib" / "__init__.py")}
 
-    found = installed_distributions.distribution_keys(modules, [str(site)], _PIVOT_DIRS)
+    found = installed_distributions.distribution_keys(
+        modules, [str(site)], _PIVOT_DIRS, foresee=None
+    )
 
     files = {"fixlib/\x00.py": None, "fixlib/__init__.py": "fixlib/__init__.py"}
     assert found == installed_distributions.DistributionKeys(
@@ -952,7 +973,9 @@ def test_a_listed_file_of_path_max_bytes_or_more_is_owned_and_not_refused(
     assert lengths[0] == path_max > lengths[1], f"only {listed} may be PATH_MAX long: {lengths}"
     modules = {module: installed_dists.module_loaded_from(site / file)}
 
-    found = installed_distributions.distribution_keys(modules, [str(site)], _PIVOT_DIRS)
+    found = installed_distributions.distribution_keys(
+        modules, [str(site)], _PIVOT_DIRS, foresee=None
+    )
 
     files = {"fixlib/__init__.py": "fixlib/__init__.py", listed: None}
     assert found == installed_distributions.DistributionKeys(
@@ -1053,7 +1076,9 @@ def test_a_venv_inside_the_project_root_beside_the_projects_egg_info_gets_its_ke
         "fixlib": installed_dists.module_loaded_from(site / "fixlib" / "__init__.py"),
     }
 
-    found = installed_distributions.distribution_keys(modules, [str(root), str(site)], _PIVOT_DIRS)
+    found = installed_distributions.distribution_keys(
+        modules, [str(root), str(site)], _PIVOT_DIRS, foresee=None
+    )
 
     assert found == installed_distributions.DistributionKeys(
         {
@@ -1094,7 +1119,7 @@ def test_a_reached_module_of_a_source_tree_beside_its_egg_info_with_no_record_is
     modules = {"mid": installed_dists.module_loaded_from(mid / "mid" / "__init__.py")}
 
     found = installed_distributions.distribution_keys(
-        modules, [str(venv.site_packages), str(mid)], _PIVOT_DIRS
+        modules, [str(venv.site_packages), str(mid)], _PIVOT_DIRS, foresee=None
     )
 
     assert found == installed_distributions.DistributionKeys({}, []), found
@@ -1122,6 +1147,7 @@ def test_an_egg_info_whose_metadata_names_no_requirement_is_followed_through_its
         {"fixlib": installed_dists.module_loaded_from(site / "fixlib" / "__init__.py")},
         [str(site), str(mid)],
         _PIVOT_DIRS,
+        foresee=None,
     )
 
     assert found == installed_distributions.DistributionKeys(
@@ -1174,7 +1200,7 @@ def test_no_origin_is_found_when_no_install_on_the_path_can_give_a_key(
     assert calls == [[mocker.call(sys.modules["json"])], [mocker.call("fixlib")]], calls
 
 
-def test_listed_by_editable_reads_only_the_records_of_editable_installs_that_list_a_linked_file(
+def test_the_editable_check_reads_only_the_records_of_editable_installs_that_list_a_linked_file(
     tmp_path: pathlib.Path, mocker: pytest_mock.MockerFixture
 ) -> None:
     """Over real installs that uv links into its cache (`--link-mode symlink`): `idxlib`,
@@ -1247,18 +1273,18 @@ def test_listed_by_editable_reads_only_the_records_of_editable_installs_that_lis
     build_index = mocker.spy(installed_distributions, "_build_index")
 
     found = {
-        name: installed_distributions.listed_by_editable(_helper_real(file), path, _PIVOT_DIRS)
+        name: dist_reads.editable_lists(_helper_real(file), path, _PIVOT_DIRS, foresee=None)
         for name, file in files.items()
     }
-    found["fixlib-target"] = installed_distributions.listed_by_editable(
-        os.path.realpath(files["fixlib"]), path, _PIVOT_DIRS
+    found["fixlib-target"] = dist_reads.editable_lists(
+        os.path.realpath(files["fixlib"]), path, _PIVOT_DIRS, foresee=None
     )
     real_tmp = os.path.realpath(tmp_path)
     read_for_files = sorted(
         os.path.relpath(call.args[0].dist_info, real_tmp) for call in read_record.call_args_list
     )
     calls_for_files = (read_requirements.call_count, build_index.call_count)
-    needs_origins = installed_distributions.needs_origins(path, _PIVOT_DIRS)
+    needs_origins = installed_distributions.needs_origins(path, _PIVOT_DIRS, foresee=None)
 
     assert found == {
         "idxlib": False,
@@ -1357,7 +1383,7 @@ def test_is_library_file_asks_the_records_only_about_a_file_linked_under_a_libra
         "stray": True,
     }, links
     monkeypatch.setattr(sys, "path", [str(site), str(target)])
-    asked_editable = mocker.spy(installed_distributions, "listed_by_editable")
+    asked_editable = mocker.spy(installed_distributions, "editable_record_lists")
 
     found = {name: fingerprint.is_library_file(str(file)) for name, file in files.items()}
     user_source = {
@@ -1419,6 +1445,7 @@ def test_a_namespace_package_uv_links_into_its_cache_gives_the_key_of_a_copied_o
             {"nsco": _helper_namespace(venv.site_packages / "nsco")},
             [str(venv.site_packages)],
             _PIVOT_DIRS,
+            foresee=None,
         )
         for venv in (copied, linked)
     ]
@@ -1476,6 +1503,7 @@ def test_a_file_one_install_puts_in_anothers_package_is_reached_in_a_venv_uv_lin
             },
             [str(venv.site_packages)],
             _PIVOT_DIRS,
+            foresee=None,
         )
         for venv in venvs
     ]
@@ -1491,6 +1519,7 @@ def test_a_file_one_install_puts_in_anothers_package_is_reached_in_a_venv_uv_lin
             },
             [str(venv.site_packages)],
             _PIVOT_DIRS,
+            foresee=None,
         )
         for venv in venvs
     ]
@@ -1523,13 +1552,14 @@ def test_a_project_file_linked_to_a_recordless_git_install_is_refused_as_in_a_co
     `myproj.egg-info`, with no RECORD, which requires `gitmod`. The stage reaches `gitmod`
     through the project file, as `fingerprint.reached_module_of` gives it. Both layouts refuse it
     with one refusal, naming the module's file in `site-packages`, where Pivot judges the project
-    file in both (`fingerprint.judged_file`: its link reaches `site-packages/gitmod.py`, a library
-    path); in the linked layout its resolved path lies in the cache, outside every entry of the
-    path. No refusal names `myproj`, since the project root is neither where Pivot judges the file
-    nor where it resolves, nor where its chain of links reaches a library file, and since
-    `myproj.egg-info` there is the project's own metadata, which refuses nothing in a path entry
-    outside every `site-packages` and `dist-packages` directory and the interpreter's prefix.
-    Judged as the import found it, in the project root, the linked layout would refuse nothing."""
+    file in both (the first of `fingerprint._places`: its link reaches `site-packages/gitmod.py`,
+    a library path); in the linked layout its resolved path lies in the cache, outside every
+    entry of the path. No refusal names `myproj`, since the project root is neither where Pivot
+    judges the file nor where it resolves, nor where its chain of links reaches a library file,
+    and since `myproj.egg-info` there is the project's own metadata, which refuses nothing in a
+    path entry outside every `site-packages` and `dist-packages` directory and the interpreter's
+    prefix. Judged as the import found it, in the project root, the linked layout would refuse
+    nothing."""
     found = dict[str, installed_distributions.DistributionKeys]()
     for layout in _LAYOUTS:
         root = tmp_path / layout
@@ -1545,6 +1575,7 @@ def test_a_project_file_linked_to_a_recordless_git_install_is_refused_as_in_a_co
             {"gitmod": installed_dists.module_loaded_from(project / "gitmod.py")},
             [str(project), str(site)],
             _PIVOT_DIRS,
+            foresee=None,
         )
         found[layout] = _helper_written_site(keys, site)
 
@@ -1581,6 +1612,7 @@ def test_a_library_file_linked_from_another_path_entry_is_checked_where_its_link
             {"gitmod": installed_dists.module_loaded_from(entry / "gitmod.py")},
             [str(entry), str(site)],
             _PIVOT_DIRS,
+            foresee=None,
         )
         found[layout] = _helper_written_site(keys, site)
 
@@ -1625,6 +1657,7 @@ def test_a_library_file_linked_to_a_recordless_install_outside_every_library_pat
             {"wlib": installed_dists.module_loaded_from(entry / "wlib.py")},
             [str(entry), str(libs)],
             _PIVOT_DIRS,
+            foresee=None,
         )
         found[layout] = _helper_written_site(keys, libs)
 
@@ -1675,6 +1708,7 @@ def test_a_package_file_linked_to_a_file_another_entrys_record_lists_is_not_refu
             {"pkg": installed_dists.module_loaded_from(first / "pkg" / "__init__.py")},
             [str(first), str(second)],
             _PIVOT_DIRS,
+            foresee=None,
         )
 
     copied_site = tmp_path / "copied" / "A" / "venv" / "site-packages"
@@ -1695,11 +1729,12 @@ def test_a_project_file_linked_to_an_index_file_refuses_nothing_beside_recordles
     and `project/mod.py`, a link made by hand to `site-packages/mod.py`. The stage reaches `mod`
     through the project file, as `fingerprint.reached_module_of` gives it. Neither layout refuses
     it, and both give the same keys, none: `idxmod`'s RECORD in `site-packages` lists the file
-    Pivot judged the module by (`fingerprint.judged_file`), which lies in `site-packages` in
-    both, and the project root is neither where Pivot judged it nor where it resolves. With the
-    project file as the import found it in its place, the linked layout, whose resolved path lies
-    in the cache outside every entry of the path, would find the file only in the project root,
-    which no RECORD there lists, beside `projlib`, and would refuse the stage."""
+    Pivot judged the module by (the first of `fingerprint._places`), which lies in
+    `site-packages` in both, and the project root is neither where Pivot judged it nor where it
+    resolves. With the project file as the import found it in its place, the linked layout,
+    whose resolved path lies in the cache outside every entry of the path, would find the file
+    only in the project root, which no RECORD there lists, beside `projlib`, and would refuse
+    the stage."""
     found = dict[str, installed_distributions.DistributionKeys]()
     for layout in _LAYOUTS:
         root = tmp_path / layout
@@ -1715,6 +1750,7 @@ def test_a_project_file_linked_to_an_index_file_refuses_nothing_beside_recordles
             {"mod": installed_dists.module_loaded_from(project / "mod.py")},
             [str(project), str(site)],
             _PIVOT_DIRS,
+            foresee=None,
         )
 
     nothing = installed_distributions.DistributionKeys({}, [])
@@ -1731,12 +1767,12 @@ def test_a_project_file_linked_to_an_unlisted_file_refuses_nothing_beside_record
     from a local directory, which has lost its RECORD (`_helper_recordless_root_install`), and
     `project/orphan.py`, a link made by hand to `site-packages/orphan.py`. The stage reaches
     `orphan` through the project file. Neither layout refuses it, and both give the same keys,
-    none: Pivot judges the project file at `site-packages/orphan.py` in both
-    (`fingerprint.judged_file`), where no distribution lacks a RECORD, and its resolved path lies
-    in `site-packages` or in the cache, neither of which is the project root. Judged at the
-    project file, each layout would find the file in the project root, which no RECORD lists,
-    beside `projlib`, and would refuse the stage: the copied layout where the file is a copy,
-    whose resolved path lies in `site-packages`, too."""
+    none: Pivot judges the project file at `site-packages/orphan.py` in both (the first of
+    `fingerprint._places`), where no distribution lacks a RECORD, and its resolved path lies in
+    `site-packages` or in the cache, neither of which is the project root. Judged at the project
+    file, each layout would find the file in the project root, which no RECORD lists, beside
+    `projlib`, and would refuse the stage: the copied layout where the file is a copy, whose
+    resolved path lies in `site-packages`, too."""
     found = dict[str, installed_distributions.DistributionKeys]()
     for layout in _LAYOUTS:
         root = tmp_path / layout
@@ -1757,6 +1793,7 @@ def test_a_project_file_linked_to_an_unlisted_file_refuses_nothing_beside_record
             {"orphan": installed_dists.module_loaded_from(project / "orphan.py")},
             [str(project), str(site)],
             _PIVOT_DIRS,
+            foresee=None,
         )
 
     nothing = installed_distributions.DistributionKeys({}, [])
@@ -1806,6 +1843,7 @@ def test_a_projects_egg_info_refuses_no_library_file_uv_links_into_a_cache_under
             },
             [str(project), str(site)],
             _PIVOT_DIRS,
+            foresee=None,
         )
         found[layout] = _helper_written_site(keys, site)
 
@@ -1839,6 +1877,7 @@ def test_a_recordless_root_install_refuses_a_file_uv_links_into_a_cache_under_th
             {"mod": installed_dists.module_loaded_from(site / "mod.py")},
             [str(project), str(site)],
             _PIVOT_DIRS,
+            foresee=None,
         )
 
     real_project = os.path.realpath(tmp_path / "linked-into-a-cache" / "project")
@@ -1864,8 +1903,8 @@ def test_a_project_package_linked_file_by_file_gets_the_keys_of_each_install_in_
     directory whose two files are links made by hand to the files of `site-packages/pkg`, and the
     path is the project root, then `site-packages`. The stage reaches the package `pkg` through
     `project/pkg/__init__.py`. Both layouts give the keys of `pkg` and of `pkgplugin`, with one
-    value each: Pivot judges the `__init__` file at `site-packages/pkg/__init__.py` in both
-    (`fingerprint.judged_file`), so the package's directory is `site-packages/pkg`, where
+    value each: Pivot judges the `__init__` file at `site-packages/pkg/__init__.py` in both (the
+    first of `fingerprint._places`), so the package's directory is `site-packages/pkg`, where
     `pkgplugin` has a file. Judged at the project file where it is a copy, the copied layout
     alone would take `project/pkg` as the package's directory and give the key of `pkg` alone."""
     found = dict[str, installed_distributions.DistributionKeys]()
@@ -1884,6 +1923,7 @@ def test_a_project_package_linked_file_by_file_gets_the_keys_of_each_install_in_
             {"pkg": installed_dists.module_loaded_from(project / "pkg" / "__init__.py")},
             [str(project), str(site)],
             _PIVOT_DIRS,
+            foresee=None,
         )
 
     copied_site = tmp_path / "copied" / "venv" / "site-packages"
@@ -1937,7 +1977,7 @@ def test_a_package_index_install_the_project_names_is_keyed_by_its_installed_fil
         modules = {name: _helper_package(site, name) for name in ("task_cuts", "idxlib")}
         found[layout] = [
             installed_distributions.distribution_keys(
-                modules, [str(site)], _PIVOT_DIRS, keyed_index_distributions=names
+                modules, [str(site)], _PIVOT_DIRS, foresee=None, keyed_index_distributions=names
             )
             for names in (_KEYED_TASK_CUTS, frozenset[str](), _KEYED_TASK_CUTS)
         ]
@@ -1959,13 +1999,13 @@ def test_a_change_to_a_named_index_installs_files_changes_its_key(tmp_path: path
     values = [_helper_value(site, files)]
 
     before = installed_distributions.distribution_keys(
-        modules, [str(site)], _PIVOT_DIRS, keyed_index_distributions=_KEYED_TASK_CUTS
+        modules, [str(site)], _PIVOT_DIRS, foresee=None, keyed_index_distributions=_KEYED_TASK_CUTS
     )
     (site / "task_cuts" / "__init__.py").write_text("CUTS = 2\n")
     values.append(_helper_value(site, files))
     installed_distributions.reset()
     after = installed_distributions.distribution_keys(
-        modules, [str(site)], _PIVOT_DIRS, keyed_index_distributions=_KEYED_TASK_CUTS
+        modules, [str(site)], _PIVOT_DIRS, foresee=None, keyed_index_distributions=_KEYED_TASK_CUTS
     )
 
     assert values[0] != values[1], f"the new bytes must change the file's value: {values}"
@@ -1990,7 +2030,7 @@ def test_a_named_install_from_git_is_keyed_as_it_is_without_the_name(
 
     found = [
         installed_distributions.distribution_keys(
-            modules, [str(site)], _PIVOT_DIRS, keyed_index_distributions=names
+            modules, [str(site)], _PIVOT_DIRS, foresee=None, keyed_index_distributions=names
         )
         for names in (_KEYED_TASK_CUTS, frozenset[str]())
     ]
@@ -2026,6 +2066,7 @@ def test_a_named_index_install_is_keyed_only_where_a_stage_reaches_it_or_what_it
         {reached: _helper_package(site, reached)},
         [str(site)],
         _PIVOT_DIRS,
+        foresee=None,
         keyed_index_distributions=_KEYED_TASK_CUTS,
     )
 
@@ -2074,6 +2115,7 @@ def test_a_named_index_install_without_record_is_refused_when_reached_or_require
         {reached: _helper_package(site, reached)},
         [str(site)],
         _PIVOT_DIRS,
+        foresee=None,
         keyed_index_distributions=_KEYED_TASK_CUTS,
     )
 

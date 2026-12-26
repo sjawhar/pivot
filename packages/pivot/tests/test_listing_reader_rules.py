@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from pivot import exceptions, project
-from pivot.storage import listing, restore, track
+from pivot.storage import disk, listing, restore, track
 from pivot.types import DirManifestEntry
 
 if TYPE_CHECKING:
@@ -89,9 +89,9 @@ def test_an_unreadable_committed_listing_is_named_and_passed_over_for_the_cache_
     committed.chmod(0)
     try:
         with caplog.at_level(logging.WARNING):
-            from_cache = listing.read(committed, record, cache_dir)
+            from_cache = listing.read(committed, record, cache_dir, view=disk.DISK, published=None)
         with pytest.raises(exceptions.CorruptListingError, match=r"p=out\.listing: cannot be read"):
-            listing.read(committed, record, None)
+            listing.read(committed, record, None, view=disk.DISK, published=None)
     finally:
         committed.chmod(0o644)
 

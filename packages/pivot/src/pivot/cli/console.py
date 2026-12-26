@@ -44,20 +44,26 @@ def _format_change_value(value: object, *, key: object, stage_name: str) -> str:
 
 class ExplainRowKind(NamedTuple):
     """How ``Console.explain_row`` shows a row that is no stage's explanation: its status label
-    and color, and the words ``Console.explain_summary`` counts such rows with."""
+    and color, the words ``Console.explain_summary`` counts such rows with, and the label of a
+    row of this kind whose outcome is ``waits``, where that differs from its label."""
 
     label: str
     color: str
     counted: str
+    waits_label: str | None = None
 
 
 class ExplainRow(NamedTuple):
     """A row ``--explain`` shows that is no stage's explanation: a mapped stage
-    (``Pipeline.map``) or an instance of one, with its kind and its reason."""
+    (``Pipeline.map``) or an instance of one, with its kind and its reason, and, for a mapped
+    stage the dry run shows, the outcome ``stage_decisions`` names it and the stages it waits on
+    (``cli.status.explain_rows``)."""
 
     kind: ExplainRowKind
     name: str
     reason: str
+    outcome: types.DecisionOutcome | None = None
+    waits_on: tuple[str, ...] = ()
 
 
 class Console:
@@ -175,8 +181,7 @@ class Console:
                 self._echo(f"      {self._color('(removed)', 'red')} {removed}")
 
     def explain_stage(self, explanation: StageExplanation) -> None:
-        """Print detailed explanation of why a stage would run. A stage the remote's run-cache
-        row resolves (``source``, under ``--remote-run-cache``) is a skip from that row."""
+        """Print the decision's outcome, run key, reason and input differences."""
         name = explanation["stage_name"]
         will_run = explanation["will_run"]
         is_forced = explanation["is_forced"]
@@ -184,14 +189,24 @@ class Console:
 
         self._echo(f"\nStage: {self._color(display.escape_control(name), 'bold')}")
 
-        if will_run:
+        outcome = explanation["outcome"] if "outcome" in explanation else None
+        if outcome == "cannot_run":
+            status_label = "WILL FAIL"
+        elif outcome == "waits":
+            status_label = "WAITS"
+        elif outcome == "restore":
+            status_label = "RESTORE"
+        elif outcome == "run_cache":
+            tier = "remote" if types.is_remote_hit(explanation) else "local"
+            status_label = f"RESTORE ({tier} run cache)"
+        elif will_run:
             status_label = "WILL RUN (forced)" if is_forced else "WILL RUN"
-            status_text = self._color(status_label, "green", "bold")
-        elif types.is_remote_hit(explanation):
-            status_text = self._color("SKIP (remote run cache)", "yellow")
         else:
-            status_text = self._color("SKIP", "yellow")
+            status_label = "SKIP"
+        status_text = self._color(status_label, "green" if will_run else "yellow", "bold")
         self._echo(f"  Status: {status_text}")
+        if "run_key" in explanation and explanation["run_key"] is not None:
+            self._echo(f"  Run key: {display.escape_control(explanation['run_key'])}")
 
         if reason:
             self._echo(f"  Reason: {display.terminal_message(reason)}")
@@ -225,10 +240,14 @@ class Console:
         )
 
     def explain_row(self, row: ExplainRow) -> None:
-        """Print ``row``: its name, its kind's status label in its kind's color, and its
-        reason."""
+        """Print ``row``: its name, its status label in its kind's color, and its reason. The
+        label is its kind's ``waits_label`` where it has one and the row's outcome is ``waits``,
+        else its kind's ``label``."""
         self._echo(f"\nStage: {self._color(display.escape_control(row.name), 'bold')}")
-        self._echo(f"  Status: {self._color(row.kind.label, row.kind.color)}")
+        label = row.kind.label
+        if row.outcome == "waits" and row.kind.waits_label is not None:
+            label = row.kind.waits_label
+        self._echo(f"  Status: {self._color(label, row.kind.color)}")
         self._echo(f"  Reason: {display.terminal_message(row.reason)}")
 
     def explain_summary(

@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import inspect
-from typing import TYPE_CHECKING
+import shutil
+from typing import TYPE_CHECKING, Annotated
 
-from pivot import config, loaders, status
-from pivot.registry import RegistryStageInfo
-from pivot.storage import cache, lock
-from pivot.types import ArtifactIdentity, ArtifactRef, ArtifactTag, LockData
+from pivot import compose, config, status
+from pivot.storage import cache, disk, lock, workspace
+from pivot.types import ArtifactIdentity, LockData
+from tests import helpers
 
 if TYPE_CHECKING:
     import pathlib
@@ -19,60 +19,19 @@ if TYPE_CHECKING:
     from pivot.storage.listing import HashedDirectory
 
 
-def _stage_info(
-    name: str,
-    state_dir: pathlib.Path | None,
-    *,
-    deps: dict[str, ArtifactRef] | None = None,
-    outs: list[ArtifactRef] | None = None,
-) -> RegistryStageInfo:
-    def _stage_func() -> None:
-        return None
-
-    return RegistryStageInfo(
-        func=_stage_func,
-        name=name,
-        deps=deps if deps is not None else {},
-        outs=outs if outs is not None else [],
-        incremental_inputs={},
-        params=None,
-        resources={},
-        variant=None,
-        signature=inspect.signature(_stage_func),
-        fingerprint=None,
-        params_arg_name=None,
-        state_dir=state_dir,
-        collection_params={},
-        no_fingerprint=False,
-        code_deps=[],
-        input_paths={},
-        unsafe_fingerprint=False,
-    )
+def _helper_train() -> str:
+    return "trained"
 
 
-def _directory_out(stage_name: str, key: str) -> ArtifactRef:
-    return ArtifactRef(
-        identity=ArtifactIdentity(stage_name, key),
-        format=loaders.Text(),
-        python_type=dict,
-        tag=ArtifactTag.DIRECTORY,
-    )
-
-
-def _input_dep(name: str) -> ArtifactRef:
-    return ArtifactRef(
-        identity=ArtifactIdentity(name, None),
-        format=loaders.PathOnly(),
-        python_type=str,
-        tag=ArtifactTag.INPUT,
-    )
+def _helper_images(corpus: str) -> Annotated[dict[str, str], compose.directory]:
+    return {"part.csv": corpus}
 
 
 def _hashed_tree(root: pathlib.Path) -> HashedDirectory:
     """A real one-file directory, hashed as a stage hashes a directory output or input."""
     root.mkdir(parents=True)
     (root / "part.csv").write_text("a,b\n")
-    return cache.hash_directory(root)
+    return cache.hash_directory(root, view=disk.DISK, published=None)
 
 
 def _write_lock(
@@ -80,22 +39,40 @@ def _write_lock(
     stage_name: str,
     hashed: HashedDirectory,
     *,
-    output_keys: tuple[str, ...] = (),
-    input_names: tuple[str, ...] = (),
+    output_keys: tuple[str | None, ...] = (),
+    inputs: dict[str, str] | None = None,
 ) -> None:
     """Write a stage's lock, and the listing of each directory output and input it records,
-    with the writer a run uses. An input without a path binding lives at data/raw/<name>."""
+    with the writer a run uses: an output of each of ``output_keys``, an input of each name of
+    ``inputs`` at its path there."""
     record = hashed["record"]
     lock.StageLock(stage_name, lock.get_stages_dir(state_dir)).write(
         LockData(
             code_manifest={},
             params={},
-            dep_hashes={ArtifactIdentity(name, None): record for name in input_names},
+            dep_hashes={ArtifactIdentity(name, None): record for name in inputs or {}},
             output_hashes={ArtifactIdentity(stage_name, key): record for key in output_keys},
         ),
         hashed_dirs={record["hash"]: hashed},
-        input_paths={ArtifactIdentity(name, None): f"data/raw/{name}" for name in input_names},
+        input_paths={ArtifactIdentity(name, None): path for name, path in (inputs or {}).items()},
     )
+
+
+def _helper_register(
+    pipeline: Pipeline, name: str, state_dir: pathlib.Path, *, directory: bool = False
+) -> str:
+    """Register stage ``name`` in ``pipeline`` with its locks in ``state_dir``: one that writes
+    a file, or, with ``directory``, one that reads the input `corpus` and writes a directory.
+    Returns its registered name."""
+    if directory:
+        helpers.register_test_stage(
+            _helper_images, name=name, deps={"corpus": "corpus"}, pipeline=pipeline
+        )
+    else:
+        helpers.register_test_stage(_helper_train, name=name, pipeline=pipeline)
+    registered = f"{pipeline.name}/{name}"
+    pipeline.get_stage(registered)["state_dir"] = state_dir
+    return registered
 
 
 def test_find_orphaned_lock_files_scans_each_stage_state_dir(
@@ -106,28 +83,19 @@ def test_find_orphaned_lock_files_scans_each_stage_state_dir(
     hashed = _hashed_tree(set_project_root / "tree")
     main_state_dir = set_project_root / ".pivot"
     sub_state_dir = set_project_root / "sub" / ".pivot"
-    all_stages = {
-        "main/train": _stage_info("main/train", main_state_dir),
-        "sub/train": _stage_info(
-            "sub/train",
-            sub_state_dir,
-            deps={"corpus": _input_dep("corpus")},
-            outs=[_directory_out("sub/train", "images")],
-        ),
-    }
-    _write_lock(main_state_dir, "main/train", hashed)
-    _write_lock(
-        sub_state_dir, "sub/train", hashed, output_keys=("images",), input_names=("corpus",)
-    )
+    main = _helper_register(test_pipeline, "main_train", main_state_dir)
+    sub = _helper_register(test_pipeline, "sub_train", sub_state_dir, directory=True)
+    _write_lock(main_state_dir, main, hashed)
+    _write_lock(sub_state_dir, sub, hashed, output_keys=(None,), inputs={"corpus": "corpus"})
     _write_lock(
         sub_state_dir,
         "sub/renamed_away",
         hashed,
         output_keys=("images",),
-        input_names=("old_corpus",),
+        inputs={"old_corpus": "data/raw/old_corpus"},
     )
 
-    assert status.find_orphaned_lock_files(all_stages, test_pipeline, {}, []) == [
+    assert status.find_orphaned_lock_files(test_pipeline, None) == [
         "=inputs/data%2Fraw%2Fold_corpus.listing",
         "sub/renamed_away",
         "sub/renamed_away=images.listing",
@@ -144,15 +112,11 @@ def test_find_orphaned_lock_files_includes_default_dir_with_only_custom_stages(
     default_state_dir = set_project_root / ".pivot"
     custom_state_dir = set_project_root / "custom" / ".pivot"
     monkeypatch.setattr(config, "locate_state_dir", lambda: default_state_dir)
-    all_stages = {
-        "custom/train": _stage_info(
-            "custom/train", custom_state_dir, outs=[_directory_out("custom/train", "images")]
-        )
-    }
-    _write_lock(custom_state_dir, "custom/train", hashed, output_keys=("images",))
+    custom = _helper_register(test_pipeline, "custom_train", custom_state_dir, directory=True)
+    _write_lock(custom_state_dir, custom, hashed, output_keys=(None,))
     _write_lock(default_state_dir, "deleted/train", hashed, output_keys=("images",))
 
-    assert status.find_orphaned_lock_files(all_stages, test_pipeline, {}, []) == [
+    assert status.find_orphaned_lock_files(test_pipeline, None) == [
         "deleted/train",
         "deleted/train=images.listing",
     ]
@@ -168,15 +132,13 @@ def test_find_orphaned_lock_files_detects_a_stage_moved_to_another_state_dir(
     default_state_dir = set_project_root / ".pivot"
     custom_state_dir = set_project_root / "custom" / ".pivot"
     monkeypatch.setattr(config, "locate_state_dir", lambda: default_state_dir)
-    all_stages = {
-        "train": _stage_info("train", custom_state_dir, outs=[_directory_out("train", "images")])
-    }
-    _write_lock(custom_state_dir, "train", hashed, output_keys=("images",))
-    _write_lock(default_state_dir, "train", hashed, output_keys=("images",))
+    train = _helper_register(test_pipeline, "train", custom_state_dir, directory=True)
+    _write_lock(custom_state_dir, train, hashed, output_keys=(None,))
+    _write_lock(default_state_dir, train, hashed, output_keys=(None,))
 
-    assert status.find_orphaned_lock_files(all_stages, test_pipeline, {}, []) == [
-        "train",
-        "train=images.listing",
+    assert status.find_orphaned_lock_files(test_pipeline, None) == [
+        "test/train",
+        "test/train=.listing",
     ]
 
 
@@ -194,11 +156,48 @@ def test_find_orphaned_lock_files_scans_default_dir_without_stages(
         "deleted/train",
         hashed,
         output_keys=("images",),
-        input_names=("corpus",),
+        inputs={"corpus": "data/raw/corpus"},
     )
 
-    assert status.find_orphaned_lock_files({}, test_pipeline, {}, []) == [
+    assert status.find_orphaned_lock_files(test_pipeline, None) == [
         "=inputs/data%2Fraw%2Fcorpus.listing",
         "deleted/train",
         "deleted/train=images.listing",
     ]
+
+
+def _helper_reported(pipeline: Pipeline, view: workspace.Foreseen) -> list[str]:
+    """The lock files ``pivot status`` reports for a project with no stage, read through
+    ``view``, a walk's that decided no stage."""
+    return status.find_orphaned_lock_files(
+        pipeline, status.no_walk()._replace(stores=lock.ForeseenStores(cache.Published(None), view))
+    )
+
+
+def test_find_orphaned_lock_files_reads_a_lock_link_into_a_removed_output_as_absent(
+    set_project_root: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    test_pipeline: Pipeline,
+) -> None:
+    """``.pivot/stages/old.lock`` is a symlink to ``../../data/S@a/old.lock``, and no stage is
+    named ``old``. ``data/S@a`` is the output of an old instance, which the run removes first:
+    the link then dangles, and the run's report names no ``old``. ``pivot status`` reads the
+    report through the view of that removal and names none either."""
+    default_state_dir = set_project_root / ".pivot"
+    monkeypatch.setattr(config, "locate_state_dir", lambda: default_state_dir)
+    removed = set_project_root / "data" / "S@a"
+    removed.mkdir(parents=True)
+    (removed / "old.lock").write_text("")
+    stages_dir = lock.get_stages_dir(default_state_dir)
+    stages_dir.mkdir(parents=True)
+    (stages_dir / "old.lock").symlink_to("../../data/S@a/old.lock")
+    view = workspace.Foreseen.empty()
+    view.remove([removed])
+
+    before = _helper_reported(test_pipeline, workspace.Foreseen.empty())
+    foreseen = _helper_reported(test_pipeline, view)
+    shutil.rmtree(removed)
+    after = _helper_reported(test_pipeline, workspace.Foreseen.empty())
+
+    assert before == ["old"]
+    assert foreseen == after == []

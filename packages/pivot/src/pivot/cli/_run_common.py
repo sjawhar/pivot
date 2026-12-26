@@ -30,19 +30,20 @@ from typing import (
 import anyio
 import click
 
-from pivot import config, discovery, display, hooks
+from pivot import config, discovery, display, exceptions, hooks, orphans
 from pivot.cli import _own_emit
 from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
 from pivot.engine import engine, sinks
-from pivot.executor import admission
 from pivot.executor import core as executor_core
 from pivot.types import (
+    DecisionOutcome,
     InstancesRemovedEvent,
     OnError,
     RunCacheSource,
     RunEventType,
     StageCompleteEvent,
+    StageExplanation,
     StagesExpandedEvent,
     StageStatus,
 )
@@ -54,6 +55,8 @@ if TYPE_CHECKING:
 
     import networkx as nx
 
+    from pivot.cli.console import ExplainRow
+    from pivot.cli.status import Explained
     from pivot.engine import sources as engine_sources
     from pivot.engine.types import OutputEvent, StageCompleted
     from pivot.executor import ExecutionSummary
@@ -467,15 +470,13 @@ def validate_display_mode(tui_flag: bool, as_json: bool) -> None:
         raise click.ClickException("--tui and --jsonl are mutually exclusive")
 
 
-def resolve_on_error(fail_fast: bool, keep_going: bool) -> OnError:
-    """Resolve --fail-fast / --keep-going flags to OnError enum.
-
-    Validates mutual exclusion and returns the appropriate enum value.
-    Default (neither flag) is fail-fast.
-    """
-    if fail_fast and keep_going:
-        raise click.ClickException("--fail-fast and --keep-going are mutually exclusive")
-    return OnError.KEEP_GOING if keep_going else OnError.FAIL
+def resolve_on_error(fail_fast: bool, keep_going: bool, *, explain: bool = False) -> OnError:
+    """The run's ``OnError`` of --fail-fast and --keep-going: keep-going with --keep-going alone,
+    else fail-fast (the default). The pair is a usage error (exit 2), except with
+    ``explain`` (``pivot repro --explain``), which takes it as the run that fails fast."""
+    if fail_fast and keep_going and not explain:
+        raise click.UsageError("--fail-fast and --keep-going are mutually exclusive")
+    return OnError.KEEP_GOING if keep_going and not fail_fast else OnError.FAIL
 
 
 class PlannedRun(NamedTuple):
@@ -565,20 +566,144 @@ def refused_results(refused: Mapping[str, str]) -> dict[str, ExecutionSummary]:
 
 class DryRunJsonStageOutput(TypedDict):
     """JSON output for a single stage in dry-run mode. ``source`` (under ``--remote-run-cache``
-    alone) says where a stage that would skip is resolved from (``StageExplanation.source``)."""
+    alone) says where a stage that would skip is resolved from (``StageExplanation.source``).
+    ``waits_on``: for a mapped stage the run blocks behind one it fails, the stages it waits on,
+    as ``stage_decisions`` names them."""
 
     would_run: bool
     reason: str
+    outcome: NotRequired[DecisionOutcome]
+    run_key: NotRequired[str | None]
+    waits_on: NotRequired[list[str]]
     source: NotRequired[RunCacheSource]
 
 
 class DryRunJsonOutput(TypedDict):
-    """JSON output for pivot run --dry-run --json. ``would_remove`` maps each instance of a
-    mapped stage that the run would remove, its key having left its producer's listing, to why;
+    """JSON output for pivot run --dry-run --json. ``would_remove`` maps each instance no plan
+    holds that the run removes, whose key left its producer's listing or which a stage keeps from
+    when it was mapped, as the walk decides each removal (``status.removed_instances``), to why;
     absent when the run would remove none."""
 
     stages: dict[str, DryRunJsonStageOutput]
     would_remove: NotRequired[dict[str, str]]
+
+
+def output_dry_run(
+    explanations: list[StageExplanation],
+    rows: Sequence[ExplainRow],
+    removals: Mapping[str, str],
+    *,
+    as_json: bool,
+) -> None:
+    """Render run and repro predictions as one JSON document or plain text. A stage's word in
+    the text, like its ``outcome`` in the JSON, follows its decision's outcome, with its reason in
+    parentheses: a stage whose step failed keeps its outcome, with the error as its reason. Only
+    ``would_run`` follows ``will_run``, whether the run does not take the stage as current."""
+    from pivot.cli import status as status_cli
+
+    if not (explanations or rows or removals):
+        if as_json:
+            click.echo(display.to_json(DryRunJsonOutput(stages={})))
+        else:
+            click.echo("No stages to run")
+        return
+    if as_json:
+        stages = dict[str, DryRunJsonStageOutput]()
+        for explanation in explanations:
+            stage = DryRunJsonStageOutput(
+                would_run=explanation["will_run"],
+                reason=display.redact_url_credentials(explanation["reason"]),
+            )
+            if "outcome" in explanation:
+                stage["outcome"] = explanation["outcome"]
+            if "run_key" in explanation:
+                stage["run_key"] = explanation["run_key"]
+            if "source" in explanation:
+                stage["source"] = explanation["source"]
+            stages[explanation["stage_name"]] = stage
+        for row in rows:
+            stage = DryRunJsonStageOutput(
+                would_run=status_cli.DRY_RUN_SHOWN[row.kind].would_run,
+                reason=display.redact_url_credentials(row.reason),
+            )
+            if row.outcome is not None:
+                stage["outcome"] = row.outcome
+                stage["run_key"] = None
+            if row.waits_on:
+                stage["waits_on"] = list(row.waits_on)
+            stages[row.name] = stage
+        output = DryRunJsonOutput(stages=stages)
+        if removals:
+            output["would_remove"] = dict(removals)
+        click.echo(display.to_json(output, indent=2))
+        return
+    click.echo("Would run:")
+    words: dict[DecisionOutcome, str] = {
+        "skip": "would skip",
+        "restore": "would restore",
+        "run_cache": "would restore",
+        "run": "would run",
+        "cannot_run": "would fail",
+        "waits": "would wait",
+    }
+    for explanation in explanations:
+        shown = (
+            words[explanation["outcome"]]
+            if "outcome" in explanation
+            else "would run"
+            if explanation["will_run"]
+            else "would skip"
+        )
+        name = display.escape_control(explanation["stage_name"])
+        reason = display.terminal_message(explanation["reason"])
+        click.echo(f"  {name}: {shown} ({reason})")
+    for row in rows:
+        reason = display.terminal_message(row.reason)
+        name = display.escape_control(row.name)
+        click.echo(f"  {name}: {status_cli.DRY_RUN_SHOWN[row.kind].words} ({reason})")
+    if removals:
+        click.echo("Would remove:")
+        for name, reason in removals.items():
+            click.echo(f"  {display.escape_control(name)}: {display.terminal_message(reason)}")
+
+
+def output_prediction(explained: Explained, *, explain: bool, as_json: bool, quiet: bool) -> None:
+    """Show what ``pivot run`` or ``pivot repro`` would do (``explained``). With ``explain``
+    (``--explain``), each stage's explanation, then each row, then a row for each orphaned
+    instance the run would remove. Else the dry run (``output_dry_run``), its JSON document under
+    ``as_json``, else its text, which ``quiet`` silences: each stage with what the run would do,
+    each row with its kind's words (``status_cli.DRY_RUN_SHOWN``), and each orphaned instance the
+    run would remove, with why (``orphans.orphan_reason``); nothing is removed.
+
+    Raises:
+        TargetsLeftOutError: In leave-out mode, after the output, naming each target the run
+            would leave out, as the run does; under ``quiet`` too.
+    """
+    from pivot import status as status_mod
+    from pivot.cli import console
+    from pivot.cli import status as status_cli
+
+    pipeline = cli_helpers.get_pipeline()
+    if explain:
+        status_cli.output_explain_text(
+            explained.explanations,
+            rows=[
+                *explained.rows,
+                *(
+                    console.ExplainRow(status_cli.ORPHANED_ROW, row["name"], row["reason"])
+                    for row in status_mod.orphaned_status(pipeline, explained.orphans)
+                ),
+            ],
+            will_run=sum(1 for exp in explained.explanations if exp["will_run"]),
+        )
+    elif not quiet or as_json:
+        removals = {
+            instance: orphans.orphan_reason(pipeline, stage)
+            for instance, stage in explained.orphans.items()
+        }
+        output_dry_run(explained.explanations, explained.rows, removals, as_json=as_json)
+    if explained.left_out_targets:
+        raise exceptions.TargetsLeftOutError(explained.left_out_targets)
 
 
 # ---------------------------------------------------------------------------
@@ -616,18 +741,20 @@ class JsonlSink:
                     }
                 )
             case "stage_completed":
-                # Convert to documented JSONL schema type
-                self._callback(
-                    {
-                        "type": "stage_complete",  # Matches RunEventType.STAGE_COMPLETE
-                        "stage": event["stage"],
-                        "status": event["status"].value,
-                        "reason": display.redact_url_credentials(event["reason"]),
-                        "duration_ms": event["duration_ms"],
-                        "index": event["index"],
-                        "total": event["total"],
-                    }
+                record: dict[str, object] = {
+                    "type": "stage_complete",
+                    "stage": event["stage"],
+                    "status": event["status"].value,
+                    "reason": display.redact_url_credentials(event["reason"]),
+                }
+                if "outcome" in event:
+                    record["outcome"] = event["outcome"]
+                if "run_key" in event:
+                    record["run_key"] = event["run_key"]
+                record.update(
+                    duration_ms=event["duration_ms"], index=event["index"], total=event["total"]
                 )
+                self._callback(record)
             case "pipeline_reloaded":
                 # All fields are JSON-serializable (strings and lists of strings). A new record:
                 # the event other sinks get keeps its error as it is
@@ -713,14 +840,7 @@ def convert_results(
     """
     from pivot.executor import core as executor_core
 
-    return {
-        name: executor_core.ExecutionSummary(
-            status=event["status"],
-            reason=event["reason"],
-            input_hash=event["input_hash"],
-        )
-        for name, event in stage_results.items()
-    }
+    return {name: executor_core.completion_summary(event) for name, event in stage_results.items()}
 
 
 # ---------------------------------------------------------------------------
@@ -867,9 +987,7 @@ def run_tui_with_engine(
     from pivot_tui.event_poller import EventPoller
     from pivot_tui.rpc_client_impl import RpcPivotClient
 
-    admission.refuse_hidden_dependencies(
-        discovery.import_session_root(), (), executor_core.TRACKER_CHILDREN
-    )
+    cli_helpers.refuse_as_the_tui_starts(tui=True)
     executor_core.start_resource_trackers()
     socket_ready = threading.Event()
     poller_stop = threading.Event()

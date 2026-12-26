@@ -15,7 +15,7 @@ import pandas as pd
 import pytest
 import yaml
 
-from pivot import exceptions, fingerprint, loaders, stage_def, types
+from pivot import exceptions, fingerprint, loaders, stage_code, stage_def, types
 from pivot.compose import (
     SINGLE_OUTPUT_KEY,
     ArtifactHandle,
@@ -39,8 +39,8 @@ from pivot.config import io as config_io
 from pivot.executor import core as executor_core
 from pivot.executor import worker
 from pivot.executor.worker import _reconstruct_list_kwargs
-from pivot.registry import RegistryStageInfo, _compute_fingerprint
-from pivot.storage import cache, listing, lock
+from pivot.registry import RegistryStageInfo, compute_fingerprint
+from pivot.storage import cache, disk, listing, lock
 from pivot.storage import store as store_mod
 from tests import deep_input_support, helpers
 from tests import recursion_gc_support as recursion_support
@@ -1543,8 +1543,8 @@ def test_output_loader_change_detected(
     merges loader keys by class name only, so two CSV outputs with different
     configs clobber each other's config hash.
     """
-    fp_before = _compute_fingerprint("s", _make_stage_info(_dummy_stage, outs=before_outs)).manifest
-    fp_after = _compute_fingerprint("s", _make_stage_info(_dummy_stage, outs=after_outs)).manifest
+    fp_before = compute_fingerprint("s", _make_stage_info(_dummy_stage, outs=before_outs)).manifest
+    fp_after = compute_fingerprint("s", _make_stage_info(_dummy_stage, outs=after_outs)).manifest
     assert fp_before != fp_after
 
 
@@ -1564,8 +1564,8 @@ def test_output_tag_change_changes_the_fingerprint(after_tag: types.ArtifactTag)
     before = _make_out("a", loaders.YAML())
     after = _make_out("a", loaders.YAML(), tag=after_tag)
 
-    fp_before = _compute_fingerprint("s", _make_stage_info(_dummy_stage, outs=[before])).manifest
-    fp_after = _compute_fingerprint("s", _make_stage_info(_dummy_stage, outs=[after])).manifest
+    fp_before = compute_fingerprint("s", _make_stage_info(_dummy_stage, outs=[before])).manifest
+    fp_after = compute_fingerprint("s", _make_stage_info(_dummy_stage, outs=[after])).manifest
 
     assert fp_before != fp_after
 
@@ -1586,7 +1586,7 @@ def test_no_fingerprint_output_loader_collision(set_project_root: pathlib.Path) 
         set_project_root, _NO_FINGERPRINT_OUTPUT_STAGE, "nofp_stages"
     ).nofp_stage
 
-    fp_before = _compute_fingerprint(
+    fp_before = compute_fingerprint(
         "s",
         _make_stage_info(
             nofp_stage,
@@ -1597,7 +1597,7 @@ def test_no_fingerprint_output_loader_collision(set_project_root: pathlib.Path) 
             no_fingerprint=True,
         ),
     ).manifest
-    fp_after = _compute_fingerprint(
+    fp_after = compute_fingerprint(
         "s",
         _make_stage_info(
             nofp_stage,
@@ -1614,7 +1614,7 @@ def test_no_fingerprint_output_loader_collision(set_project_root: pathlib.Path) 
 
 def test_dep_loader_config_collision() -> None:
     """Two deps with same loader class but different configs must both be fingerprinted."""
-    fp_before = _compute_fingerprint(
+    fp_before = compute_fingerprint(
         "s",
         _make_stage_info(
             _dummy_stage,
@@ -1624,7 +1624,7 @@ def test_dep_loader_config_collision() -> None:
             },
         ),
     ).manifest
-    fp_after = _compute_fingerprint(
+    fp_after = compute_fingerprint(
         "s",
         _make_stage_info(
             _dummy_stage,
@@ -1777,7 +1777,7 @@ def test_cross_pipeline_input_identity_not_qualified(tmp_path: pathlib.Path) -> 
 # --- @no_fingerprint decorator stacking ---
 
 # A `@no_fingerprint` stage hashes the file that defines it, which must be a file of the
-# project (`registry.code_files`), so these stages are written into the temporary project.
+# project (`code_files.code_files`), so these stages are written into the temporary project.
 _NO_FINGERPRINT_STAGES = """\
 from typing import Annotated
 
@@ -2208,9 +2208,10 @@ def _helper_execute_compose_stage(
         input_bindings=pipeline.input_bindings,
         checkout_modes=[cache.CheckoutMode.COPY],
     )
+    registered = pipeline.get_stage(stage_name)
     stage_info = executor_core.prepare_worker_info(
-        pipeline.get_stage(stage_name),
-        pipeline,
+        registered,
+        stage_code.stage_code(pipeline, registered, tmp_path, foresee=None),
         overrides={},
         run_id="test_run",
         force=False,
@@ -2218,7 +2219,6 @@ def _helper_execute_compose_stage(
         project_root=tmp_path,
         default_state_dir=tmp_path / ".pivot",
         store_spec=store_spec,
-        pickle_trials={},
     )
     return worker.execute_stage(stage_name, stage_info, cache_dir, output_queue)
 
@@ -2251,11 +2251,17 @@ def test_stage_returning_path_takes_ownership_of_file_and_directory(
     stage_lock = lock.StageLock(
         "pathret/_helper_path_write_dir", lock.get_stages_dir(tmp_path / ".pivot")
     )
-    dir_lock = stage_lock.read()
+    dir_lock = stage_lock.read(foresee=None)
     assert dir_lock is not None, "Directory-returning stage should write a lock file"
     dir_identity, dir_hash = next(iter(dir_lock["output_hashes"].items()))
     assert types.is_dir_hash(dir_hash), "Directory output should be recorded as a listing record"
-    members = listing.read(stage_lock.output_listing_path(dir_identity), dir_hash, None)
+    members = listing.read(
+        stage_lock.output_listing_path(dir_identity),
+        dir_hash,
+        None,
+        view=disk.DISK,
+        published=None,
+    )
     assert sorted(entry["relpath"] for entry in members["files"]) == ["a.txt", "sub/b.txt"]
 
     read_result = _helper_execute_compose_stage(

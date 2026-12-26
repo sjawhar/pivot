@@ -21,20 +21,23 @@ import threading
 import time
 import types
 import uuid
+import warnings
 import zipfile
 import zipimport
 from collections.abc import Callable, Mapping, Sequence
 from importlib import _bootstrap_external
-from typing import cast, final, override
+from typing import Any, cast, final, override
 
+import psutil
 import pytest
 import xxhash
-from tests import helpers
+from tests import helpers, test_import_origin
 from tests.fingerprint import source_races
 
 from pivot import discovery, exceptions, fingerprint, loaded_source, skip
 from pivot.executor import core as executor_core
 from pivot.executor import worker
+from pivot.storage import disk
 
 pytestmark = pytest.mark.usefixtures("isolated_record")
 
@@ -477,6 +480,13 @@ def _unseen(why: str) -> str:
     return loaded_source._unseen_reason(why)
 
 
+def _start_at(monkeypatch: pytest.MonkeyPatch, started: int) -> None:
+    """Make `started` the start this process reads, with no step of the wall clock since Pivot's
+    import."""
+    start = loaded_source._Start(started, started)
+    monkeypatch.setattr(loaded_source, "_process_start_ns", lambda: start)
+
+
 def _loader_named(loader_class: type) -> str:
     return f"its loader, {loader_class.__module__}.{loader_class.__qualname__}"
 
@@ -498,6 +508,89 @@ def test_a_module_imported_before_the_recorder_is_recorded_from_its_unchanged_fi
 
     assert loaded_source.digests()[module.__name__] == _text(path, data)
     assert '"v1"' in loaded_source.getsource(module.value)
+
+
+def test_judging_a_preloaded_module_repeats_none_of_its_syntax_warnings(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A module imported before the recorder, whose text CPython warns about (an invalid escape
+    sequence), showed that SyntaxWarning at its import. Judging it (`record_unseen_modules`),
+    which compiles its bytes and parses them for its claim, records it from its file and shows
+    no warning again."""
+    path = tmp_path / "preloaded.py"
+    data = b'PATTERN = "\\d"\n'
+    path.write_bytes(data)
+    module = helpers.import_before_recorder(path, monkeypatch)
+    _started_now(monkeypatch)
+    # A parse is kept by the bytes: these may be kept from an earlier test of this process.
+    loaded_source._parsed_source.cache_clear()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        loaded_source.record_unseen_modules()
+
+    assert loaded_source.digests()[module.__name__] == _text(path, data)
+    assert [str(item.message) for item in caught if item.category is SyntaxWarning] == []
+
+
+@final
+class _ReportingLock:
+    """A lock that sets `blocked` when a thread finds it held, before that thread waits for it."""
+
+    def __init__(self, blocked: threading.Event) -> None:
+        self._lock = threading.Lock()
+        self._blocked = blocked
+
+    def __enter__(self) -> None:
+        if not self._lock.acquire(blocking=False):
+            self._blocked.set()
+            self._lock.acquire()
+
+    def __exit__(self, *_exc: object) -> None:
+        self._lock.release()
+
+
+def test_a_compile_and_a_parse_on_two_threads_at_once_leave_the_warning_filters_as_they_were(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pivot compiles a module's bytes (`_compiled_source`) and parses them (`_parsed_source`)
+    with warnings ignored, which `warnings.catch_warnings` does by saving the process's filters
+    and putting them back after. A compile and a parse on two threads, the compile ending once
+    the parse has begun, leave the filters as they were before both, with no ignore-all filter
+    left to lose a user thread's warnings: the parse waits for the compile to end."""
+    settled, compiled_inside = threading.Event(), threading.Event()
+    compile_on, parse_on = threading.Event(), threading.Event()
+    monkeypatch.setattr(loaded_source, "_IGNORING_WARNINGS", _ReportingLock(settled))
+    real = warnings.simplefilter
+
+    def pausing(*arguments: Any, **keywords: Any) -> None:
+        real(*arguments, **keywords)
+        if threading.current_thread() is compiling:
+            compiled_inside.set()
+            compile_on.wait(timeout=60)
+        elif threading.current_thread() is parsing:
+            settled.set()
+            parse_on.wait(timeout=60)
+
+    compiling = threading.Thread(target=loaded_source._compiled_source, args=(b"x = 1\n", "x.py"))
+    parsing = threading.Thread(target=loaded_source._parsed_source, args=(b"y = 2\n",))
+    loaded_source._parsed_source.cache_clear()
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        before = list(warnings.filters)
+        monkeypatch.setattr(warnings, "simplefilter", pausing)
+        compiling.start()
+        assert compiled_inside.wait(timeout=60)
+        parsing.start()
+        # The parse has begun once it ignores warnings itself or waits for the compile's lock.
+        assert settled.wait(timeout=60)
+        compile_on.set()
+        compiling.join(timeout=60)
+        parse_on.set()
+        parsing.join(timeout=60)
+        after = list(warnings.filters)
+
+    assert after == before
 
 
 def test_an_unchanged_preloaded_file_does_not_authorize_a_function_compiled_from_other_text(
@@ -974,11 +1067,16 @@ def test_a_module_whose_file_changed_since_the_process_started_is_unreadable(
 ) -> None:
     """The file was written after this process started, as an edit during a run's startup is, so
     Pivot cannot show the module holds the file's code: it is unreadable, a stage that uses it is
-    never reused, and the reason is logged once per process, not once per stage."""
+    never reused, and the reason is logged once per process, not once per stage. The start is
+    read as Pivot reads it where the wall clock has not stepped back since its import, which a
+    step of this host's clock would otherwise widen past the write."""
     path = tmp_path / "preloaded.py"
     path.write_text('def value():\n    return "v1"\n')
     module = helpers.import_before_recorder(path, monkeypatch)
     name = module.__name__
+    started = loaded_source._process_start_ns()
+    assert started is not None
+    _start_at(monkeypatch, started.earliest)
 
     loaded_source.record_unseen_modules()
 
@@ -1467,17 +1565,44 @@ def test_bytecode_written_after_the_process_started(
     path.write_bytes(data)
     time.sleep(2 * loaded_source._CHANGE_TIME_SLACK_NS / 1e9)
     started = time.time_ns()
-    monkeypatch.setattr(loaded_source, "_process_start_ns", lambda: started)
+    _start_at(monkeypatch, started)
     py_compile.compile(str(path), invalidation_mode=mode)
     module = helpers.import_before_recorder(path, monkeypatch)
 
     loaded_source.record_unseen_modules()
 
     assert loaded_source.digests()[module.__name__] == (
-        _text(path, data)
-        if trusted
-        else f"{path.resolve()}\0\0{_unseen('its bytecode file changed after this process started')}"
+        _text(path, data) if trusted else f"{path.resolve()}\0\0{_unseen(_BYTECODE_CHANGED)}"
     )
+
+
+_BYTECODE_CHANGED = "its bytecode file changed less than 2 s before this process started, or since"
+
+
+def test_bytecode_changed_just_before_the_start_is_not_said_to_change_after_it(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bytecode beside `stale.py` was compiled from an older text of it and written again
+    0.5 s before the process started, while the source stayed unchanged for longer: CPython
+    rejects that bytecode, but Pivot cannot show the import saw no other file there. The reason
+    says the bytecode changed less than 2 s before the start, or since, not that it changed
+    after the start."""
+    path = tmp_path / "stale.py"
+    path.write_bytes(b'def value():\n    return "old"\n')
+    py_compile.compile(str(path))
+    cached = pathlib.Path(importlib.util.cache_from_source(str(path)))
+    data = b'def value():\n    return "current, longer"\n'
+    path.write_bytes(data)
+    time.sleep(loaded_source._CHANGE_TIME_SLACK_NS / 1e9)
+    cached.write_bytes(cached.read_bytes())
+    written = cached.stat().st_ctime_ns
+    _start_at(monkeypatch, written + 500_000_000)
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    module = helpers.import_before_recorder(path, monkeypatch)
+
+    loaded_source.record_unseen_modules()
+
+    assert _reason(module.__name__) == _unseen(_BYTECODE_CHANGED)
 
 
 def test_a_module_imported_without_bytecode_is_recorded_unless_bytecode_was_removed(
@@ -1494,7 +1619,7 @@ def test_a_module_imported_without_bytecode_is_recorded_unless_bytecode_was_remo
     py_compile.compile(str(removed), invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
     time.sleep(2 * loaded_source._CHANGE_TIME_SLACK_NS / 1e9)
     started = time.time_ns()
-    monkeypatch.setattr(loaded_source, "_process_start_ns", lambda: started)
+    _start_at(monkeypatch, started)
     pathlib.Path(importlib.util.cache_from_source(str(removed))).unlink()
     monkeypatch.setattr(sys, "dont_write_bytecode", True)
     kept_module = helpers.import_before_recorder(kept, monkeypatch)
@@ -1504,7 +1629,7 @@ def test_a_module_imported_without_bytecode_is_recorded_unless_bytecode_was_remo
 
     assert loaded_source.digests()[kept_module.__name__] == _text(kept, b"VALUE = 1\n")
     assert _reason(removed_module.__name__) == _unseen(
-        "its bytecode directory changed after this process started"
+        "its bytecode directory changed less than 2 s before this process started, or since"
     )
 
 
@@ -1557,15 +1682,16 @@ def test_process_start_is_never_after_the_process_started() -> None:
             sys.executable,
             "-c",
             "import time\nnow = time.time_ns()\nfrom pivot import loaded_source\n"
-            + "print(now, loaded_source._process_start_ns())",
+            + "started = loaded_source._process_start_ns()\n"
+            + "print(now, started.earliest, started.latest)",
         ],
         capture_output=True,
         text=True,
         check=True,
     )
-    now, started = (int(field) for field in done.stdout.split())
+    now, earliest, latest = (int(field) for field in done.stdout.split())
 
-    assert before - loaded_source._CHANGE_TIME_SLACK_NS <= started <= now
+    assert before - loaded_source._CHANGE_TIME_SLACK_NS <= earliest <= latest <= now
 
 
 def test_a_forward_clock_step_after_an_edit_cannot_show_the_edit_came_before_the_start(
@@ -1573,8 +1699,10 @@ def test_a_forward_clock_step_after_an_edit_cannot_show_the_edit_came_before_the
 ) -> None:
     """The module was imported when the process started and its file was edited 0.1 s later;
     then the wall clock stepped 1.9 s forward (an NTP step), which moves a start computed from the
-    wall clock 1.9 s later, past the edit. Inside the 2 s margin the file still counts as changed
-    since the start: the module holds v1, the file v2, and the record is not the file's bytes."""
+    wall clock 1.9 s later, past the edit. The edit's change time is then inside the 2 s margin
+    before that start, so the file is not trusted: the module holds v1, the file v2, the record is
+    not the file's bytes, and its reason says only what the change time shows, too close to the
+    start to tell whether the edit came before it or while the process ran."""
     path = tmp_path / "stepped.py"
     path.write_text('def value():\n    return "v1"\n')
     monkeypatch.setattr(sys, "dont_write_bytecode", True)
@@ -1582,26 +1710,31 @@ def test_a_forward_clock_step_after_an_edit_cannot_show_the_edit_came_before_the
     path.write_text('def value():\n    return "v2, edited"\n')
     edited = max(path.stat().st_ctime_ns, path.lstat().st_ctime_ns)
     started = edited - 100_000_000 + 1_900_000_000
-    monkeypatch.setattr(loaded_source, "_process_start_ns", lambda: started)
+    _start_at(monkeypatch, started)
 
     loaded_source.record_unseen_modules()
 
     assert module.value() == "v1"
-    assert _reason(module.__name__) == _unseen("its file changed after this process started")
+    assert _reason(module.__name__) == _unseen(loaded_source._CHANGED_BEFORE_START)
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads the boot clock")
 @pytest.mark.parametrize(
-    ("step_s", "earlier_s"), [(5, 5), (-5, 0)], ids=["forward-step", "backward-step"]
+    ("step_s", "earliest_s", "latest_s"),
+    [(5, 5, 5), (-5, 0, -5)],
+    ids=["forward-step", "backward-step"],
 )
-def test_a_step_of_the_wall_clock_after_import_never_moves_the_start_later(
-    monkeypatch: pytest.MonkeyPatch, step_s: int, earlier_s: int
+def test_a_step_of_the_wall_clock_after_import_never_moves_the_earliest_start_later(
+    monkeypatch: pytest.MonkeyPatch, step_s: int, earliest_s: int, latest_s: int
 ) -> None:
     """The start is the boot's wall-clock time plus the time from boot to the start. A forward
     step of the wall clock after Pivot was imported would move it later by the step, so an edit
-    made before the step could read as older than the start: the boot's wall-clock time stays as
-    it was at import. A backward step moves the start earlier, which only makes more files count
-    as changed since it."""
+    made before the step could read as older than the start: both bounds keep the boot's
+    wall-clock time as it was at import. A backward step moves the earliest bound before the
+    start the import read, by the step, so an edit stamped after the step reads as after the
+    start, and leaves the latest bound where the import read it, so an edit stamped before the
+    step just before the start reads as at the start. Each is how much earlier than with no step
+    the bound is, both from one reading of the clocks."""
     # Both calls read one instant: the wall clock, the boot clock and the process start are fixed.
     wall_ns = time.time_ns()
     boot_clock_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
@@ -1626,7 +1759,40 @@ def test_a_step_of_the_wall_clock_after_import_never_moves_the_start_later(
     stepped = loaded_source._process_start_ns()
 
     assert started is not None and stepped is not None
-    assert started - stepped == earlier_s * 1_000_000_000, (started, stepped)
+    assert (started.earliest - stepped.earliest, started.latest - stepped.latest) == (
+        earliest_s * 1_000_000_000,
+        latest_s * 1_000_000_000,
+    ), (started, stepped)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads the boot clock")
+def test_a_backward_step_after_the_start_is_read_leaves_an_edit_after_the_start_after_it(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The file is edited after this process started; the wall clock then steps back, past the
+    edit, after Pivot read the start for its judgement of the modules no recorder saw and before
+    it judges this one. The edit's change time is past the start as read, so its reason says it
+    changed after the start: the start's bounds come from one reading of the clocks, and the step
+    after that reading moves neither."""
+    path = tmp_path / "edited.py"
+    path.write_text('def value():\n    return "v1"\n')
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    module = helpers.import_before_recorder(path, monkeypatch)
+    edited = max(path.stat().st_ctime_ns, path.lstat().st_ctime_ns)
+    back = edited - int(psutil.Process().create_time() * 1_000_000_000) + 1_000_000_000
+    read_start = loaded_source._process_start_ns
+    real_time_ns = time.time_ns
+
+    def read_then_step_back() -> object:
+        started = read_start()
+        monkeypatch.setattr(time, "time_ns", lambda: real_time_ns() - back)
+        return started
+
+    monkeypatch.setattr(loaded_source, "_process_start_ns", read_then_step_back)
+
+    loaded_source.record_unseen_modules()
+
+    assert _reason(module.__name__) == _unseen(loaded_source._CHANGED_AFTER_START)
 
 
 def test_a_forked_process_cannot_vouch_for_modules_its_parent_loaded() -> None:
@@ -1664,7 +1830,10 @@ def test_a_worker_judges_the_modules_it_imported_before_its_initializer(
         [
             sys.executable,
             "-c",
-            f"import os, pathlib, sys\nsys.path.insert(0, {str(tmp_path)!r})\n"
+            f"import os, pathlib, sys, time\nsys.path.insert(0, {str(tmp_path)!r})\n"
+            # The change time must fall a clock tick past the start Pivot reads, which can be a tick
+            # early, and the kernel's coarse clock can stamp it up to a tick before the write.
+            + f"time.sleep({2 * loaded_source._START_TICK_NS / 1e9})\n"
             + f"pathlib.Path({str(path)!r}).write_text('VALUE = 1\\n')\n"
             + "import worker_preloaded\nfrom pivot import loaded_source\n"
             + "from pivot.executor import core\ncore._init_worker(os.getppid(), None, {})\n"
@@ -2181,9 +2350,28 @@ def test_source_ownership_follows_the_loaded_module_object(
         loaded_source.record_unseen_modules()
         assert name not in loaded_source.digests()
     path.write_bytes(source_races.EDITED)
-    assert loaded_source.changed_files(old_snapshot) == [str(path)]
+    assert loaded_source.changed_files(old_snapshot, disk.DISK) == [str(path)]
     assert loaded_source.check_stage({}, (), {name}, "", None) == ([], [])
     assert loaded_source.token() == loaded_source._token_of(loaded_source.digests())
+
+
+def test_a_snapshot_file_with_no_record_that_became_a_fifo_is_changed_without_waiting(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A pipeline's snapshot names a file this process holds no record of, which `changed_files`
+    reads from the disk. A FIFO there is refused at once and counted changed, where a plain open
+    would wait for a writer."""
+    path = tmp_path / "gone.py"
+    os.mkfifo(path)
+    assert loaded_source.digest(str(path)) is None
+
+    changed = helpers.call_without_waiting(
+        lambda: loaded_source.changed_files(frozenset({(str(path), "0" * 16)}), disk.DISK),
+        lambda: helpers.free_fifo(path),
+        timeout=10,
+    )
+
+    assert changed == [str(path)]
 
 
 @pytest.mark.parametrize("replacement", ["absent", "not-module", "same-path", "other-path"])
@@ -2891,6 +3079,126 @@ def test_repeated_reloads_without_prune_release_dead_run_bytes_and_markers(
     assert digests[-1] in marker_digests, "latest class marker should remain live"
     assert loaded_source.getsource(module.value) == "def value() -> int:\n    return 4\n"
     assert loaded_source.getsource(module.Worker) == "class Worker:\n    VERSION = 4\n"
-    assert loaded_source.modules_without_one_run({str(path), resolved}) == {name}, (
-        "compacted tombstones must keep reporting the reloaded module"
-    )
+    assert loaded_source.modules_without_one_run(
+        {str(path), resolved}, resolve=os.path.realpath
+    ) == {name}, "compacted tombstones must keep reporting the reloaded module"
+
+
+# A held module a worker imports from elsewhere, by why it does: the files below the root, each
+# text formatted with `taken`, the directory `other` that a worker's `sys.path` puts before the
+# library; the modules the program holds, from `program`, the last the one its stage names; and
+# the texts its refusal holds, each formatted with the root and `stdlib`, the directory of
+# Python's own modules, and the texts it lacks. `startup` is on `PYTHONPATH`, so a
+# `sitecustomize` there runs at a worker's startup.
+_WORKER_ELSEWHERE = [
+    pytest.param(
+        {
+            "program/vr_su.py": "",
+            "other/vr_su.py": "",
+            "startup/vr_su.py": "",
+            "startup/sitecustomize.py": "import vr_su\n",
+        },
+        ("vr_su",),
+        (
+            "module 'vr_su' is {root}/program/vr_su.py in this process, but a worker's "
+            + "interpreter imports it at startup (a `.pth` file, `sitecustomize` or "
+            + "`usercustomize`) from {root}/startup/vr_su.py",
+            "Fix: keep the module that interpreter startup imports out of every stage's output",
+        ),
+        ("Pivot could not confirm this", "Python's own file loaders"),
+        id="imported-at-startup",
+    ),
+    pytest.param(
+        {"program/argparse.py": ""},
+        ("argparse",),
+        (
+            "module 'argparse' is {root}/program/argparse.py in this process, but a worker "
+            + "would import {stdlib}/argparse.py",
+        ),
+        ("at startup", "Pivot could not confirm this", "Python's own file loaders"),
+        id="imported-by-the-worker-start-outside-site",
+    ),
+    pytest.param(
+        {
+            "program/vr_od/__init__.py": "",
+            "program/vr_od/m.py": "",
+            "other/vr_od/__init__.py": "import os\n\nos._exit(3)\n",
+            "other/vr_od/m.py": "",
+        },
+        ("vr_od", "vr_od.m"),
+        ("but a worker would import {root}/other/vr_od/m.py (Pivot could not confirm this: ",),
+        ("at startup", "Python's own file loaders"),
+        id="imported-with-no-answer",
+    ),
+    pytest.param(
+        {
+            "program/vr_nm/__init__.py": "",
+            "program/vr_nm/y.py": "",
+            "other/vr_nm/__init__.py": "",
+            "other/vr_nm/y.py": "",
+            "startup/sitecustomize.py": test_import_origin._NOTED_HOOK,
+        },
+        ("vr_nm", "vr_nm.y"),
+        (
+            "but a worker would import {root}/other/vr_nm/y.py (Pivot could not confirm this: "
+            + "module 'vr_nm' loads through sitecustomize.OwnData",
+            "Fix: load the module each note above names through one of Python's own file loaders",
+        ),
+        ("at startup",),
+        id="loaded-by-a-loader-pivot-cannot-measure",
+    ),
+]
+
+
+@pytest.mark.parametrize(("files", "held", "holds", "lacks"), _WORKER_ELSEWHERE)
+def test_a_refusal_says_why_a_worker_imports_the_held_module_from_elsewhere(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    files: dict[str, str],
+    held: tuple[str, ...],
+    holds: tuple[str, ...],
+    lacks: tuple[str, ...],
+) -> None:
+    """The program holds the modules `held` from `program`, and the interpreter Pivot starts as
+    a worker starts confirms that a worker imports the last from elsewhere. One that
+    interpreter's site startup imports (a `.pth` file, `sitecustomize` or `usercustomize`) is
+    named so, with the fix of keeping it out of every stage's output; one the worker's own start
+    imports outside site's startup, as loky's start imports `argparse`, is named as any module a
+    worker imports, as is one whose package's import gave no answer; one loaded through a loader
+    Pivot cannot measure gets the fix of loading it through Python's own."""
+    root = tmp_path.resolve()
+    (root / "startup").mkdir()
+    for relative, text in files.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text.format(taken=str(root / "other")))
+    stdlib = os.path.dirname(os.__file__)
+    monkeypatch.setenv("PYTHONPATH", str(root / "startup"))
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    library = list(sys.path)
+    monkeypatch.setattr(sys, "path", [str(root / "program"), *library])
+    for name in held:
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    importlib.invalidate_caches()
+    try:
+        modules = {name: importlib.import_module(name) for name in held}
+        monkeypatch.setattr(loaded_source, "_held", modules)
+        monkeypatch.setattr(sys, "path", [str(root / "other"), *library])
+        monkeypatch.setattr(loaded_source, "_confirmed", type(loaded_source._confirmed)())
+        monkeypatch.setattr(loaded_source, "_confirmed_held", type(loaded_source._confirmed_held)())
+        with (
+            pytest.raises(exceptions.StageDefinitionError) as raised,
+            fingerprint.stage_fingerprint_scope("p/s", None),
+        ):
+            loaded_source.check_worker_imports({f"module:{held[-1]}": ""}, ())
+    finally:
+        for name in held:
+            sys.modules.pop(name, None)
+
+    message = str(raised.value)
+    for text in holds:
+        assert text.format(root=root, stdlib=stdlib) in message, message
+    for text in lacks:
+        assert text not in message, message

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import logging
+import os
 import posixpath
+import shutil
 import sys
 import threading
 from typing import TYPE_CHECKING
@@ -10,9 +13,9 @@ from typing import TYPE_CHECKING
 import pytest
 import yaml
 
-from pivot import exceptions, project, yaml_config
+from pivot import decision_inputs, exceptions, explain, project, skip, yaml_config
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, listing, lock
+from pivot.storage import cache, disk, listing, lock, store, workspace
 from pivot.types import (
     ArtifactIdentity,
     DepEntry,
@@ -23,10 +26,10 @@ from pivot.types import (
     OutEntry,
     StorageLockData,
 )
-from tests import deep_input_support, recursion_gc_cases, recursion_gc_support, xxh64_forge
+from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support, xxh64_forge
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator
     from pathlib import Path
 
     from pytest_mock import MockerFixture
@@ -84,7 +87,7 @@ def test_lock_file_read(set_project_root: Path) -> None:
     )
 
     stage_lock.write(data)
-    result = stage_lock.read()
+    result = stage_lock.read(foresee=None)
 
     assert result == data
 
@@ -93,7 +96,7 @@ def test_lock_file_read_missing(tmp_path: Path) -> None:
     """Reading non-existent lock file returns None."""
     stage_lock = lock.StageLock("missing", tmp_path)
 
-    result = stage_lock.read()
+    result = stage_lock.read(foresee=None)
 
     assert result is None
 
@@ -116,7 +119,7 @@ def test_manifest_preservation(tmp_path: Path) -> None:
         output_hashes={},
     )
     stage_lock.write(data)
-    result = stage_lock.read()
+    result = stage_lock.read(foresee=None)
 
     assert result is not None
     assert result["code_manifest"] == manifest
@@ -151,7 +154,7 @@ def test_parallel_lock_writes(tmp_path: Path) -> None:
 
     for name in stages:
         stage_lock = lock.StageLock(name, tmp_path)
-        result = stage_lock.read()
+        result = stage_lock.read(foresee=None)
         assert result == LockData(
             code_manifest={f"self:{name}": f"hash_{name}"},
             params={},
@@ -290,7 +293,7 @@ def test_concurrent_same_stage_writes(tmp_path: Path) -> None:
     assert not errors, f"Errors during concurrent writes: {errors}"
 
     stage_lock = lock.StageLock("shared", tmp_path)
-    final = stage_lock.read()
+    final = stage_lock.read(foresee=None)
     assert final is not None
     assert final["params"]["thread_id"] in range(20), (
         "Final value should be from one of the threads"
@@ -306,7 +309,7 @@ def test_read_corrupted_non_dict_returns_none(tmp_path: Path) -> None:
     stage_lock.path.parent.mkdir(parents=True, exist_ok=True)
     stage_lock.path.write_text("just a string\n")
 
-    result = stage_lock.read()
+    result = stage_lock.read(foresee=None)
 
     assert result is None
 
@@ -317,7 +320,7 @@ def test_read_corrupted_list_returns_none(tmp_path: Path) -> None:
     stage_lock.path.parent.mkdir(parents=True, exist_ok=True)
     stage_lock.path.write_text("- item1\n- item2\n")
 
-    result = stage_lock.read()
+    result = stage_lock.read(foresee=None)
 
     assert result is None
 
@@ -328,7 +331,7 @@ def test_read_binary_garbage_returns_none(tmp_path: Path) -> None:
     stage_lock.path.parent.mkdir(parents=True, exist_ok=True)
     stage_lock.path.write_bytes(b"\xff\xfe\x00\x01\x80\x81")
 
-    result = stage_lock.read()
+    result = stage_lock.read(foresee=None)
 
     assert result is None
 
@@ -339,7 +342,7 @@ def test_read_invalid_yaml_returns_none(tmp_path: Path) -> None:
     stage_lock.path.parent.mkdir(parents=True, exist_ok=True)
     stage_lock.path.write_text("key: [unclosed bracket\n")
 
-    result = stage_lock.read()
+    result = stage_lock.read(foresee=None)
 
     assert result is None
 
@@ -350,7 +353,7 @@ def test_read_empty_file_returns_none(tmp_path: Path) -> None:
     stage_lock.path.parent.mkdir(parents=True, exist_ok=True)
     stage_lock.path.write_text("")
 
-    result = stage_lock.read()
+    result = stage_lock.read(foresee=None)
 
     assert result is None
 
@@ -377,7 +380,7 @@ def test_read_lock_with_dep_generations_ignored(tmp_path: Path) -> None:
         + "code_manifest: {}\nparams: {}\ndeps: []\nouts: []\ndep_generations: {}\n"
     )
 
-    result = stage_lock.read()
+    result = stage_lock.read(foresee=None)
 
     assert result is not None
     assert "dep_generations" not in result
@@ -393,7 +396,7 @@ def test_read_lock_with_extra_keys_accepted(tmp_path: Path) -> None:
         + "future_key: some_value\nanother_new_field: 123\n"
     )
 
-    result = stage_lock.read()
+    result = stage_lock.read(foresee=None)
 
     assert result is not None
     assert result["code_manifest"] == {}
@@ -431,7 +434,7 @@ def test_lock_read_treats_wrongly_typed_identity_fields_as_missing(
     stage_lock = lock.StageLock("p/stage", tmp_path)
     stage_lock.path.parent.mkdir(parents=True)
     stage_lock.path.write_text(yaml.safe_dump(document))
-    assert stage_lock.read() is None
+    assert stage_lock.read(foresee=None) is None
 
 
 @pytest.mark.parametrize(
@@ -455,7 +458,7 @@ def test_lock_read_treats_non_mapping_manifest_or_params_as_missing(
         "outs": [],
     }
     stage_lock.path.write_text(yaml.safe_dump(document))
-    assert stage_lock.read() is None
+    assert stage_lock.read(foresee=None) is None
 
 
 _DEP: dict[str, object] = {"producer": "p/a", "key": None, "hash": "0123456789abcdef"}
@@ -592,7 +595,7 @@ def test_lock_read_treats_invalid_fields_as_missing_and_names_them(
     stage_lock.path.write_text(yaml.safe_dump({**base, **document}))
 
     with caplog.at_level(logging.DEBUG, logger="pivot.storage.lock"):
-        assert stage_lock.read() is None
+        assert stage_lock.read(foresee=None) is None
 
     assert any(field in record.getMessage() for record in caplog.records), caplog.text
 
@@ -626,8 +629,8 @@ def test_old_schema_lock_is_read_as_it_is_with_one_warning_naming_it(
     record = listing.record_of(members, listing.encode(members))
 
     with caplog.at_level(logging.WARNING, logger="pivot.storage.lock"):
-        first = stage_lock.read(cache_dir=cache_dir)
-        second = stage_lock.read(cache_dir=cache_dir)
+        first = stage_lock.read(cache_dir=cache_dir, foresee=None)
+        second = stage_lock.read(cache_dir=cache_dir, foresee=None)
 
     assert first is not None and first == second
     assert first["output_hashes"] == {
@@ -635,7 +638,7 @@ def test_old_schema_lock_is_read_as_it_is_with_one_warning_naming_it(
         _id("p/stage", "o"): FileHash(hash="fedcba9876543210", isexec=None),
     }
     assert first["dep_hashes"] == {_id("p/a"): FileHash(hash="0123456789abcdef", isexec=None)}
-    assert listing.read(None, record, cache_dir) == members
+    assert listing.read(None, record, cache_dir, view=disk.DISK, published=None) == members
     (warning,) = caplog.records
     assert str(stage_lock.path) in warning.getMessage()
     assert "was written by an older pivot; pivot reads it as it is" in warning.getMessage()
@@ -653,7 +656,7 @@ def test_a_lock_from_a_newer_pivot_reads_as_missing_with_a_warning(
     )
 
     with caplog.at_level(logging.WARNING, logger="pivot.storage.lock"):
-        assert stage_lock.read() is None
+        assert stage_lock.read(foresee=None) is None
 
     assert "was written by a newer pivot" in caplog.text
 
@@ -680,7 +683,7 @@ def test_an_instance_lock_records_instance_of_and_reads_it_back(tmp_path: Path) 
 
     document = yaml.safe_load(stage_lock.path.read_text())
     assert document["instance_of"] == "p/pack"
-    assert stage_lock.read() == data
+    assert stage_lock.read(foresee=None) == data
     recorded = lock.recorded_hashes(document)
     assert isinstance(recorded, lock.RecordedHashes), recorded
     assert recorded.keys == {"0123456789abcdef", "fedcba9876543210"}
@@ -698,7 +701,7 @@ def test_an_instance_of_that_is_not_a_string_reads_as_no_field(
     document = yaml.safe_load(stage_lock.path.read_text())
     stage_lock.path.write_text(yaml.safe_dump({**document, "instance_of": value}))
 
-    assert stage_lock.read() == _instance_lock_data()
+    assert stage_lock.read(foresee=None) == _instance_lock_data()
     assert isinstance(lock.recorded_hashes({**document, "instance_of": value}), lock.RecordedHashes)
 
 
@@ -708,7 +711,7 @@ def test_record_instance_of_adds_the_field_and_changes_no_other_byte(tmp_path: P
     stage_lock = lock.StageLock("p/pack@a", tmp_path)
     stage_lock.write(_instance_lock_data())
     before = stage_lock.path.read_text()
-    data = stage_lock.read()
+    data = stage_lock.read(foresee=None)
     assert data is not None
 
     stage_lock.record_instance_of(data, None)
@@ -719,7 +722,7 @@ def test_record_instance_of_adds_the_field_and_changes_no_other_byte(tmp_path: P
     assert after.count("instance_of: p/pack\n") == 1, after
     assert after.replace("instance_of: p/pack\n", "") == before
     assert stage_lock.path.stat().st_ino != unwritten, "the lock was written"
-    recorded = stage_lock.read()
+    recorded = stage_lock.read(foresee=None)
     assert recorded is not None and "instance_of" in recorded, recorded
     assert recorded["instance_of"] == "p/pack"
     written = stage_lock.path.stat().st_ino
@@ -733,7 +736,7 @@ def test_record_instance_of_leaves_a_lock_an_older_pivot_wrote(tmp_path: Path) -
     stage_lock.path.parent.mkdir(parents=True)
     stage_lock.path.write_text(yaml.safe_dump(_helper_old_lock(path="data/p/pack@a.yaml")))
     before = stage_lock.path.read_bytes()
-    data = stage_lock.read(warn_old_format=False)
+    data = stage_lock.read(warn_old_format=False, foresee=None)
     assert data is not None and "older_format" in data
 
     stage_lock.record_instance_of(data, "p/pack")
@@ -756,7 +759,7 @@ def test_record_instance_of_keeps_a_missing_bit_missing(tmp_path: Path) -> None:
         "outs": [{"key": None, "hash": "fedcba9876543210", "path": "data/p/pack@a.yaml"}],
     }
     stage_lock.path.write_text(yaml.safe_dump(document))
-    data = stage_lock.read()
+    data = stage_lock.read(foresee=None)
     assert data is not None
 
     stage_lock.record_instance_of(data, "p/pack")
@@ -770,7 +773,7 @@ def test_record_instance_of_logs_a_failed_write_and_raises_nothing(
     stage_lock = lock.StageLock("p/pack@a", tmp_path)
     stage_lock.write(_instance_lock_data())
     before = stage_lock.path.read_bytes()
-    data = stage_lock.read()
+    data = stage_lock.read(foresee=None)
     assert data is not None
     mocker.patch.object(cache, "atomic_write_file", side_effect=OSError("disk full"))
 
@@ -827,7 +830,7 @@ def test_lock_records_and_reads_a_member_name_with_any_character_outside_categor
 
     with caplog.at_level(logging.WARNING, logger="pivot.storage.lock"):
         stage_lock.write(data, hashed_dirs=hashed_dirs)
-        assert stage_lock.read() == data
+        assert stage_lock.read(foresee=None) == data
 
     assert caplog.records == [], caplog.text
 
@@ -852,7 +855,7 @@ def test_lock_records_a_control_character_name_with_one_warning_and_reads_it_bac
 
     with caplog.at_level(logging.WARNING, logger="pivot.storage.lock"):
         stage_lock.write(data, hashed_dirs=hashed_dirs)
-        assert stage_lock.read() == data
+        assert stage_lock.read(foresee=None) == data
 
     (record,) = caplog.records
     assert record.getMessage() == (
@@ -903,7 +906,7 @@ def test_lock_write_refuses_a_name_read_would_refuse_and_leaves_the_old_lock(
 
     shown = posixpath.join("data/p/stage/o", relpath)
     assert str(excinfo.value) == (f"Stage 'p/stage' cannot record {shown!r}: {reason}; rename it")
-    assert stage_lock.read() == previous
+    assert stage_lock.read(foresee=None) == previous
 
 
 def test_lock_write_names_a_dependency_member_with_its_dependency(tmp_path: Path) -> None:
@@ -953,7 +956,7 @@ def test_lock_read_accepts_every_written_field(tmp_path: Path) -> None:
     }
     stage_lock.path.write_text(yaml.safe_dump(document))
 
-    result = stage_lock.read()
+    result = stage_lock.read(foresee=None)
 
     assert result is not None
     assert result["params"] == {"lr": 0.1, "nested": {"a": [1, 2]}}
@@ -981,7 +984,7 @@ def test_written_lock_outs_record_key_and_hash_only(tmp_path: Path) -> None:
     assert document["deps"] == [
         {"producer": "raw.csv", "key": None, "hash": "0123456789abcdef", "isexec": False}
     ]
-    assert stage_lock.read() == data
+    assert stage_lock.read(foresee=None) == data
 
 
 def test_written_lock_records_project_relative_output_path(tmp_path: Path) -> None:
@@ -999,7 +1002,7 @@ def test_written_lock_records_project_relative_output_path(tmp_path: Path) -> No
     )
 
     document = yaml.safe_load(stage_lock.path.read_text())
-    parsed = stage_lock.read()
+    parsed = stage_lock.read(foresee=None)
 
     assert document["outs"] == [
         {"key": "m", "hash": "fedcba9876543210", "isexec": False, "path": "data/p/stage/m.txt"}
@@ -1028,7 +1031,7 @@ def test_lock_rejects_absolute_output_path(
     )
 
     with caplog.at_level(logging.WARNING, logger="pivot.storage.lock"):
-        assert stage_lock.read() is None
+        assert stage_lock.read(foresee=None) is None
 
     (record,) = caplog.records
     assert str(stage_lock.path) in record.getMessage()
@@ -1074,7 +1077,7 @@ def test_lock_read_ignores_display_fields(set_project_root: Path) -> None:
         )
     )
 
-    result = stage_lock.read()
+    result = stage_lock.read(foresee=None)
 
     assert result is not None
     assert result["dep_hashes"] == {_id("input"): FileHash(hash="0123456789abcdef", isexec=None)}
@@ -1106,7 +1109,7 @@ def test_pipeline_prefixed_stage_name_creates_subdirectory(tmp_path: Path) -> No
     assert stage_lock.path == expected_path
 
     # Verify roundtrip read
-    result = stage_lock.read()
+    result = stage_lock.read(foresee=None)
     assert result is not None
     assert result["code_manifest"] == data["code_manifest"]
     assert result["params"] == data["params"]
@@ -1135,7 +1138,7 @@ def test_lock_roundtrip_identity_keys(tmp_path: Path) -> None:
     )
     stage_lock = lock.StageLock("train", tmp_path)
     stage_lock.write(data)
-    loaded = stage_lock.read()
+    loaded = stage_lock.read(foresee=None)
 
     assert loaded is not None
     # Keys must be ArtifactIdentity, not strings
@@ -1172,12 +1175,18 @@ def test_lock_roundtrip_dir_record_with_identity_keys(tmp_path: Path) -> None:
         input_paths={identity: input_path},
         cache_dir=files_dir,
     )
-    loaded = stage_lock.read()
+    loaded = stage_lock.read(foresee=None)
 
     assert loaded is not None
     assert loaded["dep_hashes"][identity] == hashed["record"]
-    assert listing.read(input_listing, hashed["record"], None) == hashed["listing"]
-    assert listing.read(None, hashed["record"], files_dir) == hashed["listing"]
+    assert (
+        listing.read(input_listing, hashed["record"], None, view=disk.DISK, published=None)
+        == hashed["listing"]
+    )
+    assert (
+        listing.read(None, hashed["record"], files_dir, view=disk.DISK, published=None)
+        == hashed["listing"]
+    )
 
 
 def test_lock_writes_listings_for_directory_deps_and_outs_before_the_lock(tmp_path: Path) -> None:
@@ -1204,14 +1213,20 @@ def test_lock_writes_listings_for_directory_deps_and_outs_before_the_lock(tmp_pa
         hashed_dirs={hashed["record"]["hash"]: hashed},
         input_paths={dep_identity: input_path},
     )
-    loaded = stage_lock.read()
+    loaded = stage_lock.read(foresee=None)
 
     assert written == [output_listing, input_listing, stage_lock.path]
     assert loaded is not None
     assert loaded["dep_hashes"][dep_identity] == hashed["record"]
     assert loaded["output_hashes"][out_identity] == hashed["record"]
-    assert listing.read(output_listing, hashed["record"], None) == hashed["listing"]
-    assert listing.read(input_listing, hashed["record"], None) == hashed["listing"]
+    assert (
+        listing.read(output_listing, hashed["record"], None, view=disk.DISK, published=None)
+        == hashed["listing"]
+    )
+    assert (
+        listing.read(input_listing, hashed["record"], None, view=disk.DISK, published=None)
+        == hashed["listing"]
+    )
 
 
 def test_lock_rewrite_reads_a_directory_it_did_not_hash_from_the_committed_listing(
@@ -1233,7 +1248,7 @@ def test_lock_rewrite_reads_a_directory_it_did_not_hash_from_the_committed_listi
     written = stage_lock.write(data, cache_dir=tmp_path / "empty-cache" / "files")
 
     assert written == [stage_lock.output_listing_path(identity), stage_lock.path]
-    loaded = stage_lock.read()
+    loaded = stage_lock.read(foresee=None)
     assert loaded is not None
     assert loaded["output_hashes"][identity] == hashed["record"]
 
@@ -1272,7 +1287,10 @@ def test_written_lock_records_directory_size_file_count_and_listing(tmp_path: Pa
             }
         ],
     }
-    assert listing.read(output_listing, hashed["record"], None) == hashed["listing"]
+    assert (
+        listing.read(output_listing, hashed["record"], None, view=disk.DISK, published=None)
+        == hashed["listing"]
+    )
 
 
 def test_a_lock_that_records_only_files_keeps_them_where_older_pivots_read_them(
@@ -1296,7 +1314,7 @@ def test_a_lock_that_records_only_files_keeps_them_where_older_pivots_read_them(
         {"producer": "p/a", "key": None, "hash": "0123456789abcdef", "isexec": False}
     ]
     assert document["outs"] == [{"key": "o", "hash": "fedcba9876543210", "isexec": True}]
-    assert stage_lock.read() == data
+    assert stage_lock.read(foresee=None) == data
 
 
 def test_lock_keeps_its_old_listing_when_lock_serialization_fails(
@@ -1330,9 +1348,15 @@ def test_lock_keeps_its_old_listing_when_lock_serialization_fails(
             hashed_dirs={replacement["record"]["hash"]: replacement},
         )
 
-    assert stage_lock.read() == old_data
+    assert stage_lock.read(foresee=None) == old_data
     assert (
-        listing.read(stage_lock.output_listing_path(identity), previous["record"], None)
+        listing.read(
+            stage_lock.output_listing_path(identity),
+            previous["record"],
+            None,
+            view=disk.DISK,
+            published=None,
+        )
         == previous["listing"]
     )
 
@@ -1387,11 +1411,29 @@ def test_entry_hash_info_uses_file_count_to_identify_a_directory(
 def test_find_orphaned_locks_empty_dir(tmp_path: Path) -> None:
     stages_dir = tmp_path / "stages"
     stages_dir.mkdir()
-    assert lock.find_orphaned_locks(stages_dir, {"train", "test"}) == []
+    assert lock.find_orphaned_locks(stages_dir, {"train", "test"}, disk.DISK) == []
 
 
 def test_find_orphaned_locks_nonexistent_dir(tmp_path: Path) -> None:
-    assert lock.find_orphaned_locks(tmp_path / "nope", {"train"}) == []
+    assert lock.find_orphaned_locks(tmp_path / "nope", {"train"}, disk.DISK) == []
+
+
+@pytest.mark.parametrize(
+    "view",
+    [
+        pytest.param(disk.DISK, id="the-run"),
+        pytest.param(workspace.Foreseen.empty(), id="a-prediction"),
+    ],
+)
+def test_a_stages_dir_path_holding_a_nul_byte_holds_no_lock_files(
+    tmp_path: Path, view: state_dir_mod.View
+) -> None:
+    """A configured stages directory whose path holds a NUL byte, which no directory's path can,
+    cannot be listed: it holds no lock file and no orphaned file, as a missing one holds none."""
+    stages_dir = tmp_path / "sta\0ges"
+
+    assert lock.stage_lock_files(stages_dir, view) == {}
+    assert lock.find_orphaned_locks(stages_dir, {"train"}, view) == []
 
 
 def test_find_orphaned_locks_all_registered(tmp_path: Path) -> None:
@@ -1399,7 +1441,7 @@ def test_find_orphaned_locks_all_registered(tmp_path: Path) -> None:
     stages_dir.mkdir()
     (stages_dir / "train.lock").touch()
     (stages_dir / "test.lock").touch()
-    assert lock.find_orphaned_locks(stages_dir, {"train", "test"}) == []
+    assert lock.find_orphaned_locks(stages_dir, {"train", "test"}, disk.DISK) == []
 
 
 def test_find_orphaned_locks_detects_orphans(tmp_path: Path) -> None:
@@ -1409,7 +1451,7 @@ def test_find_orphaned_locks_detects_orphans(tmp_path: Path) -> None:
     (stages_dir / "old_stage.lock").touch()
     (stages_dir / "renamed@legacy.lock").touch()
 
-    orphans = lock.find_orphaned_locks(stages_dir, {"train"})
+    orphans = lock.find_orphaned_locks(stages_dir, {"train"}, disk.DISK)
     assert orphans == ["old_stage", "renamed@legacy"]
 
 
@@ -1420,8 +1462,264 @@ def test_find_orphaned_locks_nested_directories(tmp_path: Path) -> None:
     (stages_dir / "base" / "base_test.lock").touch()
     (stages_dir / "old_root_stage.lock").touch()
 
-    orphans = lock.find_orphaned_locks(stages_dir, {"base/base_train", "base/base_test"})
+    orphans = lock.find_orphaned_locks(stages_dir, {"base/base_train", "base/base_test"}, disk.DISK)
     assert orphans == ["old_root_stage"]
+
+
+@pytest.mark.parametrize(
+    ("entry", "reported"),
+    [
+        pytest.param("old.lock", "old", id="lock"),
+        pytest.param("old.incremental", "old.incremental", id="restart-proof"),
+        pytest.param("old=out.listing", "old=out.listing", id="listing"),
+    ],
+)
+def test_find_orphaned_locks_reads_a_link_into_a_removed_output_as_absent(
+    tmp_path: Path, entry: str, reported: str
+) -> None:
+    """A stages-directory file that is a symlink into an output the run removes first (an old
+    instance's ``data/S@a``) dangles once the removal ran: the run's report then names nothing,
+    and the report a prediction reads through the view of that removal names nothing either."""
+    stages_dir = tmp_path / ".pivot" / "stages"
+    stages_dir.mkdir(parents=True)
+    removed = tmp_path / "data" / "S@a"
+    removed.mkdir(parents=True)
+    (removed / entry).write_text("")
+    (stages_dir / entry).symlink_to(f"../../data/S@a/{entry}")
+    view = workspace.Foreseen.empty()
+    view.remove([removed])
+
+    before = lock.find_orphaned_locks(stages_dir, set[str](), disk.DISK)
+    foreseen = lock.find_orphaned_locks(stages_dir, set[str](), view)
+    shutil.rmtree(removed)
+    after = lock.find_orphaned_locks(stages_dir, set[str](), disk.DISK)
+
+    assert before == [reported]
+    assert foreseen == after == []
+
+
+def test_instance_files_read_a_lock_link_into_a_removed_output_as_absent(tmp_path: Path) -> None:
+    """``T@x``'s lock is a symlink to a copy inside ``data/S@a``, an output the run removes
+    before it expands ``T``: the run's orphan scan then finds no file of ``T@x``, and the scan a
+    prediction makes through the view of that removal finds none either."""
+    stages_dir = tmp_path / ".pivot" / "stages"
+    stages_dir.mkdir(parents=True)
+    removed = tmp_path / "data" / "S@a"
+    removed.mkdir(parents=True)
+    (removed / "Tx.lock").write_text("")
+    link = stages_dir / "T@x.lock"
+    link.symlink_to("../../data/S@a/Tx.lock")
+    view = workspace.Foreseen.empty()
+    view.remove([removed])
+
+    before = lock.instance_files([stages_dir], {"T"}, disk.DISK)
+    foreseen = lock.instance_files([stages_dir], {"T"}, view)
+    shutil.rmtree(removed)
+    after = lock.instance_files([stages_dir], {"T"}, disk.DISK)
+
+    assert before == {"T@x": [link]}
+    assert foreseen == after == {}
+
+
+def _helper_lock_without_code(code: str) -> LockData:
+    """The lock of a stage with no dependency or output whose code manifest records ``code``."""
+    return LockData(code_manifest={"self:b": code}, params={}, dep_hashes={}, output_hashes={})
+
+
+def _helper_decided(root: Path, state_dir: Path, view: state_dir_mod.View) -> tuple[str, str, Path]:
+    """The outcome and reason of the decision of stage ``p/b`` (no dependency, no output, its
+    code recorded as ``now``) in project ``root``, whose state directory is ``state_dir``, made
+    reading the workspace through ``view``, and the lock file it read."""
+    step = decision_inputs.Step(
+        "p/b",
+        store=store.WorkspaceStore(root, "pipe", {}),
+        state_dir=state_dir,
+        project_root=root,
+        force=False,
+    )
+    stage = skip.DecisionStage(
+        name="p/b",
+        fingerprint={"self:b": "now"},
+        params_instance=None,
+        overrides=None,
+        deps={},
+        outs=[],
+        incremental=False,
+        unsafe_fingerprint=False,
+        instance_of=None,
+    )
+    published = cache.Published(state_dir / "cache" / "files")
+    decided = step.decide(
+        stage,
+        lambda: None,
+        tracked=explain.UNTRACKED,
+        published=published,
+        foresee=lock.ForeseenStores(published, view)
+        if isinstance(view, workspace.Foreseen)
+        else None,
+    )
+    return decided.decision.outcome, decided.decision.reason, decided.stage_lock.read_path
+
+
+@pytest.mark.usefixtures("set_project_root")
+def test_a_decision_reads_its_lock_link_into_a_removed_output_as_absent(tmp_path: Path) -> None:
+    """``p/b``'s own lock is a symlink to a matching copy inside ``data/S@a``, an output the run
+    removes before any stage: the run's decision then finds no lock and runs the stage, and the
+    decision a prediction makes through the view of that removal runs it too."""
+    removed = tmp_path / "data" / "S@a"
+    lock.StageLock("b", removed).write(_helper_lock_without_code("now"))
+    stages_dir = tmp_path / ".pivot" / "stages"
+    (stages_dir / "p").mkdir(parents=True)
+    (stages_dir / "p" / "b.lock").symlink_to("../../../data/S@a/b.lock")
+    view = workspace.Foreseen.empty()
+    view.remove([removed])
+
+    foreseen = _helper_decided(tmp_path, tmp_path / ".pivot", view)
+    shutil.rmtree(removed)
+    ran = _helper_decided(tmp_path, tmp_path / ".pivot", disk.DISK)
+
+    assert foreseen == ran == ("run", "No previous run", stages_dir / "p" / "b.lock")
+
+
+def test_a_decision_takes_the_other_lock_where_its_current_lock_links_into_a_removed_output(
+    moving_state_root: Path,
+) -> None:
+    """While ``core.state_dir`` moves the state from ``.pivot`` to ``.state``, ``p/b`` keeps a
+    lock in each: the ``.state`` one, current while both stand, is a symlink to a matching copy
+    inside ``data/S@a``, an output the run removes before any stage, and the ``.pivot`` one
+    records older code. Once the removal ran, the ``.state`` lock dangles, so the run's decision
+    reads the ``.pivot`` lock and runs the stage for its code; the decision a prediction makes
+    through the view of that removal reads that lock and runs it too."""
+    root = moving_state_root
+    removed = root / "data" / "S@a"
+    lock.StageLock("b", removed).write(_helper_lock_without_code("now"))
+    lock.StageLock("p/b", root / ".pivot" / "stages").write(_helper_lock_without_code("older"))
+    configured = root / ".state" / "stages"
+    (configured / "p").mkdir(parents=True)
+    (configured / "p" / "b.lock").symlink_to("../../../data/S@a/b.lock")
+    view = workspace.Foreseen.empty()
+    view.remove([removed])
+
+    foreseen = _helper_decided(root, root / ".state", view)
+    shutil.rmtree(removed)
+    ran = _helper_decided(root, root / ".state", disk.DISK)
+
+    assert foreseen == ran
+    assert ran[0] == "run"
+    assert ran[2] == root / ".pivot" / "stages" / "p" / "b.lock"
+
+
+@pytest.mark.parametrize(
+    ("warn", "notices"), [pytest.param(True, 1, id="warn"), pytest.param(False, 0, id="quiet")]
+)
+def test_a_lock_read_through_without_a_word_gives_no_legacy_state_directory_notice(
+    moving_state_root: Path, caplog: pytest.LogCaptureFixture, warn: bool, notices: int
+) -> None:
+    """``p/b``'s only lock is in ``.pivot`` while ``core.state_dir`` names ``.state``. A read of
+    it through the view (``read_through``) with ``warn`` names the fall back to ``.pivot`` once
+    (``state_dir.report_legacy_state_dir``); one without, for a stage the command neither runs
+    nor shows, says nothing, and reads the same lock."""
+    root = moving_state_root
+    lock.StageLock("p/b", root / ".pivot" / "stages").write(_helper_lock_without_code("older"))
+    token = state_dir_mod.begin_invocation(report=True)
+    try:
+        with caplog.at_level(logging.WARNING):
+            read = lock.StageLock("p/b", root / ".state" / "stages").read_through(
+                disk.DISK, published=None, warn=warn
+            )
+    finally:
+        state_dir_mod.end_invocation(token)
+
+    assert read == _helper_lock_without_code("older")
+    legacy = [record for record in caplog.records if "core.state_dir is" in record.getMessage()]
+    assert len(legacy) == notices, caplog.text
+
+
+def test_a_stage_lock_read_through_a_view_reads_a_link_into_a_removed_output_as_absent(
+    tmp_path: Path,
+) -> None:
+    """A stage's lock that is a symlink into an output the run removes first reads as missing
+    through the view of that removal, as the disk's read after the removal does; read before it,
+    the disk gives the copy's data."""
+    removed = tmp_path / "data" / "S@a"
+    lock.StageLock("b", removed).write(_helper_lock_without_code("now"))
+    stages_dir = tmp_path / ".pivot" / "stages"
+    stages_dir.mkdir(parents=True)
+    (stages_dir / "b.lock").symlink_to("../../data/S@a/b.lock")
+    stage_lock = lock.StageLock("b", stages_dir)
+    view = workspace.Foreseen.empty()
+    view.remove([removed])
+
+    before = stage_lock.read(foresee=None)
+    foreseen = stage_lock.read_through(view, published=None)
+    shutil.rmtree(removed)
+    after = stage_lock.read(foresee=None)
+
+    assert before == _helper_lock_without_code("now")
+    assert foreseen is after is None
+
+
+def _helper_valid_lock(path: Path) -> None:
+    lock.StageLock(path.stem, path.parent).write(_helper_lock_without_code("now"))
+
+
+def _helper_unparseable_lock(path: Path) -> None:
+    path.write_bytes(b"outs: [unclosed\n")
+
+
+def _helper_undecodable_lock(path: Path) -> None:
+    path.write_bytes(b"outs: \xff\n")
+
+
+def _helper_directory_lock(path: Path) -> None:
+    path.mkdir()
+
+
+def _helper_no_lock(path: Path) -> None:
+    del path
+
+
+def _helper_read_ending(
+    stage_lock: lock.StageLock, view: state_dir_mod.View, caplog: pytest.LogCaptureFixture
+) -> tuple[object, list[str]]:
+    """How ``stage_lock``'s read through ``view`` ends, its lock's path written ``<lock>``: the
+    data, or the class, number and file of the error it raises, beside the warnings it gives."""
+    caplog.clear()
+    shown = str(stage_lock.path)
+    try:
+        ending: object = stage_lock.read_through(view, published=None)
+    except OSError as error:
+        ending = (type(error), error.errno, str(error.filename).replace(shown, "<lock>"))
+    return ending, [message.replace(shown, "<lock>") for message in caplog.messages]
+
+
+@pytest.mark.parametrize(
+    "place",
+    [
+        pytest.param(_helper_valid_lock, id="valid"),
+        pytest.param(_helper_unparseable_lock, id="unparseable"),
+        pytest.param(_helper_undecodable_lock, id="not-utf-8"),
+        pytest.param(_helper_directory_lock, id="a-directory"),
+        pytest.param(_helper_no_lock, id="missing"),
+    ],
+)
+def test_a_lock_read_on_the_disk_ends_as_its_read_through_an_empty_view(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, place: Callable[[Path], None]
+) -> None:
+    """The run's read of a lock on the disk (``disk.DISK``, which reads the file itself) and
+    a read of the same bytes through a view that records no write of the run (an empty
+    ``workspace.Foreseen``, which reads them through ``workspace.read_bytes``) end alike: the
+    same data, the same warning word for word, or the same error with its number and file."""
+    stages_dir = tmp_path / ".pivot" / "stages"
+    stages_dir.mkdir(parents=True)
+    on_disk = lock.StageLock("a", stages_dir)
+    through_view = lock.StageLock("b", stages_dir)
+    place(on_disk.path)
+    place(through_view.path)
+
+    assert _helper_read_ending(on_disk, disk.DISK, caplog) == _helper_read_ending(
+        through_view, workspace.Foreseen.empty(), caplog
+    )
 
 
 # =============================================================================
@@ -1607,7 +1905,7 @@ def test_a_lock_write_passes_over_the_listing_of_another_record_beside_the_curre
 
     with _helper_run_that_wrote_the_plan_lock_in_pivot(root):
         stage_lock = lock.StageLock("p/plan", configured)
-        stage_lock.read()
+        stage_lock.read(foresee=None)
         listing_path_after_read = stage_lock.output_listing_path(_id("p/plan"))
         stage_lock.write(_helper_plan_lock_data(older), hashed_dirs={}, cache_dir=cache_dir)
         listing_path_after_write = stage_lock.output_listing_path(_id("p/plan"))
@@ -1728,16 +2026,136 @@ def test_stage_lock_load_and_committed_deep_yaml_under_safeloader(
     content = recursion_gc_cases._helper_storage_yaml(550).encode()
     stage_lock.path.write_bytes(content)
     if reader == "load":
-        assert stage_lock.read() is None
+        assert stage_lock.read(foresee=None) is None
         assert caplog.messages == [
             f"Failed to parse lock file {stage_lock.path}: YAML is nested too deep"
         ]
     else:
         info = stage_lock.path.stat()
         identity = (info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns)
-        assert lock._LockFile(stage_lock.path, identity).committed() is None
+        assert lock._LockFile(stage_lock.path, identity, disk.DISK, None).committed() is None
     deep_input_support.assert_no_generic_report(caplog.text)
     assert stage_lock.path.read_bytes() == content
+
+
+def _helper_unsafe_lock(output_path: str) -> str:
+    """A current-schema lock whose output path is not project-relative."""
+    return yaml.safe_dump(
+        {
+            "schema_version": lock.SCHEMA_VERSION,
+            "code_manifest": {"self:stage": "h"},
+            "params": {},
+            "deps": [],
+            "outs": [{**_OUT, "path": output_path}],
+        }
+    )
+
+
+def _helper_rewrite(path: Path, text: str) -> None:
+    """Write ``text`` at ``path`` with a modification time a second past the old one, so the
+    file reads as changed whatever the file system's time resolution."""
+    mtime_ns = path.stat().st_mtime_ns + 1_000_000_000
+    path.write_text(text)
+    os.utime(path, ns=(mtime_ns, mtime_ns))
+
+
+# Each warning a lock read gives: the lock as first written, as written again, and what the
+# warning says
+_WARNED_LOCKS = [
+    pytest.param("deps: [unclosed\n", "outs: {unclosed\n", "Failed to parse", id="does-not-parse"),
+    pytest.param(
+        recursion_gc_cases._helper_storage_yaml(550),
+        recursion_gc_cases._helper_storage_yaml(551),
+        "YAML is nested too deep",
+        id="nested-too-deep",
+    ),
+    pytest.param(
+        _helper_unsafe_lock("/tmp/output.txt"),
+        _helper_unsafe_lock("/tmp/other.txt"),
+        "failed validation",
+        id="unsafe-path",
+    ),
+]
+
+
+@pytest.mark.parametrize(("first", "second", "named"), _WARNED_LOCKS)
+def test_a_lock_read_names_each_warning_once_until_the_lock_changes_on_disk(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    first: str,
+    second: str,
+    named: str,
+) -> None:
+    """The run and each prediction read a stage's lock under READ and again under WRITE, and a
+    watch, serve or API process reads it again at each call: a warning names the lock once
+    while the file is unchanged on disk, and once more after it changes."""
+    monkeypatch.setattr(yaml_config, "Loader", yaml.SafeLoader)
+    stage_lock = lock.StageLock("p/stage", tmp_path)
+    stage_lock.path.parent.mkdir(parents=True)
+    stage_lock.path.write_text(first)
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.lock"):
+        assert stage_lock.read(foresee=None) is None
+        assert stage_lock.read(foresee=None) is None
+        _helper_rewrite(stage_lock.path, second)
+        assert stage_lock.read(foresee=None) is None
+        assert stage_lock.read(foresee=None) is None
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == 2, messages
+    assert all(str(stage_lock.path) in message and named in message for message in messages)
+
+
+def test_a_lock_that_cannot_be_parsed_again_after_a_clean_read_is_named_again(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A read that parses the lock shows its parse failure gone, so the same broken lock put
+    back at its old modification time (a copy that keeps its times) is named again."""
+    stage_lock = lock.StageLock("p/stage", tmp_path)
+    stage_lock.path.parent.mkdir(parents=True)
+    broken = "deps: [unclosed\n"
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.lock"):
+        stage_lock.path.write_text(broken)
+        os.utime(stage_lock.path, ns=(1_000_000_000, 1_000_000_000))
+        assert stage_lock.read(foresee=None) is None
+        stage_lock.write(LockData(code_manifest={}, params={}, dep_hashes={}, output_hashes={}))
+        assert stage_lock.read(foresee=None) is not None
+        stage_lock.path.write_text(broken)
+        os.utime(stage_lock.path, ns=(1_000_000_000, 1_000_000_000))
+        assert stage_lock.read(foresee=None) is None
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == 2, messages
+    assert all("Failed to parse" in message for message in messages), messages
+
+
+@pytest.mark.parametrize(("first", "second", "named"), _WARNED_LOCKS)
+def test_a_lock_read_without_warn_names_nothing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    first: str,
+    second: str,
+    named: str,
+) -> None:
+    """A worker reads its stage's lock after its coordinator's settle named each warning of it:
+    that read names none, and a later read that warns still names the lock."""
+    del second
+    monkeypatch.setattr(yaml_config, "Loader", yaml.SafeLoader)
+    stage_lock = lock.StageLock("p/stage", tmp_path)
+    stage_lock.path.parent.mkdir(parents=True)
+    stage_lock.path.write_text(first)
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.lock"):
+        assert stage_lock.read(warn=False, foresee=None) is None
+        silent = list(caplog.records)
+        assert stage_lock.read(foresee=None) is None
+
+    assert silent == [], silent
+    (record,) = caplog.records
+    assert named in record.getMessage()
 
 
 def test_stage_lock_stack_allowed_yaml_reads_nested_params(
@@ -1749,11 +2167,11 @@ def test_stage_lock_stack_allowed_yaml_reads_nested_params(
     stage_lock = lock.StageLock("p/s", tmp_path)
     stage_lock.path.parent.mkdir(parents=True)
     stage_lock.path.write_text(recursion_gc_cases._helper_storage_lock_yaml(depth))
-    data = stage_lock.read()
+    data = stage_lock.read(foresee=None)
     assert data is not None and data["params"] == params, f"Depth {depth} lock must read"
     info = stage_lock.path.stat()
     identity = (info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns)
-    committed = lock._LockFile(stage_lock.path, identity).committed()
+    committed = lock._LockFile(stage_lock.path, identity, disk.DISK, None).committed()
     assert committed is not None and committed.data["params"] == params, (
         f"Depth {depth} lock must decode"
     )
@@ -1762,7 +2180,7 @@ def test_stage_lock_stack_allowed_yaml_reads_nested_params(
 def test_record_instance_of_stack_allowed_params_records_membership(tmp_path: Path) -> None:
     stage_lock = lock.StageLock("p/s@a", tmp_path)
     stage_lock.write(_instance_lock_data())
-    data = stage_lock.read()
+    data = stage_lock.read(foresee=None)
     assert data is not None
     depth = (sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 40) // 3
     nested: object = 0
@@ -1770,6 +2188,54 @@ def test_record_instance_of_stack_allowed_params_records_membership(tmp_path: Pa
         nested = [nested]
     data["params"] = {"x": nested}
     stage_lock.record_instance_of(data, "p/s")
-    restored = stage_lock.read()
+    restored = stage_lock.read(foresee=None)
     assert restored is not None and "instance_of" in restored and restored["instance_of"] == "p/s"
     assert restored["params"] == {"x": nested}
+
+
+@pytest.mark.parametrize("dangling", ["stages", "stages/p"], ids=["stages-directory", "own"])
+def test_write_problem_foresees_a_symlink_to_nothing_on_the_way_as_the_write_meets_it(
+    tmp_path: Path, dangling: str
+) -> None:
+    """A symlink to nothing stands at the stages directory, or at the lock's own directory: the
+    lock write's make of that directory fails on it with EEXIST, naming it, and so does the
+    prediction of the write (``write_problem``)."""
+    state_dir = tmp_path / ".pivot"
+    (state_dir / dangling).parent.mkdir(parents=True)
+    (state_dir / dangling).symlink_to(tmp_path / "nowhere")
+    stage_lock = lock.StageLock("p/stage", state_dir / "stages")
+
+    foreseen = stage_lock.write_problem(disk.DISK)
+    with pytest.raises(OSError) as met:
+        stage_lock.write(LockData(code_manifest={}, params={}, dep_hashes={}, output_hashes={}))
+
+    assert foreseen is not None
+    assert (type(foreseen), foreseen.errno, str(foreseen.filename)) == (
+        type(met.value),
+        met.value.errno,
+        str(met.value.filename),
+    )
+    assert met.value.errno == errno.EEXIST
+
+
+def test_write_problem_checks_a_symlinked_lock_where_its_replace_lands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lock that is a symlink into a filesystem mounted read-only: the write replaces the link
+    in the stages directory, which is writable, and never writes the link's target, so the
+    prediction of the write (``write_problem``) foresees no EROFS either."""
+    mounted = tmp_path / "mounted"
+    mounted.mkdir()
+    target = mounted / "stage.lock"
+    target.write_text("elsewhere\n")
+    stage_lock = lock.StageLock("p/stage", tmp_path / ".pivot" / "stages")
+    stage_lock.path.parent.mkdir(parents=True)
+    stage_lock.path.symlink_to(target)
+    helpers.mount_read_only(monkeypatch, mounted)
+
+    foreseen = stage_lock.write_problem(disk.DISK)
+    stage_lock.write(LockData(code_manifest={}, params={}, dep_hashes={}, output_hashes={}))
+
+    assert foreseen is None
+    assert not stage_lock.path.is_symlink()
+    assert target.read_text() == "elsewhere\n"

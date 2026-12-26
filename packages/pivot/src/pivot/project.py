@@ -2,11 +2,30 @@ import contextlib
 import logging
 import os
 import pathlib
+import threading
+import typing
 from collections.abc import Iterator
+
+if typing.TYPE_CHECKING:
+    from pivot import state_dir
 
 logger = logging.getLogger(__name__)
 
-_project_root_cache: pathlib.Path | None = None
+
+class _NoProject(typing.NamedTuple):
+    """No project lies above `cwd`, the working directory a lookup started from."""
+
+    cwd: str
+
+
+# The project root this process found, or the working directory it found none above
+# (`project_root_if_any`: a library caller with no project would look again on every read of the
+# installed distributions); None before any lookup. One state, so resetting the root resets both.
+_project_root_cache: pathlib.Path | _NoProject | None = None
+
+# Held for every store of the root: a lookup keeps what it found (`_keep_root`) only where no
+# other store, by another thread while it walked up, came first.
+_root_lock = threading.Lock()
 
 
 def find_project_root() -> pathlib.Path:
@@ -33,11 +52,70 @@ def find_project_root() -> pathlib.Path:
 
 
 def get_project_root() -> pathlib.Path:
-    """Get project root (cached after first call)."""
+    """Get project root (cached after first call). A root another thread stored (`bound_root`,
+    `set_root`) while this lookup walked up stays stored, and is the one given."""
+    found = _project_root_cache
+    if isinstance(found, pathlib.Path):
+        return found
+    root = find_project_root()
+    kept = _keep_root(found, root)
+    return kept if isinstance(kept, pathlib.Path) else root
+
+
+def _keep_root(
+    found: pathlib.Path | _NoProject | None, value: pathlib.Path | _NoProject
+) -> pathlib.Path | _NoProject | None:
+    """Store `value` as the root where the root is still `found`, read before a walk up; the root
+    after, which another thread may have stored meanwhile."""
     global _project_root_cache
-    if _project_root_cache is None:
-        _project_root_cache = find_project_root()
-    return _project_root_cache
+    with _root_lock:
+        current = _project_root_cache
+        if current is found:
+            _project_root_cache = current = value
+        return current
+
+
+def _swap_root(value: pathlib.Path | _NoProject | None) -> pathlib.Path | _NoProject | None:
+    """Store `value` as the root, whatever it was; the root before."""
+    global _project_root_cache
+    with _root_lock:
+        previous = _project_root_cache
+        _project_root_cache = value
+        return previous
+
+
+def set_root(root: pathlib.Path) -> None:
+    """Answer ``get_project_root()`` with ``root`` from now on, whatever this process read before:
+    a reused worker process takes each stage's root this way."""
+    _swap_root(root)
+
+
+def forget_root() -> None:
+    """Forget the project root this process found, or the working directory it found none above,
+    so the next lookup walks up from the working directory again."""
+    _swap_root(None)
+
+
+def project_root_if_any() -> pathlib.Path | None:
+    """``get_project_root()``, or None where no project lies above the working directory, which
+    is looked for again only from another working directory."""
+    found = _project_root_cache
+    if isinstance(found, pathlib.Path):
+        return found
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = None
+    if isinstance(found, _NoProject) and found.cwd == cwd:
+        return None
+    from pivot import exceptions
+
+    try:
+        return get_project_root()
+    except exceptions.ProjectNotInitializedError:
+        if cwd is not None:
+            _keep_root(found, _NoProject(cwd))
+        return None
 
 
 @contextlib.contextmanager
@@ -47,16 +125,14 @@ def bound_root(root: pathlib.Path) -> Iterator[None]:
     Raises ``ProjectNotInitializedError`` when ``root`` holds no ``.pivot`` directory."""
     from pivot import exceptions
 
-    global _project_root_cache
     resolved = root.resolve()
     if not (resolved / ".pivot").is_dir():
         raise exceptions.ProjectNotInitializedError(f"No .pivot directory in '{resolved}'")
-    previous = _project_root_cache
-    _project_root_cache = resolved
+    previous = _swap_root(resolved)
     try:
         yield
     finally:
-        _project_root_cache = previous
+        _swap_root(previous)
 
 
 def resolve_path(path: str | pathlib.Path) -> pathlib.Path:
@@ -108,8 +184,11 @@ def contains_symlink_in_path(path: pathlib.Path, base: pathlib.Path) -> bool:
     return False
 
 
-def real_location_outside(path: pathlib.Path, resolved_root: pathlib.Path) -> pathlib.Path | None:
-    """Where ``path`` really is, when that place lies outside ``resolved_root``, else None.
+def real_location_outside(
+    path: pathlib.Path, resolved_root: pathlib.Path, *, view: "state_dir.View"
+) -> pathlib.Path | None:
+    """Where ``path`` really is, read through ``view`` (``View.resolve``), when that place lies
+    outside ``resolved_root``, else None.
 
     ``path`` is resolved, so a symlink anywhere on the way counts: this answers where a write
     through ``path`` lands, which ``normalize_path`` and ``relative_within`` do not (both place a
@@ -118,7 +197,7 @@ def real_location_outside(path: pathlib.Path, resolved_root: pathlib.Path) -> pa
     as outside and comes back as it was given, because where it leads is unknown.
     """
     try:
-        real = path.resolve()
+        real = view.resolve(path)
     except (OSError, ValueError):
         return path
     return None if real.is_relative_to(resolved_root) else real

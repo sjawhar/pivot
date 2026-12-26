@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from pivot import cli, exceptions
-from pivot.remote import protocol, run_cache, storage
+from pivot.remote import protocol, run_cache
 from tests import conftest, helpers
 from tests.cli import test_shared_run_cache as shared
 from tests.remote import test_remote_run_cache as restores
@@ -48,9 +48,16 @@ def _ok(result: click.testing.Result) -> click.testing.Result:
     return result
 
 
-def _row_key(root: pathlib.Path, remote: _Remote, stage: str) -> str:
-    """The name of ``stage``'s row on ``remote`` at the run key of its lock in ``root``."""
-    return f"{remote.prefix}ac/{stage}/{shared._run_key(root, stage)}.json"
+def _row_key(remote: _Remote, stage: str, run_key: str) -> str:
+    """The name of ``stage``'s row on ``remote`` at ``run_key``."""
+    return f"{remote.prefix}ac/{stage}/{run_key}.json"
+
+
+def _reported_keys(runner: click.testing.CliRunner, *targets: str) -> dict[str, str]:
+    """The run key each stage reports in `pivot repro --jsonl` of ``targets`` (every stage, with
+    none). A text-mode run names no key; this run, after it, skips each stage that run finished,
+    at that run's key."""
+    return helpers.run_keys(_ok(runner.invoke(cli.cli, ["repro", "--jsonl", *targets])).stdout)
 
 
 def _failure(stage: str, detail: str) -> str:
@@ -65,8 +72,9 @@ def test_repro_push_does_not_push_a_stage_restored_from_the_remote(
     mocker: MockerFixture,
 ) -> None:
     """B16: one clone ran the chain and pushed its rows. A second clone's `pivot repro
-    --remote-run-cache --push` restores every stage from the remote and pushes none of them:
-    its coordinator makes no call to the remote, and its push line counts nothing."""
+    --remote-run-cache --push` restores every stage from the remote and pushes none of them: it
+    reads the rows it restores and writes nothing to the remote, and its push line counts
+    nothing."""
     log = tmp_path / "stage-runs.log"
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
         restores._chain_project(root, log, remote.url)
@@ -81,7 +89,10 @@ def test_repro_push_does_not_push_a_stage_restored_from_the_remote(
 
     assert shared._ran(log) == list(_CHAIN), "the second clone ran no stage"
     assert result.stdout.splitlines()[-1] == shared.pushed_line(_REMOTE)
-    assert calls == [], "nothing restored from the remote is pushed"
+    writes = {"put_run_cache_entry", "replace_run_cache_entry", "upload_batch", "upload_file"}
+    written = [call for call in calls if call.method in writes]
+    assert written == [], "nothing restored from the remote is pushed"
+    assert {call.method for call in calls} >= {"get_run_cache_body"}, calls
     assert restores._row_names(remote) == rows_before
 
 
@@ -101,7 +112,7 @@ def test_repro_push_pushes_no_blocked_stage(
         (root / "pipeline.py").write_text(failing)
         result = runner.invoke(cli.cli, ["repro", "--push"])
         assert result.exit_code == 1, result.output
-        first_row = _row_key(root, remote, "p/first")
+        first_row = _row_key(remote, "p/first", _reported_keys(runner, "p/first")["p/first"])
 
     assert shared._ran(log) == ["p/first", "p/second"]
     assert result.stdout.splitlines()[-1] == shared.pushed_line(_REMOTE, created=1)
@@ -137,8 +148,9 @@ def test_a_failed_repro_push_is_named_and_exits_non_zero(
         restores._chain_project(root, log, remote.url)
         result = runner.invoke(cli.cli, ["repro", "--push", *flags])
         assert result.exit_code == 1, result.output
-        key = shared._run_key(root, "p/first")
-        later_rows = sorted(_row_key(root, remote, stage) for stage in _CHAIN[1:])
+        run_keys = _reported_keys(runner)
+        key = run_keys["p/first"]
+        later_rows = sorted(_row_key(remote, stage, run_keys[stage]) for stage in _CHAIN[1:])
 
     assert shared._ran(log) == list(_CHAIN)
     assert result.stdout.splitlines()[-1] == shared.pushed_line(_REMOTE, created=2, failed=1)
@@ -232,9 +244,9 @@ def test_no_commit_push_sends_only_committed_stages(
     log = tmp_path / "stage-runs.log"
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
         restores._chain_project(root, log, remote.url)
-        _ok(runner.invoke(cli.cli, ["repro", "p/first"]))
+        ran_first = _ok(runner.invoke(cli.cli, ["repro", "--jsonl", "p/first"]))
         result = _ok(runner.invoke(cli.cli, ["repro", "--push", "--no-commit"]))
-        first_row = _row_key(root, remote, "p/first")
+        first_row = _row_key(remote, "p/first", helpers.run_keys(ran_first.stdout)["p/first"])
         objects = shared._output_hashes(root, "p/first")
 
     assert shared._ran(log) == list(_CHAIN)
@@ -280,10 +292,6 @@ def test_repro_push_to_an_unreachable_remote_names_each_failed_push(
     once-per-run rule is for row reads alone), and the command exits 1."""
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    # The pushes run in this process, whose S3 client settings an earlier test may have built
-    # (``storage._get_s3_config`` keeps them for the process): this run builds its own from the
-    # project's `remote.retries: 0`, as a `pivot repro` process does
-    monkeypatch.setattr(storage, "_cached_s3_config", None)
     log = tmp_path / "stage-runs.log"
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
         restores._chain_project(root, log, url)

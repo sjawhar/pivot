@@ -73,7 +73,7 @@ def list_cmd(ctx: click.Context, as_json: bool, show_deps: bool) -> None:
     cli_ctx = cli_helpers.get_cli_context(ctx)
     verbose = cli_ctx["verbose"]
     quiet = cli_ctx["quiet"]
-    result, _ = cli_helpers.expand_mapped_stages()
+    result, _ = cli_helpers.expand_mapped_stages(pullable=True)
     stage_list = cli_helpers.list_stages()
 
     if not stage_list:

@@ -15,6 +15,7 @@ import datetime
 import enum
 import errno
 import fcntl
+import functools
 import hashlib
 import json
 import logging
@@ -25,15 +26,16 @@ import socket
 import stat
 import subprocess
 import time
-from typing import TYPE_CHECKING, NamedTuple, TypedDict, cast
+from typing import TYPE_CHECKING, NamedTuple, TypedDict, cast, final
 
 from pivot import config, display, exceptions, gc_guard
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache
+from pivot.storage import artifact_lock, cache, disk
 from pivot.storage import mounts as mounts_mod
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Iterable
+    import threading
+    from collections.abc import Callable, Generator, Iterable
 
 logger = logging.getLogger(__name__)
 
@@ -374,14 +376,18 @@ def cache_records(state_dir: pathlib.Path, view_key: str | None = None) -> list[
 
 
 def _record_cache(
-    state_dir: pathlib.Path, view_key: str, cache_id: str, cache_dir: pathlib.Path
+    state_dir: pathlib.Path,
+    view_key: str,
+    cache_id: str,
+    cache_dir: pathlib.Path,
+    writes: _RegistrationWrites,
 ) -> None:
     """List ``cache_dir`` among the caches this view of the project uses, as reached now (no
     ``unconfirmed_since``), unless it is listed so already. Raises OSError."""
     path = _cache_record_path(state_dir, view_key, cache_id)
     desired: dict[str, object] = {"cache": os.path.abspath(cache_dir)}
     if entry_from_file(path) != desired:
-        _replace_readable(str(path), (json.dumps(desired, sort_keys=True) + "\n").encode())
+        writes.replace(path, _document(desired))
 
 
 def _mark_unconfirmed(record: CacheRecord) -> None:
@@ -395,9 +401,7 @@ def _mark_unconfirmed(record: CacheRecord) -> None:
         **({} if record.cache_dir is None else {"cache": str(record.cache_dir)}),
     }
     try:
-        _replace_readable(
-            str(record.record), (json.dumps(document, sort_keys=True) + "\n").encode()
-        )
+        _replace_readable(str(record.record), _document(document))
     except OSError as e:
         logger.debug("Cannot record that %s is unconfirmed: %s", record.record, e)
 
@@ -426,19 +430,9 @@ def read_nonce_pair(
         os.close(fd)
 
 
-def _open_view_nonce(state_dir: pathlib.Path, view_key: str, cache_id: str) -> int:
-    """Open (creating) this view's nonce file for one cache in the state directory. Raises
-    OSError or ValueError (a NUL byte in an unusable configured path)."""
-    path = _view_nonce_path(state_dir, view_key, cache_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
-    os.fchmod(fd, 0o644)  # other users' collections must read it, whatever the umask
-    return fd
-
-
-def _write_entry(path: str, document: ProjectEntry) -> None:
-    """Replace ``path`` with ``document`` atomically, readable by every user of the cache."""
-    _replace_readable(path, (json.dumps(document, sort_keys=True) + "\n").encode())
+def _document(value: object) -> bytes:
+    """``value`` as a register entry or a record holds it."""
+    return (json.dumps(value, sort_keys=True) + "\n").encode()
 
 
 def _replace_readable(path: str, data: bytes) -> None:
@@ -607,23 +601,15 @@ def read_cache_id_at(root: pathlib.Path) -> str:
     return cache_id
 
 
-def _ensure_cache_id(root: pathlib.Path) -> str:
+def _ensure_cache_id(root: pathlib.Path, writes: _RegistrationWrites) -> str:
     """Return the id of the cache whose register is under ``root``, creating it once (the first
     writer's link wins). Raises OSError or ValueError."""
     with contextlib.suppress(FileNotFoundError):
         return read_cache_id_at(root)
-    register = root / REGISTER_DIR
-    register.mkdir(exist_ok=True)
-    staged = register / f".{CACHE_ID_FILE}.{os.urandom(8).hex()}"
-    try:
-        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o644)
-        with os.fdopen(fd, "w") as file:
-            os.fchmod(file.fileno(), 0o644)  # every user of the cache reads it
-            file.write(os.urandom(16).hex() + "\n")
-        with contextlib.suppress(FileExistsError):
-            os.link(staged, _cache_id_path(root))
-    finally:
-        staged.unlink(missing_ok=True)
+    writes.make_dir(root / REGISTER_DIR)
+    cache_id = os.urandom(16).hex()
+    if writes.link_new(_cache_id_path(root), cache_id, shared=True):
+        return cache_id
     return read_cache_id_at(root)
 
 
@@ -642,8 +628,11 @@ def read_project_id(state_dir: pathlib.Path) -> str:
     return project_id
 
 
-def _ensure_project_id(state_dir: pathlib.Path, project_root: pathlib.Path) -> str:
-    """Return this state directory's project id, creating it once. Raises OSError or ValueError.
+def _ensure_project_id(
+    state_dir: pathlib.Path, project_root: pathlib.Path, writes: _RegistrationWrites
+) -> str:
+    """Return this state directory's project id, creating it once (the first writer's link
+    wins). Raises OSError or ValueError.
 
     A new configured state directory takes the id from the project's `.pivot` state, so changing
     ``core.state_dir`` does not leave the project's current entry under a different identity. A
@@ -658,15 +647,10 @@ def _ensure_project_id(state_dir: pathlib.Path, project_root: pathlib.Path) -> s
         project_id = read_project_id(legacy) if legacy != state_dir else None
     except FileNotFoundError:
         project_id = None
-    database_dir = state_dir / "state.lmdb"
-    database_dir.mkdir(exist_ok=True)
-    staged = database_dir / f".{PROJECT_ID_FILE}.{os.urandom(8).hex()}"
-    try:
-        staged.write_text((project_id or os.urandom(16).hex()) + "\n")
-        with contextlib.suppress(FileExistsError):
-            os.link(staged, _project_id_path(state_dir))
-    finally:
-        staged.unlink(missing_ok=True)
+    writes.make_dir(state_dir / "state.lmdb")
+    project_id = project_id or os.urandom(16).hex()
+    if writes.link_new(_project_id_path(state_dir), project_id, shared=False):
+        return project_id
     return read_project_id(state_dir)
 
 
@@ -819,21 +803,15 @@ def entry_from_file(path: pathlib.Path) -> dict[str, object] | None:
     return cast("dict[str, object]", data) if isinstance(data, dict) else None
 
 
-def _write_json(path: pathlib.Path, value: object) -> None:
-    def write(fd: int) -> None:
-        with os.fdopen(fd, "w") as file:
-            json.dump(value, file, sort_keys=True)
-            file.write("\n")
-
-    cache.atomic_write_file(path, write)
-
-
 def _cache_mounts_path(root: pathlib.Path, view_key: str) -> pathlib.Path:
     return root / CACHE_MOUNTS_DIR / f"{view_key}.json"
 
 
 def _record_cache_mounts(
-    cache_dir: pathlib.Path, layout: StoreLayout, points: frozenset[str] | None
+    cache_dir: pathlib.Path,
+    layout: StoreLayout,
+    points: frozenset[str] | None,
+    writes: _RegistrationWrites,
 ) -> None:
     """Record, for this view, the mount points a read of the cache's register depends
     on: those below the cache root, or, when the register follows a linked object store, those
@@ -849,8 +827,8 @@ def _record_cache_mounts(
         mounts = _mounts_under(points, [layout.register_root / REGISTER_DIR, layout.linked_store])
     desired = {"host": host, "machine": machine, "mount_ns": mount_ns, "mounts": mounts}
     if entry_from_file(path) != desired:
-        path.parent.mkdir(exist_ok=True)
-        _write_json(path, desired)
+        writes.make_dir(path.parent)
+        writes.replace(path, _document(desired))
 
 
 def _entry_timestamp(when: float) -> str:
@@ -897,6 +875,17 @@ def register_project(
     read-only cache. ``layout`` is the cache's ``store_layout`` when the caller already has it (a
     naming unit resolves it once, for its lock and this registration).
     """
+    _register(cache_dir, project_root, state_dir, layout, _RegistrationWrites())
+
+
+def _register(  # noqa: PLR0915 - the registration's write points, in their order
+    cache_dir: pathlib.Path,
+    project_root: pathlib.Path,
+    state_dir: pathlib.Path,
+    layout: StoreLayout | None,
+    writes: _RegistrationWrites,
+) -> None:
+    """``register_project``, each write made or foreseen by ``writes``."""
     if not cache_dir.is_dir():
         return
     if layout is None:
@@ -905,12 +894,12 @@ def register_project(
     key = (cache_dir, project_root, state_dir)
     if _registration_unchanged(key, root):
         try:
-            _rotate_view_nonce(key)
-            cache.allow_links_from((cache_dir, root))
+            writes.rotate_remembered(key)
+            writes.allow_links(cache_dir, root)
             return
         except OSError as e:
             logger.debug("Cannot rotate the view nonce in %s: %s", state_dir, e)
-    _forget_registration(key)
+    writes.forget(key)
     path = root / REGISTER_DIR
     # The count before the bytes: the watch reports every mount change after this poll, so a
     # change between the two only costs this process one more registration.
@@ -918,16 +907,18 @@ def register_project(
     table = mounts_mod.read_mount_table()
     host, machine, mount_ns = this_view()
     view_key = view_key_of(host, machine, mount_ns)
-    state_fd: int | None = None
-    register_fd: int | None = None
+    state_nonce: pathlib.Path | None = None
     cache_id = ""
     try:
-        project_id: str | None = _ensure_project_id(state_dir, project_root)
-        cache_id = _ensure_cache_id(root)
-        state_fd = _open_view_nonce(state_dir, view_key, cache_id)
+        project_id: str | None = _ensure_project_id(state_dir, project_root, writes)
+        cache_id = _ensure_cache_id(root, writes)
+        nonce = _view_nonce_path(state_dir, view_key, cache_id)
+        writes.make_dir(nonce.parent, parents=True)
+        writes.open_nonce(nonce)
         # Listed before its first nonce, so no nonce for a cache exists that the project's
         # naming steps in its other caches would not rotate (``_confirm_listed_caches``).
-        _record_cache(state_dir, view_key, cache_id, cache_dir)
+        _record_cache(state_dir, view_key, cache_id, cache_dir, writes)
+        state_nonce = nonce
     except (OSError, ValueError) as e:
         logger.debug("Cannot write the project id, cache id or view nonce for %s: %s", state_dir, e)
         project_id = None
@@ -949,53 +940,35 @@ def register_project(
             "mount_ns": mount_ns,
             "mounts": mounts,
         }
-        path.parent.mkdir(exist_ok=True)
-        if project_id is not None and state_fd is not None:
+        writes.make_dir(path.parent)
+        if state_nonce is not None:
             # The nonce file first: an entry without one is refused, never read with a stale one.
-            register_fd = _open_nonce_file(entry_nonce_path(path))
-            _rotate_nonces(state_fd, register_fd, truncate=True)
+            register_nonce = entry_nonce_path(path)
+            writes.open_nonce(register_nonce)
+            writes.rotate(state_nonce, register_nonce)
         if not _entry_is_current(path, fields, now=now):
-            _write_entry(
-                str(path),
-                ProjectEntry(
-                    root=str(project_root),
-                    state_dir=str(state_dir),
-                    host=host,
-                    last_write=_entry_timestamp(now),
-                    project_id=project_id,
-                    machine=machine,
-                    mount_ns=mount_ns,
-                    mounts=mounts,
+            writes.replace(
+                path,
+                _document(
+                    ProjectEntry(
+                        root=str(project_root),
+                        state_dir=str(state_dir),
+                        host=host,
+                        last_write=_entry_timestamp(now),
+                        project_id=project_id,
+                        machine=machine,
+                        mount_ns=mount_ns,
+                        mounts=mounts,
+                    )
                 ),
             )
-        _record_cache_mounts(cache_dir, layout, points)
-        cache.allow_links_from((cache_dir, root))
-        if project_id is not None and state_fd is not None and register_fd is not None:
+        _record_cache_mounts(cache_dir, layout, points, writes)
+        writes.allow_links(cache_dir, root)
+        if state_nonce is not None:
             # This view's entry without an id, written while the state directory could not
             # hold one, is superseded: the entry just written covers the same root and view.
-            _entry_path(root, project_root, "", view_key).unlink(missing_ok=True)
-            id_path = str(_project_id_path(state_dir))
-            id_identity = _file_identity(id_path)
-            entry_identity = _file_identity(path)
-            if generation is not None and id_identity is not None and entry_identity is not None:
-                _remember_registration(
-                    key,
-                    _VerifiedRegistration(
-                        register_root=root,
-                        mount_generation=generation,
-                        id_path=id_path,
-                        id_identity=id_identity,
-                        entry_path=str(path),
-                        entry_identity=entry_identity,
-                        state_nonce_path=str(_view_nonce_path(state_dir, view_key, cache_id)),
-                        state_nonce_fd=state_fd,
-                        register_nonce_path=str(entry_nonce_path(path)),
-                        register_nonce_fd=register_fd,
-                        view_key=view_key,
-                        cache_id=cache_id,
-                    ),
-                )
-                state_fd = register_fd = None  # the memo owns them now
+            writes.unlink(_entry_path(root, project_root, "", view_key))
+            writes.remember(key, root, generation, path, view_key, cache_id)
     except (OSError, ValueError) as e:
         if isinstance(e, OSError) and e.errno == errno.EROFS:
             logger.debug("%s is on a read-only filesystem; nothing can delete there", path)
@@ -1004,16 +977,14 @@ def register_project(
                 # It does not list the cache either: a collection of its other caches would
                 # otherwise wait for an entry no command of this view can write.
                 with contextlib.suppress(OSError):
-                    _cache_record_path(state_dir, view_key, cache_id).unlink(missing_ok=True)
+                    writes.unlink(_cache_record_path(state_dir, view_key, cache_id))
             # A collection run where the cache is writable cannot see this project, so the
             # command names nothing there by linking (a copy is the project's own data).
-            cache.refuse_links_from(cache_dir, (cache_dir, root))
+            writes.refuse_links(cache_dir, root)
             return
         raise _unrecorded_project(cache_dir, path, e) from e
     finally:
-        for fd in (state_fd, register_fd):
-            if fd is not None:
-                os.close(fd)
+        writes.close_nonces()
 
 
 class _ListedCaches(NamedTuple):
@@ -1056,7 +1027,10 @@ def _listed_caches(state_dir: pathlib.Path) -> list[CacheRecord]:
 
 
 def _confirm_listed_caches(
-    cache_dir: pathlib.Path, project_root: pathlib.Path, state_dir: pathlib.Path
+    cache_dir: pathlib.Path,
+    project_root: pathlib.Path,
+    state_dir: pathlib.Path,
+    writes: _RegistrationWrites,
 ) -> None:
     """At each naming step in ``cache_dir``, rotate this view's nonce in the project's entry in
     every other cache the project lists, in any view, registering this view there first where
@@ -1131,7 +1105,7 @@ def _confirm_listed_caches(
             # A registration that found the register read-only unlisted the cache instead.
             if own is not None and own.unconfirmed_since is not None and own.record.exists():
                 with contextlib.suppress(OSError):
-                    _record_cache(state_dir, view_key, cache_id, reached)
+                    _record_cache(state_dir, view_key, cache_id, reached, writes)
             continue
         if own is None:
             logger.debug(
@@ -1229,9 +1203,8 @@ def require_shared_store(cache_dir: pathlib.Path) -> StoreLayout:
     """``cache_dir``'s layout (``store_layout``), refused when its object store is the root of a
     mount of its own (``StoreLayout.unshared``), whose register cannot show every project of the
     store: the check every naming unit makes first (``naming_unit``), so a run refuses at its
-    start (``register_use``), and which a command that only plans a run makes without writing
-    (``--dry-run`` and ``--explain`` of ``pivot repro --all --keep-going``, without ``--watch``
-    or ``--fail-fast``). A cache root that does not exist has a plain layout.
+    start (``register_use``), and which every prediction of the run makes without writing
+    (``check_use``). A cache root that does not exist has a plain layout.
 
     Raises:
         exceptions.CacheError: The object store is the root of a mount of its own.
@@ -1250,7 +1223,10 @@ def require_shared_store(cache_dir: pathlib.Path) -> StoreLayout:
 
 @contextlib.contextmanager
 def naming_unit(
-    cache_dir: pathlib.Path, *, project: tuple[pathlib.Path, pathlib.Path] | None
+    cache_dir: pathlib.Path,
+    *,
+    project: tuple[pathlib.Path, pathlib.Path] | None,
+    stop: threading.Event | None = None,
 ) -> Generator[None]:
     """Hold the naming lock shared for one commit unit: from the first existence check on a
     cache object to the durable record (lock, ``.pvt``, workspace link) being on disk.
@@ -1263,13 +1239,15 @@ def naming_unit(
 
     Lock order: naming.turnstile (SH) → naming.lock (SH) → turnstile UN → … → naming UN.
     The turnstile SH is released immediately after acquiring naming SH. This unit must NOT
-    span stage execution — only the commit step.
+    span stage execution — only the commit step. Once ``stop`` is set, a wait for either lock
+    ends with ``exceptions.RunStopped``, every lock taken let go: a run's settle passes the
+    run's stop flag, so a stopped run does not wait for a collection to end.
 
     The cache directory is created when missing: the commit this unit guards is about to
     publish into it, and a first commit into a fresh cache must hold the lock like any other
     (otherwise ``gc --grace-hours 0`` started mid-commit could collect its objects). It is
     created through ``config.make_dirs``, so a cache in the project gets its ignore file. Where
-    ``flock`` is refused (``cache.NO_FLOCK_ERRNO``), the unit runs unlocked, because
+    ``flock`` is refused (``artifact_lock.NO_FLOCK_ERRNO``), the unit runs unlocked, because
     ``pivot gc`` refuses to collect there. Where the lock files cannot be opened (they do not
     exist yet and this user cannot create them), the unit refuses: another user's collection
     could create them and delete while this writer named objects unlocked. The one exception
@@ -1281,41 +1259,254 @@ def naming_unit(
     Raises:
         exceptions.CacheError: the lock files cannot be opened on a writable filesystem, or the
             object store is the root of a mount of its own.
+        exceptions.RunStopped: ``stop`` was set while the unit waited for the naming lock.
     """
+    writes = _RegistrationWrites(stop=stop)
+    try:
+        _enter_unit(cache_dir, project, writes)
+        yield
+    finally:
+        writes.release()
+
+
+def _enter_unit(
+    cache_dir: pathlib.Path,
+    project: tuple[pathlib.Path, pathlib.Path] | None,
+    writes: _RegistrationWrites,
+) -> None:
+    """Open the naming unit ``naming_unit`` describes, each write made or foreseen by
+    ``writes``: refuse an unshared store, open the lock files, take the naming lock, then
+    register ``project``."""
     layout = require_shared_store(cache_dir)
     ts_path, nm_path = lock_paths_in(layout.register_root)
+    opening = ts_path
     try:
-        config.make_dirs(cache_dir)
-        ts_fd = cache.open_cache_lock(ts_path)
+        writes.make_cache_dir(cache_dir)
+        writes.open_lock(ts_path, made_in=cache_dir)
+        opening = nm_path
+        writes.open_lock(nm_path, made_in=cache_dir)
     except OSError as e:
+        writes.release()
         if e.errno != errno.EROFS:
-            raise _unopenable_naming_lock(cache_dir, ts_path, e) from e
-        logger.debug("%s is on a read-only filesystem; nothing can delete there", ts_path)
+            raise _unopenable_naming_lock(cache_dir, opening, e) from e
+        logger.debug("%s is on a read-only filesystem; nothing can delete there", opening)
         if project is not None:
             # No registration either: a collection run where the cache is writable cannot see
             # this project, so the command names nothing there by linking.
-            cache.refuse_links_from(cache_dir, (cache_dir, layout.register_root))
-        yield
+            writes.refuse_links(cache_dir, layout.register_root)
         return
+    writes.lock(ts_path, nm_path)
+    if project is not None:
+        _register(cache_dir, *project, layout, writes)
+        writes.confirm_listed_caches(cache_dir, *project)
+
+
+def register_use(
+    cache_root: pathlib.Path,
+    project_root: pathlib.Path,
+    state_dir: pathlib.Path,
+    *,
+    stop: threading.Event | None = None,
+) -> dict[str, str]:
+    """Register ``project_root`` in ``cache_root`` in one naming unit, before a command links
+    or names that cache's objects outside a publishing unit: the caches whose links the
+    registration refuses this process, as it keeps them (``cache.unregistered_roots``), empty
+    where it refuses none.
+
+    Pass the cache the command reads from: a restore links objects of the cache it restores
+    from, and that cache's collection reads only its own register, so registering in another
+    cache protects nothing. A cache that does not exist holds nothing to collect, so nothing is
+    created or registered for it. A run's settle passes the run's ``stop`` flag, which ends a
+    wait for the naming lock (``naming_unit``).
+    """
+    if not cache_root.is_dir():
+        return {}
+    writes = _RegistrationWrites(stop=stop)
     try:
-        nm_fd = cache.open_cache_lock(nm_path)
-    except OSError as e:
-        os.close(ts_fd)
-        if e.errno != errno.EROFS:
-            raise _unopenable_naming_lock(cache_dir, nm_path, e) from e
-        logger.debug("%s is on a read-only filesystem; nothing can delete there", nm_path)
-        if project is not None:
-            cache.refuse_links_from(cache_dir, (cache_dir, layout.register_root))
-        yield
-        return
-    locked = True
+        _enter_unit(cache_root, (project_root, state_dir), writes)
+    finally:
+        writes.release()
+    return writes.refused
+
+
+def check_use(
+    cache_root: pathlib.Path, project_root: pathlib.Path, state_dir: pathlib.Path
+) -> dict[str, str]:
+    """``register_use`` of ``project_root`` with each write foreseen from reads, writing nothing
+    and waiting for no lock (``_RegistrationWrites``): what each prediction of a run makes where
+    the run registers (``engine.start``), and the caches whose links that registration refuses
+    this process (empty for none), which the prediction's restores read. It refuses where and as
+    the registration refuses: an object store that is the root of a mount of its own
+    (``require_shared_store``), a naming lock file that cannot be opened, a write of the
+    register that fails. A cache that does not exist is registered in by no one.
+
+    Raises:
+        exceptions.CacheError: The registration refuses, as a read tells.
+    """
+    if not cache_root.is_dir():
+        return {}
+    writes = _RegistrationWrites(made=False)
+    _enter_unit(cache_root, (project_root, state_dir), writes)
+    return writes.refused
+
+
+def register_refuses_links(
+    located: Callable[[], tuple[pathlib.Path, pathlib.Path]],
+    project_root: pathlib.Path,
+    checkout_modes: list[config.CheckoutMode],
+) -> dict[str, str]:
+    """The caches whose links ``register_use`` of ``project_root`` refuses this process
+    (``cache.unregistered_roots``), in the cache root that ``located`` gives with the state
+    directory (``(state_dir, cache_root)``), foreseen as ``check_use`` foresees it, for a
+    command that does not refuse where that registration refuses (a plan without refusals,
+    ``pivot checkout``, the stage-only walk): a write of it meets a filesystem mounted read-only
+    here (``os.statvfs``'s ``ST_RDONLY``), where it refuses the links
+    (``cache.refuse_links_from``) and lets the command go on, so a restore copies each object,
+    or refuses to link without COPY among its checkout modes (``cache.refused_link_modes``).
+    With COPY among ``checkout_modes`` a restore copies each object from such a cache, which
+    reads as a link's checkout reads, so nothing is located or read: none. Except with SYMLINK
+    first, where the refusal also keeps a restore from linking a directory's whole tree from that
+    cache (``cache.restore_tree``), so it copies the files one by one and opens each object: then
+    the register is read as without COPY. A registration that refuses the command refuses no
+    links, and a cache that does not exist is registered in by no one."""
+    if (
+        cache.refused_link_modes(checkout_modes) is not None
+        and checkout_modes[0] != config.CheckoutMode.SYMLINK
+    ):
+        return {}
+    state_dir, cache_root = located()
     try:
+        return check_use(cache_root, project_root, state_dir)
+    except exceptions.CacheError:
+        return {}
+
+
+def _creation_problem(directory: pathlib.Path) -> OSError | None:
+    """The error a new entry in ``directory``, or below it, meets, as a read tells
+    (``state_dir.creation_errno``), naming ``directory``."""
+    number = state_dir_mod.creation_errno(directory, disk.DISK)
+    return None if number is None else state_dir_mod.os_error(number, directory)
+
+
+def _made_problem(directory: pathlib.Path) -> OSError | None:
+    """The error ``directory.mkdir(exist_ok=True)`` meets, as a read tells: something other
+    than a directory there, symlinks followed, else the error of a new entry there."""
+    if os.path.isdir(directory):
+        return None
+    if os.path.lexists(directory):
+        return state_dir_mod.os_error(errno.EEXIST, directory)
+    return _creation_problem(directory)
+
+
+def _opened_problem(path: pathlib.Path, *, follow: bool, needs: int) -> OSError | None:
+    """The error opening ``path`` to read and write, creating it, meets, as a read tells: with
+    ``follow``, through a symlink (``cache._open_cache_lock``), else refusing one
+    (``O_NOFOLLOW``, the nonce files); ``needs`` is the access an existing file must give this
+    user. A FIFO opened to read and write does not wait."""
+    if not os.path.lexists(path):
+        return _creation_problem(path.parent)
+    if not state_dir_mod.effective_access(path.parent, os.X_OK):
+        return state_dir_mod.os_error(errno.EACCES, path)
+    try:
+        mode = os.stat(path).st_mode if follow else os.lstat(path).st_mode
+    except OSError as error:
+        return error
+    if stat.S_ISLNK(mode):
+        return state_dir_mod.os_error(errno.ELOOP, path)
+    if stat.S_ISDIR(mode):
+        return state_dir_mod.os_error(errno.EISDIR, path)
+    if stat.S_ISSOCK(mode):
+        return state_dir_mod.os_error(errno.ENXIO, path)
+    if stat.S_ISREG(mode) and disk.DISK.read_only(path):
+        return state_dir_mod.os_error(errno.EROFS, path)
+    if state_dir_mod.effective_access(path, needs):
+        return None
+    return state_dir_mod.os_error(errno.EACCES, path)
+
+
+def _replaced_problem(path: pathlib.Path) -> OSError | None:
+    """The error an atomic replace of ``path`` meets, as a read tells: the new entry it stages
+    beside it, then its rename over a directory there."""
+    error = _creation_problem(path.parent)
+    if error is None and stat.S_ISDIR(_lstat_mode(path)):
+        return state_dir_mod.os_error(errno.EISDIR, path)
+    return error
+
+
+def _lstat_mode(path: pathlib.Path) -> int:
+    try:
+        return os.lstat(path).st_mode
+    except FileNotFoundError:
+        return 0
+
+
+def _rotation_problem(*nonces: pathlib.Path) -> OSError | None:
+    """The error ``_rotate_nonces`` meets writing at the start of each nonce file, in its order,
+    as a read tells: a FIFO cannot seek."""
+    for nonce in nonces:
+        if stat.S_ISFIFO(_lstat_mode(nonce)):
+            return state_dir_mod.os_error(errno.ESPIPE, nonce)
+    return None
+
+
+@final
+class _RegistrationWrites:
+    """Each write point of a naming unit and its registration (``_enter_unit``, ``_register``),
+    one method each: made, as a command makes it, or foreseen (``made`` False), as a command that
+    only plans a run checks it (``check_use``, ``register_refuses_links``).
+
+    A foreseen write makes nothing: it raises the error the write meets as a read tells (the
+    matching ``_*_problem``), which the registration then handles as it handles that write's own
+    error, so the prediction takes the run's path and ends where and as the run's registration
+    ends. What only the write tells (a full disk, an I/O error, a change between the read and
+    the write) is the run's alone, and so is the path of an entry whose project id is yet to be
+    made, which the run draws at random. A foreseen registration takes no lock and changes
+    nothing this process keeps (the memo, the caches it refuses links into); ``refused`` holds
+    the caches whose links it refused (``cache.unregistered_roots``), as a made one keeps them.
+
+    A made unit holds the naming lock files open until ``release``, and its registration the
+    nonce files until ``close_nonces`` or until the memo takes them (``remember``). Once
+    ``stop`` is set, a wait for the naming lock ends with ``exceptions.RunStopped``.
+    """
+
+    def __init__(self, *, made: bool = True, stop: threading.Event | None = None) -> None:
+        self.made: bool = made
+        self.refused: dict[str, str] = dict[str, str]()
+        self._stop: threading.Event | None = stop
+        self._locks: dict[pathlib.Path, int] = dict[pathlib.Path, int]()
+        self._nonces: dict[pathlib.Path, int] = dict[pathlib.Path, int]()
+
+    def make_cache_dir(self, cache_dir: pathlib.Path) -> None:
+        if self.made:
+            config.make_dirs(cache_dir)
+        elif (error := state_dir_mod.made_dirs_problem(cache_dir, disk.DISK)) is not None:
+            raise error
+
+    def open_lock(self, path: pathlib.Path, *, made_in: pathlib.Path) -> None:
+        """Open a naming lock file (``cache.open_cache_lock``). An open that finds the cache
+        directory ``made_in`` (``make_cache_dir``) gone, which another process removed after this
+        run made it, makes it again and opens once more (``config.again_in_made_dir``)."""
+        if self.made:
+            self._locks[path] = config.again_in_made_dir(
+                made_in, functools.partial(cache.open_cache_lock, path)
+            )
+        elif disk.DISK.read_only(path.parent):
+            raise state_dir_mod.os_error(errno.EROFS, path)
+        elif (error := _opened_problem(path, follow=True, needs=os.R_OK)) is not None:
+            raise error
+
+    def lock(self, ts_path: pathlib.Path, nm_path: pathlib.Path) -> None:
+        """Hold the naming lock shared, entered through the turnstile. A foreseen unit waits for
+        no collection."""
+        if not self.made:
+            return
+        ts_fd, nm_fd = self._locks[ts_path], self._locks[nm_path]
         try:
-            fcntl.flock(ts_fd, fcntl.LOCK_SH)
-            fcntl.flock(nm_fd, fcntl.LOCK_SH)
+            cache.take_flock(ts_fd, fcntl.LOCK_SH, self._stop, "the cache's naming lock")
+            cache.take_flock(nm_fd, fcntl.LOCK_SH, self._stop, "the cache's naming lock")
             fcntl.flock(ts_fd, fcntl.LOCK_UN)
         except OSError as e:
-            if e.errno not in cache.NO_FLOCK_ERRNO:
+            if e.errno not in artifact_lock.NO_FLOCK_ERRNO:
                 raise
             # gc refuses outright on a filesystem that refuses flock (collection_lock), so a
             # writer here is never racing a collector. This is a reasoned exemption, not a
@@ -1324,52 +1515,153 @@ def naming_unit(
             logger.debug(
                 "flock refused on %s; proceeding unlocked (gc refuses on this mount)", nm_path
             )
-            locked = False
-        if project is not None:
-            register_project(cache_dir, *project, layout=layout)
-            _confirm_listed_caches(cache_dir, *project)
-        yield
-    finally:
-        if locked:
+
+    def release(self) -> None:
+        """Let the naming lock files go and close them."""
+        for fd in reversed(self._locks.values()):
             with contextlib.suppress(OSError):
-                fcntl.flock(nm_fd, fcntl.LOCK_UN)
-        os.close(nm_fd)
-        os.close(ts_fd)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+        self._locks.clear()
 
+    def make_dir(self, directory: pathlib.Path, *, parents: bool = False) -> None:
+        if self.made:
+            directory.mkdir(parents=parents, exist_ok=True)
+            return
+        error = (
+            state_dir_mod.made_dirs_problem(directory, disk.DISK)
+            if parents
+            else _made_problem(directory)
+        )
+        if error is not None:
+            raise error
 
-def register_use(
-    cache_root: pathlib.Path, project_root: pathlib.Path, state_dir: pathlib.Path
-) -> None:
-    """Register ``project_root`` in ``cache_root`` in one naming unit, before a command links
-    or names that cache's objects outside a publishing unit.
+    def link_new(self, target: pathlib.Path, value: str, *, shared: bool) -> bool:
+        """Make ``target`` a file holding ``value``, by a link of a staged file, unless one is
+        there already (another writer's link won): whether this one did. With ``shared`` every
+        user of the cache can read it, whatever the umask."""
+        if not self.made:
+            if (error := _creation_problem(target.parent)) is not None:
+                raise error
+            return True
+        staged = target.with_name(f".{target.name}.{os.urandom(8).hex()}")
+        try:
+            mode = 0o644 if shared else 0o666
+            fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, mode)
+            with os.fdopen(fd, "w") as file:
+                if shared:
+                    os.fchmod(file.fileno(), mode)
+                file.write(value + "\n")
+            try:
+                os.link(staged, target)
+            except FileExistsError:
+                return False
+            return True
+        finally:
+            staged.unlink(missing_ok=True)
 
-    Pass the cache the command reads from: a restore links objects of the cache it restores
-    from, and that cache's collection reads only its own register, so registering in another
-    cache protects nothing. A cache that does not exist holds nothing to collect, so nothing is
-    created or registered for it.
-    """
-    if cache_root.is_dir():
-        with naming_unit(cache_root, project=(project_root, state_dir)):
-            pass
+    def open_nonce(self, path: pathlib.Path) -> None:
+        if self.made:
+            self._nonces[path] = _open_nonce_file(path)
+        elif (error := _opened_problem(path, follow=False, needs=os.R_OK | os.W_OK)) is not None:
+            raise error
 
+    def rotate(self, state_nonce: pathlib.Path, register_nonce: pathlib.Path) -> None:
+        """Write one fresh nonce to both nonce files this registration opened, truncating each
+        (``_rotate_nonces``)."""
+        if self.made:
+            _rotate_nonces(self._nonces[state_nonce], self._nonces[register_nonce], truncate=True)
+        elif (error := _rotation_problem(state_nonce, register_nonce)) is not None:
+            raise error
 
-def register_refuses_links(cache_root: pathlib.Path) -> bool:
-    """Whether a command's registration in the cache ``cache_root`` (``register_use``) refuses
-    this process's links into it, told without writing: the cache's register
-    (``register_root``) lies on a filesystem mounted read-only here (``os.statvfs``'s
-    ``ST_RDONLY``). There every write of a registration meets ``EROFS``, on which
-    ``naming_unit`` refuses the links (``cache.refuse_links_from``) and lets the command go on,
-    so a restore copies each object, or refuses to link without COPY among its checkout modes
-    (``cache.refused_link_modes``). A cache that does not exist is registered in by no one.
+    def close_nonces(self) -> None:
+        for fd in self._nonces.values():
+            os.close(fd)
+        self._nonces.clear()
 
-    A register this user cannot write on a writable filesystem is not one: the registration
-    then stops the command, in every mode, where it writes there (a new or old entry, or a
-    kernel that refuses even the removal of an absent file in such a directory), and passes
-    where it writes nothing. Only the write tells which, so the dry run of a restore
-    (``executor.core.find_missing_tracked_files``), which asks here, does not predict it."""
-    if not cache_root.is_dir():
-        return False
-    return bool(os.statvfs(register_root(cache_root)).f_flag & os.ST_RDONLY)
+    def replace(self, path: pathlib.Path, data: bytes) -> None:
+        if self.made:
+            _replace_readable(str(path), data)
+        elif (error := _replaced_problem(path)) is not None:
+            raise error
+
+    def unlink(self, path: pathlib.Path) -> None:
+        if self.made:
+            path.unlink(missing_ok=True)
+        elif stat.S_ISDIR(_lstat_mode(path)):
+            raise state_dir_mod.os_error(errno.EISDIR, path)
+
+    def rotate_remembered(self, key: _RegistrationKey) -> None:
+        """``_rotate_view_nonce``, through the nonce files the memo holds open."""
+        if self.made:
+            _rotate_view_nonce(key)
+            return
+        verified = _VERIFIED_REGISTRATIONS[key]
+        error = _rotation_problem(
+            pathlib.Path(verified.state_nonce_path), pathlib.Path(verified.register_nonce_path)
+        )
+        if error is not None:
+            raise error
+
+    def forget(self, key: _RegistrationKey) -> None:
+        if self.made:
+            _forget_registration(key)
+
+    def remember(  # noqa: PLR0913 - the registration's evidence the memo checks
+        self,
+        key: _RegistrationKey,
+        root: pathlib.Path,
+        generation: int | None,
+        entry: pathlib.Path,
+        view_key: str,
+        cache_id: str,
+    ) -> None:
+        """Keep the registration just made as ``key``'s in the memo
+        (``_VERIFIED_REGISTRATIONS``), its nonce files open, where its evidence can be read."""
+        if not self.made:
+            return
+        state_dir = key[2]
+        id_path = str(_project_id_path(state_dir))
+        id_identity = _file_identity(id_path)
+        entry_identity = _file_identity(entry)
+        if generation is None or id_identity is None or entry_identity is None:
+            return
+        state_nonce = _view_nonce_path(state_dir, view_key, cache_id)
+        register_nonce = entry_nonce_path(entry)
+        _remember_registration(
+            key,
+            _VerifiedRegistration(
+                register_root=root,
+                mount_generation=generation,
+                id_path=id_path,
+                id_identity=id_identity,
+                entry_path=str(entry),
+                entry_identity=entry_identity,
+                state_nonce_path=str(state_nonce),
+                state_nonce_fd=self._nonces.pop(state_nonce),
+                register_nonce_path=str(register_nonce),
+                register_nonce_fd=self._nonces.pop(register_nonce),
+                view_key=view_key,
+                cache_id=cache_id,
+            ),
+        )
+
+    def allow_links(self, cache_dir: pathlib.Path, root: pathlib.Path) -> None:
+        if self.made:
+            cache.allow_links_from((cache_dir, root))
+
+    def refuse_links(self, cache_dir: pathlib.Path, root: pathlib.Path) -> None:
+        self.refused = cache.unregistered_roots(cache_dir, (cache_dir, root))
+        if self.made:
+            cache.refuse_links_from(cache_dir, (cache_dir, root))
+
+    def confirm_listed_caches(
+        self, cache_dir: pathlib.Path, project_root: pathlib.Path, state_dir: pathlib.Path
+    ) -> None:
+        """``_confirm_listed_caches``, which writes only in the project's other caches and fails
+        nothing, so a foreseen unit passes it."""
+        if self.made:
+            _confirm_listed_caches(cache_dir, project_root, state_dir, self)
 
 
 def _unopenable_naming_lock(

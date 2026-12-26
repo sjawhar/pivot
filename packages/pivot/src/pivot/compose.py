@@ -29,6 +29,7 @@ from typing import (
 from typing_extensions import is_typeddict
 
 from . import (
+    code_files,
     display,
     exceptions,
     fingerprint,
@@ -610,6 +611,7 @@ class Pipeline:
     # The resolutions the included pipelines brought, with the name of the first to bring each.
     _included_state_dirs: dict[pathlib.Path, tuple[str, state_dir_mod.StateDirResolution]]
     _source_files: frozenset[tuple[str, str]]
+    _user_sources: dict[str, tuple[str, str]] | None
 
     def __init__(self, name: str, *, root: pathlib.Path | None = None) -> None:
         reason = lock.stage_name_error(name)
@@ -631,6 +633,7 @@ class Pipeline:
         self._loaded_pipelines = {name}
         self._resolved_state_dirs = dict[pathlib.Path, state_dir_mod.StateDirResolution]()
         self._source_files = frozenset()
+        self._user_sources = None
         self._included_state_dirs = dict[
             pathlib.Path, tuple[str, state_dir_mod.StateDirResolution]
         ]()
@@ -666,6 +669,17 @@ class Pipeline:
     def source_files(self) -> frozenset[tuple[str, str]]:
         return self._source_files
 
+    def remember_user_sources(self, sources: Mapping[str, tuple[str, str]]) -> None:
+        """Retain the user modules' load records, including helpers outside the project."""
+        if self._user_sources is None:
+            self._user_sources = dict(sources)
+        else:
+            self._user_sources.update(sources)
+
+    @property
+    def user_sources(self) -> Mapping[str, tuple[str, str]] | None:
+        return self._user_sources
+
     @property
     def name(self) -> str:
         return self._name
@@ -688,11 +702,9 @@ class Pipeline:
         its fingerprints in one directory. A run (``executor.run(pipeline=...)``) refuses once
         the directory the configuration names differs from these
         (``discovery.require_current_state_dirs``): its locks would go where ``pivot gc`` no
-        longer reads. A caller who wants the new directory loads the pipeline again. A value that
-        could not be used is kept as its error, so the entry points fall back to ``.pivot`` (or
-        fail) as at the load. A path that could not become a directory is kept as its fallback
-        (``state_dir.kept_by_pipeline``): the stages' locks are in ``.pivot``, so every reader in
-        its fingerprints uses ``.pivot`` too, and a run refuses once the path can be used.
+        longer reads. A caller who wants the new directory loads the pipeline again. A value, or
+        a path it names, that could not be used is kept as its error, with the outcome the load
+        decided: the entry points fall back to ``.pivot``, or refuse, as ``pivot repro`` does.
         Read-only: ``include()`` alone adds to it.
         """
         return _stdlib_types.MappingProxyType(self._resolved_state_dirs)
@@ -761,6 +773,16 @@ class Pipeline:
         self._require_materialized()
         self._registry.reset_expansions()
 
+    def expansion_copy(self) -> Pipeline:
+        """This pipeline with a registry of its own (``registry.StageRegistry.copy``): its
+        expansions and their reset leave this pipeline's instances as they are, while it shares
+        every stage and template. A reader that expands while others read this pipeline, as the
+        RPC ``explain`` of a mapped stage does, expands the copy."""
+        self._require_materialized()
+        copied = copy.copy(self)
+        copied._registry = self._registry.copy()
+        return copied
+
     def ensure_fingerprint(self, name: str) -> dict[str, str]:
         self._require_materialized()
         with state_dir_mod.entry_invocation(self._resolved_state_dirs):
@@ -824,6 +846,8 @@ class Pipeline:
             raise
         if isinstance(other, Pipeline):
             self.remember_source_files(other.source_files)
+            if other.user_sources is not None:
+                self.remember_user_sources(other.user_sources)
 
     def _include(self, other: registry.PipelineLike) -> None:
         """``include``'s checks and changes, on the copies it made."""
@@ -939,7 +963,8 @@ class Pipeline:
         closure = self._upstream_closure()
         # One record for the load: each project root's state directory is read and resolved
         # once, recorded on its stages, and kept for this pipeline's fingerprints and runs. A
-        # library caller is told once per load that a path it cannot use sends them to `.pivot`.
+        # library caller is told that a path it cannot use sends them to `.pivot`, once per
+        # process while that path is unchanged (``report_unusable_path_to_library``).
         with state_dir_mod.entry_invocation() as resolved:
             stage_state_dirs = {self._root: self._stage_state_dir()}
             for foreign_pipeline, _ in closure:
@@ -947,9 +972,7 @@ class Pipeline:
                     stage_state_dirs[foreign_pipeline._root] = foreign_pipeline._stage_state_dir()
             for root in stage_state_dirs:
                 state_dir_mod.report_unusable_path_to_library(root, resolved[root])
-            resolved_state_dirs = {
-                root: state_dir_mod.kept_by_pipeline(resolved[root]) for root in stage_state_dirs
-            }
+            resolved_state_dirs = {root: resolved[root] for root in stage_state_dirs}
         for root, (included, resolution) in self._included_state_dirs.items():
             if root in resolved_state_dirs:
                 _require_one_state_dir(
@@ -1312,7 +1335,9 @@ class Pipeline:
         )
         if node.no_fingerprint:
             self._validation_errors.extend(
-                registry.code_file_errors(original_func, node.code_deps, self._root, qualified_name)
+                code_files.code_file_errors(
+                    original_func, node.code_deps, self._root, qualified_name
+                )
             )
         self._stages.append(node)
 

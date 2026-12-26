@@ -2,8 +2,8 @@
 and one test per behaviour a surviving mutant broke.
 
 A stage's console line is one line (`display_reason`) only when pivot's own I/O on state it owns
-failed; `--verbose` prints the traceback the record holds; the JSONL `reason` keeps main's bytes. A
-cause inside a PivotError keeps main's text. Any other stage failure, out of the user's code or a
+failed; `--verbose` prints the traceback the record holds.
+A cause inside a PivotError keeps main's text. Any other stage failure, out of the user's code or a
 loader or writer (pivot's own included), keeps main's traceback (round four).
 """
 
@@ -20,12 +20,14 @@ import sys
 import click
 import pytest
 
-from pivot import exceptions, project
+from pivot import exceptions, project, types
 from pivot.cli import _run_common, doctor
 from pivot.cli import errors as cli_errors
 from pivot.cli import verify as verify_mod
 from pivot.remote import config as remote_config
 from pivot.remote import sync as transfer
+from pivot.storage import lock as lock_mod
+from pivot.storage import workspace
 from pivot.types import PipelineStatus, PipelineStatusInfo
 
 _PIVOT = str(pathlib.Path(sys.executable).parent / "pivot")
@@ -95,12 +97,13 @@ def test_r1_repro_names_an_unreadable_cache_in_one_line_without_a_traceback(
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores mode 000")
-def test_r2_repro_names_an_unopenable_artifact_lock_once_and_keeps_the_jsonl_reason(
+def test_r2_repro_names_an_unopenable_artifact_lock_once_and_its_jsonl_completion_names_the_cause(
     tmp_path: pathlib.Path,
 ) -> None:
-    """B2: a stage whose artifact lock cannot be opened fails through the engine's worker-failure
-    path. The human output names the error once, as `Permission denied: <lock>`; the JSONL
-    `stage_complete.reason` stays `str(e)`."""
+    """B2: the coordinator's settle opens the artifact lock and fails the stage before a worker
+    takes it. The human output names the error once, as `Permission denied: <lock>`. The one
+    JSONL `stage_complete` is failed, with outcome `cannot_run` and a null run key; its reason
+    names the permission error and the lock."""
     root = _project(tmp_path, _BIG)
     locks = [p for p in (root / ".pivot" / "locks").iterdir() if len(p.name) == 64]
     assert locks, "the first run left an artifact lock"
@@ -117,14 +120,17 @@ def test_r2_repro_names_an_unopenable_artifact_lock_once_and_keeps_the_jsonl_rea
     assert plain.returncode == 1, out
     assert "[Errno" not in out, out
     assert sum(out.count(f"{_EACCES}: {lock}") for lock in locks) == 1, out
-    reasons = [
-        json.loads(line)["reason"]
+    events = [
+        json.loads(line)
         for line in as_json.stdout.splitlines()
         if line.startswith("{") and json.loads(line)["type"] == "stage_complete"
     ]
-    assert len(reasons) == 1, as_json.stdout
-    assert reasons[0].startswith("[Errno 13] Permission denied: '"), reasons
-    assert any(f"'{lock}'" in reasons[0] for lock in locks), reasons
+    assert len(events) == 1, as_json.stdout
+    assert events[0]["status"] == types.StageStatus.FAILED, events
+    assert _EACCES in events[0]["reason"], events
+    assert any(str(lock) in events[0]["reason"] for lock in locks), events
+    assert events[0]["outcome"] == "cannot_run", events
+    assert events[0]["run_key"] is None, events
 
 
 def test_r3_verify_allow_missing_keeps_the_remote_error_text_of_main(
@@ -210,6 +216,7 @@ def test_the_remote_existence_check_keeps_the_text_of_its_cause(
         allow_missing: bool,
         project_root: pathlib.Path,
         tracked_files: object,
+        stores: object,
     ) -> dict[str, list[str]]:
         return {"a000000000000001": ["data/p/big"]}
 
@@ -219,7 +226,14 @@ def test_the_remote_existence_check_keeps_the_text_of_its_cause(
     )
 
     with pytest.raises(exceptions.RemoteError) as raised:
-        verify_mod._verify_stages([cached], tmp_path, True, verify_mod._project_tracked_files(None))
+        verify_mod._verify_stages(
+            [cached],
+            tmp_path,
+            True,
+            verify_mod._project_tracked_files(None),
+            lock_mod.ForeseenStores.empty(None),
+            workspace.Foreseen.empty(),
+        )
 
     assert str(raised.value) == "Failed to check remote existence: connection reset by peer"
 
@@ -810,6 +824,67 @@ def test_a_pivot_side_os_error_is_one_console_line_and_the_jsonl_reason_is_uncha
     assert reason.startswith("Traceback (most recent call last):\n"), reason
     last = reason.rstrip("\n").splitlines()[-1]
     assert last.startswith(f"{kind}: [Errno {number}] {os.strerror(number)}: '{named}"), reason
+
+
+_PARAMS_STAGE = """\
+from pivot import Pipeline, StageParams, stage
+
+
+class Params(StageParams):
+    value: str = "a"
+
+
+@stage
+def fresh(params: Params) -> str:
+    return params.value
+
+
+with Pipeline("p") as pipeline:
+    fresh(params=Params())
+"""
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores mode 555")
+@pytest.mark.parametrize("outcome", ["restore", "run_cache"])
+def test_a_restore_that_fails_after_its_decision_keeps_that_decisions_outcome_and_run_key(
+    tmp_path: pathlib.Path, outcome: str
+) -> None:
+    """p/fresh's output is removed and the directory it goes in is read-only. Its lock still
+    matches (restore), or its params are back to the values of an earlier run whose local
+    run-cache row stands (run_cache). `pivot status --json` names that outcome and a run key.
+    `pivot repro --json` decides the same, and the restore fails on the directory: the JSONL
+    `stage_complete` is failed, its reason is the permission error naming that directory, and
+    its outcome and run key are the ones `pivot status` named."""
+    if outcome == "restore":
+        root = _project(tmp_path, _NEW_FILE_STAGE)
+    else:
+        root = _project(tmp_path, _PARAMS_STAGE)
+        params = root / "params.yaml"
+        params.write_text("p/fresh:\n  value: b\n")
+        other = _pivot(root, "repro")
+        assert other.returncode == 0, other.stdout + other.stderr
+        params.unlink()
+    output_parent = root / "data" / "p"
+    (output_parent / "fresh.txt").unlink()
+    output_parent.chmod(0o555)
+    try:
+        status = _pivot(root, "status", "--json")
+        as_json = _pivot(root, "repro", "--json")
+    finally:
+        output_parent.chmod(0o755)
+
+    assert status.returncode == 0, status.stdout + status.stderr
+    [predicted] = json.loads(status.stdout)["stages"]
+    assert (predicted["name"], predicted["outcome"]) == ("p/fresh", outcome), predicted
+    assert predicted["run_key"] is not None, predicted
+    [event] = [
+        json.loads(line)
+        for line in as_json.stdout.splitlines()
+        if line.startswith("{") and json.loads(line)["type"] == "stage_complete"
+    ]
+    assert event["status"] == types.StageStatus.FAILED, event
+    assert event["reason"] == f"{_EACCES}: {output_parent}", event
+    assert (event["outcome"], event["run_key"]) == (outcome, predicted["run_key"]), event
 
 
 def _helper_log_a_stage_failure(level: int) -> None:

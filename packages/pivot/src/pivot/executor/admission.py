@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-import ast
 import concurrent.futures
+import contextlib
 import enum
+import errno
 import importlib.machinery
 import importlib.util
 import inspect
@@ -11,12 +12,17 @@ import multiprocessing.spawn
 import multiprocessing.util
 import os
 import pathlib
-import subprocess
 import sys
-import tempfile
 from typing import TYPE_CHECKING, NamedTuple, cast
 
-from pivot import exceptions, import_origin, loaded_source
+from pivot import (
+    exceptions,
+    import_origin,
+    loaded_source,
+    view_finder,
+)
+from pivot import state_dir as state_dir_mod
+from pivot.storage import lock
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Mapping
@@ -77,21 +83,51 @@ class _ChildCandidate(NamedTuple):
 
 
 class _ProbeContext(NamedTuple):
-    """The replay inputs and candidate classifications shared by child probes."""
+    """Replay inputs and candidate classifications for child probes.
+
+    A prediction supplies records of the run's earlier writes; the run supplies no changes.
+    Both use `restored_load.Overlay`. Reads outside import-system loaders remain reads of the
+    standing disk, an accepted difference described in `docs/concepts/caching.md`."""
 
     main: Mapping[str, str]
     worker_path: list[str]
     argv: tuple[str, ...]
     flags: tuple[str, ...]
     candidates: tuple[tuple[str, str, ChildImportKind], ...]
+    changes: view_finder.OverlayRecords
 
 
 def refuse_hidden_dependencies(
     root: pathlib.Path | None,
     loader_modules: Collection[str],
     children: Mapping[str, ChildModules],
+    foresee: lock.ForeseenStores | None,
 ) -> None:
-    """Refuse top-level project or cwd modules that would hide a child's library imports."""
+    """Refuse top-level project or cwd modules that would hide a child's library imports, each
+    folder resolved and listed, each search path entry resolved and each module looked up as
+    reads through `foresee`'s view find them (`lock.view_of`): the disk itself for the run's
+    pool, or a prediction's view of the writes the run makes before its pool starts, with its
+    model of the cache as the run's downloads leave it. A working directory those writes
+    delete fails the check as the run's `os.getcwd()` fails (`_working_directory`). The probe
+    interpreters of a prediction read the workspace through the records of its view's writes
+    (`view_finder.overlay_records`), as the run's read the disk once those writes ran, except a
+    file the code they run reads itself, outside the import system, which they read as the disk
+    stands before the run: an accepted exception (`docs/concepts/caching.md`, "The skip
+    decision"). Loaders in Python's `FileFinder` tables are checked by
+    `restored_load.Overlay`: class overrides of `get_data` or `path_stats` are noted at lookup,
+    even when they call `super()`; an own `get_code` is judged by whether its load reads the
+    module's own file, or the bytecode Python's source loader cached of it, through the patched
+    `get_data`. Python's `LazyLoader` is checked through its inner loader, and each module it
+    defers is run before the probe's imports end, its load judged then. A note ends the probe
+    and refuses every suspect, with the module and loader named, even if user code catches the
+    first refusal, except a note startup's code makes, while site's startup runs or later on a
+    thread other than the one that ran startup whose stack shows code only of modules whose code
+    is startup's (`restored_load.Overlay.of_startup`), which the probe drops, as the interpreter
+    that confirms a worker's imports does; a note made on the thread that runs the probe's
+    program always counts. A probe child whose own read of a restored file outlasts the time its
+    report is due gives no answer (`view_finder.child_report`), and the check refuses every
+    suspect, naming that read."""
+    view = lock.view_of(foresee)
     if getattr(multiprocessing.process.current_process(), "_inheriting", False):
         raise RuntimeError(
             "An attempt has been made to start Pivot's child processes before the current "
@@ -99,30 +135,31 @@ def refuse_hidden_dependencies(
             + "module: if __name__ == '__main__':"
         )
 
-    root = None if root is None else root.resolve()
-    cwd = pathlib.Path.cwd().resolve()
+    root = None if root is None else view.resolve(root)
+    cwd = _working_directory(view)
     folders = dict.fromkeys([cwd] if root is None else [root, cwd])
-    candidates = [candidate for folder in folders for candidate in _child_candidates(folder)]
+    candidates = [candidate for folder in folders for candidate in _child_candidates(folder, view)]
     worker = loaded_source.worker_path()
     # Remove these entries, not descendants: an installed .venv under the root stays.
-    path = [entry for entry in worker if pathlib.Path(entry).resolve() not in folders]
+    path = [entry for entry in worker if view.resolve(pathlib.Path(entry)) not in folders]
+    realpath = state_dir_mod.resolver(view)
     suspects = list[tuple[_ChildCandidate, import_origin.Origin]]()
     # Structurally identical aliases stay in probe scheduling: their normal imports can
     # introduce another dependency that a project module hides.
     candidate_kinds = dict[tuple[str, str], ChildImportKind]()
     for candidate in candidates:
         try:
-            spec = import_origin.find_spec(candidate.module, path)
+            spec = view_finder.find_spec(candidate.module, path, foresee)
         except Exception:
             # A finder failing to locate a library does not establish that this name hides one.
             continue
         if spec is not None:
-            origin = import_origin.of_spec(spec)
+            origin = import_origin.of_spec(spec, realpath=realpath)
             if origin[0] not in ("built-in", "frozen"):
                 suspects.append((candidate, origin))
                 candidate_kinds[(candidate.module, str(candidate.folder))] = (
                     ChildImportKind.ALIAS
-                    if _same_import_target(candidate, spec)
+                    if _same_import_target(candidate, spec, foresee, realpath)
                     else ChildImportKind.CANDIDATE
                 )
     if not suspects:
@@ -139,21 +176,25 @@ def refuse_hidden_dependencies(
             + f"({read_failure}), so it refuses each one. ",
         )
     child_environments = {name: environments[child.environment] for name, child in children.items()}
-    context = _ProbeContext(
-        main=_main_preparation() if any(child.runs_main for child in children.values()) else {},
-        worker_path=worker,
-        argv=tuple(sys.argv),
-        flags=tuple(_launcher_flags()),
-        candidates=tuple((name, folder, kind) for (name, folder), kind in candidate_kinds.items()),
-    )
-    # Every child is probed at each check, and no child's names are kept for the next: they
-    # depend on code that can read any file, the coordinator's main module that the manager runs
-    # again and the loader modules a worker imports. The probes see this process as the check
-    # finds it: a file edited, or the environment changed, after the check and before Pivot
-    # starts the child is not seen. Nothing holds them still until the child starts.
-    known, reason = _probe_children(
-        children, path, frozenset(loader_modules), child_environments, context
-    )
+    with contextlib.ExitStack() as scratch:
+        context = _ProbeContext(
+            main=_main_preparation() if any(child.runs_main for child in children.values()) else {},
+            worker_path=worker,
+            argv=tuple(sys.argv),
+            flags=tuple(_launcher_flags()),
+            candidates=tuple(
+                (name, folder, kind) for (name, folder), kind in candidate_kinds.items()
+            ),
+            changes=view_finder.overlay_records(foresee, scratch),
+        )
+        # Every child is probed at each check, and no child's names are kept for the next: they
+        # depend on code that can read any file, the coordinator's main module that the manager
+        # runs again and the loader modules a worker imports. The probes see this process as the
+        # check finds it: a file edited, or the environment changed, after the check and before
+        # Pivot starts the child is not seen. Nothing holds them still until the child starts.
+        known, reason = _probe_children(
+            children, path, frozenset(loader_modules), child_environments, context
+        )
     if reason is not None:
         refused = suspects
     else:
@@ -180,7 +221,7 @@ def refuse_hidden_dependencies(
     if not refused:
         return
     failure = (
-        "Pivot could not start an interpreter to confirm which of them a child process imports "
+        "Pivot could not confirm which of them a child process imports "
         + f"({reason}), so it refuses each one. "
         if reason is not None
         else ""
@@ -220,17 +261,18 @@ def _child_environments(
     children: Mapping[str, ChildModules],
 ) -> tuple[dict[ChildEnvironment, dict[str, str]], str | None]:
     """The environment each launcher of `children` gives its child, read once for each source:
-    `os.environ` for `PYTHON`, the C environment for `NATIVE` (`_native_environment`); or no
-    environment and why the read of the C environment failed."""
+    `os.environ` for `PYTHON`, the C environment for `NATIVE` (`_native_environment`), each as a
+    worker of the run starts in it (`view_finder.worker_environment`); or no environment and why
+    the read of the C environment failed."""
     sources = {child.environment for child in children.values()}
     environments = dict[ChildEnvironment, dict[str, str]]()
     if ChildEnvironment.PYTHON in sources:
-        environments[ChildEnvironment.PYTHON] = dict(os.environ)
+        environments[ChildEnvironment.PYTHON] = view_finder.worker_environment(os.environ)
     if ChildEnvironment.NATIVE in sources:
         native, failure = _native_environment()
         if native is None:
             return {}, failure
-        environments[ChildEnvironment.NATIVE] = native
+        environments[ChildEnvironment.NATIVE] = view_finder.worker_environment(native)
     return environments, None
 
 
@@ -273,38 +315,47 @@ def _native_environment() -> tuple[dict[str, str] | None, str | None]:
     }, None
 
 
-def _child_candidates(folder: pathlib.Path) -> list[_ChildCandidate]:
-    """List one folder once, retaining only top-level files and regular packages Python imports."""
+def _child_candidates(folder: pathlib.Path, view: state_dir_mod.View) -> list[_ChildCandidate]:
+    """List one folder once, as reads through `view` find it (`View.listdir`), retaining only
+    top-level files and regular packages Python imports."""
     suffixes = importlib.machinery.all_suffixes()
-    candidates = list[_ChildCandidate]()
     try:
-        with os.scandir(folder) as listing:
-            for entry in listing:
-                name = entry.name
-                module = inspect.getmodulename(name)
-                # An entry that cannot be read, such as a symlink loop, is neither a file nor a
-                # folder, as for os.path.isfile and os.path.isdir; it hides no sibling.
-                try:
-                    if module and "." not in module and entry.is_file():
-                        candidates.append(
-                            _ChildCandidate(folder, pathlib.Path(entry.path), module, False)
-                        )
-                    elif (
-                        "." not in name
-                        and entry.is_dir()
-                        and any(
-                            os.path.isfile(os.path.join(entry.path, f"__init__{suffix}"))
-                            for suffix in suffixes
-                        )
-                    ):
-                        candidates.append(
-                            _ChildCandidate(folder, pathlib.Path(entry.path), name, True)
-                        )
-                except OSError:
-                    continue
+        names = view.listdir(folder)
     except (FileNotFoundError, PermissionError, NotADirectoryError):
         return []
+    candidates = list[_ChildCandidate]()
+    for name in names:
+        entry = folder / name
+        module = inspect.getmodulename(name)
+        # An entry that cannot be read, such as a symlink loop, is neither a file nor a folder,
+        # as for os.path.isfile and os.path.isdir; it hides no sibling.
+        if module and "." not in module and state_dir_mod.is_file_lenient(view, entry):
+            candidates.append(_ChildCandidate(folder, entry, module, False))
+        elif (
+            "." not in name
+            and state_dir_mod.is_dir_lenient(view, entry)
+            and any(
+                state_dir_mod.is_file_lenient(view, entry / f"__init__{suffix}")
+                for suffix in suffixes
+            )
+        ):
+            candidates.append(_ChildCandidate(folder, entry, name, True))
     return candidates
+
+
+class DeletedWorkingDirectoryError(FileNotFoundError):
+    """The run's writes delete the directory from which its pool check starts."""
+
+
+def _working_directory(view: state_dir_mod.View) -> pathlib.Path:
+    """`pathlib.Path.cwd().resolve()` as the run reads it once the writes `view` records ran.
+    Where they remove the directory this process works in, or restore an entry in its place or
+    above it, the run's process works in a deleted directory, whose `os.getcwd()` fails; this
+    raises the error that call raises then."""
+    cwd = pathlib.Path.cwd()
+    if state_dir_mod.written(view, cwd):
+        raise DeletedWorkingDirectoryError(errno.ENOENT, os.strerror(errno.ENOENT))
+    return view.resolve(cwd)
 
 
 def _main_preparation() -> dict[str, str]:
@@ -328,14 +379,19 @@ def _launcher_flags() -> list[str]:
 
 
 def _same_import_target(
-    candidate: _ChildCandidate, library: importlib.machinery.ModuleSpec
+    candidate: _ChildCandidate,
+    library: importlib.machinery.ModuleSpec,
+    foresee: lock.ForeseenStores | None,
+    realpath: Callable[[str], str],
 ) -> bool:
-    """Whether `candidate`'s module, as an import finds it in its folder, is an alias of
-    `library`, the spec found for its name on the check's path: the same kind of loader, the
-    same origin file after `os.path.realpath`, and for a package the same submodule search
-    locations after `os.path.realpath`. Each probe measures the alias's normal imports."""
+    """Whether `candidate`'s module, found in its folder through `foresee`, is an alias of
+    `library`, the spec found for its name on the check's path: the same type of loader, the one
+    the run's finder makes for each, a file the run's earlier writes restore included
+    (`restored_load.Overlay.located`), its origin resolved by `realpath` (the view's), and for a
+    package the same submodule search locations resolved the same way. Each probe measures the
+    alias's normal imports."""
     try:
-        own = importlib.machinery.PathFinder.find_spec(candidate.module, [str(candidate.folder)])
+        own = view_finder.path_spec(candidate.module, [str(candidate.folder)], foresee)
     except Exception:
         # A finder that raises cannot show that the folder's module is the library's.
         return False
@@ -343,28 +399,40 @@ def _same_import_target(
         return False
     if import_origin.file_of_spec(own) is None or import_origin.file_of_spec(library) is None:
         return False
-    return import_origin.of_spec(own) == import_origin.of_spec(library) and (
-        _search_locations(own) == _search_locations(library)
-    )
+    return import_origin.of_spec(own, realpath=realpath) == import_origin.of_spec(
+        library, realpath=realpath
+    ) and (_search_locations(own, realpath) == _search_locations(library, realpath))
 
 
-def _search_locations(spec: importlib.machinery.ModuleSpec) -> tuple[str, ...] | None:
-    """A package's submodule search locations after `os.path.realpath`; None for a module."""
+def _search_locations(
+    spec: importlib.machinery.ModuleSpec, realpath: Callable[[str], str]
+) -> tuple[str, ...] | None:
+    """A package's submodule search locations after `realpath`; None for a module."""
     locations = spec.submodule_search_locations
     if locations is None:
         return None
-    return tuple(os.path.realpath(location) for location in locations)
+    return tuple(realpath(location) for location in locations)
 
 
-# The bootstrap imports only sys, already held at interpreter start. Importing report helpers
-# (even json) before the snapshot would exempt real child imports or count support imports.
-# Counted NUL-separated sections need no evaluation of the parent's input.
-_CHILD_PROBE_PROGRAM = """\
-import sys
+# Before its snapshot of the modules held (`held`), the program imports only sys, held at
+# interpreter start, and runs the site startup the child's own start runs
+# (`restored_load.run_site`). Importing report helpers (even json) before the snapshot would
+# exempt real child imports, or after it count support imports. Counted NUL-separated sections
+# need no evaluation of the parent's input.
+_CHILD_PROBE_PROGRAM = (
+    view_finder.RUN_FILE
+    + """\
 # Kept apart first: the coordinator's main, which the manager's probe runs, may change sys.argv.
 report_fd = int(sys.argv[1])
-start_path = list(sys.path)
-held = {name.split(".", 1)[0] for name in sys.modules}
+
+# Loaded first, by a read that imports nothing: it takes the program's own search path entry off
+# the path until site's startup runs, whose imports a file there (a restored `site.py`, where
+# frozen modules are off) would replace (`restored_load.run_site`).
+restored_load = run_file("_pivot_restored_load", sys.argv[2])
+first = restored_load.start_path_off()
+restored_records = run_file("_pivot_restored_records", sys.argv[3])
+path_walk = run_file("_pivot_path_walk", sys.argv[4])
+restored_archive = run_file("_pivot_restored_archive", sys.argv[5])
 # Selection metadata belongs to the returned spec, not its name: a lookup alone loads nothing.
 # Retain the spec object so a discarded query's identity cannot be reused for a later load. Each
 # selection also keeps the loader and name it was selected for, which a loading entry must match.
@@ -433,7 +501,7 @@ fields = iter(
     .split("\\0")
 )
 sections = []
-for _ in range(10):
+for _ in range(13):
     sections.append([next(fields) for _ in range(int(next(fields)))])
 (
     path,
@@ -446,11 +514,49 @@ for _ in range(10):
     candidate_names,
     candidate_folders,
     candidate_kinds,
+    runs_site,
+    report_due,
+    pythonpath,
 ) = sections
-main = dict(zip(fields, fields))
-sys.path[:] = path
+# Started without `PYTHONPATH`, so its own start read no directory it names, as the confirming
+# interpreter is (`import_origin.started_environment`).
+added = restored_load.pythonpath_back(pythonpath)
+
+def refuse_unmodelled(why):
+    # A class note stops the probe before its loader runs; a note on a loader's own get_code
+    # comes once that load ran (`restored_load.Overlay.run_deferred` runs a deferred one). The
+    # held note is checked again after the imports because user code can catch SystemExit.
+    raise SystemExit(why)
+
 external = sys.modules["_frozen_importlib_external"]
+
+# The run supplies no changes; predictions supply records of its earlier writes. This child's own
+# asks for an object's bytes wait no later than its report is due, as the confirming
+# interpreter's do. A note made on the thread that runs this program always counts, and one that
+# startup's code makes is no note here (`restored_load.Overlay.of_startup`), as in the confirming
+# interpreter, so the two children answer one startup alike, but for the gap
+# `restored_load.Overlay.run_startup` names.
+backend = restored_records.RecordsBackend.read(fields, path_walk)
+backend.bound_asks(float(report_due[0]))
+overlay = restored_load.Overlay(
+    backend, path_walk, archive=restored_archive, noted=refuse_unmodelled
+)
+main = dict(zip(fields, fields))
 path_finder = external.PathFinder
+# Started with `-S`, the child runs the site startup its launcher's start runs, through the run's
+# earlier writes, so the modules startup imports are the ones a child started after them holds.
+if runs_site:
+    # The child this models starts without `-S`; code it runs, the coordinator's main among it,
+    # may read its arguments.
+    sys.orig_argv.remove("-S")
+    restored_load.run_site(
+        overlay, path_finder, first, added, start_held=restored_load.start_imports()
+    )
+else:
+    restored_load.start_path_back(first, added)
+start_path = list(sys.path)
+held = {name.split(".", 1)[0] for name in sys.modules}
+sys.path[:] = path
 # PathFinder's built-in filesystem module needs no helper imports that would affect measurement.
 path_os = external._os
 path_split = external._path_split
@@ -656,7 +762,7 @@ def observe_loader(loader):
             known = entry_codes[id(code)] = {
                 "code": code, "bound": {}, "unbound": [], "next_order": 0
             }
-            monitoring.set_local_events(tool, code, monitoring.events.PY_START)
+            add_local(code)
         order = known["next_order"]
         known["next_order"] = order + 1
         record = (order, entry, function.__closure__ or (), bound, loader, source)
@@ -897,8 +1003,18 @@ def record_load_start(frame, code):
             return
     start_candidate(selection[3], spec, selection[1])
 
-def entry_started(code, instruction_offset):
-    frame = sys._getframe(1)
+def add_local(code):
+    # The overlay may share this tool: keep any event it set on the same code object.
+    held = monitoring.get_local_events(tool, code)
+    monitoring.set_local_events(tool, code, held | monitoring.events.PY_START)
+
+def drop_local(code):
+    held = monitoring.get_local_events(tool, code)
+    monitoring.set_local_events(tool, code, held & ~monitoring.events.PY_START)
+
+def entry_started(code, instruction_offset, frame=None):
+    if frame is None:
+        frame = sys._getframe(1)
     try:
         if load_starts.get(id(code)) is code:
             record_load_start(frame, code)
@@ -917,14 +1033,22 @@ if "candidate" in candidate_kinds:
     if tool is None:
         raise SystemExit("every sys.monitoring tool id is in use, so no loading entry is observed")
     monitoring.use_tool_id(tool, "pivot admission probe")
-    monitoring.register_callback(tool, monitoring.events.PY_START, entry_started)
     for code in load_starts.values():
-        monitoring.set_local_events(tool, code, monitoring.events.PY_START)
+        add_local(code)
+# Both run and prediction check FileFinder loader classes and watch custom get_code loads.
+overlay.install(path_finder, tool, entry_started if tool is not None else None)
+
+def entry_lookup(name, entry):
+    # The module or regular package `name` that path entry `entry` holds, or None; read through
+    # the overlay, over a prediction's records, as every path finder lookup is.
+    spec = path_finder.find_spec(name, [entry])
+    return None if spec is None or spec.loader is None else spec
 
 class ProbeImports:
     @staticmethod
     def find_spec(name, target_path=None, target=None):
         if target_path is not None:
+            # A submodule's lookup stays the path finder's.
             return None
         if running_main and name == main_top:
             spec = path_finder.find_spec(name)
@@ -933,7 +1057,7 @@ class ProbeImports:
                 selections[id(spec)] = (spec, (spec.origin, "library", None), spec.loader, name)
             return spec
         found = None
-        folder = None
+        winner = None
         kind = "library"
         if name in candidates:
             # Search in the child's actual path order. Namespace portions do not hide a later
@@ -941,30 +1065,36 @@ class ProbeImports:
             for entry in sys.path:
                 if not isinstance(entry, str):
                     continue
-                spec = path_finder.find_spec(name, [entry])
-                if spec is None or spec.loader is None:
+                found = entry_lookup(name, entry)
+                if found is None:
                     continue
-                found = spec
+                folder = None
                 try:
                     status = path_os.stat(entry or ".")
                 except OSError:
-                    break
-                candidate = candidates[name].get((status.st_dev, status.st_ino))
-                if candidate is not None:
-                    folder, kind = candidate
+                    pass
+                else:
+                    candidate = candidates[name].get((status.st_dev, status.st_ino))
+                    if candidate is not None:
+                        folder, kind = candidate
+                winner = (found.origin, kind, folder)
                 break
-        if found is None:
+        if winner is None:
             found = path_finder.find_spec(name)
-        if found is None:
-            # Keep later meta-path finders, including editable and synthetic-module importers.
-            return None
-        winner = (found.origin, kind, folder)
+            if found is None:
+                # Later meta-path finders, editable and synthetic-module importers among them,
+                # answer as the import system asks them.
+                return None
+            winner = (found.origin, kind, None)
         if kind == "candidate":
+            # The clean module loads in the candidate's place. Where there is none, the import
+            # goes on to the path finder over sys.path, which finds this winner, unselected.
             found = path_finder.find_spec(name, path)
-        if found is not None:
-            selections[id(found)] = (found, winner, found.loader, name)
-            if kind == "candidate":
-                observe_loader(found.loader)
+            if found is None:
+                return None
+        selections[id(found)] = (found, winner, found.loader, name)
+        if kind == "candidate":
+            observe_loader(found.loader)
         return found
 
 sys.meta_path.insert(sys.meta_path.index(path_finder), ProbeImports)
@@ -996,23 +1126,37 @@ for name in optional_modules:
         pass
 for name in loader_modules:
     __import__(name)
+# A module `LazyLoader` defers runs at its first read: run each one, and those their bodies
+# import, while the overlay serves their reads and their imports are measured, then take the
+# report's modules before the overlay closes.
+overlay.run_deferred()
+imported = names()
 if tool is not None:
     # Measurement ends here: nothing that runs while the report is written or at exit is a
     # child's import.
     for code in load_starts.values():
-        monitoring.set_local_events(tool, code, monitoring.events.NO_EVENTS)
+        drop_local(code)
     for known in entry_codes.values():
-        monitoring.set_local_events(tool, known["code"], monitoring.events.NO_EVENTS)
-    monitoring.register_callback(tool, monitoring.events.PY_START, None)
+        drop_local(known["code"])
+overlay.close()
+if tool is not None:
     monitoring.free_tool_id(tool)
-if attribution_failures:
+# A read that got no answer leaves this child's answer unknown, whatever the code it ran did with
+# the failed read, so the report names it in place of any note (`view_finder.named_failure`).
+slow_read = backend.failed_read()
+notes = overlay.unmodelled
+if notes and slow_read is None:
+    raise SystemExit(notes[0][1])
+if attribution_failures and slow_read is None:
     # The parent refuses every suspect, with this reason, the last line of stderr.
     raise SystemExit(attribution_failures[0])
 reported = {
     "start": {name: loaded[2] for name, loaded in after_start.items() if name not in held},
     "other": {},
+    "platform_limits": list(restored_load.PLATFORM_LIMITS),
+    "slow_read": slow_read,
 }
-for name, (module, spec, winner) in names().items():
+for name, (module, spec, winner) in imported.items():
     previous = after_start.get(name)
     if name in held or (
         previous is not None and previous[0] is module and previous[1] is spec
@@ -1023,6 +1167,7 @@ for name, (module, spec, winner) in names().items():
 with open(report_fd, "w", encoding="utf-8") as report:
     report.write(repr(reported))
 """
+)
 
 
 def _probe_children(
@@ -1068,6 +1213,8 @@ def _probe_child(
     context: _ProbeContext,
     environment: Mapping[str, str],
 ) -> tuple[ChildImports | None, str | None]:
+    flags = context.flags if child.launcher_flags else ()
+    runs_site = "-S" not in flags
     sections = (
         path,
         context.worker_path,
@@ -1079,50 +1226,34 @@ def _probe_child(
         tuple(module for module, _, _ in context.candidates),
         tuple(folder for _, folder, _ in context.candidates),
         tuple(kind.value for _, _, kind in context.candidates),
+        ("1",) if runs_site else (),
+        (repr(import_origin.report_due(view_finder.CHILD_TIMEOUT_S)),),
+        import_origin.pythonpath_fields(environment),
     )
-    fields = list[str]()
-    for section in sections:
-        fields.extend((str(len(section)), *section))
-    if child.runs_main:
-        for key, value in sorted(context.main.items()):
-            fields.extend((key, value))
-    # Exactly the flags the child's launcher gives it: main's run sees the child's own
-    # `sys.flags`. The program replaces `sys.path` before it imports any module.
+    # The flags the child's launcher gives it, and `-S`: the program runs the site startup the
+    # child's own start runs through the overlay (`restored_load.run_site`), so a prediction's
+    # startup reads the run's earlier writes as the run's does, then sets `sys.path` before it
+    # imports any module it measures.
     command = [
         sys.executable,
-        *(context.flags if child.launcher_flags else ()),
+        *flags,
+        *(("-S",) if runs_site else ()),
         "-c",
         _CHILD_PROBE_PROGRAM,
     ]
-    try:
-        with tempfile.TemporaryFile() as report:
-            proc = subprocess.run(
-                [*command, str(report.fileno())],
-                input=os.fsencode("\0".join(fields)),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                pass_fds=(report.fileno(),),
-                env=environment,
-                # The deadline `loaded_source._confirm` gives its interpreter, shared so a probe
-                # waits as long.
-                timeout=loaded_source._CONFIRM_TIMEOUT_S,  # pyright: ignore[reportPrivateUsage]
-                check=False,
-            )
-            if proc.returncode != 0:
-                lines = proc.stderr.decode(errors="replace").strip().splitlines()
-                return None, f"exit {proc.returncode}: {lines[-1] if lines else 'no output'}"
-            report.seek(0)
-            text = report.read()
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return None, f"{type(exc).__name__}: {exc}"
-    try:
-        reported = cast("object", ast.literal_eval(text.decode()))
-    except (ValueError, SyntaxError, UnicodeDecodeError) as exc:
-        return None, f"unreadable report: {exc}"
-    if not isinstance(reported, dict):
-        return None, "unreadable report: expected import winners"
-    values = cast("dict[object, object]", reported)
-    if values.keys() != {"start", "other"}:
+    fields = list[str]()
+    for section in sections:
+        fields.extend((str(len(section)), *section))
+    main = list[str]()
+    if child.runs_main:
+        for key, value in sorted(context.main.items()):
+            main.extend((key, value))
+    values, failure = view_finder.overlay_child(
+        command, context.changes, fields, main, env=environment
+    )
+    if values is None:
+        return None, failure
+    if values.keys() != {"start", "other", "platform_limits", "slow_read"}:
         return None, "unreadable report: expected both import phases"
     kinds = {kind.value: kind for kind in ChildImportKind}
     phases = list[dict[str, ChildImport]]()

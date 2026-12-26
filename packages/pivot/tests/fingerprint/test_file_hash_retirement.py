@@ -1,4 +1,3 @@
-import contextlib
 import functools
 import gc
 import importlib.machinery
@@ -15,13 +14,22 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast, final
 
 import pytest
 import xxhash
-from tests import helpers
 from tests.fingerprint import source_races
 
-from pivot import api, compose, exceptions, loaded_source, project
-from pivot import registry as pivot_registry
+from pivot import (
+    api,
+    compose,
+    decision_inputs,
+    exceptions,
+    explain,
+    loaded_source,
+    project,
+    skip,
+    stage_code,
+)
+from pivot import code_files as pivot_code_files
 from pivot.executor import core, worker
-from pivot.storage import cache, state
+from pivot.storage import cache, disk, state
 from pivot.storage import store as store_mod
 
 if TYPE_CHECKING:
@@ -99,7 +107,9 @@ def _helper_lifetime_assert(
     digest: str | None = None,
 ) -> dict[str, dict[str, str]]:
     info = pipeline.get_stage("row23/stage")
-    files = pivot_registry.code_files(info["func"], info["code_deps"], root, info["name"])
+    files = pivot_code_files.code_files(
+        info["func"], info["code_deps"], root, info["name"], disk.DISK
+    )
     dependency = next(item for item in files if item.declared == info["code_deps"][0])
     manifests = _helper_lifetime_manifests(pipeline)
     expected = {helper.name} if digest is None else set[str]()
@@ -602,9 +612,10 @@ def test_file_hash_run_history_survives_retirement(
 def _helper_lifetime_worker_info(
     root: pathlib.Path, pipeline: compose.Pipeline
 ) -> worker.WorkerStageInfo:
+    stage_info = pipeline.get_stage("row23/stage")
     info = core.prepare_worker_info(
-        pipeline.get_stage("row23/stage"),
-        pipeline,
+        stage_info,
+        stage_code.stage_code(pipeline, stage_info, root, foresee=None),
         overrides={},
         run_id="retirement",
         force=False,
@@ -618,7 +629,6 @@ def _helper_lifetime_worker_info(
             cache_dir=str(root / ".pivot" / "cache" / "files"),
             checkout_modes=[cache.CheckoutMode.COPY],
         ),
-        pickle_trials={},
     )
     info["fingerprint"] = dict(info["fingerprint"])
     if "loaded_sources" in info:
@@ -636,8 +646,9 @@ class _RunCacheReads:
         if event == "call" and frame.f_code is state.StateDB.lookup_run_cache.__code__:
             self.local += 1
 
-    def read_remote(self, key: str, _objects: pathlib.Path) -> None:
+    def read_remote(self, _stage: skip.DecisionStage, key: str) -> tuple[None, list[str]]:
         self.remote.append(key)
+        return None, []
 
 
 def _helper_lifetime_worker_tiers(
@@ -645,9 +656,6 @@ def _helper_lifetime_worker_tiers(
 ) -> None:
     source_races.assert_reuse(manifest, reusable=reusable)
     with state.StateDB(root / ".pivot") as db:
-        generation = helpers.GenerationCase(root, db)
-        generation.lock_data["code_manifest"] = dict(manifest)
-        assert generation.can_skip(fingerprint=manifest) is reusable
         reads = _RunCacheReads()
         store = store_mod.WorkspaceStore(
             project_root=root,
@@ -655,35 +663,37 @@ def _helper_lifetime_worker_tiers(
             input_bindings={},
             cache_dir=root / ".pivot" / "cache" / "files",
         )
-        request = worker.RunCacheStage(
+        request = skip.DecisionStage(
             name="row23/stage",
             deps={},
             outs=[],
             incremental=False,
             unsafe_fingerprint=False,
-            force=False,
-            code_manifest=dict(manifest),
-            params={},
-            dep_hashes={},
-            lock_data=None,
+            fingerprint=dict(manifest),
+            params_instance=None,
+            overrides=None,
             instance_of=None,
         )
         taken = source_races._profiled(
             reads,
             functools.partial(
-                worker.take_run_cache_row,
+                skip.decide,
                 request,
-                store,
-                db,
-                state_dir=root / ".pivot",
-                project_root=root,
-                read_remote=reads.read_remote,
-                restore=False,
-                unit=contextlib.nullcontext,
-                commit=lambda restored: restored,
+                None,
+                decision_inputs.Observer(
+                    store,
+                    db,
+                    state_dir=root / ".pivot",
+                    project_root=root,
+                    tracked=explain.UNTRACKED,
+                    remote=reads.read_remote,
+                    published=cache.Published(store.cache_dir),
+                    view=disk.DISK,
+                ),
+                force=False,
             ),
         )
-        assert taken is None
+        assert taken.outcome == "run"
         assert bool(reads.local) is reusable, "native refusal must precede local run-cache reads"
         assert bool(reads.remote) is reusable, "native refusal must precede remote run-cache reads"
 
@@ -695,7 +705,7 @@ def _helper_lifetime_worker_trust(
     unreadable: set[str],
 ) -> None:
     frozen = dict(info["fingerprint"])
-    effective = worker._effective_source_fingerprint(info, frozen)
+    effective = worker.effective_source_fingerprint(info, frozen)
     assert source_races.native_unreadable(effective) == unreadable, effective
     _helper_lifetime_worker_tiers(root, effective, reusable=not unreadable)
     edited, refused = worker._untrusted_modules(

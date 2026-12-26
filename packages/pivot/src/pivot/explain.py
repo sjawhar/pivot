@@ -1,9 +1,3 @@
-"""Detailed explanations for stage change detection.
-
-Compares current state against lock files to explain WHY stages would run,
-showing specific code, param, and dependency changes.
-"""
-
 from __future__ import annotations
 
 import contextlib
@@ -11,64 +5,36 @@ import functools
 import pathlib
 from typing import TYPE_CHECKING, NamedTuple
 
-import pydantic
-
-from pivot import display, exceptions, parameters, project, reads, registry, skip, types
-from pivot.executor import worker
-from pivot.storage import listing, lock, state, track
-from pivot.storage import store as store_mod
-from pivot.types import (
-    ArtifactIdentity,
-    FileHashEntry,
-    HashInfo,
-    LockData,
-    StageExplanation,
-    identity_from_key,
+from pivot import exceptions, project, registry, types
+from pivot.storage import (
+    cache,
+    disk,
+    listing,
+    lock,
+    path_forms,
+    restore_record,
+    stage_files,
+    state,
+    track,
 )
+from pivot.storage import store as store_mod
+from pivot.types import ArtifactIdentity, FileHashEntry, HashInfo, LockData, identity_from_key
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
     from pathlib import Path
 
     import pygtrie
+
+    from pivot import state_dir as state_dir_mod
 
 OUTPUTS_MISSING_REASON = "Outputs missing from cache"
 """Reason for a stage whose lock is current but whose cacheable outputs are absent locally.
 
 It is never used when the only unavailable outputs are metrics, which are not cached. The
 explanation's ``recovery`` is ``Recovery.PULL_OUTPUTS`` only when ``pivot pull`` restores every
-output the stage lacks (``_pull_restores_all``): beside an edited metric, the stage still runs.
+output the stage lacks (``skip.decide``): beside an edited metric, the stage still runs.
 """
-
-
-def _pull_restores_all(
-    unavailable: list[types.ArtifactRef], empty_dirs_unrecorded: list[types.ArtifactRef]
-) -> bool:
-    """Whether ``pivot pull`` restores every output of ``unavailable``: none is a metric, which is
-    not cached, and no output holds empty directories its listing does not record, which a
-    restore would delete."""
-    return not empty_dirs_unrecorded and all(
-        ref.tag is not types.ArtifactTag.METRIC for ref in unavailable
-    )
-
-
-def _unavailable_outputs_reason(
-    store: store_mod.WorkspaceStore, unavailable: list[types.ArtifactRef]
-) -> str:
-    """Say why a stage whose lock is current must still run to regenerate ``unavailable``."""
-    if any(ref.tag is not types.ArtifactTag.METRIC for ref in unavailable):
-        return OUTPUTS_MISSING_REASON
-    changed = list[str]()
-    missing = list[str]()
-    for ref in unavailable:
-        key = types.identity_key(ref.identity)
-        (changed if store.resolve_display_path(ref).exists() else missing).append(key)
-    reasons = list[str]()
-    if changed:
-        reasons.append(f"Metric output changed: {', '.join(changed)}")
-    if missing:
-        reasons.append(f"Metric output missing: {', '.join(missing)}")
-    return "; ".join(reasons)
 
 
 def read_locks(
@@ -76,14 +42,28 @@ def read_locks(
     all_stages: dict[str, registry.RegistryStageInfo],
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path | None,
+    *,
+    failed: dict[str, Exception] | None = None,
 ) -> dict[str, LockData | None]:
-    """Read each named stage's lock once; None for a stage that has not run. ``cache_dir``
-    receives the listings a lock an older pivot wrote holds (``StageLock.read``)."""
+    """Read each named stage's lock once, from the disk; None for a stage that has not run.
+    ``cache_dir`` receives the listings a lock an older pivot wrote holds (``StageLock.read``).
+
+    With ``failed``, a stage whose lock cannot be read is put there with the error, and read as
+    having no lock: a run fails that stage alone, since each stage's settle reads its own lock.
+    Without it the error is raised."""
     locks = dict[str, LockData | None]()
     for stage_name in stage_names:
-        locks[stage_name] = lock.StageLock(
+        stage_lock = lock.StageLock(
             stage_name, stages_dir(all_stages[stage_name], default_state_dir)
-        ).read(cache_dir=cache_dir)
+        )
+        if failed is None:
+            locks[stage_name] = stage_lock.read(cache_dir=cache_dir, foresee=None)
+            continue
+        try:
+            locks[stage_name] = stage_lock.read(cache_dir=cache_dir, foresee=None)
+        except Exception as error:  # noqa: BLE001 - the run fails the stage for any error
+            failed[stage_name] = error
+            locks[stage_name] = None
     return locks
 
 
@@ -120,42 +100,6 @@ producer it resolved from a row (``WalkListing``); None for a producer no row re
 listing is read as without the walk."""
 
 
-def _current_stage_lock(stage_name: str, state_dir: pathlib.Path) -> lock.StageLock:
-    """A ``StageLock`` on the stages directory of the stage's current lock in ``state_dir`` or
-    the project's other state directory (``lock.current_stages_dir``), for a caller that read
-    the lock already: its ``path``, listings and restart proof are those of that lock."""
-    return lock.StageLock(
-        stage_name, lock.current_stages_dir(lock.get_stages_dir(state_dir), stage_name)
-    )
-
-
-def producer_output_hashes(
-    locks: Mapping[str, LockData | None],
-    deps: Iterable[types.ArtifactRef],
-    stages_dirs: Mapping[str, pathlib.Path],
-    cache_dir: pathlib.Path | None,
-    unreadable: dict[ArtifactIdentity, str] | None = None,
-) -> dict[ArtifactIdentity, HashInfo]:
-    """Merge the locked output hashes of already-read producer locks (by stage name)
-    (``merged_output_hashes``), with the hash of each dependency in ``deps`` on one file of a
-    directory output (``listed_file_hashes``)."""
-    hashes = merged_output_hashes(locks.values())
-    hashes.update(listed_file_hashes(hashes, locks, deps, stages_dirs, cache_dir, unreadable))
-    return hashes
-
-
-def merged_output_hashes(
-    locks: Iterable[LockData | None],
-) -> dict[ArtifactIdentity, HashInfo]:
-    """The output hashes of each of ``locks`` (None: a stage that has not run), merged: each
-    identity names its own stage, so no two locks hold one."""
-    hashes = dict[ArtifactIdentity, HashInfo]()
-    for lock_data in locks:
-        if lock_data is not None:
-            hashes.update(lock_data["output_hashes"])
-    return hashes
-
-
 def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can come from
     outputs: Mapping[ArtifactIdentity, HashInfo],
     locks: Mapping[str, LockData | None],
@@ -166,23 +110,31 @@ def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can com
     *,
     resolved: ResolvedListingLookup | None = None,
     read: ReadListings | None = None,
+    published: cache.Published,
+    view: state_dir_mod.View,
 ) -> dict[ArtifactIdentity, HashInfo]:
     """The hash of each dependency in ``deps`` on one file of a directory output, by the
-    directory's record in ``outputs`` (its producer's lock in ``locks``, merged by
-    ``merged_output_hashes``).
+    directory's record in ``outputs``, its producer's decided result
+    (``decision_inputs.Producers``), whose lock, if one gave it, ``locks`` holds by stage.
 
     The file's hash is in the directory's listing: for a producer whose lock the walk
     synthesized from a row, from ``resolved`` (``WalkListing``): the walk's listing, else the
     cache's object, as a restore of the row reads it, never the committed listing file of the
     producer's older lock. For any other producer, its committed listing file beside its current
-    lock (``lock.current_stages_dir`` of its configured directory in ``stages_dirs``), else the
-    cache's object. A listing is read only for a dependency on one of its directory's files,
-    once per directory, so a fresh clone needs no pull; ``read``, when given, keeps each listing
-    read, so a caller that asks for many stages reads each one once. If the listing is missing
-    or its committed file cannot be used (``listing.read``), the files are left to be hashed on
-    disk. For an unusable listing, ``unreadable`` receives the reason for each dependency on it.
-    Hash, count and size refusals name the run-cache row for a producer a row resolved, its lock
-    otherwise. It is the consumer's problem, not every stage's.
+    lock (``lock.current_stages_dir`` of its configured directory in ``stages_dirs``), read
+    through ``view``, as are both stages directories, else the cache's object. The cache is read
+    as the run's downloads leave it (``published``; the run's is empty): where it lacks the
+    object, the listing a row's read downloaded stands in for it, past a committed file that is
+    missing or refused alike, as in the run (``listing.read``). A listing the walk read is
+    checked against the record as the run's read of the cache object checks it
+    (``listing.read_downloaded``). A listing is read only for a dependency on one of
+    its directory's files, once per directory, so a fresh clone needs no pull; ``read``, when
+    given, keeps each listing read, so a caller that asks for many stages reads each one once, as
+    the run's record of its producers does (``decision_inputs.Producers``). If the listing is
+    missing or its committed file cannot be used (``listing.read``), the files are left to be
+    hashed on disk. For an unusable listing, ``unreadable`` receives the reason for each
+    dependency on it. Hash, count and size refusals name the run-cache row for a producer a row
+    resolved, its lock otherwise. It is the consumer's problem, not every stage's.
     """
     hashes = dict[ArtifactIdentity, HashInfo]()
     wanted = dict[ArtifactIdentity, set[ArtifactIdentity]]()
@@ -194,52 +146,74 @@ def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can com
         if record is None or not types.is_dir_hash(record) or directory.producer not in stages_dirs:
             continue
         walked = None if resolved is None else resolved(directory, record["hash"])
-        members = None if walked is None else walked.members
-        if members is None:
-            # None, the cache's object, for a producer a row resolved: what its restore reads
-            committed: pathlib.Path | None = None
-            recorded_by = listing.RUN_CACHE_ROW_RECORDS
-            if walked is None:
-                committed = listing.output_listing_path(
-                    lock.current_stages_dir(stages_dirs[directory.producer], directory.producer),
-                    directory,
+        # None, the cache's object, for a producer a row resolved: what its restore reads
+        committed: pathlib.Path | None = None
+        recorded_by = listing.RUN_CACHE_ROW_RECORDS
+        if walked is None:
+            committed = listing.output_listing_path(
+                lock.current_stages_dir(
+                    stages_dirs[directory.producer], directory.producer, view, published=published
+                ),
+                directory,
+            )
+            recorded_by = listing.LOCK_OR_PVT_RECORDS
+            producer_lock = locks.get(directory.producer)
+            if producer_lock is not None:
+                committed = lock.committed_listing(producer_lock, committed)
+        try:
+            if walked is not None and walked.members is not None:
+                assert cache_dir is not None, "the walk reads a row's listings into a cache"
+                found = listing.read_downloaded(
+                    walked.members, record, cache_dir, recorded_by=recorded_by
                 )
-                recorded_by = listing.LOCK_OR_PVT_RECORDS
-                producer_lock = locks.get(directory.producer)
-                if producer_lock is not None:
-                    committed = lock.committed_listing(producer_lock, committed)
-            found = _read_listing(committed, record, cache_dir, read, recorded_by=recorded_by)
-            if isinstance(found, exceptions.ListingMissingError):
-                continue
-            if isinstance(found, exceptions.CorruptListingError):
-                if unreadable is not None:
-                    unreadable.update(dict.fromkeys(files, str(found)))
-                continue
-            members = found
-        for entry in members["files"]:
+            else:
+                found = _read_listing(
+                    committed,
+                    record,
+                    cache_dir,
+                    read,
+                    recorded_by=recorded_by,
+                    published=published,
+                    view=view,
+                )
+        except exceptions.CorruptListingError as e:
+            found = e
+        if isinstance(found, exceptions.ListingMissingError):
+            continue
+        if isinstance(found, exceptions.CorruptListingError):
+            if unreadable is not None:
+                unreadable.update(dict.fromkeys(files, str(found)))
+            continue
+        for entry in found["files"]:
             file_identity = types.directory_file_identity(directory, entry["relpath"])
             if file_identity in files:
                 hashes[file_identity] = types.FileHash(hash=entry["hash"], isexec=entry["isexec"])
     return hashes
 
 
-def _read_listing(
+def _read_listing(  # noqa: PLR0913 - the listing's places beside the reads kept
     committed: pathlib.Path | None,
     record: types.DirHash,
     cache_dir: pathlib.Path | None,
     read: ReadListings | None,
     *,
     recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
+    published: cache.Published,
+    view: state_dir_mod.View,
 ) -> listing.DirListing | exceptions.ListingMissingError | exceptions.CorruptListingError:
-    """The listing or its read error, reused from ``read`` when present. Hash, count and size
-    refusals name ``recorded_by`` (``listing.read``)."""
+    """The listing or its read error (``listing.read`` with ``published``, the committed file
+    read through ``view``), reused from ``read`` when present: the first read's answer stands, as
+    the run's record of a listing it read does. Hash, count and size refusals name
+    ``recorded_by``."""
     key = (committed, record["hash"], recorded_by)
     if read is not None and key in read:
         return read[key]
     try:
         members: (
             listing.DirListing | exceptions.ListingMissingError | exceptions.CorruptListingError
-        ) = listing.read(committed, record, cache_dir, recorded_by=recorded_by)
+        ) = listing.read(
+            committed, record, cache_dir, view=view, recorded_by=recorded_by, published=published
+        )
     except (exceptions.ListingMissingError, exceptions.CorruptListingError) as e:
         members = e
     if read is not None:
@@ -267,25 +241,40 @@ def _find_tracked_ancestor(dep: Path, tracked_trie: pygtrie.Trie[str]) -> Path |
     return None
 
 
-def find_tracked_hash(
-    dep: Path,
-    tracked_files: Mapping[str, track.PvtData],
-    tracked_trie: pygtrie.Trie[str],
-    cache_dir: pathlib.Path | None,
-) -> HashInfo | None:
-    """Find hash for dep from tracked files data.
+class TrackedFiles(NamedTuple):
+    """How a prediction's decisions count tracked files (``decision_inputs.Observer``): with
+    ``allow_missing``, each of ``files`` as present with its ``.pvt``'s hash, ``trie`` keying
+    their paths by ``Path.parts`` (``find_tracked_hash``); ``start``, the workspace as the run's
+    start finds it once its step 4 ran (``engine.start.Start.foresight``), which no later write
+    of the run reaches, through which a tracked directory's listing is read, as the start reads
+    it. Every path a restore of the run writes takes its hash from the decision's view, as the
+    shared hashing reads it (``state_dir.View.restored``, ``state_dir.View.writes_inside``)."""
 
-    Returns HashInfo if dep is tracked (exact match or inside tracked directory, found in its
-    listing), None otherwise. ``tracked_trie`` keys each path of ``tracked_files`` by its
-    ``Path.parts``. A missing dependency's explanation takes its hash from here
-    (``get_stage_explanation``), and the dry run's notice of a restore it cannot follow asks the
-    same, with the same store and cache (``status.restore_limits``).
-    """
-    tracked_path = _find_tracked_ancestor(dep, tracked_trie)
+    allow_missing: bool
+    files: Mapping[str, track.PvtData] | None
+    trie: pygtrie.Trie[str] | None
+    start: state_dir_mod.View
+
+
+UNTRACKED = TrackedFiles(allow_missing=False, files=None, trie=None, start=disk.DISK)
+"""What the run's settle and ``pivot commit`` decide with: the disk alone."""
+
+
+def find_tracked_hash(
+    dep: Path, tracked: TrackedFiles, cache_dir: pathlib.Path | None, *, published: cache.Published
+) -> HashInfo | None:
+    """The hash of ``dep`` where it is a tracked path ``tracked`` counts present
+    (``TrackedFiles.files``), its ``.pvt``'s hash, or lies inside a tracked directory, its
+    entry's in that directory's listing (``_tracked_listing``, read through ``tracked.start`` and
+    ``published``); None otherwise. A missing dependency's explanation takes its hash from here
+    (``dependency_hashes``)."""
+    if tracked.files is None or tracked.trie is None:
+        return None
+    tracked_path = _find_tracked_ancestor(dep, tracked.trie)
     if not tracked_path:
         return None
 
-    pvt_data = tracked_files[str(tracked_path)]
+    pvt_data = tracked.files[str(tracked_path)]
 
     # Exact match - use top-level hash
     if dep == tracked_path:
@@ -295,16 +284,66 @@ def find_tracked_hash(
     if "nfiles" not in pvt_data:
         return None  # Single file .pvt can't contain nested paths
     try:
-        members = track.tracked_members(tracked_path, pvt_data, cache_dir)
+        members = _tracked_listing(
+            tracked_path, pvt_data, cache_dir, published=published, view=tracked.start
+        )
     except exceptions.ListingMissingError:
         return None
+    return _listed_hash(members, dep.relative_to(tracked_path).as_posix())
 
-    relpath = str(dep.relative_to(tracked_path))
+
+def _tracked_listing(
+    tracked_path: Path,
+    pvt_data: track.PvtData,
+    cache_dir: pathlib.Path | None,
+    *,
+    published: cache.Published,
+    view: state_dir_mod.View,
+) -> listing.DirListing:
+    """The listing of tracked directory ``tracked_path``, whose ``.pvt`` holds ``pvt_data``, as
+    the run's start reads it at step 4: its ``.pvt`` and listing read through ``view``, a
+    prediction's view of the workspace as the start finds it once step 4 ran
+    (``TrackedFiles.start``), never as the run's removals before a stage leave it, and the cache
+    as the run's downloads leave it (``track.tracked_members``, with ``published``). Raises
+    ``ListingMissingError`` or ``CorruptListingError``."""
+    return track.tracked_members(tracked_path, pvt_data, cache_dir, published=published, view=view)
+
+
+def _listed_hash(members: listing.DirListing, relpath: str) -> HashInfo | None:
+    """The hash of the file or directory at ``relpath`` inside the directory ``members`` lists,
+    as hashing it once restored from that listing gives it; None for one it does not hold."""
     for entry in members["files"]:
         if entry["relpath"] == relpath:
             return types.FileHash(hash=entry["hash"], isexec=entry["isexec"])
+    directory = restore_record.sub_listing(members, relpath)
+    if directory is None:
+        return None
+    return listing.record_of(directory, listing.encode(directory))
 
-    return None  # Path not found in the listing
+
+def tracked_directory_listing(
+    dep: Path, tracked: TrackedFiles, cache_dir: pathlib.Path | None, published: cache.Published
+) -> listing.DirListing:
+    """The listing of directory ``dep``, a tracked directory or one inside it, which
+    ``find_tracked_hash`` gave a directory hash, from the tracked directory's listing as
+    ``find_tracked_hash`` takes it (``_tracked_listing``, with ``published`` and
+    ``tracked.start``). Raises ``ListingMissingError`` or ``CorruptListingError`` when the
+    tracked directory's listing cannot be read."""
+    assert tracked.files is not None and tracked.trie is not None, "find_tracked_hash found it"
+    tracked_path = _find_tracked_ancestor(dep, tracked.trie)
+    assert tracked_path is not None, "find_tracked_hash found the tracked directory"
+    members = _tracked_listing(
+        tracked_path,
+        tracked.files[str(tracked_path)],
+        cache_dir,
+        published=published,
+        view=tracked.start,
+    )
+    if dep == tracked_path:
+        return members
+    directory = restore_record.sub_listing(members, dep.relative_to(tracked_path).as_posix())
+    assert directory is not None, "find_tracked_hash found the directory in the listing"
+    return directory
 
 
 class DependencyHashes(NamedTuple):
@@ -315,7 +354,7 @@ class DependencyHashes(NamedTuple):
     missing: list[str]
     """The key of each dependency that exists nowhere and that no tracked file gives a hash."""
     unreadable: list[str]
-    """Each dependency that cannot be read, named with why (``worker.hash_dependencies``)."""
+    """Each dependency that cannot be read, named with why (``stage_files.hash_dependencies``)."""
 
 
 def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's hash can come from
@@ -325,21 +364,37 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
     *,
     known: Mapping[ArtifactIdentity, HashInfo],
     recorded: Mapping[ArtifactIdentity, HashInfo] | None,
-    allow_missing: bool,
-    tracked_files: dict[str, track.PvtData] | None,
-    tracked_trie: pygtrie.Trie[str] | None,
+    tracked: TrackedFiles,
+    view: state_dir_mod.View,
     file_hash_entries: list[FileHashEntry] | None,
+    hashed_dirs: dict[str, listing.HashedDirectory] | None,
+    published: cache.Published,
 ) -> DependencyHashes:
-    """The hash of each of a stage's dependencies, as its explanation takes them
-    (``get_stage_explanation``) and the run-cache walk keys its row by them
-    (``status.walk_run_cache``): ``known``'s for a dependency it holds, the disk's for every
-    other (``worker.hash_dependencies``, with ``state_db``), and, for one
-    missing on disk, the ``.pvt`` hash of the tracked file of ``tracked_files`` that tracks it,
-    else, with ``allow_missing``, the hash ``recorded`` (the stage's lock, None for none) holds.
-    ``file_hash_entries``, when given, receives the file-hash entry of every file read."""
+    """The hash of each of a stage's dependencies, as a stage's decision takes them
+    (``decision_inputs.Observer``), in the run and in the prediction walk: ``known``'s for a
+    dependency it holds; the workspace's for every other, as ``view`` reads it
+    (``stage_files.hash_dependencies``, with ``state_db``): an entry a restore of the run's
+    earlier writes leaves in place, and a directory holding one, hashed as that restore writes it
+    (``state_dir.View.restored``, ``state_dir.View.writes_inside``: a prediction's, as those
+    writes leave it; the run's disk holds what it restored), a dependency whose resolution the
+    earlier writes remove missing (``View.removed``), and a directory hashed leaving out, unread,
+    each entry they remove there (``View.writes_inside``). For one missing, the ``.pvt`` hash of
+    the tracked file ``tracked`` counts present that tracks it, a tracked directory's listing read
+    as the run's start finds it once its step 4 ran (``find_tracked_hash``), else, with
+    ``tracked.allow_missing``, the hash ``recorded`` (the stage's lock, None for none) holds. A
+    dependency's resolved form, by which it is or lies inside a tracked path, is its resolution
+    through ``view`` (``path_forms.forms``), so a symlink those writes remove leads it nowhere.
+    ``file_hash_entries``, when given, receives the file-hash entry of every file read, and
+    ``hashed_dirs`` each directory hashed, by hash, with its listing. The workspace is hashed as
+    the run's downloads leave the cache (``published``; the run's is empty)."""
     pending_deps = {name: ref for name, ref in deps.items() if ref.identity not in known}
-    str_hashes, missing_deps, unreadable_deps, dep_entries = worker.hash_dependencies(
-        pending_deps, store, state_db
+    str_hashes, missing_deps, unreadable_deps, dep_entries = stage_files.hash_dependencies(
+        pending_deps,
+        store,
+        state_db,
+        hashed_dirs=hashed_dirs,
+        published=published,
+        view=view,
     )
     if file_hash_entries is not None:
         file_hash_entries.extend(dep_entries)
@@ -348,22 +403,26 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
         if ref.identity in known:
             dep_hashes[ref.identity] = known[ref.identity]
 
-    if allow_missing or tracked_files is not None:
+    if tracked.allow_missing or tracked.files is not None:
         unresolved = list[str]()
         for dep_key in missing_deps:
             ref = next(ref for ref in deps.values() if types.identity_key(ref.identity) == dep_key)
             tracked_hash = None
-            if tracked_files is not None and tracked_trie is not None:
+            if tracked.files is not None:
+                # By its path, else through the symlinks on it as ``view`` resolves them
+                # (``storage.path_forms``), as the dependency check counts the path present
                 dep_path = project.normalize_path(store.checkout(ref))
-                tracked_hash = find_tracked_hash(
-                    dep_path, tracked_files, tracked_trie, store.cache_dir
-                )
+                for form in path_forms.forms(view, dep_path):
+                    tracked_hash = find_tracked_hash(
+                        form, tracked, store.cache_dir, published=published
+                    )
+                    if tracked_hash is not None:
+                        dep_path = form
+                        break
                 if tracked_hash is not None and types.is_dir_hash(tracked_hash):
-                    # Only the tracked directory itself gives a directory hash, so its .pvt
-                    # is the one at this path. A .pvt keeps every file; the dependency hash
-                    # leaves out what .pivotignore names, as hashing the restored input
-                    # would, and the filtered hash comes from the whole listing.
-                    pvt_data = tracked_files[str(dep_path)]
+                    # A .pvt keeps every file; the dependency hash leaves out what
+                    # .pivotignore names, as hashing the restored input would, and the filtered
+                    # hash comes from the directory's whole listing.
                     with contextlib.suppress(
                         exceptions.ListingMissingError, exceptions.CorruptListingError
                     ):
@@ -374,10 +433,16 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
                             ref,
                             tracked_hash,
                             functools.partial(
-                                track.tracked_members, dep_path, pvt_data, store.cache_dir
+                                tracked_directory_listing,
+                                dep_path,
+                                tracked,
+                                store.cache_dir,
+                                published,
                             ),
+                            view=view,
+                            published=published,
                         )
-            if tracked_hash is None and allow_missing and recorded is not None:
+            if tracked_hash is None and tracked.allow_missing and recorded is not None:
                 tracked_hash = recorded.get(ref.identity)
             if tracked_hash is None:
                 unresolved.append(dep_key)
@@ -385,241 +450,3 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
                 dep_hashes[ref.identity] = tracked_hash
         missing_deps = unresolved
     return DependencyHashes(dep_hashes, missing_deps, unreadable_deps)
-
-
-def get_stage_explanation(
-    stage_name: str,
-    fingerprint: dict[str, str],
-    deps: dict[str, types.ArtifactRef],
-    outs: list[types.ArtifactRef],
-    params_instance: pydantic.BaseModel | None,
-    overrides: parameters.ParamsOverrides | None,
-    state_dir: pathlib.Path,
-    store: store_mod.WorkspaceStore,
-    *,
-    lock_data: LockData | None,
-    force: bool = False,
-    allow_missing: bool = False,
-    tracked_files: dict[str, track.PvtData] | None = None,
-    tracked_trie: pygtrie.Trie[str] | None = None,
-    producer_hashes: dict[ArtifactIdentity, HashInfo] | None = None,
-    file_hash_entries: list[FileHashEntry] | None = None,
-    unreadable_listings: Mapping[ArtifactIdentity, str] | None = None,
-    assume_restored: Collection[ArtifactIdentity] = (),
-) -> StageExplanation:
-    """Compute detailed explanation of why a stage would run.
-
-    ``lock_data`` is the stage's lock, already read by the caller (None when the stage has
-    not run). A stage is stale when repro will rewrite its lock by running it or restoring
-    from the run cache; it is cached when its lock already matches and repro at most
-    restores outputs. ``unreadable_listings`` says, by file dependency, why the listing that
-    would give its hash cannot be used (``producer_output_hashes``); a missing dependency's
-    reason names it.
-
-    The explanation reads the state database and writes nothing. ``file_hash_entries``, when
-    given, receives the file-hash entry of every file whose content it read, for the caller to
-    save with ``state.save_file_hashes``.
-
-    ``tracked_files`` (with ``tracked_trie``, keyed by their paths' parts) gives a missing
-    dependency the hash of the ``.pvt`` that tracks it. With ``allow_missing`` they hold every
-    tracked file, and a missing dependency none of them tracks takes the lock's hash. Without it
-    they hold the missing tracked files that the restore brings back (a dry run with
-    ``--checkout-missing``), whose ``.pvt`` hash the restore gives back, and a dependency none
-    of them tracks stays missing: the lock's own hash would compare with itself and call an
-    input the restore changes unchanged.
-
-    ``assume_restored`` names dependencies taken as if a restore brought each back to what the
-    stage last read (the dry run's notice, ``status.restore_limits``): each one ``lock_data``
-    records takes the lock's hash, and the disk is not read for it; one it does not record is
-    hashed from the disk as always, as is every other input.
-    """
-    if lock_data is None:
-        return StageExplanation(
-            stage_name=stage_name,
-            will_run=True,
-            is_forced=force,
-            reason="forced" if force else "No previous run",
-            code_changes=[],
-            param_changes=[],
-            dep_changes=[],
-            upstream_stale=[],
-        )
-    if not force and lock.may_hold_restart_proofs(lock_data, outs):
-        stage_lock = _current_stage_lock(stage_name, state_dir)
-        restarted = lock.restart_proofs(stage_lock, lock_data, outs)
-        if restarted:
-            return StageExplanation(
-                stage_name=stage_name,
-                will_run=True,
-                is_forced=False,
-                reason=f"Refused: {lock.restarted_reason(stage_lock, restarted)}",
-                code_changes=[],
-                param_changes=[],
-                dep_changes=[],
-                upstream_stale=[],
-            )
-
-    try:
-        current_params = parameters.get_effective_params(params_instance, stage_name, overrides)
-    except pydantic.ValidationError as error:
-        assert params_instance is not None, "only params validation raises here"
-        return StageExplanation(
-            stage_name=stage_name,
-            will_run=True,
-            is_forced=force,
-            reason=display.compose(
-                "Invalid params.yaml:\n{error}",
-                error=parameters.describe_validation_error(
-                    type(params_instance), error, stage_name=stage_name
-                ),
-            ),
-            code_changes=[],
-            param_changes=[],
-            dep_changes=[],
-            upstream_stale=[],
-        )
-
-    with state.open_readonly(state_dir, create=False) as state_db:
-        known_hashes = producer_hashes or {}
-        if assume_restored:
-            # A dependency the lock does not record is hashed as always: it changes the stage
-            recorded = lock_data["dep_hashes"]
-            known_hashes = {
-                **known_hashes,
-                **{key: recorded[key] for key in assume_restored if key in recorded},
-            }
-        hashed = dependency_hashes(
-            deps,
-            store,
-            state_db,
-            known=known_hashes,
-            recorded=lock_data["dep_hashes"],
-            allow_missing=allow_missing,
-            tracked_files=tracked_files,
-            tracked_trie=tracked_trie,
-            file_hash_entries=file_hash_entries,
-        )
-        dep_hashes = hashed.hashes
-        missing_deps = hashed.missing
-        unreadable_deps = hashed.unreadable
-
-        if missing_deps or unreadable_deps:
-            code_changes = skip.diff_code_manifests(lock_data["code_manifest"], fingerprint)
-            param_changes = skip.diff_params(lock_data["params"], current_params)
-            reasons = list[str]()
-            if code_changes:
-                reasons.append("Code changed")
-            if param_changes:
-                reasons.append("Params changed")
-            if missing_deps:
-                unreadable_by_key = {
-                    types.identity_key(identity): problem
-                    for identity, problem in (unreadable_listings or {}).items()
-                }
-                shown = [
-                    f"{dep_key} ({unreadable_by_key[dep_key]})"
-                    if dep_key in unreadable_by_key
-                    else dep_key
-                    for dep_key in missing_deps
-                ]
-                reasons.append(f"Missing deps: {', '.join(shown)}")
-            if unreadable_deps:
-                reasons.append(f"Unreadable deps: {', '.join(unreadable_deps)}")
-            return StageExplanation(
-                stage_name=stage_name,
-                will_run=True,
-                is_forced=force,
-                reason="; ".join(reasons),
-                code_changes=code_changes,
-                param_changes=param_changes,
-                dep_changes=[],
-                upstream_stale=[],
-            )
-
-        # An object the run read by hash that is not in the cache and not known to be on the
-        # remote makes the stage stale, as repro decides. `allow_missing` (verify --allow-missing,
-        # the engine's display) ignores what is missing locally, so it checks no objects either.
-        decision = skip.check_stage(
-            lock_data=lock_data,
-            fingerprint=fingerprint,
-            params=current_params,
-            dep_hashes=dep_hashes,
-            out_paths=[out.identity for out in outs],
-            explain=True,
-            force=force,
-            unavailable_reads=None
-            if allow_missing or force
-            else reads.lock_unavailable(lock_data, store.cache_dir),
-        )
-        unavailable = list[types.ArtifactRef]()
-        empty_dirs_unrecorded = list[types.ArtifactRef]()
-        if not allow_missing:
-            # Only a directory output's restore check reads a committed listing, beside the
-            # current lock; an older pivot's lock has none (``lock.committed_listing``).
-            listing_lock = (
-                _current_stage_lock(stage_name, state_dir)
-                if "older_format" not in lock_data
-                and any(types.is_dir_hash(record) for record in lock_data["output_hashes"].values())
-                else None
-            )
-            try:
-                restoration = worker.restore_outputs_to_hashes(
-                    store,
-                    outs,
-                    lock_data["output_hashes"],
-                    state_db,
-                    state_dir=state_dir,
-                    listing_lock=listing_lock,
-                    restore=False,
-                    report_changes=True,
-                    file_hash_entries=file_hash_entries,
-                )
-            except exceptions.UnreadableLinkError as error:
-                # An output holds a link the check cannot read: its message, which names the
-                # link, is the stage's reason and the one report of it. Raised, it would also be
-                # logged as a warning by the caller (status, verify, repro --dry-run).
-                return StageExplanation(
-                    stage_name=stage_name,
-                    will_run=True,
-                    is_forced=force,
-                    reason=str(error),
-                    code_changes=[],
-                    param_changes=[],
-                    dep_changes=[],
-                    upstream_stale=[],
-                )
-            unavailable = restoration.unavailable
-            empty_dirs_unrecorded = restoration.empty_dirs_unrecorded
-        if not decision["changed"] and (unavailable or empty_dirs_unrecorded):
-            explanation = StageExplanation(
-                stage_name=stage_name,
-                will_run=True,
-                is_forced=force,
-                reason=(
-                    _unavailable_outputs_reason(store, unavailable)
-                    if unavailable
-                    else worker.empty_dirs_unrecorded_reason(empty_dirs_unrecorded)
-                ),
-                code_changes=[],
-                param_changes=[],
-                dep_changes=[],
-                upstream_stale=[],
-            )
-            if unavailable and _pull_restores_all(unavailable, empty_dirs_unrecorded):
-                explanation["recovery"] = types.Recovery.PULL_OUTPUTS
-            return explanation
-        explanation = StageExplanation(
-            stage_name=stage_name,
-            will_run=decision["changed"],
-            is_forced=force,
-            reason=decision["reason"],
-            code_changes=decision.get("code_changes", []),
-            param_changes=decision.get("param_changes", []),
-            dep_changes=decision.get("dep_changes", []),
-            upstream_stale=[],
-        )
-        # Pull fetches the read objects the decision names; it recovers the stage only when it
-        # also restores every output the stage lacks.
-        if "recovery" in decision and _pull_restores_all(unavailable, empty_dirs_unrecorded):
-            explanation["recovery"] = decision["recovery"]
-        return explanation

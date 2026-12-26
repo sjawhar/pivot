@@ -2,6 +2,7 @@ import functools
 import gc
 import importlib.abc
 import importlib.machinery
+import os
 import pathlib
 import sys
 import threading
@@ -23,9 +24,10 @@ from pivot import (
     project,
     skip,
     source_types,
+    stage_code,
 )
 from pivot.executor import core, worker
-from pivot.storage import cache
+from pivot.storage import cache, disk
 from pivot.storage import store as store_mod
 
 if TYPE_CHECKING:
@@ -416,7 +418,9 @@ def _helper_setup_retargeted_once_run(
     other_module = other.load(monkeypatch)
     second_target.write_bytes(source_races.REPLACEMENT)
     other.reload(other_module, monkeypatch)
-    assert loaded_source.modules_without_one_run({str(second_target)}) == {"other_helper"}
+    assert loaded_source.modules_without_one_run(
+        {str(second_target)}, resolve=os.path.realpath
+    ) == {"other_helper"}
     return pipeline, "row23/stage"
 
 
@@ -481,9 +485,10 @@ def _helper_wrapped_untrusted_loader(
 
 
 def _helper_worker_info(root: pathlib.Path, pipeline: compose.Pipeline) -> worker.WorkerStageInfo:
+    stage_info = pipeline.get_stage("row23/stage")
     info = core.prepare_worker_info(
-        pipeline.get_stage("row23/stage"),
-        pipeline,
+        stage_info,
+        stage_code.stage_code(pipeline, stage_info, root, foresee=None),
         overrides={},
         run_id="untrusted-owner",
         force=False,
@@ -497,7 +502,6 @@ def _helper_worker_info(root: pathlib.Path, pipeline: compose.Pipeline) -> worke
             cache_dir=str(root / ".pivot" / "cache" / "files"),
             checkout_modes=[cache.CheckoutMode.COPY],
         ),
-        pickle_trials={},
     )
     info["fingerprint"] = dict(info["fingerprint"])
     if "loaded_sources" in info:
@@ -549,7 +553,9 @@ def test_file_hash_keeps_unreadable_for_live_wrapped_untrusted_loader_after_prun
         after_action(helper, source_races.NEW, monkeypatch)
         assert alive() is module_a, "the unreadable module object must stay alive"
         assert info["func"]() == "old", "stage must still execute the unreadable module's code"
-        assert helper.name in loaded_source.modules_without_one_run({str(helper.path)})
+        assert helper.name in loaded_source.modules_without_one_run(
+            {str(helper.path)}, resolve=os.path.realpath
+        )
 
         after = dict(pipeline.ensure_fingerprint(info["name"]))
         source_races.row23_assert_unreadable(after, helper, root)
@@ -575,9 +581,16 @@ def test_file_hash_keeps_unreadable_for_live_wrapped_untrusted_loader_after_prun
         if "loaded_sources" in worker_info:
             del worker_info["loaded_sources"]
 
-        checked_manifest, _used = worker._used_modules(worker_info, clean_manifest, root)
+        checked_manifest, _used = stage_code.used_modules(
+            worker_info["func"],
+            worker_info["no_fingerprint"],
+            worker_info["declared_code_files"],
+            clean_manifest,
+            root,
+            disk.DISK,
+        )
         assert source_races.native_unreadable(checked_manifest) == {helper.name}, checked_manifest
-        effective = worker._effective_source_fingerprint(worker_info, clean_manifest)
+        effective = worker.effective_source_fingerprint(worker_info, clean_manifest)
         assert source_races.native_unreadable(effective) == {helper.name}, effective
         source_races.assert_reuse(effective, reusable=False)
         edited, refused = worker._untrusted_modules(
@@ -681,7 +694,9 @@ def _helper_declared_pipeline(
 def _helper_assert_declared_file_refused(
     pipeline: compose.Pipeline, helper: source_races.Route, root: pathlib.Path
 ) -> None:
-    assert loaded_source.modules_without_one_run({str(helper.path)}) == {helper.name}
+    assert loaded_source.modules_without_one_run({str(helper.path)}, resolve=os.path.realpath) == {
+        helper.name
+    }
     info = pipeline.get_stage("declared/stage")
     assert info["func"]() == "declared"
     cached = dict(pipeline.ensure_fingerprint(info["name"]))
@@ -738,9 +753,10 @@ def test_file_hash_ignores_an_orphan_marker_of_a_failed_run_that_prune_has_not_r
         repeated = loaded_source.snapshot().repeated_files
         assert not any(helper.name in names for names in repeated.values()), repeated
 
-        assert loaded_source.modules_without_one_run({str(helper.path)}) == set(), (
-            "an orphan marker must not refuse its declared file"
-        )
+        assert (
+            loaded_source.modules_without_one_run({str(helper.path)}, resolve=os.path.realpath)
+            == set()
+        ), "an orphan marker must not refuse its declared file"
 
 
 @pytest.mark.parametrize("route", source_races.ROUTES)

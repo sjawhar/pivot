@@ -1,19 +1,108 @@
-"""Shared fixtures for remote storage tests: S3 against moto, GCS against fake-gcs-server."""
+"""Shared fixtures for remote storage tests: S3 against moto, GCS against fake-gcs-server, the
+process's terminal (`terminal`, `pseudo_terminal.Terminal`), the only terminal a row reads
+besides one it makes itself (`_no_terminal`), a thread that holds logging's module lock
+(`hold_the_module_lock`), and an event set as `library_logs` begins to take that lock
+(`reaching_the_module_lock`)."""
 
 from __future__ import annotations
 
+import functools
+import logging
+import threading
+import uuid
 from typing import TYPE_CHECKING
 
 import aiohttp
 import pytest
 from gcloud.aio import storage as gcloud_storage
 
+from pivot import library_logs
 from pivot.cli import helpers as cli_helpers
 from pivot.remote import gcs
 from pivot.remote import storage as remote_mod
+from tests.remote import pseudo_terminal
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    import contextlib
+    from collections.abc import AsyncGenerator, Callable
+
+terminal = pseudo_terminal.terminal
+
+
+@pytest.fixture(autouse=True)
+def _no_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No row reads the terminal of the process that runs the tests: `/dev/tty` does not open
+    and stdin is at the end of its input (`pseudo_terminal.without_terminal`), under `pytest -s`
+    too, where stdin is that terminal. So a prompt the row does not stand in for, such as
+    botocore's own `getpass` where Pivot's prompter is not the one asked, reads no developer's
+    terminal, and one it stands in for asks the stand-in, not a reader of stdin's terminal
+    (`terminal.read_code_at_stdin`). A row's own terminal stands in for both: the `terminal`
+    fixture's pseudo-terminal is `/dev/tty`, and a row may put one on stdin."""
+    pseudo_terminal.without_terminal(monkeypatch)
+
+
+class ModuleLockHolder:
+    """A thread that holds logging's module lock, making a logger as `logging.getLogger` does
+    under it, from its start until `release` is set. `let_go` is whether its wait ended by
+    `release`, which the row asserts, as an assertion on that thread would fail it, not the
+    row."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.release: threading.Event = threading.Event()
+        self.let_go: bool | None = None
+        self._holding: threading.Event = threading.Event()
+        monkeypatch.setattr(logging.Logger.manager, "loggerClass", self._making)
+        self.thread: threading.Thread = threading.Thread(
+            target=logging.getLogger, args=(f"library.held.{uuid.uuid4().hex}",), daemon=True
+        )
+        self.thread.start()
+        assert self._holding.wait(10), "the thread did not take logging's module lock"
+
+    def _making(self, name: str) -> logging.Logger:
+        self._holding.set()
+        self.let_go = self.release.wait(10)
+        return logging.Logger(name)
+
+
+@pytest.fixture
+def hold_the_module_lock(monkeypatch: pytest.MonkeyPatch) -> Callable[[], ModuleLockHolder]:
+    """Start a thread that holds logging's module lock until its `release` is set; each call
+    starts another."""
+    return functools.partial(ModuleLockHolder, monkeypatch)
+
+
+class _Reaching:
+    """Logging's module lock as `library_logs` takes it, telling `reached` as each taking of it
+    begins, before the lock is acquired."""
+
+    def __init__(
+        self, lock: contextlib.AbstractContextManager[object], reached: threading.Event
+    ) -> None:
+        self._lock: contextlib.AbstractContextManager[object] = lock
+        self._reached: threading.Event = reached
+
+    def __enter__(self) -> object:
+        self._reached.set()
+        return self._lock.__enter__()
+
+    def __exit__(self, *raised: object) -> None:
+        self._lock.__exit__(None, None, None)
+
+
+def _reaching(monkeypatch: pytest.MonkeyPatch) -> threading.Event:
+    reached = threading.Event()
+    monkeypatch.setattr(
+        library_logs, "_LOGGING_LOCK", _Reaching(library_logs._LOGGING_LOCK, reached)
+    )
+    return reached
+
+
+@pytest.fixture
+def reaching_the_module_lock(monkeypatch: pytest.MonkeyPatch) -> Callable[[], threading.Event]:
+    """From each call on, the event it gives is set as `library_logs` begins to take logging's
+    module lock, before the lock is acquired, so a row reads what holds while that taking waits
+    on a thread that holds the lock."""
+    return functools.partial(_reaching, monkeypatch)
 
 
 @pytest.fixture(autouse=True)

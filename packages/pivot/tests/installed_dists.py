@@ -568,9 +568,9 @@ def module_loaded_from(found: pathlib.Path) -> installed_distributions.ReachedMo
     """What `fingerprint.add_distribution_keys` gives of a module this process loaded from the
     file the import found at `found` (`fingerprint.reached_module_of`): the origin
     `import_origin.of_module` gives it, the file resolved, and the places that file lies in: the
-    file Pivot judges it by (`fingerprint.judged_file`), then every later file of its chain of
-    links. Pivot 0.10.4 has no `fingerprint.reached_module_of`, which is looked up only when this
-    is called, so the tests that use this module still collect there."""
+    file Pivot judges it by (the first of `fingerprint._places`), then every later file of its
+    chain of links. Pivot 0.10.4 has no `fingerprint.reached_module_of`, which is looked up only
+    when this is called, so the tests that use this module still collect there."""
     return fingerprint.reached_module_of(("file", os.path.realpath(found)), str(found))
 
 
@@ -734,6 +734,18 @@ def repro_status(project: Project, stage: str) -> tuple[str, str]:
     statuses, output = repro_statuses(project)
     assert stage in statuses, f"pivot repro must complete {stage} once:\n{output}"
     return statuses[stage], output
+
+
+def stage_failure(project: Project) -> tuple[str, str]:
+    """The reason one `pivot repro --json` fails `STAGE` with, alone and `cannot_run`, from its
+    `stage_complete` event, and the command's output; the test fails unless the command exits 1
+    with that stage failed."""
+    ran = run_pivot(project, "repro", "--json")
+    output = shown(ran)
+    assert ran.returncode == 1, f"pivot must fail {STAGE}:\n{output}"
+    (event,) = [event for event in stage_complete_events(ran) if event["stage"] == STAGE]
+    assert (event["status"], event.get("outcome")) == ("failed", "cannot_run"), output
+    return event["reason"], output
 
 
 def stage_statuses(project: Project) -> tuple[dict[str, str], str]:

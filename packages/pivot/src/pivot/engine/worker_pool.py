@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import functools
 import logging
 import os
 import pathlib
@@ -25,24 +26,54 @@ _logger = logging.getLogger(__name__)
 # How long hard_cancel waits for a SIGKILLed worker to be reaped; it never blocks pivot's exit.
 _KILLED_WORKER_JOIN_S = 5.0
 
-_FileStamp = tuple[int, int, int, int, int]
+_FileStamp = tuple[int, int, int, int, int] | typing.Literal["under a file"]
 
 
 def _file_stamp(path: str) -> _FileStamp | None:
-    """Return the stat signature and content digest of a user-code file, or None if unreadable.
+    """Return the stat signature and content digest of a user-code file, "under a file" where a
+    file stands in its path, or None if it is unreadable.
 
     The digest catches an edit that leaves every timestamp unchanged: a filesystem with coarse
     timestamps, or one whose server clock lags, can stamp an edit with the time it already had.
-    Running out of file descriptors is not an unreadable file, so it propagates.
+    A path no stat reaches because a file stands where a directory of it would (a module of an
+    archive no earlier stat reached) stamps as "under a file", not as unreadable, so the workers
+    are found stale once that file is gone. Running out of file descriptors is not an unreadable
+    file, so it propagates.
     """
     try:
         stat = os.stat(path)
         digest = xxhash.xxh64_intdigest(pathlib.Path(path).read_bytes())
+    except NotADirectoryError:
+        return "under a file"
     except OSError as e:
         if e.errno in (errno.EMFILE, errno.ENFILE):
             raise
         return None
     return stat.st_mtime_ns, stat.st_size, stat.st_ino, stat.st_ctime_ns, digest
+
+
+def _stamped_file(path: str) -> str:
+    """The file whose stamp stands for user-code file `path`: `path` itself, or, for a module
+    zipimport loaded, which reports `<archive>/<member>` as its file where no stat reaches, its
+    archive, the first ancestor a stat reaches, so an edit of the archive replaces the workers that
+    imported from it and each archive is stamped once however many modules came from it. A path
+    no stat reaches for another cause, an archive removed since its member's stat included, stands
+    for itself. Running out of file descriptors propagates."""
+    reached = path
+    while True:
+        try:
+            os.stat(reached)
+        except NotADirectoryError:
+            parent = os.path.dirname(reached)
+            if parent == reached:
+                return path
+            reached = parent
+        except OSError as e:
+            if e.errno in (errno.EMFILE, errno.ENFILE):
+                raise
+            return path
+        else:
+            return reached
 
 
 if typing.TYPE_CHECKING:
@@ -53,7 +84,22 @@ if typing.TYPE_CHECKING:
 
     import loky
 
+    from pivot.storage.lock import ForeseenStores
     from pivot.types import OutputMessage
+
+
+def refuse_hidden_dependencies(
+    loader_modules: Collection[str], foresee: ForeseenStores | None
+) -> None:
+    """Refuse to start workers that would import a project file in place of a module it hides
+    (``admission.refuse_hidden_dependencies``): the check a pool makes before it starts
+    workers (``WorkerPool.start``, ``WorkerPool.restart``), on the disk, and each prediction of
+    a run that would start them, through ``foresee``, its view of the run's writes before its
+    pool starts and its model of the cache. The check measures the children in the environment
+    they start in (``view_finder.worker_environment``) and leaves this process's own as it is."""
+    admission.refuse_hidden_dependencies(
+        discovery.import_session_root(), loader_modules, executor_core.POOL_CHILDREN, foresee
+    )
 
 
 @dataclass(slots=True)
@@ -70,7 +116,6 @@ class WorkerPool:
     _manager: SyncManager | None = None
     _output_queue: mp.Queue[OutputMessage] | None = None
     _shutdown_event: threading.Event | None = None
-    remote_unreachable_event: threading.Event | None = field(init=False, default=None)
     _accepting: bool = True
     _in_run: bool = False
     _max_workers: int = 0
@@ -80,6 +125,10 @@ class WorkerPool:
     _keepalives: dict[str, tuple[float, int]] = field(default_factory=dict)
     # Ping futures are grouped by parent so completion and shutdown cancel queued pings.
     _pings: dict[str, list[concurrent.futures.Future[None]]] = field(default_factory=dict)
+    # Each user-code file a worker or this process reported
+    _reported_files: set[str] = field(default_factory=set)
+    # The stamp of each file stamped for a reported one, taken as workers last started, or as a
+    # start that kept them first found that file
     _user_code_files: dict[str, _FileStamp | None] = field(default_factory=dict)
     _code_changed: bool = False
     # `loaded_source.token()` when this pool's workers were started: they hold those digests.
@@ -91,25 +140,22 @@ class WorkerPool:
         max_workers: int,
         loader_modules: Collection[str],
         idle_timeout_s: float | None = None,
-        track_remote_unreachable: bool = False,
     ) -> None:
         """Start a run without shrinking workers warmed by earlier runs.
 
-        The children's environment is prepared first, so the check of what they import
-        measures them in the environment they start in. That check, which can wait for probe
-        interpreters, runs on a worker thread, so the caller's event loop goes on. The executor
-        is acquired after it on the caller's thread: loky 3.7 keeps one per thread.
+        The check of what the workers import (``refuse_hidden_dependencies``), which can wait for
+        probe interpreters, runs on a worker thread, so the caller's event loop goes on. The
+        executor is acquired after it on the caller's thread: loky 3.7 keeps one per thread.
+        Then the run's output-queue manager spawns on a worker thread, so the caller's other
+        stages go on settling; a stop that lands meanwhile waits for that spawn.
         """
         if self._in_run:
             return
-        executor_core._ensure_deterministic_environment()  # pyright: ignore[reportPrivateUsage] - the executor's own rule for its children's environment, applied before the check
         await anyio.to_thread.run_sync(
-            admission.refuse_hidden_dependencies,
-            discovery.import_session_root(),
-            loader_modules,
-            executor_core.POOL_CHILDREN,
+            functools.partial(refuse_hidden_dependencies, loader_modules, foresee=None)
         )
         self._max_workers = max(self._max_workers, max_workers)
+        stamped_files = self._stamped_files()
         executor = self._executor
         fresh_workers = True
         if executor is None:
@@ -118,7 +164,7 @@ class WorkerPool:
             )
         elif (
             self._idle_timeout_s != idle_timeout_s
-            or self._has_stale_user_code()
+            or self._has_stale_user_code(stamped_files)
             or self._sources_token != loaded_source.token()
             or not executor_core.is_executor_usable(executor, self._max_workers)
         ):
@@ -130,17 +176,14 @@ class WorkerPool:
         if not executor_core.is_executor_usable(executor, self._max_workers):
             executor = self._replace_executor(idle_timeout_s)
         if fresh_workers:
-            self._restamp_user_code_files()
+            self._restamp_user_code_files(stamped_files)
         self._stamp_coordinator_user_code()
         self._executor = executor
         self._sources_token = loaded_source.token()
         self._idle_timeout_s = idle_timeout_s
-        self._output_queue = typing.cast("mp.Queue[OutputMessage]", self._new_output_queue())
-        if track_remote_unreachable:
-            assert self._manager is not None
-            # EventProxy calls the queue's manager from each worker (inspect.getsource(EventProxy));
-            # a manager that cannot make it fails the run's start, as a failed Queue() does
-            self.remote_unreachable_event = self._manager.Event()
+        self._output_queue = typing.cast(
+            "mp.Queue[OutputMessage]", await anyio.to_thread.run_sync(self._new_output_queue)
+        )
         self._shutdown_event = threading.Event()
         self._accepting = True
         self._in_run = True
@@ -150,17 +193,14 @@ class WorkerPool:
 
         ``max_workers`` is the reloaded run's width; that many fresh workers start together.
         If starting them fails, the pool holds no executor and the next ``start()`` creates
-        one, as on first use. The children's environment is prepared before the check of what
-        they import, as in ``start()``.
+        one, as on first use. It checks what the workers import first, as ``start()`` does
+        (``refuse_hidden_dependencies``).
         """
-        executor_core._ensure_deterministic_environment()  # pyright: ignore[reportPrivateUsage] - the executor's own rule for its children's environment, applied before the check
-        admission.refuse_hidden_dependencies(
-            discovery.import_session_root(), loader_modules, executor_core.POOL_CHILDREN
-        )
+        refuse_hidden_dependencies(loader_modules, foresee=None)
         self._max_workers = max(self._max_workers, max_workers)
         self._executor = self._replace_executor(self._idle_timeout_s, warm_workers=max_workers)
         self._sources_token = loaded_source.token()
-        self._restamp_user_code_files()
+        self._restamp_user_code_files(self._stamped_files())
 
     def _replace_executor(
         self, idle_timeout_s: float | None, *, warm_workers: int = 0
@@ -210,34 +250,47 @@ class WorkerPool:
     def record_user_code_files(self, paths: list[str]) -> None:
         """Record the user-code files a worker reports having imported.
 
-        A file Pivot had not stamped before the worker imported it may have changed in between,
-        so its first report marks the workers stale; the next run replaces them after stamping
-        it. Files already stamped are compared when the next run starts.
+        It reads no file, as the engine records a stage's report before it completes the stage:
+        each run's start maps every reported file to the one stamped for it. A file mapped to one
+        Pivot had not stamped before the worker imported it may have changed in between, so it
+        marks the workers stale, and the next run replaces them after stamping it. Files already
+        stamped are compared when the next run starts.
         """
-        for path in paths:
-            if path not in self._user_code_files:
-                self._user_code_files[path] = None
-                self._code_changed = True
+        self._reported_files.update(paths)
 
     def mark_workers_unverified(self) -> None:
         """Replace the workers before the next run: a task ended without reporting its imports."""
         self._code_changed = True
 
-    def _has_stale_user_code(self) -> bool:
-        return self._code_changed or any(
-            _file_stamp(path) != stamp for path, stamp in self._user_code_files.items()
+    def _has_stale_user_code(self, stamped_files: set[str]) -> bool:
+        """Whether the workers may hold code other than the user code on the disk: a worker
+        reported a file with no stamp from before it imported it, a task reported none, or a
+        stamped file changed. `stamped_files` is this start's `_stamped_files()`."""
+        return (
+            self._code_changed
+            or not stamped_files <= self._user_code_files.keys()
+            or any(_file_stamp(path) != stamp for path, stamp in self._user_code_files.items())
         )
 
-    def _restamp_user_code_files(self) -> None:
-        """Stamp every known user-code file before fresh workers can import it."""
-        self._user_code_files = {path: _file_stamp(path) for path in self._user_code_files}
+    def _stamped_files(self) -> set[str]:
+        """The file stamped for each reported user-code file, mapped again at each run's start, so
+        a module whose archive no stat reached once maps to that archive once a stat does."""
+        return {_stamped_file(path) for path in self._reported_files}
+
+    def _restamp_user_code_files(self, stamped_files: set[str]) -> None:
+        """Stamp every known user-code file, `stamped_files` as `_stamped_files()` gives them,
+        before fresh workers can import it."""
+        self._user_code_files = {path: _file_stamp(path) for path in stamped_files}
         self._code_changed = False
 
     def _stamp_coordinator_user_code(self) -> None:
         """Stamp the user code this process imported, before this run's workers can import it."""
         for path in worker.user_code_files():
-            if path not in self._user_code_files:
-                self._user_code_files[path] = _file_stamp(path)
+            if path not in self._reported_files:
+                self._reported_files.add(path)
+                stamped = _stamped_file(path)
+                if stamped not in self._user_code_files:
+                    self._user_code_files[stamped] = _file_stamp(stamped)
 
     def output_queue(self) -> mp.Queue[OutputMessage]:
         """Return the worker output queue."""
@@ -338,7 +391,6 @@ class WorkerPool:
         self._stop_keepalives()
         self._output_queue = None
         self._shutdown_event = None
-        self.remote_unreachable_event = None
         self._in_run = False
 
     def shutdown(self) -> None:
@@ -354,7 +406,6 @@ class WorkerPool:
             self._manager = None
         self._output_queue = None
         self._shutdown_event = None
-        self.remote_unreachable_event = None
 
     def hard_cancel(self) -> None:
         """Stop workers mid-stage and signal the drain thread to stop.
@@ -395,7 +446,6 @@ class WorkerPool:
                 self._shutdown_event.set()
             self._output_queue = None
             self._shutdown_event = None
-            self.remote_unreachable_event = None
 
     @staticmethod
     def _stop_workers(executor: loky.ProcessPoolExecutor) -> None:

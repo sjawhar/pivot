@@ -54,10 +54,20 @@ def test_it():
   standard-library `ForkingPickler` and joblib's `CustomizablePickler` when loaded, removing hooks
   absent before the test. This includes joblib first loaded during the test. The fixture does not
   import joblib itself.
+- `restore_zipimport` gives zipimport's namespace back its values after each test: the same
+  directory cache dict, holding the entries it held before the test, each plain-`dict` table with
+  the members it held (a table of another type, such as a child's restored table, is put back as
+  the same object, as the test left it), no reader of a child's overlay left installed, and no
+  parent archive lookup left running on the thread, so an archive a test reads or a child's
+  overlay caches leaves no directory for a later test.
+- `reads_closed` fails a test that leaves a settle read open, then clears the leaked read state
+  and removes its root handler. It covers the Pivot suite; pivot-tui uses its own conftest.
 
 **Never** manually reset these in individual tests or create duplicate fixtures. For a project of your own, use `set_project_root`, `pipeline_dir`, `mock_discovery`, or `isolated_pivot_dir(runner, tmp_path)` in place of `runner.isolated_filesystem()`.
 
 The test process sees none of your shell's `PIVOT*` variables except the suite inputs `PIVOT_TEST_UV`, `PIVOT_DIFFERENTIAL_SEEDS` and `PIVOT_IGNORE_GIT_CASES`, and no `VIRTUAL_ENV` or AWS profile. Git's background maintenance is off; a test that runs git in an environment without the test process's `GIT_*` variables must turn `maintenance.auto` off itself, and so must a test that pushes to a local repository, because git starts its `receive-pack` without those variables (`test_release_workflow.py` sets it in its gitconfig). Each test has a `HOME` of its own, and `PIVOT_CACHE_DIR` is unset. A test that needs one of these variables sets it with `monkeypatch`. `packages/pivot/tests/shell_isolation.py` has the details.
+
+An agreement or guard test that crosses a large grid (read sites, fault kinds, surfaces, modes) runs a covering set by default, each value of each dimension at least once, and a cheap test of its own asserts that the covering set is part of the full grid and covers it. `PIVOT_DIFFERENTIAL_SEEDS=N` (or `A:B`) runs cases 0 to N-1 (A to B-1) of the full grid beside the covering set, for a long run outside CI, so a run of the whole suite under a range still runs every covering set; each module clamps the range to its own grid, and its coverage test fails a range that is empty or reaches past it. `tests.helpers.seeded_cases` takes the cases, and `tests.helpers.seeded_range_outside` gives the refusal the coverage test asserts; `tests/cli/test_start_agreement.py` is the pattern.
 
 ### usefixtures
 
@@ -160,6 +170,11 @@ Use one-shot fault injection so cleanup can finish without a second injected int
 - Minimum: 90%
 - Critical files (100%): `fingerprint.py`, `lock.py`, `dag.py`, `scheduler.py`
 - CLI/explain: 80-85% acceptable
+
+Tests that install a trace callback save `sys.gettrace()` and restore it in `finally`, including
+when the callback raises. Clearing it instead disables coverage collection for later tests on
+the same worker thread. Keep the previous callback on new threads too: coverage may install
+one through the thread startup hook.
 
 ## Fingerprint Tests
 

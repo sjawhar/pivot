@@ -20,6 +20,10 @@ from tests.integration import test_state_dir_exit_flush as watch_helpers
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
+    from tests import conftest
+
+pytestmark = pytest.mark.usefixtures("fact_check")
+
 _STAGE = "test/use"
 _EXTENSION = f"copy{importlib.machinery.EXTENSION_SUFFIXES[0]}"
 
@@ -228,6 +232,30 @@ def test_a_project_that_hides_no_child_import_runs(
     """Rows 5, 6, 17-20 and 22: unused directions and non-child names do not prevent a run."""
     root, home = _project(tmp_path, files, pipeline)
     assert _run_both(root, home) == ["ran", "ran"]
+
+
+@pytest.mark.parametrize(
+    "command", [pytest.param(("repro",), id="repro"), pytest.param(("run", _STAGE), id="run")]
+)
+def test_a_dry_run_beside_an_unused_calendar_predicts_its_run(
+    tmp_path: pathlib.Path, command: tuple[str, ...]
+) -> None:
+    """Row 5's dry runs: the root calendar.py that row 5's run never imports leaves each dry run
+    to predict that run, the stage run with the key that run reports."""
+    root, home = _project(tmp_path, {"calendar.py": ""})
+
+    predicted = helpers.run_pivot(root, home, *command, "--dry-run", "--json")
+    ran = helpers.run_pivot(root, home, *command, "--json")
+
+    assert predicted.returncode == 0, predicted.stdout + predicted.stderr
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+    assert (root / "data" / "test" / "use.txt").read_text() == "ran"
+    rows = json.loads(predicted.stdout)["stages"]
+    assert list(rows) == [_STAGE], predicted.stdout
+    assert (rows[_STAGE]["outcome"], rows[_STAGE]["run_key"]) == (
+        "run",
+        helpers.run_keys(ran.stdout)[_STAGE],
+    ), predicted.stdout
 
 
 @pytest.mark.parametrize(
@@ -450,7 +478,7 @@ import json
 import os
 import pathlib
 import sys
-from pivot import discovery, loaded_source, registry
+from pivot import discovery, loaded_source, registry, view_finder
 from pivot.executor import admission, core
 root = pathlib.Path(sys.argv[1])
 pipeline = discovery.discover_pipeline(project_root=root)
@@ -463,6 +491,7 @@ context = admission._ProbeContext(
     argv=tuple(sys.argv),
     flags=tuple(admission._launcher_flags()),
     candidates=(),
+    changes=view_finder.OverlayRecords({}, (), None),
 )
 children, reason = admission._probe_children(
     {"worker": core.CHILD_MODULES["worker"]},
@@ -1345,3 +1374,22 @@ os.environ["PYTHONPATH"] = os.pathsep.join(
         )
         assert "Traceback (most recent call last)" not in proc.stdout, proc.stdout
         _assert_process_refused(root, proc, items, extension="yaml")
+
+
+_SETTLED = (
+    "import json\n\nfrom pivot import Pipeline, stage\n\n\n"
+    + "@stage\ndef use() -> str:\n    return json.dumps(1)\n\n\n"
+    + 'with Pipeline("p") as pipeline:\n    use()\n'
+)
+
+
+def test_a_settle_after_a_note_that_changed_nothing_takes_worker_lookups_by_their_facts(
+    settled_around_a_note: Callable[[str], None], fact_check: conftest.FactCheck
+) -> None:
+    """A stage reads a library module by name, which a project module could hide, so its check
+    asks where a worker imports it. A run's settle after a note that changed nothing takes that
+    lookup by its facts, which this file's check mode compares with the lookup made in full:
+    the file's other tests run Pivot in a process of its own, where check mode is off."""
+    settled_around_a_note(_SETTLED)
+
+    assert fact_check.compared >= 1, "check mode compared no lookup taken by its facts"

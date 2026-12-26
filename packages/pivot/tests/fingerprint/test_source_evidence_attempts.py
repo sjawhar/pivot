@@ -280,7 +280,7 @@ def _helper_run_aba[T](
 
     def observe(frame: types.FrameType, event: str, _arg: object) -> None:
         nonlocal attempts, mutated, restored
-        if event == "call" and frame.f_code is pivot_registry._compute_fingerprint.__code__:
+        if event == "call" and frame.f_code is pivot_registry._fingerprint_and_hashed.__code__:
             attempts += 1
         if not mutated and should_mutate(frame, event):
             mutate()

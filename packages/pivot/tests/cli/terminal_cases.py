@@ -457,7 +457,7 @@ _STORAGE_LAYOUT_CASES: tuple[LayoutCase, ...] = (
         "import pivot, yaml\nfrom pivot import parameters\n"
         + "pipeline = pivot.Pipeline('p')\n"
         + "pathlib.Path('params.yaml').write_text(yaml.safe_dump({field: {}, 'other': {}}))\n",
-        "catch(lambda: parameters.load_params_yaml(pipeline))",
+        "catch(lambda: parameters.load_params_yaml(pipeline, foresee=None))",
         "params.yaml key '{field}' names no stage; keys are '<pipeline>/<stage>'\n"
         + "params.yaml key 'other' names no stage; keys are '<pipeline>/<stage>'",
     ),
@@ -487,19 +487,22 @@ _STORAGE_LAYOUT_CASES: tuple[LayoutCase, ...] = (
     ),
     _layout(
         "storage.ownership.control_path_refusal",
-        "from pivot.storage import ownership\n"
+        "from pivot.storage import disk, ownership\n"
         + "root = pathlib.Path.cwd()\n"
         + "pathlib.Path(field, '.git').mkdir(parents=True)\n"
         + "replacement = ownership.destination(root / field)\n",
-        "ownership.control_path_refusal(root, [replacement]).args[0]",
+        "ownership.control_path_refusal(root, [replacement], disk.DISK).args[0]",
         "Refusing to restore Git or Pivot control paths, even with --force:\n"
         + "  - '{field}' overlaps control path '{field}/.git'\n"
         + "Choose a data path outside metadata; correct its .pvt sidecar or stage output declaration.",
     ),
     _layout(
-        "registry.code_files",
-        "from pivot import registry\n" + "def local():\n    return None\n",
-        "catch(lambda: registry.code_files(local, ['../' + field, '../other'], pathlib.Path.cwd(), 'p/s'))",
+        "code_files.code_files",
+        "from pivot import code_files\n"
+        + "from pivot.storage import disk\n"
+        + "def local():\n    return None\n",
+        "catch(lambda: code_files.code_files(local, ['../' + field, '../other'], "
+        + "pathlib.Path.cwd(), 'p/s', disk.DISK))",
         "Stage 'p/s': the code_deps entry '../{field}'"
         + _CODE_REMEDY
         + "\nStage 'p/s': the code_deps entry '../other'"
@@ -517,7 +520,7 @@ _STORAGE_LAYOUT_CASES: tuple[LayoutCase, ...] = (
         + "workspace = store.WorkspaceStore(pathlib.Path.cwd(), 'p', {})\n"
         + "output = workspace.resolve_display_path(info['outs'][0])\n"
         + "output.parent.mkdir(parents=True, exist_ok=True)\noutput.write_text('keep')\n",
-        "incremental_checks.incremental_refusal(['p/grow'], {'p/grow': info}, allow_uncached_incremental=False, force=False).args[0]",
+        "incremental_checks.incremental_refusal(['p/grow'], {'p/grow': info}, allow_uncached_incremental=False, force=False, foresee=None).args[0]",
         "The following incremental output files exist but are not in cache:\n"
         + "  - p/grow: {{ROOT}}/data/p/grow/{field}.txt\n\n"
         + "Running the pipeline will DELETE these files and they cannot be restored.\n"
@@ -533,13 +536,15 @@ _PULL_ROW_SETUP = (
 
 _EXTRA_LAYOUT_CASES: tuple[LayoutCase, ...] = (
     _layout(
-        "explain.get_stage_explanation",
+        "skip.decide",
         _VALIDATOR_SETUP
-        + "from pivot import explain, types\nfrom pivot.storage import store\n"
+        + "from pivot import decision_inputs, explain, skip, types\n"
+        + "from pivot.storage import cache, store\n"
+        + "from pivot.storage import disk\n"
         + "instance = Model.model_construct(x='old', y='old')\n"
         + "workspace = store.WorkspaceStore(pathlib.Path.cwd(), 'p', {})\n"
         + "record = types.LockData(code_manifest={}, params={}, dep_hashes={}, output_hashes={})\n",
-        "explain.get_stage_explanation('p/s', {}, {}, [], instance, parameters.ParamsOverrides({'p/s': {'x': 'value', 'y': 'value'}}), pathlib.Path('.pivot'), workspace, lock_data=record)['reason']",
+        "skip.decide(skip.DecisionStage(name='p/s', fingerprint={}, deps={}, outs=[], params_instance=instance, overrides=parameters.ParamsOverrides({'p/s': {'x': 'value', 'y': 'value'}}), incremental=False, unsafe_fingerprint=False, instance_of=None), record, decision_inputs.Observer(workspace, None, state_dir=pathlib.Path('.pivot'), project_root=pathlib.Path.cwd(), tracked=explain.UNTRACKED, published=cache.Published(workspace.cache_dir), view=disk.DISK), force=False).explanation['reason']",
         "Invalid params.yaml:\n" + _VALIDATION_LINES,
     ),
     _layout(

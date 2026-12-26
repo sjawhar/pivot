@@ -22,24 +22,25 @@ if TYPE_CHECKING:
     from multiprocessing.synchronize import Barrier
 
 _PROCESSES = 6
-_INCREMENTS = 40
+_WRITES = 40
 _FILES_PER_PROCESS = 25
 
 
 def _hammer_state_dir(state_dir: pathlib.Path, worker: int, barrier: Barrier) -> None:
-    """Increment one shared counter and record per-worker file hashes, interleaved with reads."""
+    """Record per-worker raw entries and file hashes, interleaved with readonly leases."""
     data_dir = state_dir.parent / f"data_{worker}"
     data_dir.mkdir()
     barrier.wait(timeout=60)
     with state.StateDB(state_dir) as db:
-        for i in range(_INCREMENTS):
-            db.increment_generation("shared/stage")
+        for i in range(_WRITES):
+            key = f"shared/{worker}/{i}".encode()
+            db.put_raw(key, key)
             if i < _FILES_PER_PROCESS:
                 path = data_dir / f"f{i}.txt"
                 path.write_text(f"{worker}-{i}")
                 db.save(path, path.stat(), f"{worker:08x}{i:08x}")
             with state.StateDB(state_dir, readonly=True) as reader:
-                assert reader.get_generation("shared/stage") is not None
+                assert reader.get_raw(key) == key
 
 
 def _run_processes(
@@ -54,7 +55,7 @@ def _run_processes(
     return [process.exitcode for process in processes]
 
 
-def test_concurrent_writers_lose_no_generation_increments_or_hash_entries(
+def test_concurrent_writers_lose_no_hash_or_raw_entries(
     tmp_path: pathlib.Path,
 ) -> None:
     state_dir = tmp_path / ".pivot"
@@ -67,10 +68,10 @@ def test_concurrent_writers_lose_no_generation_increments_or_hash_entries(
 
     assert exit_codes == [0] * _PROCESSES, f"a writer process failed: {exit_codes}"
     with state.StateDB(state_dir, readonly=True) as db:
-        assert db.get_generation("shared/stage") == _PROCESSES * _INCREMENTS, (
-            "every increment from every process must be counted exactly once"
-        )
         for worker in range(_PROCESSES):
+            for i in range(_WRITES):
+                key = f"shared/{worker}/{i}".encode()
+                assert db.get_raw(key) == key
             for i in range(_FILES_PER_PROCESS):
                 path = tmp_path / f"data_{worker}" / f"f{i}.txt"
                 assert db.get(path, path.stat()) == f"{worker:08x}{i:08x}"

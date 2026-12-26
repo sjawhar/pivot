@@ -14,15 +14,15 @@ its own, which takes a mount the test cannot make for a command it starts
 in tests/integration/test_all_pipelines.py fakes the mount table in process).
 
 The fixed seeds run in the normal test job. ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs seeds 0 to N-1
-instead, and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` seeds A to B-1, for a long run.
+beside them, and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` seeds A to B-1, for a long run.
 """
 
 from __future__ import annotations
 
+import functools
 import os
 import pathlib
 import shutil
-import stat
 from typing import TYPE_CHECKING
 
 import pytest
@@ -38,8 +38,6 @@ if TYPE_CHECKING:
 
     from tests.cli.keep_going_cases import Case, Change, ChangeKind, Input, Project
 
-
-_SEEDS_VARIABLE = "PIVOT_DIFFERENTIAL_SEEDS"
 
 # Chosen so that, between them, they generate every kind of change, both run options, every
 # kind of target and each way the restore of a deleted tracked path that --checkout-missing
@@ -75,18 +73,20 @@ _FIXED_SEEDS = (
     # an instance of the stage mapped over it: every mode hashed the producer's inputs to expand
     # the mapped stage, and the hash opened the FIFO and waited on it for ever
     559,
+    # A blocked row: a mapped stage that waits, whose outcome and waits_on are compared with
+    # what the run did
+    291,
 )
 
 _REMOTE = "s3://bucket/differential"
 
 
 def _seeds() -> list[int]:
-    """The fixed seeds, or the seeds ``PIVOT_DIFFERENTIAL_SEEDS`` names (``N`` or ``A:B``)."""
-    value = os.environ.get(_SEEDS_VARIABLE)
-    if value is None:
-        return list(_FIXED_SEEDS)
-    start, colon, stop = value.partition(":")
-    return list(range(int(start), int(stop))) if colon else list(range(int(value)))
+    """The fixed seeds, then each seed ``PIVOT_DIFFERENTIAL_SEEDS`` names (``N`` or ``A:B``) that
+    is not one of them."""
+    named = helpers.seeded_range()
+    seeded = [] if named is None else [seed for seed in range(*named) if seed not in _FIXED_SEEDS]
+    return [*_FIXED_SEEDS, *seeded]
 
 
 # =============================================================================
@@ -226,40 +226,6 @@ def _build(case: Case, root: pathlib.Path, home: pathlib.Path) -> None:
     if project.dropping:
         _write_pipelines(root, project)
         _ok(helpers.run_pivot(root, home, "repro", "--all", *project.dropping), case)
-
-
-def _copy_tree(source: pathlib.Path, target: pathlib.Path) -> None:
-    """Copy ``source`` to ``target`` as the same tree: modes and times kept, each set of hard
-    links inside it linked again (a checked-out output shares its cache object's inode), and
-    each symlink copied as a link, pointing into ``target`` where it pointed into ``source``."""
-    linked = dict[tuple[int, int], pathlib.Path]()
-    directories = list[tuple[pathlib.Path, pathlib.Path]]()
-    for top, names, files in os.walk(source):
-        here = pathlib.Path(top)
-        there = target / here.relative_to(source)
-        there.mkdir()
-        directories.append((here, there))
-        for name in [*names, *files]:
-            entry = here / name
-            info = entry.lstat()
-            if stat.S_ISLNK(info.st_mode):
-                pointed = pathlib.Path(os.readlink(entry))
-                if pointed.is_absolute() and pointed.is_relative_to(source):
-                    pointed = target / pointed.relative_to(source)
-                (there / name).symlink_to(pointed)
-            elif stat.S_ISREG(info.st_mode):
-                identity = (info.st_dev, info.st_ino)
-                if identity in linked:
-                    (there / name).hardlink_to(linked[identity])
-                else:
-                    shutil.copy2(entry, there / name)
-                    linked[identity] = there / name
-            else:
-                assert stat.S_ISDIR(info.st_mode), f"{entry} is no file, directory or symlink"
-        # A symlink to a directory is copied as a link above, not walked
-        names[:] = [name for name in names if not (here / name).is_symlink()]
-    for here, there in reversed(directories):
-        shutil.copystat(here, there)
 
 
 def _object(root: pathlib.Path, digest: str) -> pathlib.Path:
@@ -457,39 +423,12 @@ _APPLY: dict[ChangeKind, Callable[[Change, pathlib.Path, Case], _Modes]] = {
 def _prepare(case: Case, base: pathlib.Path, root: pathlib.Path) -> None:
     """A copy of ``base`` at ``root`` with ``case``'s changes made; the modes they set last, so
     no change meets a path another one locked."""
-    _copy_tree(base, root)
+    helpers.copy_tree(base, root)
     modes = list[tuple[pathlib.Path, int]]()
     for change in case.changes:
         modes += _APPLY[change.kind](change, root, case)
     for path, mode in modes:
         path.chmod(mode)
-
-
-def _limited(case: Case) -> set[str]:
-    """The stages whose explanation the dry run takes from the files on disk where the run's
-    restore changes them (spec R5's limit, written in docs/cli/index.md): with
-    --checkout-missing, each stage that reads a directory holding a deleted tracked file, and
-    every stage downstream of one. The dry run lists them, as the run does, but its ``would_run``
-    and reason for them need not be the run's."""
-    if "--checkout-missing" not in case.options:
-        return set[str]()
-    deleted = {change.subject for change in case.changes if change.kind == "delete_tracked"}
-    holding = {
-        item.path
-        for item in case.project.inputs
-        if item.tracked == "member" and keep_going_cases.tracked_path(item) in deleted
-    }
-    limited = {item.name for item in case.project.stages if holding.intersection(item.reads)}
-    grew = True
-    while grew:
-        grew = False
-        for item in case.project.stages:
-            if item.name not in limited and (
-                limited.intersection(item.reads) or item.over in limited
-            ):
-                limited.add(item.name)
-                grew = True
-    return limited
 
 
 # =============================================================================
@@ -527,12 +466,20 @@ def _report(
     user = "root" if uid == 0 else "a user who is not root"
     return (
         f"seed {case.seed}: {len(found)} disagreements; run it again with "
-        + f"{_SEEDS_VARIABLE}={case.seed}:{case.seed + 1} as {user} (this run's uid is {uid}): "
+        + f"{helpers.SEEDS_VARIABLE}={case.seed}:{case.seed + 1} as {user} (this run's uid is "
+        + f"{uid}): "
         + "for root a seed draws the same case but locks no path, so the case printed below, "
         + "its details, holds for this kind of user alone\n"
         + "".join(f"  - {problem}\n" for problem in found)
         + f"{case}\n{pipelines}{outputs}"
     )
+
+
+def _producers(project: Project) -> dict[str, frozenset[str]]:
+    """Each stage and mapped stage of ``project``, by name, with the stages and mapped stages
+    whose outputs it reads: the stages among its reads, and the one it is mapped over."""
+    names = frozenset(item.name for item in project.stages)
+    return {item.name: frozenset({*item.reads, item.over}) & names for item in project.stages}
 
 
 @pytest.mark.parametrize("seed", _seeds())
@@ -541,13 +488,15 @@ def test_dry_run_keep_going_agrees_with_the_run_on_generated_projects(
     tmp_path: pathlib.Path,
     initialized_project: tuple[pathlib.Path, pathlib.Path],
 ) -> None:
-    """R5 on a generated project: the leave-out dry run of a changed tree lists the stages the
-    run on a copy of the same tree runs, skips, fails or blocks, as
-    ``keep_going_agreement.disagreements`` reads them."""
+    """R5 on a generated project: the leave-out dry run of a changed tree gives each stage the
+    outcome and run key the run on a copy of the same tree gives it, and lists the stages that
+    run runs, skips, fails or blocks, as ``keep_going_agreement.disagreements`` reads them; and
+    each stage whose row waits after stages upstream gets from the run what its replay from the
+    same tree gives it (``keep_going_agreement.replay_disagreements``)."""
     case = keep_going_cases.generate(seed, locked_out=os.geteuid() != 0)
     initialized, home = initialized_project
     base = tmp_path / "base"
-    _copy_tree(initialized, base)
+    helpers.copy_tree(initialized, base)
     _build(case, base, home)
     roots = (tmp_path / "dry", tmp_path / "run")
     for root in roots:
@@ -558,7 +507,20 @@ def test_dry_run_keep_going_agrees_with_the_run_on_generated_projects(
     )
     ran, _ = helpers.run_keep_going(roots[1], home, *case.options, *case.targets)
 
-    found = keep_going_agreement.disagreements(dry, ran, roots=roots, limited=_limited(case))
+    mapped = {item.name for item in case.project.stages if item.kind in ("mapped", "chained")}
+    found = [
+        *keep_going_agreement.disagreements(
+            dry, ran, roots=roots, mapped=mapped, producers=_producers(case.project)
+        ),
+        *keep_going_agreement.replay_disagreements(
+            dry,
+            ran,
+            prepare=functools.partial(_prepare, case, base),
+            home=home,
+            options=case.options,
+            scratch=tmp_path,
+        ),
+    ]
     assert not found, _report(case, roots[0], found, dry, ran)
 
 
@@ -651,7 +613,8 @@ def test_dry_run_keep_going_fixed_seeds_cover_every_kind() -> None:
     compared as the restore reads it: among them a file, a member of a directory and a whole
     directory that the restore brings back for the stage reading it (``_restored_read``), and
     a FIFO in its place; and a FIFO stands where a tracked path a stage reads was
-    (``_fifo_read``)."""
+    (``_fifo_read``). The seeds this run takes (``_seeds``) hold each fixed seed."""
+    assert [seed for seed in _FIXED_SEEDS if seed not in _seeds()] == []
     cases = [keep_going_cases.generate(seed, locked_out=True) for seed in _FIXED_SEEDS]
     tracked = [
         (case, change)

@@ -65,7 +65,7 @@ def internal_workspace(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) 
     root.mkdir()
     space = workspace(root, root / ".pivot" / "cache")
     monkeypatch.chdir(root)
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
     return space
 
 
@@ -149,7 +149,6 @@ def write_run_cache_row(
     with state.StateDB(space["state_dir"]) as db:
         db.apply_deferred_writes(
             STAGE,
-            [],
             types.DeferredWrites(
                 run_cache_input_hash="0123456789abcdef",
                 run_cache_entry=run_history.RunCacheEntry(

@@ -29,7 +29,7 @@ def project_with_runs(
     (project_dir / ".pivot").mkdir()
 
     monkeypatch.chdir(project_dir)
-    project._project_root_cache = None
+    project.forget_root()
     config_io.clear_config_cache()
 
     # Write test runs to the same StateDB that both commands read from
@@ -209,7 +209,7 @@ def test_history_empty(
     project_dir.mkdir()
     (project_dir / ".pivot").mkdir()
     monkeypatch.chdir(project_dir)
-    project._project_root_cache = None
+    project.forget_root()
     config_io.clear_config_cache()
 
     result = runner.invoke(cli.cli, ["history", *options])
@@ -275,7 +275,7 @@ def test_show_empty_project(
     project_dir.mkdir()
     (project_dir / ".pivot").mkdir()
     monkeypatch.chdir(project_dir)
-    project._project_root_cache = None
+    project.forget_root()
     config_io.clear_config_cache()
 
     result = runner.invoke(cli.cli, ["show"])

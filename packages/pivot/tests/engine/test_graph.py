@@ -3,25 +3,37 @@
 
 from __future__ import annotations
 
+import json
 import pickle
 import random
+import subprocess
+import sys
 from typing import TYPE_CHECKING
 
 import networkx as nx
 import pytest
 
-from pivot import exceptions, loaders
+from pivot import config, exceptions, loaders
 from pivot.engine import graph, types
 from pivot.executor import core as executor_core
 from pivot.registry import RegistryStageInfo
+from pivot.storage import cache, disk, listing, restore_record, workspace
 from pivot.storage import store as store_mod
-from pivot.types import ArtifactIdentity, ArtifactRef, ArtifactTag, OnError
+from pivot.types import (
+    ArtifactIdentity,
+    ArtifactRef,
+    ArtifactTag,
+    DirHash,
+    DirManifestEntry,
+    FileHash,
+    OnError,
+)
 from tests import helpers
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-    from collections.abc import Set as AbstractSet
     from pathlib import Path
+
+    from pivot import state_dir
 
 
 def _artifact_ref(identity: ArtifactIdentity) -> ArtifactRef:
@@ -409,7 +421,7 @@ def test_build_graph_raises_on_missing_dependency(tmp_path: Path) -> None:
         "stage_b": _create_stage("stage_b", [], [ArtifactIdentity("stage_b", "other.csv")]),
     }
 
-    errors = graph.validate_dependency_sources(stages)
+    errors = graph.validate_dependency_sources(stages, view=disk.DISK)
     assert len(errors) == 1
 
 
@@ -431,7 +443,7 @@ def test_validate_dependency_sources_reports_missing_pipeline_input_path(
         input_bindings={"extra.csv": "missing/extra.csv"},
     )
 
-    errors = graph.validate_dependency_sources(stages, store)
+    errors = graph.validate_dependency_sources(stages, store, view=disk.DISK)
 
     assert len(errors) == 1
     assert str(errors[0]) == (
@@ -471,7 +483,9 @@ def test_get_runnable_stages_leaves_out_stages_downstream_of_a_missing_dependenc
         project_root=set_project_root, pipeline_name="bad", input_bindings={}
     )
 
-    found = graph.get_runnable_stages(stages, store, all_pipelines=all_pipelines, on_error=on_error)
+    found = graph.get_runnable_stages(
+        stages, store, view=disk.DISK, all_pipelines=all_pipelines, on_error=on_error
+    )
 
     assert (None if found.stages is None else set(found.stages)) == runnable
     assert [error.stage for error in found.errors] == ["bad/b"]
@@ -534,23 +548,49 @@ def _helper_missing_tracked(root: Path, *paths: str) -> list[str]:
     The directory holding each path exists, since it holds the .pvt."""
     for path in paths:
         helpers.track_without_data(root / path)
-    return executor_core.find_missing_tracked_files(root).missing.paths
+    return executor_core.verify_tracked_files(
+        root,
+        writes=False,
+        tolerate_missing=True,
+        outputs={},
+        links_refused={},
+        published=cache.Published(config.locate_cache_dir() / "files"),
+        view=disk.DISK,
+    ).missing.paths
 
 
 def _helper_runnable(
     stages: dict[str, RegistryStageInfo],
     store: store_mod.WorkspaceStore,
     missing_tracked: list[str],
-    restored_tracked: Mapping[str, AbstractSet[tuple[str, ...]]] | None = None,
+    view: state_dir.View = disk.DISK,
 ) -> graph.RunnableStages:
-    """``get_runnable_stages`` of a keep-going run across all pipelines."""
+    """``get_runnable_stages`` of a keep-going run across all pipelines, reading through
+    ``view``."""
     return graph.get_runnable_stages(
         stages,
         store,
+        view=view,
         all_pipelines=True,
         on_error=OnError.KEEP_GOING,
         missing_tracked=missing_tracked,
-        restored_tracked=restored_tracked,
+    )
+
+
+def _helper_restored_file() -> restore_record.Restored:
+    """A tracked file as its restore writes it."""
+    return restore_record.Restored(FileHash(hash="0123456789abcdef", isexec=False), None, size=1)
+
+
+def _helper_restored_directory(*relpaths: str) -> restore_record.Restored:
+    """A tracked directory as its restore writes it, listing the files ``relpaths``."""
+    files = [
+        DirManifestEntry(relpath=relpath, hash="aaaaaaaaaaaaaaaa", size=1, isexec=False)
+        for relpath in relpaths
+    ]
+    return restore_record.Restored(
+        DirHash(hash="fedcba9876543210", size=len(files), nfiles=len(files)),
+        listing.DirListing(files=files, empty_dirs=[]),
     )
 
 
@@ -744,18 +784,17 @@ def test_get_runnable_stages_counts_a_path_the_restore_creates_as_present(
     cannot restore is left out either way."""
     [gone] = _helper_missing_tracked(set_project_root, "data/z.csv")
     tracked = set_project_root / "data" / "tracked"
-    restored = {
-        str(set_project_root / "data" / "x.csv"): set[tuple[str, ...]](),
-        str(tracked): {("x.csv",), ("sub",), ("sub", "y.csv")},
-        str(tracked / "inner"): {("deep",), ("deep", "z.csv")},
-    }
+    view = workspace.Foreseen.empty()
+    view.restore(set_project_root / "data" / "x.csv", _helper_restored_file())
+    view.restore(tracked, _helper_restored_directory("x.csv", "sub/y.csv"))
+    view.restore(tracked / "inner", _helper_restored_directory("deep/z.csv"))
     stages = {
         "p/read": _helper_input_stage("p/read", ["x"]),
         "p/other": _helper_input_stage("p/other", ["z"]),
     }
     store = _helper_store(set_project_root, {"x": binding, "z": "data/z.csv"})
 
-    found = _helper_runnable(stages, store, [gone], restored_tracked=restored)
+    found = _helper_runnable(stages, store, [gone], view)
 
     assert found.stages is not None
     assert set(found.stages) == (set() if kept else {"p/read"})
@@ -791,9 +830,10 @@ def test_get_runnable_stages_leaves_out_a_stage_reading_a_restored_directory_hol
         {"images": "data/raw/images", "other": "data/raw/other", "png": "data/raw/images/a.png"},
     )
 
-    found = _helper_runnable(
-        stages, store, missing, restored_tracked={str(raw / "images"): {("a.png",)}}
-    )
+    view = workspace.Foreseen.empty()
+    view.restore(raw / "images", _helper_restored_directory("a.png"))
+
+    found = _helper_runnable(stages, store, missing, view)
 
     assert found.stages is not None
     assert set(found.stages) == {"p/png"}
@@ -819,8 +859,13 @@ def test_get_runnable_stages_counts_a_restored_path_reached_through_a_symlink_as
     stages = {"p/read": _helper_input_stage("p/read", ["x"])}
     store = _helper_store(set_project_root, {"x": "data/alias/x"})
 
-    found = _helper_runnable(stages, store, [], restored_tracked={str(sub / "x"): set()})
-    without = _helper_runnable(stages, store, [], restored_tracked={str(sub / "y"): set()})
+    found_view = workspace.Foreseen.empty()
+    found_view.restore(sub / "x", _helper_restored_file())
+    without_view = workspace.Foreseen.empty()
+    without_view.restore(sub / "y", _helper_restored_file())
+
+    found = _helper_runnable(stages, store, [], found_view)
+    without = _helper_runnable(stages, store, [], without_view)
 
     assert found.stages is not None
     assert set(found.stages) == {"p/read"}
@@ -889,7 +934,15 @@ def test_get_runnable_stages_reports_a_missing_tracked_file_a_fifo_stands_in_onc
     helpers.occupy(fifo, "fifo")
     (set_project_root / "data" / "alias").symlink_to("dir/x.csv")
     missing = helpers.call_without_waiting(
-        lambda: executor_core.find_missing_tracked_files(set_project_root).missing.paths,
+        lambda: executor_core.verify_tracked_files(
+            set_project_root,
+            writes=False,
+            tolerate_missing=True,
+            outputs={},
+            links_refused={},
+            published=cache.Published(config.locate_cache_dir() / "files"),
+            view=disk.DISK,
+        ).missing.paths,
         lambda: helpers.free_fifo(fifo),
     )
     stages = {
@@ -1059,7 +1112,8 @@ def test_get_execution_order_single_stage_mode(tmp_path: Path) -> None:
 
 
 def test_get_execution_order_single_stage_preserves_order(tmp_path: Path) -> None:
-    """get_execution_order with single_stage=True preserves input order."""
+    """get_execution_order with single_stage=True preserves the input order of independent
+    stages."""
     input_identity = ArtifactIdentity("source", "input.csv")
     out_a = ArtifactIdentity("stage_a", "a.csv")
     out_b = ArtifactIdentity("stage_b", "b.csv")
@@ -1076,6 +1130,31 @@ def test_get_execution_order_single_stage_preserves_order(tmp_path: Path) -> Non
     order = graph.get_execution_order(stage_dag, stages=["stage_b", "stage_a"], single_stage=True)
 
     assert order == ["stage_b", "stage_a"]
+
+
+def test_get_execution_order_single_stage_puts_a_target_after_the_targets_it_reads(
+    tmp_path: Path,
+) -> None:
+    """single_stage keeps the order given, except that a target comes after each other target
+    whose output it reads, as the scheduler starts it; a target that reads none keeps its
+    place."""
+    input_identity = ArtifactIdentity("source", "input.csv")
+    out_a = ArtifactIdentity("stage_a", "a.csv")
+    out_b = ArtifactIdentity("stage_b", "b.csv")
+    out_c = ArtifactIdentity("stage_c", "c.csv")
+
+    stages = {
+        "stage_a": _create_stage("stage_a", [input_identity], [out_a]),
+        "stage_b": _create_stage("stage_b", [out_a], [out_b]),
+        "stage_c": _create_stage("stage_c", [input_identity], [out_c]),
+    }
+    stage_dag = graph.get_stage_dag(graph.build_graph(stages))
+
+    order = graph.get_execution_order(
+        stage_dag, stages=["stage_b", "stage_c", "stage_a"], single_stage=True
+    )
+
+    assert order == ["stage_c", "stage_a", "stage_b"]
 
 
 # --- Additional edge case tests ---
@@ -1244,6 +1323,66 @@ def test_get_execution_order_with_stages_returns_subgraph_order(tmp_path: Path) 
     # C must come after A and B
     assert order.index("stage_c") > order.index("stage_a")
     assert order.index("stage_c") > order.index("stage_b")
+
+
+# Run under a set PYTHONHASHSEED: the execution order of each stage DAG pickled at argv[1] for
+# the targets pickled with them, as JSON
+_ORDERS = """\
+import json
+import pathlib
+import pickle
+import sys
+
+from pivot.engine import graph
+
+dags, targets = pickle.loads(pathlib.Path(sys.argv[1]).read_bytes())
+print(json.dumps([graph.get_execution_order(dag, targets) for dag in dags]))
+"""
+
+
+def test_get_execution_order_of_targets_is_one_order_in_every_process(tmp_path: Path) -> None:
+    """The targets tb and ta, whose stages hold under half of the stage DAG, take the order a
+    search gives that starts from each of their stages in the graph's own order: a, b, ta, tb.
+    Every process gives it, whatever its string hashing, on the whole DAG and on the DAG rebuilt
+    without z, as a leave-out run rebuilds it. z, registered first, reads b's output alone, so
+    the order of every stage of the whole DAG takes b before a."""
+    source = ArtifactIdentity("source", "input.csv")
+    unrelated = [f"u{index}" for index in range(6)]
+    outs = {name: ArtifactIdentity(name, f"{name}.csv") for name in ("z", "a", "b", "ta", "tb")}
+    stages = {
+        "z": _create_stage("z", [outs["b"]], [outs["z"]]),
+        "a": _create_stage("a", [source], [outs["a"]]),
+        "b": _create_stage("b", [source], [outs["b"]]),
+        **{
+            name: _create_stage(name, [source], [ArtifactIdentity(name, f"{name}.csv")])
+            for name in unrelated
+        },
+        "ta": _create_stage("ta", [outs["a"]], [outs["ta"]]),
+        "tb": _create_stage("tb", [outs["b"]], [outs["tb"]]),
+    }
+    whole = graph.get_stage_dag(graph.build_graph(stages))
+    rebuilt = graph.get_stage_dag(
+        graph.build_graph({name: info for name, info in stages.items() if name != "z"})
+    )
+    dags = tmp_path / "dags.pickle"
+    dags.write_bytes(pickle.dumps(([whole, rebuilt], ["tb", "ta"])))
+    # Hash seeds under which a set of a, b, ta and tb yields them in three different orders
+    seeds = ("0", "7", "8")
+
+    orders = {
+        seed: json.loads(
+            subprocess.run(
+                [sys.executable, "-c", _ORDERS, str(dags)],
+                env={**helpers.clean_env(), "PYTHONHASHSEED": seed},
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+        )
+        for seed in seeds
+    }
+
+    assert orders == dict.fromkeys(seeds, [["a", "b", "ta", "tb"]] * 2), orders
 
 
 # --- extract_graph_view tests ---

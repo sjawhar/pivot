@@ -229,7 +229,8 @@ def test_get_target_hashes_file_output(lock_project: Path) -> None:
 
 
 def test_get_target_hashes_directory_output_stores_listing_object(lock_project: Path) -> None:
-    """A directory output names its listing object and listed files for push."""
+    """A directory output names its listing object and listed files. Without ``unstored`` (a
+    pull), the listing the cache lacks is stored there from its committed file."""
     state_dir = lock_project / ".pivot"
     files_dir = state_dir / "cache" / "files"
     directory = _helper_hashed_dir(
@@ -252,9 +253,10 @@ def test_get_target_hashes_directory_output_stores_listing_object(lock_project: 
     )
 
     assert result == {directory["record"]["hash"], "f11e1a5b12345670", "f11e2a5b23456780"}
-    assert cache_mod.cached_listing(files_dir, directory["record"]) == directory["listing"], (
-        "Push should be able to send the listing object keyed by the directory hash"
-    )
+    assert (
+        cache_mod.cached_listing(files_dir, directory["record"], published=None)
+        == directory["listing"]
+    ), "A pull should find the listing object keyed by the directory hash in the cache"
 
 
 def test_get_target_hashes_multiple_stage_outputs(lock_project: Path) -> None:
@@ -860,7 +862,10 @@ async def test_push_async_directory_target_sends_listing_and_files_integration(
     s3_remote: remote_mod.S3Remote,
     aioboto3_s3_client: S3Client,
 ) -> None:
-    """A targeted directory push sends its listing object and every listed file object."""
+    """A targeted directory push sends its listing object and every listed file object. The
+    cache lacks the listing, which the listing file committed beside the lock holds: the push
+    sends its bytes from memory, so the remote holds exactly them, and writes nothing into the
+    cache."""
     state_dir = lock_project / ".pivot"
     cache_dir = state_dir / "cache"
     files_dir = cache_dir / "files"
@@ -878,7 +883,8 @@ async def test_push_async_directory_target_sends_listing_and_files_integration(
         outs={"output_dir": directory["record"]},
         directories=(directory,),
     )
-    assert cache_mod.cached_listing(files_dir, directory["record"]) is None
+    assert cache_mod.cached_listing(files_dir, directory["record"], published=None) is None
+    cached_before = {path.relative_to(files_dir) for path in files_dir.rglob("*")}
 
     with state_mod.StateDB(state_dir) as state_db:
         result = await transfer._push_async(
@@ -898,6 +904,9 @@ async def test_push_async_directory_target_sends_listing_and_files_integration(
     )
     assert await _helper_remote_object(s3_remote, aioboto3_s3_client, first_hash) == first
     assert await _helper_remote_object(s3_remote, aioboto3_s3_client, second_hash) == second
+    assert {path.relative_to(files_dir) for path in files_dir.rglob("*")} == cached_before, (
+        "the push writes nothing into the cache"
+    )
 
 
 async def test_pull_async_integration(
@@ -970,7 +979,7 @@ def _helper_lock_exec_file_output(project_root: Path, state_dir: Path) -> HashIn
     stage_lock = _helper_write_lock(
         state_dir, "tools", outs={None: FileHash(hash=_EXEC_HASH, isexec=True)}
     )
-    lock_data = stage_lock.read()
+    lock_data = stage_lock.read(foresee=None)
     assert lock_data is not None
     return lock_data["output_hashes"][ArtifactIdentity("tools", None)]
 
@@ -1214,7 +1223,10 @@ async def test_pull_async_directory_target_fetches_listing_then_files_integratio
         )
 
     assert result == {"transferred": 3, "skipped": 0, "failed": 0, "errors": []}
-    assert cache_mod.cached_listing(files_dir, directory["record"]) == directory["listing"]
+    assert (
+        cache_mod.cached_listing(files_dir, directory["record"], published=None)
+        == directory["listing"]
+    )
     assert cache_mod.get_cache_path(files_dir, first_hash).read_bytes() == first
     assert cache_mod.get_cache_path(files_dir, second_hash).read_bytes() == second
 
@@ -1254,7 +1266,10 @@ async def test_pull_async_directory_target_with_committed_listing_integration(
         )
 
     assert result == {"transferred": 1, "skipped": 1, "failed": 0, "errors": []}
-    assert cache_mod.cached_listing(files_dir, directory["record"]) == directory["listing"]
+    assert (
+        cache_mod.cached_listing(files_dir, directory["record"], published=None)
+        == directory["listing"]
+    )
     assert cache_mod.get_cache_path(files_dir, member_hash).read_bytes() == member
 
 

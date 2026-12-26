@@ -1,13 +1,16 @@
 """The worker's import hooks' recording never runs inside itself, records what it imports, under
 the covered thread rule, after it, and leaves no queue behind when a stage is interrupted in it.
 
-On Debian's CPython 3.13.5 (`/usr/bin/python3.13`, `libpython3.13-stdlib` 3.13.5-2+deb13u5),
-`pathlib/_local.py:117` imports `ntpath` in every `PurePath.__init__`; uv's CPython 3.13.17 imports
-it once, at the top of the module. The hooks' own recording builds paths
-(`fingerprint.is_user_code`), so there each hooked import's recording imports again, and pivot
-0.10.4's worker stops at start with `RecursionError`. The recording also reads a module's
-`__name__`, which runs the body of a module `importlib.util.LazyLoader` set up, so a project module
-that body imports is one the stage imported, unless a covered module's first import imported it.
+At a worker's start, the recording's first judgement of a module looks for the project root
+(`project.project_root_if_any`), whose own import of `pivot.exceptions` goes through the hooks:
+on any CPython, a recording that ran inside itself would look for the root again and recurse
+until `RecursionError`. The root lookup, and the recording while a stage runs, also build paths,
+and on Debian's CPython 3.13.5 (`/usr/bin/python3.13`, `libpython3.13-stdlib` 3.13.5-2+deb13u5)
+`pathlib/_local.py:117` imports `ntpath` in every `PurePath.__init__` (uv's CPython 3.13.17
+imports it once, at the top of the module), so there each path built is one more hooked import.
+The recording also reads a module's `__name__`, which runs the body of a module
+`importlib.util.LazyLoader` set up, so a project module that body imports is one the stage
+imported, unless a covered module's first import imported it.
 Each test makes the running Python's `PurePath.__init__` import `ntpath` first, as Debian's does,
 in a child process: the hooks replace `builtins.__import__` and the change replaces a `pathlib`
 method, both process-wide, and a fresh process starts with no module judged yet, as a worker does.
@@ -120,20 +123,19 @@ _PROJECT_FILES = {
     "site-packages/libfrom/lazysub.py": "from projpkg import sub\n",
 }
 
-# As the reproduction of a stage import that recursed in the hooks starts a worker
-# (`core._init_worker`, loky's initializer), then imports as the stage would.
+# A worker starts (`core._init_worker`, loky's initializer), then imports as a stage would;
+# `paths` counts the paths its start built while a recording ran.
 _WORKER_START = """\
 import os
 
 from pivot.executor import core
 
 core._init_worker(os.getppid(), None, dict())
-print("init ok")
+paths_at_start = paths_built_while_recording
 received.clear()
-paths_built_while_recording = 0
 import hookwork_statement
 importlib.import_module("hookwork_dynamic")
-print(json.dumps({"received": received, "paths": paths_built_while_recording}))
+print(json.dumps({"paths": paths_at_start, "received": received}))
 """
 
 # A stage is running, as `execute_stage` runs one (`worker._track_stage_imports`, which installs
@@ -408,15 +410,14 @@ def test_a_worker_starts_and_records_the_stage_imports_where_pathlib_imports_ntp
     tmp_path: pathlib.Path, nested: str
 ) -> None:
     """`core._init_worker`, which installs the hooks and then judges every module the worker
-    holds (and so builds paths under them, each importing `ntpath` as `nested` spells it),
-    returns with no `RecursionError`, and the worker then records the stage's own imports."""
+    holds, returns with no `RecursionError` where each path built imports `ntpath` as `nested`
+    spells it, though the recording of its first hooked import builds paths as it looks for the
+    project root; the worker then records the stage's own imports."""
     done = _helper_run_child(tmp_path, _WORKER_START, nested)
 
     assert done.returncode == 0, done.stderr
-    started, imported = done.stdout.splitlines()
-    assert started == "init ok"
-    result = json.loads(imported)
-    assert result["paths"] > 0, "the recording built no path, so it imported nothing"
+    result = json.loads(done.stdout)
+    assert result["paths"] > 0, "the worker's start built no path while recording"
     assert _helper_watched(result["received"]) == _STAGE_RECORDS
 
 

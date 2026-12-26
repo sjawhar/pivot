@@ -12,17 +12,15 @@ import hypothesis
 import pytest
 from hypothesis import strategies as st
 
-from pivot import loaders, run_history
+from pivot import decision_inputs, loaders, run_history
 from pivot.cli import gc as cli_gc
 from pivot.engine import engine as engine_mod
-from pivot.executor import worker
 from pivot.storage import cache, gc, listing, lock, naming, state
 from pivot.types import (
     ArtifactIdentity,
     ArtifactRef,
     ArtifactTag,
     DeferredWrites,
-    DepEntry,
     DirHash,
     FileHash,
     StageStatus,
@@ -121,69 +119,78 @@ def test_generate_run_id_carries_the_time_a_prune_reads() -> None:
     assert before <= time <= after, run_id
 
 
-def test_compute_run_key_deterministic() -> None:
+def _text_artifact(identity: ArtifactIdentity, tag: ArtifactTag = ArtifactTag.DATA) -> ArtifactRef:
+    return ArtifactRef(identity=identity, format=loaders.Text(), python_type=str, tag=tag)
+
+
+def test_stage_run_key_is_deterministic() -> None:
     """Run key should be deterministic for same inputs."""
     code_manifest = {"self:func": "abc123"}
     params: dict[str, object] = {"lr": 0.01}
-    deps = [DepEntry(producer="data.csv", key=None, hash="def456")]
-    out_specs = [("train:model", True)]
+    dep = _text_artifact(ArtifactIdentity("data.csv", None))
+    dep_hashes = {dep.identity: FileHash(hash="def456", isexec=False)}
+    outs = [_text_artifact(ArtifactIdentity("train", "model"))]
 
-    hash1 = run_history.compute_run_key(code_manifest, params, deps, out_specs)
-    hash2 = run_history.compute_run_key(code_manifest, params, deps, out_specs)
+    hash1 = run_history.stage_run_key(code_manifest, params, [dep], dep_hashes, outs)
+    hash2 = run_history.stage_run_key(code_manifest, params, [dep], dep_hashes, outs)
     assert hash1 == hash2
 
 
-def test_compute_run_key_different_for_different_inputs() -> None:
+def test_stage_run_key_differs_for_different_inputs() -> None:
     """Run key should differ when inputs change."""
     code_manifest = {"self:func": "abc123"}
     params: dict[str, object] = {"lr": 0.01}
-    deps = [DepEntry(producer="data.csv", key=None, hash="def456")]
-    out_specs = [("train:model", True)]
+    dep = _text_artifact(ArtifactIdentity("data.csv", None))
+    dep_hashes = {dep.identity: FileHash(hash="def456", isexec=False)}
+    model = ArtifactIdentity("train", "model")
+    outs = [_text_artifact(model)]
 
-    hash1 = run_history.compute_run_key(code_manifest, params, deps, out_specs)
+    hash1 = run_history.stage_run_key(code_manifest, params, [dep], dep_hashes, outs)
 
     # Change code manifest
-    hash2 = run_history.compute_run_key({"self:func": "changed"}, params, deps, out_specs)
+    hash2 = run_history.stage_run_key({"self:func": "changed"}, params, [dep], dep_hashes, outs)
     assert hash1 != hash2
 
     # Change params
-    hash3 = run_history.compute_run_key(code_manifest, {"lr": 0.02}, deps, out_specs)
+    hash3 = run_history.stage_run_key(code_manifest, {"lr": 0.02}, [dep], dep_hashes, outs)
     assert hash1 != hash3
 
     # Change deps
-    hash4 = run_history.compute_run_key(
+    hash4 = run_history.stage_run_key(
         code_manifest,
         params,
-        [DepEntry(producer="data.csv", key=None, hash="changed")],
-        out_specs,
+        [dep],
+        {dep.identity: FileHash(hash="changed", isexec=False)},
+        outs,
     )
     assert hash1 != hash4
 
     # Change output cache flag (Out -> Metric conversion)
-    hash5 = run_history.compute_run_key(code_manifest, params, deps, [("train:model", False)])
+    hash5 = run_history.stage_run_key(
+        code_manifest, params, [dep], dep_hashes, [_text_artifact(model, ArtifactTag.METRIC)]
+    )
     assert hash1 != hash5, "Cache flag change should produce different hash"
 
 
-def test_compute_run_key_order_independent_for_deps() -> None:
-    """Run key should be order-independent for deps and output specs."""
-    deps_a = [
-        DepEntry(producer="a.csv", key=None, hash="aaa"),
-        DepEntry(producer="b.csv", key=None, hash="bbb"),
-    ]
-    deps_b = [
-        DepEntry(producer="b.csv", key=None, hash="bbb"),
-        DepEntry(producer="a.csv", key=None, hash="aaa"),
-    ]
+def test_stage_run_key_order_independent_for_deps_and_outs() -> None:
+    """Run key should be order-independent for deps and outputs."""
+    dep_a = _text_artifact(ArtifactIdentity("a.csv", None))
+    dep_b = _text_artifact(ArtifactIdentity("b.csv", None))
+    hashes_a = {
+        dep_a.identity: FileHash(hash="aaa", isexec=False),
+        dep_b.identity: FileHash(hash="bbb", isexec=False),
+    }
+    hashes_b = dict(reversed(hashes_a.items()))
 
-    hash_a = run_history.compute_run_key({}, {}, deps_a, [])
-    hash_b = run_history.compute_run_key({}, {}, deps_b, [])
+    hash_a = run_history.stage_run_key({}, {}, [dep_a, dep_b], hashes_a, [])
+    hash_b = run_history.stage_run_key({}, {}, [dep_b, dep_a], hashes_b, [])
     assert hash_a == hash_b
 
-    # Output specs order should also be independent
-    out_specs_a = [("a.txt", True), ("b.txt", False)]
-    out_specs_b = [("b.txt", False), ("a.txt", True)]
-    hash_c = run_history.compute_run_key({}, {}, [], out_specs_a)
-    hash_d = run_history.compute_run_key({}, {}, [], out_specs_b)
+    # Output order should also be independent
+    out_a = _text_artifact(ArtifactIdentity("a.txt", None))
+    out_b = _text_artifact(ArtifactIdentity("b.txt", None), ArtifactTag.METRIC)
+    hash_c = run_history.stage_run_key({}, {}, [], {}, [out_a, out_b])
+    hash_d = run_history.stage_run_key({}, {}, [], {}, [out_b, out_a])
     assert hash_c == hash_d
 
 
@@ -226,74 +233,244 @@ def test_the_run_key_is_not_the_key_pivot_0_14_0_gave_the_same_inputs() -> None:
     assert run_history.local_run_cache_key(run_key) != _RUN_KEY_OF_0_14_0[:16]
 
 
-_RUN_KEY = re.compile(r"[0-9a-f]{64}")
-_out_specs = st.lists(st.tuples(st.text(min_size=1), st.booleans()), max_size=3)
+# The inputs of the frozen run keys below
+_KEYED_MANIFEST = {"self:s": "0123456789abcdef", "helper:h": "aaaa000011112222"}
+_KEYED_PARAMS: dict[str, object] = {"n": 1, "name": "x"}
+_UNICODE_MANIFEST = {"self:\u00e9t\u00e9": "0123456789abcdef"}
+_UNICODE_PARAMS: dict[str, object] = {"label": "na\u00efve \u2713", "\u4e2d": 2}
+_FILE_DEP = ArtifactIdentity("p", "p/out")
+# _FILE_DEP's producer and key joined into one producer: its own record, not _FILE_DEP's
+_JOINED_DEP = ArtifactIdentity("p/p/out", None)
+_RAW_DEP = ArtifactIdentity("data/raw/in.txt", None)
+_DIRECTORY_DEP = ArtifactIdentity("q", "q/dir")
+_UNICODE_DEP = ArtifactIdentity("d\u00e9p", "d\u00e9p/\u00f6ut")
+_FILE_DEP_HASH = "fedcba9876543210"
+_RAW_DEP_HASH = "1111222233334444"
+_DIRECTORY_DEP_HASH = "00112233445566778"
+_FILE_DEP_INFO = FileHash(hash=_FILE_DEP_HASH, isexec=False)
+_RAW_DEP_INFO = FileHash(hash=_RAW_DEP_HASH, isexec=True)
+_RAW_DEP_NOT_EXEC_INFO = FileHash(hash=_RAW_DEP_HASH, isexec=False)
+_STAGE_OUT = _text_artifact(ArtifactIdentity("s", "s/out"))
+_STAGE_METRIC = _text_artifact(ArtifactIdentity("s", "s/metrics.json"), ArtifactTag.METRIC)
+# Outputs named by their path alone, with no key
+_PATH_OUT = _text_artifact(ArtifactIdentity("s/out", None))
+_PATH_METRIC = _text_artifact(ArtifactIdentity("s/metrics.json", None), ArtifactTag.METRIC)
 
 
-@core_properties._SETTINGS
-@hypothesis.given(
-    st.dictionaries(st.text(min_size=1), core_properties._hashes, max_size=4),
-    st.dictionaries(st.text(min_size=1), core_properties._param_values, max_size=4),
-    core_properties._dep_entries,
-    _out_specs,
+# The run keys this pivot gives these inputs. The local and the remote run cache file each row
+# under its run key, so a change that alters them orphans every run-cache row filed before it.
+@pytest.mark.parametrize(
+    ("manifest", "params", "deps", "dep_hashes", "outs", "expected"),
+    [
+        pytest.param(
+            _KEYED_MANIFEST,
+            _KEYED_PARAMS,
+            [_text_artifact(_FILE_DEP), _text_artifact(_RAW_DEP)],
+            {_FILE_DEP: _FILE_DEP_INFO, _RAW_DEP: _RAW_DEP_INFO},
+            [_STAGE_OUT, _STAGE_METRIC],
+            "6042fc8ac88177b68674f6ff2b13b6e2b1ce041455d66fa32075d4e6cfffd82a",
+            id="s_basic",
+        ),
+        pytest.param(
+            _KEYED_MANIFEST,
+            _KEYED_PARAMS,
+            [_text_artifact(_FILE_DEP), _text_artifact(_FILE_DEP), _text_artifact(_RAW_DEP)],
+            {_FILE_DEP: _FILE_DEP_INFO, _RAW_DEP: _RAW_DEP_INFO},
+            [_STAGE_OUT, _STAGE_METRIC],
+            "6042fc8ac88177b68674f6ff2b13b6e2b1ce041455d66fa32075d4e6cfffd82a",
+            id="s_alias_dedup",
+        ),
+        pytest.param(
+            _KEYED_MANIFEST,
+            _KEYED_PARAMS,
+            [_text_artifact(_DIRECTORY_DEP), _text_artifact(_RAW_DEP)],
+            {
+                _DIRECTORY_DEP: DirHash(hash=_DIRECTORY_DEP_HASH, size=10, nfiles=2),
+                _RAW_DEP: _RAW_DEP_INFO,
+            },
+            [_STAGE_OUT],
+            "17071e9c0bf6c18909b4eb79aa629636a1c7a1a830e8850a8bbda0d48ef069aa",
+            id="s_directory",
+        ),
+        pytest.param(
+            _KEYED_MANIFEST,
+            _KEYED_PARAMS,
+            [_text_artifact(_FILE_DEP)],
+            {_FILE_DEP: FileHash(hash=_FILE_DEP_HASH, isexec=True)},
+            [_STAGE_OUT],
+            "408c9125e950d29947bb30ff58b641d188f78549b5714c5fb9e23fb055bcd7b0",
+            id="s_bit_true",
+        ),
+        pytest.param(
+            _KEYED_MANIFEST,
+            _KEYED_PARAMS,
+            [_text_artifact(_FILE_DEP)],
+            {_FILE_DEP: _FILE_DEP_INFO},
+            [_STAGE_METRIC],
+            "aa3d17cdd7d96b8368a9fec3c7c1437d2f6f9e59d8828a65d3b1db13c4705470",
+            id="s_metric_only",
+        ),
+        pytest.param(
+            _UNICODE_MANIFEST,
+            _UNICODE_PARAMS,
+            [_text_artifact(_UNICODE_DEP)],
+            {_UNICODE_DEP: FileHash(hash="ab", isexec=True)},
+            [_text_artifact(ArtifactIdentity("s", "s/\u00fcber"))],
+            "325bda94d640b98442375e06e6982aa3fa3c94b9215d503d959d7265d46b5baf",
+            id="s_unicode",
+        ),
+        pytest.param(
+            _KEYED_MANIFEST,
+            _KEYED_PARAMS,
+            [_text_artifact(_RAW_DEP), _text_artifact(_FILE_DEP)],
+            {_RAW_DEP: _RAW_DEP_INFO, _FILE_DEP: _FILE_DEP_INFO},
+            [_STAGE_METRIC, _STAGE_OUT],
+            "6042fc8ac88177b68674f6ff2b13b6e2b1ce041455d66fa32075d4e6cfffd82a",
+            id="s_order_permuted",
+        ),
+        pytest.param(
+            _KEYED_MANIFEST,
+            _KEYED_PARAMS,
+            [_text_artifact(_FILE_DEP), _text_artifact(_RAW_DEP)],
+            {_FILE_DEP: _FILE_DEP_INFO, _RAW_DEP: _RAW_DEP_NOT_EXEC_INFO},
+            [_PATH_OUT, _PATH_METRIC],
+            "a2afc5744dff0a3de4cc19b3792590523628a32fcc7dcecf5e7d8f48cdb7096a",
+            id="s_path_outs",
+        ),
+        pytest.param(
+            _KEYED_MANIFEST,
+            _KEYED_PARAMS,
+            [_text_artifact(_FILE_DEP), _text_artifact(_RAW_DEP)],
+            {
+                _FILE_DEP: FileHash(hash=_FILE_DEP_HASH, isexec=True),
+                _RAW_DEP: _RAW_DEP_NOT_EXEC_INFO,
+            },
+            [_PATH_OUT, _PATH_METRIC],
+            "e743872e329bc327119c6f2f94342356b6f65ae3c5f30221f851b612d9bc5e2a",
+            id="s_path_outs_file_bit_true",
+        ),
+        pytest.param(
+            _KEYED_MANIFEST,
+            _KEYED_PARAMS,
+            [_text_artifact(_FILE_DEP), _text_artifact(_RAW_DEP)],
+            {
+                _FILE_DEP: FileHash(hash=_FILE_DEP_HASH, isexec=None),
+                _RAW_DEP: _RAW_DEP_NOT_EXEC_INFO,
+            },
+            [_PATH_OUT, _PATH_METRIC],
+            "3a6972f1e952b7e3b536701277199d172b8aa4c0c5d40f0863951d279a3b1a50",
+            id="s_path_outs_file_bit_unrecorded",
+        ),
+        pytest.param(
+            _KEYED_MANIFEST,
+            _KEYED_PARAMS,
+            [_text_artifact(_DIRECTORY_DEP), _text_artifact(_RAW_DEP)],
+            {
+                _DIRECTORY_DEP: DirHash(hash=_DIRECTORY_DEP_HASH, size=10, nfiles=2),
+                _RAW_DEP: _RAW_DEP_NOT_EXEC_INFO,
+            },
+            [_PATH_OUT, _PATH_METRIC],
+            "137666c8207e00ed1b413b852200e90daa87f91c0c95109530007e4f30f49a67",
+            id="s_path_outs_directory",
+        ),
+        pytest.param(
+            _KEYED_MANIFEST,
+            _KEYED_PARAMS,
+            [_text_artifact(_FILE_DEP), _text_artifact(_RAW_DEP)],
+            {_FILE_DEP: _FILE_DEP_INFO, _RAW_DEP: _RAW_DEP_NOT_EXEC_INFO},
+            [_PATH_OUT, _text_artifact(ArtifactIdentity("s/metrics.json", None))],
+            "eb36f7954b1c6b8833f13e76f445e31e622649231bdeb1d99b6a57ead84b4d1e",
+            id="s_path_outs_metric_as_data",
+        ),
+        pytest.param(
+            _UNICODE_MANIFEST,
+            _UNICODE_PARAMS,
+            [_text_artifact(_UNICODE_DEP)],
+            {_UNICODE_DEP: FileHash(hash="ab", isexec=True)},
+            [_text_artifact(ArtifactIdentity("s/\u00fcber", None))],
+            "77d9e0adccea92a2118af9610a531522fcfc2f6a37ca0dbbc56975e0d6ac1e75",
+            id="s_path_outs_unicode",
+        ),
+        pytest.param(
+            _KEYED_MANIFEST,
+            _KEYED_PARAMS,
+            [_text_artifact(_RAW_DEP), _text_artifact(_FILE_DEP)],
+            {_RAW_DEP: _RAW_DEP_NOT_EXEC_INFO, _FILE_DEP: _FILE_DEP_INFO},
+            [_PATH_METRIC, _PATH_OUT],
+            "a2afc5744dff0a3de4cc19b3792590523628a32fcc7dcecf5e7d8f48cdb7096a",
+            id="s_path_outs_order_permuted",
+        ),
+        pytest.param(
+            _KEYED_MANIFEST,
+            _KEYED_PARAMS,
+            [_text_artifact(_JOINED_DEP), _text_artifact(_RAW_DEP)],
+            {_JOINED_DEP: _FILE_DEP_INFO, _RAW_DEP: _RAW_DEP_NOT_EXEC_INFO},
+            [_PATH_OUT, _PATH_METRIC],
+            "f4b6fd4895a2bcbdccf3ec2f0649f2969d8e756f142bd0ed8994a0a7b58a1131",
+            id="s_producer_and_key_kept_apart",
+        ),
+        pytest.param(
+            {},
+            {},
+            [],
+            {},
+            [],
+            "19a956b4af775d8f0ce8895ea5850e0a4b7cf69304ddfb5dbe6a8158108dd196",
+            id="s_empty",
+        ),
+    ],
 )
-def test_the_run_key_is_64_lower_case_hex_characters(
+def test_stage_run_key_is_the_key_existing_run_cache_rows_are_filed_under(
     manifest: dict[str, str],
     params: dict[str, object],
-    deps: list[DepEntry],
-    out_specs: list[tuple[str, bool]],
+    deps: list[ArtifactRef],
+    dep_hashes: dict[ArtifactIdentity, HashInfo],
+    outs: list[ArtifactRef],
+    expected: str,
 ) -> None:
-    """``compute_run_key`` is 64 lower-case hex characters: the remote names a row by the whole
-    key, which ``keys.run_cache_key`` accepts."""
-    run_key = run_history.compute_run_key(manifest, params, deps, out_specs)
-
-    assert _RUN_KEY.fullmatch(run_key), run_key
+    """``stage_run_key`` gives each stage the key this pivot filed its runs under: one dependency
+    record per distinct artifact, in any order."""
+    assert run_history.stage_run_key(manifest, params, deps, dep_hashes, outs) == expected
 
 
-@st.composite
-def _stage_artifacts(
-    draw: st.DrawFn,
-) -> tuple[list[ArtifactRef], dict[ArtifactIdentity, HashInfo], list[ArtifactRef]]:
-    """A stage's dependencies, their hashes and its outputs, as the registry builds them. One
-    dependency per producer, as ``core_properties._dep_entries`` draws them."""
-    dep_identities = draw(
-        st.lists(core_properties._identities, max_size=4, unique_by=lambda i: i.producer)
-    )
-    dep_hashes: dict[ArtifactIdentity, HashInfo] = {
-        identity: FileHash(hash=draw(core_properties._hashes), isexec=False)
-        for identity in dep_identities
-    }
-    deps = [
-        ArtifactRef(identity=identity, format=loaders.Text(), python_type=str, tag=ArtifactTag.DATA)
-        for identity in dep_identities
-    ]
-    outs = [
-        ArtifactRef(identity=identity, format=loaders.Text(), python_type=str, tag=tag)
-        for identity, tag in draw(
-            st.lists(
-                st.tuples(core_properties._identities, st.sampled_from(ArtifactTag)),
-                max_size=3,
-                unique_by=lambda pair: pair[0],
-            )
+@pytest.mark.parametrize(
+    ("dep_hashes", "missing"),
+    [
+        # A file record with no executable bit, which no ``FileHash`` is meant to be
+        pytest.param({_FILE_DEP: {"hash": _FILE_DEP_HASH}}, "isexec", id="s_missing_bit"),
+        pytest.param({}, _FILE_DEP, id="s_missing_hash"),
+    ],
+)
+def test_stage_run_key_raises_key_error_for_a_dependency_record_it_lacks(
+    dep_hashes: dict[ArtifactIdentity, HashInfo], missing: object
+) -> None:
+    """``stage_run_key`` keys no stage whose dependency has no hash, or no executable bit for a
+    file: it raises KeyError naming what it lacks."""
+    with pytest.raises(KeyError) as raised:
+        run_history.stage_run_key(
+            _KEYED_MANIFEST, _KEYED_PARAMS, [_text_artifact(_FILE_DEP)], dep_hashes, [_STAGE_OUT]
         )
-    ]
-    return deps, dep_hashes, outs
+
+    assert raised.value.args == (missing,)
+
+
+_RUN_KEY = re.compile(r"[0-9a-f]{64}")
 
 
 @core_properties._SETTINGS
 @hypothesis.given(
     st.dictionaries(st.text(min_size=1), core_properties._hashes, max_size=4),
     st.dictionaries(st.text(min_size=1), core_properties._param_values, max_size=4),
-    _stage_artifacts(),
+    core_properties._stage_artifacts(),
 )
 def test_the_stage_input_hash_is_the_first_16_characters_of_the_stage_run_key(
     manifest: dict[str, str],
     params: dict[str, object],
     artifacts: tuple[list[ArtifactRef], dict[ArtifactIdentity, HashInfo], list[ArtifactRef]],
 ) -> None:
-    """``stage_run_key`` is to ``stage_input_hash`` what ``compute_run_key`` is to its
-    ``local_run_cache_key``: 64 lower-case hex characters whose first 16 are the stage's local
-    run-cache key."""
+    """``stage_run_key`` is 64 lower-case hex characters, the whole key the remote names a row by
+    (``keys.run_cache_key`` accepts it), and its first 16 are the stage's local run-cache key
+    (``stage_input_hash``)."""
     deps, dep_hashes, outs = artifacts
 
     run_key = run_history.stage_run_key(manifest, params, deps, dep_hashes, outs)
@@ -633,7 +810,6 @@ def _seed_run_cache(
     """Write a run cache entry through the coordinator's deferred-write path."""
     db.apply_deferred_writes(
         stage_name,
-        [],
         DeferredWrites(run_cache_input_hash=input_hash, run_cache_entry=entry),
     )
 
@@ -836,7 +1012,7 @@ def remote_row_project(set_project_root: pathlib.Path) -> _RemoteRowProject:
                     _REMOTE_STAGE: run_history.StageRunRecord(
                         input_hash=_REMOTE_KEY,
                         status=StageStatus.CACHED,
-                        reason="unchanged (remote run cache)",
+                        reason="remote run cache",
                         duration_ms=0,
                     )
                 },
@@ -868,10 +1044,10 @@ def _only_the_remote_row(entry: run_history.RunCacheEntry) -> dict[str, run_hist
     return {f"{_REMOTE_STAGE}:{_REMOTE_KEY}": entry}
 
 
-def _worker_lookup(project: _RemoteRowProject, entry: run_history.RunCacheEntry) -> None:
-    """`worker._run_cache_row`, the read of the run-cache tier, finds the row."""
+def _decision_lookup(project: _RemoteRowProject, entry: run_history.RunCacheEntry) -> None:
+    """`decision_inputs.run_cache_row`, the read of the run-cache tier, finds the row."""
     with state.StateDB(project.state_dir, readonly=True) as db:
-        found = worker._run_cache_row(db, _REMOTE_STAGE, _REMOTE_KEY)
+        found = decision_inputs.run_cache_row(db, _REMOTE_STAGE, _REMOTE_KEY)
     assert found == entry
 
 
@@ -970,7 +1146,7 @@ def _lock_ordering_prefetch(project: _RemoteRowProject, entry: run_history.RunCa
 @pytest.mark.parametrize(
     "reader",
     [
-        pytest.param(_worker_lookup, id="worker._run_cache_row"),
+        pytest.param(_decision_lookup, id="decision_inputs.run_cache_row"),
         pytest.param(_prune_run_cache, id="StateDB.prune_run_cache"),
         pytest.param(_prune_runs, id="StateDB.prune_runs"),
         pytest.param(_engine_run_history, id="Engine._write_run_history"),

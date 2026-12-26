@@ -9,6 +9,7 @@ import datetime
 import decimal
 import dis
 import enum
+import errno
 import fractions
 import functools
 import gc
@@ -49,18 +50,24 @@ import xxhash
 
 from pivot import (
     ast_utils,
+    depth_bound,
     display,
     exceptions,
     gc_guard,
     import_origin,
+    installed_distribution_io,
     installed_distributions,
     loaded_source,
     loaders,
     metrics,
+    path_walk,
     skip,
     source_provenance,
+    view_finder,
 )
+from pivot import state_dir as state_dir_mod
 from pivot.config import io as config_io
+from pivot.storage import disk, lock, run_writes, workspace
 
 if TYPE_CHECKING:
     import pydantic.json_schema
@@ -156,7 +163,9 @@ _PYTHON_VERSION = f"{sys.version_info.major}.{sys.version_info.minor}"
 # once more; and it keys each cached AST hash by its definition's first line beside its qualified
 # name (`_ast_cache_name`), so a row keyed by the name alone, which two definitions of one name in
 # one file share, is not read.
-_CACHE_SCHEMA_VERSION = 50
+# Version 51 records in a manifest row the walk's lookups of whether a name locates a user module
+# (`u`), which a hit asks again (`_user_reads_hold`), so every cached manifest misses once.
+_CACHE_SCHEMA_VERSION = 51
 
 _SCALAR_TYPES = (bool, int, float, str, bytes, type(None))
 # The ids of those exact types: a memo compares a default of one by its value (`_expect_default`),
@@ -224,27 +233,30 @@ _PIVOT_PACKAGE_DIRS = (pathlib.Path(__file__).resolve().parent, *_pivot_tui_dirs
 # Note: this cache, the caches below and the persistent-cache state after them have no lock.
 # Stages are fingerprinted in the process that runs the pipeline, never in a worker (a worker is
 # a process of its own, with its own memory). There a stage is fingerprinted on the thread that
-# asks for it: `pivot status` and `pivot commit` on their main thread, the engine's skip check
-# and watched startup snapshot in anyio worker threads, a stage the skip check did not
-# fingerprint (`--force`, no lock yet) on the engine's event loop as it is sent to a worker
-# (`executor.core.prepare_worker_info`), a watch reload in a daemon thread. Those ask for one
-# stage at a time. An engine that serves RPC (`pivot repro --tui`, `pivot repro --watch
-# --serve`, `pivot run --tui`) does not: it fingerprints for an `explain` request on its event
-# loop and for a `commit` request in a worker thread, waiting only for the startup snapshot and a
-# reload (`Engine.wait_for_fingerprints`), so either can run while a run's skip check, or the
-# other request, fingerprints on another thread, and both use these caches at once.
-_hash_function_ast_cache: "weakref.WeakKeyDictionary[Callable[..., Any], loaded_source.CacheEntry[str]]" = weakref.WeakKeyDictionary()
+# asks for it: `pivot status` and `pivot commit` on their main thread, a run's start on the
+# engine's event loop (`engine.start.plan`), a run's settle on its settle thread
+# (`stage_code.prepare`), the watched startup snapshot in anyio worker threads, a watch
+# reload in a daemon thread. An engine that serves RPC (`pivot repro --tui`, `pivot repro --watch
+# --serve`, `pivot run --tui`) also fingerprints for an `explain` request and for a `commit`
+# request in worker threads, waiting only for the startup snapshot and a reload
+# (`Engine.wait_for_fingerprints`). The settles, the startup snapshot and those requests, which
+# share registry entries, take turns on the engine's lock (`Engine.fingerprinting`). A reload
+# fingerprints the new pipeline's own entries without it, so a request that began before the
+# reload can fingerprint on another thread meanwhile, and both use these caches at once.
+# A prediction's hash never reaches the run; each disk entry keeps the reads that decided it.
+_hash_function_ast_cache: "weakref.WeakKeyDictionary[Callable[..., Any], tuple[loaded_source.CacheEntry[str], dict[_Read, object]]]" = weakref.WeakKeyDictionary()
 
 # Cache for getclosurevars results. This is expensive (~0.5ms per call) and the same
 # function may be visited multiple times during recursive fingerprinting.
 _getclosurevars_cache: "weakref.WeakKeyDictionary[Callable[..., Any], loaded_source.CacheEntry[inspect.ClosureVars]]" = weakref.WeakKeyDictionary()
 
 # Cache for is_user_code results. Called 10K+ times for 125 stages, mostly for the same
-# objects. Path resolution is expensive (~0.05ms per call).
-_is_user_code_cache: weakref.WeakKeyDictionary[object, bool] = weakref.WeakKeyDictionary()
-
-# suppress keeps no per-entry state, so sharing one instance is reentrant.
-_SUPPRESS_TYPE_ERROR = contextlib.suppress(TypeError)
+# objects. Path resolution is expensive (~0.05ms per call). Kept and taken on the disk only,
+# each verdict with the workspace reads that decided it (whether a code object's file stands),
+# which a hit asks as the attempt asks them (`_cached_reads_hold`).
+_is_user_code_cache: "weakref.WeakKeyDictionary[object, tuple[bool, dict[_Read, object]]]" = (
+    weakref.WeakKeyDictionary()
+)
 
 # Cache for get_type_hints results. Called ~10x per stage during fingerprinting.
 _get_type_hints_cache: weakref.WeakKeyDictionary[Callable[..., Any], dict[str, Any]] = (
@@ -380,13 +392,39 @@ class _ExpectedDefaults:
         return self
 
 
+# An import fact the shared overlay reads (`restored_load.Overlay.fact`): an entry's kind, a
+# link's target, search permission, a directory's names, a file's bytes, an archive's on a
+# search path included, and an entry's flags (`st_flags`, where stat results carry them).
+type _ImportFact = typing.Literal["entry", "link", "search", "listing", "bytes", "flags"]
+_IMPORT_FACTS = frozenset(typing.get_args(_ImportFact.__value__))
+# A fact of this process's import system a module lookup reads (`view_finder._LookupFacts`,
+# `loaded_source.find_worker_spec`): the worker's search path, the working directory, the finders
+# of `sys.meta_path`, the path hooks, a search path entry's finder and a restore a prediction's
+# view is asked for; and the mark of a lookup that asked or made a finder, hook or loader as it
+# is, or met an error (`unmodelled`), which always answers True.
+type _LookupFact = typing.Literal[
+    "worker-path", "cwd", "meta-path", "path-hooks", "finder", "restored", "unmodelled"
+]
+_LOOKUP_FACTS = frozenset(typing.get_args(_LookupFact.__value__))
+# A workspace read a fingerprint makes through its stage's stores (`located`): a path's
+# resolution, a module lookup, a file's digest, whether a file or entry stands, or a fact a
+# module lookup read.
+type _Read = tuple[
+    typing.Literal["path", "user", "worker", "digest", "file", "stands", "library-file"]
+    | _ImportFact
+    | _LookupFact,
+    str,
+]
+
+
 @dataclasses.dataclass(slots=True, eq=False)
 class SourceEvidence:
     """The source evidence of one attempt (`source_evidence`). The attempt fills its dicts in place
     and sets `invalid` once a stale child or a conflicting same-subject observation makes it
-    unusable. It also keeps what a memo of its result needs of each default argument it read, and
-    of the names of each function's defaults it listed (`reusable`), which never makes the attempt
-    itself unusable."""
+    unusable. It also keeps what a memo of its result needs of each default argument it read, of
+    the names of each function's defaults it listed, and of each workspace read it made where
+    the stage's fingerprint reads the workspace (`located`), all checked by `reusable`, which
+    never makes the attempt itself unusable."""
 
     revision: "source_types.Identity"
     records: "dict[str, source_provenance.SourceWitness]"
@@ -405,30 +443,82 @@ class SourceEvidence:
     # names it had not recorded (a refused listing records none), or as two values; or it listed a
     # function's defaults from a container that is not exact, or as two sets.
     unwitnessed_defaults: bool = False
+    # Each workspace read the attempt made through its stage's view (`located`), by its kind and
+    # argument, with the answer it got.
+    located: dict[_Read, object] = dataclasses.field(default_factory=dict[_Read, object])
+    # The workspace reads that got two answers within the attempt, which made it unusable.
+    changed: set[_Read] = dataclasses.field(default_factory=set[_Read])
+    # Where the first workspace read was made (`scope_foresee`); None means the disk. Set again at
+    # the first read the attempt records (`_record_read_answers`).
+    read_through: lock.ForeseenStores | None = dataclasses.field(kw_only=True)
 
     def current(self) -> bool:
         # Old subjects can stay alive after their module bindings change on reexecution.
         return (
             not self.invalid
             and loaded_source.source_revision() is self.revision
-            and loaded_source.checks_current(self.checks)
+            and self._checks_current()
             and all(
                 loaded_source.file_record(path) == digest for path, digest in self.files.items()
             )
             and loaded_source.source_revision() is self.revision
         )
 
+    def _checks_current(self) -> bool:
+        """`loaded_source.checks_current` of the attempt's checks, each workspace read a check
+        makes again (whether a file stands at a code object's name) answered as the attempt
+        read it: a check asks whether live code changed, and is often made outside the stage
+        scope whose view the attempt read through (`registry.fingerprint_through`). Whether the
+        workspace still answers so is `holds_through`'s question."""
+        token = _pinned_reads.set(self.located)
+        try:
+            return loaded_source.checks_current(self.checks)
+        finally:
+            _pinned_reads.reset(token)
+
     def reusable(self) -> bool:
         """Whether a memo of the attempt's result may be returned again: each function whose
         defaults it listed still has defaults of exactly those names, each default it read still
-        matches by value or identity (`_defaults_hold`), and its source is `current`.
-        `until_current` asks only `current`, so a default that cannot be witnessed prevents memo
-        reuse, not the computation that read it from returning."""
+        matches by value or identity (`_defaults_hold`), each workspace read it made gives its
+        answer again on the disk (`holds_through`), and its source is `current`. `until_current`
+        asks only `current`, so a default that cannot be witnessed prevents memo reuse, not the
+        computation that read it from returning."""
         return (
             not self.unwitnessed_defaults
             and all(map(_defaults_hold, self.defaults.values()))
+            and self.holds_through(None)
             and self.current()
         )
+
+    def holds_through(self, foresee: lock.ForeseenStores | None) -> bool:
+        """Whether the attempt's workspace reads still answer as they did through `foresee`.
+
+        A pass reuses its own scope's answers (`_same_scope`).
+        """
+        if _pass_memo.get() is not None and _same_scope(foresee):
+            return all(_pass_answer(read) == answer for read, answer in self.located.items())
+        return located_hold(self.located, foresee)
+
+    def stale_reads(self) -> set[_Read]:
+        """The workspace reads of the attempt (`located`) that give another answer now, each made
+        again where it was made (`read_through`) with no memo: what a write no run notes changed
+        once the attempt read it."""
+        return {
+            read
+            for read, answer in self.located.items()
+            if _answer(read, self.read_through) != answer
+        }
+
+    def read_files(self) -> Iterator[tuple[str, str]]:
+        """The filename and digest of each source file the attempt read: the bytes each code
+        record it used was compiled from, and each file it hashed. A file it found missing or
+        unreadable has no digest and is left out."""
+        for witness in self.records.values():
+            if witness.loaded.digest is not None:
+                yield witness.loaded.filename, witness.loaded.digest
+        for filename, digest in self.files.items():
+            if digest:
+                yield filename, digest
 
 
 # The evidence of the innermost active attempt (`source_evidence`), None outside every attempt.
@@ -439,11 +529,60 @@ _active_evidence: contextvars.ContextVar[SourceEvidence | None] = contextvars.Co
 _retrying: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "fingerprint_retrying", default=False
 )
+# What each attempt that raised inside `failed_attempt_reads` read (`SourceEvidence.read_files`),
+# None outside it: a raising attempt merges nothing into the one that encloses it.
+_failed_reads: contextvars.ContextVar[set[tuple[str, str]] | None] = contextvars.ContextVar(
+    "fingerprint_failed_reads", default=None
+)
+# What each attempt that raised inside `failed_attempt_located` read through its stage's view
+# (`SourceEvidence.located`), None outside it.
+_failed_located: contextvars.ContextVar[dict[_Read, object] | None] = contextvars.ContextVar(
+    "fingerprint_failed_located", default=None
+)
+# The answers an attempt's workspace reads got, which `located` gives while that attempt's
+# checks are asked again (`SourceEvidence._checks_current`); None otherwise.
+_pinned_reads: contextvars.ContextVar[Mapping[_Read, object] | None] = contextvars.ContextVar(
+    "fingerprint_pinned_reads", default=None
+)
 
 
-def _invalidate_source_evidence() -> None:
+class _Captured(dict[_Read, object]):
+    """The workspace reads one computation made (`_located_captures`), each with the first answer
+    it got, and whether one got a second answer (`conflicted`): no memo or cache keeps what such
+    a computation made, as no attempt keeps it either (`_record_located`). Entered, it is the
+    innermost of `_located_captures` until it is left."""
+
+    __slots__: tuple[str, ...] = ("_token", "conflicted")
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.conflicted: bool = False
+        self._token: contextvars.Token[tuple[_Captured, ...]] | None = None
+
+    def __enter__(self) -> typing.Self:
+        self._token = _located_captures.set((*_located_captures.get(), self))
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        assert self._token is not None
+        _located_captures.reset(self._token)
+        # A memo keeps this dict: its token would keep the outer computations' dicts too.
+        self._token = None
+
+
+# The workspace reads each memo entry being computed makes, innermost last, so an attempt that
+# later takes the entry records them as its own (`_record_read_answers`). A computation whose
+# value is kept with its reads enters a `_Captured` of its own for its duration, a memo's
+# computation once it has read the generation of the run's writes (`_MemoEntry`).
+_located_captures: contextvars.ContextVar[tuple[_Captured, ...]] = contextvars.ContextVar(
+    "fingerprint_located_captures", default=()
+)
+
+
+def _invalidate_source_evidence(changed: set[_Read]) -> None:
     if (evidence := _active_evidence.get()) is not None:
         evidence.invalid = True
+        evidence.changed |= changed
 
 
 def _active_evidence_invalid() -> bool:
@@ -488,6 +627,33 @@ def _record_file(evidence: SourceEvidence, path: str, digest: str | None) -> Non
         evidence.files[path] = digest
     elif evidence.files[path] != digest:
         evidence.invalid = True
+
+
+def _record_located(evidence: SourceEvidence, reads: Mapping[_Read, object]) -> None:
+    """Add each workspace read of `reads`, with its answer, to the attempt `evidence`
+    (`SourceEvidence.located`); a read it holds with another answer invalidates the attempt."""
+    located = evidence.located
+    for read, answer in reads.items():
+        if read not in located:
+            located[read] = answer
+        elif located[read] != answer:
+            evidence.invalid = True
+            evidence.changed.add(read)
+
+
+def _record_read_answers(reads: Mapping[_Read, object]) -> None:
+    """Record each workspace read of `reads` and its answer in the active attempt, with where the
+    attempt reads the workspace (`SourceEvidence.read_through`), and in each memo entry being
+    computed (`_located_captures`)."""
+    if reads and (evidence := _active_evidence.get()) is not None:
+        if not evidence.located:
+            evidence.read_through = scope_foresee()
+        _record_located(evidence, reads)
+    for captured in _located_captures.get():
+        for read, answer in reads.items():
+            held = captured.setdefault(read, answer)
+            if held is not answer and held != answer:
+                captured.conflicted = True
 
 
 def _expect_default(
@@ -617,13 +783,21 @@ def _defaults_hold(expectation: _ExpectedDefaults) -> bool:
 
 @contextlib.contextmanager
 def source_evidence(*, merge: bool = True, prefix: str = "") -> Iterator[SourceEvidence]:
-    evidence = SourceEvidence(loaded_source.source_revision(), {}, {}, {}, {}, {})
+    evidence = SourceEvidence(
+        loaded_source.source_revision(), {}, {}, {}, {}, {}, read_through=scope_foresee()
+    )
     evidence_token = _active_evidence.set(evidence)
     sources_token = _active_source_map.set(
         None if _active_source_map.get() is None else evidence.sources
     )
     try:
         yield evidence
+    except BaseException:
+        if (failed := _failed_reads.get()) is not None:
+            failed.update(evidence.read_files())
+        if (failed_located := _failed_located.get()) is not None:
+            failed_located.update(evidence.located)
+        raise
     finally:
         _active_evidence.reset(evidence_token)
         _active_source_map.reset(sources_token)
@@ -639,7 +813,7 @@ def source_evidence(*, merge: bool = True, prefix: str = "") -> Iterator[SourceE
         _merge_evidence(evidence, prefix=prefix)
         return
     # A stale nested attempt still invalidates the enclosing retry owner's attempt.
-    _invalidate_source_evidence()
+    _invalidate_source_evidence(evidence.changed)
 
 
 def _merge_evidence(evidence: SourceEvidence, *, prefix: str = "") -> None:
@@ -651,6 +825,10 @@ def _merge_evidence(evidence: SourceEvidence, *, prefix: str = "") -> None:
         _merge_contributions(outer.contributions, evidence.contributions, prefix)
         for path, digest in evidence.files.items():
             _record_file(outer, path, digest)
+        if not outer.located:
+            outer.read_through = evidence.read_through
+        _record_located(outer, evidence.located)
+        outer.changed |= evidence.changed
         if evidence.unwitnessed_defaults:
             outer.unwitnessed_defaults = True
         for expectation in evidence.defaults.values():
@@ -666,21 +844,74 @@ def _merge_evidence(evidence: SourceEvidence, *, prefix: str = "") -> None:
             _merge_source(sources, path, digest)
 
 
+# How many attempts `until_current` makes before it gives up on reads that keep changing.
+_ATTEMPTS = 8
+
+
 def until_current[T](compute: Callable[[], T], *, prefix: str = "") -> tuple[T, SourceEvidence]:
+    """`compute()` and its source evidence, computed again until an attempt is current: no read
+    changed within it and its source stayed the same (`SourceEvidence.current`). After
+    `_ATTEMPTS` attempts that each saw a change, it raises, naming each workspace read that got
+    two answers: something keeps writing what the fingerprint reads, a write of the run's own
+    being noted (`run_writes.disk_written`) so that one retry reads past it.
+
+    Called with no `fingerprint_pass()` open, each attempt is a pass of its own, so it makes each
+    workspace read once, and once that pass closes each read is made again with no memo
+    (`SourceEvidence.stale_reads`): a write no run notes made during the attempt still fails it.
+    Inside an open pass no pass is added and the reads are not made again: the attempt takes
+    the pass's answers, as every other computation in that pass does."""
     # One retry owner prevents registry -> cached manifest -> walk from restarting each other.
     if _retrying.get():
         with source_evidence(prefix=prefix) as evidence:
             return compute(), evidence
     token = _retrying.set(True)
+    own_pass = _pass_memo.get() is None
     try:
-        while True:
-            with source_evidence(merge=False) as evidence:
+        changed = set[_Read]()
+        for _attempt in range(_ATTEMPTS):
+            with (
+                source_evidence(merge=False) as evidence,
+                fingerprint_pass() if own_pass else contextlib.nullcontext(),
+            ):
                 result = compute()
-            if evidence.current():
+            stale = evidence.stale_reads() if own_pass else set[_Read]()
+            if not stale and evidence.current():
                 _merge_evidence(evidence, prefix=prefix)
                 return result, evidence
+            changed |= evidence.changed | stale
+        read = ", ".join(f"{kind} {argument}" for kind, argument in sorted(changed))
+        raise exceptions.PivotError(
+            f"Pivot computed this fingerprint {_ATTEMPTS} times and what it read changed each "
+            + f"time ({read or 'the source of the loaded modules'}). Something writes it while "
+            + "Pivot reads it; run again once it stops."
+        )
     finally:
         _retrying.reset(token)
+
+
+@contextlib.contextmanager
+def failed_attempt_reads() -> Iterator[set[tuple[str, str]]]:
+    """The source files, as `SourceEvidence.read_files` gives them, that each attempt
+    (`source_evidence`) that raised inside the block read, nested attempts included."""
+    reads = set[tuple[str, str]]()
+    token = _failed_reads.set(reads)
+    try:
+        yield reads
+    finally:
+        _failed_reads.reset(token)
+
+
+@contextlib.contextmanager
+def failed_attempt_located() -> Iterator[dict[_Read, object]]:
+    """The workspace reads, with their answers (`SourceEvidence.located`), that each attempt
+    (`source_evidence`) that raised inside the block made, nested attempts included: what a
+    prediction asks of a fingerprint that failed on the disk (`located_hold`)."""
+    reads = dict[_Read, object]()
+    token = _failed_located.set(reads)
+    try:
+        yield reads
+    finally:
+        _failed_located.reset(token)
 
 
 def source_file_record(path: str) -> str | None:
@@ -905,13 +1136,30 @@ _identity_active: contextvars.ContextVar[tuple[int, ...]] = contextvars.ContextV
 # (`_sourceless_parts`), the library part of a loaded module (`_held_module`), and the parsed
 # source of a function's code object, a wrapper's code or any other object (`_source_tree`),
 # a function's definition (`_function_ast`) and its nested code's global reads
-# (`_collect_nested_code_globals`), each in a kind of its own; and by file name for source file
-# digests (`_source_digest`).
+# (`_collect_nested_code_globals`), each in a kind of its own; by file name for source file
+# digests (`_source_digest`); and by kind and argument for the workspace reads `located` keeps.
 # Set only inside `fingerprint_pass()`; a reload, a mutated cell or an edit is seen by the next
-# pass.
-_pass_memo: contextvars.ContextVar[dict[tuple[str, int | str], Any] | None] = (
+# pass, and an entry made before a write of the run is taken only where each workspace read its
+# computation made answers as it did (`_memo_hit`). A stage fingerprinted through a prediction's
+# view has one of its own (`stage_fingerprint_scope`), so nothing read through that view reaches
+# another computation.
+_pass_memo: contextvars.ContextVar[dict[tuple[str, int | str], "_MemoEntry"] | None] = (
     contextvars.ContextVar("_pass_memo", default=None)
 )
+
+
+class _MemoEntry(typing.NamedTuple):
+    """A value the pass memo keeps (`_memo_hit`): its owner, held so its id is not reused within
+    the pass, the value, the workspace reads its computation made, which an attempt that takes
+    the value records as its own, and the generation of the run's writes
+    (`run_writes.disk_writes`) read before any of those reads: read after, it could stamp an
+    answer read before a write with that write's generation, which `_memo_hit` then takes
+    without asking again."""
+
+    owner: object
+    entry: Any
+    reads: dict[_Read, object]
+    written: int
 
 
 @contextlib.contextmanager
@@ -934,22 +1182,53 @@ def fingerprint_pass() -> Generator[None]:
         _pass_memo.reset(token)
 
 
+def _memo_hit(
+    memo: dict[tuple[str, int | str], _MemoEntry], key: tuple[str, int | str], cached: _MemoEntry
+) -> _MemoEntry | None:
+    """`cached`, the entry of the pass memo at `key`, where its workspace reads answer as they
+    did: made at the generation of the run's writes standing now (`run_writes.disk_writes`), or
+    each read asked again now where the stage reads the workspace (`located_hold`), the entry
+    then kept as made at it. A run that wrote since an entry was made so reads that write, as
+    each prediction reads it through its view, and an attempt never takes an entry's old answer
+    beside a read that gives the new one, which would make it and each retry of it unusable
+    (`until_current`). Its reads are recorded for the active attempt (`_record_read_answers`);
+    None where they do not answer as they did. Each caller looks the entry up itself, so a miss
+    costs no call."""
+    if cached.reads:
+        written = run_writes.disk_writes()
+        if cached.written != written:
+            if not located_hold(cached.reads, scope_foresee()):
+                return None
+            cached = memo[key] = _MemoEntry(cached.owner, cached.entry, cached.reads, written)
+        _record_read_answers(cached.reads)
+    return cached
+
+
 def _memoized[T](
     kind: str, obj: object, compute: Callable[[], T], *, keep: Callable[[T], bool] | None = None
 ) -> T:
-    """Return `compute()`, reusing the value for `obj` within one `fingerprint_pass()`. A value
-    `keep` rejects is not reused: a refusal that depends on the stack depth it was met at."""
+    """Return `compute()`, reusing the value for `obj` within one `fingerprint_pass()` while the
+    workspace reads it made answer as they did (`_memo_hit`). A value `keep` rejects is not
+    reused: a refusal that depends on the stack depth it was met at. The workspace reads the
+    computation made are kept with the value and recorded again for each attempt that reuses it
+    (`_record_read_answers`), so a memo of that attempt checks them too."""
     memo = _pass_memo.get()
     if memo is None:
         return compute()
     key = (kind, id(obj))
-    cached = memo.get(key)
-    if cached is not None and loaded_source.entry_current(cached[1], obj):
-        return cast("T", cached[1].value)
+    if (
+        (cached := memo.get(key)) is not None
+        and loaded_source.entry_current(cached.entry, obj)
+        and (cached := _memo_hit(memo, key, cached)) is not None
+    ):
+        return cast("T", cached.entry.value)
     revision = loaded_source.source_revision()
-    value = compute()
-    if keep is None or keep(value):
-        memo[key] = (obj, loaded_source.cache_entry(obj, value, revision=revision))
+    written = run_writes.disk_writes()
+    with _Captured() as reads:
+        value = compute()
+    if not reads.conflicted and (keep is None or keep(value)):
+        entry = loaded_source.cache_entry(obj, value, revision=revision)
+        memo[key] = _MemoEntry(obj, entry, reads, written)
     return value
 
 
@@ -987,11 +1266,12 @@ def _producing_state_dir() -> pathlib.Path | None:
     and drops the entry while it still cannot be opened. Nothing is created here: the StateDB
     that reads or writes the entries creates the directory (``state_dir.make_state_dir``).
     """
-    from pivot import project, state_dir
+    from pivot import project
 
     try:
-        return state_dir.locate_state_dir(project.get_project_root())
-    except Exception:
+        return state_dir_mod.locate_state_dir(project.get_project_root())
+    except Exception as error:
+        depth_bound.reached_if(error)
         # ConfigError (unusable value), ProjectNotInitializedError, UnicodeDecodeError, etc.
         return None
 
@@ -1032,12 +1312,17 @@ def _get_state_db() -> "StateDB | None":
     When that directory changes, as for a pipeline loaded after an edit of ``core.state_dir``,
     the handle is closed and the new directory's opened, so no handle outlives the resolution
     it was opened for. One that fails to open is not tried again until the directory changes
-    or the caches flush (graceful degradation).
+    or the caches flush (graceful degradation). A directory with no database yet is a miss
+    and is looked at again by the next lookup: opening a StateDB makes the directory and the
+    database, a write a read-only command, such as a prediction of a run, must not make, and
+    a run makes them at its start (``storage.state.open_state_database``).
 
     Not thread-safe: nothing guards this state, and two threads of one process can fingerprint at
     once (see the comment on `_hash_function_ast_cache`). Workers use separate memory spaces.
     """
     global _state_db, _state_db_init_attempted, _state_db_dir
+    from pivot.storage import state
+
     state_dir = _producing_state_dir()
     if state_dir != _state_db_dir:
         _close_state_db()
@@ -1046,14 +1331,16 @@ def _get_state_db() -> "StateDB | None":
         return _state_db
     if _state_db_init_attempted or state_dir is None:
         return None  # Already tried and failed, or no directory to read
-    _state_db_init_attempted = True
+    if not state.has_database(state_dir):
+        return None
     try:
-        from pivot.storage import state
-
         _state_db = state.StateDB(state_dir, readonly=True)
         return _state_db
-    except Exception:
-        # OSError (filesystem), ImportError (module), lmdb.Error, etc.
+    except Exception as error:
+        # OSError (filesystem), lmdb.Error, etc. A recursion bound is not recorded as a failed
+        # open: the attempt at a fixed depth opens the database again.
+        depth_bound.reached_if(error)
+        _state_db_init_attempted = True
         return None
 
 
@@ -1100,6 +1387,7 @@ def identity_text(func: Callable[..., Any], part: object) -> str:
         with gc_guard.pause_gc():
             return json.dumps(part, sort_keys=True)
     except RecursionError:
+        depth_bound.reached()
         message = f"{_identity_subject(func)} is nested too deep to fingerprint"
         raise _DeepInputRefusal(message) from None
 
@@ -1139,16 +1427,41 @@ def _project_relative(filename: str) -> str:
     return _portable_path(filename, root)
 
 
-@functools.lru_cache(maxsize=4096)
+def relative_text(path: str, root: str) -> str | None:
+    """`str(pathlib.Path(path).relative_to(root))`, computed on the texts alone, for ``path`` and
+    ``root`` each the `str` of a `pathlib.Path`: ``path`` past ``root``, ``.`` where they are one
+    path, None where ``root`` is neither ``path`` nor one of its parents (where `relative_to`
+    raises `ValueError`). Such a text has no empty or ``.`` component and no trailing slash but
+    its anchor's, so each parent is a prefix of it that ends at a separator."""
+    if path == root:
+        return "."
+    if root == ".":
+        return None if path.startswith("/") else path
+    if root.endswith("/"):
+        # An anchor alone ("/" or "//") is a parent of each path with that anchor, not the other.
+        inside = path.startswith(root) and not path.startswith("/", len(root))
+        return path[len(root) :] if inside else None
+    return path[len(root) + 1 :] if path.startswith(root + "/") else None
+
+
 def _portable_path(filename: str, root: pathlib.Path | None) -> str:
-    """Return `filename` relative to `root` when it is inside it, else unchanged."""
-    try:
-        resolved = pathlib.Path(filename).resolve()
-    except OSError:
+    """Return `filename` relative to `root` when, resolved where the stage reads the workspace
+    (`_resolved_text`), it lies inside it, else unchanged."""
+    resolved = located(("path", filename))
+    if resolved is None or root is None:
         return filename
-    if root is not None and resolved.is_relative_to(root):
-        return str(resolved.relative_to(root))
-    return filename
+    relative = relative_text(resolved, str(root))
+    return filename if relative is None else relative
+
+
+def _resolved_text(filename: str, view: state_dir_mod.View) -> str | None:
+    """`os.path.realpath` of `filename` where `view` reads the workspace (`View.realpath`): past
+    each link the run's earlier writes remove, and into each one they restore; None where it
+    cannot be resolved."""
+    try:
+        return view.realpath(filename)
+    except OSError:
+        return None
 
 
 def _source_digest(file: str) -> str:
@@ -1157,29 +1470,290 @@ def _source_digest(file: str) -> str:
 
     For a file this process loaded a module from, that is the content it was compiled from
     (``loaded_source``), which ``loaded_source.getsource`` also reads: a stage's worker runs that
-    code, whatever the file holds now. Any other file is read now.
+    code, whatever the file holds now. Any other file is read now, where the stage reads the
+    workspace (`_view_digest`).
 
     An edit can keep a file's mtime, size and inode (two writes inside one kernel timestamp
     tick, or a tool that restores the mtime), so the caches compare content. Within one
-    `fingerprint_pass()` each file is read once. The read also drops the lines `linecache`
-    holds for ``file``, which `inspect.getsource` checks only by that mtime and size, so a
-    function hash computed from them is of the content it is cached under.
+    `fingerprint_pass()` each file is read once, and again after a write of the run
+    (`_memo_hit`). The read also drops the lines `linecache` holds for ``file``, which
+    `inspect.getsource` checks only by that mtime and size, so a function hash computed from
+    them is of the content it is cached under.
 
     Raises OSError when the file cannot be read.
     """
     if (loaded := loaded_source.digest(file)) is not None:
         return loaded
-    memo = _pass_memo.get()
-    revision = loaded_source.source_revision()
-    key = (f"source:{id(revision)}", file)
-    if memo is not None and key in memo:
-        return cast("str", memo[key][1])
-    with open(file, "rb") as source:
-        digest = xxhash.xxh64(source.read()).hexdigest()
+    found = located(("digest", file))
+    if found is None:
+        raise FileNotFoundError(errno.ENOENT, "source file cannot be read", file)
+    return found
+
+
+def _view_digest(file: str, foresee: lock.ForeseenStores | None) -> str | None:
+    """The digest `_source_digest` takes of file `file`'s bytes where `foresee` reads the
+    workspace: the record of the file a restore of the run's earlier writes leaves there (its
+    hash is this digest of its bytes), else the file on the disk, unless those writes remove it;
+    None where no file can be read there."""
+    view = lock.view_of(foresee)
+    if (restored := view.restored(file)) is not None:
+        record = restored.file()
+        return None if record is None else record["hash"]
+    published = None if foresee is None else foresee.published
+    try:
+        digest = xxhash.xxh64(workspace.read_bytes(view, file, published)).hexdigest()
+    except OSError:
+        return None
     linecache.cache.pop(file, None)
-    if memo is not None:
-        memo[key] = (revision, digest)
     return digest
+
+
+@typing.overload
+def located(read: tuple[typing.Literal["path", "digest"], str]) -> str | None: ...
+@typing.overload
+def located(read: tuple[typing.Literal["user", "file", "stands", "library-file"], str]) -> bool: ...
+@typing.overload
+def located(read: tuple[typing.Literal["worker"], str]) -> "loaded_source.WorkerSpec": ...
+@typing.overload
+def located(read: tuple[_ImportFact | _LookupFact, str]) -> object: ...
+def located(read: _Read) -> object:
+    """The answer to the workspace read `read` where the stage being fingerprinted reads the
+    workspace (`_answer` through `scope_view`), recorded with it (`_record_read_answers`), so a
+    memo of the fingerprint asks it again (`located_hold`). Each is made once per
+    `fingerprint_pass()`, and again after a write of the run (`_memo_hit`), in a memo a
+    prediction's view has of its own (`stage_fingerprint_scope`). Its entry there holds the read
+    and each fact its lookup read (`record_import_answer`), and is the record by which a module
+    lookup's answer holds without the lookup (`_facts_hold`); one whose reads got two answers is
+    kept by nothing. While an attempt's checks are asked again, a read it made gives the answer
+    it got (`_pinned_reads`)."""
+    pinned = _pinned_reads.get()
+    if pinned is not None and read in pinned:
+        return pinned[read]
+    memo = _pass_memo.get()
+    key = (f"located:{read[0]}", read[1])
+    if (
+        memo is not None
+        and (cached := memo.get(key)) is not None
+        and (cached := _memo_hit(memo, key, cached)) is not None
+    ):
+        return cached.entry
+    written = run_writes.disk_writes()
+    with _Captured() as reads:
+        answer = _answer(read, scope_foresee(), observe=record_import_answer)
+        _record_read_answers({read: answer})
+    if memo is not None and not reads.conflicted:
+        memo[key] = _MemoEntry(None, answer, reads, written)
+    return answer
+
+
+def _import_fact(op: str, path: str) -> _Read:
+    """The fingerprint read of the fact `op` of `path` a module lookup reads: an import fact of
+    the shared overlay, or a fact of this process's import system (`_LookupFact`)."""
+    if op not in _IMPORT_FACTS and op not in _LOOKUP_FACTS:
+        raise AssertionError(op)
+    return cast("_Read", (op, path))
+
+
+def import_answer(op: str, answer: object) -> object:
+    """Keep a consulted import fact structurally, bytes read as their digest: the answer a
+    restored file's bytes have (`restored_load.Overlay`), its object's digest."""
+    if op == "bytes" and isinstance(answer, bytes):
+        return xxhash.xxh64(answer).hexdigest()
+    return answer
+
+
+def record_import_answer(op: str, path: str, answer: object) -> None:
+    """Record a module lookup's fact (`_import_fact`) with its actual answer, without reading
+    the workspace again. Conflicting observations invalidate the attempt; these facts do not
+    authorize loaded source."""
+    read = _import_fact(op, path)
+    found = import_answer(op, answer)
+    _record_read_answers({read: found})
+
+
+def import_read(op: str, path: str) -> object:
+    """Replay one observed import operation through the stage's stores, recording its answer."""
+    return located(_import_fact(op, path))
+
+
+def invalidate_import_reads(observed: Iterable[tuple[str, str]]) -> None:
+    """Reject an attempt whose import overlay observed conflicting answers for one operation."""
+    _invalidate_source_evidence({_import_fact(op, path) for op, path in observed})
+
+
+def _pass_answer(read: _Read) -> object:
+    """`located(read)`, recorded in no attempt and no memo entry being computed: a re-check of
+    reads another computation made (`SourceEvidence.holds_through`) is no read of this one."""
+    evidence = _active_evidence.set(None)
+    captures = _located_captures.set(())
+    try:
+        return located(read)
+    finally:
+        _located_captures.reset(captures)
+        _active_evidence.reset(evidence)
+
+
+def _answer(
+    read: _Read,
+    foresee: lock.ForeseenStores | None,
+    *,
+    observe: Callable[[str, str, object], None] | None = None,
+) -> object:
+    """The workspace read's answer through `foresee`. On the disk it is made now. Through a
+    prediction's view it is made once while the view, the run's writes (`run_writes.disk_writes`)
+    and the walk's cache model (`cache.Published.changes`) stay as they were
+    (`workspace.Foreseen.answers`): a later read through the view takes it, and `observe` is given
+    the import facts the read observed when it was made. A fact of this process's import system
+    (`_LookupFact`) is made now. A module lookup (`user`, `worker`) is kept as the other reads
+    are, though its answer rests on that system too, and a user module lookup's also on
+    `sys.modules` and on the disk past its facts (`_is_library_spec`): a later read through the
+    view takes it even where those changed meanwhile."""
+    if foresee is None or read[0] in _LOOKUP_FACTS:
+        return _ask(read, foresee, observe)
+    kept = lock.kept_answers(foresee)
+    held = cast("tuple[object, tuple[tuple[str, str, object], ...]] | None", kept.get(read))
+    if held is not None:
+        answer, observed = held
+        if observe is not None:
+            for op, path, found in observed:
+                observe(op, path, found)
+        return answer
+    facts = list[tuple[str, str, object]]()
+
+    def seen(op: str, path: str, found: object) -> None:
+        facts.append((op, path, found))
+        if observe is not None:
+            observe(op, path, found)
+
+    answer = _ask(read, foresee, seen)
+    kept[read] = (answer, tuple(facts))
+    return answer
+
+
+def _ask(
+    read: _Read,
+    foresee: lock.ForeseenStores | None,
+    observe: Callable[[str, str, object], None] | None,
+) -> object:
+    """The workspace read's answer through `foresee`, made now: an import fact asked again by
+    the overlay step that records it (`restored_load.Overlay.fact`), a fact of this process's
+    import system as the lookup reads it (`view_finder.lookup_fact`)."""
+    kind, argument = read
+    match kind:
+        case "path":
+            return _resolved_text(argument, lock.view_of(foresee))
+        case "library-file":
+            return _classified(argument, foresee)[0]
+        case "user":
+            return _is_user_module_name(argument, foresee=foresee, observe=observe)
+        case "worker":
+            return loaded_source.find_worker_spec(argument, foresee, observe=observe)
+        case "digest":
+            return _view_digest(argument, foresee)
+        case "file":
+            return state_dir_mod.is_file_lenient(lock.view_of(foresee), _path_of(argument))
+        case "stands":
+            return _stands(argument, lock.view_of(foresee))
+        case "entry" | "link" | "search" | "listing" | "bytes" | "flags":
+            return import_answer(kind, view_finder.overlay(foresee).fact(kind, argument))
+        case "worker-path":
+            return tuple(loaded_source.worker_path())
+        case "cwd" | "meta-path" | "path-hooks" | "finder" | "restored" | "unmodelled":
+            return view_finder.lookup_fact(kind, argument, foresee)
+
+
+@functools.lru_cache(maxsize=4096)
+def _path_of(file: str) -> pathlib.Path:
+    """`pathlib.Path(file)`, one object for each `file`: a path is immutable, and the one made
+    first keeps the parts and the text it parsed, which each later read of `file` through a view
+    (`_ask`: its `os.stat`, a prediction's walk) would otherwise parse again after every write of
+    the run. It keeps no read's answer, only the path the read is made through."""
+    return pathlib.Path(file)
+
+
+def _stands(file: str, view: state_dir_mod.View) -> bool:
+    """Whether `os.stat` of `file` finds an entry where `view` reads the workspace. An error other
+    than a missing entry counts as one standing: it does not say that nothing is there."""
+    try:
+        view.stat(_path_of(file))
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except (OSError, ValueError):
+        return True
+    return True
+
+
+def _same_scope(foresee: lock.ForeseenStores | None) -> bool:
+    """Whether `foresee` reads the workspace as the active stage scope does, whose pass memo is
+    the active one (`stage_fingerprint_scope`): it is the scope's, or a bundle made anew for the
+    same view and cache model, which compare by identity."""
+    scoped = scope_foresee()
+    return foresee is scoped or (
+        foresee is not None
+        and scoped is not None
+        and foresee.view is scoped.view
+        and foresee.published is scoped.published
+    )
+
+
+def located_hold(reads: Mapping[_Read, object], foresee: lock.ForeseenStores | None) -> bool:
+    """Whether each workspace read of `reads` (`SourceEvidence.located`) gives the answer it
+    holds through `foresee`, each asked again now (`_answer`, which through a prediction's view
+    takes again an answer the view keeps).
+
+    A module lookup a worker would make (`("worker", name)`: `loaded_source.find_worker_spec`)
+    is asked last, and holds without being asked again where the facts its lookup read all
+    answered as they did among `reads` (`_facts_hold`): its answer rests on nothing else. A user
+    module lookup (`("user", name)`) is never taken by its facts: whether a module it finds is a
+    library's reads the disk past the facts its lookup records (`_is_library_spec`), and a
+    loaded module is answered from `sys.modules` with no fact at all."""
+    composites = list[tuple[_Read, object]]()
+    for read, answer in reads.items():
+        if read[0] == "worker":
+            composites.append((read, answer))
+        elif _answer(read, foresee) != answer:
+            return False
+    if not composites:
+        return True
+    memo = _pass_memo.get() if _same_scope(foresee) else None
+    return all(
+        _facts_hold(memo, read, answer, reads) or _answer(read, foresee) == answer
+        for read, answer in composites
+    )
+
+
+def _facts_hold(
+    memo: dict[tuple[str, int | str], _MemoEntry] | None,
+    read: _Read,
+    answer: object,
+    reads: Mapping[_Read, object],
+) -> bool:
+    """Whether the composite read `read`, held with `answer` among `reads`, each other read of
+    which answers as it did, gives `answer` again with no lookup: its entry of `memo`, the pass
+    memo of the scope the read is asked in (`located`), holds `answer` and each fact the lookup
+    that gave it read, none marks a lookup that asked something as it is (`unmodelled`), and
+    each is in `reads` with the answer the lookup read."""
+    if memo is None:
+        return False
+    held = memo.get((f"located:{read[0]}", read[1]))
+    if held is None or held.entry != answer:
+        return False
+    for fact, found in held.reads.items():
+        if fact[0] == "unmodelled":
+            return False
+        if fact != read and (fact not in reads or reads[fact] != found):
+            return False
+    return True
+
+
+def _cached_reads_hold(reads: Mapping[_Read, object]) -> bool:
+    """Whether each workspace read of `reads`, kept with a value a cache keeps on the disk, answers
+    as it did, asked as the active attempt asks it (`located`: once per `fingerprint_pass()` and
+    again after a write of the run), which records it. A write no run notes (a user's) then
+    gives the cached value and the attempt's other reads one answer: a cache that answered from
+    the generation alone would keep the old one beside a fresh read, and every retry of the
+    attempt would see the change (`until_current`)."""
+    return all(located(read) == answer for read, answer in reads.items())
 
 
 def _get_func_source_info(
@@ -1206,12 +1780,15 @@ def _get_func_source_info(
             digest = _source_digest(file)
         from pivot import project
 
-        rel_path = str(pathlib.Path(file).resolve().relative_to(project.get_project_root()))
-        return rel_path, digest
+        resolved = located(("path", file))
+        if resolved is None:
+            return None
+        rel_path = relative_text(resolved, str(project.get_project_root()))
+        return None if rel_path is None else (rel_path, digest)
     except (TypeError, OSError, ValueError):
         # TypeError: builtins, exec'd
         # OSError: file unreadable
-        # ValueError: path outside project root
+        # ValueError: a file name no path can hold, such as one with a NUL byte
         return None
 
 
@@ -1312,11 +1889,16 @@ def _read_manifest_cache(stage_name: str, func: Callable[..., Any]) -> dict[str,
     """Try to load a cached manifest; returns None on miss.
 
     A hit needs every recorded source file unchanged, every live value the walk read to
-    give the same token again (`_recorded_reads_hold`), and every module the manifest names by
-    name to resolve where it did (`_by_name_origins`). Values computed at import from the
-    environment or a data file change without touching any source file, and a project file can
-    take over a name a library held (vendoring `helpers.py` where `helpers` was installed)
-    without changing any file the walk read.
+    give the same token again (`_recorded_reads_hold`), every module the manifest names by
+    name to resolve where it did (`_by_name_origins`), and every lookup the walk made of
+    whether a name locates a user module to answer as it did (`_user_reads_hold`). Values
+    computed at import from the environment or a data file change without touching any source
+    file, a project file can take over a name a library held (vendoring `helpers.py` where
+    `helpers` was installed) without changing any file the walk read, and a module a body
+    import names can come to stand where the walk found none, which the walk then refuses.
+    Each file is read, and each module found, where the stage reads the workspace
+    (`scope_view`): a prediction's view finds the module a restore of the run's earlier writes
+    leaves, as the run that made it finds it.
     """
     db = _get_state_db()
     _note_source(func)
@@ -1329,7 +1911,8 @@ def _read_manifest_cache(stage_name: str, func: Callable[..., Any]) -> dict[str,
         return None
     try:
         raw = db.get_raw(key)
-    except Exception:
+    except Exception as error:
+        depth_bound.reached_if(error)
         return None
     if raw is None:
         return None
@@ -1341,6 +1924,7 @@ def _read_manifest_cache(stage_name: str, func: Callable[..., Any]) -> dict[str,
     sources_raw: object = typed_data.get("s")
     reads_raw: object = typed_data.get("r")
     origins_raw: object = typed_data.get("o")
+    users_raw: object = typed_data.get("u")
     projection_raw: object = typed_data.get("p")
     contributions = _decoded_contributions(typed_data.get("w"))
     if (
@@ -1348,6 +1932,7 @@ def _read_manifest_cache(stage_name: str, func: Callable[..., Any]) -> dict[str,
         or not isinstance(sources_raw, dict)
         or not isinstance(reads_raw, list)
         or not isinstance(origins_raw, dict)
+        or not isinstance(users_raw, list)
         or not isinstance(projection_raw, dict)
         or contributions is None
     ):
@@ -1383,6 +1968,10 @@ def _read_manifest_cache(stage_name: str, func: Callable[..., Any]) -> dict[str,
     if not _recorded_reads_hold(func, cast("list[object]", reads_raw)):
         return None
     if _by_name_origins(manifest) != origins_raw:
+        metrics.count("fingerprint.manifest_cache.origin_moved")
+        return None
+    if not _user_reads_hold(cast("list[object]", users_raw)):
+        metrics.count("fingerprint.manifest_cache.user_moved")
         return None
     active = _active_evidence.get()
     if (
@@ -1401,12 +1990,37 @@ def _read_manifest_cache(stage_name: str, func: Callable[..., Any]) -> dict[str,
 def _by_name_origins(manifest: Mapping[str, str]) -> dict[str, list[str] | None]:
     """Where a worker would import each module `manifest`, the walk's, names by name
     (`by_name_modules`; the walk records no loader's entries), predicted without importing it
-    (`loaded_source.worker_origin`), in the JSON form a cached manifest records."""
+    where the stage reads the workspace (`loaded_source.worker_origin`), in the JSON form a
+    cached manifest records."""
     origins = dict[str, list[str] | None]()
     for name in sorted(by_name_modules(manifest, ())):
         origin = loaded_source.worker_origin(name)
         origins[name] = None if origin is None else list(origin)
     return origins
+
+
+def _user_reads(located: Mapping[_Read, object]) -> list[list[object]]:
+    """Each lookup of whether a name locates a user module (`_locates_user_module`) among the
+    workspace reads `located` of a walk, as `[name, answer]`, in the JSON form a cached
+    manifest records."""
+    return sorted(
+        [argument, answer] for (kind, argument), answer in located.items() if kind == "user"
+    )
+
+
+def _user_reads_hold(recorded: list[object]) -> bool:
+    """Whether each user-module lookup a cached manifest records (`_user_reads`) answers as it
+    did, asked again where the stage reads the workspace (`_locates_user_module`); False for
+    an entry of another form."""
+    for entry in recorded:
+        if not isinstance(entry, list) or len(cast("list[object]", entry)) != 2:
+            return False
+        name, answer = cast("list[object]", entry)
+        if type(name) is not str or type(answer) is not bool:
+            return False
+        if _locates_user_module(name) != answer:
+            return False
+    return True
 
 
 class _ValueKind(enum.Enum):
@@ -2007,7 +2621,10 @@ def _manifest_row(raw: bytes) -> dict[str, Any] | None:
     try:
         with gc_guard.pause_gc():
             data: object = json.loads(raw)
-    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    except RecursionError:
+        depth_bound.reached()
         return None
     if not isinstance(data, dict):
         return None
@@ -2819,6 +3436,18 @@ def _remove_stage_prefix(message: str, *, prefix: str) -> str:
     )
 
 
+def fingerprinting_failed(stage_name: str, error: Exception) -> exceptions.PivotError:
+    """The error stage `stage_name`'s fingerprint fails with for `error`: it names the stage
+    once, first, so a refusal that starts with the stage's name is given without it
+    (`without_stage_prefix`)."""
+    message = without_stage_prefix(display.text_of(error), stage_name)
+    return exceptions.PivotError(
+        display.compose(
+            "Stage '{stage}': fingerprinting failed: {message}", stage=stage_name, message=message
+        )
+    )
+
+
 def refuse(message: str) -> None:
     """Refuse the stage being fingerprinted: inside `stage_fingerprint_scope` the refusal is
     reported with the stage's other refusals when the scope ends, else it is raised now. Unsafe
@@ -2857,32 +3486,57 @@ class StageFingerprintScope(TypedDict):
 
     unsafe: bool  # a refusal in it was downgraded to a warning by unsafe fingerprinting
     source_evidence: SourceEvidence
+    foresee: lock.ForeseenStores | None
 
 
 @contextlib.contextmanager
-def stage_fingerprint_scope(stage_name: str) -> Generator[StageFingerprintScope]:
+def stage_fingerprint_scope(
+    stage_name: str,
+    foresee: lock.ForeseenStores | None,
+) -> Generator[StageFingerprintScope]:
     """Name the stage being fingerprinted, raise all of its unsafe-capture errors together, and
     report whether unsafe fingerprinting downgraded any of them to a warning (`unsafe`).
 
     Wraps a stage's manifest and its input and output loader fingerprints, so a refusal found
     in loader config is reported with the stage's own refusals. The loaders are walked in one
-    node table (`_Walk`, `_loaders_walk`), so code two of them reach is walked once.
+    node table (`_Walk`, `_loaders_walk`), so code two of them reach is walked once. Each
+    workspace read inside goes through `foresee` (`located`): None means the run's disk.
+    A prediction has a pass memo of its own, so none of its answers reach another stage or the
+    run. Module lookups read downloaded archives from the same bundle's cache model.
     """
     scope = StageFingerprintScope(
         unsafe=False,
-        source_evidence=SourceEvidence(loaded_source.source_revision(), {}, {}, {}, {}, {}),
+        source_evidence=SourceEvidence(
+            loaded_source.source_revision(), {}, {}, {}, {}, {}, read_through=foresee
+        ),
+        foresee=foresee,
     )
     token = _current_stage_name.set(stage_name)
     scope_token = _stage_scope.set(scope)
     walk_token = _loaders_walk.set(_Walk())
+    pass_token = None if foresee is None else _pass_memo.set({})
     try:
         with source_evidence() as evidence, _collected_capture_errors():
             scope["source_evidence"] = evidence
             yield scope
     finally:
+        if pass_token is not None:
+            _pass_memo.reset(pass_token)
         _loaders_walk.reset(walk_token)
         _stage_scope.reset(scope_token)
         _current_stage_name.reset(token)
+
+
+def scope_view() -> state_dir_mod.View:
+    """Where the stage being fingerprinted reads the workspace (`stage_fingerprint_scope`); the
+    disk outside every scope."""
+    return lock.view_of(scope_foresee())
+
+
+def scope_foresee() -> lock.ForeseenStores | None:
+    """The stage's prediction stores; None on the disk and outside every scope."""
+    scope = _stage_scope.get()
+    return None if scope is None else scope["foresee"]
 
 
 def get_stage_fingerprint_cached(stage_name: str, func: Callable[..., Any]) -> dict[str, str]:
@@ -2898,12 +3552,12 @@ def _cached_stage_manifest(stage_name: str, func: Callable[..., Any]) -> dict[st
     """Like get_stage_fingerprint, but with manifest-level caching.
 
     A hit skips the walk; `_try_manifest_cache_hit` says what it checks. On a miss the walk
-    records every live value it reads, and the result is queued for `flush_and_close`. The call
-    holds one state-directory record (``state_dir.entry_invocation``), so one made by hand,
-    outside every entry point, reads ``core.state_dir`` once, not at each cache lookup.
+    records every live value it reads, and the result is queued for `flush_and_close`, unless it
+    read the workspace through a prediction's view (`scope_view`), which no other computation
+    shares. The call holds one state-directory record (``state_dir.entry_invocation``), so one
+    made by hand, outside every entry point, reads ``core.state_dir`` once, not at each cache
+    lookup.
     """
-    from pivot import state_dir as state_dir_mod
-
     _t = metrics.start()
     revision = loaded_source.source_revision()
     with state_dir_mod.entry_invocation():
@@ -2928,7 +3582,10 @@ def _cached_stage_manifest(stage_name: str, func: Callable[..., Any]) -> dict[st
             refused = errors is not None and len(errors) > errors_before
             state_dir = (
                 None
-                if _unsafe_capture_warning.get() or refused or _active_evidence_invalid()
+                if _unsafe_capture_warning.get()
+                or refused
+                or _active_evidence_invalid()
+                or scope_view() is not disk.DISK
                 else _producing_state_dir()
             )
             if state_dir is not None:
@@ -2941,6 +3598,7 @@ def _cached_stage_manifest(stage_name: str, func: Callable[..., Any]) -> dict[st
                         "s": source_map,
                         "r": [[list(path), read_token] for path, read_token in reads],
                         "o": _by_name_origins(manifest),
+                        "u": _user_reads({} if active is None else active.located),
                         "p": source_provenance.source_descriptions(
                             loaded_source.snapshot(), {} if active is None else active.records
                         ),
@@ -3070,6 +3728,7 @@ def _parse_source(
     except SyntaxError:
         return None
     except RecursionError:
+        depth_bound.reached()
         raise _DeepInputRefusal(_deep_source_message(target)) from None
 
 
@@ -3600,15 +4259,20 @@ def _class_member_parts(name: str, raw: Any) -> list[tuple[str, Any]]:
     return [(name, raw)]
 
 
-@functools.lru_cache(maxsize=4096)
 def _is_user_source_file(filename: str) -> bool:
-    """Whether a code object's filename is a real source file that is not library code
-    (`is_library_file`)."""
+    """Whether a code object's filename names a source file that stands where the stage reads
+    the workspace (`located`: through a prediction's view, a file a restore of the run's earlier
+    writes leaves stands and one they remove does not) and is not library code
+    (`is_library_file`). The read is recorded with the fingerprint, so a memo of it asks it
+    again where the stage reads the workspace (`SourceEvidence.holds_through`). A library file
+    is no user code whatever the read gives, so none is made for it; where its path cannot be
+    resolved (`OSError`), the read comes first, so a file that does not stand answers False
+    without raising."""
     try:
-        path = pathlib.Path(filename).resolve()
+        library = is_library_file(filename)
     except OSError:
-        return False
-    return path.is_file() and not is_library_file(filename)
+        return located(("file", filename)) and not is_library_file(filename)
+    return not library and located(("file", filename))
 
 
 def _function_module_from_globals(function: types.FunctionType) -> types.ModuleType | None:
@@ -3781,39 +4445,64 @@ def _body_import_module(name: str) -> types.ModuleType | None:
     return module if isinstance(module, types.ModuleType) and is_user_code(module) else None
 
 
-def _module_spec_without_import(name: str) -> importlib.machinery.ModuleSpec | None:
-    """Resolve `name` through finders without running package initializers.
+def _module_spec_without_import(
+    name: str,
+    *,
+    foresee: lock.ForeseenStores | None,
+    observe: Callable[[str, str, object], None] | None = None,
+) -> importlib.machinery.ModuleSpec | None:
+    """Resolve `name` through finders without running package initializers, the filesystem
+    finder reading through `foresee`, including its model of downloaded archives.
 
     A top-level name the filesystem finder does not locate is asked of every `sys.meta_path`
-    finder (`importlib.util.find_spec`): an editable install's finder (setuptools' PEP 660)
+    finder (`view_finder.meta_path_spec`): an editable install's finder (setuptools' PEP 660)
     locates its package this way. `find_spec` runs no package initializer for a top-level name,
     but a finder may import modules of its own (setuptools' distutils shim imports
     `setuptools._distutils`). A finder that raises is treated as not finding the name, so the
     lookup never refuses a stage over an error in a finder.
+
+    A loaded package is taken from `sys.modules`; through a prediction's view, a loaded
+    namespace package (one whose search path is the import system's own, not a list) has the
+    portions the run computes again after its writes (`view_finder.namespace_spec`).
     """
     path: Sequence[str] | None = None
     spec: importlib.machinery.ModuleSpec | None = None
     parts = name.split(".")
-    for index, part in enumerate(parts):
-        current = ".".join(parts[: index + 1])
-        loaded = sys.modules.get(current)
-        if isinstance(loaded, types.ModuleType):
-            spec = getattr(loaded, "__spec__", None)
-            if not isinstance(spec, importlib.machinery.ModuleSpec):
-                return None
-        else:
-            try:
-                spec = importlib.machinery.PathFinder.find_spec(part, path)
-                if spec is None and index == 0:
-                    spec = importlib.util.find_spec(part)
-            except Exception:  # noqa: BLE001 - any finder error means "not found"
-                spec = None
-            if spec is None:
-                return None
+    for index in range(len(parts)):
+        try:
+            spec = _part_spec(".".join(parts[: index + 1]), path, foresee, observe=observe)
+        except Exception as error:  # noqa: BLE001 - any finder error means "not found"
+            depth_bound.reached_if(error)
+            spec = None
+        if spec is None:
+            return None
         path = spec.submodule_search_locations
         if index + 1 < len(parts) and path is None:
             return None
     return spec
+
+
+def _part_spec(
+    name: str,
+    path: Sequence[str] | None,
+    foresee: lock.ForeseenStores | None,
+    *,
+    observe: Callable[[str, str, object], None] | None = None,
+) -> importlib.machinery.ModuleSpec | None:
+    """One step of `_module_spec_without_import`: the spec of `name`, a top-level name (no
+    `path`) or a submodule searched in its package's directories `path`."""
+    loaded = sys.modules.get(name)
+    if not isinstance(loaded, types.ModuleType):
+        spec = view_finder.path_spec(name, path, foresee, observe=observe)
+        if spec is None and path is None:
+            return view_finder.meta_path_spec(name, foresee, observe=observe)
+        return spec
+    spec = getattr(loaded, "__spec__", None)
+    if not isinstance(spec, importlib.machinery.ModuleSpec):
+        return None
+    if foresee is None or not import_origin.recomputed(spec):
+        return spec
+    return view_finder.namespace_spec(name, path, foresee, observe=observe)
 
 
 def _mark_module_covered(module_name: str, manifest: dict[str, str]) -> None:
@@ -3879,7 +4568,7 @@ def read_submodules(manifest: Mapping[str, str]) -> tuple[str, ...]:
     The coordinator sends each with the stage, by name where cloudpickle pickles it by reference
     and as the module where it pickles it by value and Pivot's own pickler pickles it alone or
     refuses a value it holds (`executor.core._pickles_alone`), for its worker to bind on the
-    package (`executor.core.prepare_worker_info`).
+    package (`executor.core.add_sent_submodules`).
     A lock does not record these keys (`as_locked`), so the registry keeps the names beside the
     stage's fingerprint (`registry.RegistryStageInfo`)."""
     return tuple(
@@ -3952,9 +4641,9 @@ def _library_callable_module(value: object, module_name: str | None) -> str | No
 @functools.lru_cache(maxsize=4096)
 def _in_pivot_packages(file: str) -> bool:
     """Whether a module's `file`, resolved, lies in one of pivot's own packages
-    (`_PIVOT_PACKAGE_DIRS`): decided once per file name per process, as `_is_user_source_file`
-    decides, since every stage with a pivot loader reaches that loader's module again, inside a
-    `fingerprint_pass()` or not."""
+    (`_PIVOT_PACKAGE_DIRS`): decided once per file name per process, since every stage with a
+    pivot loader reaches that loader's module again, inside a `fingerprint_pass()` or not, and
+    no write of the run's changes pivot's own packages."""
     return _under_pivot_package_dirs(pathlib.Path(file).resolve())
 
 
@@ -4003,8 +4692,8 @@ def add_distribution_keys(manifest: dict[str, str]) -> None:
     a worker would import it from, predicted without importing it (`loaded_source.worker_spec`,
     which gives the origin and the file at once). Beside it go the places of the module's file
     (`_places` of the module's file as its import located it, else of the predicted spec's): the
-    file Pivot judges it by (`judged_file`) and every later file of its chain of links. In a venv
-    uv links into its cache the origin lies in the cache, and only those files name the site
+    file Pivot judges it by (the first of them) and every later file of its chain of links. In a
+    venv uv links into its cache the origin lies in the cache, and only those files name the site
     directories and the package's directory where the chain of links reaches a library path,
     where another distribution may put a file. No origin is found when the manifest has no
     `byname:` entry, or when no distribution on the worker's path can give a key or a refusal
@@ -4027,7 +4716,10 @@ def add_distribution_keys(manifest: dict[str, str]) -> None:
     pivot_dirs = _pivot_dir_names()
     keyed_index_distributions = config_io.get_keyed_index_distributions()
     if not installed_distributions.needs_origins(
-        path, pivot_dirs, keyed_index_distributions=keyed_index_distributions
+        path,
+        pivot_dirs,
+        foresee=scope_foresee(),
+        keyed_index_distributions=keyed_index_distributions,
     ):
         return
     modules = dict[str, installed_distributions.ReachedModule]()
@@ -4040,7 +4732,11 @@ def add_distribution_keys(manifest: dict[str, str]) -> None:
         if reached is not None:
             modules[name] = reached
     found = installed_distributions.distribution_keys(
-        modules, path, pivot_dirs, keyed_index_distributions=keyed_index_distributions
+        modules,
+        path,
+        pivot_dirs,
+        foresee=scope_foresee(),
+        keyed_index_distributions=keyed_index_distributions,
     )
     prefix = _stage_prefix()
     for message in found.refusals:
@@ -4079,9 +4775,7 @@ def _library_part(
     built-in, frozen, no file, unknown, None) is given whole."""
     match origin:
         case ("namespace", *directories):
-            library = tuple(
-                directory for directory in directories if is_library_path(pathlib.Path(directory))
-            )
+            library = tuple(directory for directory in directories if is_library_path(directory))
             return reached_module_of(("namespace", *library), file) if library else None
         case ("file", _) if file is not None and not is_library_file(file):
             return None
@@ -4094,12 +4788,13 @@ def reached_module_of(
 ) -> installed_distributions.ReachedModule:
     """What `installed_distributions` takes of a module a stage reaches by name, whose origin is
     `origin` and whose file, as its import located it or would locate it, is `file`: that origin
-    and the places of `file` (`_places`: the file Pivot judges it by, `judged_file`, then every
+    and the places of `file` (`_places`: the file Pivot judges it by, the first, then every
     later file of its chain of links), none when it has no file. So the keys and the refusals
     name the site directories and the package directory where the chain of links reaches a
     library path. For a file whose path with its directory resolved is a library path already
     (every file of a venv, copied or linked into uv's cache), the first place is
-    `with_real_directory(file)`. The one builder of both a module this process holds and one a
+    the file with its directory resolved and its last name kept. The one builder of both a
+    module this process holds and one a
     worker would import (`loaded_source.worker_spec`), through `_library_part`."""
     return installed_distributions.ReachedModule(origin, () if file is None else _places(file))
 
@@ -4139,10 +4834,21 @@ def _unloaded_body_import_error(
     )
 
 
-def _is_user_module_name(name: str) -> bool:
-    """Whether `name` locates a user module, found without importing it or its packages."""
-    spec = _module_spec_without_import(name)
+def _is_user_module_name(
+    name: str,
+    *,
+    foresee: lock.ForeseenStores | None,
+    observe: Callable[[str, str, object], None] | None = None,
+) -> bool:
+    """Whether `name` locates a user module through `foresee`, without importing its packages."""
+    spec = _module_spec_without_import(name, foresee=foresee, observe=observe)
     return spec is not None and not _is_library_spec(spec)
+
+
+def _locates_user_module(name: str) -> bool:
+    """`_is_user_module_name` where the stage being fingerprinted reads the workspace, recorded
+    as a workspace read (`located`)."""
+    return located(("user", name))
 
 
 def _process_body_imports(func: Callable[..., Any], tree: ast.Module) -> None:
@@ -4150,7 +4856,10 @@ def _process_body_imports(func: Callable[..., Any], tree: ast.Module) -> None:
 
     Pivot never imports a module to fingerprint it: importing a module discovery did not load
     can run any code, so reading its source cannot decide its fingerprint. The refusal is kept
-    with the stage's others (`_record_refusal`), and unsafe fingerprinting does not lift it.
+    with the stage's others (`_record_refusal`), and unsafe fingerprinting does not lift it. An
+    unloaded module is looked for where the stage reads the workspace (`_locates_user_module`):
+    in a prediction, a module a restore of the run's earlier writes leaves is found, as the run
+    finds it at the stage's turn.
     """
     imports = _body_imports(func, tree)
     if not imports:
@@ -4161,7 +4870,7 @@ def _process_body_imports(func: Callable[..., Any], tree: ast.Module) -> None:
     for body_import in imports:
         module = _body_import_module(body_import.module)
         if module is None:
-            if _is_user_module_name(body_import.module):
+            if _locates_user_module(body_import.module):
                 error = _unloaded_body_import_error(func, body_import.module)
                 _record_refusal(display.text_of(error), downgradable=False)
                 continue
@@ -4192,7 +4901,7 @@ def _process_body_imports(func: Callable[..., Any], tree: ast.Module) -> None:
             continue
         target = _body_import_module(body_import.target)
         if target is None:
-            if _is_user_module_name(body_import.target):
+            if _locates_user_module(body_import.target):
                 error = _unloaded_body_import_error(func, body_import.target)
                 _record_refusal(display.text_of(error), downgradable=False)
                 continue
@@ -4263,6 +4972,7 @@ def _process_class_body_dependencies(cls: type) -> None:
     except SyntaxError:
         return
     except RecursionError:
+        depth_bound.reached()
         _record_refusal(_deep_source_message(cls), downgradable=False)
         return
     class_def = next((node for node in tree.body if isinstance(node, ast.ClassDef)), None)
@@ -4607,10 +5317,7 @@ def _is_user_class(cls: type[Any]) -> bool:
             if id(raw_type) in _CODE_FREE_MEMBER_TYPE_IDS:
                 continue
             if raw_type is types.FunctionType:
-                cached = _is_user_code_cache.get(raw)
-                if cached is None:
-                    cached = is_user_code(raw)
-                if cached or (hasattr(raw, "__wrapped__") and _wraps_user_function(raw)):
+                if is_user_code(raw) or (hasattr(raw, "__wrapped__") and _wraps_user_function(raw)):
                     return True
                 continue
             for _, member in _class_member_parts(label, raw):
@@ -5082,7 +5789,8 @@ def _is_unsafe_fingerprinting_enabled() -> bool:
     except (ImportError, FileNotFoundError, AttributeError):
         # Config not available yet (early in pipeline lifecycle)
         return False
-    except Exception:
+    except Exception as error:
+        depth_bound.reached_if(error)
         _logger.debug("Failed to read unsafe_fingerprinting config", exc_info=True)
         return False
 
@@ -5200,7 +5908,8 @@ def _attribute_or_none(value: Any, name: str) -> Any:
     config, an `AttrDict`, a lazy object) says the attribute is absent."""
     try:
         return getattr(value, name, None)
-    except Exception:  # the error of the value's own `__getattr__` or property
+    except Exception as error:  # the error of the value's own `__getattr__` or property
+        depth_bound.reached_if(error)
         return None
 
 
@@ -5515,6 +6224,7 @@ def _attributes_read(func: Callable[..., Any], chain: str) -> list[str]:
         with gc_guard.pause_gc():
             usage = ast_utils.extract_module_attr_usage(target, follow_wrapped=False)
     except RecursionError:
+        depth_bound.reached()
         # The reads are unknown, so the stage is refused; the walk goes on to its other edges.
         _record_refusal(_deep_source_message(target), downgradable=False)
         return []
@@ -5681,6 +6391,7 @@ def _process_default_values(func: Callable[..., Any]) -> None:
             with gc_guard.pause_gc():
                 source = ast.unparse(expression) if expression is not None else parameter
         except RecursionError:
+            depth_bound.reached()
             # The expression is refused; the default's own object is still walked, named by its
             # parameter as a default with no expression is.
             _record_refusal(_deep_source_message(func), downgradable=False)
@@ -5893,6 +6604,7 @@ def _parse_function(func: Callable[..., Any]) -> ast.FunctionDef | ast.AsyncFunc
     except (ValueError, SyntaxError):
         return None
     except RecursionError:
+        depth_bound.reached()
         raise _DeepInputRefusal(_deep_source_message(func)) from None
 
 
@@ -5909,7 +6621,10 @@ def _literal_value(expression: ast.expr | None) -> object:
     try:
         with gc_guard.pause_gc():
             return ast.literal_eval(expression)
-    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+    except (ValueError, TypeError, SyntaxError, MemoryError):
+        return _NOT_A_LITERAL
+    except RecursionError:
+        depth_bound.reached()
         return _NOT_A_LITERAL
 
 
@@ -5973,6 +6688,7 @@ def _equals_literal_set(value: set[object], literal: set[object]) -> bool:
                 return False
             return all(any(equals_literal(member, item) for item in literal) for member in members)
     except RecursionError:
+        depth_bound.reached()
         return False
 
 
@@ -6019,7 +6735,8 @@ def _resolve_annotations_individually(func: Callable[..., Any]) -> dict[str, Any
             try:
                 with gc_guard.pause_gc():
                     result = eval(annotation, globalns)
-            except Exception:
+            except Exception as error:
+                depth_bound.reached_if(error)
                 continue
             if isinstance(result, str):
                 result = _dict_get(globalns, result, result)
@@ -6060,7 +6777,8 @@ def _resolved_type_hints(func: Callable[..., Any]) -> dict[str, Any]:
                     globalns = None
                 with gc_guard.pause_gc():
                     hints = typing.get_type_hints(func, globalns=globalns)
-            except Exception:
+            except Exception as error:
+                depth_bound.reached_if(error)
                 hints = _resolve_annotations_individually(func)
         # Cache result if function is weakly referenceable
         with contextlib.suppress(TypeError):
@@ -6099,10 +6817,12 @@ def _hint_parts(func: Callable[..., Any]) -> _HintParts:
                     try:
                         _collect_hint_classes(hint, parts)
                     except RecursionError:
+                        depth_bound.reached()
                         too_deep = True
                         del parts.classes[classes:], parts.modules[modules:]
                         _collect_deep_hint_classes(hint, parts)
         except RecursionError:
+            depth_bound.reached()
             raise _DeepInputRefusal(_deep_hint_message(func)) from None
         return parts._replace(too_deep=too_deep)
 
@@ -6318,7 +7038,7 @@ def _compute_schema_parts(model: type[_PydanticModelProtocol]) -> _SchemaParts:
             schema_raw = model.model_json_schema(schema_generator=parameters.SortedSetJsonSchema)
             schema = _strip_schema_metadata(schema_raw)
     except RecursionError:
-        pass
+        depth_bound.reached()
     except ValueError as error:
         if str(error) not in parameters.SERIALIZATION_DEPTH_ERRORS:
             raise
@@ -6346,6 +7066,7 @@ def _compute_schema_parts(model: type[_PydanticModelProtocol]) -> _SchemaParts:
         with gc_guard.pause_gc():
             serialized = json.dumps(payload, sort_keys=True)
     except RecursionError:
+        depth_bound.reached()
         return _SchemaParts(None, defaults, [], schema_too_deep=True)
     return _SchemaParts(xxhash.xxh64(serialized.encode()).hexdigest(), defaults, [])
 
@@ -6371,6 +7092,7 @@ def _model_field_classes(model: Any) -> tuple[list[type], bool]:
                 try:
                     found.extend(_annotation_classes(annotation))
                 except RecursionError:
+                    depth_bound.reached()
                     too_deep = True
                     found.extend(
                         part
@@ -6630,7 +7352,7 @@ class _FormBuilder:
             with gc_guard.pause_gc():
                 return json.dumps(form)
         except RecursionError:
-            pass
+            depth_bound.reached()
         if not self.deep:
             self.deep = True
             self.too_deep(_DeepInputRefusal(f"{self.subject} is nested too deep to fingerprint"))
@@ -6642,6 +7364,7 @@ class _FormBuilder:
             with gc_guard.pause_gc():
                 return [json.dumps(form) for form in forms]
         except RecursionError:
+            depth_bound.reached()
             return [self.text(form) for form in forms]
 
     def sort(self, entries: list[Any]) -> None:
@@ -6928,7 +7651,7 @@ class _FormBuilder:
         holds what holds `func` is a cycle. A function being named already is named without its
         code. Nothing in it is reported: the function's node walks its cells and defaults."""
         file = _project_file(func)
-        if file is not None and pathlib.PurePath(file).is_absolute():
+        if file is not None and file.startswith("/"):
             file = None
         identity = FunctionIdentity(
             module=getattr(func, "__module__", None) or "<unknown>",
@@ -8356,9 +9079,13 @@ def _class_identity(cls: type[Any]) -> str:
         return f"^{len(active) - index}"
     known = scope.free.get(key)
     if known is None and (memo := _pass_memo.get()) is not None:
-        known = memo.get(("free-class-identity", key))
+        free_key = ("free-class-identity", key)
+        if (remembered := memo.get(free_key)) is not None and (
+            remembered := _memo_hit(memo, free_key, remembered)
+        ) is not None:
+            return cast("str", remembered.entry)
     if known is not None:
-        return cast("tuple[type[Any], str]", known)[1]
+        return known[1]
     contextual = scope.contextual.get((key, active))
     if contextual is not None:
         scope.lows[-1] = min(scope.lows[-1], contextual[2])
@@ -8372,39 +9099,44 @@ def _computed_class_identity(cls: type[Any]) -> str:
     active = _identity_active.get()
     depth = len(active)
     token = _enter_identity(cls)
-    try:
-        namespace = _class_namespace(cls)
-        pydantic = "__pydantic_fields__" in namespace
-        bases = [
-            _class_key(base, in_value=True) if is_user_code(base) else _definition_ref(base)
-            for base in _class_bases(cls)
-        ]
-        # A snapshot, as in `_user_methods`, so each name keeps the value read with it: a form
-        # below or another thread can add or delete an entry meanwhile.
-        items = sorted(
-            ((name, value) for name, value in tuple(namespace.items()) if type(name) is str),
-            key=operator.itemgetter(0),
-        )
-        subject = _class_entry_subject(cls)
-        entries = [
-            [name, _form(value, subject=subject).text]
-            for name, value in items
-            if name not in _IDENTITY_NOISE
-            and not _is_lazy_class_cache(cls, name, value)
-            and not (pydantic and name.startswith("__pydantic_") and name != "__pydantic_fields__")
-        ]
-        parts = [_definition_ref(cls), hash_function_ast(cls), bases, entries]
-    finally:
-        low = _leave_identity(token)
+    written = run_writes.disk_writes()
+    with _Captured() as reads:
+        try:
+            namespace = _class_namespace(cls)
+            pydantic = "__pydantic_fields__" in namespace
+            bases = [
+                _class_key(base, in_value=True) if is_user_code(base) else _definition_ref(base)
+                for base in _class_bases(cls)
+            ]
+            # A snapshot, as in `_user_methods`, so each name keeps the value read with it: a
+            # form below or another thread can add or delete an entry meanwhile.
+            items = sorted(
+                ((name, value) for name, value in tuple(namespace.items()) if type(name) is str),
+                key=operator.itemgetter(0),
+            )
+            subject = _class_entry_subject(cls)
+            entries = [
+                [name, _form(value, subject=subject).text]
+                for name, value in items
+                if name not in _IDENTITY_NOISE
+                and not _is_lazy_class_cache(cls, name, value)
+                and not (
+                    pydantic and name.startswith("__pydantic_") and name != "__pydantic_fields__"
+                )
+            ]
+            parts = [_definition_ref(cls), hash_function_ast(cls), bases, entries]
+        finally:
+            low = _leave_identity(token)
     identity = xxhash.xxh64(json.dumps(parts).encode()).hexdigest()
     scope = cast("_IdentityScope", _identity_scope.get())
     scope.contextual[(id(cls), active)] = (cls, identity, low)
     if low > depth:
         scope.free[id(cls)] = (cls, identity)
-        if (memo := _pass_memo.get()) is not None:
-            memo[("free-class-identity", id(cls))] = (cls, identity)
+        if (memo := _pass_memo.get()) is not None and not reads.conflicted:
+            memo[("free-class-identity", id(cls))] = _MemoEntry(cls, identity, reads, written)
             memo.setdefault(
-                ("class-identity", id(cls)), (cls, loaded_source.cache_entry(cls, identity))
+                ("class-identity", id(cls)),
+                _MemoEntry(cls, loaded_source.cache_entry(cls, identity), reads, written),
             )
     return identity
 
@@ -8823,17 +9555,23 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
             not _hashes_by_identity(func) or (_identity_active.get() and _has_no_source(func))
         ):
             return _compute_function_hash(func)
+        # Through a prediction's view a hash is computed and kept nowhere: neither cache below
+        # may hold a value read through the view, which the run takes by function.
+        if (scope := _stage_scope.get()) is not None and scope["foresee"] is not None:
+            return _compute_function_hash(func)
         try:
             if (
-                cached := _hash_function_ast_cache.get(func)
-            ) is not None and loaded_source.entry_current(cached, func, admission):
+                (cached := _hash_function_ast_cache.get(func)) is not None
+                and loaded_source.entry_current(cached[0], func, admission)
+                and (not cached[1] or _cached_reads_hold(cached[1]))
+            ):
                 metrics.count("fingerprint.hash_function_ast.memory_cache_hit")
-                return cached.value
+                return cached[0].value
         except TypeError:
             # Not weakly referenceable (builtins), compute directly
             return _compute_function_hash(func)
 
-        # 2. Check persistent cache if appropriate
+        # 2. Check persistent cache if appropriate.
         source_info: tuple[str, str] | None = None
         qualname: str | None = None
 
@@ -8850,35 +9588,39 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
                         )
                         if persistent_cached is not None:
                             metrics.count("fingerprint.hash_function_ast.persistent_cache_hit")
-                            # Store in memory cache too
-                            _hash_function_ast_cache[func] = loaded_source.cache_entry(
-                                func, persistent_cached, admission, revision=revision
+                            _hash_function_ast_cache[func] = (
+                                loaded_source.cache_entry(
+                                    func, persistent_cached, admission, revision=revision
+                                ),
+                                {},
                             )
                             return persistent_cached
-                    except Exception:
+                    except Exception as error:
                         # LMDB errors shouldn't break fingerprinting
-                        pass
+                        depth_bound.reached_if(error)
 
         # 3. Compute hash. It refuses only a source too deep for `ast.dump`
         # (`_DeepInputRefusal`), which escapes before either cache below stores anything; a class
         # with no source that holds a value no form reads is refused by its node's `ns:` edges
         # (`_process_sourceless_namespace`).
-        result = _compute_function_hash(func)
+        with _Captured() as reads:
+            result = _compute_function_hash(func)
         current = (
-            not _active_evidence_invalid()
+            not reads.conflicted
+            and not _active_evidence_invalid()
             and loaded_source.source_revision() is revision
             and (check is None or loaded_source.checks_current({id(func): check}))
             and loaded_source.source_revision() is revision
         )
 
-        # 4. Store in memory cache
         if current:
-            _hash_function_ast_cache[func] = loaded_source.cache_entry(
-                func, result, admission, revision=revision
+            _hash_function_ast_cache[func] = (
+                loaded_source.cache_entry(func, result, admission, revision=revision),
+                reads,
             )
 
         # 5. Queue persistent write under this run's state directory (if source info
-        # available and not skipping)
+        # available and not skipping).
         if source_info is not None and qualname is not None and current:
             state_dir = _producing_state_dir()
             if state_dir is not None:
@@ -9024,6 +9766,7 @@ def _compute_function_hash(func: Callable[..., Any]) -> str:
                 ast_str = ast.dump(tree, annotate_fields=True, include_attributes=False)
         except RecursionError:
             metrics.end(step, _t_step)
+            depth_bound.reached()
             raise _DeepInputRefusal(_deep_source_message(func)) from None
         metrics.end(step, _t_step)
         return xxhash.xxh64(ast_str.encode()).hexdigest()
@@ -9081,6 +9824,7 @@ def _sourceless_digest(cls: type, parts: list[Any]) -> str:
         with gc_guard.pause_gc():
             text = json.dumps(parts)
     except RecursionError:
+        depth_bound.reached()
         message = f"{_class_entry_subject(cls)} is nested too deep to fingerprint"
         raise _DeepInputRefusal(message) from None
     return xxhash.xxh64(text.encode()).hexdigest()
@@ -9267,7 +10011,7 @@ def _sourceless_function_form(function: types.FunctionType, builder: _FormBuilde
     filename = function.__code__.co_filename
     if _written_in_user_source(function):
         return ["function", builder.identity(function)]
-    if os.path.isfile(filename):
+    if located(("file", filename)):
         return ["external", f"{function.__module__}.{function.__qualname__}"]
     return [
         "code",
@@ -9383,7 +10127,8 @@ def fingerprinted_by_name(obj: Any) -> bool:
         return True
     try:
         mark = object.__getattribute__(obj, _BY_NAME_MARK)
-    except Exception:
+    except Exception as error:
+        depth_bound.reached_if(error)
         return False
     return mark is obj
 
@@ -9479,7 +10224,9 @@ def _mark_chain(obj: Any) -> Iterator[Any]:
     while True:
         try:
             current = next(chain)
-        except Exception:  # StopIteration at the end, or the error of user code in a lookup
+        # StopIteration at the end, or the error of user code in a lookup
+        except Exception as error:
+            depth_bound.reached_if(error)
             return
         yield current
 
@@ -9682,15 +10429,29 @@ def is_user_code(obj: Any) -> bool:
             # be asked of its metaclass, either of which can run the metaclass's code.
             return not (_marks_made and fingerprinted_by_name(obj)) and _is_user_class(obj)
 
-        # Check cache (TypeError if obj not weakly referenceable)
-        with _SUPPRESS_TYPE_ERROR:
-            if (cached := _is_user_code_cache.get(obj)) is not None:
-                return cached
+        # Through a prediction's view a verdict is made and kept nowhere (`_is_user_code_cache`).
+        if (scope := _stage_scope.get()) is not None and scope["foresee"] is not None:
+            return _is_user_code_impl(obj)
 
-        result = _is_user_code_impl(obj)
+        # A TypeError (`obj` is not weakly referenceable) is passed over alone or as every
+        # exception of a group, as `contextlib.suppress(TypeError)` passes over it, with no call
+        # made on each lookup.
+        try:
+            if (cached := _is_user_code_cache.get(obj)) is not None and (
+                not cached[1] or _cached_reads_hold(cached[1])
+            ):
+                return cached[0]
+        except* TypeError:
+            pass
 
-        with _SUPPRESS_TYPE_ERROR:
-            _is_user_code_cache[obj] = result
+        with _Captured() as reads:
+            result = _is_user_code_impl(obj)
+
+        if not reads.conflicted:
+            try:  # noqa: SIM105 - as the lookup above, with no context manager's calls
+                _is_user_code_cache[obj] = (result, reads)
+            except* TypeError:
+                pass
 
         return result
     finally:
@@ -9772,37 +10533,39 @@ def _is_user_code_impl(obj: Any) -> bool:
     return not is_library_file(module.__file__)
 
 
-def is_library_path(path: pathlib.Path) -> bool:
+def is_library_path(path: str | os.PathLike[str]) -> bool:
     """Whether resolved file or directory ``path`` belongs to a library, not to user code: it lies
     in a library location (``installed_distributions.in_library_location``: a site-packages or
     dist-packages directory, or under the interpreter's prefix, the stdlib or a virtualenv), or
     in one of pivot's own packages, which an editable install puts outside site-packages
-    (``_under_pivot_package_dirs``)."""
-    return installed_distributions.in_library_location(path) or _under_pivot_package_dirs(path)
+    (``_under_pivot_package_dirs``). Given as text, ``path`` is as ``in_library_location`` takes
+    it, which builds no path object."""
+    text = os.fspath(path)
+    return installed_distributions.in_library_location(text) or _under_pivot_package_dirs(text)
 
 
-def _under_pivot_package_dirs(resolved: pathlib.Path) -> bool:
-    """Whether the resolved path ``resolved`` lies in one of pivot's own packages
+def _under_pivot_package_dirs(path: str | os.PathLike[str]) -> bool:
+    """Whether the resolved path ``path`` lies in one of pivot's own packages
     (``_PIVOT_PACKAGE_DIRS``)."""
-    return any(resolved.is_relative_to(directory) for directory in _PIVOT_PACKAGE_DIRS)
+    text = os.fspath(path)
+    return any(path_walk.lies_in(text, os.fspath(directory)) for directory in _PIVOT_PACKAGE_DIRS)
 
 
-@functools.lru_cache(maxsize=4096)
 def is_library_file(filename: str) -> bool:
     """Whether the file ``filename`` (a module's ``__file__``, a spec's origin, a code object's
     file) holds library code, not user code, decided in this order:
 
     1. Its resolved path is a library path (``is_library_path``): library code. A file of a
        copied venv is decided here.
-    2. Else the file Pivot judges it by (``judged_file``: its path with its directory resolved
-       and its last name kept, or the first file of its chain of symbolic links that is a
-       library path) is a library path: library code, recorded by name, keyed and refused as the
-       same file copied there would be, unless the RECORD of an editable distribution in that
-       file's site directory lists it (``installed_distributions.listed_by_editable``, on the
+    2. Else the file Pivot judges it by (the first of ``_places``: its path with its directory
+       resolved and its last name kept, or the first file of its chain of symbolic links that
+       is a library path) is a library path: library code, recorded by name, keyed and refused as
+       the same file copied there would be, unless the RECORD of an editable distribution in that
+       file's site directory lists it (``installed_distributions.editable_record_lists``, on the
        worker's ``sys.path``). Then the resolved path decides, as in pivot 0.10.4: user code.
     3. Else user code: the chain meets a file that is no library path and no link before one that
-       is a library path, or reaches no library path within the links
-       ``installed_distributions.link_chain`` follows.
+       is a library path, or reaches no library path within the links its walk follows
+       (``installed_distribution_io.Reads.links``).
 
     So a file that uv's ``UV_LINK_MODE=symlink`` links into its cache from a real directory of
     ``site-packages``, a library package linked into the project root, a ``sys.path`` entry that
@@ -9816,57 +10579,80 @@ def is_library_file(filename: str) -> bool:
     rule 2, also through a project file linked to it; it links a package's directory too, whose
     files are judged in the checkout, where that directory resolves: user code by rule 3.
 
-    Decided once per file name per process, as ``_is_user_source_file`` is. Raises ``OSError``
-    when the path cannot be resolved."""
-    if is_library_path(pathlib.Path(filename).resolve()):
+    The file is read through the stage's stores, its answer kept by the paths it read
+    (``installed_distributions.workspace_reads``). An answer that read nothing at or below the
+    project root is the process's, recorded as no read: a verdict kept on it
+    (`_is_user_code_cache`) is taken again with no path built, also where building a path imports
+    a module the worker's import hooks record. Any other answer is recorded for fingerprint reuse
+    (`located`)."""
+    answer, outside = _classified(filename, scope_foresee())
+    return answer if outside else located(("library-file", filename))
+
+
+def _classified(filename: str, foresee: lock.ForeseenStores | None) -> tuple[bool, bool]:
+    """`is_library_file` of `filename` through `foresee`, and whether that answer read nothing at
+    or below the project root. Such an answer, which serves every workspace state, is taken with
+    no reads built: a worker asks about each loaded module's file again and again."""
+    key = ("library file", _absolute_file(filename))
+    scope = _library_scope()
+    held, answer = installed_distributions.kept_outside(key, scope)
+    if held:
+        return cast("bool", answer), True
+    reads = installed_distributions.workspace_reads(scope, foresee=foresee)
+    answer = reads.held_on_links(
+        key,
+        key[1],
+        functools.partial(_library_answer, reads=reads),
+        installed_distribution_io.Lifetime.SCOPE,
+    )
+    return answer, reads.outside(key)
+
+
+def _library_answer(
+    resolved: str, chain: tuple[str, ...], *, reads: installed_distribution_io.Reads
+) -> bool:
+    if is_library_path(resolved):
         return True
-    judged = judged_file(filename)
-    if not is_library_path(pathlib.Path(judged)):
-        return False
-    return not installed_distributions.listed_by_editable(
-        judged, loaded_source.worker_path(), _pivot_dir_names()
+    judged = next((hop for hop in chain if hop != resolved and is_library_path(hop)), None)
+    return judged is not None and not installed_distributions.editable_record_lists(
+        judged, reads=reads
     )
 
 
-def judged_file(filename: str) -> str:
-    """The file Pivot judges the file ``filename`` by (``is_library_file``): the first of its
-    places (``_places``), which is the first file of its chain of symbolic links that is a
-    library path, whatever the resolved path is, so a project file linked by hand to a file of
-    ``site-packages`` is judged there both where that file is a copy and where it is a link into
-    uv's cache. The file as the import found it (``with_real_directory``) when no file of the chain
-    is a library path: the chain meets a file that is no library path and no link Pivot can read,
-    or reaches no library path within the links ``installed_distributions.link_chain`` follows (a
-    loop of links among them). For a file whose own path with its directory resolved is a library
-    path already (every file of a venv, copied or linked into uv's cache), that is the file as
-    the import found it."""
-    return _places(filename)[0]
-
-
-@functools.lru_cache(maxsize=4096)
 def _places(filename: str) -> tuple[str, ...]:
     """The places the file ``filename`` lies in, which ``reached_module_of`` gives
     ``installed_distributions`` (``ReachedModule.places``): the chain of symbolic links from the
-    file as the import found it (``installed_distributions.link_chain`` of
-    ``with_real_directory``), from its first file that is a library path (``judged_file``) to its
-    end, every later file included, library path or not, so the check of a file that no RECORD
-    lists sees the path entry of each of them: ``A/site-packages/m.py``, a link made by hand to
-    ``B/site-packages/m.py`` or to ``P/libs/m.py`` (a ``--target`` directory), lies in both,
-    whether that file is a copy or a link into uv's cache. The file as the import found it alone
-    when no file of the chain is a library path. Decided once per file name per process."""
-    chain = installed_distributions.link_chain(with_real_directory(filename))
+    file as the import found it, its directory resolved, from its first file that is a library
+    path (the file ``is_library_file`` judges it by) to its end, every later file included,
+    library path or not, so the check of a file that no RECORD lists sees the path entry of each
+    of them:
+    ``A/site-packages/m.py``, a link made by hand to ``B/site-packages/m.py`` or to
+    ``P/libs/m.py`` (a ``--target`` directory), lies in both, whether that file is a copy or a
+    link into uv's cache. The file as the import found it alone when no file of the chain is a
+    library path."""
+    chain = _library_reads(scope_foresee()).links(_absolute_file(filename))[1]
     for index, hop in enumerate(chain):
-        if is_library_path(pathlib.Path(hop)):
+        if is_library_path(hop):
             return chain[index:]
     return chain[:1]
 
 
-def with_real_directory(filename: str) -> str:
-    """The file ``filename`` made absolute, its directory resolved and its last name kept: the
-    file as the import found it, whatever links its directory was reached through, and, where
-    the file is itself a link, not where that link points. ``_places`` starts the chain of links
-    it follows from it."""
-    absolute = os.path.abspath(filename)
-    return os.path.join(os.path.realpath(os.path.dirname(absolute)), os.path.basename(absolute))
+def _library_reads(foresee: lock.ForeseenStores | None) -> installed_distribution_io.Reads:
+    """The reads of the workspace state `foresee` on the worker's path, which `_places` follows
+    a file's chain of links through."""
+    return installed_distributions.workspace_reads(_library_scope(), foresee=foresee)
+
+
+def _library_scope() -> installed_distributions.Scope:
+    """The worker path and pivot's own directories as `installed_distributions` takes them
+    (`installed_distributions.sys_path_scope`)."""
+    return installed_distributions.sys_path_scope(loaded_source.worker_path_of, _pivot_dir_names)
+
+
+def _absolute_file(filename: str) -> str:
+    """`filename` joined to the working directory as it is spelled, not normalised: a `..` after
+    a link leaves the link's target, as the kernel opens the file."""
+    return filename if os.path.isabs(filename) else os.path.join(os.getcwd(), filename)
 
 
 def _pivot_dir_names() -> list[str]:

@@ -11,11 +11,10 @@ from typing import TYPE_CHECKING
 import pytest
 import xxhash
 
-from pivot import cli, exceptions, executor, project
+from pivot import cli, config, exceptions, executor, project
 from pivot.executor import core as executor_core
-from pivot.storage import cache, ownership, track
+from pivot.storage import cache, disk, ownership, restore_record, track, workspace
 from tests import helpers
-from tests.execution import test_tracked_restore as tracked_restore_tests
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -143,7 +142,7 @@ def test_run_warns_on_a_tracked_file_whose_bit_changed(
     data_file.chmod(changed_mode)
     _register_data_stage(_process_simple)
 
-    with tracked_restore_tests._caught_warnings(caplog) as warnings:
+    with helpers.caught_warnings(caplog) as warnings:
         results = executor.run(pipeline=test_pipeline)
 
     assert warnings == [
@@ -362,7 +361,14 @@ def test_checkout_missing_keeps_a_tracked_file_that_lands_during_directory_resto
     monkeypatch.setattr(cache, "_checkout_with_fallback", stage_then_copy_user_file)
 
     with pytest.raises(exceptions.OutputOwnershipError, match="user.txt.pvt"):
-        executor_core.verify_tracked_files(pipeline_dir, checkout_missing=True)
+        executor_core.verify_tracked_files(
+            pipeline_dir,
+            writes=True,
+            checkout_missing=True,
+            links_refused=helpers.links_refused(pipeline_dir),
+            published=cache.Published(config.locate_cache_dir() / "files"),
+            view=disk.DISK,
+        )
 
     assert landed
     assert (data_dir / "user.txt").read_text() == "user bytes"
@@ -400,6 +406,20 @@ def _left_missing(
     )
 
 
+def _helper_checkout_on_disk(link: pathlib.Path, target: pathlib.Path) -> restore_record.Checkout:
+    """How the file at ``link`` stands on the disk against its cache object ``target``: a
+    symlink naming a real path, a name of the object's own inode, or a copy keeping its own
+    modification time (``restore_record.Checkout``)."""
+    if link.is_symlink():
+        return restore_record.Checkout(
+            cache.CheckoutMode.SYMLINK, pathlib.Path(os.path.realpath(link))
+        )
+    found, held = link.stat(), target.stat()
+    if (found.st_dev, found.st_ino) == (held.st_dev, held.st_ino):
+        return restore_record.Checkout(cache.CheckoutMode.HARDLINK, target)
+    return restore_record.Checkout(cache.CheckoutMode.COPY, target, found.st_mtime)
+
+
 @pytest.mark.parametrize(
     "outputs",
     [
@@ -417,11 +437,15 @@ def test_tolerate_missing_returns_a_missing_file_that_overlaps_no_output(
 
     missing = executor_core.verify_tracked_files(
         pipeline_dir,
+        writes=True,
+        links_refused={},
+        published=cache.Published(config.locate_cache_dir() / "files"),
         tolerate_missing=True,
         outputs={
             ownership.normalized(pipeline_dir / path): stage for path, stage in outputs.items()
         },
-    )
+        view=disk.DISK,
+    ).missing
 
     assert missing == _left_missing(data_file)
 
@@ -479,8 +503,12 @@ def test_tolerate_missing_raises_for_only_the_missing_file_that_overlaps_an_outp
     with pytest.raises(exceptions.TrackedFileMissingError) as exc_info:
         executor_core.verify_tracked_files(
             pipeline_dir,
+            writes=True,
+            links_refused={},
+            published=cache.Published(config.locate_cache_dir() / "files"),
             tolerate_missing=True,
             outputs={ownership.normalized(pipeline_dir / output): stage},
+            view=disk.DISK,
         )
 
     assert str(exc_info.value) == (
@@ -521,8 +549,12 @@ def test_tolerate_missing_raises_for_a_missing_file_that_reaches_an_output_throu
     with pytest.raises(exceptions.TrackedFileMissingError) as exc_info:
         executor_core.verify_tracked_files(
             pipeline_dir,
+            writes=True,
+            links_refused={},
+            published=cache.Published(config.locate_cache_dir() / "files"),
             tolerate_missing=True,
             outputs={ownership.normalized(pipeline_dir / "data" / "b" / "tree"): "b/tree"},
+            view=disk.DISK,
         )
 
     assert str(exc_info.value) == (
@@ -543,9 +575,13 @@ def test_tolerate_missing_compares_path_parts_not_string_prefixes(
 
     missing = executor_core.verify_tracked_files(
         pipeline_dir,
+        writes=True,
+        links_refused={},
+        published=cache.Published(config.locate_cache_dir() / "files"),
         tolerate_missing=True,
         outputs={ownership.normalized(pipeline_dir / "data"): "test/data"},
-    )
+        view=disk.DISK,
+    ).missing
 
     assert missing == _left_missing(missing_file)
 
@@ -564,12 +600,16 @@ def test_tolerate_missing_names_the_first_contained_output_in_sorted_path_order(
     with pytest.raises(exceptions.TrackedFileMissingError) as exc_info:
         executor_core.verify_tracked_files(
             pipeline_dir,
+            writes=True,
+            links_refused={},
+            published=cache.Published(config.locate_cache_dir() / "files"),
             tolerate_missing=True,
             outputs={
                 ownership.normalized(tree / "z.csv"): "b/z",
                 ownership.normalized(tree / "a-1.csv"): "b/a-1",
                 ownership.normalized(tree / "a" / "out.csv"): "b/a",
             },
+            view=disk.DISK,
         )
 
     assert str(exc_info.value) == (
@@ -591,8 +631,15 @@ def test_tolerate_missing_restores_a_cached_file_and_returns_the_uncached_one(
     helpers.track_without_data(uncached)
 
     missing = executor_core.verify_tracked_files(
-        pipeline_dir, checkout_missing=True, tolerate_missing=True, outputs={}
-    )
+        pipeline_dir,
+        writes=True,
+        checkout_missing=True,
+        tolerate_missing=True,
+        outputs={},
+        links_refused=helpers.links_refused(pipeline_dir),
+        published=cache.Published(config.locate_cache_dir() / "files"),
+        view=disk.DISK,
+    ).missing
 
     assert missing == _left_missing(uncached, checkout_attempted=True)
     assert cached.read_text() == "cached data", "the cached file is back in the workspace"
@@ -609,7 +656,13 @@ def test_tolerate_missing_without_outputs_is_refused_before_anything_is_read(
 
     with pytest.raises(ValueError, match="tolerate_missing needs outputs"):
         executor_core.verify_tracked_files(
-            pipeline_dir, checkout_missing=True, tolerate_missing=True
+            pipeline_dir,
+            writes=True,
+            checkout_missing=True,
+            tolerate_missing=True,
+            links_refused={},
+            published=cache.Published(config.locate_cache_dir() / "files"),
+            view=disk.DISK,
         )
 
     assert not cached.exists(), "nothing is restored"
@@ -627,7 +680,12 @@ def test_without_tolerate_missing_every_missing_file_raises_with_the_same_text(
 
     with pytest.raises(exceptions.TrackedFileMissingError) as exc_info:
         executor_core.verify_tracked_files(
-            pipeline_dir, outputs={ownership.normalized(pipeline_dir / "raw"): "test/raw"}
+            pipeline_dir,
+            writes=True,
+            links_refused={},
+            published=cache.Published(config.locate_cache_dir() / "files"),
+            outputs={ownership.normalized(pipeline_dir / "raw"): "test/raw"},
+            view=disk.DISK,
         )
 
     assert str(exc_info.value) == (
@@ -690,14 +748,14 @@ def test_tracked_file_missing_error_names_as_failed_only_the_files_it_lists() ->
     assert error.get_suggestion() == "Run 'pivot pull' to fetch from remote storage"
 
 
-def test_find_missing_tracked_files_says_what_the_cache_restores_and_restores_nothing(
+def test_the_predicted_pre_flight_says_what_the_cache_restores_and_restores_nothing(
     pipeline_dir: pathlib.Path, runner: click.testing.CliRunner
 ) -> None:
-    """The dry run's read-only view of the pre-flight: every missing tracked path, and with
-    checkout_missing those the local cache restores (a file whose object it holds, a directory
-    whose listing and member objects it holds), apart from the others, with their .pvt data and
-    every path their restore creates inside them. It restores nothing, and the pre-flight's own
-    restore then agrees with it."""
+    """The pre-flight as each prediction makes it (``writes`` off): every missing tracked path,
+    and with checkout_missing those the local cache restores (a file whose object it holds, a
+    directory whose listing and member objects it holds), apart from the others, with their
+    .pvt data and every path their restore creates inside them. It restores nothing, and the
+    run's pre-flight then restores and agrees with it."""
     cache_dir = pipeline_dir / ".pivot" / "cache" / "files"
     cached_file = pipeline_dir / "cached.csv"
     cached_file.write_text("cached data")
@@ -715,7 +773,9 @@ def test_find_missing_tracked_files_says_what_the_cache_restores_and_restores_no
         helpers.track_then_remove(runner, pipeline_dir, name)
     broken_pvt = track.read_pvt_file(track.get_pvt_path(broken_dir))
     assert broken_pvt is not None
-    lost = track.tracked_members(broken_dir, broken_pvt, cache_dir)["files"][0]["hash"]
+    lost = track.tracked_members(
+        broken_dir, broken_pvt, cache_dir, published=cache.Published(cache_dir), view=disk.DISK
+    )["files"][0]["hash"]
     cache.get_cache_path(cache_dir, lost).unlink()
     uncached_file = pipeline_dir / "uncached.csv"
     helpers.track_without_data(uncached_file)
@@ -725,37 +785,109 @@ def test_find_missing_tracked_files_says_what_the_cache_restores_and_restores_no
         record = track.read_pvt_file(track.get_pvt_path(path))
         assert record is not None
         restorable[str(path)] = record
+    cached_members = track.tracked_members(
+        cached_dir,
+        restorable[str(cached_dir)],
+        cache_dir,
+        published=cache.Published(cache_dir),
+        view=disk.DISK,
+    )
 
-    found = executor_core.find_missing_tracked_files(pipeline_dir, checkout_missing=True)
+    found = executor_core.verify_tracked_files(
+        pipeline_dir,
+        writes=False,
+        checkout_missing=True,
+        tolerate_missing=True,
+        outputs={},
+        links_refused=helpers.links_refused(pipeline_dir),
+        published=cache.Published(cache_dir),
+        view=disk.DISK,
+    )
 
+    landed = pathlib.Path(os.path.realpath(pipeline_dir))
+    file_record = track.pvt_to_hash_info(restorable[str(cached_file)])
+    # Checked below against what the run's restore leaves on the disk
+    checkouts = {
+        write.path: write.entry.checkouts
+        for write in found.effects.writes
+        if isinstance(write.entry, restore_record.Restored)
+    }
     assert found == executor_core.MissingTrackedFiles(
         missing=_left_missing(broken_dir, uncached_file, checkout_attempted=True),
-        restorable=restorable,
-        restored={
-            str(cached_file): set(),
-            str(cached_dir): {
-                ("a.jpg",),
-                ("b.jpg",),
-                ("sub",),
-                ("sub", "deep"),
-                ("sub", "deep", "c.jpg"),
-                ("empty",),
-            },
+        restorable={
+            str(cached_file): restorable[str(cached_file)],
+            str(cached_dir): restorable[str(cached_dir)],
         },
+        effects=workspace.Effects(
+            writes=[
+                workspace.Write(
+                    cached_file,
+                    landed / cached_file.name,
+                    restore_record.Restored(
+                        file_record, None, size=11, checkouts=checkouts[cached_file]
+                    ),
+                ),
+                workspace.Write(
+                    cached_dir,
+                    landed / cached_dir.name,
+                    restore_record.Restored(
+                        track.pvt_to_hash_info(restorable[str(cached_dir)]),
+                        cached_members,
+                        checkouts=checkouts[cached_dir],
+                    ),
+                ),
+            ],
+            writable=set(),
+        ),
     )
+    created = {"a.jpg", "b.jpg", "sub", "sub/deep", "sub/deep/c.jpg", "empty"}
+    predicted = workspace.Foreseen.empty()
+    predicted.apply(found.effects)
+    assert predicted.lexists(cached_file)
+    assert {name for name in created if predicted.lexists(cached_dir / name)} == created
+    assert not predicted.lexists(cached_dir / "missing.jpg")
     assert list(found.restorable) == [str(cached_file), str(cached_dir)]
     assert [path for path in missing if pathlib.Path(path).exists()] == [], "nothing restored"
-    assert executor_core.find_missing_tracked_files(pipeline_dir) == (
+    assert executor_core.verify_tracked_files(
+        pipeline_dir,
+        writes=False,
+        tolerate_missing=True,
+        outputs={},
+        links_refused={},
+        published=cache.Published(cache_dir),
+        view=disk.DISK,
+    ) == (
         executor_core.MissingTrackedFiles(
             missing=ownership.MissingTracked(paths=missing, checkout_attempted=False),
             restorable={},
-            restored={},
+            effects=workspace.Effects.none(),
         )
     )
     assert (
         executor_core.verify_tracked_files(
-            pipeline_dir, checkout_missing=True, tolerate_missing=True, outputs={}
-        )
+            pipeline_dir,
+            writes=True,
+            checkout_missing=True,
+            tolerate_missing=True,
+            outputs={},
+            links_refused=helpers.links_refused(pipeline_dir),
+            published=cache.Published(cache_dir),
+            view=disk.DISK,
+        ).missing
         == found.missing
     ), "the restore leaves the same files out"
     assert (cached_dir / "empty").is_dir(), "the restore creates the empty directory it lists"
+    assert {str(path.relative_to(cached_dir)) for path in cached_dir.rglob("*")} == created
+    objects = {
+        cached_file: {"": file_record["hash"]},
+        cached_dir: {member["relpath"]: member["hash"] for member in cached_members["files"]},
+    }
+    assert checkouts == {
+        path: {
+            relpath: _helper_checkout_on_disk(
+                path / relpath, cache.get_cache_path(cache_dir, content_hash)
+            )
+            for relpath, content_hash in hashes.items()
+        }
+        for path, hashes in objects.items()
+    }, "each file is checked out as the prediction's record of its restore says"

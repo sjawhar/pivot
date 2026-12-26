@@ -133,6 +133,17 @@ def device_allowed(mount_table: Mounts, device: int, path: str | os.PathLike[str
     return False
 
 
+def mount_point(mount_table: Mounts, path: str | os.PathLike[str]) -> bytes | None:
+    """The deepest mount point of ``mount_table`` that holds ``path``, resolved; None where none
+    does (no table was read). A hard link between two mount points fails with ``EXDEV`` even on
+    one filesystem (bind mounts share a device), as the kernel compares the mounts."""
+    real_path = os.fsencode(os.path.realpath(path))
+    for point, _ in mount_table["points"]:
+        if real_path == point or real_path.startswith(point.rstrip(b"/") + b"/"):
+            return point
+    return None
+
+
 def read_mount_table() -> bytes | None:
     """This mount namespace's mount table, or None where `/proc/self/mounts` cannot be read."""
     try:

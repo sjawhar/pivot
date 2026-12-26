@@ -65,8 +65,8 @@ import yaml
 from pivot import cli, run_history, types
 from pivot.cli import _run_common
 from pivot.remote import keys, storage
-from pivot.storage import listing, lock, state
-from tests import conftest, helpers
+from pivot.storage import disk, listing, lock, state
+from tests import buckets, conftest, helpers
 from tests.cli import test_shared_run_cache as shared
 
 if TYPE_CHECKING:
@@ -154,7 +154,8 @@ def test_a_v0_11_3_lock_reads_the_same(tmp_path: pathlib.Path) -> None:
     fmt/count's file output, which reads with ``isexec: None`` (v0.11.3 records no executable
     bit). `pivot checkout` restores v0.11.3's outputs, and `pivot status` then calls fmt/plan,
     whose lock records only a directory, cached, and fmt/count stale, with the reason that names
-    a lock written before Pivot recorded executable bits.
+    a lock written before Pivot recorded executable bits, each with the run key of the `pivot
+    repro` after it.
 
     The expected LockData and listing were printed at fdafb05c with::
 
@@ -182,25 +183,44 @@ def test_a_v0_11_3_lock_reads_the_same(tmp_path: pathlib.Path) -> None:
     stages_dir = lock.get_stages_dir(root / ".pivot")
     shutil.copytree(_FIXTURE / "stages" / "fmt", stages_dir / "fmt")
 
-    read = {name: lock.StageLock(name, stages_dir).read() for name in _V0_11_3_LOCKS}
+    read = {name: lock.StageLock(name, stages_dir).read(foresee=None) for name in _V0_11_3_LOCKS}
     plan_lock = lock.StageLock("fmt/plan", stages_dir)
-    members = listing.read(plan_lock.output_listing_path(_PLAN), _PLAN_RECORD, None)
+    members = listing.read(
+        plan_lock.output_listing_path(_PLAN),
+        _PLAN_RECORD,
+        None,
+        view=disk.DISK,
+        published=None,
+    )
 
     assert read == _V0_11_3_LOCKS
     assert members == _V0_11_3_PLAN_LISTING
 
     helpers.ok(helpers.run_pivot(root, home, "checkout"))
     status = helpers.run_pivot(root, home, "status", "--json")
+    outputs = _helper_outputs(root)
+    ran = helpers.run_pivot(root, home, "repro", "--jsonl")
+    helpers.ok(ran)
+    run_keys = helpers.run_keys(ran.stdout)
 
-    assert _helper_outputs(root) == _V0_11_3_OUTPUTS
+    assert outputs == _V0_11_3_OUTPUTS
     assert status.returncode == 0, status.stdout + status.stderr
     assert json.loads(status.stdout)["stages"] == [
-        {"name": "fmt/plan", "status": "cached", "reason": "", "upstream_stale": []},
+        {
+            "name": "fmt/plan",
+            "status": "cached",
+            "reason": "unchanged",
+            "upstream_stale": [],
+            "outcome": "skip",
+            "run_key": run_keys["fmt/plan"],
+        },
         {
             "name": "fmt/count",
             "status": "stale",
             "reason": "Lock written before Pivot recorded executable bits",
             "upstream_stale": [],
+            "outcome": "run",
+            "run_key": run_keys["fmt/count"],
         },
     ]
 
@@ -222,7 +242,6 @@ def test_a_v0_11_3_run_cache_row_never_restores(tmp_path: pathlib.Path) -> None:
             stage_name, input_hash = key.rsplit(":", 1)
             state_db.apply_deferred_writes(
                 stage_name,
-                [],
                 types.DeferredWrites(
                     run_cache_input_hash=input_hash,
                     run_cache_entry=run_history.deserialize_run_cache_entry(body.encode()),
@@ -375,13 +394,11 @@ def test_every_command_is_classed_for_the_remote_run_cache() -> None:
 @pytest.fixture
 def bucket(
     moto_services: dict[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> shared._Bucket:
-    """A fresh bucket on the in-process moto server, as the remote ``s3://<bucket>/cache``, which
-    this process's environment reaches. HOME is a directory of the test's own, so no user config
+) -> buckets.S3Bucket:
+    """A fresh bucket on the in-process moto server (``buckets.reached_s3_bucket``), as the
+    remote ``s3://<bucket>/cache``. HOME is a directory of the test's own, so no user config
     turns ``remote.run_cache`` on."""
-    made = shared._s3_bucket(moto_services["s3"])
-    for name, value in made.remote.env.items():
-        monkeypatch.setenv(name, value)
+    made = buckets.reached_s3_bucket(moto_services["s3"], monkeypatch)
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -395,7 +412,7 @@ def _ok(result: click.testing.Result) -> click.testing.Result:
 
 @contextlib.contextmanager
 def _clone(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path, bucket: shared._Bucket
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, bucket: buckets.S3Bucket
 ) -> Iterator[pathlib.Path]:
     """A clone of the chain project at a path of its own, the working directory while it is
     open: its pipeline.py, its input in.txt holding ``hello``, and its one remote, ``origin``,
@@ -412,19 +429,20 @@ def _clone(
 
 
 def _place_rows(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path, bucket: shared._Bucket
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, bucket: buckets.S3Bucket
 ) -> dict[str, bytes]:
     """A valid row at each stage's current key: clone A runs the chain and sends its objects
     (`pivot push`), then each stage's local row is put on the remote at the stage's 64-hex run
     key, the bytes a push sends. Returns each row's object key and bytes."""
     placed = dict[str, bytes]()
     with _clone(runner, tmp_path, bucket) as root:
-        _ok(runner.invoke(cli.cli, ["repro"]))
+        ran = _ok(runner.invoke(cli.cli, ["repro", "--jsonl"]))
         _ok(runner.invoke(cli.cli, ["push"]))
         with state.StateDB(root / ".pivot", readonly=True) as db:
             local = dict(db.list_run_cache_rows())
+        run_keys = helpers.run_keys(ran.stdout)
         for stage in shared._CHAIN:
-            run_key = shared._run_key(root, stage)
+            run_key = run_keys[stage]
             placed[keys.run_cache_key(shared._PREFIX, stage, run_key)] = local[
                 f"{stage}:{run_key[:16]}"
             ]
@@ -489,7 +507,7 @@ class _Outcome(NamedTuple):
 def _run_form(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    bucket: shared._Bucket,
+    bucket: buckets.S3Bucket,
     before: tuple[tuple[str, ...], ...],
     argv: tuple[str, ...],
 ) -> _Outcome:
@@ -515,10 +533,10 @@ def _run_form(
 
 
 @pytest.mark.parametrize(("before", "argv"), _OPTION_OFF_FORMS)
-def test_without_the_option_no_command_touches_a_row(
+def test_without_the_option_no_command_touches_a_remote_row(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    bucket: shared._Bucket,
+    bucket: buckets.S3Bucket,
     before: tuple[tuple[str, ...], ...],
     argv: tuple[str, ...],
 ) -> None:
@@ -542,6 +560,12 @@ def test_without_the_option_no_command_touches_a_row(
             "status": "cached",
             "reason": "remote run cache",
             "upstream_stale": [],
+            "outcome": "run_cache",
+            "run_key": next(
+                name.rsplit("/", 1)[-1].removesuffix(".json")
+                for name in placed
+                if f"/ac/{stage}/" in name
+            ),
             "source": "remote",
         }
         for stage in shared._CHAIN

@@ -26,9 +26,12 @@ if TYPE_CHECKING:
     from collections.abc import Generator, Mapping, MutableMapping
 
 # The suite's own inputs, which Pivot's source reads nowhere: CI names its uv in PIVOT_TEST_UV
-# after taking uv off PATH (.github/workflows/pr-and-main.yaml), and the other two widen two
-# generated tests for a long run (tests/cli/test_dry_run_keep_going_generated.py,
-# tests/storage/test_input_ignore_matches_git.py).
+# after taking uv off PATH (.github/workflows/pr-and-main.yaml), and the other two widen
+# generated tests for a long run: PIVOT_DIFFERENTIAL_SEEDS adds a range of its full grid to the
+# covering set of each agreement and guard test that takes it
+# (tests/cli/test_dry_run_keep_going_generated.py, tests/cli/test_start_agreement.py and the
+# others that read it), and PIVOT_IGNORE_GIT_CASES widens
+# tests/storage/test_input_ignore_matches_git.py.
 SHELL_VARIABLES_KEPT = frozenset(
     {"PIVOT_TEST_UV", "PIVOT_DIFFERENTIAL_SEEDS", "PIVOT_IGNORE_GIT_CASES"}
 )

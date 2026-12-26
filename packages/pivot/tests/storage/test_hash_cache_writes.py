@@ -11,7 +11,7 @@ import pytest
 import xxhash
 
 from pivot.cli import _checkout_restore
-from pivot.storage import cache, ownership
+from pivot.storage import cache, disk, ownership
 from pivot.storage import state as state_mod
 from pivot.types import FileHash
 
@@ -36,7 +36,7 @@ def test_hash_directory_commits_one_write_transaction(tmp_path: pathlib.Path) ->
     before = _helper_committed_write_txns(state_dir)
 
     with state_mod.StateDB(state_dir) as state_db:
-        cache.hash_directory(tree, state_db)
+        cache.hash_directory(tree, state_db, view=disk.DISK, published=None)
 
     assert _helper_committed_write_txns(state_dir) - before == 1
     with state_mod.StateDB(state_dir, readonly=True) as state_db:
@@ -125,13 +125,16 @@ def test_a_link_re_pointed_at_another_filesystem_reads_the_new_file(
     link.symlink_to(tmp_path / "a")
     path = link / "f.txt"
     old_stat = (tmp_path / "a" / "f.txt").stat()
-    real_stat = pathlib.Path.stat
+    real_stat = os.stat
 
     def stat_as_another_mount(
-        self: pathlib.Path, *, follow_symlinks: bool = True
+        target: str | bytes | os.PathLike[str] | os.PathLike[bytes] | int,
+        *,
+        dir_fd: int | None = None,
+        follow_symlinks: bool = True,
     ) -> os.stat_result:
-        found = real_stat(self, follow_symlinks=follow_symlinks)
-        if self != path or not link.resolve().samefile(tmp_path / "b"):
+        found = real_stat(target, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+        if target != path or not link.resolve().samefile(tmp_path / "b"):
             return found
         visible = list(old_stat)
         visible[stat_mod.ST_DEV] = old_stat.st_dev + 1
@@ -152,7 +155,7 @@ def test_a_link_re_pointed_at_another_filesystem_reads_the_new_file(
         first_hash, _ = cache.hash_file(path, state_db)
         link.unlink()
         link.symlink_to(tmp_path / "b")
-        monkeypatch.setattr(pathlib.Path, "stat", stat_as_another_mount)
+        monkeypatch.setattr(os, "stat", stat_as_another_mount)
         second_hash, second_stat = cache.hash_file(path, state_db)
 
     assert (second_stat.st_ino, second_stat.st_size, second_stat.st_mtime_ns) == (
@@ -215,6 +218,8 @@ def test_a_write_just_after_a_copy_restore_is_not_recorded_as_the_cached_content
             replacement=ownership.tracked_restore(target),
             restored=FileHash(hash=file_hash, isexec=False),
             claims=None,
+            published=cache.Published(cache_dir),
+            view=disk.DISK,
         ),
         batch=batch,
     )

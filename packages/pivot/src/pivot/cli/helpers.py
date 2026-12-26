@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import collections
 import enum
+import functools
 import importlib
 import pathlib
 import sys
@@ -16,19 +17,20 @@ if TYPE_CHECKING:
     from networkx import DiGraph
 
     from pivot.cli import CliContext
-    from pivot.expansion import Expansion, InstanceChecks
+    from pivot.config import CheckoutMode
+    from pivot.engine.start import Start
+    from pivot.expansion import Expansion
     from pivot.registry import PipelineLike, RegistryStageInfo
     from pivot.remote.run_cache import RemoteRef, RowPush
+    from pivot.state_dir import View
     from pivot.status import WalkResult
-    from pivot.storage import listing, track
+    from pivot.storage import listing, lock, track
     from pivot.storage.store import WorkspaceStore
-    from pivot.types import ArtifactIdentity, StageExplanation
+    from pivot.storage.workspace import Effects
+    from pivot.types import ArtifactIdentity, OnError
 
-from pivot import display, exceptions, incremental_checks, names, project
+from pivot import display, exceptions, names, project
 from pivot.cli import decorators as cli_decorators
-
-_WARNED_CONTEXT_KEY = "_pivot_warned"
-"""The key of a command's ``warned_in_context`` set in its click context object."""
 
 
 class NoPipelineError(exceptions.PivotError):
@@ -87,94 +89,40 @@ def get_graph_stages(expanded: Collection[str] = ()) -> dict[str, RegistryStageI
     }
 
 
-def expand_mapped_stages(
+def expand_mapped_stages(  # noqa: PLR0913 - status.expand_current's options
+    remote: RemoteRef | None = None,
     *,
     force: bool = False,
-    allow_missing: bool = False,
     fetched: Mapping[str, listing.DirListing] | None = None,
-    restorable: Mapping[str, track.PvtData] | None = None,
-    checks: InstanceChecks | None = None,
-    no_commit: bool = False,
-    not_current: set[str] | None = None,
-    listing_errors: dict[ArtifactIdentity, OSError] | None = None,
-) -> tuple[Expansion, dict[str, StageExplanation]]:
-    """Expand each mapped stage of the Pipeline in context whose producer is current, as a run
-    would (``status.expand_current``, a listing the cache lacks taken from ``fetched``, the
-    missing tracked files of ``restorable`` counted as present, the instances
-    ``expansion.plan_instances`` plans over ``checks`` added, the keys read as a ``--no-commit``
-    run reads them with ``no_commit``, each stage of the producers' execution order that is not
-    current given to ``not_current``), and return the expansion with the explanations it read. A
-    command that lists stages calls it first, so the stages it lists hold the instances.
-    ``listing_errors``, which only checkout passes, receives, by source, the ``OSError`` of each
-    mapped source whose listing lookup raised one; the expansion goes on past it
-    (``expansion.expand_current``)."""
-    from pivot import status as status_mod
-
-    return status_mod.expand_current(
-        get_pipeline(),
-        force=force,
-        allow_missing=allow_missing,
-        fetched=fetched,
-        restorable=restorable,
-        checks=checks,
-        no_commit=no_commit,
-        not_current=not_current,
-        listing_errors=listing_errors,
-    )
-
-
-def expand_mapped_stages_walked(
-    remote: RemoteRef,
-    *,
-    force: bool = False,
-    allow_missing: bool = False,
-    fetched: Mapping[str, listing.DirListing] | None = None,
-    restorable: Mapping[str, track.PvtData] | None = None,
-    checks: InstanceChecks | None = None,
-    no_commit: bool = False,
-    not_current: set[str] | None = None,
     known: WalkResult | None = None,
     jobs: int | None = None,
+    pullable: bool = False,
+    restorable: Effects | None = None,
+    listing_errors: dict[ArtifactIdentity, OSError] | None = None,
+    writes: bool = True,
 ) -> tuple[Expansion, WalkResult]:
-    """``expand_mapped_stages`` under ``--remote-run-cache``: the run-cache walk on ``remote``
-    decides whether each producer is current (``status.expand_current_walked``, ``jobs``
-    requests at once: `pivot pull`'s limit, None for the backends' default), keeping the
-    decisions of ``known``, what an earlier such walk of the command settled
-    (``WalkResult.settled``). Returns the expansion with the walk, which the command passes on as
-    ``walked``."""
+    """Expand each mapped stage of the Pipeline in context whose producer is current, for a
+    command that lists or moves stages (``status.expand_current``, its options as it takes
+    them; ``jobs``, `pivot pull`'s limit on ``remote``'s requests at once, None for the
+    backends' default; ``restorable``, the missing tracked paths a restore brings back first),
+    so the stages it lists hold the instances. Returns the expansion with the walk, which a
+    command with ``remote`` passes on as ``known`` once settled."""
     # The CLI keeps pivot.remote out of import time, so the default is read here
     from pivot import status as status_mod
     from pivot.remote import batch
 
-    return status_mod.expand_current_walked(
+    return status_mod.expand_current(
         get_pipeline(),
         remote,
         force=force,
-        allow_missing=allow_missing,
         fetched=fetched,
-        restorable=restorable,
-        checks=checks,
-        no_commit=no_commit,
-        not_current=not_current,
         known=known,
         jobs=batch.DEFAULT_CONCURRENCY if jobs is None else jobs,
+        pullable=pullable,
+        restorable=restorable,
+        listing_errors=listing_errors,
+        writes=writes,
     )
-
-
-def template_target(name: str, templates: list[str]) -> str | None:
-    """The template (``Pipeline.map``) a target names, itself or as an instance
-    (``<template>@<key>``), qualified or bare as ``names.resolve_stage_name`` takes a stage
-    name; None when it names none, or more than one by a bare name."""
-    from pivot import registry
-
-    resolved = names.resolve_stage_name(name, dict.fromkeys(templates))
-    if resolved in templates:
-        return resolved
-    template = registry.template_of(name, templates)
-    if template is not None:
-        return template
-    bare = [t for t in templates if registry.template_of(name, [t.rsplit("/", 1)[-1]])]
-    return bare[0] if len(bare) == 1 else None
 
 
 def templates_and_upstream(templates: Iterable[str], pipeline: PipelineLike) -> list[str]:
@@ -192,31 +140,14 @@ def templates_and_upstream(templates: Iterable[str], pipeline: PipelineLike) -> 
     return walked
 
 
-def mapped_name(name: str, templates: list[str]) -> str | None:
-    """The qualified name of the template (``Pipeline.map``) or instance a target names, bare or
-    qualified (``template_target``): the template's own name, or ``<template>@<key>``; None when
-    it names neither."""
-    from pivot import registry
-
-    template = template_target(name, templates)
-    if template is None:
-        return None
-    if names.resolve_stage_name(name, dict.fromkeys(templates)) == template:
-        return template
-    if registry.template_of(name, [template]) == template:
-        return name
-    return f"{template}{name[len(template.rsplit('/', 1)[-1]) :]}"
-
-
 def resolve_run_targets(targets: list[str]) -> list[str]:
     """``targets`` for a run that expands mapped stages (``Pipeline.map``) as it goes,
-    ``pivot repro``.
-
-    A name of a template or of one of its instances, bare or qualified, becomes its qualified
-    name (``mapped_name``); the run reaches an instance through its template and adds that
-    instance alone of the template's, with its chain. An instance is checked as ``pivot status``
-    checks it (``resolve_mapped_targets``): when its template expands now, the expansion must
-    add it. Any other target is left for the caller to resolve as a stage or a path.
+    ``pivot repro``: a name of a stage, a template or one of its instances becomes the name
+    ``names.resolve_target`` gives, and the run reaches an instance through its template, which
+    adds that instance alone with its chain (``engine.start.plan``'s mapping). An instance is
+    checked as ``pivot status`` checks it: when its template expands now, the expansion must add
+    it. That expansion saves nothing (``writes``): the run, or its prediction, decides each
+    stage afterwards. Any other target is left for the caller to resolve as an output path.
 
     Raises:
         StageNotFoundError: Naming every instance whose template expands now without it, as
@@ -228,23 +159,23 @@ def resolve_run_targets(targets: list[str]) -> list[str]:
     registered = dict.fromkeys(pipeline.list_stages())
     templates = pipeline.list_templates()
     named = list[str]()
-    # Each instance named, by the target naming it
     instances = dict[str, str]()
     for target in targets:
-        name = None if target in registered else mapped_name(target, templates)
+        name = names.resolve_target(target, registered, templates)
         named.append(target if name is None else name)
-        if name is not None and name not in templates:
+        if name is not None and registry.template_of(name, templates) is not None:
             instances[target] = name
     if not instances:
         return named
-    result, _ = expand_mapped_stages()
+    result, _ = expand_mapped_stages(writes=False)
     available = [*pipeline.list_stages(), *templates]
     pipeline.reset_expansions()
-    unknown = list[str]()
-    for target, name in instances.items():
-        template = registry.template_of(name, templates)
-        if template in result["expanded"] and name not in result["expanded"][template]:
-            unknown.append(target)
+    unknown = [
+        target
+        for target, name in instances.items()
+        if (template := registry.template_of(name, templates)) in result["expanded"]
+        and name not in result["expanded"][template]
+    ]
     if unknown:
         raise exceptions.StageNotFoundError(unknown, available_stages=available)
     return named
@@ -289,20 +220,25 @@ def refuse_template_output_targets(targets: list[str]) -> None:
 
 def mapped_target_names(targets: list[str], result: Expansion) -> list[str]:
     """``targets`` with each name of a template (``Pipeline.map``) replaced after an expansion
-    (``expand_mapped_stages``): an expanded template by its instances, a template not expanded,
-    or an instance named for one, by the template. Any other target, an instance of an expanded
-    template among them, is left for the caller to resolve as a stage or a path."""
+    (``expand_mapped_stages``), names resolved by ``names.resolve_target``: an expanded template
+    by its instances, a template not expanded, or an instance named for one, by the template.
+    Any other target, an instance of an expanded template among them, is left for the caller to
+    resolve as a stage or a path."""
+    from pivot import registry
+
     pipeline = get_pipeline()
     registered = dict.fromkeys(pipeline.list_stages())
     templates = pipeline.list_templates()
     named = list[str]()
     for target in targets:
-        template = None if target in registered else template_target(target, templates)
-        if template is None:
+        name = names.resolve_target(target, registered, templates)
+        if name is None or name in registered:
             named.append(target)
-        elif template not in result["expanded"]:
+            continue
+        template = registry.run_target(name, templates)
+        if template not in result["expanded"]:
             named.append(template)
-        elif names.resolve_stage_name(target, dict.fromkeys(templates)) == template:
+        elif name == template:
             named.extend(result["expanded"][template])
         else:
             named.append(target)
@@ -345,138 +281,120 @@ def not_expanded_note(waiting: Mapping[str, str]) -> str:
     return "\n".join(lines)
 
 
-def resolve_mapped_targets(
-    stages: list[str] | None, result: Expansion
-) -> tuple[list[str] | None, list[str] | None]:
-    """Resolve stage targets after an expansion (``expand_mapped_stages``).
-
-    A bare or qualified name of a stage is resolved as ``resolve_stage_names`` does. An expanded
-    template stands for its instances. A template not expanded, or an instance named for one
-    (``<template>@<key>``), stands for its producer, whose run would expand it, and is returned
-    beside the stages with every template it is mapped over, to show as not yet expanded.
-    Returns (stage targets, templates to show; None for every unexpanded one when no target).
+def predicted_start(  # noqa: PLR0913 - the run's options, each as the run takes it
+    stages: list[str] | None,
+    *,
+    single_stage: bool,
+    force: bool,
+    on_error: OnError,
+    all_pipelines: bool,
+    allow_uncached_incremental: bool,
+    checkout_missing: bool,
+    resource_capacity: Mapping[str, int],
+    watching: bool,
+    allow_missing: bool = False,
+    no_commit: bool = False,
+    warn: bool = True,
+    pipeline: PipelineLike | None = None,
+) -> Start:
+    """The start of the run a prediction shows (``engine.start.plan``), read-only: each of its
+    refusals before any stage, raised as the run raises it, and the plan it starts with, for
+    ``pipeline`` (None: the command's). ``pivot repro`` and ``pivot run`` run in parallel, so the
+    ``cpu`` capacity is the configured worker count; the cache is the one the configuration
+    names, read without creating anything. ``watching`` is the run's ``--watch``: a watch
+    session's first run starts in its own mode, and where its start waits for an input or an
+    edit (``start.StartInvalid``), the prediction refuses with the error the session shows.
+    ``allow_missing`` is the prediction's own ``--allow-missing``; ``no_commit`` is the run's
+    ``--no-commit``; without ``warn`` the start warns about nothing.
 
     Raises:
-        StageNotFoundError: Naming every target that matches no stage or template, an instance
-            of an expanded template that has no such key included.
+        PivotError: The run's refusal before any stage.
+        OSError: The state-directory check's refusal (``state_dir.start_refusal``).
     """
-    if not stages:
-        return stages, None
-    pipeline = get_pipeline()
-    registered = pipeline.list_stages()
-    templates = pipeline.list_templates()
-    known = dict.fromkeys(registered)
-    resolved = list[str]()
-    shown = list[str]()
-    unknown = list[str]()
-    for stage in stages:
-        name = names.resolve_stage_name(stage, known)
-        if name in known:
-            resolved.append(name)
-            continue
-        template = template_target(stage, templates)
-        if template is None:
-            unknown.append(stage)
-        elif template in result["expanded"]:
-            if names.resolve_stage_name(stage, dict.fromkeys(templates)) == template:
-                resolved.extend(result["expanded"][template])
-            else:
-                unknown.append(stage)  # an instance of a key the expansion did not add
-        else:
-            for current in templates_and_upstream([template], pipeline):
-                if current not in shown:
-                    shown.append(current)
-                    resolved.append(pipeline.get_template(current)["source"].producer)
-    if unknown:
-        raise exceptions.StageNotFoundError(unknown, available_stages=[*registered, *templates])
-    return list(dict.fromkeys(resolved)), shown
+    from pivot import config
+    from pivot.engine import start
+    from pivot.executor import core as executor_core
+
+    try:
+        return start.plan(
+            get_pipeline() if pipeline is None else pipeline,
+            stages,
+            single_stage=single_stage,
+            force=force,
+            on_error=on_error,
+            all_pipelines=all_pipelines,
+            allow_uncached_incremental=allow_uncached_incremental,
+            checkout_missing=checkout_missing,
+            resource_capacity=resource_capacity,
+            cpu_capacity=executor_core.configured_worker_count(),
+            cache_dir=config.locate_cache_dir(),
+            writes=False,
+            watching=watching,
+            allow_missing=allow_missing,
+            no_commit=no_commit,
+            warn=warn,
+        )
+    except start.StartInvalid as invalid:
+        shown = invalid.__cause__
+        assert isinstance(shown, exceptions.PivotError | OSError), (
+            "a session's start check chains its error"
+        )
+        raise shown from None
 
 
-def run_order(
-    targets: list[str] | None, stages: dict[str, RegistryStageInfo] | None = None
-) -> list[str]:
-    """The execution order a ``pivot repro`` of ``targets`` uses before a template expands:
-    stages and templates, an instance target standing for its template
-    (``registry.run_target``). A target is a name as a command takes it, bare or qualified.
-    ``stages`` is the run's graph, its own stages and templates; None for every one (a run in
-    leave-out mode leaves some out, ``engine.graph.get_runnable_stages``)."""
-    from pivot import registry
-    from pivot.engine import graph as engine_graph
+def refuse_as_the_tui_starts(*, tui: bool) -> None:
+    """Refuse as a ``--tui`` run refuses before its start, whatever its stages' outcomes: it
+    checks that no project file hides a module its resource trackers' children import
+    (``executor.admission.refuse_hidden_dependencies`` over ``executor.core.TRACKER_CHILDREN``)
+    and raises that check's refusal. The ``--tui`` run (``_run_common.run_tui_with_engine``) and
+    each prediction of one, before its start (``predicted_start``), make this one check; without
+    ``tui`` there is none. A run's pool makes its own check later (``refuse_as_the_pool_start``)."""
+    if not tui:
+        return
+    from pivot import discovery
+    from pivot.executor import admission
+    from pivot.executor import core as executor_core
 
-    pipeline = get_pipeline()
-    templates = pipeline.list_templates()
-    if stages is None:
-        # The run's graph: the pipeline's own stages, each template standing for its instances
-        stages = {
-            name: info
-            for name, info in get_graph_stages().items()
-            if name in templates or registry.template_of(name, templates) is None
-        }
-    named = None
-    if targets is not None:
-        named = [
-            registry.run_target(
-                mapped_name(target, templates) or names.resolve_stage_name(target, stages),
-                templates,
-            )
-            for target in targets
-        ]
-        named = list(dict.fromkeys(name for name in named if name in stages))
-        if not named:
-            return []
-    return engine_graph.get_execution_order(
-        engine_graph.get_stage_dag(engine_graph.build_graph(stages)), named, single_stage=False
+    admission.refuse_hidden_dependencies(
+        discovery.import_session_root(), (), executor_core.TRACKER_CHILDREN, foresee=None
     )
 
 
-def run_templates(targets: list[str] | None) -> list[str]:
-    """The templates (``Pipeline.map``) a ``pivot repro`` of ``targets`` expands, in the order
-    the run reaches them (``run_order``). A run targeted at a producer holds only it and its
-    upstream stages, so it expands none."""
-    templates = set(get_pipeline().list_templates())
-    return [name for name in run_order(targets) if name in templates]
+def refuse_as_the_pool_start(pipeline: PipelineLike, walked: WalkResult) -> None:
+    """Refuse a prediction of a one-shot run as that run refuses where it would start its
+    workers: once the settle of the first stage its walk sends to a worker
+    (``skip.runs_in_a_worker``) ran, the run's pool checks what its workers would import before
+    it starts them, and the run raises that check's refusal
+    (``engine.worker_pool.refuse_hidden_dependencies``). The prediction's check reads through
+    the stores of the walk's state at that point (``WalkResult.pool_start_state``): its view,
+    holding the start's writes, each removal before any stage, and the writes of each settle
+    ahead of that stage and its own; and its model of the cache there, for a restored file's
+    bytes. A run whose every stage is cached starts no worker and makes no such check. A watch
+    session's run fails each such stage with that refusal instead, which a prediction does not
+    show. A working directory the run's writes delete refuses nothing: the run fails each stage
+    it sends to a worker when `os.getcwd()` fails, and a prediction shows that stage's decision.
 
+    Raises:
+        ValueError: ``walked`` kept no state at the pool start (``status.PoolStart.NOT_KEPT``),
+            as its caller did not ask ``status.walk_plan`` for it (``pool_start``).
+    """
+    from pivot import registry, status
+    from pivot.engine import worker_pool
+    from pivot.executor import admission
 
-def removing_stages(
-    result: Expansion,
-    order: list[str],
-    *,
-    force: bool = False,
-    allow_uncached_incremental: bool = False,
-    stages: dict[str, RegistryStageInfo] | None = None,
-) -> list[str]:
-    """The stages and templates of a run whose execution order is ``order`` (``run_order`` of
-    its targets) that can lose an orphan in it, in that order: when no global incremental-output
-    refusal stops the run, each stage, which loses the instances it keeps from when it was
-    mapped (``status.orphaned_instances``), and each template that no template
-    incremental-output refusal stops, itself or one it is mapped over, which loses each instance
-    whose key left its producer's listing when it expands. Status and ``repro --dry-run`` use
-    this rule so neither promises a removal a run never reaches. ``stages``: the run's graph,
-    which ``order`` is over, as ``run_order`` takes it."""
-    pipeline = get_pipeline()
-    templates = set(pipeline.list_templates())
-    if stages is None:
-        stages = get_graph_stages()
-    static = [name for name in order if name not in templates]
-    if incremental_checks.incremental_refusal(
-        static,
-        {name: stages[name] for name in static},
-        allow_uncached_incremental=allow_uncached_incremental,
-        force=force,
-    ):
-        return []
-    refused = set[str]()
-    for name in (name for name in order if name in templates):
-        upstream = {dep for dep in pipeline.get_template(name)["mapped_deps"].values() if dep}
-        instances = {stage: pipeline.get_stage(stage) for stage in result["expanded"].get(name, [])}
-        if upstream & refused or incremental_checks.incremental_refusal(
-            list(instances),
-            instances,
-            allow_uncached_incremental=allow_uncached_incremental,
-            force=force,
-        ):
-            refused.add(name)
-    return [name for name in order if name not in refused]
+    at_pool_start = walked.pool_start_state
+    if at_pool_start is status.PoolStart.NOT_KEPT:
+        raise ValueError(
+            "the walk kept no state at the pool start: walk the plan with pool_start=True"
+        )
+    if at_pool_start is None:
+        return
+    try:
+        worker_pool.refuse_hidden_dependencies(
+            registry.loader_modules(pipeline), at_pool_start.stores
+        )
+    except admission.DeletedWorkingDirectoryError:
+        return
 
 
 def get_workspace_store() -> WorkspaceStore | None:
@@ -502,14 +420,22 @@ def require_workspace_store() -> WorkspaceStore:
 
 
 def own_member_skip(
-    cache_dir: pathlib.Path, *, attribute_listing_errors: bool = False
+    cache_dir: pathlib.Path,
+    *,
+    attribute_listing_errors: bool = False,
+    refuse_unreadable_lock: bool = False,
+    foresee: lock.ForeseenStores | None,
 ) -> track.PvtSkip:
     """The skip that leaves a stage's own ``*.pvt`` member out of what this command discovers
     (``member_skip.own_member_skip``): the loaded pipeline's stages (none without a pipeline)
     decide their outputs, and every other stage's recorded lock or ``--no-commit`` record
     decides its own. ``cache_dir`` is the cache object root. ``attribute_listing_errors``
     (checkout's) raises ``ownership.ListingLookupError`` for an output whose listing lookup
-    fails (``ownership.members_reader``)."""
+    fails (``ownership.members_reader``). Each ``*.pvt`` in an output of a loaded stage whose
+    lock raises ``OSError`` is that stage's, as the run and ``pivot status`` take it;
+    ``refuse_unreadable_lock`` (checkout's and verify's, which act on the files) raises that
+    error instead. ``foresee`` is how each loaded stage's lock is read
+    (``ownership.locked_output``): ``pivot status``'s writes nothing."""
     from pivot import config
     from pivot.storage import member_skip
 
@@ -520,6 +446,8 @@ def own_member_skip(
         config.locate_state_dir(),
         cache_dir,
         attribute_listing_errors=attribute_listing_errors,
+        refuse_unreadable_lock=refuse_unreadable_lock,
+        foresee=foresee,
     )
 
 
@@ -527,62 +455,95 @@ def restorable_tracked_files(
     cache_dir: pathlib.Path,
     tracked: Mapping[str, track.PvtData],
     *,
+    checkout_modes: list[CheckoutMode],
+    force: bool = False,
     listing_errors: dict[pathlib.Path, OSError] | None = None,
-) -> dict[str, track.PvtData]:
-    """The paths of ``tracked`` (the checkout's discovered ``.pvt`` files) the workspace lacks
-    whose objects the cache at ``cache_dir`` (the cache object root) holds: a file's object, or
-    a directory's listing and every file object it names. A checkout with no targets restores
-    them before any stage reads them, so its expansion of the mapped stages
-    (``expand_mapped_stages``'s ``restorable``) counts them as present at their recorded hash.
+    view: View,
+) -> Effects:
+    """What the restores of the paths of ``tracked`` (the checkout's discovered ``.pvt`` files)
+    the workspace lacks leave, whose objects the cache at ``cache_dir`` (the cache object root)
+    holds: a file's object, or a directory's listing and every file object it names, read on the
+    disk through ``view`` as checkout finds it (the start's, before any write). A checkout with
+    no targets restores them before any stage reads them, so its expansion of the mapped stages
+    (``expand_mapped_stages``'s ``restorable``) starts from what they leave: each entry they
+    write (``restore_record.Restored``, a symlink with the real path it names included), each
+    entry they delete and each directory they make writable. Checkout starts their restores in
+    the order of ``tracked`` (one task per path, ``_checkout_restore``), so each is foreseen
+    after the ones before it, through one ``cache.ForeseenRestores``
+    (``executor.tracked_restore.foresee_restore``), as the run's plan foresees its restores in
+    its own order; restores that run at once are foreseen as if each
+    ended before the next began. With ``force`` (`pivot checkout --force`), which replaces each
+    tracked path the workspace holds too, that replacement is foreseen in its turn, with the
+    entry in place, for the bits it sets and what it writes.
 
-    This is not the run's rule (``executor.core.find_missing_tracked_files``): the run stops
+    This is not the run's rule (``executor.core.verify_tracked_files``): the run stops
     before any stage when one tracked path cannot be restored, while checkout restores and
     reports each path itself, so one corrupt or missing listing leaves that path out here and
     every other path is still restored. ``listing_errors``, which only checkout passes,
     receives each directory whose listing lookup raised an ``OSError``, left out here too;
     without it that ``OSError`` propagates."""
+    from pivot import config, types
+    from pivot import state_dir as state_dir_mod
+    from pivot.executor import tracked_restore
     from pivot.storage import cache as cache_mod
+    from pivot.storage import naming, workspace
     from pivot.storage import track as track_mod
 
-    def _cached(path: str, data: track.PvtData) -> bool:
-        if "nfiles" not in data:
-            return cache_mod.resolve_cache_object_path(cache_dir, data["hash"]) is not None
-        try:
-            members = track_mod.tracked_members(pathlib.Path(path), data, cache_dir)
-        except (exceptions.ListingMissingError, exceptions.CorruptListingError):
-            return False
-        except OSError as error:
-            if listing_errors is None:
-                raise
-            listing_errors[pathlib.Path(path)] = error
-            return False
-        return all(
-            cache_mod.resolve_cache_object_path(cache_dir, entry["hash"]) is not None
-            for entry in members["files"]
-        )
-
-    return {
-        path: data
-        for path, data in tracked.items()
-        if not pathlib.Path(path).exists() and _cached(path, data)
-    }
-
-
-def warned_in_context() -> set[str]:
-    """The warnings about ``.pvt`` files this command has printed, kept in its click context
-    (``track.discover_pvt_files``' ``warned``): a pull and the checkout it runs, or a status and
-    the pull count it shows, discover the files twice and say each thing they skip once. A new
-    command starts with none; outside a command the set is a new one each time."""
-    ctx = click.get_current_context(silent=True)
-    if ctx is None:
-        return set[str]()
-    if ctx.obj is None:
-        ctx.obj = {}
-    obj = cast("dict[str, Any]", ctx.obj)
-    warned = obj.get(_WARNED_CONTEXT_KEY)
-    if not isinstance(warned, set):
-        warned = obj[_WARNED_CONTEXT_KEY] = set[str]()
-    return cast("set[str]", warned)
+    project_root = project.get_project_root()
+    state_dir = functools.cache(config.locate_state_dir)
+    links_refused = naming.register_refuses_links(
+        lambda: (state_dir(), cache_dir.parent),
+        project_root,
+        checkout_modes,
+    )
+    published = cache_mod.Published(cache_dir)
+    foreseen: cache_mod.ForeseenRestores | None = None
+    effects = workspace.Effects.none()
+    for path, data in tracked.items():
+        present = state_dir_mod.exists(view, pathlib.Path(path))
+        if present and not force:
+            continue
+        record = track_mod.pvt_to_hash_info(data)
+        members: listing.DirListing | None = None
+        if types.is_dir_hash(record):
+            try:
+                members = track_mod.tracked_members(
+                    pathlib.Path(path),
+                    data,
+                    cache_dir,
+                    published=published,
+                    view=view,
+                )
+            except (exceptions.ListingMissingError, exceptions.CorruptListingError):
+                continue
+            except OSError as error:
+                if listing_errors is None:
+                    raise
+                listing_errors[pathlib.Path(path)] = error
+                continue
+        if not all(
+            cache_mod.resolve_cache_object_path(cache_dir, content_hash) is not None
+            for content_hash in cache_mod.restore_objects(record, members)
+        ):
+            continue
+        if foreseen is None:
+            foreseen = cache_mod.ForeseenRestores(
+                links_refused, workspace.Foreseen.empty(), state_dir()
+            )
+        with foreseen.workspace.recording(effects):
+            tracked_restore.foresee_restore(
+                pathlib.Path(path),
+                record,
+                members,
+                cache_dir,
+                checkout_modes,
+                foreseen=foreseen,
+                published=published,
+                project_root=project_root,
+            )
+    if foreseen is not None:
+        effects.writable.update(foreseen.workspace.bits())
+    return effects
 
 
 def _json_default(obj: Any) -> Any:  # noqa: ANN401 - json.dumps default requires Any
@@ -621,19 +582,14 @@ def stages_to_list(stages: tuple[str, ...]) -> list[str] | None:
 
 
 def resolve_stage_names(stages: list[str] | None) -> list[str] | None:
-    """Resolve bare or pipeline-qualified stage names to registered stage names.
+    """The registered stages ``stages`` name (``names.resolve_targets``, no mapped stage among
+    the names it takes).
 
-    Raises StageNotFoundError naming every target that matches no registered stage.
+    Raises StageNotFoundError naming every target that names no registered stage, or several.
     """
     if not stages:
         return stages
-    registered = list_stages()
-    known = dict.fromkeys(registered)
-    resolved = [names.resolve_stage_name(stage, known) for stage in stages]
-    unknown = [stage for stage, name in zip(stages, resolved, strict=True) if name not in known]
-    if unknown:
-        raise exceptions.StageNotFoundError(unknown, available_stages=registered)
-    return resolved
+    return names.resolve_targets(stages, dict.fromkeys(list_stages()), ())
 
 
 def remote_run_cache_ref(flag: bool | None, *, remote_name: str | None = None) -> RemoteRef | None:
@@ -675,24 +631,14 @@ def _remote_ref(
     and no ``default_remote``, no remote of that name, the backend's library not installed) is
     refused, exit 1, naming what asked for it (and, for ``key``, how to turn it off), then the
     cause, which names the setting to fix."""
-    from pivot.remote import run_cache, sync
+    from pivot.remote import run_cache
 
-    if flag is None:
-        if not configured():
-            return None
-        asked_by = (
-            f"{key} is true and needs a usable remote (turn it off with "
-            + f"--no-{option.removeprefix('--')} or 'pivot config set {key} false')"
-        )
-    elif flag:
-        asked_by = f"{option} needs a usable remote"
-    else:
-        return None
     try:
-        remote, name = sync.create_remote_from_name(remote_name)
-    except exceptions.RemoteError as e:
-        raise click.ClickException(f"{asked_by}: {e.format_user_message()}") from e
-    return run_cache.RemoteRef(name, remote.url)
+        return run_cache.configured_remote(
+            flag, remote_name=remote_name, option=option, key=key, configured=configured
+        )
+    except exceptions.RemoteError as error:
+        raise click.ClickException(error.format_user_message()) from error
 
 
 # A --watch, --serve or --tui session takes neither remote option: the refusal of either one
@@ -707,6 +653,57 @@ _REMOTE_KEYS_IN_A_SESSION = (
 )
 
 
+class _RemoteMode(enum.Enum):
+    """How a mode of `pivot repro` takes the remote options (``_remote_mode``); a prediction's
+    value is its option, as its messages name it."""
+
+    SESSION = "session"
+    """A --watch, --serve or --tui session, with --dry-run or --explain too: neither remote."""
+    DRY_RUN = "--dry-run"
+    """--dry-run outside a session: it reads the remote's rows and pushes nothing."""
+    EXPLAIN = "--explain"
+    """--explain outside a session, with --dry-run too: as ``DRY_RUN``."""
+    RUN = "run"
+    """A one-shot run: it reads the remote's rows and pushes each stage it finishes."""
+
+
+def _remote_mode(
+    *, watch: bool, serve: bool, tui: bool, dry_run: bool, explain: bool
+) -> _RemoteMode:
+    """The mode of `pivot repro`'s flags, as the remote options read it."""
+    if watch or serve or tui:
+        return _RemoteMode.SESSION
+    if explain:
+        return _RemoteMode.EXPLAIN
+    if dry_run:
+        return _RemoteMode.DRY_RUN
+    return _RemoteMode.RUN
+
+
+def refuse_remote_options(  # noqa: PLR0913 - one flag per mode that decides
+    remote_run_cache: bool | None,
+    push: bool | None,
+    *,
+    watch: bool,
+    serve: bool,
+    tui: bool,
+    dry_run: bool,
+    explain: bool,
+) -> None:
+    """Refuse (exit 2) a remote option of `pivot repro` that its mode does not take: a --watch,
+    --serve or --tui session takes neither ``--remote-run-cache`` nor ``--push``, with --dry-run
+    or --explain too; else --dry-run and --explain finish no stage, so they take no ``--push``.
+    """
+    mode = _remote_mode(watch=watch, serve=serve, tui=tui, dry_run=dry_run, explain=explain)
+    if mode is _RemoteMode.SESSION and (remote_run_cache or push):
+        raise click.UsageError(_REMOTE_OPTIONS_IN_A_SESSION)
+    if mode in (_RemoteMode.DRY_RUN, _RemoteMode.EXPLAIN) and push:
+        why = (
+            "it finishes no stage" if mode is _RemoteMode.EXPLAIN else "a dry run finishes no stage"
+        )
+        raise click.UsageError(f"--push cannot be used with {mode.value}: {why}")
+
+
 def repro_remote_refs(  # noqa: PLR0913 - one flag per mode that decides
     remote_run_cache: bool | None,
     push: bool | None,
@@ -719,36 +716,36 @@ def repro_remote_refs(  # noqa: PLR0913 - one flag per mode that decides
 ) -> tuple[RemoteRef | None, RemoteRef | None]:
     """The remotes a `pivot repro` run reads run-cache rows from (``remote_run_cache_ref``) and
     pushes each stage it finishes to (``push_ref``), from ``--remote-run-cache`` and ``--push``
-    (None: neither form given) and their config keys, each resolved once, before any stage.
+    (None: neither form given) and their config keys, each resolved once, before any stage. The
+    options are those ``refuse_remote_options`` takes, which refuses the others first.
 
-    A --watch, --serve or --tui session takes neither option, with --dry-run or --explain too:
-    either one given is refused (exit 2), and a config key that would turn one on there is named
-    once on stderr and gives no remote. Else --dry-run and --explain finish no stage: ``--push``
-    with either is refused (exit 2), and ``remote.push_on_repro`` there is named once on stderr
-    and pushes nothing; they read the remote's rows through the run-cache walk
-    (``status.walk_run_cache``) and push nothing. Only a one-shot run, and --dry-run and
-    --explain outside those sessions, get the remote they read rows from."""
+    A --watch, --serve or --tui session, with --dry-run or --explain too, gets neither remote: a
+    config key that would turn one on there is named once on stderr. Else --dry-run and --explain
+    resolve both remotes as the run does, so they refuse a remote the run cannot open,
+    ``remote.push_on_repro``'s included; that key, when it gives a remote, is then named once on
+    stderr, and nothing is pushed. They read the remote's rows through the walk of the run's plan
+    (``status.walk_plan``). Only a one-shot run, and --dry-run and --explain outside those
+    sessions, get the remote they read rows from."""
     from pivot import config
 
-    if watch or serve or tui:
-        if remote_run_cache or push:
-            raise click.UsageError(_REMOTE_OPTIONS_IN_A_SESSION)
-        if (remote_run_cache is None and config.get_remote_run_cache()) or (
-            push is None and config.get_remote_push_on_repro()
-        ):
-            click.echo(_REMOTE_KEYS_IN_A_SESSION, err=True)
-        return None, None
-    if dry_run or explain:
-        option = "--explain" if explain else "--dry-run"
-        if push:
-            why = "it finishes no stage" if explain else "a dry run finishes no stage"
-            raise click.UsageError(f"--push cannot be used with {option}: {why}")
-        if push is None and config.get_remote_push_on_repro():
-            click.echo(
-                f"remote.push_on_repro does not apply to {option}: it pushes nothing", err=True
-            )
-        return remote_run_cache_ref(remote_run_cache), None
-    return remote_run_cache_ref(remote_run_cache), push_ref(push)
+    mode = _remote_mode(watch=watch, serve=serve, tui=tui, dry_run=dry_run, explain=explain)
+    match mode:
+        case _RemoteMode.SESSION:
+            if (remote_run_cache is None and config.get_remote_run_cache()) or (
+                push is None and config.get_remote_push_on_repro()
+            ):
+                click.echo(_REMOTE_KEYS_IN_A_SESSION, err=True)
+            return None, None
+        case _RemoteMode.DRY_RUN | _RemoteMode.EXPLAIN:
+            run_cache_remote = remote_run_cache_ref(remote_run_cache)
+            if push_ref(push) is not None:
+                click.echo(
+                    f"remote.push_on_repro does not apply to {mode.value}: it pushes nothing",
+                    err=True,
+                )
+            return run_cache_remote, None
+        case _RemoteMode.RUN:
+            return remote_run_cache_ref(remote_run_cache), push_ref(push)
 
 
 def row_pushes_line(head: str, pushes: Iterable[RowPush], *, not_committed: bool) -> str:

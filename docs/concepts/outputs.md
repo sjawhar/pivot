@@ -237,8 +237,11 @@ A lock file an earlier Pivot wrote (any `schema_version` below 3; one that
 records a directory lists the directory's files inside it) is read as it is,
 with one warning naming it: each directory it lists stands for its listing, and
 that listing goes into the cache, so nothing reruns or restores differently
-because of how it lists a directory. The next time its stage's lock is written,
-it is written in this format, with its listing files. A lock a newer Pivot wrote
+because of how it lists a directory. `pivot status`, the dry runs, `--explain`,
+`pivot.api.stage_decisions` and the RPC `explain` put nothing into the cache:
+they read that listing where the run's read of the lock puts it. The next time
+its stage's lock is written, it is written in this format, with its listing
+files. A lock a newer Pivot wrote
 is read as missing. A directory `.pvt` an earlier Pivot wrote is read as it is,
 its inline file list standing in for the listing, with one warning; `pivot track
 --force <path>` converts it. A lock or `.pvt` an earlier Pivot wrote may record a single
@@ -457,17 +460,23 @@ key's chain only, and a new file runs the producer and the new chain only.
   run expands afresh. A watch run (`pivot repro --watch`) expands as any run does,
   including the run that follows a reload after an edit to the code or to
   `params.yaml`.
-- **The other commands** (`status`, `list`, `dag`, `checkout`, `verify`,
-  `push`, `pull`, `commit`, `params show`, `params diff`, `repro --dry-run` and
-  `--explain`) expand each mapped stage by the same rule, from the producer's lock
-  and listing, when the producer is current: its lock matches, and its output is
-  in the cache or, with a remote configured, `pivot pull` brings it up to date (its
-  `pivot status` row carries a `recovery`, and so does each stale stage above it).
-  A fresh clone therefore lists every instance before any pull.
-  Until then a mapped stage is *not yet expanded*: `pivot status` shows it
-  (`not_expanded` in `--json`) with what it waits for, `pivot list` lists it under
-  "Mapped stages, not yet expanded" (`templates` in `--json`), and `pivot dag`
-  labels its node. `params show` and `params diff` without targets list each such
+- **The other commands** expand each mapped stage by the same rule, from the
+  producer's lock and listing, when the producer is current. The ones that name
+  an outcome (`status`, `repro --dry-run` and `--explain`, `commit`,
+  `pivot.api.stage_decisions` and the RPC `explain` query) count the
+  producer current only when the skip decision names it `skip`, `restore` or
+  `run_cache`, since a run never pulls. The others (`list`, `dag`, `params show`,
+  `params diff`, `checkout`, `verify`, `push`, `fetch`, `pull`, and an output path
+  target of `repro`) also count it current when, with a remote configured,
+  `pivot pull` brings it up to date (its `pivot status` row carries a `recovery`,
+  and so does each stale stage above it). In a fresh clone with a remote,
+  `pivot list` therefore lists every instance before any pull, while `pivot status`
+  shows each mapped stage waiting on its producer.
+  While its producer is not current, a mapped stage is *not yet expanded*:
+  `pivot status` shows it (`not_expanded` in `--json`) with what it waits for,
+  `pivot list` lists it under "Mapped stages, not yet expanded" (`templates` in
+  `--json`), and `pivot dag` labels its node. `params show` and `params diff`
+  without targets list each such
   mapped stage that takes parameters under the same heading (on stderr beside
   `--json`). `checkout`, `push`, `pull` and `params` refuse a target naming
   it, and `verify` fails it. `pull` first fetches the listing of a current
@@ -520,8 +529,8 @@ key's chain only, and a new file runs the producer and the new chain only.
   adds the field to each current-format instance lock it expands, even when the
   instance skips, and a stage that is no longer an instance, such as a variant
   `p/cut@b` that skips on the lock instance `p/cut@b` left, clears it. The run
-  changes nothing else: no other field of the lock or the record, no generation,
-  no run-cache entry. A `--no-commit` run changes no lock, and no record of a
+  changes nothing else: no other field of the lock or the record, and no
+  run-cache entry. A `--no-commit` run changes no lock, and no record of a
   stage it skips. While a `core.state_dir` move leaves a lock in the project's
   other state directory, Pivot keeps the files that lock names. `pivot status`
   reports the old directory rather than counting those files as removed stages.
@@ -537,20 +546,29 @@ key's chain only, and a new file runs the producer and the new chain only.
   lock and the lock. If a later uncommitted run moved an output, both recorded
   paths are removed. Before it removes anything it reads `p/plan`'s listing again,
   holding the lock a run writing `p/plan` holds, so a key another run brought back
-  meanwhile stays. The cache keeps the objects; once no record names them,
-  `pivot gc` may remove them. The run says so in its expansion line, `p/cut:
+  meanwhile stays; where that listing cannot be read again, or that lock cannot be
+  taken, it removes none of `p/cut`'s instances, warns, and goes on. The cache keeps
+  the objects; once no record names them, `pivot gc` may remove them. The run says
+  so in its expansion line, `p/cut:
   expanded into 2 stages; removed p/cut@b, whose key left the plan` (`removed`
   in the `stages_expanded` event of `--json`, schema version 4). Before that run,
-  `pivot status` lists such an instance as `orphaned`, with `Orphaned: its key
-  left the listing of 'p/plan'; the next run that expands 'p/cut' removes its lock
-  and outputs`, for each mapped stage a run of the same targets expands, and
-  `pivot repro --dry-run` names it under `Would remove:` (`would_remove` in
-  `--json`) and removes nothing. Nothing is removed for a mapped stage that does
+  `pivot status` lists each such instance that a run of the same targets removes
+  as `orphaned`, with `Orphaned: its key left the listing of 'p/plan'; the next run
+  that expands 'p/cut' removes its lock and outputs`, and `pivot repro --dry-run`
+  names it under `Would remove:` (`would_remove` in `--json`) and removes nothing:
+  both name the instances the run's removal takes, as their walk foresees it. An
+  instance the run keeps (one of the refusals below, a lock or record it cannot
+  read, or a removal that fails partway: the run removes the outputs in the order
+  of their paths, then clears the instance's `nocommit:` records, then unlinks its
+  listings and lock, and stops at the first write that fails, keeping the instance
+  without what it removed before) is not listed; its lock and listings count among
+  the files of renamed or removed stages. Nothing is removed for a mapped stage that does
   not expand: in `pivot repro p/plan`, when `p/plan` is stale and fails, when the
   expansion is refused (the dry-run checks the incremental outputs the run checks),
-  and in a `--no-commit` run, which commits no lock. The same eligibility check
-  decides what `pivot status` and the dry-run list; `pivot status p/plan` counts
-  dropped keys' locks among the files of renamed or removed stages instead.
+  and in a `--no-commit` run, which commits no lock. Under fail-fast, another
+  stage's failure can end the run before `p/cut` expands, so an instance `pivot
+  status` lists may stay; with `--keep-going` it is removed. `pivot status p/plan`
+  counts dropped keys' locks among the files of renamed or removed stages instead.
   A `--no-commit` record from an older Pivot records no paths, so the run cannot
   prove which file it owns: it keeps the instance and the record and warns.
   The same refusal applies to a record with
@@ -566,9 +584,10 @@ key's chain only, and a new file runs the producer and the new chain only.
   for a key that left the plan, with the same refusals and warnings. The run
   says so, `p/count: no longer mapped; removed p/count@a, p/count@b, p/count@c`
   (an `instances_removed` event in `--json`, schema version 4). Before that
-  run, `pivot status` lists each as `orphaned`, with `Orphaned: 'p/count' is no
-  longer mapped; the next run of 'p/count' removes its lock and outputs`, and
-  `pivot repro --dry-run` names it under `Would remove:`; a `--no-commit` run, or
+  run, `pivot status` lists each that run removes as `orphaned`, with `Orphaned:
+  'p/count' is no longer mapped; the next run of 'p/count' removes its lock and
+  outputs`, and `pivot repro --dry-run` and `pivot run --dry-run p/count` name it
+  under `Would remove:`; one the run keeps is not listed. A `--no-commit` run, or
   one that does not run `p/count` (`pivot repro p/plan`), removes nothing, and
   `pivot status p/plan` counts their locks among the files of renamed or removed
   stages instead. As for a key that left the plan, a file is one of `p/count`'s

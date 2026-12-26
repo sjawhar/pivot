@@ -45,7 +45,7 @@ def _helper_project(
     (root / ".pivot" / "config.yaml").write_text(
         yaml.safe_dump({"core": {"state_dir": "state"}, "cache": {"dir": cache_value}})
     )
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
     monkeypatch.chdir(root)
     cache = root / cache_value
     assert not os.path.lexists(cache), "precondition: no cache yet"
@@ -83,7 +83,7 @@ def _helper_read_older_lock(root: pathlib.Path, cache: pathlib.Path) -> None:
             }
         )
     )
-    assert stage_lock.read(cache_dir=cache / "files") is not None
+    assert stage_lock.read(cache_dir=cache / "files", foresee=None) is not None
 
 
 def _helper_warnings_of_get_cache_dir(caplog: pytest.LogCaptureFixture) -> list[str]:
@@ -261,7 +261,7 @@ def test_the_project_root_as_cache_gets_no_file_and_no_warning(
     (root / ".pivot" / "config.yaml").write_text(
         yaml.safe_dump({"core": {"state_dir": str(tmp_path / "state")}, "cache": {"dir": "."}})
     )
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
     monkeypatch.chdir(root)
 
     assert _helper_warnings_of_get_cache_dir(caplog) == []
@@ -278,7 +278,7 @@ def test_a_linked_state_directory_keeps_its_cache_the_state_cache(
     root = tmp_path / "project"
     (root / "pivot-state" / "cache" / "files").mkdir(parents=True)
     (root / ".pivot").symlink_to("pivot-state", target_is_directory=True)
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
     monkeypatch.chdir(root)
 
     assert _helper_warnings_of_get_cache_dir(caplog) == []
@@ -296,7 +296,7 @@ def test_a_linked_state_cache_is_a_cache_of_its_own(
     root = tmp_path / "project"
     (root / ".pivot").mkdir(parents=True)
     (root / ".pivot" / "cache").symlink_to("../store", target_is_directory=True)
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
     monkeypatch.chdir(root)
 
     _helper_store_listing(root, root / ".pivot" / "cache")
@@ -334,7 +334,7 @@ def test_make_dirs_creates_the_directory_when_the_cache_path_holds_a_nul_byte(
     root = tmp_path / "project"
     (root / ".pivot").mkdir(parents=True)
     (root / ".pivot" / "config.yaml").write_text(yaml.safe_dump({"cache": {"dir": "a\0b"}}))
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
     monkeypatch.chdir(root)
 
     config.make_dirs(root / ".pivot" / "stages")

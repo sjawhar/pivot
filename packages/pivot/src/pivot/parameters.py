@@ -7,6 +7,7 @@ import difflib
 import errno
 import hashlib
 import hmac
+import io
 import json
 import logging
 import os
@@ -25,6 +26,7 @@ import yaml
 from pivot import display, exceptions, gc_guard, project, registry, yaml_config
 from pivot import state_dir as state_dir_mod
 from pivot.config import models as config_models
+from pivot.storage import lock, workspace
 
 if TYPE_CHECKING:
     import pathlib
@@ -49,9 +51,21 @@ ParamsOverrides = dict[str, dict[str, Any]]
 
 
 def load_params_yaml(
-    pipeline: registry.PipelineLike, path: pathlib.Path | None = None
+    pipeline: registry.PipelineLike,
+    path: pathlib.Path | None = None,
+    *,
+    validate_values: bool = True,
+    foresee: lock.ForeseenStores | None,
 ) -> ParamsOverrides:
     """Load params.yaml from the project root (or ``path``) and check it against ``pipeline``.
+
+    The file is read as the run's step 11 reads it (``engine.start``): from the disk (``foresee``
+    None: the run's own read, and that of a command that models no run, such as ``pivot commit``
+    or ``pivot params show``), or, where a caller models the run (a prediction, or the run-cache
+    walk of ``status.walk_run_cache``), as the run's start leaves it (``foresee``, its one
+    foresight): the bytes a restore of the start wrote there
+    (``state_dir.View.restored``), from the cache as the run's reads leave it, and none where the
+    start removes what the path reaches, a leftover the path links into included.
 
     Keys are qualified stage names (``<pipeline>/<stage>``); a key without ``@...`` applies to
     every variant of that stage. Returns stage_name -> param_dict, or an empty dict when the
@@ -63,24 +77,41 @@ def load_params_yaml(
     template's own name is no key when it holds ``@`` (a variant): its instances read only the
     base name and their own.
 
+    With ``validate_values`` False, a value that a stage's params class rejects is returned as
+    written, for that stage's decision to refuse (``skip.decide``): a stage of the pipeline's
+    own (a variant included), a mapped stage's base key, which each of its instances reads, and
+    an instance's own key, whether or not a run has added the instance, so each instance that
+    reads it is ``cannot_run`` once a run adds it. Every other check stays, and a rejected value
+    whose annotation or value is nested too deep to describe still refuses here, naming its key,
+    as it does with values validated.
+
     Raises:
         ParamsError: The file cannot be read or parsed, or its root is not a mapping.
         PipelineConfigError: A key has no pipeline part, names no stage of a pipeline loaded
             in this run, or maps to something other than parameter values; or a stage's
-            params class rejects the values or field names its keys give it. Every problem
-            is listed, grouped by key in file order. A key for a pipeline not loaded in this
-            run is skipped and logged at debug.
+            params class rejects the values (subject to ``validate_values``) or field names its
+            keys give it. Every problem is listed, grouped by key in file order. A key for a
+            pipeline not loaded in this run is skipped and logged at debug.
     """
     if path is None:
         path = project.get_project_root() / "params.yaml"
 
-    if not path.exists():
+    view = lock.view_of(foresee)
+    restored = view.restored(path)
+    if (restored is None and not state_dir_mod.exists(view, path)) or (
+        restored is not None and not restored.holds()
+    ):
         return {}
     # Parsed here, not in a helper function: a frame between this function and the walk would
     # lower the deepest YAML the base accepts.
     try:
-        with gc_guard.pause_gc(), open(path) as f:
-            data: object = yaml.load(f, Loader=yaml_config.Loader)
+        data_bytes = workspace.read_bytes(
+            view, path, None if foresee is None else foresee.published
+        )
+        with gc_guard.pause_gc():
+            data: object = yaml.load(
+                io.TextIOWrapper(_NamedBytes(data_bytes, str(path))), Loader=yaml_config.Loader
+            )
     except RecursionError:
         raise exceptions.ParamsError(f"Failed to parse {path}: YAML is nested too deep") from None
     except yaml.YAMLError as e:
@@ -131,15 +162,20 @@ def load_params_yaml(
             continue
         if error := _unmatched_key_error(key, valid_keys, loaded):
             key_errors.append(error)
+    # With validate_values False, each stage, template and instance leaves a value its class
+    # rejects to the decision of each stage that reads it; every other check is made here.
+    stages = {name: pipeline.get_stage(name) for name in stage_names}
     checked = [
-        *((name, pipeline.get_stage(name)["params"]) for name in stage_names),
+        *((name, info["params"]) for name, info in stages.items()),
         *((name, pipeline.get_template(name)["info"]["params"]) for name in templates),
         *instance_keys.items(),
     ]
     for stage_name, params in checked:
         if params is None:
             continue
-        for key, message in _override_errors(params, stage_name, result):
+        for key, message in _override_errors(
+            params, stage_name, result, validate_values=validate_values
+        ):
             if message not in errors_by_key[key]:
                 errors_by_key[key].append(message)
     errors = [message for messages in errors_by_key.values() for message in messages]
@@ -148,8 +184,22 @@ def load_params_yaml(
     return result
 
 
+@typing.final
+class _NamedBytes(io.BytesIO):
+    """Bytes read as the file ``name``: PyYAML's error marks name a stream by its ``name``, so
+    a parse error names the params file whether its bytes came from the disk or a restore."""
+
+    def __init__(self, data: bytes, name: str) -> None:
+        super().__init__(data)
+        self.name = name
+
+
 def _override_errors(
-    params: pydantic.BaseModel, stage_name: str, overrides: ParamsOverrides
+    params: pydantic.BaseModel,
+    stage_name: str,
+    overrides: ParamsOverrides,
+    *,
+    validate_values: bool = True,
 ) -> list[tuple[str, str]]:
     """Validate a stage's params with its overrides applied, as a run does.
 
@@ -158,6 +208,12 @@ def _override_errors(
     refused at any depth unless its model sets ``extra="allow"``; the walk in
     ``_merge_overrides`` finds them, so values are then checked with ``extra="ignore"``. When
     that check passes, the walk saw every mapping's model, so it saw every unknown key.
+
+    With ``validate_values`` False no message of that check is returned, so no value is refused:
+    the walk's findings, unknown keys and fields set twice, are all that is returned. Each error
+    is still described, so one nested too deep to describe raises its refusal, which comes before
+    any unknown key, as with ``validate_values``. An unknown key inside a value that check would
+    refuse may go unseen, as it does beside the refusal.
     """
     if not any(key in overrides for key in _override_keys(stage_name)):
         return []
@@ -182,13 +238,11 @@ def _override_errors(
         for error in exc.errors():
             loc = error["loc"]
             key = _override_key(params_cls, stage_name, loc[0] if loc else None, overrides)
-            found.append(
-                (
-                    key,
-                    f"params.yaml key '{key}': "
-                    + _describe_error(params_cls, error, stage_name=stage_name, override_key=key),
-                )
+            message = f"params.yaml key '{key}': " + _describe_error(
+                params_cls, error, stage_name=stage_name, override_key=key
             )
+            if validate_values:
+                found.append((key, message))
     found.extend(
         (key, _unknown_field_message(key, path, owner))
         for key, path, owner in unknown

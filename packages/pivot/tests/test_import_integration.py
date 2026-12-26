@@ -14,7 +14,7 @@ import yaml
 from pivot import exceptions, import_artifact
 from pivot.remote import keys
 from pivot.remote import storage as remote_mod
-from pivot.storage import lock, track
+from pivot.storage import disk, lock, track
 from tests import conftest
 
 if TYPE_CHECKING:
@@ -98,7 +98,7 @@ def test_discover_import_pvt_files_end_to_end(tmp_path: pathlib.Path) -> None:
         track.PvtData(path="another.csv", hash="hash_another", size=200),
     )
 
-    result = track.discover_import_pvt_files(tmp_path)
+    result = track.discover_import_pvt_files(tmp_path, view=disk.DISK, published=None)
 
     assert len(result) == 2, f"Expected 2 import files, got {len(result)}: {list(result.keys())}"
     # Verify all results have source

@@ -11,7 +11,7 @@ import pytest
 from hypothesis import strategies as st
 
 from pivot import ignore, loaders, types
-from pivot.storage import cache, listing, store
+from pivot.storage import cache, disk, listing, store
 from tests import helpers
 
 _PYC_PATTERNS = "*.pyc\n__pycache__/\n"
@@ -66,12 +66,19 @@ def test_hash_directory_with_a_filter_hashes_the_tree_without_the_ignored_files(
     _helper_source_tree(clean, bytecode=False)
 
     filtered = cache.hash_directory(
-        root, ignored=_helper_member_filter(tmp_path, "src", _PYC_PATTERNS)
+        root,
+        ignored=_helper_member_filter(tmp_path, "src", _PYC_PATTERNS),
+        view=disk.DISK,
+        published=None,
     )
 
     assert [entry["relpath"] for entry in filtered["listing"]["files"]] == ["grade.py", "pkg/m.py"]
-    assert filtered == cache.hash_directory(clean), "Same hash as the tree with no bytecode"
-    assert cache.hash_directory(root) != filtered, "Without the filter every file counts"
+    assert filtered == cache.hash_directory(clean, view=disk.DISK, published=None), (
+        "Same hash as the tree with no bytecode"
+    )
+    assert cache.hash_directory(root, view=disk.DISK, published=None) != filtered, (
+        "Without the filter every file counts"
+    )
 
 
 def test_hash_directory_with_a_filter_that_names_nothing_gives_the_whole_hash(
@@ -82,10 +89,13 @@ def test_hash_directory_with_a_filter_that_names_nothing_gives_the_whole_hash(
     _helper_source_tree(root, bytecode=False)
 
     filtered = cache.hash_directory(
-        root, ignored=_helper_member_filter(tmp_path, "src", _PYC_PATTERNS)
+        root,
+        ignored=_helper_member_filter(tmp_path, "src", _PYC_PATTERNS),
+        view=disk.DISK,
+        published=None,
     )
 
-    assert filtered == cache.hash_directory(root)
+    assert filtered == cache.hash_directory(root, view=disk.DISK, published=None)
 
 
 def test_hash_directory_never_enters_an_ignored_directory(
@@ -106,7 +116,7 @@ def test_hash_directory_never_enters_an_ignored_directory(
     monkeypatch.setattr(os, "scandir", recording_scandir)
     member_filter = _helper_member_filter(tmp_path, "src", ".venv/\n")
 
-    _ = cache.hash_directory(root, ignored=member_filter)
+    _ = cache.hash_directory(root, ignored=member_filter, view=disk.DISK, published=None)
 
     assert listed, "The walk lists the directory"
     assert not [path for path in listed if ".venv" in path], listed
@@ -125,6 +135,8 @@ def test_hash_directory_leaves_out_an_ignored_symlink_without_warning(
             root,
             ignored=_helper_member_filter(tmp_path, "src", _PYC_PATTERNS),
             warn_left_out_symlinks=True,
+            view=disk.DISK,
+            published=None,
         )
 
     assert "link.pyc" not in caplog.text
@@ -188,8 +200,11 @@ def test_filter_listing_of_the_whole_listing_equals_the_filtered_walk(
         hypothesis.assume(member_filter is not None)
         assert member_filter is not None
 
-        walked = cache.hash_directory(root, ignored=member_filter)
-        recorded = cache.filter_listing(cache.hash_directory(root)["listing"], member_filter)
+        walked = cache.hash_directory(root, ignored=member_filter, view=disk.DISK, published=None)
+        recorded = cache.filter_listing(
+            cache.hash_directory(root, view=disk.DISK, published=None)["listing"],
+            member_filter,
+        )
 
         assert recorded == walked
 
@@ -218,9 +233,13 @@ def test_workspace_store_leaves_ignored_files_out_of_a_directory_input(
     _helper_source_tree(clean, bytecode=False)
     workspace = store.WorkspaceStore(project, "p", {"server": "tasks/server"})
 
-    dep_hash = workspace.hash_artifact(_helper_ref("server", None, types.ArtifactTag.INPUT))
+    dep_hash = workspace.hash_artifact(
+        _helper_ref("server", None, types.ArtifactTag.INPUT),
+        view=disk.DISK,
+        published=None,
+    )
 
-    assert dep_hash == cache.hash_directory(clean)["record"]
+    assert dep_hash == cache.hash_directory(clean, view=disk.DISK, published=None)["record"]
 
 
 def test_workspace_store_hashes_a_directory_output_whole_as_a_dependency(
@@ -234,13 +253,20 @@ def test_workspace_store_hashes_a_directory_output_whole_as_a_dependency(
     output = workspace.prepare_output(ref)
     _helper_source_tree(output, bytecode=True)
 
-    dep_hash = workspace.hash_artifact(ref)
+    dep_hash = workspace.hash_artifact(ref, view=disk.DISK, published=None)
     recorded = helpers.commit_output(workspace, ref, output)
 
-    assert dep_hash == recorded == cache.hash_directory(output)["record"]
+    assert (
+        dep_hash
+        == recorded
+        == cache.hash_directory(output, view=disk.DISK, published=None)["record"]
+    )
     assert types.is_dir_hash(dep_hash)
     assert "pkg/__pycache__/m.cpython-312.pyc" in [
-        entry["relpath"] for entry in cache.hash_directory(output)["listing"]["files"]
+        entry["relpath"]
+        for entry in cache.hash_directory(output, view=disk.DISK, published=None)["listing"][
+            "files"
+        ]
     ]
 
 
@@ -254,11 +280,13 @@ def test_recorded_input_hash_is_the_hash_of_the_input_holding_that_record(
     _helper_source_tree(source, bytecode=True)
     workspace = store.WorkspaceStore(tmp_path, "p", {})
     ref = _helper_ref("src", None, types.ArtifactTag.INPUT)
-    tracked = cache.hash_directory(source)
+    tracked = cache.hash_directory(source, view=disk.DISK, published=None)
 
-    from_record = workspace.recorded_input_hash(ref, tracked["record"], lambda: tracked["listing"])
+    from_record = workspace.recorded_input_hash(
+        ref, tracked["record"], lambda: tracked["listing"], view=disk.DISK, published=None
+    )
 
-    assert from_record == workspace.hash_artifact(ref)
+    assert from_record == workspace.hash_artifact(ref, view=disk.DISK, published=None)
     assert from_record != tracked["record"]
 
 
@@ -270,14 +298,18 @@ def test_recorded_input_hash_keeps_an_output_hash_without_reading_its_listing(
     workspace = store.WorkspaceStore(tmp_path, "p", {})
     directory = tmp_path / "tree"
     _helper_source_tree(directory, bytecode=True)
-    whole = cache.hash_directory(directory)["record"]
+    whole = cache.hash_directory(directory, view=disk.DISK, published=None)["record"]
 
     def unread() -> listing.DirListing:
         raise AssertionError("a directory with no filter must not read its listing")
 
     assert (
         workspace.recorded_input_hash(
-            _helper_ref("p/o", None, types.ArtifactTag.DIRECTORY), whole, unread
+            _helper_ref("p/o", None, types.ArtifactTag.DIRECTORY),
+            whole,
+            unread,
+            view=disk.DISK,
+            published=None,
         )
         == whole
     )

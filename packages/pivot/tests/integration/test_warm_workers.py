@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 import uuid
+import zipfile
 from typing import TYPE_CHECKING, Any, cast
 
 import anyio
@@ -42,6 +43,7 @@ if TYPE_CHECKING:
     from multiprocessing.process import BaseProcess
 
     from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
+    from pytest_mock import MockerFixture
 
     from pivot.engine.types import InputEvent
     from pivot.registry import PipelineLike
@@ -413,6 +415,79 @@ def test_deleted_worker_module_restarts_instead_of_reusing_cached_code(
         sys.modules.pop(module_name, None)
 
 
+def _helper_write_archive(archive: pathlib.Path, module_name: str, value: str) -> None:
+    """`archive`, a ZIP file holding module `module_name`, whose `value()` gives `value`, and the
+    module `<module_name>_helper` it imports."""
+    with zipfile.ZipFile(archive, "w") as written:
+        written.writestr(
+            f"{module_name}.py",
+            f"import {module_name}_helper\n\n\ndef value() -> str:\n"
+            + f"    return {module_name}_helper.VALUE\n",
+        )
+        written.writestr(f"{module_name}_helper.py", f"VALUE = {value!r}\n")
+
+
+def _helper_rewrite_archive(archive: pathlib.Path, module_name: str) -> None:
+    """Write `archive` again, its module giving a longer value."""
+    _helper_write_archive(archive, module_name, "bravo, written longer")
+
+
+def _helper_leave_archive(_archive: pathlib.Path, _module_name: str) -> None:
+    """Leave `archive` as it was written."""
+
+
+@pytest.mark.parametrize(
+    ("edit", "replaced", "archive_reads"),
+    [
+        pytest.param(_helper_rewrite_archive, (True, "bravo, written longer"), 2, id="edited"),
+        pytest.param(_helper_leave_archive, (False, "alpha"), 1, id="unchanged"),
+    ],
+)
+def test_an_edit_of_an_archive_a_worker_imported_from_replaces_it_before_the_next_run(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+    edit: Callable[[pathlib.Path, str], None],
+    replaced: tuple[bool, str],
+    archive_reads: int,
+) -> None:
+    """A worker runs a function of a module that zipimport loads from `lib.zip` on the search
+    path, with a second module it imports from there, each reporting its file as
+    `<archive>/<member>`, a path no stat reaches. An edit of the archive replaces that worker
+    before the next run, which then runs the module's new code; with the archive unchanged, the
+    next run reuses the worker. The next run's start reads the archive once to tell whether it
+    changed, and once more to stamp it for fresh workers, however many modules came from it."""
+    module_name = f"warm_archive_{uuid.uuid4().hex}"
+    archive = tmp_path / "lib.zip"
+    _helper_write_archive(archive, module_name, "alpha")
+    monkeypatch.syspath_prepend(str(archive))
+    module = importlib.import_module(module_name)
+    executor_core.restart_workers(1, idle_timeout_s=None)
+    pool = WorkerPool()
+    try:
+        _helper_start_run(pool, 1)
+        first_pid, first_value, files = pool.submit(
+            _helper_call_user_function, module.value
+        ).result(timeout=60)
+        pool.record_user_code_files(files)
+        members = {str(archive / f"{module_name}{end}.py") for end in ("", "_helper")}
+        assert (first_value, members <= set(files)) == ("alpha", True)
+
+        edit(archive, module_name)
+        pool.end_run()
+        reads = mocker.spy(pathlib.Path, "read_bytes")
+        _helper_start_run(pool, 1)
+        read = [call for call in reads.call_args_list if call.args[0] == archive]
+        second_pid, second_value, _ = pool.submit(_helper_call_user_function, module.value).result(
+            timeout=60
+        )
+        assert (second_pid != first_pid, second_value, len(read)) == (*replaced, archive_reads)
+    finally:
+        pool.shutdown()
+        sys.modules.pop(module_name, None)
+        sys.modules.pop(f"{module_name}_helper", None)
+
+
 def test_edit_that_keeps_file_timestamps_restarts_before_next_run(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -703,7 +778,9 @@ async def test_exception_exit_stops_running_workers_before_hard_cancel_returns(
                 eng.add_source(source)
                 await eng.run(exit_on_completion=False)
         assert raised.group_contains(RuntimeError, match="source failed mid-run")
-        assert len(survivors) == 1, "the exception exit should hard-cancel the pool"
+        # The run's end stops its workers before it lets go of their artifact locks; the exit's
+        # own call then finds no worker to stop
+        assert survivors, "the exception exit should hard-cancel the pool"
         assert source is not None
         stage_pids = {int((markers / f"{stage}.pid").read_text()) for stage in stages}
         assert stage_pids <= source.workers, "each stage should run on one of the pool's workers"

@@ -1,14 +1,16 @@
-"""Each in-process CLI invocation that resolves the state directory reports an ignored global
-`core.state_dir` once, whatever earlier invocations in the same process did.
+"""In-process CLI invocations that resolve the state directory report an ignored global
+`core.state_dir` once per process while the global config file is unchanged on disk.
 
-The resolved state directory lives as long as one invocation, as the warning record does, so a
-repeated command, or a command after a `-q` one, resolves the state directory again and warns
-again; `-q` silences only its own invocation. `test_state_dir_warnings_per_invocation.py` covers
-`config get core.state_dir`, which warns without resolving the state directory.
+A repeated command, or a command after a `-q` one, resolves the state directory again, and warns
+only when no earlier invocation printed the warning for the file as it is now: `-q` prints
+nothing and so marks nothing given, and an edit of the file makes the next invocation warn
+again. `test_state_dir_warnings_per_invocation.py` covers `config get core.state_dir`, which
+warns without resolving the state directory.
 """
 
 from __future__ import annotations
 
+import os
 import subprocess
 from typing import TYPE_CHECKING
 
@@ -53,7 +55,7 @@ def project_with_global_state_dir(
     (root / "pipeline.py").write_text(_PIPELINE)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.chdir(root)
-    project._project_root_cache = None
+    project.forget_root()
     return root
 
 
@@ -73,14 +75,28 @@ def _notices_per_invocation(
 @pytest.mark.parametrize(
     ("steps", "expected"),
     [
-        pytest.param((("list",), ("list",)), [1, 1], id="list-then-list"),
-        pytest.param((("status",), ("status",)), [1, 1], id="status-then-status"),
-        pytest.param((("list",), ("status",)), [1, 1], id="list-then-status"),
+        pytest.param((("list",), ("list",)), [1, 0], id="list-then-list"),
+        pytest.param((("status",), ("status",)), [1, 0], id="status-then-status"),
+        pytest.param((("list",), ("status",)), [1, 0], id="list-then-status"),
         pytest.param((("-q", "list"), ("list",)), [0, 1], id="quiet-list-then-list"),
         pytest.param((("list",), ("-q", "list")), [1, 0], id="list-then-quiet-list"),
     ],
 )
-def test_each_invocation_that_uses_state_warns_once(
+def test_an_unchanged_global_file_warns_once_per_process(
     capsys: pytest.CaptureFixture[str], steps: Sequence[Sequence[str]], expected: list[int]
 ) -> None:
     assert _notices_per_invocation(capsys, steps) == expected
+
+
+def test_an_edited_global_file_warns_again(
+    capsys: pytest.CaptureFixture[str], project_with_global_state_dir: pathlib.Path
+) -> None:
+    """After an edit of the global config file, the next invocation names it again."""
+    global_config = project_with_global_state_dir.parent / "home" / ".config" / "pivot"
+    path = global_config / "config.yaml"
+    os.utime(path, ns=(1_000_000_000, 1_000_000_000))
+    before = _notices_per_invocation(capsys, [("list",), ("list",)])
+    os.utime(path, ns=(2_000_000_000, 2_000_000_000))
+    after = _notices_per_invocation(capsys, [("list",)])
+
+    assert (before, after) == ([1, 0], [1])

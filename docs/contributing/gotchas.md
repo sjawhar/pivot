@@ -142,7 +142,8 @@ Copy mode prevents in-place changes from corrupting the cached version.
 ### Path Strategies in StateDB
 
 - File-hash keys are the absolute path as given, with no symlink followed; the entry's `(mtime_ns, size, device, inode)` from `stat()` decides whether a cached hash still applies. Never add ctime: a new hard link changes it
-- Generation keys are the artifact identity, not a path
+- Skip decisions use `pivot.skip.decide`: compare the lock, then an eligible local row,
+  then a requested remote row only when no local row is filed. Workers never decide skips
 
 ### Atomic Writes: Track fd Closure
 

@@ -5,11 +5,13 @@ from __future__ import annotations
 import pathlib
 from typing import TYPE_CHECKING
 
+import pytest
+
 from conftest import isolated_pivot_dir
 from pivot import cli
 
 if TYPE_CHECKING:
-    from click.testing import CliRunner
+    from click.testing import CliRunner, Result
 
 
 def _write_input(content: str = "data") -> None:
@@ -125,14 +127,29 @@ def test_explain_flag_in_help(runner: CliRunner) -> None:
     assert "--explain" in result.output
 
 
-def test_explain_no_stages(runner: CliRunner, tmp_path: pathlib.Path) -> None:
-    """repro --explain with no pipeline errors with appropriate message."""
-    with isolated_pivot_dir(runner, tmp_path):
-        result = runner.invoke(cli.cli, ["repro", "--explain"])
+def _ended(result: Result) -> tuple[int, str]:
+    """A command's exit code, and its stderr from its first ``Error:`` (empty without one)."""
+    stderr = result.stderr
+    return result.exit_code, stderr[stderr.find("Error:") :] if "Error:" in stderr else ""
 
-        assert result.exit_code != 0
-        # Either "No pipeline found" or "No Pipeline in context" depending on discovery path
-        assert "pipeline" in result.output.lower()
+
+@pytest.mark.parametrize(
+    "mode", [pytest.param((), id="text"), pytest.param(("--json",), id="json")]
+)
+def test_explain_no_stages(
+    runner: CliRunner, tmp_path: pathlib.Path, mode: tuple[str, ...]
+) -> None:
+    """With no pipeline, `pivot repro` refuses before anything runs, and repro --explain and
+    --dry-run refuse alike, in text and in JSON mode."""
+    with isolated_pivot_dir(runner, tmp_path):
+        ran = _ended(runner.invoke(cli.cli, ["repro", *mode]))
+        predicted = {
+            flag: _ended(runner.invoke(cli.cli, ["repro", *mode, flag]))
+            for flag in ("--explain", "--dry-run")
+        }
+
+    assert ran[0] == 1 and "pipeline" in ran[1].lower(), ran
+    assert predicted == {"--explain": ran, "--dry-run": ran}
 
 
 def test_explain_flag_works(runner: CliRunner, tmp_path: pathlib.Path) -> None:

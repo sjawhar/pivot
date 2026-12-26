@@ -44,7 +44,17 @@ import pytest
 import yaml
 from tests import helpers
 
-from pivot import discovery, exceptions, executor, fingerprint, loaded_source, project
+from pivot import (
+    discovery,
+    exceptions,
+    executor,
+    fingerprint,
+    loaded_source,
+    project,
+    stage_code,
+    view_finder,
+)
+from pivot import types as pivot_types
 from pivot.executor import core as executor_core
 from pivot.storage import store as store_mod
 
@@ -52,8 +62,11 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Sequence
 
     from pytest_mock import MockerFixture
+    from tests import conftest
 
     from pivot.registry import PipelineLike
+
+pytestmark = pytest.mark.usefixtures("fact_check")
 
 _PLAIN = "def plain() -> str:\n    return __file__\n"
 _ANOTHER_FILE = "in this process, but a worker would import"
@@ -780,12 +793,14 @@ def test_a_confirmation_is_kept_per_sys_path(
         (tmp_path / directory).mkdir()
         (tmp_path / directory / "wi_ck.py").write_text(_PLAIN)
         monkeypatch.setattr(sys, "path", [str(tmp_path / directory), *base])
-        results, failure = loaded_source._confirm(["wi_ck"])
+        results, failure = loaded_source._confirm(
+            ["wi_ck"], view_finder.OverlayRecords({}, (), None), None
+        )
         assert failure is None
         reports.append(results["wi_ck"])
 
     assert reports == [
-        ("file", str((tmp_path / directory / "wi_ck.py").resolve()))
+        (("file", str((tmp_path / directory / "wi_ck.py").resolve())), False)
         for directory in ("first", "second")
     ]
 
@@ -794,7 +809,7 @@ def test_a_confirmation_that_cannot_run_fails_on_the_prediction(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """When the confirming interpreter fails, the prediction decides, and the error says the
-    confirmation did not run."""
+    confirmation gave no answer."""
     monkeypatch.setattr(loaded_source, "_CONFIRM_PROGRAM", "raise SystemExit(3)\n")
     _held("wi_fail", tmp_path / "program" / "wi_fail.py", monkeypatch)
     pipeline = helpers.discover_project(
@@ -804,7 +819,9 @@ def test_a_confirmation_that_cannot_run_fails_on_the_prediction(
         _pipeline("import wi_fail", "wi_fail.plain()"),
     )
 
-    with pytest.raises(exceptions.PivotError, match=r"could not start an interpreter.+\(exit 3"):
+    with pytest.raises(
+        exceptions.PivotError, match=r"got no answer from the interpreter.+\(exit 3"
+    ):
         pipeline.ensure_fingerprint("p/use")
 
 
@@ -1123,10 +1140,12 @@ def _helper_sent_submodules(
 ) -> tuple[types.ModuleType | str, ...] | None:
     """What the coordinator sends with stage `p/use` of the project at `root`
     (`WorkerStageInfo.sent_submodules`, None for nothing) in the engine run whose trial pickles
-    `pickle_trials` records."""
+    `pickle_trials` records, as it sends the stage to a worker (`add_sent_submodules`)."""
+    stage_info = pipeline.get_stage("p/use")
+    code = stage_code.stage_code(pipeline, stage_info, root, foresee=None)
     info = executor_core.prepare_worker_info(
-        pipeline.get_stage("p/use"),
-        pipeline,
+        stage_info,
+        code,
         overrides={},
         run_id="run",
         force=False,
@@ -1140,8 +1159,8 @@ def _helper_sent_submodules(
             input_bindings=pipeline.input_bindings,
             checkout_modes=[],
         ),
-        pickle_trials=pickle_trials,
     )
+    executor_core.add_sent_submodules(info, code, pickle_trials)
     return info.get("sent_submodules")
 
 
@@ -1426,19 +1445,20 @@ def test_a_module_every_interpreter_imports_at_startup_is_the_one_its_worker_run
     assert confirm.call_count == 1
 
 
-def test_a_module_from_another_file_fails_the_run_before_a_worker_runs_it(
+def test_a_module_from_another_file_fails_its_stage_before_a_worker_runs_it(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The run fails at fingerprinting: no worker runs the project's file under a fingerprint of
-    the program's."""
+    """The stage fails at fingerprinting, alone, with that error: no worker runs the project's
+    file under a fingerprint of the program's."""
     _held("wi_run", tmp_path / "program" / "wi_run.py", monkeypatch)
     helpers.discover_project(
         tmp_path, monkeypatch, {"wi_run.py": _PLAIN}, _pipeline("import wi_run", "wi_run.plain()")
     )
 
-    with pytest.raises(exceptions.PivotError, match=_ANOTHER_FILE):
-        executor.run()
+    results = executor.run()
 
+    assert results["p/use"]["status"] == pivot_types.StageStatus.FAILED, results
+    assert _ANOTHER_FILE in results["p/use"]["reason"], results
     assert not (tmp_path / "project" / "data" / "p" / "use.txt").exists()
 
 
@@ -1663,35 +1683,61 @@ def test_an_expanded_instances_output_loader_module_is_compared(
     assert f"module 'wi_mq' is {held.resolve()} in this process" in str(instance.value)
 
 
-@pytest.mark.parametrize(
-    ("mapped", "stage", "output"),
-    [
-        pytest.param(False, "p/use", "use.txt", id="static-stage"),
-        pytest.param(True, "p/cut@a", "cut@a.txt", id="mapped-instance"),
-    ],
-)
-def test_a_stage_after_its_producer_whose_module_is_another_file_fails_the_run(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mapped: bool, stage: str, output: str
+def test_a_static_stage_whose_module_is_another_file_fails_alone_after_its_producer(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The producer runs; the run then reaches the stage that reads the program's `wi_mr`, the
-    static `p/use` or the instance `p/cut@a` the run adds, and fails at its fingerprint the same
-    way: no worker runs the root's `wi_mr` under a fingerprint of the program's."""
+    """The static `p/use` reads the program's `wi_mr`: the producer runs, then `p/use`'s
+    fingerprint fails inside its own step, so it fails alone with that error, as
+    ``Pipeline.ensure_fingerprint`` gives it, and no worker runs the root's `wi_mr` under a
+    fingerprint of the program's."""
     _held("wi_mr", tmp_path / "program" / "wi_mr.py", monkeypatch)
-    helpers.discover_project(
+    pipeline = helpers.discover_project(
         tmp_path,
         monkeypatch,
         {"wi_mr.py": _PLAIN, **_PLAN},
-        _mapped_pipeline("wi_mr", mapped=mapped, static=not mapped),
+        _mapped_pipeline("wi_mr", mapped=False, static=True),
     )
     data = tmp_path / "project" / "data" / "p"
 
-    # The engine's task group wraps the refusal of a stage that starts after another finishes
-    refusal = pytest.RaisesExc(exceptions.PivotError, match=f"Stage '{stage}'.*{_ANOTHER_FILE}")
-    with pytest.RaisesGroup(refusal, allow_unwrapped=True):
-        executor.run()
+    results = executor.run()
 
+    with pytest.raises(exceptions.PivotError, match=_ANOTHER_FILE) as refused:
+        pipeline.ensure_fingerprint("p/use")
+    assert (results["p/use"]["status"], results["p/use"]["reason"]) == (
+        pivot_types.StageStatus.FAILED,
+        exceptions.describe_error(refused.value),
+    ), results
     assert (data / "plan" / "a.yaml").exists()
-    assert not (data / output).exists()
+    assert not (data / "use.txt").exists()
+
+
+def test_an_instance_whose_module_is_another_file_fails_alone_after_its_producer(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The instance `p/cut@a`, which the run adds once its producer has run, reads the program's
+    `wi_mr`: its fingerprint fails inside its own step, so it fails alone with that error, as
+    ``Pipeline.ensure_fingerprint`` gives it, and no worker runs the root's `wi_mr` under a
+    fingerprint of the program's."""
+    _held("wi_mr", tmp_path / "program" / "wi_mr.py", monkeypatch)
+    pipeline = helpers.discover_project(
+        tmp_path,
+        monkeypatch,
+        {"wi_mr.py": _PLAIN, **_PLAN},
+        _mapped_pipeline("wi_mr", mapped=True, static=False),
+    )
+    data = tmp_path / "project" / "data" / "p"
+
+    results = executor.run()
+
+    assert pipeline.expand_template("p/cut", [("a", "a.yaml")]) == ["p/cut@a"]
+    with pytest.raises(exceptions.PivotError, match=_ANOTHER_FILE) as refused:
+        pipeline.ensure_fingerprint("p/cut@a")
+    assert (results["p/cut@a"]["status"], results["p/cut@a"]["reason"]) == (
+        pivot_types.StageStatus.FAILED,
+        exceptions.describe_error(refused.value),
+    ), results
+    assert (data / "plan" / "a.yaml").exists()
+    assert not (data / "cut@a.txt").exists()
 
 
 # Library code a stage reaches, recorded by name ------------------------------------------------
@@ -2286,3 +2332,21 @@ def test_a_lock_records_no_byname_entry_of_a_user_loader_that_reads_a_library(
         "out:p/use:plain:loader:pipeline.Writes:save",
     } <= recorded, recorded
     assert [key for key in recorded if "byname" in key] == [], recorded
+
+
+_SETTLED = (
+    "import json\n\nfrom pivot import Pipeline, stage\n\n\n"
+    + "@stage\ndef use() -> str:\n    return json.dumps(1)\n\n\n"
+    + 'with Pipeline("p") as pipeline:\n    use()\n'
+)
+
+
+def test_a_settle_after_a_note_that_changed_nothing_takes_worker_lookups_by_their_facts(
+    settled_around_a_note: Callable[[str], None], fact_check: conftest.FactCheck
+) -> None:
+    """A stage reads a library module by name, so its check asks where a worker imports it. A
+    run's settle after a note that changed nothing takes that lookup by its facts, which this
+    file's check mode compares with the lookup made in full."""
+    settled_around_a_note(_SETTLED)
+
+    assert fact_check.compared >= 1, "check mode compared no lookup taken by its facts"

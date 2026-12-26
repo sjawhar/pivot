@@ -14,10 +14,12 @@ import pytest
 import xxhash
 import yaml
 
-from pivot import exceptions, project, types, yaml_config
+from pivot import config, exceptions, project, types, yaml_config
 from pivot.cli import _checkout_restore
 from pivot.remote import sync as transfer
-from pivot.storage import cache, listing, lock, ownership, restore, state, track
+from pivot.show import common as show_common
+from pivot.show import selection
+from pivot.storage import cache, disk, listing, lock, ownership, restore, state, track
 from pivot.types import DirHash, DirManifestEntry, FileHash, TransferResult
 from tests import deep_input_support, recursion_gc_cases, recursion_gc_support
 
@@ -96,10 +98,17 @@ def _tree(root: pathlib.Path) -> list[str]:
     return sorted(path.relative_to(root).as_posix() for path in root.rglob("*"))
 
 
-def _own_restore(path: pathlib.Path, output_hash: FileHash) -> ownership.ForcedRestore:
-    """What a tracked path's restore to its own place replaces (``restore._restore_targets``)."""
+def _own_restore(
+    path: pathlib.Path, output_hash: FileHash, objects: pathlib.Path
+) -> ownership.ForcedRestore:
+    """What a tracked path's restore to its own place replaces (``restore._restore_targets``),
+    reading the cache at ``objects`` (the object root) as it stands."""
     return ownership.ForcedRestore(
-        replacement=ownership.tracked_restore(path), restored=output_hash, claims=None
+        replacement=ownership.tracked_restore(path),
+        restored=output_hash,
+        claims=None,
+        published=cache.Published(objects),
+        view=disk.DISK,
     )
 
 
@@ -148,7 +157,7 @@ def _hold_checkout_restore(
             [cache.CheckoutMode.COPY],
             _checkout_restore.CheckoutBehavior.FORCE,
             state_dir,
-            target=_own_restore(path, output_hash),
+            target=_own_restore(path, output_hash, cache_dir),
         )
         result_queue.put(("checkout", outcome.result))
     finally:
@@ -172,7 +181,7 @@ def _get_while_checkout_restores(
         cache_dir=cache_dir,
         checkout_modes=[cache.CheckoutMode.COPY],
         force=True,
-        target=_own_restore(path, output_hash),
+        target=_own_restore(path, output_hash, cache_dir / "files"),
         remote_factory=_helper_unused_remote,
     )
     result_queue.put(("get", result["status"]))
@@ -181,6 +190,13 @@ def _get_while_checkout_restores(
 # =============================================================================
 # _parse_lock_data_from_bytes Tests
 # =============================================================================
+
+
+def _helper_parse_lock(content: bytes) -> lock.CommittedLock | None:
+    """``content`` parsed as the lock `.pivot/stages/p/s.lock` at HEAD, commit ``c0ffee``."""
+    return restore._parse_lock_data_from_bytes(
+        content, rel_path=".pivot/stages/p/s.lock", rev="HEAD", commit="c0ffee"
+    )
 
 
 def test_parse_lock_data_from_bytes_valid() -> None:
@@ -202,7 +218,7 @@ outs:
     hash: 0789000000000000
     isexec: true
 """
-    result = restore._parse_lock_data_from_bytes(content)
+    result = _helper_parse_lock(content)
 
     assert result is not None
     assert result.listings == {}
@@ -214,7 +230,7 @@ def test_parse_lock_data_from_bytes_invalid() -> None:
     """Returns None for invalid YAML or YAML missing 'outs' key."""
     content = b"not: valid: yaml: content"
 
-    result = restore._parse_lock_data_from_bytes(content)
+    result = _helper_parse_lock(content)
 
     # Either invalid YAML returns None, or valid YAML without 'outs' returns None
     assert result is None
@@ -227,7 +243,7 @@ schema_version: 3
 code_manifest:
   func:main: abc123
 """
-    result = restore._parse_lock_data_from_bytes(content)
+    result = _helper_parse_lock(content)
 
     assert result is None
 
@@ -252,7 +268,7 @@ outs:
         isexec: false
     empty_dirs: [logs]
 """
-    result = restore._parse_lock_data_from_bytes(content)
+    result = _helper_parse_lock(content)
 
     assert result is not None
     members = listing.DirListing(
@@ -296,7 +312,7 @@ outs:
         isexec: false
 """.encode()
 
-    assert restore._parse_lock_data_from_bytes(content) is None
+    assert _helper_parse_lock(content) is None
 
 
 # =============================================================================
@@ -856,7 +872,7 @@ def test_restore_stage_directory_output_from_listing_beside_lock(
     assert messages == [f"Restored: {output_path} (from cache)"]
     assert _tree(output_path) == ["a.txt", "empty", "sub", "sub/b.txt"]
     assert (output_path / "sub" / "b.txt").read_bytes() == b"file 2 content"
-    assert cache.hash_directory(output_path)["record"] == record, (
+    assert cache.hash_directory(output_path, view=disk.DISK, published=None)["record"] == record, (
         "The restored directory should hash to the record its lock holds"
     )
 
@@ -1297,7 +1313,7 @@ def test_restore_file_force_keeps_existing_output_until_cache_swap(
         cache_dir=cache_dir,
         checkout_modes=[cache.CheckoutMode.COPY],
         force=True,
-        target=_own_restore(target, FileHash(hash=file_hash, isexec=False)),
+        target=_own_restore(target, FileHash(hash=file_hash, isexec=False), cache_dir / "files"),
         remote_factory=_helper_unused_remote,
     )
 
@@ -1331,9 +1347,10 @@ def test_restore_directory_from_committed_listing(
     assert messages == [f"Restored: {output_path} (from cache)"]
     assert _tree(output_path) == ["a.txt", "empty", "sub", "sub/b.txt"]
     assert (output_path / "a.txt").read_bytes() == b"file 1 content"
-    assert cache.hash_directory(output_path)["record"] == hashed["record"], (
-        "The restored directory should hash to the record its .pvt holds"
-    )
+    assert (
+        cache.hash_directory(output_path, view=disk.DISK, published=None)["record"]
+        == hashed["record"]
+    ), "The restored directory should hash to the record its .pvt holds"
 
 
 def test_restore_directory_from_cache_listing_object(
@@ -1355,9 +1372,10 @@ def test_restore_directory_from_cache_listing_object(
     assert success, f"Expected success, got messages: {messages}"
     assert messages == [f"Restored: {output_path} (from cache)"]
     assert _tree(output_path) == ["a.txt", "empty", "sub", "sub/b.txt"]
-    assert cache.hash_directory(output_path)["record"] == hashed["record"], (
-        "The restored directory should hash to the record its .pvt holds"
-    )
+    assert (
+        cache.hash_directory(output_path, view=disk.DISK, published=None)["record"]
+        == hashed["record"]
+    ), "The restored directory should hash to the record its .pvt holds"
 
 
 def test_restore_directory_from_older_inline_pvt(
@@ -1388,9 +1406,10 @@ def test_restore_directory_from_older_inline_pvt(
 
     assert success, f"Expected success, got messages: {messages}"
     assert messages == [f"Restored: {output_path} (from cache)"]
-    assert cache.hash_directory(output_path)["record"] == hashed["record"], (
-        "The restored directory should hold exactly what the inline list records"
-    )
+    assert (
+        cache.hash_directory(output_path, view=disk.DISK, published=None)["record"]
+        == hashed["record"]
+    ), "The restored directory should hold exactly what the inline list records"
     assert pvt_path.read_bytes() == old_bytes, "A restore never rewrites an older .pvt"
     assert not listing.tracked_listing_path(pvt_path).exists(), (
         "A restore never converts an older .pvt to a listing file"
@@ -1585,9 +1604,10 @@ def test_restore_directory_force_replaces_existing_directory_with_listed_members
 
     assert success, f"Expected success, got messages: {messages}"
     assert _tree(output_path) == ["a.txt", "empty", "sub", "sub/b.txt"]
-    assert cache.hash_directory(output_path)["record"] == hashed["record"], (
-        "The restored directory should hold exactly what its listing records"
-    )
+    assert (
+        cache.hash_directory(output_path, view=disk.DISK, published=None)["record"]
+        == hashed["record"]
+    ), "The restored directory should hold exactly what its listing records"
     assert sorted(path.name for path in repo_path.iterdir()) == siblings, (
         "No temporary or backup copy should be left beside the directory"
     )
@@ -1618,8 +1638,15 @@ def test_restore_file_records_pvt_members_before_writing_them(
         replacement=ownership.stage_output(target, "b/tree"),
         restored=output_hash,
         claims=lambda: ownership.StageClaims(
-            locked={}, no_commit={}, recorder=record, cache_dir=None
+            locked={},
+            no_commit={},
+            recorder=record,
+            cache_dir=None,
+            published=cache.Published(None),
+            view=disk.DISK,
         ),
+        published=cache.Published(cache_dir / "files"),
+        view=disk.DISK,
     )
 
     result = restore.restore_file(
@@ -1678,10 +1705,19 @@ def test_swap_refusal_judges_the_moved_entry_and_names_files_under_the_target(
     locked = listing.record_of(locked_members, locked_bytes)
     listing.store_object(files, locked["hash"], locked_bytes)
     claims = ownership.StageClaims(
-        locked={ownership.normalized(output): locked}, no_commit={}, recorder=None, cache_dir=files
+        locked={ownership.normalized(output): locked},
+        no_commit={},
+        recorder=None,
+        cache_dir=files,
+        published=cache.Published(files),
+        view=disk.DISK,
     )
     target = ownership.ForcedRestore(
-        replacement=ownership.stage_output(output, "b/tree"), restored=locked, claims=lambda: claims
+        replacement=ownership.stage_output(output, "b/tree"),
+        restored=locked,
+        claims=lambda: claims,
+        published=cache.Published(files),
+        view=disk.DISK,
     )
     assert ownership.forced_restore_refusal(tmp_path, [target]) is None
     moved = output.parent / f"{cache._BACKUP_TEMP_PREFIX}test"
@@ -1732,7 +1768,7 @@ def test_restore_file_labels_a_retried_cache_restore_from_cache(
         cache_dir=cache_dir,
         checkout_modes=[cache.CheckoutMode.HARDLINK],
         force=False,
-        target=_own_restore(target, FileHash(hash=file_hash, isexec=False)),
+        target=_own_restore(target, FileHash(hash=file_hash, isexec=False), cache_dir / "files"),
         remote_factory=_helper_unused_remote,
     )
 
@@ -1758,12 +1794,7 @@ def test_parse_lock_and_pvt_deep_yaml_under_safeloader(
     content = recursion_gc_cases._helper_storage_yaml(550).encode()
     if reader == "lock":
         with caplog.at_level(logging.WARNING, logger="pivot.storage.restore"):
-            assert (
-                restore._parse_lock_data_from_bytes(
-                    content, location=".pivot/stages/p/s.lock at HEAD"
-                )
-                is None
-            )
+            assert _helper_parse_lock(content) is None
         assert caplog.messages == [
             "Failed to parse lock file .pivot/stages/p/s.lock at HEAD: YAML is nested too deep"
         ]
@@ -1779,10 +1810,96 @@ def test_parse_lock_and_pvt_stack_allowed_yaml_parse(monkeypatch: pytest.MonkeyP
     depth = (sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 40) // 2
     params = recursion_gc_cases._helper_storage_lock_params(depth)
     lock_content = recursion_gc_cases._helper_storage_lock_yaml(depth).encode()
-    committed = restore._parse_lock_data_from_bytes(lock_content)
+    committed = _helper_parse_lock(lock_content)
     assert committed is not None and committed.data["params"] == params, (
         f"Depth {depth} lock must parse"
     )
     # A parse that fell back would return its reason here, not None for a foreign format.
     pvt_content = recursion_gc_cases._helper_storage_yaml(depth).encode()
     assert restore._parse_pvt_data_from_bytes(pvt_content) is None
+
+
+_LISTED = f"{xxhash.xxh64(b'a').hexdigest()} 1 - a.txt\n".encode()
+_LISTED_RECORD = DirHash(hash=xxhash.xxh64(_LISTED).hexdigest(), size=1, nfiles=1)
+
+
+def _helper_read_at_revision() -> listing.DirListing | None:
+    return restore._listing_from_revision(
+        "d.pvt.listing", "HEAD", _LISTED_RECORD, config.locate_cache_dir() / "files"
+    )
+
+
+def _helper_read_at_head() -> listing.DirListing | None:
+    return selection._head_listing("d.pvt.listing", _LISTED_RECORD)
+
+
+@pytest.mark.parametrize("read", [_helper_read_at_revision, _helper_read_at_head])
+def test_a_stale_listing_at_head_is_named_again_once_head_moves(
+    git_repo: GitRepo,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    read: Callable[[], listing.DirListing | None],
+) -> None:
+    """A listing committed at HEAD that does not hash to its record, read past for the cache's
+    copy by a restore from a revision (`pivot get --rev HEAD`) or by `pivot diff`'s read at
+    HEAD, is named once while HEAD names one commit, and again once HEAD moves to another
+    commit that holds the same file: the warning is keyed on the commit read."""
+    repo_path, commit = git_repo
+    monkeypatch.setattr(project, "_project_root_cache", repo_path)
+    listing.store_object(config.locate_cache_dir() / "files", _LISTED_RECORD["hash"], _LISTED)
+    (repo_path / "d.pvt.listing").write_bytes(_LISTED.replace(b" 1 - ", b" 2 - "))
+    commit("stale listing")
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.listing"):
+        read_back = [read(), read()]
+        once = [r.getMessage() for r in caplog.records if "d.pvt.listing" in r.getMessage()]
+        (repo_path / "other.txt").write_text("moves HEAD")
+        commit("another commit")
+        read_back.append(read())
+
+    assert read_back == [listing.decode(_LISTED)] * 3
+    assert len(once) == 1, once
+    assert [r.getMessage() for r in caplog.records if "d.pvt.listing" in r.getMessage()] == (
+        once * 2
+    )
+
+
+def _helper_lock_at_revision() -> object:
+    return restore.get_lock_data_from_revision("p/s", "HEAD", project.get_project_root() / ".pivot")
+
+
+def _helper_lock_at_head() -> object:
+    return show_common.read_lock_files_from_head(["p/s"])["p/s"]
+
+
+@pytest.mark.parametrize("read", [_helper_lock_at_revision, _helper_lock_at_head])
+def test_a_lock_at_head_that_cannot_be_parsed_is_named_again_once_head_moves(
+    git_repo: GitRepo,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    read: Callable[[], object],
+) -> None:
+    """A stage lock committed at HEAD that is nested too deep to parse, read by a restore from
+    a revision (`pivot get --rev HEAD`) or by the read at HEAD of `pivot diff` and `pivot params
+    diff`, is named once while HEAD names one commit, and again once HEAD moves to another
+    commit that holds it: the warning is keyed on the commit read."""
+    repo_path, commit = git_repo
+    monkeypatch.setattr(project, "_project_root_cache", repo_path)
+    monkeypatch.setattr(yaml_config, "Loader", yaml.SafeLoader)
+    lock_path = repo_path / ".pivot" / "stages" / "p" / "s.lock"
+    lock_path.parent.mkdir(parents=True)
+    lock_path.write_bytes(recursion_gc_cases._helper_storage_yaml(550).encode())
+    commit("deep lock")
+
+    with caplog.at_level(logging.WARNING):
+        read_back = [read(), read()]
+        once = [r.getMessage() for r in caplog.records if "p/s.lock" in r.getMessage()]
+        (repo_path / "other.txt").write_text("moves HEAD")
+        commit("another commit")
+        read_back.append(read())
+
+    assert read_back == [None] * 3
+    assert once == [
+        "Failed to parse lock file .pivot/stages/p/s.lock at HEAD: YAML is nested too deep"
+    ]
+    assert [r.getMessage() for r in caplog.records if "p/s.lock" in r.getMessage()] == once * 2

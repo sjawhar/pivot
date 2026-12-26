@@ -24,7 +24,7 @@ import pytest
 from pivot import config, exceptions, project
 from pivot.config import io as config_io
 from pivot.executor import core as executor_core
-from pivot.storage import cache, mounts, state, track
+from pivot.storage import cache, disk, mounts, state, track
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -150,6 +150,11 @@ def _helper_relative_directories(root: pathlib.Path) -> set[str]:
     return {"" if rel == "." else rel for rel in relative}
 
 
+def _helper_discover(root: pathlib.Path) -> dict[str, track.PvtData]:
+    """The read-only walk on the disk itself (``disk.DISK``), which reads the memo."""
+    return track.discover_pvt_files(root, view=disk.DISK, published=None)
+
+
 def _helper_preflight(root: pathlib.Path) -> dict[str, track.PvtData]:
     """The repro/run pre-flight's walk, the memo's one writer."""
     return track.discover_pvt_files_and_update_memo(root)
@@ -219,7 +224,7 @@ def test_settled_unchanged_directories_are_stat_not_listed(
 
     listed = mocker.spy(os, "scandir")
     lstat = mocker.spy(os, "lstat")
-    warm = track.discover_pvt_files(memo_project)
+    warm = _helper_discover(memo_project)
     listings = listed.call_count
     stated = {os.fspath(call.args[0]) for call in lstat.call_args_list}
     written = mocker.spy(track, "_write_memo")
@@ -255,7 +260,7 @@ def test_read_only_walk_does_not_write_the_memo(
     _helper_build_tree(memo_project)
     _helper_settle(monkeypatch)
 
-    _helper_assert_matches_main(track.discover_pvt_files(memo_project), memo_project)
+    _helper_assert_matches_main(_helper_discover(memo_project), memo_project)
 
     assert not track._memo_path().exists()
 
@@ -264,7 +269,7 @@ def test_read_only_walk_creates_no_state_database(new_project: pathlib.Path) -> 
     """With no state database yet, the read-only walk lists everything and creates none."""
     _helper_build_tree(new_project)
 
-    _helper_assert_matches_main(track.discover_pvt_files(new_project), new_project)
+    _helper_assert_matches_main(_helper_discover(new_project), new_project)
 
     assert not (config.get_state_dir() / "state.lmdb").exists()
 
@@ -277,7 +282,7 @@ def test_read_only_walk_does_not_create_a_database_in_an_empty_state_directory(
     lmdb_dir = config.get_state_dir() / "state.lmdb"
     lmdb_dir.mkdir(parents=True)
 
-    _helper_assert_matches_main(track.discover_pvt_files(new_project), new_project)
+    _helper_assert_matches_main(_helper_discover(new_project), new_project)
 
     assert list(lmdb_dir.iterdir()) == [], "the read-only walk created no file"
 
@@ -295,7 +300,7 @@ def test_unreadable_config_means_a_full_listing_not_an_error(
         config.get_state_dir()
 
     listed = mocker.spy(os, "scandir")
-    found = track.discover_pvt_files(memo_project)
+    found = _helper_discover(memo_project)
     listed_paths = {os.fspath(call.args[0]) for call in listed.call_args_list if call.args}
 
     assert set(_helper_directories(memo_project)) <= listed_paths, "every directory is listed"
@@ -313,7 +318,7 @@ def test_state_directory_with_a_nul_byte_means_a_full_listing_not_an_error(
     config_io.clear_config_cache()
     assert "\0" in os.fspath(config.get_state_dir())
 
-    _helper_assert_matches_main(track.discover_pvt_files(memo_project), memo_project)
+    _helper_assert_matches_main(_helper_discover(memo_project), memo_project)
     _helper_assert_matches_main(_helper_preflight(memo_project), memo_project)
 
 
@@ -408,7 +413,7 @@ def test_memo_write_cut_short_by_a_full_disk_leaves_an_empty_file(
     assert memo_writes and memo_writes[0] > 0, "the write began, through os.write"
     assert pathlib.Path(path).read_bytes() == b"", "the cut memo is emptied"
     _helper_assert_matches_main(found, memo_project)
-    warm, listings = _helper_listings(mocker, lambda: track.discover_pvt_files(memo_project))
+    warm, listings = _helper_listings(mocker, lambda: _helper_discover(memo_project))
     assert listings == len(_helper_directories(memo_project)), "every directory is listed"
     _helper_assert_matches_main(warm, memo_project)
 
@@ -473,7 +478,7 @@ def test_memo_cut_short_is_not_used(
     for cut in sorted(cut for cut in cuts if cut < len(content)):
         track._memo_path().write_bytes(content[:cut])
         listed = mocker.spy(os, "scandir")
-        found = track.discover_pvt_files(memo_project)
+        found = _helper_discover(memo_project)
         listings = listed.call_count
         mocker.stop(listed)
 
@@ -508,7 +513,13 @@ def test_preflight_with_no_tracked_file_creates_no_state_database(
     _helper_build_untracked_tree(new_project)
     _helper_settle(monkeypatch)
 
-    executor_core.verify_tracked_files(new_project)
+    executor_core.verify_tracked_files(
+        new_project,
+        writes=True,
+        links_refused={},
+        view=disk.DISK,
+        published=cache.Published(config.locate_cache_dir() / "files"),
+    )
 
     assert not (config.get_state_dir() / "state.lmdb").exists()
 
@@ -526,7 +537,13 @@ def test_preflight_with_no_tracked_file_and_a_read_only_database_succeeds(
         path.chmod(0o444)
     lmdb_dir.chmod(0o555)
     try:
-        executor_core.verify_tracked_files(memo_project)
+        executor_core.verify_tracked_files(
+            memo_project,
+            writes=True,
+            links_refused={},
+            view=disk.DISK,
+            published=cache.Published(config.locate_cache_dir() / "files"),
+        )
     finally:
         lmdb_dir.chmod(0o755)
         for path in files:
@@ -543,9 +560,21 @@ def test_preflight_with_no_tracked_file_records_into_an_existing_database(
     _helper_build_untracked_tree(memo_project)
     _helper_settle(monkeypatch)
 
-    executor_core.verify_tracked_files(memo_project)
+    executor_core.verify_tracked_files(
+        memo_project,
+        writes=True,
+        links_refused={},
+        view=disk.DISK,
+        published=cache.Published(config.locate_cache_dir() / "files"),
+    )
     listed = mocker.spy(os, "scandir")
-    executor_core.verify_tracked_files(memo_project)
+    executor_core.verify_tracked_files(
+        memo_project,
+        writes=True,
+        links_refused={},
+        view=disk.DISK,
+        published=cache.Published(config.locate_cache_dir() / "files"),
+    )
     listings = listed.call_count
 
     assert listings == 0, "the second pre-flight lists no directory"
@@ -665,9 +694,9 @@ def test_memo_walk_matches_main_after_a_change(
 
     change(memo_project)
 
-    _helper_assert_matches_main(track.discover_pvt_files(memo_project), memo_project)
+    _helper_assert_matches_main(_helper_discover(memo_project), memo_project)
     _helper_assert_matches_main(_helper_preflight(memo_project), memo_project)
-    _helper_assert_matches_main(track.discover_pvt_files(memo_project), memo_project)
+    _helper_assert_matches_main(_helper_discover(memo_project), memo_project)
 
 
 def test_preflight_drops_the_listing_of_a_directory_it_no_longer_visits(
@@ -713,7 +742,7 @@ def test_memo_walk_matches_main_across_random_changes(
             shutil.rmtree(rng.choice(dirs[1:]))
             dirs = [path for path in dirs if path.exists()]
         found = (
-            track.discover_pvt_files(memo_project)
+            _helper_discover(memo_project)
             if rng.random() < 0.5
             else _helper_preflight(memo_project)
         )
@@ -802,7 +831,7 @@ def test_directory_changed_within_the_settle_window_is_not_memoized(
 
     _helper_add_pvt(memo_project)
 
-    _helper_assert_matches_main(track.discover_pvt_files(memo_project), memo_project)
+    _helper_assert_matches_main(_helper_discover(memo_project), memo_project)
     _helper_assert_matches_main(_helper_preflight(memo_project), memo_project)
 
 
@@ -820,7 +849,7 @@ def test_recorded_directory_inside_the_settle_window_is_listed_again(
     monkeypatch.setattr(time, "time_ns", lambda: frozen_ns + _INSIDE_SETTLE_WINDOW_NS)
     _helper_add_pvt(memo_project)
 
-    _helper_assert_matches_main(track.discover_pvt_files(memo_project), memo_project)
+    _helper_assert_matches_main(_helper_discover(memo_project), memo_project)
     _helper_assert_matches_main(_helper_preflight(memo_project), memo_project)
 
 
@@ -849,7 +878,7 @@ def test_settle_needs_the_ctime_when_a_restore_sets_the_mtime_back(
     _helper_track(directory / "two.csv", "two\n")
     os.utime(directory, ns=(restored_mtime_ns, restored_mtime_ns))
 
-    _helper_assert_matches_main(track.discover_pvt_files(memo_project), memo_project)
+    _helper_assert_matches_main(_helper_discover(memo_project), memo_project)
 
 
 def test_settle_window_counts_from_the_walk_start_on_a_long_walk(
@@ -878,7 +907,7 @@ def test_settle_window_counts_from_the_walk_start_on_a_long_walk(
     monkeypatch.setattr(track, "_list_directory", real_list)
 
     assert took > 3.0, f"the walk took longer than the settle window ({took:.1f} s)"
-    _helper_assert_matches_main(track.discover_pvt_files(memo_project), memo_project)
+    _helper_assert_matches_main(_helper_discover(memo_project), memo_project)
 
 
 def test_clock_stepped_back_into_a_recorded_second_hides_nothing(
@@ -916,9 +945,9 @@ def test_clock_stepped_back_into_a_recorded_second_hides_nothing(
         seen_second,
         seen_second,
     ), "the add landed in the second the pre-flight saw"
-    _helper_assert_matches_main(track.discover_pvt_files(memo_project), memo_project)
+    _helper_assert_matches_main(_helper_discover(memo_project), memo_project)
     _helper_assert_matches_main(_helper_preflight(memo_project), memo_project)
-    _helper_assert_matches_main(track.discover_pvt_files(memo_project), memo_project)
+    _helper_assert_matches_main(_helper_discover(memo_project), memo_project)
 
 
 # =============================================================================
@@ -955,7 +984,7 @@ def test_filesystem_off_the_allowlist_is_always_listed(
     assert not track._memo_path().exists(), "no memo file is created off the allowlist"
 
     listed = mocker.spy(os, "scandir")
-    found = track.discover_pvt_files(memo_project)
+    found = _helper_discover(memo_project)
     listings = listed.call_count
 
     assert listings == len(_helper_directories(memo_project)), "every directory is listed"
@@ -973,7 +1002,7 @@ def test_without_mountinfo_no_directory_is_trusted(
     _helper_record(memo_project)
 
     assert not track._memo_path().exists(), "no memo file is created without mountinfo"
-    _helper_assert_matches_main(track.discover_pvt_files(memo_project), memo_project)
+    _helper_assert_matches_main(_helper_discover(memo_project), memo_project)
 
 
 def test_whole_second_mtime_alone_still_uses_the_memo(
@@ -989,7 +1018,7 @@ def test_whole_second_mtime_alone_still_uses_the_memo(
     _helper_record(memo_project)
 
     listed = mocker.spy(os, "scandir")
-    found = track.discover_pvt_files(memo_project)
+    found = _helper_discover(memo_project)
     listings = listed.call_count
 
     assert "a/b" in _helper_memo()["dirs"], "a/b is recorded"
@@ -1011,7 +1040,7 @@ def test_allowlisted_filesystem_uses_the_memo(
     _helper_record(memo_project)
 
     listed = mocker.spy(os, "scandir")
-    found = track.discover_pvt_files(memo_project)
+    found = _helper_discover(memo_project)
     listings = listed.call_count
 
     assert listings == 0, f"a settled directory on {fstype} is not listed again"
@@ -1031,7 +1060,7 @@ def test_tmpfs_inode64_uses_the_memo(
     _helper_record(memo_project)
 
     listed = mocker.spy(os, "scandir")
-    found = track.discover_pvt_files(memo_project)
+    found = _helper_discover(memo_project)
     assert listed.call_count == 0
     _helper_assert_matches_main(found, memo_project)
 
@@ -1087,7 +1116,7 @@ def test_device_type_comes_from_mountinfo(
     _helper_record(memo_project)
 
     listed = mocker.spy(os, "scandir")
-    found = track.discover_pvt_files(memo_project)
+    found = _helper_discover(memo_project)
     listings = listed.call_count
 
     assert (listings == 0) is used, "the memo is used exactly when the device is trusted"
@@ -1112,7 +1141,7 @@ def test_mount_point_with_a_space_is_unescaped(
     _helper_record(root)
 
     listed = mocker.spy(os, "scandir")
-    found = track.discover_pvt_files(root)
+    found = _helper_discover(root)
     listings = listed.call_count
 
     assert listings == 0, "the escaped btrfs mount point matched the project's path"
@@ -1140,7 +1169,7 @@ def test_moved_project_does_not_reuse_the_memo(
     directories = len(_helper_directories(moved))
 
     listed = mocker.spy(os, "scandir")
-    found = track.discover_pvt_files(moved)
+    found = _helper_discover(moved)
     read_only_listings = listed.call_count
     listed.reset_mock()
     recorded = _helper_preflight(moved)
@@ -1174,7 +1203,7 @@ def _helper_rewrite_in_place_and_read(root: pathlib.Path) -> None:
         directory_stamp
     ), "its directory did not change"
     data_path = str(root / "a" / "b" / "x.csv")
-    assert track.discover_pvt_files(root)[data_path]["hash"] == "0123456789abcdef"
+    assert _helper_discover(root)[data_path]["hash"] == "0123456789abcdef"
     assert _helper_preflight(root)[data_path]["hash"] == "0123456789abcdef"
 
 
@@ -1217,8 +1246,8 @@ def test_symlinked_project_root_shares_one_memo(
     _helper_record(link)
 
     listed = mocker.spy(os, "scandir")
-    through_link = track.discover_pvt_files(link)
-    direct = track.discover_pvt_files(memo_project)
+    through_link = _helper_discover(link)
+    direct = _helper_discover(memo_project)
     listings = listed.call_count
 
     assert listings == 0, "the link and the real path record one memo"
@@ -1236,11 +1265,11 @@ def test_unreadable_directory_is_skipped_as_os_walk_skips_it(
     unreadable = memo_project / "c"
     unreadable.chmod(0)
     try:
-        _helper_assert_matches_main(track.discover_pvt_files(memo_project), memo_project)
+        _helper_assert_matches_main(_helper_discover(memo_project), memo_project)
         _helper_assert_matches_main(_helper_preflight(memo_project), memo_project)
     finally:
         unreadable.chmod(0o755)
-    _helper_assert_matches_main(track.discover_pvt_files(memo_project), memo_project)
+    _helper_assert_matches_main(_helper_discover(memo_project), memo_project)
 
 
 # Where the listing format puts the subdirectory count: after the version byte and the stamp.
@@ -1297,7 +1326,7 @@ def test_malformed_recorded_listing_is_listed_again(
     broken = {**memo["dirs"], "a/b": corrupt(memo["dirs"]["a/b"])}
     _helper_write_memo(track._Memo(root=memo["root"], dirs=broken))
 
-    _helper_assert_matches_main(track.discover_pvt_files(memo_project), memo_project)
+    _helper_assert_matches_main(_helper_discover(memo_project), memo_project)
     _helper_assert_matches_main(_helper_preflight(memo_project), memo_project)
     assert _helper_memo()["dirs"]["a/b"] != broken["a/b"], "the pre-flight records it again"
 
@@ -1322,7 +1351,7 @@ def test_dotdot_in_a_recorded_listing_never_leaves_the_project(
     )
     _helper_write_memo(track._Memo(root=memo["root"], dirs={**memo["dirs"], "": poisoned}))
 
-    _helper_assert_matches_main(track.discover_pvt_files(memo_project), memo_project)
+    _helper_assert_matches_main(_helper_discover(memo_project), memo_project)
 
 
 # =============================================================================
@@ -1379,7 +1408,30 @@ def test_listing_with_an_unclassifiable_entry_is_not_reused(
         _helper_preflight(memo_project)
 
     assert "P" not in _helper_memo()["dirs"], "the listing with an untyped entry is not recorded"
-    _helper_assert_matches_main(track.discover_pvt_files(memo_project), memo_project)
+    _helper_assert_matches_main(_helper_discover(memo_project), memo_project)
+
+
+@pytest.mark.parametrize("kind", ["fifo", "socket"])
+def test_a_listing_holding_a_fifo_or_a_socket_is_recorded(
+    memo_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+    kind: str,
+) -> None:
+    """A FIFO or a socket in P is neither a directory, a symlink nor a regular file, but its
+    type is read: P's listing is recorded, so the next walk lists no directory and finds what
+    main finds."""
+    _helper_track(memo_project / "top.csv", "top\n")
+    _helper_track(memo_project / "P" / "x.csv", "x\n")
+    helpers.occupy(memo_project / "P" / "special", kind)
+    _helper_settle(monkeypatch)
+
+    _helper_preflight(memo_project)
+    found, listings = _helper_listings(mocker, lambda: _helper_discover(memo_project))
+
+    assert "P" in _helper_memo()["dirs"], "the listing with a typed special entry is recorded"
+    assert listings == 0, "the memo vouches for every directory"
+    _helper_assert_matches_main(found, memo_project)
 
 
 @pytest.mark.parametrize("seconds", [10_413_792_000], ids=["year-2300"])
@@ -1392,7 +1444,7 @@ def test_directory_mtime_past_2262_is_walked(memo_project: pathlib.Path, seconds
     os.utime(odd, ns=(0, seconds * _NS_PER_S))
     assert odd.stat().st_mtime_ns > 2**63 - 1
 
-    _helper_assert_matches_main(track.discover_pvt_files(memo_project), memo_project)
+    _helper_assert_matches_main(_helper_discover(memo_project), memo_project)
     _helper_assert_matches_main(_helper_preflight(memo_project), memo_project)
 
 
@@ -1446,9 +1498,9 @@ def test_directory_time_outside_the_stamp_is_listed_every_walk(
     else:
         monkeypatch.setattr(time, "time_ns", lambda: clock_ns)
 
-    _helper_assert_matches_main(track.discover_pvt_files(memo_project), memo_project)
+    _helper_assert_matches_main(_helper_discover(memo_project), memo_project)
     _helper_record(memo_project)
-    _helper_assert_matches_main(track.discover_pvt_files(memo_project), memo_project)
+    _helper_assert_matches_main(_helper_discover(memo_project), memo_project)
 
     memo = _helper_memo()
     assert "odd" not in memo["dirs"], "a time outside the stamp is never recorded"
@@ -1535,7 +1587,7 @@ def test_memo_records_any_directory_and_the_state_database_holds_no_name(
     database = (state_dir / "state.lmdb" / "data.mdb").read_bytes()
     assert b"q3-layoff-list" not in database, "no untracked name reaches the state database"
 
-    _helper_assert_matches_main(track.discover_pvt_files(root), root)
+    _helper_assert_matches_main(_helper_discover(root), root)
     assert {"notes", "notes/q3-layoff-list"} <= set(_helper_memo()["dirs"]), "memo recorded"
     assert stat.S_IMODE(track._memo_path().stat().st_mode) == 0o600
 
@@ -1633,9 +1685,7 @@ def test_memo_file_of_another_account_is_neither_used_nor_touched(
     directories = len(_helper_directories(memo_project))
     spoil(path, tmp_path, monkeypatch)
 
-    found, read_only_listings = _helper_listings(
-        mocker, lambda: track.discover_pvt_files(memo_project)
-    )
+    found, read_only_listings = _helper_listings(mocker, lambda: _helper_discover(memo_project))
     recorded, preflight_listings = _helper_listings(mocker, lambda: _helper_preflight(memo_project))
 
     assert read_only_listings == directories, "the read-only walk lists every directory"
@@ -1681,9 +1731,7 @@ def test_loosened_memo_is_replaced_by_a_new_private_file(
         spoil(path, tmp_path, monkeypatch)
         caplog.set_level(logging.DEBUG, logger=track.logger.name)
 
-        found, read_only_listings = _helper_listings(
-            mocker, lambda: track.discover_pvt_files(memo_project)
-        )
+        found, read_only_listings = _helper_listings(mocker, lambda: _helper_discover(memo_project))
         assert read_only_listings == directories, "the read-only walk lists every directory"
         assert "Replacing the .pvt walk memo" not in caplog.text, "and tries no replacement"
         assert (path.read_bytes(), path.stat().st_ino) == (old, inode), "it only refuses"
@@ -1706,7 +1754,7 @@ def test_loosened_memo_is_replaced_by_a_new_private_file(
         )
     finally:
         os.close(held)
-    _, warm_listings = _helper_listings(mocker, lambda: track.discover_pvt_files(memo_project))
+    _, warm_listings = _helper_listings(mocker, lambda: _helper_discover(memo_project))
     assert warm_listings == 0, "the new memo is used"
 
 
@@ -1732,9 +1780,7 @@ def test_memo_the_open_file_cannot_be_read_is_not_used(
     monkeypatch.setattr(os, "pread", _unreadable)
     caplog.set_level(logging.DEBUG, logger=track.logger.name)
 
-    found, read_only_listings = _helper_listings(
-        mocker, lambda: track.discover_pvt_files(memo_project)
-    )
+    found, read_only_listings = _helper_listings(mocker, lambda: _helper_discover(memo_project))
     recorded, preflight_listings = _helper_listings(mocker, lambda: _helper_preflight(memo_project))
 
     assert "cannot be read: [Errno 5]" in caplog.text
@@ -1838,7 +1884,7 @@ def test_directories_off_the_allowlist_are_not_recorded_in_a_memo_on_it(
     _helper_memo_on(monkeypatch, tmp_path, memo_project, "nfs4", "ext4")
 
     _helper_record(memo_project)
-    _, listings = _helper_listings(mocker, lambda: track.discover_pvt_files(memo_project))
+    _, listings = _helper_listings(mocker, lambda: _helper_discover(memo_project))
 
     memo = _helper_memo()
     assert memo["root"] == str(memo_project.resolve()), "the memo file is used"
@@ -1875,9 +1921,7 @@ def test_memo_on_a_filesystem_off_the_allowlist_is_not_used_or_created(
     _helper_memo_on(monkeypatch, tmp_path, memo_project, "ext4", fstype)
     directories = len(_helper_directories(memo_project))
 
-    found, read_only_listings = _helper_listings(
-        mocker, lambda: track.discover_pvt_files(memo_project)
-    )
+    found, read_only_listings = _helper_listings(mocker, lambda: _helper_discover(memo_project))
     recorded, preflight_listings = _helper_listings(mocker, lambda: _helper_preflight(memo_project))
     path.unlink()
     _helper_preflight(memo_project)
@@ -1913,7 +1957,7 @@ def test_memo_path_that_is_a_symlink_is_not_followed(
     directories = len(_helper_directories(memo_project))
 
     listed = mocker.spy(os, "scandir")
-    found = track.discover_pvt_files(memo_project)
+    found = _helper_discover(memo_project)
     read_only_listings = listed.call_count
     recorded = _helper_preflight(memo_project)
 
@@ -1950,7 +1994,7 @@ def test_memo_check_reads_the_open_file_not_its_path(
 
     monkeypatch.setattr(os, "open", _open_then_replace)
     listed = mocker.spy(os, "scandir")
-    found = track.discover_pvt_files(memo_project)
+    found = _helper_discover(memo_project)
     listings = listed.call_count
 
     assert not private.exists(), "the private file replaced the open one"
@@ -1969,7 +2013,7 @@ def test_fifo_at_the_memo_path_is_not_waited_on(
     helpers.occupy(fifo, "fifo")
 
     found = helpers.call_without_waiting(
-        lambda: track.discover_pvt_files(memo_project),
+        lambda: _helper_discover(memo_project),
         lambda: helpers.free_fifo(fifo),
         timeout=_NO_WAIT_S,
     )
@@ -2013,7 +2057,7 @@ def test_memo_path_that_is_no_regular_file_is_refused(
 
     listed = mocker.spy(os, "scandir")
     found = helpers.call_without_waiting(
-        lambda: track.discover_pvt_files(memo_project),
+        lambda: _helper_discover(memo_project),
         lambda: helpers.free_fifo(path),
         timeout=_NO_WAIT_S,
     )
@@ -2060,16 +2104,17 @@ def test_memo_vouched_directory_still_skips_a_pvt_whose_path_leaves_the_project(
     outside = tmp_path / "outside"
     outside.mkdir()
     (memo_project / "c" / "link").symlink_to(outside)
-    track.write_pvt_file(
-        memo_project / "c" / "escape.csv.pvt",
-        track.PvtData(path="link/escape.csv", hash="0" * 16, size=1),
-    )
+    escape = memo_project / "c" / "escape.csv.pvt"
+    track.write_pvt_file(escape, track.PvtData(path="link/escape.csv", hash="0" * 16, size=1))
     _helper_settle(monkeypatch)
     _helper_record(memo_project)
+    # The walk that recorded the memo named the .pvt already, and a .pvt is named once while it
+    # is unchanged on disk: with another mtime, only the warm walk's read of it names it now.
+    os.utime(escape, ns=(1_000_000_000, 1_000_000_000))
     caplog.set_level(logging.WARNING, logger=track.logger.name)
     caplog.clear()
 
-    found, listings = _helper_listings(mocker, lambda: track.discover_pvt_files(memo_project))
+    found, listings = _helper_listings(mocker, lambda: _helper_discover(memo_project))
 
     assert listings == 0, "the memo vouches for every directory: each is stat'ed, not listed"
     expected = {

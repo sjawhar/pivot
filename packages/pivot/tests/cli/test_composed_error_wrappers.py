@@ -14,7 +14,7 @@ from pivot.cli import remote as remote_cli
 from pivot.cli import targets as cli_targets
 from pivot.engine import engine as engine_mod
 from pivot.executor import commit
-from pivot.storage import cache, ownership, restore, store, track
+from pivot.storage import cache, disk, ownership, restore, store, track
 from pivot.types import OnError
 from tests.cli import terminal_cases as cases
 
@@ -50,7 +50,11 @@ def _helper_restore_refusal(root: pathlib.Path, destination: pathlib.Path) -> re
         checkout_modes=[cache.CheckoutMode.COPY],
         force=True,
         target=ownership.ForcedRestore(
-            replacement=ownership.destination(destination), restored=output_hash, claims=None
+            replacement=ownership.destination(destination),
+            restored=output_hash,
+            claims=None,
+            published=cache.Published(cache_dir / "files"),
+            view=disk.DISK,
         ),
         remote_factory=_helper_unused_remote,
         state_dir=root / ".pivot",

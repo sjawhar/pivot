@@ -22,7 +22,6 @@ from pivot.types import (
     ArtifactIdentity,
     ArtifactRef,
     ArtifactTag,
-    DepEntry,
     DirManifestEntry,
     FileHash,
     HashInfo,
@@ -119,7 +118,7 @@ def test_lock_write_then_read_returns_the_written_data(
         stage_lock = lock.StageLock(stage_name, pathlib.Path(tmp))
         stage_lock.path.parent.mkdir(parents=True, exist_ok=True)
         stage_lock.write(data, hashed_dirs=hashed_dirs)
-        assert stage_lock.read() == data
+        assert stage_lock.read(foresee=None) == data
 
 
 _member_names = st.lists(st.text(max_size=6), min_size=1, max_size=3).map("/".join)
@@ -157,7 +156,7 @@ def test_lock_write_never_produces_a_lock_read_refuses(relpath: str, empty_dir: 
         except exceptions.InvalidPathError:
             assert not stage_lock.path.exists()
             return
-        assert stage_lock.read() == data
+        assert stage_lock.read(foresee=None) == data
 
 
 @_SETTINGS
@@ -167,7 +166,7 @@ def test_lock_read_treats_arbitrary_bytes_as_missing_or_valid(content: bytes) ->
         stage_lock = lock.StageLock("p/stage", pathlib.Path(tmp))
         stage_lock.path.parent.mkdir(parents=True)
         stage_lock.path.write_bytes(content)
-        result = stage_lock.read()
+        result = stage_lock.read(foresee=None)
         assert result is None or isinstance(result["code_manifest"], dict)
 
 
@@ -200,7 +199,7 @@ def test_lock_read_treats_wrongly_typed_identity_fields_as_missing(
     stage_lock = lock.StageLock("p/stage", tmp_path)
     stage_lock.path.parent.mkdir(parents=True)
     stage_lock.path.write_text(yaml.safe_dump(document))
-    assert stage_lock.read() is None
+    assert stage_lock.read(foresee=None) is None
 
 
 @pytest.mark.parametrize(
@@ -218,7 +217,7 @@ def test_lock_read_treats_non_mapping_manifest_or_params_as_missing(
     stage_lock.path.parent.mkdir(parents=True)
     document = {"code_manifest": code_manifest, "params": params, "deps": [], "outs": []}
     stage_lock.path.write_text(yaml.safe_dump(document))
-    assert stage_lock.read() is None
+    assert stage_lock.read(foresee=None) is None
 
 
 # =============================================================================
@@ -462,37 +461,63 @@ def test_resource_width_matches_a_full_replay(
 # Run-cache input hash
 # =============================================================================
 
-# One entry per producer: a stage has either a single unkeyed output or keyed outputs, never
+
+# One dependency per producer: a stage has either a single unkeyed output or keyed outputs, never
 # both, so (producer, None) and (producer, "k") never meet in one stage's deps.
-_dep_entries = st.lists(
-    st.builds(DepEntry, producer=_producers, key=_keys, hash=_hashes),
-    max_size=4,
-    unique_by=lambda d: d["producer"],
-)
+@st.composite
+def _stage_artifacts(
+    draw: st.DrawFn,
+) -> tuple[list[ArtifactRef], dict[ArtifactIdentity, HashInfo], list[ArtifactRef]]:
+    """A stage's dependencies, their hashes and its outputs, as the registry builds them."""
+    dep_identities = draw(st.lists(_identities, max_size=4, unique_by=lambda i: i.producer))
+    dep_hashes: dict[ArtifactIdentity, HashInfo] = {
+        identity: FileHash(hash=draw(_hashes), isexec=False) for identity in dep_identities
+    }
+    deps = [
+        ArtifactRef(identity=identity, format=loaders.Text(), python_type=str, tag=ArtifactTag.DATA)
+        for identity in dep_identities
+    ]
+    outs = [
+        ArtifactRef(identity=identity, format=loaders.Text(), python_type=str, tag=tag)
+        for identity, tag in draw(
+            st.lists(
+                st.tuples(_identities, st.sampled_from(ArtifactTag)),
+                max_size=3,
+                unique_by=lambda pair: pair[0],
+            )
+        )
+    ]
+    return deps, dep_hashes, outs
 
 
 @_SETTINGS
 @hypothesis.given(
     st.dictionaries(st.text(min_size=1), _hashes, max_size=4),
     st.dictionaries(st.text(min_size=1), _param_values, min_size=1, max_size=4),
-    _dep_entries,
+    _stage_artifacts(),
     st.data(),
 )
 def test_input_hash_ignores_ordering_and_tracks_param_values(
     manifest: dict[str, str],
     params: dict[str, object],
-    deps: list[DepEntry],
+    artifacts: tuple[list[ArtifactRef], dict[ArtifactIdentity, HashInfo], list[ArtifactRef]],
     data: st.DataObject,
 ) -> None:
-    out_specs = [("out", True)]
-    base = run_history.compute_run_key(manifest, params, deps, out_specs)
+    deps, dep_hashes, outs = artifacts
+    base = run_history.stage_run_key(manifest, params, deps, dep_hashes, outs)
 
-    reordered = run_history.compute_run_key(
-        dict(reversed(manifest.items())), dict(reversed(params.items())), deps[::-1], out_specs
+    reordered = run_history.stage_run_key(
+        dict(reversed(manifest.items())),
+        dict(reversed(params.items())),
+        deps[::-1],
+        dict(reversed(dep_hashes.items())),
+        outs[::-1],
     )
-    assert reordered == base, "key and dependency order must not change the run-cache key"
+    assert reordered == base, "key, dependency and output order must not change the run-cache key"
 
     key = data.draw(st.sampled_from(sorted(params)))
     new_value = data.draw(_param_values.filter(lambda v: v != params[key]))
-    changed = run_history.compute_run_key(manifest, {**params, key: new_value}, deps, out_specs)
+    changed = run_history.stage_run_key(
+        manifest, {**params, key: new_value}, deps, dep_hashes, outs
+    )
     assert changed != base, "a changed param value must change the run-cache key"

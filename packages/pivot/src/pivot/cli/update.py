@@ -10,6 +10,7 @@ import click
 
 from pivot import display
 from pivot.cli import decorators as cli_decorators
+from pivot.storage import disk
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +63,7 @@ def update(targets: tuple[str, ...], rev: str | None, dry_run: bool) -> None:
         for t in targets:
             pvt_path = project.normalize_path(t, base=root)
             try:
-                data_path = track.data_path_for(pvt_path)
+                data_path = track.data_path_for(pvt_path, view=disk.DISK)
                 if data_path == pvt_path:
                     pvt_path = track.get_pvt_path(pvt_path)
                 # Opening a FIFO would wait for a writer.
@@ -90,18 +91,23 @@ def update(targets: tuple[str, ...], rev: str | None, dry_run: bool) -> None:
         @functools.cache
         def own_member_skip() -> track.PvtSkip:
             return member_skip.own_member_skip(
-                root, {}, config.locate_state_dir(), config.locate_cache_dir() / "files"
+                root,
+                {},
+                config.locate_state_dir(),
+                config.locate_cache_dir() / "files",
+                refuse_unreadable_lock=True,
+                foresee=None,
             )
 
         def skip(path: pathlib.Path, data: track.PvtData | None) -> bool:
             if own_member_skip()(path, data):
                 return True
-            if data is not None and track.data_path_for(path) is None:
+            if data is not None and track.data_path_for(path, view=disk.DISK) is None:
                 unusable_imports.append(path)
                 return True
             return False
 
-        imports = track.discover_import_pvt_files(root, skip=skip)
+        imports = track.discover_import_pvt_files(root, skip=skip, view=disk.DISK, published=None)
         pairs = list[tuple[pathlib.Path, track.PvtData]]()
         for data_path_str, pvt_data in imports.items():
             pvt_path = track.get_pvt_path(pathlib.Path(data_path_str))

@@ -2227,10 +2227,10 @@ def _mock_head_lock(monkeypatch: pytest.MonkeyPatch, content: bytes | None) -> N
 
     files = {} if content is None else {".pivot/stages/process_data.lock": content}
 
-    def _read_files_from_head(paths: list[str]) -> dict[str, bytes]:
-        return files
+    def _read_files_at_commit(paths: list[str], rev: str) -> tuple[dict[str, bytes], str]:
+        return files, "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
-    monkeypatch.setattr(git, "read_files_from_head", _read_files_from_head)
+    monkeypatch.setattr(git, "read_files_at_commit", _read_files_at_commit)
 
 
 def test_select_data_files_only_includes_data_outputs_at_head(

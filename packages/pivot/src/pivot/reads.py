@@ -28,7 +28,6 @@ process is that stage's.
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
 import contextlib
 import os
 import threading
@@ -37,7 +36,7 @@ from typing import TYPE_CHECKING, final
 from pivot import exceptions, project, stage_io, types
 from pivot import state_dir as state_dir_mod
 from pivot.remote import config as remote_config
-from pivot.remote import sync
+from pivot.remote import prompts, sync
 from pivot.storage import cache, lock, state
 
 if TYPE_CHECKING:
@@ -95,13 +94,18 @@ def run_async[T](make: Callable[[], Coroutine[object, object, T]]) -> T:
     """Run the coroutine ``make`` returns to completion from synchronous code. A read may come
     from a coroutine (a stage's helper under ``asyncio.run``), where this thread already runs an
     event loop that a second loop may not join, so the coroutine then runs on a thread of its
-    own while this one waits."""
+    own while this one waits, and this one shows the credential prompts of its requests
+    meanwhile (``prompts.run_while_waiting``): a Ctrl-C there reaches the prompt as it would had
+    the coroutine run here."""
     try:
         _ = asyncio.get_running_loop()
     except RuntimeError:
-        return asyncio.run(make())
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(lambda: asyncio.run(make())).result()
+        pass
+    else:
+        return prompts.run_while_waiting(lambda: asyncio.run(make()))
+    # Run outside the `except` block, so an error the read raises, and the traceback a logged
+    # failure of it prints, carry no context of the check above.
+    return asyncio.run(make())
 
 
 def output_hash(
@@ -134,7 +138,7 @@ def output_hash(
     project_root = project.get_project_root() if root is None else root
     stages_dir = lock.get_stages_dir(state_dir_mod.locate_state_dir(project_root))
     lock_data = lock.StageLock(stage_name, stages_dir).read(
-        warn_old_format=False, warn_newer_format=False
+        warn_old_format=False, warn_newer_format=False, foresee=None
     )
     if lock_data is None:
         raise exceptions.OutputMissingError(f"Stage '{stage_name}' has no lock in {stages_dir}")
@@ -334,26 +338,29 @@ def require_cached(
 
 
 def lock_unavailable(
-    lock_data: types.LockData | None, cache_dir: pathlib.Path | None
+    lock_data: types.LockData | None, published: cache.Published
 ) -> types.UnavailableReads | None:
     """``unavailable`` for the objects ``lock_data`` records its run read; None for no lock, or
     one that records none. Every skip decision passes this to ``skip.check_stage``."""
     if lock_data is None or "reads" not in lock_data:
         return None
-    return unavailable(lock_data["reads"], cache_dir)
+    return unavailable(lock_data["reads"], published)
 
 
 def unavailable(
-    hashes: Collection[str], cache_dir: pathlib.Path | None
+    hashes: Collection[str], published: cache.Published
 ) -> types.UnavailableReads | None:
     """Why some of ``hashes``, objects a lock or run-cache entry records its run read, are
-    neither in the cache at ``cache_dir`` nor known to be on the project's default remote; None
-    when each is in one of them.
+    neither in the cache at ``published.cache_dir`` once the run's downloads ran nor known to be
+    on the project's default remote; None when each is in one of them.
 
     The check is local, as for a stage's outputs, so plain ``status`` and ``repro`` never wait on
-    the network: the cache is looked up first, one ``lstat`` per object, and an object it lacks
-    counts as on the remote only when the project's remote index (StateDB ``remote:``) records it
-    for that remote's URL. ``pivot push`` records there what it finds on the remote or sends,
+    the network: the cache is looked up first, one ``lstat`` per object
+    (``cache.Published.holds``, which counts what the run's downloads put there; the run's is
+    empty), and an object it lacks counts as on the remote only when the project's remote index
+    (StateDB ``remote:``) records it for that remote's URL, or the run's restores from remote rows
+    record it there (``published.remote_hashes``, where ``state.fetch_lands`` says the run's
+    record lands). ``pivot push`` records there what it finds on the remote or sends,
     ``status --remote`` what the remote's listing holds, and ``pull``, ``fetch``, ``commit``, a
     completed run's reads and a restore from a remote run-cache row what they download; ``push``
     drops the entry of each object it considers that the remote lacks, and ``status --remote``
@@ -362,10 +369,7 @@ def unavailable(
     what it needs itself; the result is ``pullable`` when a usable remote may hold them.
     """
     missing = sorted(
-        content_hash
-        for content_hash in set(hashes)
-        if cache_dir is None
-        or cache.resolve_cache_object_path(cache_dir, content_hash, notice=False) is None
+        content_hash for content_hash in set(hashes) if not published.holds(content_hash)
     )
     if not missing:
         return None
@@ -375,11 +379,14 @@ def unavailable(
     name, storage = remote
     state_dir = state_dir_mod.locate_state_dir(project.get_project_root())
     with state.open_readonly(state_dir, create=False) as state_db:
+        stored_url = None if state_db is None else state_db.remote_get_url(name)
         known = (
             state_db.remote_hashes_intersection(name, set(missing))
-            if state_db is not None and state_db.remote_get_url(name) == storage.url
+            if state_db is not None and stored_url == storage.url
             else set[str]()
         )
+    if state.fetch_lands(stored_url, storage.url):
+        known |= published.remote_hashes.get((name, storage.url), set[str]())
     absent = [content_hash for content_hash in missing if content_hash not in known]
     if not absent:
         return None

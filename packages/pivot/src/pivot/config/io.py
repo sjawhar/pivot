@@ -1,5 +1,6 @@
 import collections.abc
 import contextlib
+import errno
 import fcntl
 import io
 import logging
@@ -7,15 +8,13 @@ import os
 import pathlib
 import secrets
 import stat
-import warnings
-from collections.abc import Generator, Iterable
+from collections.abc import Callable, Generator, Iterable
 from typing import TYPE_CHECKING, Any, NamedTuple, cast, get_origin, override
 
 import pydantic
 import ruamel.yaml
 import ruamel.yaml.comments
 import ruamel.yaml.emitter
-import ruamel.yaml.error
 import ruamel.yaml.events
 import ruamel.yaml.nodes
 import ruamel.yaml.representer
@@ -159,12 +158,19 @@ def _load_config_preserving_structure(path: pathlib.Path) -> dict[str, Any] | No
     return None if data is None else config_files.require_mapping(data, path)
 
 
-def parse_config_yaml(raw: bytes, source: str) -> object:
-    """Parse config file contents with the YAML 1.2 parser that reads config files.
+def parse_config_yaml(raw: bytes, source: str, *, path: str, commit: str) -> object:
+    """Parse config file contents with the YAML 1.2 parser that reads config files: the bytes
+    of the file at ``path`` at the git commit ``commit``, which never changes, so each anchor
+    they give again is named once per process (``config_files.reused_anchors_named_at_commit``).
 
     Returns the document as parsed, which may be a mapping or not.
     """
-    return config_files.parse_yaml(raw, source, as_dict=False)
+    return config_files.parse_yaml(
+        raw,
+        source,
+        as_dict=False,
+        name_reused_anchor=config_files.reused_anchors_named_at_commit(path, commit),
+    )
 
 
 def _yaml_text(
@@ -181,10 +187,8 @@ def _yaml_text(
 
 
 def _read_back(text: str, path: pathlib.Path) -> object:
-    """The file's original read already reported each reused-anchor warning."""
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", ruamel.yaml.error.ReusedAnchorWarning)
-        return config_files.parse_yaml(text, path, as_dict=False)
+    """The file's original read already named each anchor it gives again."""
+    return config_files.parse_yaml(text, path, as_dict=False, name_reused_anchor=None)
 
 
 def _written_text(path: pathlib.Path, data: dict[str, Any], header: str) -> str:
@@ -1211,9 +1215,9 @@ def _missing_cache_root(
     return missing
 
 
-def make_dirs(path: pathlib.Path) -> None:
-    """``path.mkdir(parents=True, exist_ok=True)`` for every directory Pivot creates for state or
-    for the cache.
+def make_dirs(path: str | os.PathLike[str]) -> None:
+    """``pathlib.Path(path).mkdir(parents=True, exist_ok=True)`` for every directory Pivot creates
+    for state or for the cache, made by name (``_mkdir``).
 
     When the current project's effective cache root is missing and ``path`` is it or lies inside
     it, the cache root is created first, by itself (``_create_cache_root``): a cache in the
@@ -1235,12 +1239,20 @@ def make_dirs(path: pathlib.Path) -> None:
     answer however it is spelled: a ``..`` segment, a relative path from a subdirectory of the
     project, or a path through a symbolic link to the project. Outside a project this only
     creates ``path``; a directory that exists skips every lookup.
+
+    A run remembers each directory this makes or finds, by ``os.fspath(path)``, and makes it no
+    more (``forget_made_dirs``): each open, create or listing of the run's in one makes it again
+    where it finds it missing (``again_in_made_dir``), so it ends as a make here would leave it.
     """
-    if not path.is_dir():
+    name = os.fspath(path)
+    made = state_dir_mod.recorded_made_dirs()
+    if made is not None and name in made:
+        return
+    if not _is_dir(name):
         try:
             root = project.get_project_root()
             state_dir = state_dir_mod.state_dir_or_default(root)
-            resolved = pathlib.Path(os.path.realpath(path))
+            resolved = pathlib.Path(os.path.realpath(name))
         except (exceptions.ProjectNotInitializedError, OSError):
             pass
         else:
@@ -1249,7 +1261,103 @@ def make_dirs(path: pathlib.Path) -> None:
                 state_dir_mod.ensure_state_dir(root)
             if cache_dir is not None:
                 _create_cache_root(root, state_dir, cache_dir)
-    path.mkdir(parents=True, exist_ok=True)
+    _mkdir(name)
+    if made is not None:
+        made.add(name)
+
+
+def forget_made_dirs() -> None:
+    """Forget every directory ``make_dirs`` remembers, and remember from now on in this
+    state-directory record (``state_dir.recorded_made_dirs``): once the run's start is planned,
+    inside the ``try`` whose ``finally`` stops remembering (``stop_remembering_made_dirs``), and
+    once the outputs of an instance no plan holds are removed
+    (``orphans.RemovalWrites.remove_outputs``), which can take one. Each other removal of the run,
+    such as a restore's replacement of an output, can take a remembered directory only behind a
+    user's link into the output, and each open, create or listing of the run in such a directory
+    makes it again where it finds it gone (``again_in_made_dir``). A record that never calls this
+    remembers nothing (a worker's stage, a command that runs no stage); outside a record this
+    does nothing."""
+    state_dir_mod.remember_made_dirs()
+
+
+def stop_remembering_made_dirs() -> None:
+    """Forget every directory ``make_dirs`` remembers, and remember none from now on in this
+    state-directory record (``state_dir.stop_remembering_made_dirs``): at the end of every run,
+    since only the run forgets what a removal may take (``forget_made_dirs``), so a make after it
+    checks the disk. Outside a record this does nothing."""
+    state_dir_mod.stop_remembering_made_dirs()
+
+
+def _make_dirs_again(path: str | os.PathLike[str]) -> None:
+    """Forget ``path`` and each remembered directory under it, then make it as ``make_dirs``
+    does: for an open, create or listing in ``path`` that found it missing, which another
+    process removed after this one made or found it."""
+    name = os.fspath(path)
+    made = state_dir_mod.recorded_made_dirs()
+    if made is not None:
+        below = os.path.join(name, "")
+        made.difference_update(
+            [
+                directory
+                for directory in tuple(made)
+                if directory == name or directory.startswith(below)
+            ]
+        )
+    make_dirs(name)
+
+
+# How an open, create or listing in a directory that is gone fails: nothing there, a file in its
+# place, or a symlink loop in its place, for which make_dirs raises FileExistsError
+_GONE_DIRECTORY_ERRNO = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP})
+
+
+def again_in_made_dir[T](directory: str | os.PathLike[str], operation: Callable[[], T]) -> T:
+    """``operation()``, an open, create or listing in ``directory``, which the caller made with
+    ``make_dirs`` (or calls it first, as ``operation`` does). Where the run remembers
+    ``directory`` (so ``make_dirs`` made nothing) and ``operation`` finds it gone (``ENOENT``,
+    ``ENOTDIR``, ``ELOOP``), it is made again (``_make_dirs_again``) and ``operation()`` runs once
+    more: the outcome is the one a ``make_dirs`` before the first attempt would give, its error
+    included, when another process removed the directory."""
+    made = state_dir_mod.recorded_made_dirs()
+    if made is None or os.fspath(directory) not in made:
+        return operation()
+    try:
+        return operation()
+    except OSError as error:
+        if error.errno not in _GONE_DIRECTORY_ERRNO:
+            raise
+    _make_dirs_again(directory)
+    return operation()
+
+
+def _is_dir(name: str) -> bool:
+    """``pathlib.Path(name).is_dir()`` on Python 3.13: False where ``stat`` meets no file
+    (``state_dir.NO_FILE_ERRNO``) or the path cannot be encoded, any other error raised."""
+    try:
+        return stat.S_ISDIR(os.stat(name).st_mode)
+    except OSError as error:
+        if error.errno not in state_dir_mod.NO_FILE_ERRNO:
+            raise
+        return False
+    except ValueError:
+        return False
+
+
+def _mkdir(name: str) -> None:
+    """``pathlib.Path(name).mkdir(parents=True, exist_ok=True)``, its calls made in its order: a
+    directory that exists, each lock and state write's case, costs no path object."""
+    try:
+        os.mkdir(name)
+    except FileNotFoundError:
+        directory = pathlib.Path(name)
+        if directory.parent == directory:
+            raise
+        directory.parent.mkdir(parents=True, exist_ok=True)
+        directory.mkdir(exist_ok=True)
+    except OSError:
+        # As Path.mkdir: EEXIST is not relied on, an OS can give EACCES or EROFS first
+        if not _is_dir(name):
+            raise
 
 
 def refuse_workspace_paths_in_cache(

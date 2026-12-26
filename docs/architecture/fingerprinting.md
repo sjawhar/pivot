@@ -26,7 +26,7 @@ Pivot's fingerprinting system:
 | Same-module helpers | Yes | `getclosurevars()` discovers reference |
 | Globals read only by nested code | Yes | A lambda, a generator expression, a nested function or class body, or an annotation scope (a `type` alias, a generic method's annotations) is a code object of its own. Its globals are the names of its instructions that read a global by name (`LOAD_GLOBAL`, `LOAD_NAME`, `LOAD_FROM_DICT_OR_GLOBALS`), tracked or refused like the function's own globals (`fingerprint._collect_nested_code_globals`). An attribute name (`split` in `w.split()`) or a name the nested code only assigns or deletes is not a read, so a module-level function, stage or value of that name is not reached through it |
 | Module imports | Yes | AST scanning for attribute access |
-| Imports in a function body | Yes, or error | Pivot never executes a body import while defining a pipeline. A user module discovery loaded is walked like a module-level import, and the manifest covers it, its packages and a submodule a `from` import names (`module:<name>` keys). A body import of a user module discovery did not load is refused with `StageDefinitionError` naming the module: import it at module level (or in `pipeline.py`), or move the value into `StageParams`. See [Imports a Stage Makes While It Runs](#imports-a-stage-makes-while-it-runs) for the worker's check |
+| Imports in a function body | Yes, or error | Pivot never executes a body import while defining a pipeline. A user module discovery loaded is walked like a module-level import, and the manifest covers it, its packages and a submodule a `from` import names (`module:<name>` keys). A body import of a user module discovery did not load is refused with `StageDefinitionError` naming the module: import it at module level (or in `pipeline.py`), or move the value into `StageParams`. A prediction locates each such module, and resolves a function's file, through its view of the workspace, so a module file the run restores or removes first counts as the run's fingerprint finds it; for setuptools' editable finder it reads the finder's table and resolves the files it would try through the view. The one exception is a module that Python's own finder does not find through the view and that an import finder neither Python's nor Pivot's own maps, one that looks for files on the disk in its own code or through Python's own finder that it calls and whose lookup Pivot does not model (any such finder but setuptools' editable finder, and that finder where Pivot does not recognise its table), where the run restores or removes a file that finder would try ([The skip decision](../concepts/caching.md#the-skip-decision)). See [Imports a Stage Makes While It Runs](#imports-a-stage-makes-while-it-runs) for the worker's check |
 | Class definitions | Yes | Full class AST hashed. A class with no source of its own (`collections.namedtuple`, `dataclasses.make_dataclass`, a functional `enum.Enum`, `type(...)`, `pydantic.create_model`; one without `__firstlineno__`) is hashed by its module, name, bases and namespace: fields, members, and the code of the functions it holds (by source when they have one, by code object when `exec` made them, by name when a library defines them), so its hash is the same in every process (`fingerprint._sourceless_class_hash`). The namespace leaves out the empty `__annotations__` dict CPython writes on the first read of `cls.__annotations__`, and the `__slotnames__` list a copy or a pickle of an instance writes where it is the list `copyreg._slotnames` computes from the `__slots__` on the class's MRO and Pivot can compute that list without running code of the class or its metaclass; a non-empty dict or a dict subclass under `__annotations__`, and any other `__slotnames__` value, stay in (a list set there by hand changes which slots a copy or a pickle keeps). Its hash is computed in each process, never cached in `state.lmdb` by its module's file, because what defines it may come from another file (a factory's arguments, a default read from a config module); and reached by a name it is keyed `class:<module>.<name>@<hash>`, because one factory makes many classes with one module and one name (inside a value, `@<identity>`: see below). A pydantic model is hashed by what its author declared: each field's `FieldInfo` (annotation, default, default factory, alias, constraints), its config, the code and settings of its validators, serializers and computed fields, its private attributes and class variables; never by the core schema, validator or serializer pydantic builds, whose reprs hold addresses. No text in the form is rewritten, so a string keeps its content (an address-like `"0xabcdef"` from a settings module included). An `object()` sentinel or a `__slots__` object in an entry is written by its type and its slots, with no address, so a value another module built reaches the hash through its state. The hash never refuses: a value whose state no form reads (a `random.Random`, whose state is in C) is written by its type. The class's walk reads each value of its namespace (`ns:` steps) and refuses each stage that uses the class, naming the class and the entry |
 | Callable members of user classes | Yes | User-defined methods, classmethods, staticmethods, property accessors, cached properties, `functools.partial`/`partialmethod` members, nested user classes, and dataclass default factories are walked like stage helpers. Callable instances and other user-defined descriptors are refused because their state is not reliably fingerprintable. Generated and library members are skipped. A dataclass's own class-level field defaults (a `ClassVar`'s too) are hashed by their form, with no memory address and no repr of user code run: a string, `bytes` or a path by its content (identity-looking text such as `at 0x...`, `Py(0x...)` or `<object at 0x...>` included), an exception by its type, `args`, `__dict__` and value descriptors (`OSError.filename` included), an `object()` sentinel or a `__slots__` object by its type and its slots, an instance of a user class by its attributes and slots, so it is the same in every process and changes with what it holds; a base's defaults are the base's, walked as its own class. A user function or method held in a default or in an instance's state (a callback a `__slots__` object holds) gets a stage helper's walk, so the module values it reads count and refuse as they would; a classmethod is walked as its underlying function. A callback is a node of the stage's walk, so one that reads its enclosing dataclass meets that class's node and stops there. One `__wrapped__` follower handles every callable route, including native caches held in partial arguments, defaults or state. It stops at a by-name mark and refuses identity loops and chains past `sys.getrecursionlimit()` above that boundary, even in unsafe mode: break the loop, shorten the chain or move the value into `StageParams`. A terminating chain inside the limit keeps every Python function's own code and reads; C cache wrappers include the settings exposed by the stdlib `cache_parameters` closure, read without calling it (see the stacked-cache limit below); library helpers are recorded by name. A default whose state no form reads (a `random.Random` or a numpy `Generator`, whose state is in C; a `threading.Lock`) refuses the stage, naming the field: for a field, build the value with `dataclasses.field(default_factory=...)`; a `ClassVar` takes no factory, so create its value in the method that uses it; or move the value into the stage's `StageParams`. A pivot loader in a default reports such a value in its config through its form |
 | StageParams subclasses | Yes | Type hint analysis + full class AST + Pydantic field defaults + `default_factory` functions |
@@ -53,6 +53,15 @@ Pivot's fingerprinting system:
 A function whose source is nested too deep to hash refuses fingerprinting at the field or binding
 that holds it. Other loader fields, defaults and bound values are still checked, so their refusals
 are reported together. A refused walk is not kept as a cached manifest.
+
+Python's recursion limit bounds a source's parse, a type hint, a pydantic schema and every other
+nested part of the walk at a place set by the frames above it. So each stage's fingerprint is
+computed at the caller's depth first, and where the walk reaches such a bound, the attempt ends
+there and the whole fingerprint is computed again on a thread started for it
+(`registry.compute_fingerprint`, `depth_bound.first_at_caller_depth`), in the caller's context
+and under its trace and profile functions. No caller's stack is shallower than that thread's, so
+a walk that reached no bound gives the answer the thread would give: the run, each prediction and
+`pivot status` accept the same inputs and name the same refusals, each made at the fixed depth.
 
 Receiver-attribute analysis reads each Python method body reached through a wrapper chain,
 including cached methods, partialmethod targets and the function beneath a forwarding decorator.
@@ -237,8 +246,9 @@ outside the lock, see [Manifest Key Prefixes](#manifest-key-prefixes)). For a `@
 stage, whose code the walk does not read, a scan of the stage function's own code and its nested
 code finds them by the same rules (`fingerprint.submodule_entries`); its loaders are walked as any
 stage's are. The registry keeps their names beside the stage's fingerprint
-(`RegistryStageInfo.read_submodules`). At each dispatch of such a stage, the coordinator sends with
-it (`WorkerStageInfo.sent_submodules`, `core.prepare_worker_info`) each such module that its
+(`RegistryStageInfo.read_submodules`), and the stage's step carries them from its decision
+(`stage_code.StageCode.read_submodules`). At each dispatch of such a stage, the coordinator
+sends with it (`WorkerStageInfo.sent_submodules`, `core.add_sent_submodules`) each such module that its
 package holds bound (`fingerprint.bound_submodule`), a package before its submodules, in one of
 two ways, by cloudpickle's own rule for a module: by value where it or one of its packages is
 registered for pickling by value, else by reference (`loaded_source.pickled_by_value`). Nothing
@@ -357,7 +367,7 @@ logs one warning naming the modules; its lock carries an `uncovered-import:<modu
 fingerprint matches, so the next `repro` reruns it and `status --explain` and
 `repro --dry-run --explain` report "Previous run imported modules its fingerprint does not cover";
 and no run-cache entry is filed. A marked lock is never satisfied from the run cache
-(`worker.take_run_cache_row` takes no row for it), and the flagged run deletes any
+(`skip.decide` takes no row for it), and the flagged run deletes any
 run-cache entry at its own input hash, so an entry an earlier run or `pivot commit` filed there
 cannot restore an output the check never saw. `pivot commit` carries that key into the lock it
 writes when the static fingerprint is otherwise unchanged, files no run-cache entry for it, and
@@ -408,7 +418,43 @@ a thread native code starts outside `_thread`. Each has a remedy:
 | A package resource read through `importlib.resources` (`files(helpers).joinpath("table.txt")`) | It is data, not code: declare it with `pipeline.input` |
 | A module created without a source file (CPython's `pyexpat.errors`, Cython's `_cython_3_3_0`) | It has no source to fingerprint; a change to it is a change to the library or interpreter that created it |
 | `pivot repro --no-commit`, then `pivot commit` of outputs edited by hand since that run | `pivot commit` records them against the static fingerprint, the "trust me" path, with the marks of the lock and of that run's record that were set for the same static code. When neither the lock nor the record is of the static code and the inputs on disk now, it refuses the stage over an `uncovered-import:` or `unreadable-source:` mark either holds for other code, which the commit has no source for, unless it carries such a mark anyway; an `edited-source:` mark alone refuses nothing, since it says only that the run's modules changed after Pivot loaded them, and a run of the code on disk now in a new pivot process records the same fingerprint without it. Outputs the run wrote, unchanged since, are recorded with the manifest the run kept in StateDB (`nocommit:<stage>`), its mark included, so the stage still reruns; when an input or a param of that run changed since, `pivot commit` refuses the stage, unless the record is stale and the lock already records those outputs with the current inputs: then it records the lock's manifest plus the run's marks when the static code is the same (`skip.carry_rerun_marks`) |
-| A result cached by an earlier Pivot version | If its static fingerprint is unchanged, it may be reused from its lock, which Pivot reads as it is, when that lock records only directories. An earlier Pivot recorded no executable bit for a single file, so a lock that records one holds a file entry with no `isexec`: `skip.check_stage` calls its stage changed, with the reason `Lock written before Pivot recorded executable bits` when no other reason applies (`--force`, code, params, a dependency's bytes, output paths, a rerun mark, unavailable reads), and `worker.can_skip_via_generation` declines to skip it, so the stage runs once and the check sees that run. No run-cache entry or shared row an earlier Pivot wrote is read: every run key holds each file dependency's executable bit and a marker of this key format (`run_history.compute_run_key`), so it matches no key an earlier version computed. `_CACHE_SCHEMA_VERSION` keys only the fingerprint caches in state.lmdb, not the lock or run cache. A stage whose static walk reaches a user class method or a user module gains entries in its manifest, so it reruns once as Code changed after the upgrade. That accepted one-time rerun writes the current manifest; later runs reuse it until code or inputs change. Run `pivot repro --force <stage>` once to re-check a stage you know imports dynamically. Upgrading from 0.10.4, a stage that reaches a library installed from git, a local path or a local archive gains that library's `dist:` key, so it reruns once as Code changed; so does a stage that reads the project's module through a library package (`company.local.f()` after `import company.local`, where `company` is a namespace package shared with an installed library), which gains that module's `module:` and `func:` entries (0.10.4 ran such a stage without them where its worker imported the module by name, from a `PYTHONPATH` entry or a `src` layout, and failed it in the worker where discovery sent the module by value); a stage that reaches neither keeps its code manifest, unless its recorded class identity or sourceless hash included an exact empty `__annotations__` dict, or an exact `__slotnames__` list of exact strings matching the list Pivot computes from `__slots__` without user or metaclass code. Those entries no longer count, so it reruns once as Code changed. A stage whose nested code (a lambda, a generator expression, a nested function or class body) reads an attribute named like a module-level value, or only assigns or deletes a global, loses that value's false entry and reruns once as Code changed (a stage Pivot refused for that value now runs). A global that nested code reads is still recorded. The same upgrade moves `_CACHE_SCHEMA_VERSION` from 43 to 49, so each stage's manifest and each function's AST hash are computed once more instead of read from their caches; that alone reruns nothing, because the `byname:` and `submodule:` entries the new version records never reach a lock, and the names of each function's defaults, which a manifest-cache entry now records, are in no manifest. Upgrading from 0.5.6 or earlier, every stage with outputs reruns once as Code changed, because each output's tag (`out:<key>:tag`) joined the manifest; that run is checked, so it marks a stage that imports dynamically |
+| A result cached by an earlier Pivot version | If its static fingerprint is unchanged, it may be reused from its lock, which Pivot reads as it is, when that lock records only directories. An earlier Pivot recorded no executable bit for a single file, so a lock that records one holds a file entry with no `isexec`: `skip.check_stage`, the lock comparison within `skip.decide`, calls its stage changed, with the reason `Lock written before Pivot recorded executable bits` when no other reason applies (`--force`, code, params, a dependency's bytes, output paths, a rerun mark, unavailable reads), so the stage runs once and the check sees that run. No run-cache entry or shared row an earlier Pivot wrote is read: every run key holds each file dependency's executable bit and a marker of this key format (`run_history.stage_run_key`), so it matches no key an earlier version computed. `_CACHE_SCHEMA_VERSION` keys only the fingerprint caches in state.lmdb, not the lock or run cache. A stage whose static walk reaches a user class method or a user module gains entries in its manifest, so it reruns once as Code changed after the upgrade. That accepted one-time rerun writes the current manifest; later runs reuse it until code or inputs change. Run `pivot repro --force <stage>` once to re-check a stage you know imports dynamically. Upgrading from 0.10.4, a stage that reaches a library installed from git, a local path or a local archive gains that library's `dist:` key, so it reruns once as Code changed; so does a stage that reads the project's module through a library package (`company.local.f()` after `import company.local`, where `company` is a namespace package shared with an installed library), which gains that module's `module:` and `func:` entries (0.10.4 ran such a stage without them where its worker imported the module by name, from a `PYTHONPATH` entry or a `src` layout, and failed it in the worker where discovery sent the module by value); a stage that reaches neither keeps its code manifest, unless its recorded class identity or sourceless hash included an exact empty `__annotations__` dict, or an exact `__slotnames__` list of exact strings matching the list Pivot computes from `__slots__` without user or metaclass code. Those entries no longer count, so it reruns once as Code changed. A stage whose nested code (a lambda, a generator expression, a nested function or class body) reads an attribute named like a module-level value, or only assigns or deletes a global, loses that value's false entry and reruns once as Code changed (a stage Pivot refused for that value now runs). A global that nested code reads is still recorded. The same upgrade moves `_CACHE_SCHEMA_VERSION` from 43 to 49, so each stage's manifest and each function's AST hash are computed once more instead of read from their caches; that alone reruns nothing, because the `byname:` and `submodule:` entries the new version records never reach a lock, and the names of each function's defaults, which a manifest-cache entry now records, are in no manifest. Upgrading from 0.5.6 or earlier, every stage with outputs reruns once as Code changed, because each output's tag (`out:<key>:tag`) joined the manifest; that run is checked, so it marks a stage that imports dynamically |
+
+### Held pipelines and programmatic predictions
+
+`pivot.api.stage_decisions` predicts a held pipeline without running or restoring
+stages. It returns stages and mapped instances in execution order, plus templates
+not yet expanded, and excludes orphaned instances. Each `StageDecision` has
+`stage`, `outcome`, `source`, `reason`, `run_key` and `waits_on`. The outcomes
+are described under [The skip decision](../concepts/caching.md#the-skip-decision);
+`source` is `local`, `remote` or null, independently of CLI JSON's optional field.
+
+The call checks the pipeline's root source files and the load-time digest of
+each source record used by each decided stage's fingerprint. That includes the
+stage's own function and transitive user helpers outside the project root.
+Declared-file fingerprints also contribute their recorded file digests.
+A stage whose fingerprint fails is held to each file the failed attempt read and
+to the file of the module that defines its function, from the same records.
+The baseline is the bytes compiled at load, not a later read of the edited file.
+If a tracked file changed, disappeared or cannot be read, the call raises
+`PipelineConfigError` naming it before returning any decisions. Load the
+pipeline again; this API never reloads it. A state-directory move since load
+also refuses the call.
+
+`single_stage=True` predicts `pivot run` from workspace input bytes. Selected
+targets wait only on an earlier selected target; with `targets=None`, it
+decides as `pivot run` with every stage named, so a reader of a stage that runs
+waits on it, and later stages read what earlier restores leave. It never reads
+remote rows, and combining it with
+`remote_run_cache=True` raises `ValueError`. Otherwise `remote_run_cache=None`
+uses `remote.run_cache`; false disables only remote rows, never local rows.
+Unknown targets raise `StageNotFoundError`, mapped targets refuse single-stage
+mode, and an unusable requested remote raises `RemoteError`.
+
+A value reassigned within the caller's process, with unchanged source files,
+is outside this file-based promise. The
+[Programmatic API reference](../reference/pivot/api.md) is generated from the
+`pivot.api` docstrings by `docs/gen_ref_pages.py`.
 
 ### Code Edited After Discovery
 
@@ -612,7 +658,7 @@ terminal function's globals; the fingerprint walk still owns receiver and state 
 
 For `@no_fingerprint`, the declared-file scope applies to the stage body. Its normal loader
 walks still contribute code and `owner:` entries, and their source trust is checked before
-generation, lock and run-cache reuse. An unreadable or edited loader source cannot bypass
+lock and run-cache reuse. An unreadable or edited loader source cannot bypass
 those checks just because the stage body uses file hashes. Undeclared helpers reached only
 by that body do not gain source-trust checks.
 
@@ -623,9 +669,12 @@ what the stage reaches. Each declared file is the stage's own file or a `code_de
 Both source readers (`loaded_source.modules_from_files` and `modules_without_one_run`) select
 paths in one direction: the original spelling and its absolute spelling take precedence over
 current resolution, and a matched record adds only its captured real origin, not other aliases
-or its other filename. Absolute spelling preserves symlinks and `..` after them. Thus, if F ran
-twice through A and A is retargeted to G, declaring A or F remains refused, while declaring G
-directly stays clean even after G loads once through A.
+or its other filename. Absolute spelling preserves symlinks and `..` after them. With no record
+under either spelling, the caller supplies the resolution through its workspace view: the disk
+for the run, the run's earlier writes for a prediction. Thus, if F ran twice through A and A is
+retargeted to G, declaring A or F remains refused, while declaring G directly stays clean even
+after G loads once through A. A link the run removes cannot supply a module record through its
+old disk target to a prediction.
 
 The file takes the native `unreadable-source:` path when its record has no readable bytes or
 Pivot cannot show that its recorded module objects ran exactly once. The latter check reads one
@@ -666,14 +715,16 @@ Pivot's loader leaves the note in place until then. Code that runs in a noted ob
 and leaves no key there is not counted. User code that gives a fresh module any other key before
 its first run causes a rerun, never a stale result.
 
-Workers check their own declared-file source state before reuse and after execution through the
-same readers (`worker._used_modules`). The coordinator sends required transient
-`WorkerStageInfo.declared_code_files`: the original absolute spellings from `registry.code_files`,
-not paths reconstructed from normalized `file:` keys; AST stages carry `()`. Worker-local native
-refusals join the existing loader code and `owner:` trust checks. They veto generation, matching
-locks and local or remote run-cache reuse, and mark the outgoing lock, even after ordinary helper
-records disappear. The worker checks do not mutate the incoming fingerprint. The paths add no
-fingerprint content, and the repeated-file facts are neither serialized nor synchronized.
+The coordinator checks declared-file source state before reuse through
+`worker.effective_source_fingerprint`; workers check their own state before and
+after execution through the same readers (`stage_code.used_modules`). Required
+transient `WorkerStageInfo.declared_code_files` holds the original absolute
+spellings from `code_files.declared_files`, not reconstructed `file:` paths; AST
+stages carry `()`. Native refusals join loader code and `owner:` trust checks.
+Current evidence vetoes matching locks and local or remote row reuse; worker
+evidence marks the outgoing lock even after ordinary helper records disappear.
+The checks do not mutate the incoming fingerprint. The paths add no fingerprint
+content, and repeated-file facts are neither serialized nor synchronized.
 
 The cost is reruns in a long-lived interpreter. In `pivot repro --watch` or `--serve`, once a
 module object of a declared file runs a second time, every `@no_fingerprint` stage declaring its
@@ -743,7 +794,7 @@ a new loader shape is unreadable by default:
   asks Pivot's loader for the code (which records it) and then runs other code is not detected, a
   stated limit no known tool reaches.
 
-Current unreadable-source evidence vetoes generation, lock and run-cache reuse, even when the
+Current unreadable-source evidence vetoes lock and run-cache reuse, even when the
 stored lock has no `unreadable-source:` mark. An unreadable module's record carries its reason.
 The first stage in each process that uses it logs that reason and the fix: import without that
 loader, or accept that the stage reruns.
@@ -781,7 +832,9 @@ which records the module's file when those bytes are shown to be the bytes it wa
 - the file's change time (`st_ctime`) is at least 2 s older than the process start. The start is
   read on Linux from `/proc/self/stat` against the boot clock, added to the boot's wall-clock
   time, the smaller of its value when Pivot was imported and now, so a step of the wall clock
-  after the import cannot move the start later (psutil elsewhere). The three errors that can make
+  after the import cannot move the start later (psutil elsewhere); a change time from that start
+  to one clock tick past the start as the clock read at Pivot's import gives it, both from one
+  reading, is said to be just before the start or while the process runs. The three errors that can make
   an edit look older than it is share those 2 s: a file system that keeps whole seconds (ext4
   with 128-byte inodes stamps a change up to 1 s before it happened), the kernel's coarse
   timestamps, and a forward step of the wall clock between an edit and Pivot's import, which the
@@ -843,7 +896,18 @@ the block with `inspect.getblock`, updating `linecache` pins only as a derived c
 after publication; `fingerprint._source_digest` returns the recorded digest; and a
 `@no_fingerprint` stage hashes each declared code file by its record's digest, or takes the
 native unreadable-source path under the one-run rule above. A file no module was recorded from (a
-`code_deps` entry that is not a module) is read from disk, as before.
+`code_deps` entry that is not a module) is read through the decision's workspace view. Each
+settle and prediction checks that file after the run's earlier ordered writes
+(`code_files.current`). A restored file takes the digest recorded by `View.restored`; a later
+removal makes it absent. A disk-file digest is reused only while its resolved path, device,
+inode, size and modification time match the file the cached fingerprint hashed
+(`RegistryStageInfo.hashed_code_files`).
+
+If a run's disk fingerprint is no longer current, the registry refreshes it together with its
+source evidence, unsafe flag and hashed-file identities (`registry.refresh_fingerprint`).
+A prediction instead computes through its own view without replacing that disk fingerprint
+(`registry.fingerprint_through`). A failed disk fingerprint is not computed a second time
+through the same disk view.
 The lines are split as `linecache` splits a file (`tokenize.open`, universal newlines, a final
 newline added), so an unedited project keeps its recorded fingerprints.
 A worker imports by name each module discovery did not register by value, with the `sys.path`
@@ -864,39 +928,199 @@ sends by value and the program's `__main__` (a worker gets its functions by valu
 predicts, without importing anything, where a worker would import it (`loaded_source.worker_origin`,
 `import_origin.find_spec`): a built-in or frozen module first, which no file shadows, then each
 finder of `sys.meta_path` in order, `PathFinder` searching the worker's `sys.path` (its `str`
-entries, a relative one joined to the working directory), a submodule in its package's spec's
+entries as loky gives them, `""` the directory the program started in and a relative entry as it
+stands, each entry's finder asked by the module's full name), a submodule in its package's spec's
 directories. Origins compare by resolved file, by kind for a built-in or frozen module, and for a
 namespace package by its sorted resolved directories. Only where the prediction differs from the
 held module does it start an interpreter as loky starts a worker (the same executable,
 environment and working directory; `loky.backend.popen_loky_posix` imported before it is given
 the worker's `sys.path`). That interpreter runs what a worker's start runs, `site` with
-`sitecustomize` and the `.pth` files and loky's own imports, so their code runs once more; it
-imports no project module. It reports the module its start already imported or else the spec an
-import would find, on a file descriptor of its own, since startup code may write to stdout
-(`import_origin.report_worker_origins`). The first such interpreter of a session, for one
-`sys.path` and working directory, also confirms every other held module the prediction places
-elsewhere (`loaded_source._held_suspects`), so one interpreter serves every stage of the session.
+`sitecustomize` and the `.pth` files and loky's own imports, so their code runs once more. It
+reports, on a file descriptor of its own, since startup code may write to stdout
+(`import_origin.report_worker_origins`), the module its start already imported or else the spec
+an import would find, and whether site's startup (`site`, a `sitecustomize`, a `.pth` import line
+or a `usercustomize`) imported it, which a refusal names as its cause; a module only loky's start
+imports is not marked so. To find a submodule it imports the packages holding it,
+as a worker's import does, so their `__init__` runs there. Every suspect goes to that
+interpreter, also one a prediction's view places elsewhere than the disk does (a module file a
+restore of the run's earlier writes leaves, or one they remove): the interpreter is given every
+change those writes make (`view_finder.overlay_records`), and each of its import lookups reads a
+changed path as they leave it. A module the interpreter's start imported keeps that origin, as
+in a worker; that start runs through the run's earlier writes, so the origin is the file a worker
+started after those writes imports. A file that code it runs reads
+itself, outside the import system, it reads from the disk: through a prediction's view, as the
+disk stands before the run (an accepted case of
+[the skip decision](../concepts/caching.md#the-skip-decision)).
+The session's first such interpreter, for one `sys.path` and working directory, also confirms
+every other held module the check's stores place elsewhere (`loaded_source._held_suspects`), so
+a later check through the same changes takes its answers: a prediction starts an interpreter for
+that first check and for each later one whose suspects no kept confirmation answers (a check
+through other changes, or one of a module the first check's stores placed where it was held), a
+restored file counted by its object's digest, not by where the interpreter reads its bytes
+(`restored_records.confirmation_key`: an extension module's private copy is made again for each
+check), and a run one for each stage check that follows a write of its own.
 The check refuses the stage only when that interpreter also places the module elsewhere, naming
 both origins, with the stage's other refusals (`fingerprint.refuse`); the remedy is renaming one
 of the modules, or a new process when the program imported its own module of that name. When the
-interpreter cannot run, the prediction decides and the error says so. Predictions and
-confirmations are kept per `sys.path` and working directory until the session ends. A module
-nothing would find, or whose finder raised, is left alone: the worker's import fails loudly. Pivot
-changes nothing in the program's `sys.modules`.
+interpreter cannot run, the prediction decides and the error says so. A prediction is made once
+per fingerprint pass (one `pivot status` walk, one run), and again after a write of the run that
+changes it, and kept with the stage's fingerprint as a workspace read; a confirmation is kept per
+`sys.path`, working directory, the place the check's stores give the module and the changes a
+prediction's view gives it, and only until the run's next write (`run_writes.disk_writes`): the
+files that interpreter's own code reads at import (an `__init__` that opens a data file) are not
+recorded, and any write of the run can change one. A stage fingerprint whose check took such a
+confirmation is reused only at the write generation it was computed at
+(`RegistryStageInfo.confirmed_at`), so a run that wrote since checks it again, also in a session
+whose snapshot or explain computed it first. A prediction makes no write, so its confirmations
+are kept for the session. A module
+nothing would find, or whose finder raised, is left alone: the worker's import fails loudly. A
+submodule of a namespace package is predicted in the package's portions, those each entry's
+finder of its parent's directories reports for it (a directory, a directory inside a zip archive,
+the paths an editable install's table names) joined in a list, never in the import system's own
+search path for it, which looks the parent up in `sys.modules`, where an unimported parent is
+not. Pivot changes nothing in the program's `sys.modules`.
 
-Cost: every by-name module of every stage is predicted once per import session (memoized by
-name, `sys.path` and working directory). On a 1,000-stage project with three by-name modules per
+Cost: every by-name module of every stage is predicted once per fingerprint pass (memoized by
+name in the pass's memo; after a write of the run, asked again unless each fact its lookup read
+answers as it did and none marks it unmodelled, as below). On a 1,000-stage project with three
+by-name modules per
 stage, `pivot status` took 3.0% longer (95% interval 2.5% to 3.6%) and an all-cached `pivot repro`
 1.7% longer than on main; on `fan-1000` (1,000 stages, each reading one library module, `zlib`),
 `pivot status` took 2.3% longer (95% interval 1.6% to 2.7%; 10 paired runs against main
-64c5db6c). An interpreter start costs about 80 ms, once per session and only when a held module is
-suspect.
+64c5db6c). An interpreter starts only when a held module is suspect: in a prediction for the
+session's first check and for each later one whose suspects no kept confirmation answers, in a
+run once for each stage check that follows a write of its own (above). In the
+worst case measured, 20 stages that each cover such a module and restore their output, a run
+started 9 to 18 interpreters and took 4.34 s (median of nine runs in a gVisor Job); a program
+that holds no suspect module starts none. The count varies with the schedule: stages with no order
+between them settle on several threads at once, each checking its stage before it restores, so
+how many checks come after another stage's restore ended differs from run to run. A stage's
+settle starts only once the stages whose outputs it reads have settled, their restores ended, so
+a confirmation it reuses was started after those writes in every schedule.
 
 The manifest cache records where each of those modules resolved when the walk ran (`o`, the
-prediction above), and a hit re-predicts them: a project file that takes over a name a library
+prediction above), and whether each name the walk looked for as a user module located one (`u`,
+the lookup that decides whether a body import is refused or recorded by name, asked once per
+fingerprint pass), and a hit asks
+both again with the reusing walk's own lookups: a project file that takes over a name a library
 held (vendoring `helpers.py` where `helpers` was installed) changes no file the walk read and no
 value it re-reads, so without this the cached manifest of the library would answer for the
-project's code.
+project's code; and a module a body import names that stands now where the walk found none (the
+run's restore of it, behind a row any earlier command wrote) makes the row miss, so the walk
+refuses the import as it would without the row.
+
+Every workspace read a stage's fingerprint makes goes through the view of its stage scope
+(`fingerprint.stage_fingerprint_scope`): one `storage.lock.ForeseenStores` holds a prediction's
+view of earlier writes and its model of downloaded cache objects; None means the run's disk.
+That covers resolving a function's file
+(`_portable_path`), locating a module by name, for a body import and for a worker
+(`view_finder.path_spec`, through `import_origin.find_spec`), whether a file stands at a code
+object's file name, which decides whether its code is user code or a library's
+(`_is_user_source_file`, `_sourceless_function_form`) and whether code no record holds has no
+source file or a source Pivot cannot read (`loaded_source._no_source_file`, which decides the
+`unreadable-source:` mark), the manifest cache's re-checks
+of source digests and of where each by-name module resolves, and the bytes of a source file the
+process did not load (`_source_digest`). Through a prediction's view, a module file or package a
+restore of the run leaves, or a link the restore makes whole, is found, and one a removal deletes
+is not, as the run finds them at the stage's turn, except in the two accepted cases of
+[the skip decision](../concepts/caching.md#the-skip-decision): a finder that looks a module up
+on the disk in code of its own is asked as the disk stands before the run, and a file that code
+a prediction's child interpreter runs reads itself, outside the import system, is read as the
+disk stands. Each such read is kept with its answer in the fingerprint's evidence
+(`SourceEvidence.located`). The registry's memo is reused only where each
+recorded read answers again on the disk (`SourceEvidence.reusable`), and one whose check took a
+worker-import confirmation only at the write generation it was computed at, so a session's run
+after its own writes does not take a fingerprint its prediction computed before them; a
+prediction takes the memo only where each read answers the same through its view, and computes
+the fingerprint through the view otherwise (`registry.fingerprint_through`). A value computed
+through a prediction's view never reaches the run or another stage's computation: such a stage
+scope has a pass memo of its own, the manifest cache queues no row from it, the function-hash
+cache neither
+reads nor queues an AST-hash row, the memory caches of function hashes and of user-code verdicts
+(`_hash_function_ast_cache`, `_is_user_code_cache`) neither keep nor give a value there (on
+the disk each entry keeps the reads it rests on, which a hit asks as the attempt asks its own
+reads: once per fingerprint pass and again after a write of the run), and the registry keeps
+the disk's fingerprint. Only the answers of the workspace reads themselves outlive a stage
+scope: the view keeps each one (`workspace.Foreseen.answers`) for later reads through that same
+view, with the import facts its ask observed, while the view, the run's writes and the walk's
+model of the cache stay as they were, since an answer rests on nothing else. Every change of the
+view drops them, a trial's included, as a trial's writes are the view's own. The checks an
+attempt makes again of live code take the workspace answers the attempt got
+(`SourceEvidence.current`), so a fingerprint computed through a view
+is current outside the stage scope too. A fingerprint computed with no pass open is a pass of
+its own, which makes each read once, and once it ends each read is made again with no memo, so
+a write no run notes during it makes it compute again (`until_current`); inside an open pass
+it takes the pass's answers. Inside a pass, a re-check of a memo's reads through the stage
+scope's own view takes the pass's answers too (`SourceEvidence.holds_through`).
+`status.walk_plan` shares one pass across the stages of status, dry-run and explain walks.
+`api.stage_decisions` also decides every stage in one pass, its source check made after it on
+the disk itself. A prediction's module lookups leave the import system's caches as they found
+them, and call neither zipimport's path hook nor Python's filesystem finder's: a search path
+entry for which `sys.path_importer_cache` holds a finder no path hook would make for it (one
+that loads bytecode alone, a third-party finder) is read by that finder, Python's own
+filesystem finder listing it through the view; zipimport's own finder answers as it is for an
+archive that stands and that the run's writes leave alone, and for any archive where the program
+replaced zipimport code on the data path, which it then reads from the disk as it stood before
+the run (the accepted file-read case); one the writes change, or one that no longer stands, is
+read through the view: as that finder reads it once the run drops its directory, where no path
+hook makes it for the entry (its own archive and prefix; nothing where no archive stands there),
+else as the finder a new worker's path hooks make; any other entry is read as the finder a new
+worker's path hooks make would read it, through the view alone, an archive, one the run's writes
+leave untouched included, with Pivot's own loader over a table of the lookup's own, unless the
+program replaced zipimport code on the data path, where zipimport's own finder reads the archive
+as it is (`view_finder._held_finder`, `restored_load.Overlay._route`; a third-party hook is asked
+as it is), whether or not this process holds that finder yet, or dropped it since (an import
+session's end drops the project's). The view keeps an archive's digest, size and directory for
+every lookup while it stands as it is, and no finder that met no directory is kept for a directory
+only the view holds. A namespace package the program loaded has, through the view, the portions the
+run computes again after its writes (`view_finder.held_origin`). If lookup finds a regular package
+instead, Python keeps the held namespace's stored portions; the prediction reads that stored list
+without iterating or recomputing the program's lazy namespace path.
+
+The run, in turn, reads what its own writes leave. After each restore and removal it makes (the
+start's restore of a tracked path, `executor.tracked_restore.restore_tracked`; a stage's restore
+of its outputs, `storage.stage_files.restore_outputs_to_hashes`; a removal,
+`storage.removal.clear_path` and `unlink`), after output checkout
+(`storage.store.WorkspaceStore.finish_commit`, also after a partial failure), and when each worker
+result reaches the coordinator (`engine.Engine._collect`), it drops the import system's caches
+(`importlib.invalidate_caches`, `storage.run_writes.disk_written`, one note at a time, as the
+checkout restores note from many threads), so its next lookup finds a module the write left as a
+new process does, and starts a new generation of disk reads, also where a finder refuses the
+drop: the generation moves after the drop, so no read takes the new generation through caches
+not yet dropped. Each such site notes its writes whatever they raise (`run_writes.noting`), and
+keeps the write's own error, a refused note raised only after a write that succeeded. An entry of
+its pass memo made before the write (a path's resolution, a worker's lookup, a source file's
+digest, a memoized value with the reads its computation made) is taken only where each of those
+reads answers as it did (`fingerprint._memo_hit`), and is made again otherwise. A worker's
+lookup (`loaded_source.find_worker_spec`) is not made again to ask that: its entry keeps each
+fact the lookup read, recorded where it read it (each search path entry's kind, listing, link
+target and file bytes, each restore a prediction's view was asked for, the worker's `sys.path`,
+the working directory a relative entry is taken against, `sys.meta_path`, `sys.path_hooks`, and
+each entry's finder with its loader table), and its answer holds where each of those facts
+answers as it did (`fingerprint.located_hold`), since it rests on nothing else. A lookup that
+asked or made a finder, path hook or loader Pivot does not model as it is, or met an error
+other than a missing entry, is marked
+unmodelled and made again in full. Two fixed-table finders are modelled, each named in its fact
+with its table: `_distutils_hack`'s, which answers None for every name it has no method for, and
+`_virtualenv`'s (the module virtualenv, and uv before 0.13, puts in a virtual environment), which
+answers None for every name off its `_DISTUTILS_PATCH`, each only as its module ships it (no
+subclass, no `find_spec` of an instance's own, for `_virtualenv` a tuple of names); a name in its
+table is asked as it is. A user-module lookup is never taken by its facts: whether the module it
+finds is a library's reads the disk past its facts. In a prediction its answer is kept in the
+view's kept answers while the view, the run's write generation and the walk's cache model stand
+(`workspace.Foreseen.answers`). No memo keeps a computation one of whose reads got two answers.
+The import tests run in check mode through the `fact_check` fixture of
+`packages/pivot/tests/conftest.py`, which also makes each lookup a memo takes by its facts in
+full and fails where its answer or its facts differ. An output checkout's removal note
+precedes its new links, so the checkout notes again once those links stand. A worker can leave
+partial outputs even when it fails, so every worker completion starts a generation before
+dependents are released.
+A later stage reads an earlier stage's outputs or restore, as each prediction reads a restore
+through its view, and an attempt never pairs a memo's old answer with the new one a read beside
+it gets, which would make the attempt and each of its retries unusable
+(`fingerprint.until_current`). A read that a write no generation counts keeps changing (a user's
+edit during the run) ends the fingerprint after eight attempts
+with an error that names each read that changed.
 
 Limits of the comparison:
 
@@ -909,18 +1133,277 @@ Limits of the comparison:
 - A finder the program inserted in `sys.meta_path` after its interpreter started is assumed to be
   in the worker too; one a `.pth` file or a `sitecustomize` installs is.
 - The prediction reads a package's spec, so a package whose `__init__` changes its `__path__`
-  (`pkgutil.extend_path`, or an append) has its submodules predicted in the directories of the
-  spec, not of the loaded package. A submodule found elsewhere is then confirmed in a new
-  interpreter, which reads specs too.
+  (`pkgutil.extend_path`, or an append) has its submodules predicted in the directories of the spec,
+  not of the loaded package. A submodule found elsewhere is then confirmed in a new interpreter,
+  which imports the package as a worker does, its `__init__` run, and searches the `__path__` that
+  import leaves, so an `__init__`'s extension counts there and a later append by the program does
+  not. Through a prediction's view, that interpreter is given every change the run's earlier writes
+  make, as they leave each path (`view_finder.overlay_records`, read by `restored_load`'s overlay,
+  the one the pool check's probe reads too): it runs an `__init__` those writes restore from its
+  restored bytes, finds none they remove, and its `pkgutil.extend_path` lists the portion
+  directories and reads the `.pkg` files as those writes leave them. The confirming interpreter's
+  executed-parent result decides; this process's spec-list prediction does not replace it. The
+  shared overlay records the actual entries, links, directory searches and listings, and bytes that
+  the import consults, after each read (`fingerprint.record_import_answer`). An archive on a search
+  path that the run's writes leave alone is imported from by zipimport's own finder and loader, as a
+  worker imports from it, and its bytes, read whole once, are its one recorded fact; one they change
+  is read through the records (`restored_load.Overlay.entry_spec`). The interpreter hashes the bytes
+  each read of the disk gives it, initializers, bytecode, archive members and `.pkg` files included,
+  and reports the hash, not the bytes (`restored_load.read_answer`); none becomes a loaded-source
+  baseline. Reads under `.pkg`-listed directories and empty-overlay disk imports are included. The
+  parent takes the bytes it reads there again where they hash alike, and keeps no confirmation where
+  they changed since. Both sides record a restored file's bytes as its object's digest, but for the
+  cache's own object a symlink checkout names, where that object stands: the run reads it through
+  the link, and both sides read it on the disk (`restore_record.Restores.mode`,
+  `view_finder.ViewBackend`). Each restored file's record names where the interpreter reads its
+  bytes: an extension module's private copy (`e`), made where any name of a link to the object is an
+  extension module's, unless the object stands where the link leads, as the interpreter then loads
+  it there; the cache's file of its object (`f`); or, where only a download of the run publishes the
+  object or a lock read stores it, the digest alone (`h`), whose bytes the interpreter asks the
+  parent for over a pipe of its own when a read needs them (`object_answers.asked`,
+  `restored_records.serve`). A read the parent does not answer fails, and the parent ends its
+  answers once the interpreter ends, also where a process the interpreter started still holds a copy
+  of the pipe (`object_answers.asked`). In the interpreter each finder keeps its own spec and
+  loader, except zipimport's for an archive the writes change, whose loader is a `zipimporter`
+  subclass (`restored_archive.Loader`) that reads the recorded bytes, so code that tests for a
+  zipimporter takes the branch it takes in the run. That archive's modules load and read resources
+  from those bytes; `pkgutil.get_data` and `importlib.resources` use those bytes too. File loaders
+  (`FileLoader.get_data`, `SourceFileLoader.path_stats`, `ExtensionFileLoader.create_module`) read
+  changed files through the overlay and take no cached bytecode of them. Loaders in Python's
+  `FileFinder` tables also undergo a separate check. Pivot checks the class that supplies `get_data`
+  and `path_stats`; an override is unmodelled even when it calls `super()` and reaches the overlay.
+  For a custom `get_code`, Pivot checks whether the patched `get_data` read the module's own file
+  during its load, from any calling frame. Reading another file does not satisfy that check; reading
+  the bytecode Python's source loader cached of the module's own file does. Python's
+  `importlib.util.LazyLoader` is checked through its inner loader, and the pool probe and the
+  confirming interpreter run each module it defers before their imports end, judging that load then;
+  other wrappers keep their own class. A name whose package ran an unmodelled loader has origin
+  `("unmodelled", <why>)`, and the worker-import check places that name's module by this process's
+  lookup, in both the run and every prediction. The confirming interpreter starts in the environment
+  a worker starts in (`PYTHONHASHSEED` set to `0` where unset, in a prediction too), without site's
+  startup, which it then runs through the run's earlier writes, each site directory's listing and
+  each `.pth` file read included, so a module startup imports is the file a worker started after
+  those writes imports, in the run and every prediction alike. It imports each asked name's package
+  apart, from the state that startup left: in a forked copy, or, where another thread may run there
+  (or its threads cannot be counted), in a new interpreter started in that environment. A module
+  startup loaded is answered without running a deferred body, its path resolved through those
+  writes; a refusal of one names startup's import as its cause. Each package's import runs in a
+  process group of its own, killed once its process has given its report or ended, or at its
+  deadline: 30 s, cut to what is left before the time Pivot sets when it starts the confirming
+  interpreter, before its own timeout. The deadline holds while an ask for an object's bytes waits,
+  because the confirming interpreter reads Pivot's answers as they come; a process the import put in
+  a session of its own escapes that kill. A package whose import, or the run of a module it or
+  startup deferred, raises an `Exception` or `SystemExit` gives the names below it `("unknown",
+  <why>)`, which the check skips, as the worker's import fails. A package whose process cannot
+  start, gives no report, runs past its time, or is left no time gives its names no answer: the
+  check places them by this process's lookup and keeps no confirmation of them. Each forked copy or
+  new interpreter asks Pivot for an object's bytes through the confirming interpreter, on pipes
+  Pivot gives for those asks alone, one ask at a time, and gets only its own answer. Pivot reads
+  each object once, apart from the others, and answers a line that comes while an answer is still
+  due by failing that ask at once (`restored_records.serve`): the ask of a process that ends mid-ask
+  is ended and its answer dropped (`restored_records.Relay.leave`), so no later process's ask waits
+  for that object's read. The confirming interpreter's own asks go on pipes of their own, and Pivot
+  writes each answer on a thread of its own, so they and the relayed asks wait for no answer of the
+  other's, even a relayed answer nothing reads once the last package ended. An own ask whose answer
+  has not come when the interpreter's report is due fails then, as does every later own ask
+  (`restored_records.RecordsBackend.bound_asks`). An own ask an exception cuts short (a signal
+  handler that raised at any point of the ask, while it waited for its answer or for the pipes
+  another own ask held, or a pipe that ended mid-answer) also fails, and after a cut answer every
+  later own ask fails at once. Each own ask holds a lock of its own while it is out, and keeps the
+  path and exception of a read so cut before the exception's code runs; on CPython 3.13, which Pivot
+  requires, taking the lock and keeping the read run no Python code, so a handler raising anywhere
+  leaves no ask out once it left and no cut read unkept (`restored_records._OwnAsks`). The
+  interpreter's report names the first such read, with the exception's type and its message on one
+  line unless Pivot's answer deadline expired, and the type alone where the exception's own
+  `__str__` fails (`restored_records.RecordsBackend.failed_read`,
+  `restored_records.UNANSWERED_READ`). Before reporting, it waits for every own ask still out, on
+  any thread, a daemon thread's included, until the report is due at the latest, and names one still
+  out then as an answer that did not come in time; it writes the read on a line of its own on
+  standard error too, once that ask let the pipes go, for an end with no report. A package's
+  process, a forked copy or a new interpreter, bounds its own asks by that same due time
+  (`restored_records.RecordsBackend.ask_through`; for a new interpreter, the time its ask field
+  gives, `restored_records.asking`) and waits for them alike before it reports, so it names such a
+  read in its report as well, unless Pivot ends it at its deadline first, which leaves its names
+  unanswered for this process's lookup to place. The confirming interpreter keeps the first read a
+  package's process names, which its report names where it names none of its own
+  (`import_origin._Facts.merge`, `import_origin._Facts.report`). Pivot takes no answer of that
+  child, whatever its code did with the failed read (`view_finder.named_failure`): site's startup
+  goes on past a `sitecustomize` or `.pth` line that raised, and a thread's code can catch the
+  error. The worker-import check places each name by its own lookup, refusing only where that place
+  differs from the module this process holds (`loaded_source.check_worker_imports`). A probe child
+  of the pool's check bounds its own asks by the time its report is due too
+  (`import_origin.report_due`: Pivot ends it 120 s after it starts it, its report due 10 s before).
+  It names such a read in its report the same way, and the check refuses every suspect, naming the
+  read once. A child that also met a platform limit names the limit instead, and one Pivot ends at
+  its timeout is named by that timeout; neither names the read. A slow read never holds confirmation
+  past its time, and Pivot takes no answer computed without the file of a read the child names. A
+  process its import forks without exec asks nothing, and an interrupt as a process starts kills its
+  group too. So a name's origin and note do not depend on the other names it is asked with, except
+  where the time runs out. For a note that startup's code did not make, the pool probe refuses every
+  suspect and names the module, loader and reason, even if user code catches the first refusal. A
+  note counts for nothing in either child when startup's code made it
+  (`restored_load.Overlay.of_startup`): while site's startup runs, or later on a thread other than
+  the one that ran startup whose stack, outside the import system and Pivot's own lookup, shows only
+  startup code besides those systems, however that thread started (`threading`,
+  `_thread.start_new_thread`, C code calling back), since the start a child models takes startup's
+  imports as they are. The modules whose code is startup's are those the child holds once it has
+  imported `io`, `os` and `site`, before its program imports anything else
+  (`restored_load.start_imports`), and those that site's startup first loads
+  (`restored_load.Overlay.run_startup`). A note made on the thread that ran startup always counts. A
+  frame of a module imported after startup (a package's task on a startup thread's executor) makes
+  the note count. A module a startup thread first imports after startup is not startup's, so a note
+  made in its body counts; a thread running only C code shows no frame of startup's code, so its
+  note counts; a task of standard-library code alone is judged startup's only where each of its
+  modules is. A thread whose target is `importlib.import_module` makes a note that counts where
+  startup did not first load `importlib`, and always in the confirming interpreter, whose program
+  loads `importlib` before startup. A package a startup thread starts importing near the end of
+  startup is startup's where its import began before startup ended and not where it began after, so
+  whether a later note of that import counts depends on that timing. A module the confirming
+  interpreter's program loaded before startup that startup also imports is startup's in a probe
+  child, whose program loads none, but not in the confirming interpreter, which then counts a note
+  the probe child drops: it refuses more, never less. A class-read note is made at lookup, so an
+  `importlib.util.find_spec` for an optional module can refuse without loading that module. A
+  conflicting answer invalidates the attempt; a cached fingerprint is checked again when any
+  recorded answer changes, and a run confirms again after each of its writes. Files the package's
+  own code reads at import other than through its loader (an `__init__` that opens a data file) are
+  not recorded: through a prediction's view, the confirming interpreter reads them from the disk,
+  not as the run's earlier writes leave them.
 - A worker of a warm pool keeps the `sys.path` it started with, while the check reads the current
   one; the two differ only when the program changes `sys.path` between runs and loky reuses the
   pool. In the same way, a pipeline object's fingerprints are kept (`ensure_fingerprint`), so
   running the same pipeline object again after the program changes `sys.path` checks nothing
-  again; a new discovery does.
+  again unless the run wrote since a stage's check took a confirmation; a new discovery does.
 - The parent's `PathFinder` keeps a finder per `sys.path` entry (`sys.path_importer_cache`), made
-  for a relative entry in the working directory of its first use. A relative entry with a `chdir`
-  between two stages of one session is predicted for the new working directory, while the
-  program's own imports still search the old one.
+  for a relative entry in the working directory of its first use, and dropped after each write of
+  the run. The prediction asks a relative entry through a finder made in the current working
+  directory, as a new worker makes it, so a `chdir` between two stages of one session is
+  predicted for the new working directory, while the program's own imports still search the old
+  one.
+- Through a prediction's view, setuptools' editable finder (the class `_EditableFinder` of the
+  module `__editable___<distribution>_finder` an editable install generates, on `sys.meta_path`) is
+  answered from its table (`MAPPING`), each path it tries read through the view, a mapped package's
+  submodule in the mapped path too (`view_finder.find_spec`), in the user-module lookup and the
+  worker's alike, so a file the run's start or an earlier stage restores, or a removal deletes,
+  under a mapped path is found as the run finds it; a table of another form is asked as it is. The
+  parent and probe use one recognition rule (`restored_load.editable_mapping`). Probe answers are
+  keyed by finder module and name, in `sys.meta_path` order, so a finder that finds nothing falls
+  through to the next, including another editable finder mapping that name. The parent and both
+  children share the filesystem directory walk (`restored_load.Overlay`): each search entry is
+  listed with the suffix table of the path hook that takes it, asked in `sys.path_hooks` order, and
+  existence tests of its own. Any other finder of `sys.meta_path` but `PathFinder` is asked as it
+  is: editables' finder and setuptools' namespace path hook read no file, and one Pivot does not
+  know that reads the disk itself reads it as it stands before the run's writes. Of the path
+  entries, one the run's writes remove has no finder. A zip archive a restore leaves is read as
+  zipimport reads it, from the cache object the restore checks it out of. Its modules are named
+  under the archive's path as the search entry spells it, relative for a relative entry. Its finder
+  and loader is a zipimporter (`restored_archive.Loader`). Its namespace stays tied to the archive
+  it was made for; its table, member reads and resource reader follow its current `archive`. A
+  program's rebind before or after a read follows another restored archive or another spelling of
+  the same archive in Pivot's own process as well as in a child. An untouched other archive uses
+  zipimport's own disk reads.
+
+  `restored_archive._DATA_PATH` contains `_io`, `_read_directory`, `_get_data`, `_get_module_code`,
+  `_unmarshal_code`, `_get_pyc_source`, and `zipimporter`'s `__init__`, `_get_files`, `get_data`,
+  `get_code`, `get_source`, `get_filename`, `load_module` and `get_resource_reader`. A name belongs
+  here when its own code, called through a captured reference, opens the archive's file, itself or
+  through `_get_data`, `_read_directory` or `_io`, or when its replacement can supply a table or
+  bytes not from the restored archive. A replacement of the C `_io` module's `open_code` counts too,
+  even where the module itself was not replaced. When the program replaces one of these names,
+  including with a pass-through, the importer reads the archive as the disk stood before the run,
+  table and bytes alike (`restored_archive.data_path_replaced`). Pivot asks the path hook and a held
+  zipimport finder as they are; while such a replacement stands, every table Pivot made from
+  restored bytes presents the disk's directory of its path; once the program puts the name back, it
+  presents its restored entries again, so no reader pairs one file's table with the other file's
+  bytes.
+
+  Off the data path are `_unpack_uint16`/`32`/`64`, `_get_decompress_func`, `_compile_source`,
+  `_normalize_line_endings`, `_get_mtime_and_size_of_source`, `find_spec`, `is_package`,
+  `exec_module`, and every unlisted name, including the search order. Their replacements keep the
+  run's answer where they leave archive reads with zipimport's modeled code. An off-path replacement
+  that opens the archive file itself at offsets it was handed, as one of `exec_module` can through
+  `self._get_files()`, reads the disk with the restored table. An in-place `__code__` change is not
+  classified as a data-path identity replacement and can itself open a file at those offsets too.
+  Those are the program's own file reads, the accepted file-read case.
+
+  While a child's overlay is installed, zipimport's own directory reader and member reader are
+  served over the bytes the run's writes leave. Its directory cache therefore holds the restored
+  directory of an archive those writes touch. The loader follows a program's clear, deletion,
+  replacement or in-place edit of that cache; a missing entry is re-read from the restored archive.
+  Plain entries the program places there read restored bytes at the offsets it supplied, as
+  zipimport reads the run's file at those offsets. A direct member-reader call with another
+  archive's path keeps its given offsets; rebinding a loader instead gets the new archive's own
+  table. An entry a program's own reader read off disk and did not put into that cache reads disk
+  bytes. Served readers count as zipimport's own for the data-path check. In Pivot's own process no
+  reader is served, so a direct call of `_get_data` or `_read_directory` reads the disk as it stood
+  before the run. A missing file meets its open's error; a same-archive disk pairing whose table
+  lacks the member meets that table lookup's `KeyError`.
+
+  A child's lookup of an archive the run's writes leave untouched asks the finder zipimport's own
+  path hook makes, which reads zipimport's cache in the child as the run's imports do: each child is
+  a new interpreter, so that cache holds only what the child's own imports read of the disk, and a
+  program's edit of it is followed as the run follows it.
+
+  In Pivot's own process, every lookup of an archive through the path hooks, whether or not the
+  run's writes touch it, unless the program replaced zipimport code on the data path, runs with a
+  directory cache of its own (`restored_archive.LOOKUP`, which `archive_scope` sets), which
+  zipimport's code over Pivot's namespaces reads, holding a copy of the archive's table, read
+  through the view, made for that lookup (`restored_load.Overlay._archive`); so does a lookup
+  through a held zipimporter no path hook makes of an archive the writes change. A zipimporter the
+  process holds for an archive the writes leave untouched, where no path hook would make it, is
+  asked as it stands: it reads zipimport's cache in Pivot's process as the program left it, an edit
+  on another thread included (the case of a finder that is not Python's own). The finder handed to
+  the program is a loader made for the lookup, so a rebinding of its `archive` or `prefix` reaches
+  no later lookup; it (`importer._get_files()`, `invalidate_caches()`) reads and edits that copy, as
+  the run's finder edits the cache its zipimport reads, whatever name of the import system reaches
+  the program's code. No edit made through zipimport's methods of that loader, or the entries they
+  give, a write to an entry's `__dict__` excepted (`restored_archive._Entry`; the run's entries,
+  plain tuples, have none), during the lookup or after it, reaches another lookup, another stage's
+  prediction or another thread: zipimport's code over it reads the lookup's copy while the lookup
+  runs, and outside the lookup the loader reads a table of its own (`Loader._made_table`).
+  zipimport, its cache object and `pkgutil` keep their objects. Each read of a table of restored
+  bytes, one zipimport's code reads again after `invalidate_caches()` or after the finder is rebound
+  to another restored archive included, gives the entries a reader reads then: the disk's while the
+  program's replacement of zipimport code on the data path stands, so its reader never pairs the
+  restored table with the disk's bytes. Both sides of such a table are read with the reader that
+  decided them: the restored side from the restored bytes through Pivot's own `_io` of them,
+  whatever `_io` zipimport holds as it is read, the disk's side by zipimport's own reader as it is.
+  Program code inside the lookup that reads or edits `zipimport._zip_directory_cache`, or asks
+  `pkgutil`, acts on Pivot's process as it stands (the case of a finder that is not Python's own):
+  it sees the disk's tables or the error their absence gives, the prediction does not follow it, and
+  its edits stay. Afterwards Pivot removes only the keys added while the lookup ran. In a child,
+  `pkgutil.get_importer` gives the importer the run's writes leave, a directory only they make
+  included, and caches it as `pkgutil` does. A `None` the program caches in
+  `sys.path_importer_cache` for an entry is no finder there, as in the run: the child's imports,
+  `pkgutil.get_importer` and `pkgutil.extend_path` skip the entry. A `None` the child's own import
+  system cached, held when the overlay was first installed or cached by its lookups since the
+  program last called `importlib.invalidate_caches()`, is not the program's: the child's imports and
+  `pkgutil` then ask the finder the run's path hooks make, since that system caches one for a
+  directory only the writes make. A `None` the program caches over such a `None` of the same entry,
+  or after dropping it from `sys.path_importer_cache` by hand rather than through
+  `importlib.invalidate_caches()`, is taken for the child's own, the limit of this rule. Each `None`
+  is read under the key its reader uses: `PathFinder` keys the entry `''` by the working directory,
+  `pkgutil` keys it as spelled. `pkgutil`'s listing of a plain directory reads the disk as it stood
+  before the run: it lists a `FileFinder`'s directory with `os.listdir`, the accepted file-read
+  case. A table a program builds from its own read of the archive file is the accepted
+  direct-file-read case.
+
+  At the `_warnings` lookup, the namespace receives zipimport's current warning registry and returns
+  the exact `_warnings` value zipimport holds. There is no stand-in warning frame or altered
+  argument list. A program's warning hook runs with zipimport's caller and arguments, a replacement
+  of the whole `_warnings` value shares the registry too, and warnings from modules run by
+  `load_module` at a higher stack level use that registry. Quiet directory parsing creates none.
+  None of these supported reads is noted or refused. A prediction keeps an archive's digest and
+  directory for its view and reads only the members a lookup selects. Where only a download of the
+  run publishes that object, its bytes are read from the remote and looked up in memory by
+  zipimport's own reading code run over those bytes (`restored_archive.spec`), not `zipfile`'s, and
+  no file is written, so each check and error is zipimport's own: no member's CRC is checked, and a
+  member of any other compression method than stored is inflated as deflate (so bzip2 and lzma
+  raise `zlib.error`). Of the path entry finders, only one whose `find_spec` is
+  Python's `FileFinder.find_spec`, whichever hook made it, reads a directory through the view, with
+  its own suffixes in its order (the default suffixes read when used, so one a program adds counts);
+  zipimport's reads an archive the run's writes change through the view as above and answers as it
+  is for one they leave alone; any other (a subclass with a `find_spec` of its own, a third-party
+  hook's) is asked as the disk stands.
 
 A worker imports some user modules itself, from their files: a stage's module discovery does not
 send by value (outside the root, or under it in a `src` layout), a module outside the root that
@@ -1015,16 +1498,15 @@ lists in [`core.keyed_index_distributions`](../cli/index.md#configuration-keys).
 The names are validated as PEP 508 names and normalised as PEP 503 names when config
 is read; the default list is empty. The setting changes no other install form.
 
-**Where.** `registry._compute_fingerprint` calls `fingerprint.add_distribution_keys` once the
+**Where.** `registry.compute_fingerprint` calls `fingerprint.add_distribution_keys` once the
 stage's manifest is whole (the walk or its manifest-cache hit, the call-site wiring and every
 loader's entries) and the worker-import check has run; a `@no_fingerprint` stage gets keys too,
 from its loaders' `byname:` entries. For each `byname:` module it takes the origin of the module
 this process holds (`import_origin.of_module`), or else of the module a worker would import,
-found without importing it, and beside it the file Pivot judges the module's file by
-(`fingerprint.judged_file` of the module's file as the import located it,
-`import_origin.file_of_module`): that file, its directory resolved and its last name kept, or,
-for a link outside every library path, the first file of its chain of links that is a library
-path, as [Files Linked into site-packages](#files-linked-into-site-packages) says;
+found without importing it, and beside it the file Pivot judges the module's file by: the
+module's file as the import located it (`import_origin.file_of_module`), its directory resolved
+and its last name kept, or, for a link outside every library path, the first file of its chain of
+links that is a library path, as [Files Linked into site-packages](#files-linked-into-site-packages) says;
 `loaded_source.worker_spec` predicts the origin and the file at once for a
 module this process does not hold. It looks up neither when no distribution on the worker's
 `sys.path` can give a key (including a listed package-index install) or has a
@@ -1079,7 +1561,7 @@ Limits:
 | Files a distribution installs outside the directory that holds its `.dist-info` directory: console scripts, data files, headers, and a platlib directory apart from purelib | Not hashed: RECORD lists them with a path that leaves that directory, and a console script's first line names its own virtual environment. A change to them alone reruns nothing |
 | Markers and extras of a requirement (`Requires-Dist`, or a `requires.txt` line, whose `[extra]` and `[:marker]` section headers are not evaluated either) | Not evaluated: only each requirement's leading name is read, so a requirement behind a false marker or an extra that names an installed git or local distribution still adds its key. That can rerun a stage when a library it never imports changes; it never hides a change |
 | A package or namespace package that a stage reads by its name (`import company.vendor` binds `company`) | Every git or local distribution with a file under its directories gives its key, though the stage may use only one of them |
-| A reinstall while a Pivot process runs | Pivot reads the installed distributions, and each keyed distribution's files, once per process for one worker `sys.path` (again when that path changes), so the running process keeps the values it read: `pivot repro --watch`, with or without `--serve`, sees a reinstall when Pivot starts again. The next process reads the new files, and a stage that reaches a changed one reruns once |
+| A reinstall while a Pivot process runs | Pivot reads the installed distributions outside the project root, and each keyed distribution's files there, once per process, also across a change of the worker `sys.path` (an entry it has not listed before is listed when a worker path first holds it), so the running process keeps the values it read: `pivot repro --watch`, with or without `--serve`, sees a reinstall when Pivot starts again. The next process reads the new files, and a stage that reaches a changed one reruns once. Metadata, RECORD and files at or below the project root are read again once a run write reaches a path they read (a write at or above a path read; for a file whose bytes were read, a directory whose listing was read, or a path found missing, also a write below it; for a directory whose metadata directories were listed, a write below it only through the name of a metadata directory, `*.dist-info` or `*.egg-info`), and a prediction reads them as the run's earlier writes and its own restores and removals leave them |
 | An editable install | No key. Its source is user code when it lies outside the interpreter's prefix and outside every `site-packages` or `dist-packages` directory, and the walk hashes it as it hashes the project's code. pip's checkout of a `pip install -e git+…` package, in `<venv>/src`, lies under the interpreter's prefix, so it is library code with no key, recorded by name and not walked: a change to its files is seen only where the walk hashes library code (a stage function it defines, a loader's `load`, `save` and `empty`). Where a `.pth` line puts that checkout itself on `sys.path` and its build left `<name>.egg-info` there, with no RECORD, which requires a library installed from git, a local path or a local archive, a stage that reaches a module of the checkout, or a namespace package by its top name with a part in the checkout, is refused: no RECORD lists that module's file, or a file of that part, beside that metadata (the refusal of a file that no RECORD lists, below). Reinstalling it editable, as the refusal's fix says, leaves that `<name>.egg-info` there, and the refusal stays: install the checkout non-editable instead, or set `core.unsafe_fingerprinting`. Where its build left no `<name>.egg-info` in an entry of `sys.path`, as a build backend that writes no metadata into the source tree leaves it (hatchling, flit-core, pdm, poetry-core, uv_build), and as setuptools leaves it for a flat-layout package (its editable install loads the checkout through a finder module, `__editable___<name>_<version>_finder.py`, and no `.pth` line puts the checkout on `sys.path`, so the `<name>.egg-info` it writes in the checkout lies in no entry of `sys.path`), nothing is refused, and a library installed from git, a local path or a local archive that the checkout requires gets no key through it: the checkout's editable `.dist-info` has a RECORD that lists its `.pth` file and no file of the checkout, so no distribution owns the checkout's modules and Pivot follows none of its requirements, where it follows the requirements of a package-index library that a stage reaches. A change to such a library then reruns no stage that reaches it only through the checkout. Install the checkout non-editable, or keep it outside the virtual environment: there its code is user code, which the walk hashes as it hashes the project's code, and the libraries it calls get their keys as the project's code's do |
 | A distribution in a zip archive on `sys.path`, or behind any entry Pivot cannot list as a directory | Not read: it owns no module and gets no key. pip and uv install into a directory |
 | A git or local library with compiled extensions | Its extension modules have platform-tagged names (`*.cpython-313-x86_64-linux-gnu.so`) and bytes that differ by platform, compiler and build, so its `dist:` value differs between machines, and can differ when the same commit is built again: a lock written on one machine reads stale on another |
@@ -1160,11 +1642,11 @@ own packages (`fingerprint.is_user_code`). A file's
 directories are the deepest entries of the worker's `sys.path` that hold its places, and the
 deepest entry that holds its resolved path, where a link points; a RECORD in any of them lists
 the file when one of its paths resolves to the file's resolved path. A module's own file lies
-where Pivot judged it (`fingerprint.judged_file`: as the import located it, its directory
+where Pivot judged it (as the import located it, its directory
 resolved, or, for a link outside every library path, the first file of its chain of links that
 is a library path) and in every later file of that chain, library path or not; a file under a
 package lies where the walk lists it in the package's directory and, for a symbolic link, in
-every later file of its chain (`installed_distributions.link_chain`, which follows at most 40
+every later file of its chain (`installed_distribution_io.Reads.links`, which follows at most 40
 links). So a module's own file linked from one entry into another that holds such a distribution
 is refused, naming the file in that entry, also where that file is itself a link into uv's cache
 or the entry is no library path (a `--target` directory), and a module or package file linked
@@ -1208,13 +1690,13 @@ user code. So `fingerprint.is_library_file` decides a file in this order:
    import found it (its path with its directory resolved, whatever links its directory was
    reached through, and its last name kept) to the file each link names (the link's target,
    joined to the link's directory when relative, its directory resolved and its last name kept),
-   and judges the file by the first file of the chain that is a library path
-   (`fingerprint.judged_file`): library code, as the same file copied there would be, unless the
+   and judges the file by the first file of the chain that is a library path:
+   library code, as the same file copied there would be, unless the
    RECORD of an editable distribution (`direct_url.json`, PEP 610, with `dir_info` and
    `editable: true`) in that file's site directory lists it. Its site directory is the deepest
    entry of the worker's `sys.path` that holds it, and the RECORD lists it when one of its paths,
    compared as the RECORD writes it, normalised, never resolved, is the file's path relative to
-   that entry (`installed_distributions.listed_by_editable`). A file that such an editable
+   that entry (`installed_distributions.editable_record_lists`). A file that such an editable
    distribution's RECORD lists keeps the decision of its resolved path, as in pivot 0.10.4: user
    code.
 3. Else user code: a file of the chain that is no library path and no symbolic link comes before
@@ -1225,7 +1707,7 @@ The keys and the refusals of
 [Libraries Installed from Git or a Local Path](#libraries-installed-from-git-or-a-local-path)
 use the places of a module's file, found by the chain of rule 2 for every file, also one that
 rule 1 decides: `fingerprint.reached_module_of` gives `installed_distributions`, beside the
-module's origin, the file Pivot judges it by (`fingerprint.judged_file`) and every later file of
+module's origin, the file Pivot judges it by and every later file of
 its chain of links, library path or not, so the site directory and the package directory they
 name are those where the chain reaches a library path, in a copied environment as in a linked
 one. A file whose own path, its directory resolved, is a library path already, as every file of
@@ -1388,13 +1870,19 @@ Fingerprinting uses several `WeakKeyDictionary` caches to avoid repeated expensi
 
 | Cache | What it stores | Why it matters |
 |-------|---------------|----------------|
-| `_hash_function_ast_cache` | AST hash per function | Avoids re-parsing the same function |
+| `_hash_function_ast_cache` | AST hash per function, with the workspace reads it rests on | Avoids re-parsing the same function |
 | `_getclosurevars_cache` | Closure vars per function | `getclosurevars()` costs ~0.5ms per call |
-| `_is_user_code_cache` | Boolean per object | Called 10K+ times, mostly repeats |
+| `_is_user_code_cache` | Boolean per object, with the workspace reads it rests on | Called 10K+ times, mostly repeats |
 | `_get_type_hints_cache` | Type hints per function | `get_type_hints()` is expensive |
 | `_module_attr_cache` | Module attribute usage per function | Avoids re-parsing AST for `module.attr` patterns |
 
-These caches use weak references, so entries are automatically cleaned up when functions are garbage collected. They have no lock. Stages are fingerprinted in the `pivot` process, never in a worker (each worker process has its own memory), on the thread that asks: `pivot status` and `pivot commit` on their main thread, the engine's skip check and watched startup snapshot in anyio worker threads (`anyio.to_thread.run_sync`), a stage that the skip check did not fingerprint (under `--force`, or with no lock yet) on the engine's event loop when it is sent to a worker (`executor.core.prepare_worker_info`), a watch reload in a daemon thread; each of these asks for one stage at a time. An engine that serves RPC (`pivot repro --tui`, `pivot repro --watch --serve`, `pivot run --tui`) is the exception: it fingerprints for an `explain` request on its event loop (`engine.stage_queries.explain`) and for a `commit` request in a worker thread, waiting only for the startup snapshot and a reload (`Engine.wait_for_fingerprints`), so either can fingerprint while a run's skip check, or the other request, fingerprints on another thread, and the two share these caches.
+These caches use weak references, so entries are automatically cleaned up when functions are garbage collected. They have no lock. Stages are fingerprinted in the `pivot` process, never in a worker (each worker process has its own memory), on the thread that asks: `pivot status` and `pivot commit` on their main thread, a run's start on the engine's event loop (`engine.start.plan`), a run's settle on its settle thread (`stage_code.prepare`), the watched startup snapshot in anyio worker threads, a watch reload in a daemon thread. An engine that serves RPC (`pivot repro --tui`, `pivot repro --watch --serve`, `pivot run --tui`) also fingerprints for an `explain` request and for a `commit` request in worker threads, waiting only for the startup snapshot and a reload (`Engine.wait_for_fingerprints`). The settles, the startup snapshot and those requests, which share registry entries, take turns on the engine's lock (`Engine.fingerprinting`). A reload fingerprints the new pipeline's own entries without it, so a request that began before the reload can fingerprint on another thread meanwhile, and both use these caches at once.
+
+The AST-hash and user-code caches are kept and read on the disk only: a hash or verdict computed
+through a prediction's view (whether a file stands at a code object's file name decides both) is
+kept nowhere, and each entry holds the workspace reads its computation made, which a hit asks as
+the fingerprint asks its own reads (once per fingerprint pass, and again after a write of the
+run), so neither carries a value across a view, a restore or a user's edit.
 
 The persistent AST-hash cache (`fp:`) keys each function's or class's hash by its file, the digest
 of the file's content, its qualified name with its definition's first line (`_ast_cache_name`),
@@ -1414,7 +1902,7 @@ acknowledgment, and filtering preserves surviving row objects. A late acknowledg
 recreate a cleared queue. The fork-child callback replaces the metadata lock because its
 parent owner may no longer exist in the child.
 
-The `dist:` keys are not in the manifest cache (`sm:`): `registry._compute_fingerprint` adds them after `fingerprint.get_stage_fingerprint_cached` returns, on a hit and a miss alike, because a reinstall to the same path changes no source file, read or by-name origin that a hit re-checks. What they need is read once per process by `installed_distributions`, under a lock, for one worker `sys.path` and one set of pivot's package directories: the metadata directories on the path and each `direct_url.json`; when a stage's keys are first asked for, and only when one of those distributions is installed from git, a local path or a local archive, or cannot be classified, every distribution's requirements (its `Requires-Dist` headers, and an `.egg-info` directory's `requires.txt` when its metadata has none) and RECORD for the distributions that can give a key or a refusal (those, each one whose requirements cannot be read, and each one that requires one of them, directly or through others); every RECORD of a directory, and the files under a reached package's or namespace package's directory, only for the refusal check of [Libraries Installed from Git or a Local Path](#libraries-installed-from-git-or-a-local-path), when that section says; the RECORD of each editable distribution of a directory, its paths not resolved, and no other RECORD, once, when `fingerprint.is_library_file` first asks about a file linked there ([Files Linked into site-packages](#files-linked-into-site-packages)); and a keyed distribution's files only when a stage first reaches it. Each RECORD is read once, whichever of these needs it first. A process that asks only about linked files, as a worker does while it imports, reads no requirement and builds no index of those distributions. Each path a RECORD lists for a key or a refusal, and each file under such a directory, is resolved to the path `os.path.realpath` gives, a name at a time from the nearest directory above it already resolved (an entry of the path, or one resolved for an earlier path): each new name, of a directory or of the file, costs one `os.path.islink`, and only a name that is a symbolic link, or is empty, `.` or `..`, is given to `realpath`, with the path up to it. The exception is a RECORD path of PATH_MAX bytes or more in its directory: it is given to `realpath` whole, which keeps nothing from one path to the next; the index still keeps every directory above each listed file, so one RECORD row costs memory of the order of its names times its length, bounded only by installed metadata, which Pivot trusts. Such a path can still name a file, a long name in a shorter directory (as a venv moved into a deep directory leaves it), which the walk lists and which can be a module's origin: it owns that file, and that file is not refused as one that no RECORD lists; its digest, where it is hashed, is `null` when `os.open` refuses the path as that long, so a change to its bytes changes no key. A RECORD path that can name no file (one with a NUL character or a name the filesystem encoding cannot encode) is not resolved: it owns no file, and its digest, where it is hashed, is `null`, as a missing file's is. A manifest with no `byname:` entry reads nothing, and on a path with no distribution installed from git, a local path or a local archive, and none Pivot cannot classify, `fingerprint.add_distribution_keys` looks up no module's origin.
+The `dist:` keys are not in the manifest cache (`sm:`): `registry.compute_fingerprint` adds them after `fingerprint.get_stage_fingerprint_cached` returns, on a hit and a miss alike, because a reinstall to the same path changes no source file, read or by-name origin that a hit re-checks. `installed_distributions` reads what they need once per process outside the project root, and at or below it until a run write reaches what was read (the reinstall row of [Libraries Installed from Git or a Local Path](#libraries-installed-from-git-or-a-local-path)); what depends on the worker `sys.path` or on pivot's package directories (each path's candidates and their index, the classification of a file) is worked out again from those reads when either changes. They need the metadata directories on the path and each `direct_url.json`; when a stage's keys are first asked for, and only when one of those distributions is installed from git, a local path or a local archive, or cannot be classified, every distribution's requirements (its `Requires-Dist` headers, and an `.egg-info` directory's `requires.txt` when its metadata has none) and RECORD for the distributions that can give a key or a refusal (those, each one whose requirements cannot be read, and each one that requires one of them, directly or through others); every RECORD of a directory, and the files under a reached package's or namespace package's directory, only for the refusal check of [Libraries Installed from Git or a Local Path](#libraries-installed-from-git-or-a-local-path), when that section says; the RECORD of each editable distribution of a directory, its paths not resolved, and no other RECORD, once, when `fingerprint.is_library_file` first asks about a file linked there ([Files Linked into site-packages](#files-linked-into-site-packages)); and a keyed distribution's files only when a stage first reaches it. Each RECORD is read once, whichever of these needs it first. A process that asks only about linked files, as a worker does while it imports, reads no requirement and builds no index of those distributions. Each path a RECORD lists for a key or a refusal, and each file under such a directory, is resolved to the path `os.path.realpath` gives, a name at a time from the nearest directory above it already resolved (an entry of the path, or one resolved for an earlier path): each new name, of a directory or of the file, costs one `os.path.islink`, and only a name that is a symbolic link, or is empty, `.` or `..`, is given to `realpath`, with the path up to it. The exception is a RECORD path of PATH_MAX bytes or more in its directory: it is given to `realpath` whole, which keeps nothing from one path to the next; the index still keeps every directory above each listed file, so one RECORD row costs memory of the order of its names times its length, bounded only by installed metadata, which Pivot trusts. Such a path can still name a file, a long name in a shorter directory (as a venv moved into a deep directory leaves it), which the walk lists and which can be a module's origin: it owns that file, and that file is not refused as one that no RECORD lists; its digest, where it is hashed, is `null` when `os.open` refuses the path as that long, so a change to its bytes changes no key. A RECORD path that can name no file (one with a NUL character or a name the filesystem encoding cannot encode) is not resolved: it owns no file, and its digest, where it is hashed, is `null`, as a missing file's is. A manifest with no `byname:` entry reads nothing, and on a path with no distribution installed from git, a local path or a local archive, and none Pivot cannot classify, `fingerprint.add_distribution_keys` looks up no module's origin.
 
 ## Manifest Key Prefixes
 

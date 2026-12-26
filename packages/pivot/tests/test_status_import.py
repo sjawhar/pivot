@@ -12,7 +12,7 @@ import pytest
 
 from conftest import isolated_pivot_dir
 from pivot import cli, import_artifact, status
-from pivot.storage import track
+from pivot.storage import disk, track
 from pivot.types import ImportCheckStatus
 
 if TYPE_CHECKING:
@@ -58,7 +58,7 @@ def test_status_import_update_available(tmp_path: pathlib.Path, mocker: MockerFi
         ),
     )
 
-    results = status.get_import_status(tmp_path)
+    results = status.get_import_status(tmp_path, view=disk.DISK, published=None)
 
     assert len(results) == 1, "Should have one import result"
     assert results[0]["status"] is ImportCheckStatus.UPDATE_AVAILABLE
@@ -99,7 +99,7 @@ def test_status_import_up_to_date(tmp_path: pathlib.Path, mocker: MockerFixture)
         ),
     )
 
-    results = status.get_import_status(tmp_path)
+    results = status.get_import_status(tmp_path, view=disk.DISK, published=None)
 
     assert len(results) == 1, "Should have one import result"
     assert results[0]["status"] is ImportCheckStatus.UP_TO_DATE
@@ -132,7 +132,7 @@ def test_status_import_network_error(tmp_path: pathlib.Path, mocker: MockerFixtu
         new=AsyncMock(side_effect=ConnectionError("Network unreachable")),
     )
 
-    results = status.get_import_status(tmp_path)
+    results = status.get_import_status(tmp_path, view=disk.DISK, published=None)
 
     assert len(results) == 1, "Should have one import result"
     assert results[0]["status"] is ImportCheckStatus.ERROR
@@ -170,7 +170,7 @@ def test_status_import_empty_error_names_type_in_warning(
     )
 
     with caplog.at_level(logging.WARNING, logger="pivot.status"):
-        results = status.get_import_status(tmp_path)
+        results = status.get_import_status(tmp_path, view=disk.DISK, published=None)
 
     assert results[0]["error"] == "Unexpected TimeoutError"
     assert [record.getMessage() for record in caplog.records] == [

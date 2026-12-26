@@ -74,4 +74,29 @@ The pygtrie library provides efficient O(k) operations where k is the number of 
 - `shortest_prefix(key)` - find if any stored path is a prefix of key
 - Standard dict operations for exact matches
 
-Pivot uses this in several places. `StageRegistry.add_existing` (`registry.py`) keeps a `pygtrie.Trie` of every registered output's workspace path and raises `OutputPathConflictError` when a new output equals, contains, or lies inside another's; each worker resolves paths in its own `WorkspaceStore`, so the registry is the only place that sees all outputs. Once every output is registered, `Pipeline._check_inputs_against_outputs` runs each input binding through `StageRegistry.check_input_path` against the same trie, so an input cannot read an output file, or a directory that holds one, without a DAG edge. `status.py` builds a trie of tracked (`.pvt`) paths and `explain.py` finds the tracked directory that contains a dependency. `storage/path_forms.py` holds the two forms of a path, its normalized and its resolved path (`resolved`, `forms`), the tries keyed by their parts (`parts_trie`, `forms_trie`) and the questions asked of them (`enclosing`, `held`, `overlapping`), and each caller asks in its own order: `engine/graph.py` (the tracked-file pass of `get_runnable_stages`, `_tracked_file_errors`, and `tracked_overlap`) asks whether a dependency is or lies inside a tracked path, by either form, before it asks which ones it holds, and `tracked_output_refusal` (`storage/ownership.py`) asks the normalized form of a missing tracked file whether it is, lies inside or holds a stage output before it asks the resolved form. Every check of missing tracked files against stage outputs builds its error in `tracked_output_refusal`: the run's pre-flight (`executor/core.py` `verify_tracked_files`), the run's check of a mapped stage's instances (`Engine._expand_template`), and the dry run's check of both (`cli/leave_out_dry_run.py`). For the dry run with `--checkout-missing`, `_restore_creates` decides which missing dependencies the restore creates: a trie of the restorable tracked paths, each keyed by both its forms and built at the first missing dependency it is asked about, then a set lookup of the dependency's parts relative to each restorable path that holds it (`executor.core.MissingTrackedFiles.restored`). A dependency that the restore creates, or that holds a path the restore creates, counts as present (`validate_dependency_sources`' `created`), so a directory among them still goes through the contains pass.
+Pivot uses component tries wherever paths can overlap:
+
+- `StageRegistry.add_existing` (`registry.py`) keeps every registered output's workspace path
+  in one trie. It raises `OutputPathConflictError` for equal, containing or contained paths.
+  Workers resolve paths in their own `WorkspaceStore`, so only the registry sees all outputs.
+- After output registration, `Pipeline._check_inputs_against_outputs` checks each input binding
+  against the same trie. An input cannot read an output file or a directory holding one without
+  a DAG edge.
+- `status.py` indexes tracked `.pvt` paths; `explain.find_tracked_hash` finds the tracked
+  directory containing a dependency.
+
+`storage/path_forms.py` keeps normalized and view-resolved forms (`forms`), component tries
+(`parts_trie`, `forms_trie`) and containment questions (`enclosing`, `held`, `overlapping`).
+Callers choose their question order. `engine.graph._tracked_file_errors` checks whether a
+dependency lies inside a tracked path before checking which tracked paths it holds.
+`ownership.tracked_output_refusal` checks a missing tracked file's normalized form against
+stage outputs before its resolved form. That one formatter serves the run's tracked preflight
+and mapped-instance checks (`executor.core.verify_tracked_files`, `expansion.plan_reached`).
+
+With `--checkout-missing`, the stage walk reads the ordered workspace record
+(`workspace.Foreseen`), which holds each restore's entry. A restored entry is keyed where its
+parent resolves, followed by its name; later removals delete it. `View.restored` answers reads
+of that entry, its members and a directory the restore creates on the way to it, and
+`View.writes_inside` gives the writes inside a directory, in their order, which the hash applies
+to that directory's listing in place of its disk listing. Containment compares path components,
+not string prefixes, and a directory hash follows no symlink below its root.

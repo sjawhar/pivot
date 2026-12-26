@@ -301,7 +301,8 @@ with Pipeline("plan") as pipeline:
   check an object the index records again, so its later loss from the remote is
   found by the next read, or by `pivot push <stage>` or `pivot status --remote`,
   which ask the remote itself and drop the index entry of each object they find
-  the remote lacks.
+  the remote lacks; `pivot status --remote` drops them before it decides the stages it
+  shows, so its rows give the outcome of the next run.
 - **Pulling.** `pivot pull <stage>` fetches the objects its lock records under
   `reads`, beside the stage's outputs, so the stage can run again in the clone;
   `pivot push <stage>` sends the same objects. An untargeted `pivot pull`

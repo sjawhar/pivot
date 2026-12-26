@@ -5,6 +5,10 @@ default, so an unqualified `joblib.Parallel(n_jobs=2)` uses threads in the stage
 `PIVOT_NESTED_PARALLELISM=processes` instead selects loky with `max_nbytes=None`: disabling
 memmapping avoids resource-tracker cleanup races between Pivot's and joblib's loky pools.
 A stage can override either context with its own `parallel_config` or an explicit backend.
+A worker that finds joblib absent keeps that answer for its life: each publication of a stage's
+outputs clears the import system's caches, so asking again before each stage would list every
+directory of the search path. A joblib installed into the running environment after that reaches
+no later stage of that worker.
 
 An explicit `joblib.Parallel(backend="multiprocessing", n_jobs=2)` keeps that backend.
 `worker._execute_with_joblib_protection` binds the pool override to an already-loaded

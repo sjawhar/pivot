@@ -42,7 +42,7 @@ _SHARED = (7, 8)
 _FRAMES_PER_PAIR = 4
 
 _COMPARE = fingerprint.equals_literal.__code__
-_COMPUTE = registry._compute_fingerprint.__code__
+_COMPUTE = registry._fingerprint_and_hashed.__code__
 
 type _Members = tuple[tuple[object, ...], tuple[object, ...]]
 
@@ -79,7 +79,7 @@ class _Comparison(NamedTuple):
 @final
 class _LiteralWork:
     """A profiler (`source_races._profiled`) that records each `_Comparison` made outside every
-    fingerprint computation (`registry._compute_fingerprint`): in a stage lookup, those of its
+    fingerprint computation (`registry._fingerprint_and_hashed`): in a stage lookup, those of its
     memo check (`fingerprint.SourceEvidence.reusable`), never those of the computation after a
     miss. A comparison's frames are each frame entered from its start to its return, its own, its
     recursive calls' and every generator step included, whatever module the code is in. It also

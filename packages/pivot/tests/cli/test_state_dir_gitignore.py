@@ -332,11 +332,12 @@ def test_track_ignores_a_custom_cache_inside_a_new_state_directory(tmp_path: pat
     )
 
 
-# A command that only locates the cache (`config.locate_cache_dir`) can still create it: a read of
-# a lock an older pivot wrote stores each directory listing the lock holds inline, and `get` takes
-# the naming lock in the cache it restores from. When either creates a custom cache below
-# core.state_dir, the creation gives the cache its ignore file, as it does for any writer, so git
-# status lists none of its files. `checkout`, a writer, creates the cache the same way.
+# A command that only locates the cache (`config.locate_cache_dir`) can still create it: the
+# run's read of a lock an older pivot wrote, and that of a command that decides no stage, stores
+# each directory listing the lock holds inline, and `get` takes the naming lock in the cache it
+# restores from. When either creates a custom cache below core.state_dir, the creation gives the
+# cache its ignore file, as it does for any writer, so git status lists none of its files.
+# `checkout`, a writer, creates the cache the same way. `status`, a prediction, stores nothing.
 
 _OLDER_LOCK_PIPELINE = """\
 import pathlib
@@ -440,25 +441,17 @@ def _helper_assert_has_its_file_and_is_clean(
     assert _helper_untracked(root, home, cache), "control: without its file, git lists the objects"
 
 
-@pytest.mark.parametrize(
-    ("command", "returncode"),
-    [
-        pytest.param("status", 0, id="status"),
-        pytest.param("verify", 1, id="verify-cache-lost-its-objects"),
-        pytest.param("checkout", 0, id="checkout-a-writer"),
-    ],
-)
 def test_an_older_lock_read_gives_the_custom_cache_it_creates_its_ignore_file(
-    tmp_path: pathlib.Path, command: str, returncode: int
+    tmp_path: pathlib.Path,
 ) -> None:
     home, root, cache = _helper_custom_cache_project(tmp_path)
     _helper_rewrite_as_older_lock(root / "state" / "stages" / "t" / "copy.lock")
     shutil.rmtree(cache)
 
-    result = helpers.run_pivot(root, home, command)
+    result = helpers.run_pivot(root, home, "checkout")
 
     output = result.stdout + result.stderr
-    assert result.returncode == returncode, output
+    assert result.returncode == 0, output
     assert "written by an older pivot" in output, output
     assert (cache / "files").is_dir(), "precondition: the read stored the inline listings"
     _helper_assert_has_its_file_and_is_clean(root, home, cache)
@@ -980,8 +973,9 @@ def test_a_linked_state_cache_in_the_project_gets_its_own_file(tmp_path: pathlib
 def test_no_command_writes_an_ignore_file_into_a_cache_outside_the_project(
     tmp_path: pathlib.Path,
 ) -> None:
-    """`repro` fills it, `get` takes the naming lock in it, and `status` stores an older lock's
-    inline listing in it: each creates the cache, and none writes a `.gitignore` there."""
+    """`repro` fills it, `get` takes the naming lock in it, and `checkout` stores an older lock's
+    inline listing in it: each creates the cache, and none writes a `.gitignore` there. `status`
+    reads that lock and stores nothing, so it creates no cache."""
     outside = tmp_path / "outside-cache"
     home, root = _helper_cache_project(tmp_path, f"cache:\n  dir: {outside}\n")
 
@@ -1008,8 +1002,13 @@ def test_no_command_writes_an_ignore_file_into_a_cache_outside_the_project(
     status = helpers.run_pivot(root, home, "status")
 
     assert "written by an older pivot" in status.stdout + status.stderr, status.stderr
-    assert (outside / "files").is_dir(), "precondition: status stored the inline listing"
-    assert not os.path.lexists(outside / ".gitignore"), "status"
+    assert not os.path.lexists(outside), "status stored nothing"
+
+    checkout = helpers.run_pivot(root, home, "checkout")
+
+    assert checkout.returncode == 1, checkout.stdout + checkout.stderr
+    assert (outside / "files").is_dir(), "precondition: checkout stored the inline listing"
+    assert not os.path.lexists(outside / ".gitignore"), "checkout"
 
 
 @pytest.mark.parametrize(

@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import functools
+import gc as gc_mod  # the submodule pivot.cli.gc rebinds the plain name
 import importlib
 import linecache
 import logging
@@ -15,7 +16,7 @@ from typing import IO, TYPE_CHECKING, Any, TextIO, TypedDict, cast, override
 
 import click
 
-from pivot import display
+from pivot import display, library_logs
 from pivot.cli import _own_emit, _terminal_values
 
 if TYPE_CHECKING:
@@ -106,6 +107,10 @@ _standalone_invocation = contextvars.ContextVar("standalone_invocation", default
 # Set by the console entry point for its own ``PivotGroup.main`` call, which takes it: a call
 # nested inside that one finds it unset and restores what it found, as an embedder's call does.
 _console_call = contextvars.ContextVar("console_call", default=False)
+# Set by the console entry point until its command's module is imported: the console process
+# freezes for the collector only what its start made, never what a watch or serve session's
+# reloads and runs make, nor anything in an embedder's process.
+_freeze_after_command_import = contextvars.ContextVar("freeze_after_command_import", default=False)
 # The handler whose ``StreamHandler.emit`` hook runs in this context, with the text its
 # ``Handler.format`` hook last returned in that call. The emit hook leaves alone only that same
 # string, returned unchanged, so no text is treated twice and no text added after the hook goes
@@ -470,7 +475,12 @@ def _plain_logs() -> Generator[None]:
     escapes outside text in Python's default stderr reports; custom error handlers stay. Of the
     newly attached handlers, only those whose own type is a ``logging.Handler`` subclass are
     closed. Each hook found replaced by other code stays, and a nested invocation restores the
-    outer one's hooks, handler lists and levels.
+    outer one's hooks, handler lists and levels. No handler list is changed in place, since a
+    logging call on another thread may be walking it. Each logger gets a new list as the
+    invocation starts, so nothing in it changes the kept list; at its end each gets the kept list
+    back where that list holds what it is to hold, else a new list. The root's lists hold the
+    handler of a settle read exactly where a read is open then, in the place it stood in the list
+    given, else after the rest (``library_logs.set_handlers``).
     """
     loggers = _loggers()
     previous_handlers = {logger: (logger.handlers, logger.handlers.copy()) for logger in loggers}
@@ -490,6 +500,8 @@ def _plain_logs() -> Generator[None]:
         previous_hooks.append(vars(owner)[name])
     _install_log_hooks()
     try:
+        for logger, (_original, contents) in previous_handlers.items():
+            library_logs.set_handlers(logger, [*contents], contents)
         yield
     finally:
         for (owner, name, hook), previous in zip(_LOG_HOOKS, previous_hooks, strict=True):
@@ -502,10 +514,9 @@ def _plain_logs() -> Generator[None]:
             )
             if logger in previous_handlers:
                 original, contents = previous_handlers[logger]
-                original[:] = contents
-                logger.handlers = original
+                library_logs.set_handlers(logger, original, contents)
             else:
-                logger.handlers.clear()
+                library_logs.set_handlers(logger, logger.handlers, [])
             level = previous_levels.get(logger, logging.NOTSET)
             if logger.level != level:
                 logger.setLevel(level)
@@ -613,7 +624,20 @@ class PivotGroup(click.Group):
             return None
 
         module_path, attr_name, _help = _LAZY_COMMANDS[cmd_name]
-        module = importlib.import_module(module_path)
+        if not _freeze_after_command_import.get():
+            return getattr(importlib.import_module(module_path), attr_name)
+        _freeze_after_command_import.set(False)
+        # Most of what the command's import makes lives until the console process exits, so the
+        # collector need not trace it while the import runs, nor in each later full collection.
+        # The import's own cyclic garbage is frozen with it and is not freed before exit.
+        enabled = gc_mod.isenabled()
+        gc_mod.disable()
+        try:
+            module = importlib.import_module(module_path)
+        finally:
+            if enabled:
+                gc_mod.enable()
+        gc_mod.freeze()
         return getattr(module, attr_name)
 
     @override
@@ -717,9 +741,10 @@ def _setup_logging(verbose: bool, quiet: bool) -> None:
         level = logging.INFO
     handler = _StderrHandler()
     handler.setFormatter(_SafeFormatter("%(message)s"))
+    handler.addFilter(library_logs.shown)
     # The invocation detaches an embedder's handlers without closing resources it still owns.
     root = logging.getLogger()
-    root.handlers[:] = [handler]
+    library_logs.set_handlers(root, root.handlers, [handler])
     root.setLevel(level)
     # watchfiles logs every batch of changes it sees, so a log of the session's own output kept
     # inside the watched project would log its own writes without end
@@ -779,11 +804,14 @@ def _console_main() -> None:
     through process shutdown."""
     token = _standalone_invocation.set(True)
     console = _console_call.set(True)
+    freeze = _freeze_after_command_import.set(True)
+    gc_mod.freeze()
     warnings.formatwarning = _format_warning
     _install_log_hooks()
     try:
         cli()
     finally:
+        _freeze_after_command_import.reset(freeze)
         _console_call.reset(console)
         _standalone_invocation.reset(token)
 

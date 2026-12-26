@@ -31,7 +31,7 @@ def _resolve_targets(stages: tuple[str, ...]) -> tuple[list[str] | None, dict[st
     pipeline = cli_helpers.get_pipeline()
     waiting = dict[str, str]()
     if pipeline.list_templates():
-        result, _ = cli_helpers.expand_mapped_stages()
+        result, _ = cli_helpers.expand_mapped_stages(pullable=True)
         if targets is not None:
             targets = cli_helpers.require_expanded_targets(targets, result)
         else:

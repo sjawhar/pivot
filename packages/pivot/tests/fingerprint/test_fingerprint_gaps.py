@@ -8,13 +8,19 @@ import py_compile
 import shutil
 import subprocess
 import sys
+from typing import TYPE_CHECKING
 
 import pytest
 import yaml
-from tests import helpers
+from tests import conftest, helpers
 
 from pivot import run_history
 from pivot.storage import state
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+pytestmark = pytest.mark.usefixtures("fact_check")
 
 _LINES = "Local Set Default Proof Using\nSet Default Proof Using\nLemma a\n"
 _HEADER = """\
@@ -4746,6 +4752,24 @@ def test_a_two_function_wrapped_cycle_is_refused_by_name(tmp_path: pathlib.Path)
     assert "break" in message.lower(), message
 
 
+def _helper_refused_and_named(project: pathlib.Path, home: pathlib.Path) -> str:
+    """`pivot status --json` names t/use ``cannot_run``, and `pivot repro --json` fails it alone,
+    ``cannot_run``, with the same reason, and exits 1; returns that reason."""
+    status = helpers.run_pivot(project, home, "status", "--json")
+    assert status.returncode == 0, status.stdout + status.stderr
+    (row,) = json.loads(status.stdout)["stages"]
+    assert (row["name"], row["outcome"]) == ("t/use", "cannot_run"), row
+    ran = helpers.run_pivot(project, home, "repro", "--json")
+    assert ran.returncode == 1, ran.stdout + ran.stderr
+    failed = helpers.completed_stages(ran.stdout)["t/use"]
+    assert (failed["status"], failed["outcome"], failed["reason"]) == (
+        "failed",
+        "cannot_run",
+        row["reason"],
+    ), (failed, row)
+    return row["reason"]
+
+
 @pytest.mark.parametrize("slotted", [False, True], ids=["method", "slot"])
 def test_a_user_generic_alias_subclass_is_refused_instead_of_losing_its_code_or_state(
     tmp_path: pathlib.Path, slotted: bool
@@ -4769,10 +4793,8 @@ def test_a_user_generic_alias_subclass_is_refused_instead_of_losing_its_code_or_
         },
     )
 
-    refused = helpers.run_pivot(project, home, "status" if slotted else "repro")
+    message = _helper_refused_and_named(project, home)
 
-    message = refused.stdout + refused.stderr
-    assert refused.returncode != 0, message
     assert "Alias" in message and "StageParams" in message, message
     assert "state" in message, message
 
@@ -4826,11 +4848,9 @@ def test_reading_ordered_dict_order_runs_no_user_key_hash(
         },
     )
 
-    result = helpers.run_pivot(project, home, "status")
+    message = _helper_refused_and_named(project, home)
 
-    message = result.stdout + result.stderr
     assert not (project / "hooks.log").exists(), message
-    assert result.returncode != 0, message
     refused_type = "OrderedSub" if container == "subclass" else "OrderedDict"
     assert refused_type in message and "StageParams" in message, message
 
@@ -5401,3 +5421,22 @@ def test_a_partialmethod_keeps_its_receiver_class_attribute_reads(tmp_path: path
     reset = helpers.run_pivot(project, home, "fingerprint", "reset")
     assert reset.returncode == 0, reset.stdout + reset.stderr
     assert _repro_statuses(project, home, "1") == {"t/use": "cached"}
+
+
+_BODY_IMPORT_SETTLED = (
+    "from pivot import Pipeline, stage\n\n\n"
+    + "@stage\ndef use() -> str:\n    import json\n\n    return json.dumps(1)\n\n\n"
+    + 'with Pipeline("p") as pipeline:\n    use()\n'
+)
+
+
+def test_a_settle_after_a_note_that_changed_nothing_takes_a_body_imports_lookup_by_its_facts(
+    settled_around_a_note: "Callable[[str], None]", fact_check: conftest.FactCheck
+) -> None:
+    """A stage imports a library module in its body, read by name, so its check asks where a
+    worker imports it. A run's settle after a note that changed nothing takes that lookup by its
+    facts, which this file's check mode compares with the lookup made in full: the file's other
+    tests run Pivot in a process of its own, where check mode is off."""
+    settled_around_a_note(_BODY_IMPORT_SETTLED)
+
+    assert fact_check.compared >= 1, "check mode compared no lookup taken by its facts"

@@ -1,6 +1,6 @@
 """Every command that leaves a stage output on disk records each file's hash in the StateDB.
 
-`pivot status --explain` and `status.get_pipeline_explanations` open the StateDB read-only and
+`pivot status --explain` and its walk (`status.walk_plan`) open the StateDB read-only and
 look each file up by its (mtime_ns, size, device, inode). A file with no matching entry is read
 again on every call, so each command that writes or checks an output records it.
 The tests drive the installed `pivot` binary, as a user does.
@@ -21,9 +21,10 @@ import lmdb
 import pytest
 import xxhash
 
-from pivot import cli, project, types
+from pivot import cli, config, project, types
 from pivot.executor import core as executor_core
-from pivot.storage import cache, listing, state
+from pivot.storage import cache, disk, listing, state
+from tests import helpers
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -309,6 +310,28 @@ def _helper_recorded(root: pathlib.Path, path: pathlib.Path) -> bool:
     return found == xxhash.xxh64(path.read_bytes()).hexdigest()
 
 
+def test_a_prediction_with_an_instance_target_saves_no_file_hash(tmp_path: pathlib.Path) -> None:
+    """p/plan's files get a new mtime, which no StateDB entry gives. Each prediction of `pivot
+    repro p/cut@a`, whose target resolves through p/cut's expansion and whose walk reads p/plan's
+    files, writes nothing: the files stay unrecorded. The run itself records the file p/cut@a
+    reads."""
+    root, home = helpers.git_project(tmp_path)
+    (root / "pipeline.py").write_text(helpers.MAPPED_FILE_PIPELINE)
+    helpers.ok(helpers.run_pivot(root, home, "repro"))
+    files = sorted(path for path in (root / "data" / "p" / "plan").rglob("*") if path.is_file())
+    assert [path.name for path in files] == ["a.txt", "b.txt"], files
+    for path in files:
+        mtime = path.stat().st_mtime_ns + 10**9
+        os.utime(path, ns=(mtime, mtime))
+
+    for args in (("--dry-run",), ("--dry-run", "--json"), ("--explain",)):
+        helpers.ok(helpers.run_pivot(root, home, "repro", "p/cut@a", *args))
+        assert [path.name for path in files if _helper_recorded(root, path)] == [], args
+    helpers.ok(helpers.run_pivot(root, home, "repro", "p/cut@a"))
+
+    assert _helper_recorded(root, files[0]), "the run records the file p/cut@a reads"
+
+
 def test_coordinator_skip_check_records_the_dependency_and_output_it_read(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -322,6 +345,18 @@ def test_coordinator_skip_check_records_the_dependency_and_output_it_read(
     assert "0 ran" in out, out
     assert _helper_recorded(root, root / _INPUT), "The dependency read to decide is recorded"
     assert _helper_recorded(root, root / _SHOUT), "The output checked is recorded"
+
+
+def test_a_stage_that_runs_records_the_dependency_its_settle_read(tmp_path: pathlib.Path) -> None:
+    """A stage whose input changed is decided on the input's hash, read in the coordinator; once
+    the stage has run, that hash is recorded."""
+    root = _helper_input_project(tmp_path / "project")
+    (root / _INPUT).write_text("bye\n")
+
+    out = _ok(_pivot(root, "repro"))
+
+    assert "1 ran" in out, out
+    assert _helper_recorded(root, root / _INPUT), "The dependency read to decide is recorded"
 
 
 def test_coordinator_restore_records_the_output_it_restored(tmp_path: pathlib.Path) -> None:
@@ -516,7 +551,7 @@ def _helper_invoke(
 ) -> click.testing.Result:
     """Run ``pivot <args>`` in this process in ``root``, so a test can patch the StateDB."""
     monkeypatch.chdir(root)
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
     return runner.invoke(cli.cli, list(args))
 
 
@@ -610,10 +645,16 @@ def test_the_tracked_file_check_runs_with_its_state_database_on_a_read_only_file
     root = tmp_path / "project"
     _helper_tracked_files(root, 3)
     monkeypatch.chdir(root)
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
     _helper_state_on_a_read_only_mount(monkeypatch, root)
 
-    executor_core.verify_tracked_files(root)
+    executor_core.verify_tracked_files(
+        root,
+        writes=True,
+        links_refused={},
+        published=cache.Published(config.locate_cache_dir() / "files"),
+        view=disk.DISK,
+    )
 
 
 @pytest.mark.parametrize("command", ["checkout", "get"])

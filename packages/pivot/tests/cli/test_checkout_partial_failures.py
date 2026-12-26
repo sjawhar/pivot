@@ -14,7 +14,8 @@ from conftest import isolated_pivot_dir
 from pivot import cli, types
 from pivot.cli import _checkout_restore
 from pivot.cli import update as update_mod
-from pivot.storage import cache, ownership, track
+from pivot.storage import cache, disk, ownership, track
+from tests import helpers
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -233,7 +234,7 @@ def test_stage_member_listing_failure_reports_undecided_sidecar(
         directory = _helper_member_project(runner)
         other = _helper_plain_missing(runner)
         pathlib.Path("data/p/plain.txt").unlink()
-        record = cache.hash_directory(directory)["record"]
+        record = cache.hash_directory(directory, view=disk.DISK, published=None)["record"]
         _helper_listing_fault(monkeypatch, record)
 
         result = runner.invoke(cli.cli, ["checkout"])
@@ -262,14 +263,15 @@ def test_other_readers_keep_listing_failure_contract(
     argv: tuple[str, ...],
     scenario: str,
 ) -> None:
-    """C20: the checkout-only continuation must not change the shared readers' failures."""
+    """C20: the checkout-only continuation must not change the shared readers' failures. Where
+    the reader predicts `pivot repro`, the run under the same fault is its oracle."""
     with isolated_pivot_dir(runner, tmp_path):
         record = _helper_reader_project(runner, scenario)
         _helper_listing_fault(monkeypatch, record)
 
         result = runner.invoke(cli.cli, list(argv))
 
-        expected_code, expected_output = _helper_reader_baseline(scenario, argv[0])
+        expected_code, expected_output = _helper_reader_baseline(runner, scenario, argv[0])
         assert result.exit_code == expected_code, result.output
         assert result.output == expected_output
 
@@ -277,7 +279,9 @@ def test_other_readers_keep_listing_failure_contract(
 def _helper_reader_project(runner: click.testing.CliRunner, scenario: str) -> types.HashInfo:
     match scenario:
         case "stage-member":
-            return cache.hash_directory(_helper_member_project(runner))["record"]
+            return cache.hash_directory(
+                _helper_member_project(runner), view=disk.DISK, published=None
+            )["record"]
         case "damaged-member":
             directory = _helper_directory(runner)
             damaged = directory / "damaged.pvt"
@@ -286,30 +290,65 @@ def _helper_reader_project(runner: click.testing.CliRunner, scenario: str) -> ty
             return _helper_record(directory)
         case "mapped" | "mapped-later":
             _helper_mapped_project(runner, include_later=scenario == "mapped-later")
-            return cache.hash_directory(pathlib.Path("data/p/bad"))["record"]
+            return cache.hash_directory(pathlib.Path("data/p/bad"), view=disk.DISK, published=None)[
+                "record"
+            ]
         case _:
             raise AssertionError(scenario)
 
 
-def _helper_reader_baseline(scenario: str, command: str) -> tuple[int, str]:
-    if scenario == "stage-member" and command == "repro":
-        return 0, (
-            f"Discovered {pathlib.Path.cwd() / 'pipeline.py'}\n"
-            + "Would run:\n"
-            + "  p/own: would skip (unchanged)\n"
-            + "  p/plain: would skip (unchanged)\n"
-        )
+def _helper_run_failure(runner: click.testing.CliRunner) -> str:
+    """The reason `pivot repro`, run under the fault, fails p/cut with: it cannot look up the
+    listing p/cut is mapped over."""
+    ran = runner.invoke(cli.cli, ["repro", "--jsonl"])
+    assert ran.exit_code == 1, ran.output
+    failed = helpers.completed_stages(ran.stdout)["p/cut"]
+    assert failed["status"] == "failed", failed
+    reason = failed["reason"]
+    assert isinstance(reason, str), failed
+    return reason
+
+
+def _helper_reader_baseline(
+    runner: click.testing.CliRunner, scenario: str, command: str
+) -> tuple[int, str]:
+    """The exit code and output of reader ``command`` in ``scenario``, after it ran. Status and
+    the dry run predict `pivot repro`: each shows a mapped stage the run fails with that run's
+    reason, and the dry run refuses a project with no pipeline as the run refuses it."""
+    discovered = f"Discovered {pathlib.Path.cwd() / 'pipeline.py'}\n"
+    if scenario == "stage-member" or (scenario != "damaged-member" and command == "verify"):
+        return 1, discovered + "Error: Permission denied: listing-source\n"
     if scenario != "damaged-member":
-        return 1, (
-            f"Discovered {pathlib.Path.cwd() / 'pipeline.py'}\n"
-            + "Error: Permission denied: listing-source\n"
+        reason = _helper_run_failure(runner)
+        skipped = (
+            ["p/bad", "p/plain"]
+            if scenario == "mapped"
+            else ["p/bad", "p/healthy", "p/plain", "p/later@b"]
+        )
+        if command == "status":
+            return 0, (
+                discovered
+                + f"Pipeline Status\n  {len(skipped)} stages: {len(skipped)} cached, 0 stale\n"
+                + "  1 mapped stage not yet expanded\n\n"
+                + f"  \u2026 {'p/cut':<20} {reason}\n\n"
+                + "Tracked Files\n  No tracked files\n"
+            )
+        return 0, (
+            discovered
+            + "Would run:\n"
+            + "".join(f"  {stage}: would skip (unchanged)\n" for stage in skipped)
+            + f"  p/cut: would fail ({reason})\n"
         )
     if command == "status":
+        # `track` named the damaged .pvt in this process (``_helper_reader_project``), and a
+        # warning about a .pvt is given once while it is unchanged on disk
         return 0, (
-            f"Skipping {pathlib.Path.cwd() / 'data/d/damaged.pvt'}: field 'hash' is not a string\n"
-            + "Pipeline Status\n  No stages registered\n\nTracked Files\n"
+            "Pipeline Status\n  No stages registered\n\nTracked Files\n"
             + "  1 files: 1 clean, 0 modified\n\n"
         )
+    if command == "repro":
+        ran = runner.invoke(cli.cli, ["repro"])
+        return ran.exit_code, ran.output
     return 1, (
         "Error: No pipeline definition found.\n\n"
         + "This command requires a pipeline to be defined in one of:\n  - pipeline.py\n"
@@ -629,7 +668,9 @@ def test_failed_mapped_source_keeps_later_healthy_instances(
     with isolated_pivot_dir(runner, tmp_path):
         files = _helper_mapped_project(runner)
         other = _helper_plain_missing(runner)
-        record = cache.hash_directory(pathlib.Path("data/p/bad"))["record"]
+        record = cache.hash_directory(pathlib.Path("data/p/bad"), view=disk.DISK, published=None)[
+            "record"
+        ]
         if remove_producer:
             shutil.rmtree("data/p/bad")
         for path in ("data/p/cut@a.txt", "data/p/later@b.txt", "data/p/plain.txt"):
@@ -800,7 +841,7 @@ def test_selected_mapped_listing_failure_finishes_healthy_selected_targets(
         files = _helper_mapped_project(runner)
         other = _helper_plain_missing(runner)
         directory = pathlib.Path("data/p/bad")
-        record = cache.hash_directory(directory)["record"]
+        record = cache.hash_directory(directory, view=disk.DISK, published=None)["record"]
         cut = pathlib.Path("data/p/cut@a.txt")
         later = pathlib.Path("data/p/later@b.txt")
         plain = pathlib.Path("data/p/plain.txt")
@@ -839,7 +880,7 @@ def test_unselected_member_listing_failure_does_not_fail_selected_restore(
         member = directory / "member.pvt"
         member_bytes = member.read_bytes()
         other = _helper_plain_missing(runner)
-        record = cache.hash_directory(directory)["record"]
+        record = cache.hash_directory(directory, view=disk.DISK, published=None)["record"]
         _helper_listing_fault(monkeypatch, record)
 
         result = runner.invoke(cli.cli, ["checkout", *flags, str(other)])
@@ -863,7 +904,7 @@ def test_only_failed_mapped_target_does_not_restore_unselected_targets(
         files = _helper_mapped_project(runner)
         other = _helper_plain_missing(runner)
         directory = pathlib.Path("data/p/bad")
-        record = cache.hash_directory(directory)["record"]
+        record = cache.hash_directory(directory, view=disk.DISK, published=None)["record"]
         cut = pathlib.Path("data/p/cut@a.txt")
         later = pathlib.Path("data/p/later@b.txt")
         plain = pathlib.Path("data/p/plain.txt")
@@ -893,7 +934,7 @@ def test_unselected_mapped_listing_failure_does_not_fail_selected_restores(
         files = _helper_mapped_project(runner)
         other = _helper_plain_missing(runner)
         directory = pathlib.Path("data/p/bad")
-        record = cache.hash_directory(directory)["record"]
+        record = cache.hash_directory(directory, view=disk.DISK, published=None)["record"]
         cut = pathlib.Path("data/p/cut@a.txt")
         later = pathlib.Path("data/p/later@b.txt")
         plain = pathlib.Path("data/p/plain.txt")
@@ -927,7 +968,7 @@ def test_selected_undecided_sidecar_listing_failure_finishes_healthy_target(
         member = directory / "member.pvt"
         member_bytes = member.read_bytes()
         other = _helper_plain_missing(runner)
-        record = cache.hash_directory(directory)["record"]
+        record = cache.hash_directory(directory, view=disk.DISK, published=None)["record"]
         _helper_listing_fault(monkeypatch, record)
 
         result = runner.invoke(cli.cli, ["checkout", *flags, str(member), str(other)])
@@ -955,7 +996,7 @@ def test_unselected_member_listing_failure_keeps_selected_stage_restore_quiet(
         other = _helper_plain_missing(runner)
         plain = pathlib.Path("data/p/plain.txt")
         plain.unlink()
-        record = cache.hash_directory(directory)["record"]
+        record = cache.hash_directory(directory, view=disk.DISK, published=None)["record"]
         _helper_listing_fault(monkeypatch, record)
 
         result = runner.invoke(cli.cli, ["checkout", *flags, "p/plain", str(other)])

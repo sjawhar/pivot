@@ -21,9 +21,10 @@ import subprocess
 import sys
 import time
 from typing import TYPE_CHECKING, Annotated, NamedTuple, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import anyio
+import click.testing
 import hypothesis
 import pytest
 import rich.console
@@ -37,12 +38,12 @@ from pivot import (
     config,
     display,
     exceptions,
-    explain,
     hooks,
     import_artifact,
     loaders,
     project,
     run_history,
+    skip,
 )
 from pivot import status as status_mod
 from pivot.cli import _run_common, console
@@ -57,9 +58,8 @@ from pivot.types import StageExplanation, StageStatus
 from tests import helpers
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Mapping
+    from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 
-    import click.testing
     from pytest_mock import MockerFixture
 
 _SECRET = "SECRETTOKEN123"
@@ -456,6 +456,38 @@ def _prepare_non_finite_params(
     (cwd / "metrics.json").write_text('{"loss": 1.0}')
 
 
+@pytest.fixture(scope="module")
+def projects(tmp_path_factory: pytest.TempPathFactory) -> helpers.SharedProjects:
+    return helpers.SharedProjects(tmp_path_factory, "cli-output-safety-projects")
+
+
+def _non_finite_project(directory: pathlib.Path) -> None:
+    """``_prepare_non_finite_params``'s project in ``directory``, made as ``isolated_pivot_dir``
+    makes a project: with ``directory`` the working directory and the project root found there."""
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.chdir(directory)
+            (directory / ".pivot").mkdir()
+            (directory / ".git").mkdir()
+            project.forget_root()
+            _prepare_non_finite_params(click.testing.CliRunner(), directory, patch)
+    finally:
+        project.forget_root()
+
+
+@contextlib.contextmanager
+def _non_finite_params(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, projects: helpers.SharedProjects
+) -> Iterator[pathlib.Path]:
+    """``isolated_pivot_dir`` holding a copy of ``_non_finite_project``'s project, built once a
+    session."""
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        for made in (".pivot", ".git"):
+            (cwd / made).rmdir()
+        projects.copy("non-finite-params", _non_finite_project, cwd)
+        yield cwd
+
+
 @pytest.mark.parametrize(
     ("argv", "exit_code"),
     [
@@ -482,14 +514,12 @@ def _prepare_non_finite_params(
 def test_json_output_with_a_non_finite_param_parses_strictly(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
+    projects: helpers.SharedProjects,
     argv: list[str],
     exit_code: int,
 ) -> None:
     """Every `--json` command writes one document a strict RFC 8259 parser accepts."""
-    with isolated_pivot_dir(runner, tmp_path) as cwd:
-        _prepare_non_finite_params(runner, cwd, monkeypatch)
-
+    with _non_finite_params(runner, tmp_path, projects):
         result = runner.invoke(cli.cli, argv)
 
     assert result.exit_code == exit_code, result.output
@@ -507,13 +537,11 @@ def test_json_output_with_a_non_finite_param_parses_strictly(
 def test_json_output_names_the_non_finite_value_as_a_string(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
+    projects: helpers.SharedProjects,
     argv: list[str],
 ) -> None:
     """The recorded ``inf`` reads as the quoted name Python used to write bare."""
-    with isolated_pivot_dir(runner, tmp_path) as cwd:
-        _prepare_non_finite_params(runner, cwd, monkeypatch)
-
+    with _non_finite_params(runner, tmp_path, projects):
         result = runner.invoke(cli.cli, argv)
 
     assert result.exit_code == 0, result.output
@@ -521,12 +549,10 @@ def test_json_output_names_the_non_finite_value_as_a_string(
 
 
 def test_status_explain_json_names_the_non_finite_old_value(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, projects: helpers.SharedProjects
 ) -> None:
     """`status --explain --json` reports the recorded ``inf`` as the string ``"Infinity"``."""
-    with isolated_pivot_dir(runner, tmp_path) as cwd:
-        _prepare_non_finite_params(runner, cwd, monkeypatch)
-
+    with _non_finite_params(runner, tmp_path, projects):
         result = runner.invoke(cli.cli, ["status", "--explain", "--json"])
 
     assert result.exit_code == 0, result.output
@@ -837,11 +863,7 @@ def _one_line(text: str) -> str:
 
 def _explanation_error(message: str) -> str:
     """The reason status gives a stage whose explanation raised ``RuntimeError(message)``."""
-    return (
-        f"Error: Unexpected RuntimeError: {message}"
-        if message
-        else "Error: Unexpected RuntimeError"
-    )
+    return f"Unexpected RuntimeError: {message}" if message else "Unexpected RuntimeError"
 
 
 def _traceback_tail(message: str) -> str:
@@ -1083,6 +1105,9 @@ def _helper_explanation(stage: str, reason: str) -> StageExplanation:
         param_changes=[],
         dep_changes=[],
         upstream_stale=[],
+        outcome="run",
+        run_key=None,
+        waits_on=[],
     )
 
 
@@ -1326,22 +1351,27 @@ def _want_rpc_unknown_stage(shown: str, text: str) -> _Wanted:
 
 
 def _drive_rpc_explain(text: str, env: _Env) -> _Shown:
-    """An ``explain`` request for the mapped stage, which the latest run failed with ``text``."""
-    engine = _helper_rpc_engine(env.tmp_path)
-    engine.expansion_failure = MagicMock(return_value=text)
+    """An ``explain`` request for p/_helper_plan, whose explanation's reason, as the RPC's walk
+    decides it (``status.walk_decisions``), is ``text``."""
     request: dict[str, object] = {
         "jsonrpc": "2.0",
         "method": "explain",
-        "params": {"stage": "p/_helper_cut"},
+        "params": {"stage": "p/_helper_plan"},
         "id": 1,
     }
-    return _drive_rpc(agent_rpc.AgentRpcHandler(engine=engine), request, env)
+    walked = status_mod.no_walk()._replace(
+        explanations={"p/_helper_plan": _helper_explanation("p/_helper_plan", text)}
+    )
+    with patch.object(
+        status_mod, "walk_decisions", autospec=True, return_value=(MagicMock(), walked)
+    ):
+        return _drive_rpc(
+            agent_rpc.AgentRpcHandler(engine=_helper_rpc_engine(env.tmp_path)), request, env
+        )
 
 
 def _want_rpc_explain(shown: str, text: str) -> _Wanted:
-    reason = f"Not yet expanded: 'p/_helper_cut' failed in the latest run: {shown}"
-    explanation = dict(_helper_explanation("p/_helper_cut", reason))
-    reply = {"jsonrpc": "2.0", "result": explanation, "id": 1}
+    reply = {"jsonrpc": "2.0", "result": _helper_explanation("p/_helper_plan", shown), "id": 1}
     return _Wanted(printed=[reply], inputs=[], lines=[])
 
 
@@ -1408,9 +1438,7 @@ def _want_show_text(shown: str, text: str) -> _Wanted:
 
 def _fail_explanations(mocker: MockerFixture, text: str) -> None:
     """Make explaining any stage raise ``RuntimeError(text)``."""
-    mocker.patch.object(
-        explain, "get_stage_explanation", autospec=True, side_effect=RuntimeError(text)
-    )
+    mocker.patch.object(skip, "decide", autospec=True, side_effect=RuntimeError(text))
 
 
 def _drive_explained(argv: list[str], exit_code: int, text: str, env: _Env) -> click.testing.Result:
@@ -1470,7 +1498,7 @@ def _want_explain_text(shown: str, text: str) -> _Wanted:
 
 
 def _want_dry_run_text(shown: str, text: str) -> _Wanted:
-    line = f"  demo/leak: would run ({_one_line(_explanation_error(shown))})\n"
+    line = f"  demo/leak: would fail ({_one_line(_explanation_error(shown))})\n"
     return _Wanted(printed=[], inputs=[], lines=[line])
 
 
@@ -1591,7 +1619,9 @@ def _drive_mapped_text(
 
 
 def _want_row_dry_run_text(shown: str, text: str) -> _Wanted:
-    line = f"  demo/cut: would expand ({_one_line(_not_expanded_row(shown))})\n"
+    """demo/cut's line: the run fails demo/plan, whose explanation raises, and so blocks
+    demo/cut (``cli.status.BLOCKED_ROW``)."""
+    line = f"  demo/cut: would be blocked ({_one_line(_not_expanded_row(shown))})\n"
     return _Wanted(printed=[], inputs=[], lines=[line])
 
 
@@ -1771,8 +1801,7 @@ def test_rpc_error_reply_hides_url_credentials(
 def test_rpc_explain_reason_hides_url_credentials(
     request: pytest.FixtureRequest, row: _Row, writer: _Writer[str]
 ) -> None:
-    """An RPC explanation of a mapped stage the latest run failed reads with each URL user-info
-    in the failure hidden."""
+    """An RPC explanation reads with each URL user-info in its reason hidden."""
     shown = writer.drive(row.text, _Env(request))
 
     _assert_hidden(shown, writer.wanted(row.expected, row.text), row.secrets)

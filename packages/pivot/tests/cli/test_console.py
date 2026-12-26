@@ -6,6 +6,7 @@ from typing import override
 import pytest
 
 from pivot.cli import console
+from pivot.cli import status as status_cli
 from pivot.types import ArtifactIdentity, ChangeType, StageExplanation
 
 
@@ -208,3 +209,51 @@ def test_explain_stage_dep_changes() -> None:
     con.explain_stage(explanation)
     captured = output.getvalue()
     assert "input_data" in captured
+
+
+@pytest.mark.parametrize(
+    ("row", "label"),
+    [
+        pytest.param(
+            console.ExplainRow(
+                status_cli.NOT_EXPANDED_ROW,
+                "p/build",
+                "Not yet expanded: mapped over the instances of 'p/cut', which is not expanded",
+                outcome="waits",
+            ),
+            "WAITS",
+            id="waits-with-no-producer-in-its-reason",
+        ),
+        pytest.param(
+            console.ExplainRow(
+                status_cli.NOT_EXPANDED_ROW,
+                "p/cut",
+                "Not yet expanded: waits for 'p/plan': No previous run",
+            ),
+            status_cli.NOT_EXPANDED_ROW.label,
+            id="no-outcome-with-its-producer-in-its-reason",
+        ),
+        pytest.param(
+            console.ExplainRow(
+                status_cli.BLOCKED_ROW,
+                "p/final",
+                "upstream 'p/cut' would fail",
+                outcome="waits",
+                waits_on=("p/build",),
+            ),
+            status_cli.BLOCKED_ROW.label,
+            id="blocked",
+        ),
+    ],
+)
+def test_explain_row_labels_a_mapped_stage_not_yet_expanded_by_its_outcome(
+    row: console.ExplainRow, label: str
+) -> None:
+    """A mapped stage not yet expanded is labelled WAITS where its outcome is ``waits``, whatever
+    its reason says, and with its kind's label where it has no outcome; a mapped stage the run
+    blocks keeps its kind's label, though it waits too."""
+    stream = io.StringIO()
+
+    console.Console(stream=stream, color=False).explain_row(row)
+
+    assert stream.getvalue() == f"\nStage: {row.name}\n  Status: {label}\n  Reason: {row.reason}\n"

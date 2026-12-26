@@ -4,11 +4,13 @@ import json
 import pathlib
 from typing import TYPE_CHECKING
 
+import pytest
+
 from conftest import isolated_pivot_dir
 from pivot import cli, compose
 
 if TYPE_CHECKING:
-    from click.testing import CliRunner
+    from click.testing import CliRunner, Result
 
 
 # =============================================================================
@@ -95,6 +97,18 @@ def _write_single_stage_pipeline(stage_name: str, input_name: str = "input.txt")
 
 def _write_empty_pipeline() -> None:
     pathlib.Path("pipeline.py").write_text(_EMPTY_PIPELINE)
+
+
+def _ended(result: Result) -> tuple[int, str]:
+    """A command's exit code, and its stderr from its first ``Error:`` (empty without one)."""
+    stderr = result.stderr
+    return result.exit_code, stderr[stderr.find("Error:") :] if "Error:" in stderr else ""
+
+
+_EMPTY_RUNS = [
+    pytest.param(("repro",), id="repro"),
+    pytest.param(("repro", "--all", "--keep-going"), id="leave-out"),
+]
 
 
 def test_cli_help_shows_commands(runner: CliRunner) -> None:
@@ -227,15 +241,24 @@ def test_cli_dry_run_missing_deps_errors(runner: CliRunner, tmp_path: pathlib.Pa
         assert "missing_input.txt" in result.output
 
 
-def test_cli_dry_run_no_stages(runner: CliRunner, tmp_path: pathlib.Path) -> None:
-    """Dry-run with no stages reports empty pipeline."""
+@pytest.mark.parametrize("command", _EMPTY_RUNS)
+def test_cli_dry_run_no_stages(
+    runner: CliRunner, tmp_path: pathlib.Path, command: tuple[str, ...]
+) -> None:
+    """A pipeline with no stage runs nothing: in text mode `pivot repro` refuses it before
+    anything runs, and its dry run and --explain refuse it alike, in leave-out mode
+    (`--all --keep-going`) too."""
     with isolated_pivot_dir(runner, tmp_path):
         _write_empty_pipeline()
 
-        result = runner.invoke(cli.cli, ["repro", "--dry-run"])
+        ran = _ended(runner.invoke(cli.cli, list(command)))
+        predicted = {
+            flag: _ended(runner.invoke(cli.cli, [*command, flag]))
+            for flag in ("--dry-run", "--explain")
+        }
 
-        assert result.exit_code == 0
-        assert "No stages" in result.output
+    assert ran[0] == 1 and ran[1], ran
+    assert predicted == {"--dry-run": ran, "--explain": ran}
 
 
 def test_cli_dry_run_specific_stage(runner: CliRunner, tmp_path: pathlib.Path) -> None:
@@ -267,16 +290,36 @@ def test_cli_dry_run_json_output(runner: CliRunner, tmp_path: pathlib.Path) -> N
         assert "reason" in data["stages"]["test/process"]
 
 
-def test_cli_dry_run_json_empty_pipeline(runner: CliRunner, tmp_path: pathlib.Path) -> None:
-    """Dry-run --json with no stages outputs empty stages dict."""
+@pytest.mark.parametrize(
+    ("command", "exit_code"),
+    [
+        pytest.param(("repro",), 1, id="repro"),
+        pytest.param(("repro", "--all", "--keep-going"), 0, id="leave-out"),
+    ],
+)
+def test_cli_dry_run_json_empty_pipeline(
+    runner: CliRunner, tmp_path: pathlib.Path, command: tuple[str, ...], exit_code: int
+) -> None:
+    """In JSON mode a pipeline with no stage reaches the run's start, beside a tracked file
+    whose data is missing, and the run ends as its start ends, as its dry run and --explain
+    do: refused for the missing file, or, in leave-out mode, which leaves out what reads it
+    (nothing here), with nothing run."""
     with isolated_pivot_dir(runner, tmp_path):
         _write_empty_pipeline()
+        tracked = pathlib.Path("notes.txt")
+        tracked.write_text("notes")
+        assert runner.invoke(cli.cli, ["track", "notes.txt"]).exit_code == 0
+        tracked.unlink()
 
-        result = runner.invoke(cli.cli, ["--quiet", "repro", "--dry-run", "--json"])
+        ran = _ended(runner.invoke(cli.cli, ["--quiet", *command, "--json"]))
+        predicted = {
+            flag: _ended(runner.invoke(cli.cli, ["--quiet", *command, "--json", flag]))
+            for flag in ("--dry-run", "--explain")
+        }
 
-        assert result.exit_code == 0
-        data = json.loads(result.output)
-        assert data == {"stages": {}}
+    assert ran[0] == exit_code, ran
+    assert ("notes.txt" in ran[1]) is bool(exit_code), ran
+    assert predicted == {"--dry-run": ran, "--explain": ran}
 
 
 def test_cli_dry_run_json_with_force(runner: CliRunner, tmp_path: pathlib.Path) -> None:
@@ -489,20 +532,27 @@ def test_cli_run_json_emits_execution_result(runner: CliRunner, tmp_path: pathli
         assert "total_duration_ms" in last_event
 
 
-def test_cli_repro_json_no_stages_emits_events(runner: CliRunner, tmp_path: pathlib.Path) -> None:
-    """pivot repro --json emits events even with no stages (run requires stages)."""
+@pytest.mark.parametrize("command", _EMPTY_RUNS)
+def test_cli_repro_json_no_stages_emits_events(
+    runner: CliRunner, tmp_path: pathlib.Path, command: tuple[str, ...]
+) -> None:
+    """In JSON mode a pipeline with no stage runs nothing: `pivot repro --json` (run requires
+    stages) reports an empty run, exit 0, as its dry run reports no stage, exit 0, in leave-out
+    mode too."""
     with isolated_pivot_dir(runner, tmp_path):
         _write_empty_pipeline()
 
-        # Use repro for "no stages" case since run requires at least one stage
-        result = runner.invoke(cli.cli, ["--quiet", "repro", "--json"])
+        ran = runner.invoke(cli.cli, ["--quiet", *command, "--json"])
+        predicted = runner.invoke(cli.cli, ["--quiet", *command, "--json", "--dry-run"])
 
-        assert result.exit_code == 0
-        events = [json.loads(line) for line in result.output.strip().split("\n") if line]
-
-        assert events[0]["type"] == "schema_version"
-        assert events[-1]["type"] == "execution_result"
-        assert events[-1]["ran"] == 0
+    assert (ran.exit_code, predicted.exit_code) == (0, 0), (ran.output, predicted.output)
+    events = [json.loads(line) for line in ran.stdout.splitlines() if line]
+    assert (events[0]["type"], events[-1]["type"], events[-1]["ran"]) == (
+        "schema_version",
+        "execution_result",
+        0,
+    ), events
+    assert json.loads(predicted.stdout) == {"stages": {}}
 
 
 def test_cli_run_json_stage_complete_has_duration(

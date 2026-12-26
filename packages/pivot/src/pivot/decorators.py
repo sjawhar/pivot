@@ -122,7 +122,7 @@ def _check_body_at_decoration(func: types.FunctionType) -> None:
     _fp._check_dynamic_name_access(func, tree, dunder_import=True)  # pyright: ignore[reportPrivateUsage] - internal API within pivot
 
     for imp in _fp._body_imports(func, tree):  # pyright: ignore[reportPrivateUsage] - internal API within pivot
-        if _fp._is_user_module_name(imp.module):  # pyright: ignore[reportPrivateUsage] - internal API within pivot
+        if _fp._is_user_module_name(imp.module, foresee=None):  # pyright: ignore[reportPrivateUsage] - internal API within pivot
             msg = (
                 f"@fingerprint_by_name helper '{func.__qualname__}' imports user "
                 f"module '{imp.module}' in its body. The fingerprint walk does not "

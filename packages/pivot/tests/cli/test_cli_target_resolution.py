@@ -17,7 +17,7 @@ def _helper_setup_project(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatc
     project_dir.mkdir()
     (project_dir / ".pivot").mkdir()
     (project_dir / ".git").mkdir()
-    monkeypatch.setattr(project, "_project_root_cache", None)
+    project.forget_root()
     monkeypatch.chdir(project_dir)
     return project_dir
 

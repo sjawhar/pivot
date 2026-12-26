@@ -23,6 +23,7 @@ from tests import helpers
 from tests.conftest import isolated_pivot_dir
 
 if TYPE_CHECKING:
+    import subprocess
     from collections.abc import Callable, Generator
 
     from click.testing import CliRunner, Result
@@ -81,8 +82,8 @@ def test_repro_all_writes_every_lock_to_the_project_state_dir(
         assert result.exit_code == 0, f"Expected success, got: {result.output}"
 
         stages_dir = lock.get_stages_dir(cwd / ".pivot")
-        assert lock.StageLock("alpha/stage_a", stages_dir).read() is not None
-        assert lock.StageLock("beta/stage_b", stages_dir).read() is not None
+        assert lock.StageLock("alpha/stage_a", stages_dir).read(foresee=None) is not None
+        assert lock.StageLock("beta/stage_b", stages_dir).read(foresee=None) is not None
         assert not (cwd / "beta" / ".pivot").exists(), "no sub-pipeline state directory"
 
 
@@ -127,7 +128,9 @@ def test_commit_all_after_no_commit_run(runner: CliRunner, tmp_path: pathlib.Pat
         assert commit_result.exit_code == 0, f"commit failed: {commit_result.output}"
 
         beta_lock = lock.StageLock("beta/stage_b", lock.get_stages_dir(cwd / ".pivot"))
-        assert beta_lock.read() is not None, "Production lock not in the project state dir"
+        assert beta_lock.read(foresee=None) is not None, (
+            "Production lock not in the project state dir"
+        )
 
 
 def test_all_flag_with_single_pipeline(runner: CliRunner, tmp_path: pathlib.Path) -> None:
@@ -605,7 +608,9 @@ def test_repro_all_tracked_keep_going_and_its_dry_run_leave_out_a_producer_readi
         )
         assert dry_run.exit_code == 1, dry_run.output
         assert json.loads(dry_run.stdout) == {
-            "stages": {"alpha/stage_a": {"would_run": True, "reason": "No previous run"}}
+            "stages": {
+                "alpha/stage_a": helpers.run_row(helpers.run_keys(ran.stdout)["alpha/stage_a"])
+            }
         }, dry_run.output
         assert ran.exit_code == 1, ran.output
         assert helpers.stage_statuses(ran.stdout) == {"alpha/stage_a": "ran"}, ran.output
@@ -620,11 +625,11 @@ def test_repro_and_status_without_all_stop_on_a_fifo_at_a_tracked_path_at_once(
     runner: CliRunner, tmp_path: pathlib.Path
 ) -> None:
     """R6 apart from the fix: on seed 559's tree, outside leave-out mode, `pivot repro p/cut@a`
-    and `pivot status` from p/ hash p/plan's input, the FIFO, to expand p/cut, as 0.10.4 does,
-    and no longer wait on it. The repro stops at its pre-flight on the missing tracked file
-    (``TrackedFileMissingError``), as 0.10.4 stops on one, and status fails naming the FIFO, as
-    on a tracked file it cannot read; both within the hard timeout of
-    ``helpers.call_without_waiting``."""
+    and `pivot status` from p/ meet p/plan's input, the FIFO, and no longer wait on it. The
+    repro stops at its pre-flight on the missing tracked file (``TrackedFileMissingError``), as
+    0.10.4 stops on one, and status, which takes none of a run's refusals, counts the FIFO's path
+    as a missing tracked file by the pre-flight's rule (``track.present_kind``) and names each
+    stage's outcome; both within the hard timeout of ``helpers.call_without_waiting``."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         tracked = _helper_fifo_producer_project(runner, cwd)
         with contextlib.chdir(cwd / "p"):
@@ -641,8 +646,9 @@ def test_repro_and_status_without_all_stop_on_a_fifo_at_a_tracked_path_at_once(
             ran.output
         )
         assert "Skipping:" not in ran.output, ran.output
-        assert status.exit_code == 1, status.output
-        assert f"Error: Is a FIFO, not a regular file: {tracked}\n" in status.stderr, status.output
+        assert status.exit_code == 0, status.output
+        assert "1 files: 0 clean, 0 modified, 1 missing" in status.stdout, status.output
+        assert "Is a FIFO" not in status.output, status.output
         assert stat.S_ISFIFO(os.lstat(tracked).st_mode), "the FIFO stays"
 
 
@@ -664,7 +670,7 @@ def _helper_assert_only_alpha_runs(dry_run: Result, ran: Result, skipped: list[s
     runs alpha/stage_a alone, and each gives exactly the `Skipping:` lines ``skipped``."""
     assert dry_run.exit_code == 0, dry_run.output
     assert json.loads(dry_run.stdout) == {
-        "stages": {"alpha/stage_a": {"would_run": True, "reason": "No previous run"}}
+        "stages": {"alpha/stage_a": helpers.run_row(helpers.run_keys(ran.stdout)["alpha/stage_a"])}
     }, dry_run.output
     assert helpers.skipping_lines(dry_run.stderr) == skipped, dry_run.output
     assert ran.exit_code == 0, ran.output
@@ -685,24 +691,21 @@ def _helper_locked(path: pathlib.Path, mode: int) -> Generator[pathlib.Path]:
 
 
 def _helper_assert_restore_warnings(
-    dry_run: Result, ran: Result, dry_run_warning: str, run_prefix: str
+    dry_run: Result, ran: Result, path: pathlib.Path, reason: str
 ) -> None:
-    """The dry run gives exactly the `Cannot restore` warning ``dry_run_warning``, and the run on
-    the same tree exactly one, starting with ``run_prefix``: the dry run names what it found,
-    where the run's warning goes on with the error its restore met."""
-    assert helpers.restore_warnings(dry_run.stderr) == [dry_run_warning], dry_run.output
-    warnings = helpers.restore_warnings(ran.stderr)
-    assert len(warnings) == 1, ran.output
-    assert warnings[0].startswith(run_prefix), ran.output
+    """Both attempts report one restore failure, for ``path``, with the run's error ``reason``."""
+    warnings = [f"Cannot restore {path}: {reason}"]
+    assert helpers.restore_warnings(ran.stderr) == warnings, ran.output
+    assert helpers.restore_warnings(dry_run.stderr) == warnings, dry_run.output
 
 
-def _helper_assert_both_refuse(dry_run: Result, ran: Result, link: str) -> None:
-    """The dry run and the run on the same tree each exit 1 on the refusal to link ``link``
-    (the start of what the words "Refusing to link" name), with no `Skipping:` line and no
-    restore warning; the dry run prints no document and the run runs no stage."""
+def _helper_assert_both_refuse(dry_run: Result, ran: Result, path: pathlib.Path) -> None:
+    """Both attempts stop before any stage runs, with the run's error naming ``path``."""
+    refusal = ran.stderr[ran.stderr.find("Error: ") :]
+    assert str(path) in refusal, ran.output
     for result in (dry_run, ran):
         assert result.exit_code == 1, result.output
-        assert f"Error: Refusing to link {link}" in result.stderr, result.output
+        assert result.stderr[result.stderr.find("Error: ") :] == refusal, result.output
         assert helpers.skipping_lines(result.stderr) == [], result.output
         assert helpers.restore_warnings(result.stderr) == [], result.output
     assert dry_run.stdout == "", dry_run.output
@@ -908,15 +911,57 @@ def test_tracked_keep_going_and_dry_run_keep_going_name_a_failed_restore_over_an
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root writes in a read-only directory")
+def test_tracked_keep_going_and_dry_run_keep_going_restore_an_output_after_a_tracked_chmod(
+    runner: CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """data/alpha is this user's, mode 0o555. Tracked data/alpha/raw.csv is missing with a
+    symlink to nothing in its place, which its --checkout-missing restore replaces, so that
+    restore sets data/alpha's owner write bit and keeps it; alpha/stage_a's output
+    data/alpha/stage_a.txt is gone and its lock matches. The run restores the tracked file, then
+    restores alpha/stage_a's output in the directory the tracked restore made writable. The dry
+    run foresees the same: its stage restores start from the tracked restores' write bits
+    (``MissingTrackedFiles.writable``)."""
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        helpers.write_pipeline(cwd, "alpha", helpers.one_stage_pipeline_code("alpha", "stage_a"))
+        made = runner.invoke(cli.cli, ["repro", "--all"])
+        assert made.exit_code == 0, made.output
+        alpha = cwd / "data" / "alpha"
+        output = alpha / "stage_a.txt"
+        raw = alpha / "raw.csv"
+        raw.write_text("raw bytes")
+        tracking = runner.invoke(cli.cli, ["track", "data/alpha/raw.csv"])
+        assert tracking.exit_code == 0, tracking.output
+        raw.unlink()
+        raw.symlink_to(cwd / "nowhere")
+        output.unlink()
+
+        with _helper_locked(alpha, 0o555):
+            dry_run, ran = _helper_checkout_missing_dry_run_and_run(runner)
+
+        assert dry_run.exit_code == 0, dry_run.output
+        assert json.loads(dry_run.stdout) == {
+            "stages": {
+                "alpha/stage_a": {
+                    "would_run": False,
+                    "reason": "restore outputs from cache",
+                    "outcome": "restore",
+                    "run_key": helpers.run_keys(ran.stdout)["alpha/stage_a"],
+                }
+            }
+        }, dry_run.output
+        assert ran.exit_code == 0, ran.output
+        assert helpers.stage_statuses(ran.stdout) == {"alpha/stage_a": "cached"}, ran.output
+        assert helpers.restore_warnings(dry_run.stderr + ran.stderr) == []
+        assert raw.read_text() == "raw bytes"
+        assert output.is_file()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes in a read-only directory")
 def test_tracked_keep_going_and_dry_run_keep_going_leave_out_the_reader_of_a_read_only_path(
     runner: CliRunner, tmp_path: pathlib.Path
 ) -> None:
-    """R1, R5: kept/read_0 reads data/raw/locked/cached.txt, whose object the cache holds, in the
-    read-only directory data/raw/locked. The run's --checkout-missing restore fails with
-    PermissionError: the run warns once, naming the path and the error, leaves kept/read_0 out
-    with a `Skipping:` line, runs alpha and exits 0. The dry run with --checkout-missing does
-    not count the file as present: it lists alpha alone and leaves kept/read_0 out with the same
-    line, warning that it cannot write in data/raw/locked."""
+    """A read-only parent prevents restoring the tracked file: both attempts warn once, leave
+    its reader out, and run only the independent stage."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         locked, cached = _helper_locked_file_project(runner, cwd, "locked/cached.txt")
 
@@ -931,12 +976,7 @@ def test_tracked_keep_going_and_dry_run_keep_going_leave_out_the_reader_of_a_rea
                 + "(path data/raw/locked/cached.txt), which does not exist"
             ],
         )
-        _helper_assert_restore_warnings(
-            dry_run,
-            ran,
-            f"Cannot restore {cached}: this user cannot write in {locked}",
-            f"Cannot restore {cached}: [Errno 13] Permission denied: '{locked}/",
-        )
+        _helper_assert_restore_warnings(dry_run, ran, cached, f"this user cannot write in {locked}")
         assert not cached.exists()
 
 
@@ -984,10 +1024,7 @@ def test_tracked_keep_going_and_dry_run_keep_going_leave_out_the_reader_of_an_un
             ],
         )
         _helper_assert_restore_warnings(
-            dry_run,
-            ran,
-            f"Cannot restore {cached}: [Errno 13] Permission denied: '{cache_object}'",
-            f"Cannot restore {cached}: [Errno 13] Permission denied: ",
+            dry_run, ran, cached, f"[Errno 13] Permission denied: '{cache_object}'"
         )
         assert not cached.exists()
 
@@ -1056,7 +1093,11 @@ def test_tracked_keep_going_and_dry_run_keep_going_read_a_symlink_tree_as_the_re
         assert helpers.restore_warnings(linked_dry_run.stderr + linked_run.stderr) == []
         assert dry_run.exit_code == 0, dry_run.output
         assert json.loads(dry_run.stdout) == {
-            "stages": {"alpha/stage_a": {"would_run": False, "reason": "unchanged"}}
+            "stages": {
+                "alpha/stage_a": helpers.unchanged_row(
+                    helpers.run_keys(ran.stdout)["alpha/stage_a"]
+                )
+            }
         }, dry_run.output
         assert helpers.skipping_lines(dry_run.stderr) == _IMAGES_SKIPPED, dry_run.output
         assert ran.exit_code == 0, ran.output
@@ -1189,45 +1230,32 @@ def _helper_read_only_cache_dry_run_and_run(
     return dry_run, ran, locked
 
 
-# A warning that a read-only-register agreement test's dry run gives, and the start of the
-# run's, for a restore that cannot read the locked member object
-_UNREADABLE_MEMBER = (
-    "Cannot restore {images}: [Errno 13] Permission denied: '{locked}'",
-    "Cannot restore {images}: [Errno 13] Permission denied: '{locked}'",
-)
-# The same for a restore that cannot write in the locked directory
-_READ_ONLY_PARENT = (
-    "Cannot restore {images}: this user cannot write in {locked}",
-    "Cannot restore {images}: [Errno 13] Permission denied: '{locked}/",
-)
-
-
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the mode")
 @pytest.mark.parametrize(
-    ("project", "modes", "warnings"),
+    ("project", "modes", "warning"),
     [
         pytest.param(
             _helper_unreadable_member,
             _COPY_AMONG_MODES,
-            _UNREADABLE_MEMBER,
+            "[Errno 13] Permission denied: '{locked}'",
             id="unreadable_member-copy_among_modes",
         ),
         pytest.param(
             _helper_read_only_parent,
             _COPY_AMONG_MODES,
-            _READ_ONLY_PARENT,
+            "this user cannot write in {locked}",
             id="read_only_parent-copy_among_modes",
         ),
         pytest.param(
             _helper_read_only_parent_without_tree,
             _COPY_AMONG_MODES,
-            _READ_ONLY_PARENT,
+            "this user cannot write in {locked}",
             id="read_only_parent_file_by_file-copy_among_modes",
         ),
         pytest.param(
             _helper_read_only_parent_without_tree,
             _NO_COPY_MODES,
-            _READ_ONLY_PARENT,
+            "this user cannot write in {locked}",
             id="read_only_parent_file_by_file",
         ),
         pytest.param(
@@ -1250,23 +1278,14 @@ def test_tracked_keep_going_and_dry_run_keep_going_leave_out_what_a_read_only_ca
     monkeypatch: pytest.MonkeyPatch,
     project: _LockedProject,
     modes: str,
-    warnings: tuple[str, str] | None,
+    warning: str | None,
 ) -> None:
-    """R1, R5: data/raw/images is a missing tracked directory that dirs/scan reads, and the
-    cache's register is on a read-only mount. With COPY among the checkout modes the restore
-    copies file by file, opening each object; with no COPY it refuses where it reaches a link.
-    On each tree the restore leaves images missing before any refusal: the run leaves dirs/scan
-    out, runs alpha and exits 0, and so does the dry run, each with ``warnings``' warning (the
-    dry run's, and the start of the run's) or with none.
+    """An unavailable tracked directory leaves its reader out while the independent stage runs.
 
-    In `unreadable_member` the cache holds images' whole tree, searchable, and its member object
-    is unreadable (0o000): the copy fails on it. In `read_only_parent` data/raw is read-only
-    (0o555): the copy cannot stage the directory. In `read_only_parent_file_by_file` the cache
-    holds no whole tree, so the restore stages the directory, and cannot, either way. In
-    `unstattable_tree_without_member` the cache holds images' whole tree, complete and marked,
-    whose directory this user cannot search (0o000), and a.png's object is gone: the restore
-    cannot stat the tree's files, so it restores file by file, and finds the object absent
-    before it reaches a link, with no warning."""
+    The cache register is read-only. The member object is unreadable, the target's parent is
+    read-only, or the whole tree is unsearchable and its member object is absent. Both attempts
+    report one restore warning, ``warning`` with the path the project locked, where it is given,
+    and no restore warning otherwise."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         images = cwd / "data" / "raw" / "images"
 
@@ -1275,15 +1294,12 @@ def test_tracked_keep_going_and_dry_run_keep_going_leave_out_what_a_read_only_ca
         )
 
         _helper_assert_only_alpha_runs(dry_run, ran, _IMAGES_SKIPPED)
-        if warnings is None:
+        if warning is not None:
+            assert locked is not None
+            _helper_assert_restore_warnings(dry_run, ran, images, warning.format(locked=locked))
+        else:
             for result in (dry_run, ran):
                 assert helpers.restore_warnings(result.stderr) == [], result.output
-        else:
-            assert locked is not None
-            dry_run_warning, run_prefix = (
-                warning.format(images=images, locked=locked) for warning in warnings
-            )
-            _helper_assert_restore_warnings(dry_run, ran, dry_run_warning, run_prefix)
         assert not images.exists()
 
 
@@ -1321,7 +1337,7 @@ def test_tracked_keep_going_and_dry_run_keep_going_refuse_a_link_into_a_read_onl
             runner, cwd, monkeypatch, project, _NO_COPY_MODES
         )
 
-        _helper_assert_both_refuse(dry_run, ran, str(images))
+        _helper_assert_both_refuse(dry_run, ran, images)
         assert not images.exists()
 
 
@@ -1345,11 +1361,12 @@ def test_tracked_keep_going_and_dry_run_keep_going_restore_an_empty_listing_from
             runner, cwd, monkeypatch, _helper_empty_listing, modes
         )
 
+        run_keys = helpers.run_keys(ran.stdout)
         assert dry_run.exit_code == 0, dry_run.output
         assert json.loads(dry_run.stdout) == {
             "stages": {
-                "alpha/stage_a": {"would_run": True, "reason": "No previous run"},
-                "dirs/scan": {"would_run": True, "reason": "No previous run"},
+                "alpha/stage_a": helpers.run_row(run_keys["alpha/stage_a"]),
+                "dirs/scan": helpers.run_row(run_keys["dirs/scan"]),
             }
         }, dry_run.output
         assert ran.exit_code == 0, ran.output
@@ -1382,13 +1399,13 @@ def test_tracked_keep_going_and_dry_run_keep_going_fail_a_tree_restore_that_cann
     missing tracked directory data/raw/sub/images, whose directory sub/ does not exist, and
     data/raw is read-only (0o555): no restore can make sub/. The cache holds the directory's
     whole tree, complete and marked, whose directory this user cannot search (0o000), and
-    a.png's object is gone. A restore that starts from the whole tree makes the directory that
-    holds its path before it reads the tree, so the run's restore fails there, with a warning,
-    before it would find the tree's files unstattable, restore file by file and find the object
-    absent. The run leaves dirs/scan out and runs alpha, and so does the dry run, warning that
-    it cannot write in data/raw. So it is with the cache's links allowed (`links`), and with its
-    register on a read-only mount and no COPY among the checkout modes, where the restore would
-    refuse its link (`read_only_register`)."""
+    a.png's object is gone. A restore that starts from the whole tree checks the directory that
+    holds its path before it reads the tree, so the run's restore fails there, with a warning
+    that it cannot write in data/raw, before it would find the tree's files unstattable, restore
+    file by file and find the object absent. The run leaves dirs/scan out and runs alpha, and so
+    does the dry run, with the same warning. So it is with the cache's links allowed (`links`),
+    and with its register on a read-only mount and no COPY among the checkout modes, where the
+    restore would refuse its link (`read_only_register`)."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         _, tree, member_object = _helper_images_tree_project(runner, cwd, modes)
         member_object.unlink()
@@ -1421,12 +1438,7 @@ def test_tracked_keep_going_and_dry_run_keep_going_fail_a_tree_restore_that_cann
                 + "(path data/raw/sub/images), which does not exist"
             ],
         )
-        _helper_assert_restore_warnings(
-            dry_run,
-            ran,
-            f"Cannot restore {images}: this user cannot write in {raw}",
-            f"Cannot restore {images}: [Errno 13] Permission denied: '{raw}/",
-        )
+        _helper_assert_restore_warnings(dry_run, ran, images, f"this user cannot write in {raw}")
         assert not images.exists()
 
 
@@ -1442,8 +1454,8 @@ def test_tracked_keep_going_and_dry_run_keep_going_refuse_a_file_link_as_the_run
     data/raw/locked/cached.txt: the run stops before any stage runs with the refusal, and so
     does the dry run, with no document. In `below_a_missing_directory` its .pvt names
     sub/cached.txt, whose directory sub/ does not exist: the restore cannot make it in
-    data/raw/locked, so the run warns, leaves kept/read_0 out and runs alpha, and so does the
-    dry run, warning that it cannot write in data/raw/locked."""
+    data/raw/locked, so the run warns that it cannot write in data/raw/locked, leaves kept/read_0
+    out and runs alpha, and so does the dry run, with the same warning."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         input_name = "locked/sub/cached.txt" if nested else "locked/cached.txt"
         (cwd / ".pivot" / "config.yaml").write_text(
@@ -1477,28 +1489,23 @@ def test_tracked_keep_going_and_dry_run_keep_going_refuse_a_file_link_as_the_run
                 ],
             )
             _helper_assert_restore_warnings(
-                dry_run,
-                ran,
-                f"Cannot restore {cached}: this user cannot write in {locked}",
-                f"Cannot restore {cached}: [Errno 13] Permission denied: '{locked}/",
+                dry_run, ran, cached, f"this user cannot write in {locked}"
             )
         else:
-            _helper_assert_both_refuse(dry_run, ran, f"{cached} to ")
+            _helper_assert_both_refuse(dry_run, ran, cached)
         assert not cached.exists()
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root writes in a read-only directory")
-def test_tracked_keep_going_and_dry_run_keep_going_limit_a_cache_register_this_user_cannot_write(
+def test_tracked_keep_going_and_dry_run_keep_going_refuse_a_cache_register_this_user_cannot_write(
     runner: CliRunner, tmp_path: pathlib.Path
 ) -> None:
-    """R5's limit, pinned: data/raw/images is a missing tracked directory whose objects the cache
-    holds, but the cache's register (`projects/`) holds no entry for this project and is a
-    read-only directory on a writable filesystem. The run's registration must write an entry
-    there, cannot, and stops the run before any stage runs, restoring nothing. The dry run
-    writes nothing, so it cannot tell: whether a registration writes in the register, and
-    fails, only the write tells (a current entry, on a kernel that lets the removal of an absent
-    file pass in such a directory, needs no write). It lists dirs/scan as one the restore lets
-    run."""
+    """R5: data/raw/images is a missing tracked directory whose objects the cache holds, but the
+    cache's register (`projects/`) holds no entry for this project and is a read-only directory
+    on a writable filesystem. The run's registration must write the entry's nonce there, cannot,
+    and stops the run before any stage runs, restoring nothing. The dry run reads the same
+    directory where that write would go (`naming.check_use`) and refuses with the run's error,
+    listing no stage."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         _helper_tracked_images_project(runner, cwd)
         register = cwd / ".pivot" / "cache" / naming.REGISTER_DIR
@@ -1513,29 +1520,28 @@ def test_tracked_keep_going_and_dry_run_keep_going_limit_a_cache_register_this_u
         finally:
             register.chmod(0o755)
 
-        assert dry_run.exit_code == 0, dry_run.output
-        assert json.loads(dry_run.stdout)["stages"].keys() == {
-            "alpha/stage_a",
-            "dirs/scan",
-        }, dry_run.output
         assert ran.exit_code == 1, ran.output
-        assert "Error: Cannot record this project in the cache register at " in ran.stderr, (
-            ran.output
-        )
+        refusal = ran.stderr[ran.stderr.find("Error: ") :]
+        assert refusal.startswith(
+            f"Error: Cannot record this project in the cache register at {register}/"
+        ), ran.output
         assert helpers.completed_stages(ran.stdout) == {}, ran.output
+        assert dry_run.exit_code == 1, dry_run.output
+        assert dry_run.stderr[dry_run.stderr.find("Error: ") :] == refusal, dry_run.output
+        assert dry_run.stdout == "", dry_run.output
         assert not (cwd / "data" / "raw" / "images").exists()
 
 
-def test_tracked_keep_going_and_dry_run_keep_going_refuse_a_cache_whose_store_is_its_own_mount(
+def test_every_run_and_prediction_refuses_a_cache_whose_store_is_its_own_mount(
     runner: CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The cache's object store, files/, is the root of a mount of its own: a bind mount of the
     directory onto itself, which keeps its device, so only this process's mount table shows it
     (`/proc/self/mounts`, which this user cannot change, stands in a file of this test's own).
     No register can show every project of such a store (`naming.StoreLayout.unshared`), so the
-    run refuses at its start, before any stage runs, in every mode. The dry run in leave-out
-    mode refuses the same way, with the same error and no document, where it listed
-    alpha/stage_a before."""
+    run refuses at its start, before any stage runs, in every mode, given targets or not. Each
+    prediction of a run, `--allow-missing` included, refuses the same way, with the same error
+    and no document."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         helpers.write_pipeline(cwd, "alpha", helpers.one_stage_pipeline_code("alpha", "stage_a"))
         store = cwd / ".pivot" / "cache" / "files"
@@ -1547,18 +1553,29 @@ def test_tracked_keep_going_and_dry_run_keep_going_refuse_a_cache_whose_store_is
         monkeypatch.setattr(mounts, "_MOUNTS_TABLE", table)
         monkeypatch.setattr(mounts, "_SHARED_MOUNT_WATCH", mounts._SharedMountWatch())
 
-        dry_run = runner.invoke(cli.cli, helpers.DRY_RUN_KEEP_GOING)
-        ran = runner.invoke(cli.cli, ["repro", "--all", "--keep-going", "--jsonl"])
+        predicted = [runner.invoke(cli.cli, helpers.DRY_RUN_KEEP_GOING)]
+        ran = [runner.invoke(cli.cli, ["repro", "--all", "--keep-going", "--jsonl"])]
+        with contextlib.chdir(cwd / "alpha"):
+            for argv in (["repro"], ["run", "alpha/stage_a"]):
+                predicted += [
+                    runner.invoke(cli.cli, [*argv, "--dry-run", "--json"]),
+                    runner.invoke(cli.cli, [*argv, "--explain"]),
+                ]
+                ran.append(runner.invoke(cli.cli, [*argv, "--json"]))
+            predicted.append(
+                runner.invoke(cli.cli, ["repro", "--dry-run", "--allow-missing", "--json"])
+            )
 
         refusal = (
             f"Error: Refusing to name objects in {cwd / '.pivot' / 'cache'}: its files/ "
             + f"({os.path.realpath(store)}) is a mount of its own"
         )
-        for result in (dry_run, ran):
+        for result in (*predicted, *ran):
             assert result.exit_code == 1, result.output
             assert refusal in result.stderr, result.output
-        assert dry_run.stdout == "", dry_run.output
-        assert helpers.completed_stages(ran.stdout) == {}, ran.output
+        for result in predicted:
+            assert result.stdout == "", result.output
+        assert helpers.completed_stages(ran[0].stdout) == {}, ran[0].output
         assert not (cwd / "data" / "alpha" / "stage_a.txt").exists(), "no stage runs"
 
 
@@ -1763,11 +1780,14 @@ def test_repro_all_dry_run_keep_going_checkout_missing_counts_a_cached_file_as_p
         without = runner.invoke(cli.cli, helpers.DRY_RUN_KEEP_GOING)
         dry_run, ran = _helper_checkout_missing_dry_run_and_run(runner)
 
+        run_keys = helpers.run_keys(ran.stdout)
         assert dry_run.exit_code == 0, dry_run.output
         assert json.loads(dry_run.stdout) == {
             "stages": {
-                "alpha/stage_a": {"would_run": False, "reason": "unchanged"},
-                "kept/read_0": {"would_run": True, "reason": "Input dependencies changed"},
+                "alpha/stage_a": helpers.unchanged_row(run_keys["alpha/stage_a"]),
+                "kept/read_0": helpers.run_row(
+                    run_keys["kept/read_0"], "Input dependencies changed"
+                ),
             }
         }, dry_run.output
         assert helpers.skipping_lines(dry_run.stderr) == [_READER_SKIPPED], dry_run.output
@@ -1805,11 +1825,12 @@ def test_repro_all_dry_run_keep_going_checkout_missing_counts_a_file_reached_thr
 
         dry_run, ran = _helper_checkout_missing_dry_run_and_run(runner)
 
+        run_keys = helpers.run_keys(ran.stdout)
         assert dry_run.exit_code == 0, dry_run.output
         assert json.loads(dry_run.stdout) == {
             "stages": {
-                "alpha/stage_a": {"would_run": True, "reason": "No previous run"},
-                "kept/read_0": {"would_run": True, "reason": "No previous run"},
+                "alpha/stage_a": helpers.run_row(run_keys["alpha/stage_a"]),
+                "kept/read_0": helpers.run_row(run_keys["kept/read_0"]),
             }
         }, dry_run.output
         assert helpers.skipping_lines(dry_run.stderr) == [], dry_run.output
@@ -1850,11 +1871,12 @@ def test_repro_all_dry_run_keep_going_checkout_missing_follows_the_restored_dire
             "Skipping: Stage 'cat/read_0' depends on input 'images/cat.png' "
             + "(path data/raw/images/cat.png), which does not exist"
         ]
+        run_keys = helpers.run_keys(ran.stdout)
         assert dry_run.exit_code == 0, dry_run.output
         assert json.loads(dry_run.stdout) == {
             "stages": {
-                "alpha/stage_a": {"would_run": True, "reason": "No previous run"},
-                "dirs/scan": {"would_run": True, "reason": "No previous run"},
+                "alpha/stage_a": helpers.run_row(run_keys["alpha/stage_a"]),
+                "dirs/scan": helpers.run_row(run_keys["dirs/scan"]),
             }
         }, dry_run.output
         assert helpers.skipping_lines(dry_run.stderr) == skipped, dry_run.output
@@ -1925,40 +1947,119 @@ def test_repro_all_dry_run_keep_going_target_naming_no_stage_lists_what_the_run_
 
         assert dry_run.exit_code == 0, dry_run.output
         assert json.loads(dry_run.stdout) == {
-            "stages": {"alpha/stage_a": {"would_run": True, "reason": "No previous run"}}
+            "stages": {
+                "alpha/stage_a": helpers.run_row(helpers.run_keys(ran.stdout)["alpha/stage_a"])
+            }
         }, dry_run.output
         assert helpers.skipping_lines(dry_run.stderr) == [_READER_SKIPPED], dry_run.output
         assert ran.exit_code == 0, ran.output
         assert helpers.stage_statuses(ran.stdout) == {"alpha/stage_a": "ran"}, ran.output
 
 
-@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "run"])
+_LEAVE_OUT_ALLOW_MISSING = (
+    "--allow-missing cannot be used with --all --keep-going, which leaves out each stage "
+    + "with a missing input"
+)
+
+# A stage that reads a module-level dict, which no fingerprint records: a run's start refuses it
+_UNFINGERPRINTABLE_PIPELINE = """\
+from pivot.compose import Pipeline, stage
+
+_SETTINGS = {"scale": 2}
+
+
+@stage
+def scaled() -> str:
+    return str(_SETTINGS["scale"])
+
+
+with Pipeline("refused") as pipeline:
+    scaled()
+"""
+
+
+@pytest.mark.parametrize(
+    ("flags", "refusal"),
+    [
+        pytest.param(["--dry-run"], _LEAVE_OUT_ALLOW_MISSING, id="dry-run"),
+        pytest.param(["--explain"], _LEAVE_OUT_ALLOW_MISSING, id="explain"),
+        pytest.param([], "--allow-missing can only be used with --dry-run or --explain", id="run"),
+    ],
+)
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param({}, id="start-passes"),
+        pytest.param({"refused": _UNFINGERPRINTABLE_PIPELINE}, id="start-refuses"),
+    ],
+)
 def test_repro_all_dry_run_keep_going_refuses_allow_missing(
-    runner: CliRunner, tmp_path: pathlib.Path, dry_run: bool
+    runner: CliRunner,
+    tmp_path: pathlib.Path,
+    flags: list[str],
+    refusal: str,
+    extra: dict[str, str],
 ) -> None:
-    """R5, D8: --allow-missing with --all --keep-going is a usage error, with or without
-    --dry-run, before anything runs."""
+    """R5, D8: --allow-missing with --all --keep-going is a usage error before anything runs,
+    also where the run's start would refuse (``extra``, a stage it cannot fingerprint): the dry
+    run and --explain refuse it in the mode their start takes, leave-out mode, before that
+    start, and the run refuses --allow-missing itself."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         _helper_reader_project(cwd)
+        for name, code in extra.items():
+            helpers.write_pipeline(cwd, name, code)
 
         result = runner.invoke(
-            cli.cli,
-            [
-                "repro",
-                "--all",
-                "--keep-going",
-                "--allow-missing",
-                *(["--dry-run"] if dry_run else []),
-            ],
+            cli.cli, ["repro", "--all", "--keep-going", "--allow-missing", *flags]
         )
 
         assert result.exit_code == 2, result.output
-        assert (
-            "--allow-missing cannot be used with --all --keep-going, which leaves out each stage "
-            + "with a missing input"
-        ) in result.stderr, result.output
+        assert refusal in result.stderr, result.output
         assert "Skipping:" not in result.output, result.output
         assert not (cwd / "data" / "alpha" / "stage_a.txt").exists()
+
+
+def _helper_refused(proc: subprocess.CompletedProcess[str]) -> tuple[int, str]:
+    """A command's exit code, and its stderr from its first ``Error:`` (empty without one)."""
+    stderr = proc.stderr
+    return proc.returncode, stderr[stderr.find("Error:") :] if "Error:" in stderr else ""
+
+
+@pytest.mark.parametrize(
+    "prediction",
+    [
+        pytest.param(("--dry-run", "--jsonl"), id="dry-run"),
+        pytest.param(("--explain",), id="explain"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("tracked", "targets"),
+    [
+        pytest.param(True, (), id="missing-tracked-file"),
+        pytest.param(False, ("broken/after",), id="target-of-a-stage-with-a-missing-input"),
+    ],
+)
+def test_repro_watch_all_keep_going_predicts_the_sessions_first_run(
+    tmp_path: pathlib.Path, prediction: tuple[str, ...], tracked: bool, targets: tuple[str, ...]
+) -> None:
+    """With --watch beside --all --keep-going, the run is a watch session, whose first run is
+    not in leave-out mode: on A1's tree it stops on the missing tracked file, and given a target
+    whose stage is left out for a missing input, it finds no such stage. The dry run and
+    --explain of that session refuse as its first run does, with the same error, and run
+    nothing."""
+    root, home = helpers.git_project(tmp_path)
+    _helper_reader_project(root, tracked=tracked)
+    command = ("repro", "--watch", "--all", "--keep-going")
+
+    predicted = helpers.run_pivot(root, home, *command, *prediction, *targets, timeout=120)
+    session = helpers.run_pivot(root, home, *command, *targets, timeout=120)
+
+    shown = (
+        f"{predicted.stdout}{predicted.stderr}\n--- the session\n{session.stdout}{session.stderr}"
+    )
+    assert session.returncode == 1, shown
+    assert _helper_refused(predicted) == _helper_refused(session), shown
+    assert not (root / "data" / "alpha" / "stage_a.txt").exists(), shown
 
 
 @pytest.mark.parametrize(
@@ -2022,10 +2123,10 @@ def test_repro_all_dry_run_keep_going_explain_leaves_out_the_reader(
         pytest.param(
             False,
             ["broken/after", "alpha/stage_a"],
-            {"stages": {"alpha/stage_a": {"would_run": True, "reason": "No previous run"}}},
+            ["alpha/stage_a"],
             id="other-target",
         ),
-        pytest.param(False, ["broken/after"], {"stages": {}}, id="every-target"),
+        pytest.param(False, ["broken/after"], [], id="every-target"),
         pytest.param(True, ["broken/after", "alpha/stage_a"], None, id="quiet"),
     ],
 )
@@ -2034,12 +2135,12 @@ def test_repro_all_dry_run_keep_going_left_out_target_fails_after_the_output(
     tmp_path: pathlib.Path,
     quiet: bool,
     targets: list[str],
-    document: dict[str, object] | None,
+    document: list[str] | None,
 ) -> None:
     """R4 in the dry run: the document for the targets left is printed on stdout (an empty one
-    when none is left), then the command exits 1 naming the left-out target and the missing
-    file, as the run does; under --quiet without --jsonl, which prints nothing, it still exits
-    1."""
+    when none is left), each stage with the key the run after it reports, then the command exits
+    1 naming the left-out target and the missing file, as the run does; under --quiet without
+    --jsonl, which prints nothing, it still exits 1."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         _helper_reader_project(cwd)
         command = ["repro", "--all", "--keep-going", "--dry-run", *targets]
@@ -2052,7 +2153,19 @@ def test_repro_all_dry_run_keep_going_left_out_target_fails_after_the_output(
         if document is None:
             assert result.stdout == "", result.output
         else:
-            assert json.loads(result.stdout) == document, result.output
+            ran = runner.invoke(cli.cli, ["repro", "--all", "--keep-going", "--jsonl", *targets])
+            run_keys = helpers.run_keys(ran.stdout)
+            assert json.loads(result.stdout) == {
+                "stages": {
+                    name: {
+                        "would_run": True,
+                        "reason": "No previous run",
+                        "outcome": "run",
+                        "run_key": run_keys[name],
+                    }
+                    for name in document
+                }
+            }, result.output
 
 
 def test_repro_all_dry_run_keep_going_stops_on_a_missing_file_tracked_inside_an_output(
@@ -2085,17 +2198,16 @@ def test_dry_run_keep_going_negative_control_without_keep_going_still_raises(
     runner: CliRunner, tmp_path: pathlib.Path
 ) -> None:
     """c4's negative control: the A1 dry run across all pipelines without --keep-going still
-    raises DependencyNotFoundError for the reader, as in 0.10.4, and prints no document."""
+    refuses, with the error its run stops on before any stage (the missing tracked file), and
+    prints no document."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         _helper_reader_project(cwd)
 
         result = runner.invoke(cli.cli, ["repro", "--all", "--dry-run", "--jsonl"])
 
         assert result.exit_code == 1, result.output
-        assert (
-            "Error: Stage 'broken/read_0' depends on input 'missing.txt' "
-            + "(path data/raw/missing.txt), which does not exist"
-        ) in result.stderr, result.output
+        assert "The following tracked files are missing" in result.stderr, result.output
+        assert "data/raw/missing.txt" in result.stderr, result.output
         assert "Skipping:" not in result.output, result.output
         assert result.stdout == "", result.output
 
@@ -2215,28 +2327,31 @@ def test_a_targeted_run_s_checkout_missing_restore_still_replaces_a_fifo_at_a_tr
 def test_a_targeted_run_s_checkout_missing_restore_still_stops_on_a_failure(
     runner: CliRunner, tmp_path: pathlib.Path
 ) -> None:
-    """A restore that fails with ``OSError`` stops a run given target stages, as outside
-    leave-out mode, even for a tracked file no loaded stage reads: here its directory cannot be
-    written. Nothing runs (the review of #567)."""
+    """A failed tracked restore stops a targeted run and its dry run before any stage runs."""
     if os.geteuid() == 0:
         pytest.skip("root writes into a directory of mode 0o555")
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         _helper_reader_project(cwd, tracked=False)
         locked = cwd / "data" / "raw" / "locked"
         locked.mkdir(parents=True)
-        (locked / "cached.txt").write_text("cached bytes")
+        cached = locked / "cached.txt"
+        cached.write_text("cached bytes")
         assert runner.invoke(cli.cli, ["track", "data/raw/locked/cached.txt"]).exit_code == 0
-        (locked / "cached.txt").unlink()
+        cached.unlink()
         locked.chmod(0o555)
         try:
             with contextlib.chdir(cwd / "alpha"):
-                result = runner.invoke(cli.cli, ["repro", "alpha/stage_a", "--checkout-missing"])
+                args = ["repro", "alpha/stage_a", "--checkout-missing"]
+                dry_run = runner.invoke(cli.cli, [*args, "--dry-run"])
+                result = runner.invoke(cli.cli, args)
         finally:
             locked.chmod(0o755)
 
-        assert result.exit_code == 1, result.output
-        assert "Permission denied" in result.output, result.output
-        assert "Cannot restore" not in result.output, result.output
+        refusal = result.stderr[result.stderr.find("Error: ") :]
+        assert refusal == f"Error: Permission denied: {locked}\n", result.output
+        for ran in (dry_run, result):
+            assert ran.exit_code == 1, ran.output
+            assert ran.stderr[ran.stderr.find("Error: ") :] == refusal, ran.output
         assert not (cwd / "data" / "alpha" / "stage_a.txt").exists(), "no stage runs"
 
 

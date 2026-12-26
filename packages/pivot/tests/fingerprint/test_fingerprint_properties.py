@@ -34,9 +34,10 @@ import hypothesis
 import pydantic
 import pytest
 from hypothesis import strategies as st
+from tests import helpers
 
 from pivot import discovery, fingerprint, loaded_source, loaders, parameters, run_history, stage_def
-from pivot.types import DepEntry
+from pivot.types import FileHash
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -264,8 +265,9 @@ class _TrainParams(stage_def.StageParams):
 _STAGE = "demo/train"
 _OTHER_STAGE = "demo/evaluate"
 _MANIFEST = {"self:stage": "0123456789abcdef"}
-_DEPS = [DepEntry(producer="demo/raw", key=None, hash="fedcba9876543210")]
-_OUT_SPECS = [("demo/train", True)]
+_DEP = helpers.artifact_ref("demo/raw")
+_DEP_HASHES = {_DEP.identity: FileHash(hash="fedcba9876543210", isexec=False)}
+_OUTS = [helpers.artifact_ref("demo/train")]
 
 _overrides = st.fixed_dictionaries(
     {},
@@ -283,13 +285,13 @@ def _effective(stage_name: str, overrides: parameters.ParamsOverrides) -> dict[s
 
 
 def _run_cache_key(stage_name: str, overrides: parameters.ParamsOverrides) -> str:
-    return run_history.compute_run_key(
-        _MANIFEST, _effective(stage_name, overrides), _DEPS, _OUT_SPECS
+    return run_history.stage_run_key(
+        _MANIFEST, _effective(stage_name, overrides), [_DEP], _DEP_HASHES, _OUTS
     )
 
 
 def _canonical(params: dict[str, object]) -> str:
-    """Params as the run-cache key serializes them (run_history.compute_run_key)."""
+    """Params as the run-cache key serializes them (run_history.stage_run_key)."""
     return json.dumps(params, sort_keys=True, separators=(",", ":"))
 
 
@@ -394,7 +396,7 @@ def test_no_dependency_output_field_or_stage_name_marks_a_module_used(
     as a list's item, wired as the registry wires it, and one output or a field named each.
     Every word of every key is a user module the worker knows. Only the entries drawn to hash a
     module's code, the stage's own or a loader's, mark it as one the stage used
-    (`loaded_source._manifest_modules`)."""
+    (`loaded_source.manifest_modules`)."""
     stage = f"{kind}/{kind}"
     outputs = {f"{stage}:{field}" for field in _CODE_KINDS} if keyed else {stage}
     prefixes = [f"dep:{name}:" for name in _CODE_KINDS]
@@ -413,4 +415,4 @@ def test_no_dependency_output_field_or_stage_name_marks_a_module_used(
     known = {*_ENTRY_KINDS, "load", "save", "empty", "config", "data", "x", "Reads"}
     known.update(used)
 
-    assert loaded_source._manifest_modules(manifest, outputs, known) == used
+    assert loaded_source.manifest_modules(manifest, outputs, known) == used

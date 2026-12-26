@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import lmdb
 
+from pivot import state_dir as state_dir_mod
 from pivot import types
 from pivot.storage import cache, lock, ownership, state, track
 from pivot.storage import store as store_mod
@@ -79,7 +80,11 @@ def _recorded(
     return _Recorded(
         outputs,
         ownership.members_reader(
-            project_root, locked, cache_dir, attribute_listing_errors=attribute_listing_errors
+            project_root,
+            locked,
+            cache_dir,
+            foresee=None,
+            attribute_listing_errors=attribute_listing_errors,
         ),
         _no_commit_members(project_root, default_state_dir, declared),
     )
@@ -121,6 +126,8 @@ def own_member_skip(
     cache_dir: pathlib.Path,
     *,
     attribute_listing_errors: bool = False,
+    refuse_unreadable_lock: bool = False,
+    foresee: lock.ForeseenStores | None,
 ) -> Callable[[pathlib.Path, track.PvtData | None], bool]:
     """Whether a ``*.pvt`` file is a stage's own member of its output
     (``ownership.stage_members``, the rule every write, restore and commit uses): ``skip`` for
@@ -140,16 +147,28 @@ def own_member_skip(
     Any other ``*.pvt`` in an output is the user's: discovery keeps it, and every restore of that
     output refuses it. A stage's claims are read only for an output that holds a ``*.pvt``.
     ``attribute_listing_errors`` (checkout's) raises ``ownership.ListingLookupError`` for an
-    output whose listing lookup fails (``ownership.members_reader``).
+    output whose listing lookup fails (``ownership.members_reader``). A stage of ``stages`` whose
+    lock raises ``OSError`` claims each ``*.pvt`` in its outputs, and its decision fails it on
+    that lock, as the run, its predictions and ``pivot status`` take it; with
+    ``refuse_unreadable_lock`` (checkout, verify, track, update, gc, push, pull and fetch, which
+    act on the files) that error raises here, naming the lock (``ownership.members_reader``).
+    Each lock of a stage of ``stages``, and the members it claims, are read with ``foresee``
+    (``ownership.locked_output``, ``ownership.members_reader``): a prediction's start writes
+    nothing and reads the workspace through its view; the run's start and commands that act
+    on files pass None. ``pivot status`` passes the stores before any write
+    (``lock.ForeseenStores.empty``), as it reports the tracked files as the disk holds them.
+    Other stages' recorded outputs are read on the disk, as the start's discovery finds them.
     """
     outputs = ownership.registry_outputs(
         stages, lambda out: project_root / store_mod.relative_output_path(out), default_state_dir
     )
     members_of = ownership.members_reader(
         project_root,
-        lambda path: ownership.locked_output(path, outputs[path], cache_dir),
+        lambda path: ownership.locked_output(path, outputs[path], cache_dir, foresee),
         cache_dir,
+        foresee=foresee,
         attribute_listing_errors=attribute_listing_errors,
+        refuse_unreadable_lock=refuse_unreadable_lock,
     )
     recorded = functools.cache(
         functools.partial(
@@ -161,13 +180,16 @@ def own_member_skip(
             attribute_listing_errors=attribute_listing_errors,
         )
     )
+    published = cache.Published(cache_dir) if foresee is None else foresee.published
+    view = lock.view_of(foresee)
 
     def skip(pvt_path: pathlib.Path, data: track.PvtData | None) -> bool:
         path = ownership.normalized(pvt_path)
         loaded = [output for output in path.parents if output in outputs]
         if loaded:
             return any(
-                ownership.is_stage_member(path, data, members_of(output), path) for output in loaded
+                ownership.is_stage_member(path, data, members_of(output), path, published, view)
+                for output in loaded
             )
         other = recorded()
         # A --no-commit member counts while it holds what the stage wrote, whether or not it
@@ -175,12 +197,12 @@ def own_member_skip(
         recorded_hashes = other.no_commit.get(path)
         if (
             recorded_hashes is not None
-            and path.is_file()
-            and cache.hash_file(path)[0] in recorded_hashes
+            and state_dir_mod.is_file_strict(view, path)
+            and cache.hash_file_through(path, view=view)[0] in recorded_hashes
         ):
             return True
         return any(
-            ownership.is_stage_member(path, data, other.members_of(output), path)
+            ownership.is_stage_member(path, data, other.members_of(output), path, published, view)
             for output in path.parents
             if output in other.outputs
         )
