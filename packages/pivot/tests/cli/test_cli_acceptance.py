@@ -855,6 +855,20 @@ def test_noop_status_reads_no_output_bytes_after_pivot_commit(tmp_path: pathlib.
     assert "cache.hash_file" not in out, out
 
 
+def test_repro_prints_its_metrics_when_the_environment_asks_for_them(
+    tmp_path: pathlib.Path,
+) -> None:
+    """`PIVOT_METRICS=1`, read as pivot starts, prints the run's timings and counters."""
+    home = tmp_path / "home"
+    root = _project(tmp_path, home, {"pipeline.py": _CHAIN_PIPELINE, "data/raw/t.csv": "a\n1\n2\n"})
+
+    out = helpers.ok(helpers.run_pivot(root, home, "repro", extra_env={"PIVOT_METRICS": "1"}))
+
+    assert "Metrics:" in out, out
+    assert "cli.total" in out, out
+    assert "fingerprint.manifest_cache.miss" in out, out
+
+
 _DIROUT_PIPELINE = """\
 import pathlib
 import tempfile

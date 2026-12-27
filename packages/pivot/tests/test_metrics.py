@@ -1,16 +1,23 @@
 from __future__ import annotations
 
+import functools
+import threading
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 
 import pytest
 
 from pivot import metrics
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator, Iterator
 
     from pytest import MonkeyPatch
+
+# A record one thread makes while another holds the table open lands in microseconds; a second
+# leaves room on a loaded machine. Guarded, the record waits for the table instead, so the hold
+# ends on this wait, which is the behaviour under test.
+_RECORD_S = 1.0
 
 
 @pytest.fixture(autouse=True)
@@ -276,3 +283,121 @@ def test_roundtrip_serialization():
     assert "worker.task" in metrics._durations
     result = metrics.summary()
     assert result["worker.task"]["count"] == 1.0
+
+
+# =============================================================================
+# count() tests
+# =============================================================================
+
+
+def test_count_records_an_entry_while_metrics_are_on() -> None:
+    metrics._enabled = True
+    metrics.count("cache.hit")
+    assert metrics._durations["cache.hit"] == [0.0]
+
+
+def test_count_records_nothing_while_metrics_are_off() -> None:
+    """count() is a recording call like start() and end(): off, it touches no table."""
+    metrics._enabled = False
+    metrics.count("cache.hit")
+    assert metrics._durations == {}, "A counter recorded while metrics are off"
+
+
+# =============================================================================
+# Threads sharing the table
+# =============================================================================
+
+
+class _GatedDurations(list[float]):
+    """One metric's durations that hold their reader inside the table's iteration.
+
+    _add() reads every value's length and get_entries() reads every value's items, both while
+    they iterate the table, so a value that blocks there holds that iteration open while another
+    thread records. It fires once, for the thread that installed it, so the recording thread
+    reading the same value runs through.
+    """
+
+    _hold: Callable[[], None]
+    _reader: int
+    _fired: bool
+
+    def __init__(self, hold: Callable[[], None]) -> None:
+        super().__init__([1.0])
+        self._hold = hold
+        self._reader = threading.get_ident()
+        self._fired = False
+
+    def _gate(self) -> None:
+        if self._fired or threading.get_ident() != self._reader:
+            return
+        self._fired = True
+        self._hold()
+
+    @override
+    def __len__(self) -> int:
+        self._gate()
+        return super().__len__()
+
+    @override
+    def __iter__(self) -> Iterator[float]:
+        self._gate()
+        return super().__iter__()
+
+
+def _helper_record(name: str, inside: threading.Event, recorded: threading.Event) -> None:
+    """Record ``name``, a name the table does not hold, once the other thread reads the table."""
+    assert inside.wait(10), "The reading thread did not reach the table"
+    metrics.end(name, metrics.start())
+    recorded.set()
+
+
+def _helper_hold(inside: threading.Event, recorded: threading.Event) -> None:
+    """Hold this thread inside the table until the other thread has recorded, or the wait ends."""
+    inside.set()
+    recorded.wait(_RECORD_S)
+
+
+def _helper_gate_the_table() -> tuple[threading.Thread, threading.Event]:
+    """A table whose first value holds this thread's read of it, and the thread that records
+    ``threaded.record`` while that read is open, started."""
+    metrics._enabled = True
+    inside = threading.Event()
+    recorded = threading.Event()
+    metrics._durations["gated"] = _GatedDurations(functools.partial(_helper_hold, inside, recorded))
+    metrics._durations["other"] = [2.0]
+    thread = threading.Thread(
+        target=_helper_record, args=("threaded.record", inside, recorded), name="metrics-record"
+    )
+    thread.start()
+    return thread, recorded
+
+
+def _helper_joined(thread: threading.Thread, done: threading.Event) -> None:
+    thread.join(10)
+    assert not thread.is_alive(), "The recording thread never returned"
+    assert done.is_set(), "The recording thread did not record"
+
+
+def test_a_name_another_thread_records_does_not_break_a_recording_thread() -> None:
+    """A record must not read a table another thread gives a new name while it reads it."""
+    thread, done = _helper_gate_the_table()
+    try:
+        metrics.end("this.record", metrics.start())
+    finally:
+        _helper_joined(thread, done)
+
+    assert {"this.record", "threaded.record"} <= set(metrics.summary()), (
+        "Both threads' records belong in the table"
+    )
+
+
+def test_a_name_another_thread_records_does_not_break_a_reader() -> None:
+    """get_entries() must not read a table another thread gives a new name while it reads it."""
+    thread, done = _helper_gate_the_table()
+    try:
+        entries = metrics.get_entries()
+    finally:
+        _helper_joined(thread, done)
+
+    assert ("gated", 1.0) in entries, entries
+    assert "threaded.record" in metrics.summary(), "The other thread's record belongs in the table"
