@@ -192,7 +192,7 @@ def wait_in_c():
 
 
 worker.unwind_when_stopped(os.getppid())
-worker._begin_stage()
+worker._begin_stage("train")
 main_thread = threading.get_ident()
 leave = threading.Timer(25, os._exit, (9,))
 leave.daemon = True
@@ -468,12 +468,55 @@ def test_a_stages_own_handler_gets_one_stop_and_the_time_it_needs() -> None:
     assert done.stdout == "told\ncleaned up\nended with 7\n", done.stderr
 
 
+_FORKED_PROCESS_HAS_ITS_OWN_HANDLER = (
+    _WORKER
+    + """
+worker.TERMINATION_GRACE_S = 2.0
+
+
+def save(signum, frame):
+    print("told", flush=True)
+    time.sleep(3)
+    print("saved", flush=True)
+    sys.exit(7)
+
+
+def work(ready):
+    signal.signal(signal.SIGTERM, save)
+    ready.set()
+    time.sleep(30)
+
+
+fork = multiprocessing.get_context("fork")
+ready = fork.Event()
+process = fork.Process(target=work, args=(ready,))
+process.start()
+ready.wait()
+process.terminate()
+process.join()
+print("ended with", process.exitcode, flush=True)
+os._exit(0)
+"""
+)
+
+
+def test_a_handler_that_a_forked_process_installs_ends_its_work_after_the_grace() -> None:
+    """Pivot cannot see that it runs, so it runs again at each of the three repeats, but the process
+    is not killed after the 10 s (here 2 s) that a stopped stage has."""
+    done = _run_script(_FORKED_PROCESS_HAS_ITS_OWN_HANDLER)
+
+    *told, saved, ended = done.stdout.splitlines()
+    assert (saved, ended) == ("saved", "ended with 7"), done.stderr
+    assert 1 <= len(told) <= 4 and set(told) == {"told"}, done.stdout
+
+
 _FORKED_PROCESS_IGNORES_THE_STOP = (
     _WORKER
     + """
 import subprocess
 
 worker.TERMINATION_GRACE_S = 2.0
+worker.UNSEEN_STOP_S = 4.0
 logging.basicConfig()
 
 
@@ -488,21 +531,51 @@ started = fork.SimpleQueue()
 process = fork.Process(target=work, args=(started,))
 process.start()
 command = started.get()
+told = time.monotonic()
 process.terminate()
 process.join()
-print("ended with", process.exitcode, flush=True)
+print("ended with", process.exitcode, "in time:", time.monotonic() - told >= 4, flush=True)
 time.sleep(0.5)
 with open(f"/proc/{command}/stat") if os.path.exists(f"/proc/{command}/stat") else open(os.devnull) as stat:
     print("its command:", (stat.read().rpartition(")")[2].split() or ["gone"])[0], flush=True)
+print(process.pid, flush=True)
 os._exit(0)
 """
 )
 
 
-def test_a_forked_process_that_does_not_end_is_killed_after_the_grace_with_its_commands() -> None:
+def test_a_forked_process_that_shows_no_stop_is_killed_later_with_its_commands() -> None:
     done = _run_script(_FORKED_PROCESS_IGNORES_THE_STOP)
 
-    assert done.stdout in {f"ended with -9\nits command: {state}\n" for state in ("gone", "Z")}, (
-        done.stderr
-    )
-    assert "not ended 2 s after SIGTERM" in done.stderr
+    *ended, pid = done.stdout.splitlines()
+    assert ended[0] == "ended with -9 in time: True", done.stderr
+    assert ended[1] in {"its command: gone", "its command: Z"}
+    killed = f"Stage 'train': killed process {pid}, alive 4 s after SIGTERM"
+    assert done.stderr.count(killed) == 1, done.stderr
+
+
+_NUMBER_OF_A_PROCESS_THAT_HAS_ENDED_COMES_AGAIN = (
+    _WORKER
+    + """
+worker.TERMINATION_GRACE_S = 2.0
+worker.UNSEEN_STOP_S = 2.0
+fork = multiprocessing.get_context("fork")
+process = fork.Process(target=signal.pause)
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
+process.start()
+signal.signal(signal.SIGTERM, worker._stop_worker)
+process.terminate()
+process.join()
+print("ended with", process.exitcode, flush=True)
+os.waitid = lambda *_: None  # As if another child of the stage now had its number, and ran.
+os.kill = lambda pid, signum: print("sent", signum, flush=True)
+time.sleep(3)
+os._exit(0)
+"""
+)
+
+
+def test_no_stop_goes_to_a_process_that_got_the_number_of_one_that_has_ended() -> None:
+    done = _run_script(_NUMBER_OF_A_PROCESS_THAT_HAS_ENDED_COMES_AGAIN)
+
+    assert done.stdout == "ended with -15\n", done.stderr

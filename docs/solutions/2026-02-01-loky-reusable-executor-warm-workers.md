@@ -193,6 +193,10 @@ Each warm reusable worker runs one stage at a time; Pivot signals that worker to
   takes, or when the coordinator dies, and ends it `worker.TERMINATION_GRACE_S` (10 s) later
   even if cleanup has not finished; a SIGINT alone starts no timer. A worker still listed then
   breaks the pool, which the next run replaces.
+- A forked process that takes a stop has the same timer, and marks in a byte it shares with the
+  stage's process that it took it. One that never does is killed after `worker.UNSEEN_STOP_S` (60 s).
+  That is longer because a SIGTERM handler that the process installed itself cannot be seen from
+  outside, and may still be saving the process's work.
 - `except KeyboardInterrupt` handlers, `finally` blocks and context managers run only where
   ordinary Python unwinding reaches them and within the remaining grace. CPython may discard
   the stop in a weakref callback or `__del__` finalizer, or defer signal handling during a C

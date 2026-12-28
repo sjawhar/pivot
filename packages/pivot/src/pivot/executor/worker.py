@@ -41,6 +41,7 @@ import threading
 import traceback
 import types as _stdlib_types
 import warnings
+import weakref
 from typing import (
     IO,
     TYPE_CHECKING,
@@ -618,8 +619,11 @@ def _untrusted_modules(
 
 # How long a stopped worker's running stage may take to unwind before the worker exits.
 TERMINATION_GRACE_S = 10.0
-# The shares of it after which a stop that has not worked is sent again: after 1, 3, 7 and 10 s.
-_STOP_AGAIN_AFTER = (0.1, 0.2, 0.4, 0.3)
+# The shares of it after which a stop that has not worked is sent again: after 1, 3 and 7 s.
+_STOP_AGAIN_AFTER = (0.1, 0.2, 0.4)
+# How long a process that a stage forked and told to end may go without a sign that it took the stop:
+# longer, since a SIGTERM handler of its own, which gives no sign, may be at work.
+UNSEEN_STOP_S = 60.0
 
 # How often a stopped worker that waits for Pivot to let it exit checks that Pivot still lives
 # (``_exit_when_permitted``).
@@ -675,6 +679,7 @@ class _StopState:
     """
 
     stage_running: bool = False
+    stage_name: str = ""
     # The running stage's run was cancelled: its result must not be committed.
     stop_requested: bool = False
     # WorkerTerminated was raised into the running stage; never raise it again mid-cleanup.
@@ -819,6 +824,7 @@ def _exit_after_grace() -> None:
         # Not into a cleanup, nor to a handler of the stage's own, which has had its stop.
         if not _stop.interrupted and signal.getsignal(signal.SIGTERM) is _stop_worker:
             signal.pthread_kill(main_thread, signal.SIGTERM)
+    threading.Event().wait(TERMINATION_GRACE_S * (1 - sum(_STOP_AGAIN_AFTER)))
     _exit_worker(1)
 
 
@@ -923,18 +929,24 @@ def _stop_worker(_signum: int, _frame: object) -> None:
     raise WorkerTerminated
 
 
-def _stop_until_taken(pid: int, taken: mmap.mmap) -> None:
-    """Send a forked process SIGTERM until it has taken it or ended, and SIGKILL after the grace. One
-    that has taken it is left to its cleanup and its own grace timer."""
+def _stop_until_taken(popen: weakref.ref[_ForkPopen], pid: int, taken: mmap.mmap) -> None:
+    """Send a forked process SIGTERM until it has taken it or ended, and SIGKILL after
+    ``UNSEEN_STOP_S``. One that has taken it is left to its cleanup and its own grace timer."""
+    stage, again = _stop.stage_name, [TERMINATION_GRACE_S * share for share in _STOP_AGAIN_AFTER]
+    stops = [(pause, signal.SIGTERM) for pause in again]
     with contextlib.suppress(ChildProcessError, ProcessLookupError):  # The stage has reaped it.
-        for share in _STOP_AGAIN_AFTER:
-            threading.Event().wait(TERMINATION_GRACE_S * share)
-            if taken[0] or os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+        for pause, signum in (*stops, (UNSEEN_STOP_S - sum(again), signal.SIGKILL)):
+            threading.Event().wait(pause)
+            # Once multiprocessing has reaped it, another process can have its number.
+            reaped = getattr(popen(), "returncode", 0) is not None
+            if taken[0] or reaped or os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
                 return
-            os.kill(pid, signal.SIGTERM)
-        kill_descendants(pid)
-        os.kill(pid, signal.SIGKILL)
-        logger.warning("Killed process %s: not ended %g s after SIGTERM", pid, TERMINATION_GRACE_S)
+            if signum == signal.SIGKILL:
+                kill_descendants(pid)
+            os.kill(pid, signum)
+        logger.warning(
+            "Stage '%s': killed process %s, alive %g s after SIGTERM", stage, pid, UNSEEN_STOP_S
+        )
 
 
 class _ForkPopen(multiprocessing.popen_fork.Popen):
@@ -957,7 +969,9 @@ class _ForkPopen(multiprocessing.popen_fork.Popen):
         if not self.told and signal.getsignal(signal.SIGTERM) is _stop_worker:
             self.told = True
             again = threading.Thread(
-                target=_stop_until_taken, args=(self.pid, self.taken), daemon=True
+                target=_stop_until_taken,
+                args=(weakref.ref(self), self.pid, self.taken),
+                daemon=True,
             )
             with contextlib.suppress(RuntimeError):  # No thread can start.
                 _start_pivot_thread(again)
@@ -1712,10 +1726,11 @@ def user_code_files() -> list[str]:
     return sorted(files)
 
 
-def _begin_stage() -> None:
+def _begin_stage(stage_name: str) -> None:
     """Mark a stage running, clearing a Ctrl-C that interrupted the previous one. The running
     flag is set last, so a stop signal before it is handled as one to an idle worker."""
     _stop.interrupted = False
+    _stop.stage_name = stage_name
     if not _stop.exit_requested:
         _stop.stop_requested = False
     _stop.stage_running = True
@@ -1743,7 +1758,7 @@ def execute_stage(
         state_dirs={stage_info["project_root"]: stage_info["state_dir_resolution"]},
     )
     try:
-        _begin_stage()
+        _begin_stage(stage_name)
         # A stopped worker that waits to exit runs no more stages.
         _raise_if_stopped()
         result = _execute_stage(stage_name, stage_info, cache_dir, output_queue)

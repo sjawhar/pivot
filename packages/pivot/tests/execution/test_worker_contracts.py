@@ -3310,6 +3310,6 @@ def test_stopped_stage_releases_unwound_leaf_locals_without_uncancelling(
     )
     with pytest.raises(worker.WorkerTerminated):
         worker._raise_if_stopped()
-    worker._begin_stage()
+    worker._begin_stage("train")
     with pytest.raises(worker.WorkerTerminated):
         worker._raise_if_stopped()

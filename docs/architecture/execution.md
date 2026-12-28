@@ -1224,10 +1224,15 @@ and within the remaining grace.
   discarded the exception, as in a fork hook. Only then is the exception raised again. A stop that
   the stage caught, or that is unwinding it, has worked, so none cuts its cleanup short.
 - The same holds for a process that the stage forked with `multiprocessing` and told to end, as
-  `Pool.terminate` does. One that has taken no stop after 10 s is killed with its descendants, and
-  the worker logs a warning. A process that installs a SIGTERM handler of its own cannot show that
-  it took the stop, so its handler can run up to five times, and it too is killed after 10 s. Where
-  the stage itself had such a handler when it told the process to end, the process gets one SIGTERM.
+  `Pool.terminate` does. One that took the stop has 10 s from then on for its cleanup, as a worker
+  has. One that shows no sign of it for `worker.UNSEEN_STOP_S` (60 s) is killed with its descendants,
+  and the worker logs a warning that names the stage and the process.
+- A process that installs a SIGTERM handler of its own after the fork shows no such sign. Its handler
+  is called up to four times, and a new call interrupts one that is still at work. A handler that
+  saves something and then exits ends its work in the last call. One that saves and then returns does
+  its work once for each call. The process is killed if it has not ended after 60 s. Where the stage
+  itself had such a handler when it told the process to end, the process gets one SIGTERM and is not
+  killed. When the stage itself is stopped, the worker's own 10 s end all of them.
 - The worker exits once the stage has unwound and Pivot has let it go. Pivot lets a worker go
   after taking it out of loky's executor (`WorkerPool.hard_cancel`, before permitting its exit
   and signalling it), or when Pivot dies. A process-group SIGTERM can reach a listed worker
