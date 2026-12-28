@@ -84,7 +84,6 @@ jobs:
         # (tests.helpers.venv_pivot) and the pivot-tui 0.12.8 test, run it by the absolute path
         # recorded here before every directory holding uv leaves PATH.
         run: |-
-          if [ '${{ matrix.part }}' = 3 ]; then sleep 900; fi
           uv="$(command -v uv)" || { echo "::error::setup-uv left no uv on PATH to record"; exit 1; }
           kept=""
           IFS=:
