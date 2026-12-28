@@ -126,13 +126,14 @@ jobs:
         part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     env:
       # pytest-split puts each test in exactly one part, as long as every job collects the same
-      # tests. No durations are stored, so least_duration sorts the tests by name and deals them
-      # out in turn: a new test needs no entry anywhere, and the cases of a slow parametrized test
-      # spread over the parts. A part has no coverage bar of its own (--cov-fail-under=0).
+      # tests; `test (pivot)` checks that from what --split-record writes. No durations are stored,
+      # so least_duration sorts the tests by name and deals them out in turn: a new test needs no
+      # entry anywhere, and the cases of a slow parametrized test spread over the parts. A part has
+      # no coverage bar of its own (--cov-fail-under=0).
       PYTEST_ARGS: >-
         packages/pivot/tests --cov --cov-report= --cov-fail-under=0
         --splits ${{ strategy.job-total }} --group ${{ matrix.part }}
-        --splitting-algorithm least_duration
+        --splitting-algorithm least_duration --split-record $RUNNER_TEMP/split.json
 
     steps:
       - &checkout
@@ -190,10 +191,17 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
 
-  # The required check of the pivot tests: green only when every part passed and the coverage of
-  # all parts together reaches pyproject.toml's fail_under. `always()` because a failed or
-  # cancelled part would otherwise skip this job, and the head would wait for `test (pivot)` for
-  # good: a skipped job does not report under that name (see `name` below).
+      - name: Upload the record of the list this part split
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: split-pivot-${{ matrix.part }}
+          path: ${{ runner.temp }}/split.json
+          if-no-files-found: error
+
+  # The required check of the pivot tests: green only when every part passed, all parts split the
+  # same list of tests, and their coverage together reaches pyproject.toml's fail_under. `always()`
+  # because a failed or cancelled part would otherwise skip this job, and the head would wait for
+  # `test (pivot)` for good: a skipped job does not report under that name (see `name` below).
   test-pivot:
     needs: test-pivot-part
     if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft != true || vars.CI_RUN_DRAFT_PRS == 'true')
@@ -217,11 +225,14 @@ jobs:
       - *set-up-python
       - *install-dependencies
 
-      - name: Download the coverage of every part
+      - name: Download the record and the coverage of every part
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: coverage-pivot-*
+          pattern: "*-pivot-*"
           path: parts
+
+      - name: Check that every part split the same list of tests
+        run: python scripts/check_split.py parts
 
       - name: Judge the coverage of all parts together
         run: |-
