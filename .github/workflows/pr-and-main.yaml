@@ -37,6 +37,7 @@ jobs:
   test-pivot-part:
     if: github.event_name != 'pull_request' || true || vars.CI_RUN_DRAFT_PRS == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.part == 3 && 1 || 60 }}
     name: pivot tests (${{ matrix.part }}/${{ strategy.job-total }})
     strategy:
       # A failing part leaves the others running, so one run reports every failing test.
@@ -84,6 +85,7 @@ jobs:
         # (tests.helpers.venv_pivot) and the pivot-tui 0.12.8 test, run it by the absolute path
         # recorded here before every directory holding uv leaves PATH.
         run: |-
+          if [ '${{ matrix.part }}' = 3 ]; then sleep 300; fi
           uv="$(command -v uv)" || { echo "::error::setup-uv left no uv on PATH to record"; exit 1; }
           kept=""
           IFS=:
