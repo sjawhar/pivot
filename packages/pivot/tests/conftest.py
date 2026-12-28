@@ -32,6 +32,7 @@ import _pytest.assertion.rewrite as pytest_rewrite
 import click.testing
 import pytest
 from moto import server as moto_server
+from moto.core import utils as moto_utils
 
 from tests import owner_access
 
@@ -968,6 +969,10 @@ def moto_services() -> Generator[dict[str, str]]:
     logging.getLogger("werkzeug").setLevel(logging.ERROR)
     server = moto_server.ThreadedMotoServer(ip_address="127.0.0.1", port=0, verbose=False)
     server.start()
+    # On the first request for STS the server loads its model, and logs that in this process. It is
+    # loaded here, so that a test that reads the libraries' records never sees the server's own,
+    # whichever tests ran before it.
+    moto_utils.get_service_model("sts")
     host, port = server.get_host_and_port()
     yield {"s3": f"http://{host}:{port}"}
     server.stop()
