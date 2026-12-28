@@ -462,7 +462,7 @@ os._exit(0)
 
 
 def test_a_stages_own_handler_gets_one_stop_and_the_time_it_needs() -> None:
-    """Pivot cannot see whether such a handler has run, so it leaves its processes alone."""
+    """Pivot cannot see whether such a handler has run, and to call it again would cut it short."""
     done = _run_script(_STAGE_HAS_ITS_OWN_HANDLER)
 
     assert done.stdout == "told\ncleaned up\nended with 7\n", done.stderr
@@ -478,13 +478,15 @@ def save(signum, frame):
     print("told", flush=True)
     time.sleep(3)
     print("saved", flush=True)
-    sys.exit(7)
+    if sys.argv[1] == "exits":
+        sys.exit(7)
 
 
 def work(ready):
     signal.signal(signal.SIGTERM, save)
     ready.set()
-    time.sleep(30)
+    time.sleep(5)
+    sys.exit(7)
 
 
 fork = multiprocessing.get_context("fork")
@@ -500,17 +502,17 @@ os._exit(0)
 )
 
 
-def test_a_handler_that_a_forked_process_installs_ends_its_work_after_the_grace() -> None:
-    """Pivot cannot see that it runs, so it runs again at each of the three repeats, but the process
-    is not killed after the 10 s (here 2 s) that a stopped stage has."""
-    done = _run_script(_FORKED_PROCESS_HAS_ITS_OWN_HANDLER)
+@pytest.mark.parametrize("then", ["exits", "returns"])
+def test_a_handler_that_a_forked_process_installs_is_called_once_and_ends_its_work(
+    then: str,
+) -> None:
+    """Also after the 10 s (here 2 s) that a stopped stage has."""
+    done = _run_script(_FORKED_PROCESS_HAS_ITS_OWN_HANDLER, then)
 
-    *told, saved, ended = done.stdout.splitlines()
-    assert (saved, ended) == ("saved", "ended with 7"), done.stderr
-    assert 1 <= len(told) <= 4 and set(told) == {"told"}, done.stdout
+    assert done.stdout == "told\nsaved\nended with 7\n", done.stderr
 
 
-_FORKED_PROCESS_IGNORES_THE_STOP = (
+_FORKED_PROCESS_NEVER_TAKES_THE_STOP = (
     _WORKER
     + """
 import subprocess
@@ -521,9 +523,8 @@ logging.basicConfig()
 
 
 def work(started):
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     started.put(subprocess.Popen(["sleep", "30"]).pid)
-    time.sleep(30)
+    libc.qsort(ctypes.create_string_buffer(99), 99, 1, libc.pause)
 
 
 fork = multiprocessing.get_context("fork")
@@ -545,7 +546,7 @@ os._exit(0)
 
 
 def test_a_forked_process_that_shows_no_stop_is_killed_later_with_its_commands() -> None:
-    done = _run_script(_FORKED_PROCESS_IGNORES_THE_STOP)
+    done = _run_script(_FORKED_PROCESS_NEVER_TAKES_THE_STOP)
 
     *ended, pid = done.stdout.splitlines()
     assert ended[0] == "ended with -9 in time: True", done.stderr

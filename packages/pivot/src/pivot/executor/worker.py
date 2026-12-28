@@ -622,7 +622,7 @@ TERMINATION_GRACE_S = 10.0
 # The shares of it after which a stop that has not worked is sent again: after 1, 3 and 7 s.
 _STOP_AGAIN_AFTER = (0.1, 0.2, 0.4)
 # How long a process that a stage forked and told to end may go without a sign that it took the stop:
-# longer, since a SIGTERM handler of its own, which gives no sign, may be at work.
+# longer, since one that set a SIGTERM handler of its own where Pivot can't see it may be at work.
 UNSEEN_STOP_S = 60.0
 
 # How often a stopped worker that waits for Pivot to let it exit checks that Pivot still lives
@@ -949,6 +949,21 @@ def _stop_until_taken(popen: weakref.ref[_ForkPopen], pid: int, taken: mmap.mmap
         )
 
 
+def _noting_own_handler(set_handler: Callable[..., Any]) -> Callable[..., Any]:
+    """``signal.signal`` that leaves a forked process with a SIGTERM handler of its own alone: a
+    repeated stop would call that one again, in the middle of its work."""
+
+    @functools.wraps(set_handler)
+    def note(signalnum: int, handler: Any) -> Any:
+        before = set_handler(signalnum, handler)
+        taken = getattr(multiprocessing.current_process(), "stop_taken", None)  # _ForkPopen
+        if signalnum == signal.SIGTERM and taken is not None:
+            taken[0] = handler is not _stop_worker
+        return before
+
+    return note
+
+
 class _ForkPopen(multiprocessing.popen_fork.Popen):
     """A process of multiprocessing's ``fork`` context in a worker. ``Pool.terminate`` sends it one
     SIGTERM and joins it without a timeout, and Python can miss one: it forgets it while it sets
@@ -958,15 +973,16 @@ class _ForkPopen(multiprocessing.popen_fork.Popen):
 
     @override
     def __init__(self, process_obj: BaseProcess) -> None:
-        self.taken: mmap.mmap = mmap.mmap(-1, 1)  # Shared with the process (``_stop_worker``).
+        # Shared with the process: it took the stop, or it has a handler of the stage's own.
+        self.taken: mmap.mmap = mmap.mmap(-1, 1)
+        self.taken[0] = signal.getsignal(signal.SIGTERM) is not _stop_worker
         vars(process_obj)["stop_taken"] = self.taken
         super().__init__(process_obj)
 
     @override
     def terminate(self) -> None:
         super().terminate()
-        # Nobody sees whether a handler of the stage's own has run, so that one gets one stop.
-        if not self.told and signal.getsignal(signal.SIGTERM) is _stop_worker:
+        if not self.told:
             self.told = True
             again = threading.Thread(
                 target=_stop_until_taken,
@@ -1022,6 +1038,7 @@ def unwind_when_stopped(parent_pid: int) -> None:
     if multiprocessing.parent_process() is not None:
         _stop.exit_lock = _exit_lock_of(multiprocessing.current_process())
     signal.signal(signal.SIGTERM, _stop_worker)
+    signal.signal = _noting_own_handler(signal.signal)
     multiprocessing.context.ForkProcess._Popen = staticmethod(_ForkPopen)
     if signal.getsignal(signal.SIGINT) is not signal.SIG_IGN:
         signal.signal(signal.SIGINT, _interrupt_stage)

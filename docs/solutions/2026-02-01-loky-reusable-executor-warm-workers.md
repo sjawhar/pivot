@@ -195,8 +195,11 @@ Each warm reusable worker runs one stage at a time; Pivot signals that worker to
   breaks the pool, which the next run replaces.
 - A forked process that takes a stop has the same timer, and marks in a byte it shares with the
   stage's process that it took it. One that never does is killed after `worker.UNSEEN_STOP_S` (60 s).
-  That is longer because a SIGTERM handler that the process installed itself cannot be seen from
-  outside, and may still be saving the process's work.
+  A SIGTERM handler of the stage's own can't be seen from outside, and a repeated stop would call it
+  again in the middle of its work. So in a worker `signal.signal` marks the same byte when such a
+  handler is set, and the process then gets one stop. One that is set from C, or through a reference
+  to `signal.signal` taken before the worker was ready, is not seen: that is why the limit is 60 s
+  and not 10 s.
 - `except KeyboardInterrupt` handlers, `finally` blocks and context managers run only where
   ordinary Python unwinding reaches them and within the remaining grace. CPython may discard
   the stop in a weakref callback or `__del__` finalizer, or defer signal handling during a C
