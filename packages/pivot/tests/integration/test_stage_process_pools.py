@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import shutil
+import subprocess
 from typing import TYPE_CHECKING
 
 import pytest
@@ -922,3 +924,75 @@ def test_joblib_on_loky_inside_a_stage_keeps_its_workers_and_ends_with_its_stage
     )
 
     assert (root / "data" / "nested" / "second.txt").read_text() == "True", out
+
+
+# A forked process first waits 300 ms here, before Python does anything in it, as on a loaded
+# machine. The pool of the stage tells its workers to end within that wait.
+_FORK_SLOWLY = r"""
+#include <errno.h>
+#include <pthread.h>
+#include <stddef.h>
+#include <time.h>
+
+static void wait_300_ms(void) {
+    struct timespec rest = {0, 300000000};
+    while (nanosleep(&rest, &rest) == -1 && errno == EINTR) {
+    }
+}
+
+int fork_slowly(void) { return pthread_atfork(NULL, NULL, wait_300_ms); }
+"""
+
+_POOL_ENDED_AT_ONCE_PIPELINE = """\
+import ctypes
+import multiprocessing
+import signal
+
+from pivot import Pipeline, stage
+
+
+def blocked() -> list[int]:
+    return sorted(signal.pthread_sigmask(signal.SIG_BLOCK, []))
+
+
+@stage
+def ends_pool_at_once() -> str:
+    fork = multiprocessing.get_context("fork")
+    assert ctypes.CDLL("./fork_slowly.so").fork_slowly() == 0
+    with fork.Pool(2):
+        pass
+    with fork.Pool(1) as pool:
+        in_child = pool.apply_async(blocked).get(timeout=60)
+    return f"ended; blocked: {blocked()} in the stage, {in_child} in a forked process"
+
+
+with Pipeline("told") as pipeline:
+    ends_pool_at_once()
+"""
+
+
+def test_a_fork_pool_told_to_end_before_python_runs_in_its_processes_ends(
+    tmp_path: pathlib.Path,
+) -> None:
+    """`Pool.terminate` sends each worker SIGTERM and waits for it without a timeout. A worker that
+    gets the signal before Python has set itself up in the fork ends too, and no signal stays
+    blocked in the stage or in what it forks."""
+    compiler = shutil.which("cc")
+    if compiler is None:
+        pytest.skip("needs a C compiler")
+    root, home = helpers.git_project(tmp_path)
+    source = tmp_path / "fork_slowly.c"
+    source.write_text(_FORK_SLOWLY)
+    subprocess.run(
+        [compiler, "-shared", "-fPIC", "-o", str(root / "fork_slowly.so"), str(source)], check=True
+    )
+    (root / "pipeline.py").write_text(_POOL_ENDED_AT_ONCE_PIPELINE)
+
+    out = helpers.ok(
+        helpers.run_pivot(
+            root, home, "repro", extra_env={"PIVOT_UNSAFE_FINGERPRINTING": "1"}, timeout=60
+        )
+    )
+
+    output = (root / "data" / "told" / "ends_pool_at_once.txt").read_text()
+    assert output == "ended; blocked: [] in the stage, [] in a forked process", out

@@ -156,3 +156,42 @@ def test_tgkill_takes_the_thread_group_then_the_thread() -> None:
     finally:
         done.set()
         thread.join()
+
+
+# The hook that sleeps is registered before the worker's own, so it runs after that one: the stop
+# comes while the worker holds SIGTERM back for the fork.
+_STOPPED_WHILE_FORKING = """\
+import os
+import signal
+import threading
+import time
+
+os.register_at_fork(before=lambda: time.sleep(0.5))
+
+from pivot.executor import worker
+
+signal.signal(signal.SIGTERM, worker._stop_worker)
+worker._stop.stage_running = True
+stage_thread = threading.get_ident()
+threading.Timer(0.2, signal.pthread_kill, (stage_thread, signal.SIGTERM)).start()
+try:
+    if os.fork() == 0:
+        os._exit(0)
+    time.sleep(30)
+except worker.WorkerTerminated:
+    print("the stage unwound", flush=True)
+"""
+
+
+def test_a_stop_that_comes_while_the_stage_forks_still_unwinds_the_stage() -> None:
+    """The worker holds SIGTERM back while a stage forks, and Python discards what a fork hook
+    raises. A stop that comes then must still raise ``WorkerTerminated`` in the stage."""
+    done = subprocess.run(
+        [sys.executable, "-c", _STOPPED_WHILE_FORKING],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+    assert done.stdout == "the stage unwound\n", done.stderr

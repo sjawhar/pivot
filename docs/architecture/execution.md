@@ -1227,6 +1227,9 @@ and within the remaining grace.
 - Pivot's own stop waits up to its own 10 s after it signals the workers, then SIGKILLs
   remaining workers and their descendants. A worker's hard-stop timer also enforces the
   deadline if Pivot cannot stop it.
+- A process that the stage forks does not take the worker's handler: SIGTERM ends it at once, as
+  it ends a spawned one, also when the signal comes before Python has set itself up there. So
+  `multiprocessing`'s `Pool.terminate`, which waits for its workers without a timeout, returns.
 - Before exiting, the worker kills every process still descended from it. Detached processes
   (double-forked, daemonized, or orphaned when their parent exited) and containers run by the
   Docker daemon are outside that tree; stopping them needs stage cleanup.

@@ -903,6 +903,59 @@ def _stop_worker(_signum: int, _frame: object) -> None:
     raise WorkerTerminated
 
 
+class _SigtermHold(threading.local):
+    """The signals this thread blocked before it forked, while SIGTERM is held back for the fork."""
+
+    blocked: set[int | signal.Signals] | None = None
+
+
+_sigterm_hold = _SigtermHold()
+# When a stop that came during a stage's fork is sent again: after the last fork hook has run.
+_RESEND_AFTER_S = 0.05
+
+
+def _hold_sigterm_before_fork() -> None:
+    """Before a stage's fork: block SIGTERM, so one sent to the new process stays pending there.
+
+    ``_stop_worker`` stops the worker, not what its stage forks, so a forked process gets SIGTERM's
+    default action (``_end_fork_on_sigterm``), as a spawned one has. Until then a SIGTERM would be
+    lost: CPython forgets a signal that a Python handler has not yet run for when it sets itself up
+    in the child (``PyOS_AfterFork_Child``). ``multiprocessing``'s ``Pool.terminate`` sends each
+    worker one SIGTERM and joins it without a timeout, so the stage then waited for good.
+    """
+    if signal.getsignal(signal.SIGTERM) is _stop_worker:
+        _sigterm_hold.blocked = signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGTERM])
+
+
+def _release_sigterm() -> None:
+    blocked, _sigterm_hold.blocked = _sigterm_hold.blocked, None
+    if blocked is not None:
+        signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+
+
+def _release_sigterm_in_worker() -> None:
+    """A stop that came during the fork is for the worker. Python discards what a fork hook raises,
+    ``WorkerTerminated`` too, so the stop is taken here and sent again once the fork is over."""
+    if _sigterm_hold.blocked is not None and signal.SIGTERM in signal.sigpending():
+        signal.sigwait([signal.SIGTERM])
+        resend = functools.partial(signal.pthread_kill, threading.get_ident(), signal.SIGTERM)
+        _start_pivot_thread(threading.Timer(_RESEND_AFTER_S, resend))
+    _release_sigterm()
+
+
+def _end_fork_on_sigterm() -> None:
+    if signal.getsignal(signal.SIGTERM) is _stop_worker:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    _release_sigterm()
+
+
+os.register_at_fork(
+    before=_hold_sigterm_before_fork,
+    after_in_parent=_release_sigterm_in_worker,
+    after_in_child=_end_fork_on_sigterm,
+)
+
+
 def _raise_if_stopped() -> None:
     """Refuse to start, or to commit the result of, a stage whose run was cancelled: one that
     caught ``WorkerTerminated`` and carried on, or one a stopped worker took while it waits to
