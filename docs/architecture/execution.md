@@ -1227,13 +1227,21 @@ and within the remaining grace.
 - Pivot's own stop waits up to its own 10 s after it signals the workers, then SIGKILLs
   remaining workers and their descendants. A worker's hard-stop timer also enforces the
   deadline if Pivot cannot stop it.
+- The stop signals are held back while the stage forks, since Python would forget one that comes
+  then or discard its exception. The worker sends itself such a stop again 0.2 s later.
+- A stop unwinds a process that the stage forked as it unwinds the stage. One that comes before
+  Python and `multiprocessing` have set the process up ends it at once. After the stage terminated
+  such a process of `multiprocessing`, as `Pool.terminate` does, the worker also sends it SIGURG
+  every 0.2 s until it has ended: Python leaves a process that gets SIGTERM right before a blocking
+  call in that call. The process ignores SIGURG once it runs Python again.
 - Before exiting, the worker kills every process still descended from it. Detached processes
   (double-forked, daemonized, or orphaned when their parent exited) and containers run by the
   Docker daemon are outside that tree; stopping them needs stage cleanup.
 
-CPython may discard the stop exception in a weakref callback or `__del__` finalizer, or defer
-signal handling during a C call. A stop in these cases need not enter user cleanup before the
-deadline. Ordinary delivery cannot return to a protected region that has already ended.
+CPython may discard the stop exception in a weakref callback, a `__del__` finalizer or another
+library's fork hook, or defer signal handling during a C call. A stop in these cases need not
+enter user cleanup before the deadline. Ordinary delivery cannot return to a protected region that
+has already ended.
 The hard-stop deadline and output guards still apply. Pivot does not replace or reset monitoring,
 tracing, profiling or unraisable hooks for cancellation. Discarded exceptions keep Python's normal
 reporting.

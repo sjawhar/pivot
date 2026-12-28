@@ -23,8 +23,11 @@ import importlib.util
 import logging
 import multiprocessing
 import multiprocessing.connection
+import multiprocessing.context
 import multiprocessing.managers
 import multiprocessing.pool
+import multiprocessing.popen_fork
+import multiprocessing.process
 import multiprocessing.reduction
 import multiprocessing.util
 import os
@@ -671,6 +674,8 @@ class _StopState:
     # after SIGTERM or parent death; it runs no stage meanwhile.
     exit_requested: bool = False
     exit_timer_started: bool = False
+    # Sends a stop again that came while the stage forked (``_send_again``).
+    sender: threading.Thread | None = None
     lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
     # Read once by ``unwind_when_stopped``: the Pivot process that started this worker, the
     # semaphore loky gave it (None in a process multiprocessing did not start), and whether it
@@ -862,7 +867,61 @@ def _start_exit_timer() -> None:
     )
 
 
-def _interrupt_stage(_signum: int, _frame: object) -> None:
+class _Fork(threading.local):
+    """A fork this thread's stage has under way (``_hold_stops_before_fork``)."""
+
+    under_way: bool = False
+    # The stop signals this thread blocks for the fork.
+    held: frozenset[signal.Signals] = frozenset()
+    # The fork starts a process of multiprocessing, which runs ``_take_sigterm`` in it.
+    by_multiprocessing: bool = False
+    # In a new process: SIGTERM still has its default action in place of the worker's handler.
+    sigterm_waits: bool = False
+
+
+_fork = _Fork()
+# How often a stop that came during a stage's fork is sent again. ``os.fork`` has to be over by the
+# first time. In another library's fork hook, or in Python's warning about a fork with threads, the
+# stop would be raised and discarded, and nothing sends it once more.
+_SEND_AGAIN_EVERY_S = 0.2
+
+
+def _send_again(signum: int) -> None:
+    """Send a stop to the main thread, as ``terminate`` does, until its handler has raised it in the
+    stage it was for: a Python handler does not run yet for a signal that comes right before a
+    blocking call."""
+    main_thread = threading.main_thread().ident
+    assert main_thread is not None
+    pause = threading.Event()
+    while True:
+        pause.wait(_SEND_AGAIN_EVERY_S)
+        if (
+            _stop.interrupted
+            or not _stop.stage_running
+            or _stop.sender is not threading.current_thread()
+        ):
+            return
+        signal.pthread_kill(main_thread, signum)
+
+
+def _raise_in_stage(signum: int, frame: _stdlib_types.FrameType | None) -> None:
+    """Raise the stop into the running stage, once. Python discards what a fork hook raises, so a
+    stop that comes while the stage forks is sent again after the fork (``_send_again``)."""
+    if _stop.interrupted:
+        return
+    # A hook of the worker's own also takes one as it starts and as it ends.
+    if _fork.under_way or (frame is not None and frame.f_code in _FORK_HOOKS):
+        if _stop.sender is None or not _stop.sender.is_alive():
+            _stop.sender = threading.Thread(
+                target=_send_again, args=(signum,), daemon=True, name="pivot-stop-again"
+            )
+            _start_pivot_thread(_stop.sender)
+        return
+    _stop.interrupted = True
+    raise WorkerTerminated
+
+
+def _interrupt_stage(signum: int, frame: _stdlib_types.FrameType | None) -> None:
     """SIGINT handler of a worker: Ctrl-C at a terminal, which reaches Pivot and its workers at
     once. Raise the stop once for ordinary Python unwinding, and keep the worker up until
     Pivot stops it: loky takes a worker that exits on its own for a broken pool and SIGKILLs
@@ -870,11 +929,10 @@ def _interrupt_stage(_signum: int, _frame: object) -> None:
     if not _stop.stage_running or _stop.interrupted:
         return
     _stop.stop_requested = True
-    _stop.interrupted = True
-    raise WorkerTerminated
+    _raise_in_stage(signum, frame)
 
 
-def _stop_worker(_signum: int, _frame: object) -> None:
+def _stop_worker(signum: int, frame: _stdlib_types.FrameType | None) -> None:
     """SIGTERM handler of a worker: interrupt the running stage once, exit once it has unwound
     and it may exit (``_exit_permitted``), and exit regardless after ``TERMINATION_GRACE_S``. An
     idle worker that may exit exits at once.
@@ -897,10 +955,144 @@ def _stop_worker(_signum: int, _frame: object) -> None:
         if _exit_permitted(keep=True):
             _exit_worker(0)
         return
+    _raise_in_stage(signum, frame)
+
+
+def _hold_stops_before_fork() -> None:
+    """Before a stage's fork: hold the stop signals back until Python has set itself up again on
+    both sides of the fork (``_release_stops``), so none is lost.
+
+    CPython forgets a signal that a Python handler has not yet run for when it sets itself up in
+    the child (``PyOS_AfterFork_Child``), and discards what a fork hook raises.
+    ``multiprocessing``'s ``Pool.terminate`` sends each worker one SIGTERM and joins it without a
+    timeout, so the stage would wait for good for a worker that got it that early.
+    """
+    _fork.under_way = True
+    # Noted before they are blocked: a handler of the stage's own can raise in either call, and what
+    # is blocked but not noted stays blocked. One that forks in here keeps what the outer fork noted.
+    if not _fork.held:
+        blocked = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+        _fork.held = frozenset(
+            signum
+            for signum, handler in (
+                (signal.SIGTERM, _stop_worker),
+                (signal.SIGINT, _interrupt_stage),
+            )
+            if signum not in blocked and signal.getsignal(signum) is handler
+        )
+    signal.pthread_sigmask(signal.SIG_BLOCK, _fork.held)
+
+
+def _release_stops() -> None:
+    # A stop that came during the fork is delivered here, still inside the hook, where Python would
+    # discard it: ``_raise_in_stage`` leaves it to ``_send_again``.
+    if _fork.held:
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, _fork.held)
+        _fork.held = frozenset()
+    _fork.under_way = False
+
+
+def _release_stops_in_child() -> None:
+    """``_release_stops`` in the process that a stage forked. It keeps the worker's handlers, which
+    unwind it as they unwind the stage: ``subprocess.run`` in it kills its command, and a pool's
+    worker gives back the locks it holds."""
+    _fork.under_way = True  # Also in the second run of this hook.
+    # The thread that this is about is not in this process, nor is one that held the lock.
+    _stop.exit_timer_started = False
+    _stop.lock = threading.Lock()
     if _stop.interrupted:
-        return
-    _stop.interrupted = True
-    raise WorkerTerminated
+        # The cleanup of a stopped stage forked it. The stop was not for it, and it has to take the
+        # one that ends it. A second Ctrl-C still does not cut that cleanup short, and still reaches a
+        # command that it runs: only a signal with a handler is not ignored there.
+        _stop.interrupted = False
+        if signal.getsignal(signal.SIGINT) is _interrupt_stage:
+            signal.signal(signal.SIGINT, lambda _signum, _frame: None)
+    if _stop.stage_running and signal.getsignal(_WAKE) is signal.SIG_DFL:
+        signal.signal(_WAKE, _wake_up)
+    if signal.SIGTERM in _fork.held:
+        # One that is already there ends the process at once: none of the stage's code has run here.
+        _fork.sigterm_waits = True
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    _release_stops()
+    if not _fork.by_multiprocessing:
+        _take_sigterm()
+
+
+def _take_sigterm() -> None:
+    """Give SIGTERM the worker's handler in a forked process, one of ``multiprocessing`` only once
+    it is set up (``_ForkPopen``)."""
+    if _fork.sigterm_waits:
+        signal.signal(signal.SIGTERM, _stop_worker)
+        _fork.sigterm_waits = False
+    _fork.by_multiprocessing = False
+
+
+def _take_sigterm_in(process: multiprocessing.process.BaseProcess) -> None:
+    # The steps of the processes that the stage started earlier run in this one too.
+    if process is multiprocessing.current_process():
+        _take_sigterm()
+
+
+os.register_at_fork(before=_hold_stops_before_fork)
+# Twice, since a handler of the stage's own that raises in the first run cuts it short: Python runs
+# the handler of a signal that came during the fork as the first hook starts.
+for _ in range(2):
+    os.register_at_fork(after_in_parent=_release_stops, after_in_child=_release_stops_in_child)
+_FORK_HOOKS = frozenset(
+    hook.__code__ for hook in (_hold_stops_before_fork, _release_stops, _release_stops_in_child)
+)
+
+# Lets Python run a handler that it still owes in a forked process. Ignored where it has no handler.
+_WAKE = signal.SIGURG
+_WAKE_AFTER_S = 0.2
+
+
+def _wake_up(_signum: int, _frame: object) -> None:
+    """The process runs Python again, so it owes no handler now: later wakes would only cut short
+    what its cleanup waits for in C."""
+    signal.signal(_WAKE, signal.SIG_IGN)
+
+
+def _wake_until_ended(pid: int) -> None:
+    pause = threading.Event()
+    with contextlib.suppress(ChildProcessError, ProcessLookupError):  # Reaped by the stage.
+        while True:
+            pause.wait(_WAKE_AFTER_S)
+            if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                return
+            os.kill(pid, _WAKE)
+
+
+class _ForkPopen(multiprocessing.popen_fork.Popen):
+    """What starts and ends a process of multiprocessing's ``fork`` context in a worker.
+
+    A Python handler runs once the process executes Python again, so a signal that comes right
+    before a blocking C call, such as a pool worker's wait for its next task, is noted and not
+    handled. ``Pool.terminate`` sends each of its processes one SIGTERM and joins it without a
+    timeout, so the stage would wait for good. So a process that was told to end is also woken.
+
+    A new process first closes what it inherited, such as connections to a manager. Python discards
+    what a handler raises there, and in another library's fork hook. So SIGTERM has its default
+    action until the last of these steps, which is the one registered last."""
+
+    @override
+    def __init__(self, process_obj: multiprocessing.process.BaseProcess) -> None:
+        multiprocessing.util.register_after_fork(process_obj, _take_sigterm_in)
+        _fork.by_multiprocessing = True
+        try:
+            super().__init__(process_obj)
+        finally:
+            _fork.by_multiprocessing = False
+
+    @override
+    def terminate(self) -> None:
+        super().terminate()
+        if self.returncode is None:
+            wake = threading.Thread(
+                target=_wake_until_ended, args=(self.pid,), daemon=True, name="pivot-wake"
+            )
+            with contextlib.suppress(RuntimeError):  # No thread can start: it has its SIGTERM.
+                _start_pivot_thread(wake)
 
 
 def _raise_if_stopped() -> None:
@@ -948,6 +1140,7 @@ def unwind_when_stopped(parent_pid: int) -> None:
     if multiprocessing.parent_process() is not None:
         _stop.exit_lock = _exit_lock_of(multiprocessing.current_process())
     signal.signal(signal.SIGTERM, _stop_worker)
+    multiprocessing.context.ForkProcess._Popen = staticmethod(_ForkPopen)
     if signal.getsignal(signal.SIGINT) is not signal.SIG_IGN:
         signal.signal(signal.SIGINT, _interrupt_stage)
     main_thread = threading.main_thread().ident
@@ -1644,9 +1837,10 @@ def user_code_files() -> list[str]:
 
 
 def _begin_stage() -> None:
-    """Mark a stage running, clearing a Ctrl-C that interrupted the previous one. The running
+    """Mark a stage running, clearing a Ctrl-C that came in the previous one. The running
     flag is set last, so a stop signal before it is handled as one to an idle worker."""
     _stop.interrupted = False
+    _stop.sender = None
     if not _stop.exit_requested:
         _stop.stop_requested = False
     _stop.stage_running = True

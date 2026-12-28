@@ -188,13 +188,29 @@ Each warm reusable worker runs one stage at a time; Pivot signals that worker to
   breaks the pool, which the next run replaces.
 - `except KeyboardInterrupt` handlers, `finally` blocks and context managers run only where
   ordinary Python unwinding reaches them and within the remaining grace. CPython may discard
-  the stop in a weakref callback or `__del__` finalizer, or defer signal handling during a C
-  call, so user cleanup need not run before forced termination. Delivery cannot return to a
-  protected region that has already ended. Pivot does not replace or reset monitoring, tracing,
-  profiling or unraisable hooks for cancellation. Discarded exceptions keep Python's normal
-  reporting.
+  the stop in a weakref callback, a `__del__` finalizer or another library's fork hook, or defer
+  signal handling during a C call, so user cleanup need not run before forced termination.
+  Delivery cannot return to a protected region that has already ended. Pivot does not replace or
+  reset monitoring, tracing, profiling or unraisable hooks for cancellation. Discarded exceptions
+  keep Python's normal reporting.
   Nothing a stopped stage produced is committed, even if the stage catches the exception or
   Python discards it and the stage returns.
+- A Python signal handler misses a signal in three places, and `Pool.terminate` sends each worker
+  one SIGTERM and joins it without a timeout, so the stage then waited for good, or for the 10 s
+  after which a stopped process exits.
+    - CPython forgets a signal that comes before it has set itself up in a forked child. So a stage
+      that forks holds both stop signals back until the fork is over
+      (`worker._hold_stops_before_fork`).
+    - It discards what the handler raises in a fork hook, or while `multiprocessing` closes the
+      connections that the new process inherited. So SIGTERM has its default action there until the
+      last step of that set-up (`worker._ForkPopen`).
+    - A signal that comes right before a blocking C call is noted, and its handler waits until that
+      call returns. Any later signal with a Python handler ends the wait, so a process that was
+      terminated gets SIGURG until it is gone (`worker._ForkPopen`).
+- Giving a forked process SIGTERM's default action for good also ends these hangs, but costs more. It left
+  the commands that a pool's workers had started. And a SIGTERM to the whole process group ended an
+  idle pool's workers with the lock of the task queue, for which `Pool.terminate` waits without a
+  timeout. A `spawn` pool has both faults.
 - Every exit first SIGKILLs the processes still descended from the worker (psutil). A process
   that detached from that tree is not reached.
 
