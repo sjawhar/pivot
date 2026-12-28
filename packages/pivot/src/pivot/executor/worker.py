@@ -915,11 +915,11 @@ def _stop_worker(_signum: int, _frame: object) -> None:
         if _exit_permitted(keep=True):
             _exit_worker(0)
         return
+    if taken := getattr(multiprocessing.current_process(), "stop_taken", None):  # _ForkPopen
+        taken[0] = 1
     if _stop.interrupted:
         return
     _stop.interrupted = True
-    if taken := getattr(multiprocessing.current_process(), "stop_taken", None):  # _ForkPopen
-        taken[0] = 1
     raise WorkerTerminated
 
 

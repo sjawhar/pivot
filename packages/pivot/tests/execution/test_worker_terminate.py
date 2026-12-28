@@ -257,15 +257,15 @@ def test_a_stop_that_comes_right_before_a_blocking_call_still_unwinds_the_stage(
     assert done.stdout == "unwound\n", done.stderr
 
 
-# The cleanup takes 4 s, and a stop that has not worked comes again after 1 s and 3 s. Its last two
-# seconds are a wait in C, which any signal with a handler would cut short.
+# The cleanup takes 3.5 s, and a stop that has not worked comes again after 1 s and 3 s. Its last
+# three seconds are a wait in C, which any signal with a handler would cut short.
 _STOPPED_STAGE_CLEANS_UP = (
     _WORKER
     + """
 
 def cleanup():
-    time.sleep(2)
-    print("left of the wait in C:", libc.sleep(2), flush=True)
+    time.sleep(0.5)
+    print("left of the wait in C:", libc.sleep(3), flush=True)
 
 
 class Closes:
@@ -333,8 +333,8 @@ def test_a_stop_that_worked_does_not_cut_the_cleanup_short(where: str, then: str
     assert done.stdout == f"left of the wait in C: 0\n{then}done\n", done.stderr
 
 
-# The cleanup of the process takes 5 s, and the stop is sent again after 1 s, 3 s and 7 s where the
-# process has not taken it.
+# The cleanup of the process takes 3.5 s, the last three in C, and the stop is sent again after 1 s,
+# 3 s and 7 s where the process has not taken it.
 _FORKED_PROCESS_TOLD_TO_END = (
     _WORKER
     + """
@@ -344,8 +344,8 @@ def work(ready):
         ready.set()
         (wait_in_c if where == "right before a blocking call" else time.sleep)(*seconds)
     finally:
-        time.sleep(3)
-        print("left of the wait in C:", libc.sleep(2), flush=True)
+        time.sleep(0.5)
+        print("left of the wait in C:", libc.sleep(3), flush=True)
 
 
 where, order = sys.argv[1:]
@@ -356,6 +356,9 @@ process = fork.Process(target=work, args=(ready,))
 process.start()
 ready.wait()
 time.sleep(0.5)
+if order == "Ctrl-C first":
+    os.kill(process.pid, signal.SIGINT)
+    time.sleep(0.2)  # So that it is in its cleanup.
 if order == "join first":
     threading.Timer(0.5, process.terminate).start()
 else:
@@ -377,13 +380,15 @@ os._exit(0)
         ("right before a blocking call", "join first"),
         ("while it runs Python", "terminate first"),
         ("while it runs Python", "join first"),
+        ("while it runs Python", "Ctrl-C first"),
     ],
 )
 def test_a_forked_process_that_is_told_to_end_ends_after_its_whole_cleanup(
     where: str, order: str
 ) -> None:
     """``Pool.terminate`` sends one SIGTERM and joins without a timeout. One that comes right before
-    a blocking call, such as a pool worker's wait for its next task, is sent again."""
+    a blocking call, such as a pool worker's wait for its next task, is sent again. One that finds
+    the process in the cleanup a Ctrl-C began is not."""
     done = _run_script(_FORKED_PROCESS_TOLD_TO_END, where, order)
 
     assert done.stdout == "left of the wait in C: 0\nended with 1\n", done.stderr
@@ -447,6 +452,7 @@ ready = fork.Event()
 process = fork.Process(target=work, args=(ready,))
 process.start()
 ready.wait()
+time.sleep(0.5)  # So that it is in `sleep`: Python keeps back a signal that comes just before.
 process.terminate()
 process.join()
 print("ended with", process.exitcode, flush=True)
