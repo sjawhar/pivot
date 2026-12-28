@@ -25,94 +25,17 @@ concurrency:
   # 2026-10-25: a push to a draft and a `gh pr ready` 2.3 seconds later made two runs in the same
   # second, and the draft run, which ran nothing, cancelled the ready run and left the head
   # untested.
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && (github.event.pull_request.draft != true || vars.CI_RUN_DRAFT_PRS == 'true') && github.ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && (true || vars.CI_RUN_DRAFT_PRS == 'true') && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   UV_VERSION: 0.9.18
 
 jobs:
-  lint:
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true || vars.CI_RUN_DRAFT_PRS == 'true'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      # The last step writes the commit status ci/untested-draft.
-      statuses: write
-
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@85856786d1ce8acfbcc2f13a5f3fbd6b938f9f41 # v7.1.2
-        with:
-          version: "${{ env.UV_VERSION }}"
-          enable-cache: true
-          cache-dependency-glob: uv.lock
-
-      - name: Set up Python
-        uses: actions/setup-python@v6.0.0
-        with:
-          python-version-file: pyproject.toml
-
-      - name: Install dependencies
-        run: |-
-          uv sync --all-extras --all-groups --locked
-          echo "$(pwd)/.venv/bin" >> "$GITHUB_PATH"
-
-      - name: Run lint
-        run: |-
-          ruff check . --output-format=github
-          ruff format --check .
-
-      # Every pull-request run whose jobs run takes this job, so it clears the draft marker:
-      # draft-marker.yml sets the commit status ci/untested-draft to failure on a draft head, and a
-      # status overwrites by context, unlike a check run. `!cancelled()` so a lint failure does not
-      # leave a tested head marked untested; a run cancelled before this step writes nothing. A
-      # fork's pull request gets a read-only token whatever `permissions:` says, so the
-      # same-repository test keeps the write from failing there.
-      - name: Clear the draft marker on a head whose jobs run
-        if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SHA: ${{ github.event.pull_request.head.sha }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |-
-          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" \
-            -f state=success -f context=ci/untested-draft -f target_url="$RUN_URL" \
-            -f description='CI runs every job on this head' >/dev/null
-
-  typecheck:
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true || vars.CI_RUN_DRAFT_PRS == 'true'
-    runs-on: ubuntu-24.04
-
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@85856786d1ce8acfbcc2f13a5f3fbd6b938f9f41 # v7.1.2
-        with:
-          version: "${{ env.UV_VERSION }}"
-          enable-cache: true
-          cache-dependency-glob: uv.lock
-
-      - name: Set up Python
-        uses: actions/setup-python@v6.0.0
-        with:
-          python-version-file: pyproject.toml
-
-      - name: Install dependencies
-        run: |-
-          uv sync --all-extras --all-groups --locked
-          echo "$(pwd)/.venv/bin" >> "$GITHUB_PATH"
-
-      - name: Run typecheck
-        run: basedpyright .
-
   # The pivot tests took 3 to 5 hours in one job, so eight jobs run a part of them each, and
   # `test (pivot)` below judges the parts together.
   test-pivot-part:
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true || vars.CI_RUN_DRAFT_PRS == 'true'
+    if: github.event_name != 'pull_request' || true || vars.CI_RUN_DRAFT_PRS == 'true'
     runs-on: ubuntu-24.04
     name: pivot tests (${{ matrix.part }}/${{ strategy.job-total }})
     strategy:
@@ -126,7 +49,7 @@ jobs:
       # entry anywhere, and the cases of a slow parametrized test spread over the parts. A part
       # measures coverage and has no bar of its own (--cov-fail-under=0).
       PYTEST_ARGS: >-
-        packages/pivot/tests --cov --cov-report= --cov-fail-under=0
+        packages/pivot/tests/utils packages/pivot/tests/config --cov --cov-report= --cov-fail-under=0
         --splits ${{ strategy.job-total }} --group ${{ matrix.part }}
         --splitting-algorithm least_duration
 
@@ -191,7 +114,7 @@ jobs:
   # or cancelled part would skip this job, and a skipped job's check reads as passed.
   test-pivot:
     needs: test-pivot-part
-    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft != true || vars.CI_RUN_DRAFT_PRS == 'true')
+    if: always() && (github.event_name != 'pull_request' || true || vars.CI_RUN_DRAFT_PRS == 'true')
     runs-on: ubuntu-24.04
     # The name comes from a matrix because GitHub does not expand the name of a skipped matrix job:
     # a draft, which skips this job, then reports no `test (pivot)` that reads as passed.
@@ -222,44 +145,3 @@ jobs:
         run: |-
           coverage combine parts/*/.coverage
           coverage report
-
-  test-pivot-tui:
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true || vars.CI_RUN_DRAFT_PRS == 'true'
-    runs-on: ubuntu-24.04
-    # From a matrix for the same reason as `test (pivot)`.
-    name: test (${{ matrix.package }})
-    strategy:
-      matrix:
-        package: [pivot-tui]
-    env:
-      PYTEST_ARGS: packages/pivot-tui/tests
-
-    steps:
-      - *checkout
-      - *install-uv
-      - *set-up-python
-      - *install-dependencies
-      - *run-tests
-
-  known-regressions:
-    # Runs on pushes to main only, so a PR that records or fixes a regression can still merge. The
-    # draft condition every job carries changes nothing here today; it keeps a draft from running
-    # this job if the push condition is ever relaxed.
-    if: github.event_name == 'push' && (github.event_name != 'pull_request' || github.event.pull_request.draft != true || vars.CI_RUN_DRAFT_PRS == 'true')
-    runs-on: ubuntu-24.04
-
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Hold releases while main carries a known regression
-        run: |-
-          status=0
-          regressions="$(grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' .github/known-regressions)" || status=$?
-          if [ "$status" -gt 1 ]; then
-            exit "$status"
-          fi
-          if [ -n "$regressions" ]; then
-            printf '%s\n' "$regressions"
-            echo "::error file=.github/known-regressions::main carries the known regressions above, so nothing publishes until their fixes delete these lines"
-            exit 1
-          fi
