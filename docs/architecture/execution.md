@@ -1217,8 +1217,17 @@ and within the remaining grace.
   written, even if the stage catches the exception or Python discards it and the stage returns.
 - The worker's hard-stop timer starts at the first SIGTERM it takes, or when Pivot dies, and
   ends the worker `worker.TERMINATION_GRACE_S` (10 s) later. A SIGINT alone raises the
-  exception and starts no timer; Pivot's own stop then sends SIGTERM. Later signals neither
-  raise the exception again nor restart the timer. Forced termination may cut cleanup short.
+  exception and starts no timer; Pivot's own stop then sends SIGTERM. Later signals do not
+  restart the timer. Forced termination may cut cleanup short.
+- A stop that has not worked is sent again, 1, 3 and 7 s after the first: the handler has not run
+  yet, since Python keeps a signal back in a blocking call that starts right then, or Python
+  discarded the exception, as in a fork hook. Only then is the exception raised again. A stop that
+  the stage caught, or that is unwinding it, has worked, so none cuts its cleanup short.
+- The same holds for a process that the stage forked with `multiprocessing` and told to end, as
+  `Pool.terminate` does. One that has taken no stop after 10 s is killed with its descendants, and
+  the worker logs a warning. A process that installs a SIGTERM handler of its own cannot show that
+  it took the stop, so its handler can run up to five times, and it too is killed after 10 s. Where
+  the stage itself had such a handler when it told the process to end, the process gets one SIGTERM.
 - The worker exits once the stage has unwound and Pivot has let it go. Pivot lets a worker go
   after taking it out of loky's executor (`WorkerPool.hard_cancel`, before permitting its exit
   and signalling it), or when Pivot dies. A process-group SIGTERM can reach a listed worker

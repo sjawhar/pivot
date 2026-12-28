@@ -156,3 +156,347 @@ def test_tgkill_takes_the_thread_group_then_the_thread() -> None:
     finally:
         done.set()
         thread.join()
+
+
+def _run_script(script: str, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-c", script, *args],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+
+# Each script leaves after 25 s at the latest, so one that is never stopped fails its test.
+_WORKER = """\
+import ctypes
+import logging
+import multiprocessing
+import multiprocessing.util
+import os
+import signal
+import sys
+import threading
+import time
+
+from pivot.executor import worker
+
+libc = ctypes.CDLL(None)
+
+
+def wait_in_c():
+    # `qsort` calls `pause` to compare, more than once, and no Python runs in between: Python notes
+    # the first signal, and runs its handler only once later ones have let `qsort` end.
+    libc.qsort(ctypes.create_string_buffer(3), 3, 1, libc.pause)
+
+
+worker.unwind_when_stopped(os.getppid())
+worker._begin_stage()
+main_thread = threading.get_ident()
+leave = threading.Timer(25, os._exit, (9,))
+leave.daemon = True
+leave.start()
+"""
+
+_STOPPED_WHILE_FORKING = (
+    _WORKER
+    + """
+os.register_at_fork(before=lambda: time.sleep(1))
+for number, signum in enumerate(sys.argv[1:]):
+    stop = threading.Timer(0.3 + number, signal.pthread_kill, (main_thread, signal.Signals[signum]))
+    stop.start()
+try:
+    if os.fork() == 0:
+        os._exit(0)
+    time.sleep(30)
+except worker.WorkerTerminated:
+    print("unwound", flush=True)
+os._exit(0)
+"""
+)
+
+
+@pytest.mark.parametrize("signals", [["SIGTERM"], ["SIGINT", "SIGTERM"]])
+def test_a_stop_that_comes_while_the_stage_forks_still_unwinds_the_stage(
+    signals: list[str],
+) -> None:
+    """Python discards what a fork hook raises, so the stop has not worked and comes again. After a
+    Ctrl-C that was discarded, Pivot's own SIGTERM raises."""
+    done = _run_script(_STOPPED_WHILE_FORKING, *signals)
+
+    assert done.stdout == "unwound\n", done.stderr
+
+
+_STOPPED_RIGHT_BEFORE_A_BLOCKING_CALL = (
+    _WORKER
+    + """
+worker._stop.exit_lock = multiprocessing.Semaphore(0)
+
+
+def stop_as_pivot_does():
+    worker._stop.exit_lock.release()
+    worker.terminate(os.getpid())
+
+
+threading.Timer(0.5, stop_as_pivot_does).start()
+try:
+    wait_in_c()
+    time.sleep(30)
+except worker.WorkerTerminated:
+    print("unwound", flush=True)
+os._exit(0)
+"""
+)
+
+
+def test_a_stop_that_comes_right_before_a_blocking_call_still_unwinds_the_stage() -> None:
+    """Python notes such a signal and runs its handler only when the call returns."""
+    done = _run_script(_STOPPED_RIGHT_BEFORE_A_BLOCKING_CALL)
+
+    assert done.stdout == "unwound\n", done.stderr
+
+
+# The cleanup takes 4 s, and a stop that has not worked comes again after 1 s and 3 s. Its last two
+# seconds are a wait in C, which any signal with a handler would cut short.
+_STOPPED_STAGE_CLEANS_UP = (
+    _WORKER
+    + """
+
+def cleanup():
+    time.sleep(2)
+    print("left of the wait in C:", libc.sleep(2), flush=True)
+
+
+class Closes:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        cleanup()
+
+
+def in_a_finally():
+    try:
+        time.sleep(30)
+    finally:
+        cleanup()
+
+
+def in_a_context_manager():
+    with Closes():
+        time.sleep(30)
+
+
+def after_it_caught_the_stop():
+    try:
+        time.sleep(30)
+    except KeyboardInterrupt:
+        pass
+    cleanup()
+
+
+def after_a_function_caught_the_stop():
+    def serve():
+        try:
+            time.sleep(30)
+        except KeyboardInterrupt:
+            return
+
+    serve()
+    cleanup()
+
+
+threading.Timer(0.3, signal.pthread_kill, (main_thread, signal.SIGTERM)).start()
+try:
+    globals()[sys.argv[1]]()
+except worker.WorkerTerminated:
+    print("unwound", flush=True)
+print("done", flush=True)
+os._exit(0)
+"""
+)
+
+
+@pytest.mark.parametrize(
+    ("where", "then"),
+    [
+        ("in_a_finally", "unwound\n"),
+        ("in_a_context_manager", "unwound\n"),
+        ("after_it_caught_the_stop", ""),
+        ("after_a_function_caught_the_stop", ""),
+    ],
+)
+def test_a_stop_that_worked_does_not_cut_the_cleanup_short(where: str, then: str) -> None:
+    done = _run_script(_STOPPED_STAGE_CLEANS_UP, where)
+
+    assert done.stdout == f"left of the wait in C: 0\n{then}done\n", done.stderr
+
+
+# The cleanup of the process takes 5 s, and the stop is sent again after 1 s, 3 s and 7 s where the
+# process has not taken it.
+_FORKED_PROCESS_TOLD_TO_END = (
+    _WORKER
+    + """
+
+def work(ready):
+    try:
+        ready.set()
+        (wait_in_c if where == "right before a blocking call" else time.sleep)(*seconds)
+    finally:
+        time.sleep(3)
+        print("left of the wait in C:", libc.sleep(2), flush=True)
+
+
+where, order = sys.argv[1:]
+seconds = () if where == "right before a blocking call" else (30,)
+fork = multiprocessing.get_context("fork")
+ready = fork.Event()
+process = fork.Process(target=work, args=(ready,))
+process.start()
+ready.wait()
+time.sleep(0.5)
+if order == "join first":
+    threading.Timer(0.5, process.terminate).start()
+else:
+    process.terminate()
+while order == "is_alive" and process.is_alive():
+    process.terminate()
+    time.sleep(0.5)
+process.join()
+print("ended with", process.exitcode, flush=True)
+os._exit(0)
+"""
+)
+
+
+@pytest.mark.parametrize(
+    ("where", "order"),
+    [
+        ("right before a blocking call", "terminate first"),
+        ("right before a blocking call", "join first"),
+        ("while it runs Python", "terminate first"),
+        ("while it runs Python", "join first"),
+    ],
+)
+def test_a_forked_process_that_is_told_to_end_ends_after_its_whole_cleanup(
+    where: str, order: str
+) -> None:
+    """``Pool.terminate`` sends one SIGTERM and joins without a timeout. One that comes right before
+    a blocking call, such as a pool worker's wait for its next task, is sent again."""
+    done = _run_script(_FORKED_PROCESS_TOLD_TO_END, where, order)
+
+    assert done.stdout == "left of the wait in C: 0\nended with 1\n", done.stderr
+
+
+_TOLD_TO_END_WHILE_IT_IS_SET_UP = (
+    _WORKER
+    + """
+
+class Inherited:
+    def __del__(self):
+        signal.raise_signal(signal.SIGTERM)
+
+
+fork = multiprocessing.get_context("fork")
+process = fork.Process(target=time.sleep, args=(30,))
+if sys.argv[1] == "in a fork hook":
+    os.register_at_fork(after_in_child=lambda: signal.raise_signal(signal.SIGTERM))
+else:
+    multiprocessing.util.register_after_fork(process, lambda _: Inherited())
+begun = time.monotonic()
+process.start()
+process.join()
+print("ended with", process.exitcode, "soon:", time.monotonic() - begun < 6, flush=True)
+os._exit(0)
+"""
+)
+
+
+@pytest.mark.parametrize("when", ["in a fork hook", "as it closes what it inherited"])
+def test_a_forked_process_that_is_told_to_end_while_it_is_set_up_ends(when: str) -> None:
+    """Python discards what the handler raises there, so the stop comes again."""
+    done = _run_script(_TOLD_TO_END_WHILE_IT_IS_SET_UP, when)
+
+    assert done.stdout == "ended with 1 soon: True\n", done.stderr
+
+
+_STAGE_HAS_ITS_OWN_HANDLER = (
+    _WORKER
+    + """
+worker.TERMINATION_GRACE_S = 2.0
+
+
+def own_handler(signum, frame):
+    print("told", flush=True)
+    sys.exit(7)
+
+
+def work(ready):
+    try:
+        ready.set()
+        time.sleep(30)
+    finally:
+        time.sleep(3)
+        print("cleaned up", flush=True)
+
+
+signal.signal(signal.SIGTERM, own_handler)
+fork = multiprocessing.get_context("fork")
+ready = fork.Event()
+process = fork.Process(target=work, args=(ready,))
+process.start()
+ready.wait()
+process.terminate()
+process.join()
+print("ended with", process.exitcode, flush=True)
+os._exit(0)
+"""
+)
+
+
+def test_a_stages_own_handler_gets_one_stop_and_the_time_it_needs() -> None:
+    """Pivot cannot see whether such a handler has run, so it leaves its processes alone."""
+    done = _run_script(_STAGE_HAS_ITS_OWN_HANDLER)
+
+    assert done.stdout == "told\ncleaned up\nended with 7\n", done.stderr
+
+
+_FORKED_PROCESS_IGNORES_THE_STOP = (
+    _WORKER
+    + """
+import subprocess
+
+worker.TERMINATION_GRACE_S = 2.0
+logging.basicConfig()
+
+
+def work(started):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    started.put(subprocess.Popen(["sleep", "30"]).pid)
+    time.sleep(30)
+
+
+fork = multiprocessing.get_context("fork")
+started = fork.SimpleQueue()
+process = fork.Process(target=work, args=(started,))
+process.start()
+command = started.get()
+process.terminate()
+process.join()
+print("ended with", process.exitcode, flush=True)
+time.sleep(0.5)
+with open(f"/proc/{command}/stat") if os.path.exists(f"/proc/{command}/stat") else open(os.devnull) as stat:
+    print("its command:", (stat.read().rpartition(")")[2].split() or ["gone"])[0], flush=True)
+os._exit(0)
+"""
+)
+
+
+def test_a_forked_process_that_does_not_end_is_killed_after_the_grace_with_its_commands() -> None:
+    done = _run_script(_FORKED_PROCESS_IGNORES_THE_STOP)
+
+    assert done.stdout in {f"ended with -9\nits command: {state}\n" for state in ("gone", "Z")}, (
+        done.stderr
+    )
+    assert "not ended 2 s after SIGTERM" in done.stderr

@@ -181,8 +181,15 @@ Each warm reusable worker runs one stage at a time; Pivot signals that worker to
   (`core._WorkerPopen`), so a stalled starting worker never blocks the coordinator's stop.
 - When the parent pid changes, a thread sends the main thread SIGTERM and exits the worker
   after the same grace itself, in case the stage replaced the handler or is blocked.
-- `WorkerTerminated` is raised into a stage once; later stop signals neither interrupt its
-  cleanup nor restart the grace. The worker's hard-stop timer starts at the first SIGTERM it
+- `WorkerTerminated` is raised into a stage until it has worked, and then not again; later stop
+  signals neither interrupt its cleanup nor restart the grace. Python can lose a stop: it forgets a
+  signal that comes before it has set itself up in a forked child, runs no handler while a blocking
+  call that started right after the signal lasts, and discards what a handler raises in a fork hook
+  or a `__del__`. `Pool.terminate` sends one SIGTERM and joins without a timeout, so a stage then
+  waited for good. So a stop is sent again after 1, 3 and 7 s (`worker._STOP_AGAIN_AFTER`), to the
+  stage by its worker's own threads and to a forked process by `worker._ForkPopen`. A discarded
+  exception is destroyed at once, and `WorkerTerminated.__del__` tells it from one that was caught.
+  The worker's hard-stop timer starts at the first SIGTERM it
   takes, or when the coordinator dies, and ends it `worker.TERMINATION_GRACE_S` (10 s) later
   even if cleanup has not finished; a SIGINT alone starts no timer. A worker still listed then
   breaks the pool, which the next run replaces.

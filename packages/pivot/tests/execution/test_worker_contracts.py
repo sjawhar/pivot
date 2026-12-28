@@ -1201,6 +1201,7 @@ def test_pivot_owned_worker_threads_start_through_the_bypass_helper() -> None:
             "_start_exit_timer",
             "unwind_when_stopped",
             "_ensure_pipe",
+            "terminate",
         },
         pathlib.Path(worker.__file__).resolve().with_name("core.py"): {
             "_exit_when_parent_dies",

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import shutil
+import subprocess
 from typing import TYPE_CHECKING
 
 import pytest
@@ -922,3 +924,65 @@ def test_joblib_on_loky_inside_a_stage_keeps_its_workers_and_ends_with_its_stage
     )
 
     assert (root / "data" / "nested" / "second.txt").read_text() == "True", out
+
+
+# A forked process first waits 300 ms here, before Python does anything in it, as on a loaded
+# machine. The pool of the stage tells its workers to end within that wait.
+_FORK_SLOWLY = r"""
+#include <errno.h>
+#include <pthread.h>
+#include <stddef.h>
+#include <time.h>
+
+static void wait_300_ms(void) {
+    struct timespec rest = {0, 300000000};
+    while (nanosleep(&rest, &rest) == -1 && errno == EINTR) {
+    }
+}
+
+int fork_slowly(void) { return pthread_atfork(NULL, NULL, wait_300_ms); }
+"""
+
+_POOL_ENDED_AT_ONCE_PIPELINE = """\
+import ctypes
+import multiprocessing
+
+from pivot import Pipeline, stage
+
+
+@stage
+def ends_pool_at_once() -> str:
+    assert ctypes.CDLL("./fork_slowly.so").fork_slowly() == 0
+    with multiprocessing.get_context("fork").Pool(2):
+        pass
+    return "ended"
+
+
+with Pipeline("told") as pipeline:
+    ends_pool_at_once()
+"""
+
+
+def test_a_fork_pool_told_to_end_before_python_runs_in_its_processes_ends(
+    tmp_path: pathlib.Path,
+) -> None:
+    """`Pool.terminate` sends each worker SIGTERM and waits for it without a timeout. Python forgets
+    a signal that comes before it has set itself up in the fork, so it is sent again."""
+    compiler = shutil.which("cc")
+    if compiler is None:
+        pytest.skip("needs a C compiler")
+    root, home = helpers.git_project(tmp_path)
+    source = tmp_path / "fork_slowly.c"
+    source.write_text(_FORK_SLOWLY)
+    subprocess.run(
+        [compiler, "-shared", "-fPIC", "-o", str(root / "fork_slowly.so"), str(source)], check=True
+    )
+    (root / "pipeline.py").write_text(_POOL_ENDED_AT_ONCE_PIPELINE)
+
+    out = helpers.ok(
+        helpers.run_pivot(
+            root, home, "repro", extra_env={"PIVOT_UNSAFE_FINGERPRINTING": "1"}, timeout=60
+        )
+    )
+
+    assert (root / "data" / "told" / "ends_pool_at_once.txt").read_text() == "ended", out

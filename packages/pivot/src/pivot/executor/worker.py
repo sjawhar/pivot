@@ -21,10 +21,13 @@ import importlib
 import importlib._bootstrap as importlib_bootstrap
 import importlib.util
 import logging
+import mmap
 import multiprocessing
 import multiprocessing.connection
+import multiprocessing.context
 import multiprocessing.managers
 import multiprocessing.pool
+import multiprocessing.popen_fork
 import multiprocessing.reduction
 import multiprocessing.util
 import os
@@ -615,6 +618,8 @@ def _untrusted_modules(
 
 # How long a stopped worker's running stage may take to unwind before the worker exits.
 TERMINATION_GRACE_S = 10.0
+# The shares of it after which a stop that has not worked is sent again: after 1, 3, 7 and 10 s.
+_STOP_AGAIN_AFTER = (0.1, 0.2, 0.4, 0.3)
 
 # How often a stopped worker that waits for Pivot to let it exit checks that Pivot still lives
 # (``_exit_when_permitted``).
@@ -635,6 +640,13 @@ class WorkerTerminated(KeyboardInterrupt):  # noqa: N818 - names the event, as K
     callback or finalizer, or defer it in a C call; Pivot does not reenter an ended ``try`` block.
     A stage that catches it and carries on has its result discarded.
     """
+
+    def __del__(self) -> None:
+        """Let the next stop raise again if Python discarded this one: its outermost frame then ended
+        where it was raised. One that code caught, or that still unwinds, has worked."""
+        last = self.__traceback__
+        if last is not None and last.tb_frame.f_lasti == last.tb_lasti:
+            _stop.interrupted = False
 
 
 @runtime_checkable
@@ -800,7 +812,13 @@ def _exit_after_grace() -> None:
     # Unconditional, whether Pivot has let the worker exit or not: it bounds every stop, also
     # one Pivot never follows with its own (a SIGTERM to the worker alone) or a stage blocked in
     # C. An attached worker's exit then breaks the pool, which the next run replaces.
-    threading.Event().wait(TERMINATION_GRACE_S)
+    main_thread = threading.main_thread().ident
+    assert main_thread is not None
+    for share in _STOP_AGAIN_AFTER:
+        threading.Event().wait(TERMINATION_GRACE_S * share)
+        # Not into a cleanup, nor to a handler of the stage's own, which has had its stop.
+        if not _stop.interrupted and signal.getsignal(signal.SIGTERM) is _stop_worker:
+            signal.pthread_kill(main_thread, signal.SIGTERM)
     _exit_worker(1)
 
 
@@ -900,7 +918,49 @@ def _stop_worker(_signum: int, _frame: object) -> None:
     if _stop.interrupted:
         return
     _stop.interrupted = True
+    if taken := getattr(multiprocessing.current_process(), "stop_taken", None):  # _ForkPopen
+        taken[0] = 1
     raise WorkerTerminated
+
+
+def _stop_until_taken(pid: int, taken: mmap.mmap) -> None:
+    """Send a forked process SIGTERM until it has taken it or ended, and SIGKILL after the grace. One
+    that has taken it is left to its cleanup and its own grace timer."""
+    with contextlib.suppress(ChildProcessError, ProcessLookupError):  # The stage has reaped it.
+        for share in _STOP_AGAIN_AFTER:
+            threading.Event().wait(TERMINATION_GRACE_S * share)
+            if taken[0] or os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                return
+            os.kill(pid, signal.SIGTERM)
+        kill_descendants(pid)
+        os.kill(pid, signal.SIGKILL)
+        logger.warning("Killed process %s: not ended %g s after SIGTERM", pid, TERMINATION_GRACE_S)
+
+
+class _ForkPopen(multiprocessing.popen_fork.Popen):
+    """A process of multiprocessing's ``fork`` context in a worker. ``Pool.terminate`` sends it one
+    SIGTERM and joins it without a timeout, and Python can miss one: it forgets it while it sets
+    itself up after the fork, and keeps it back in a blocking call that starts right then."""
+
+    told: bool = False
+
+    @override
+    def __init__(self, process_obj: BaseProcess) -> None:
+        self.taken: mmap.mmap = mmap.mmap(-1, 1)  # Shared with the process (``_stop_worker``).
+        vars(process_obj)["stop_taken"] = self.taken
+        super().__init__(process_obj)
+
+    @override
+    def terminate(self) -> None:
+        super().terminate()
+        # Nobody sees whether a handler of the stage's own has run, so that one gets one stop.
+        if not self.told and signal.getsignal(signal.SIGTERM) is _stop_worker:
+            self.told = True
+            again = threading.Thread(
+                target=_stop_until_taken, args=(self.pid, self.taken), daemon=True
+            )
+            with contextlib.suppress(RuntimeError):  # No thread can start.
+                _start_pivot_thread(again)
 
 
 def _raise_if_stopped() -> None:
@@ -948,6 +1008,7 @@ def unwind_when_stopped(parent_pid: int) -> None:
     if multiprocessing.parent_process() is not None:
         _stop.exit_lock = _exit_lock_of(multiprocessing.current_process())
     signal.signal(signal.SIGTERM, _stop_worker)
+    multiprocessing.context.ForkProcess._Popen = staticmethod(_ForkPopen)
     if signal.getsignal(signal.SIGINT) is not signal.SIG_IGN:
         signal.signal(signal.SIGINT, _interrupt_stage)
     main_thread = threading.main_thread().ident
@@ -957,6 +1018,14 @@ def unwind_when_stopped(parent_pid: int) -> None:
         poll = threading.Event()
         while os.getppid() == parent_pid:
             poll.wait(1)
+            if (  # Pivot has let this worker go and stopped it, and the handler has not run.
+                _stop.stage_running
+                and not _stop.exit_requested
+                and _stop.exit_lock is not None
+                and signal.getsignal(signal.SIGTERM) is _stop_worker
+                and _exit_permitted(keep=False)
+            ):
+                signal.pthread_kill(main_thread, signal.SIGTERM)
         _stop.exit_requested = True  # first: a stage starting now keeps stop_requested set
         _stop.stop_requested = True
         _start_exit_timer()
