@@ -35,7 +35,7 @@ jobs:
   # The pivot tests took 3 to 5 hours in one job, so eight jobs run a part of them each, and
   # `test (pivot)` below judges the parts together.
   test-pivot-part:
-    if: github.event_name == 'never'
+    if: github.event_name != 'pull_request' || true || vars.CI_RUN_DRAFT_PRS == 'true'
     runs-on: ubuntu-24.04
     name: pivot tests (${{ matrix.part }}/${{ strategy.job-total }})
     strategy:
