@@ -88,7 +88,7 @@ from pivot import api, cli, compose, config
 from pivot import state_dir as state_dir_mod
 from pivot.engine import start
 from pivot.executor import tracked_restore
-from pivot.storage import cache, disk, naming, resolution, track, workspace
+from pivot.storage import cache, disk, mounts, naming, resolution, track, workspace
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import OnError
@@ -1019,6 +1019,9 @@ def _recording(recorder: _Recorder) -> Generator[None]:
         patch.setattr(os, "link", recorder.os_link)
         patch.setattr(os, "symlink", recorder.os_symlink)
         patch.setattr(lmdb, "open", recorder.lmdb_open)
+        # A mount that anything else on the machine makes or removes during one of the two modes
+        # would have only that one work out the cache's layout again (``naming.store_layout``).
+        patch.setattr(mounts, "mount_generation", lambda: 0)
         for module, name in _REGIONS:
             patch.setattr(module, name, functools.partial(recorder.region, getattr(module, name)))
         patch.setattr(
