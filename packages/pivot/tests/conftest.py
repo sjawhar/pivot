@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
+import hashlib
 import importlib
 import importlib.util
 import json
@@ -32,6 +33,7 @@ import _pytest.assertion.rewrite as pytest_rewrite
 import click.testing
 import pytest
 from moto import server as moto_server
+from moto.core import utils as moto_utils
 
 from tests import owner_access
 
@@ -112,6 +114,41 @@ def pytest_configure() -> None:
     """
     if signal.getsignal(signal.SIGINT) is signal.SIG_IGN:
         signal.signal(signal.SIGINT, signal.default_int_handler)
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--split-record",
+        metavar="FILE",
+        help="write the part's number, the number of parts, and a digest of the list of tests they"
+        + " divide, for scripts/check_split.py",
+    )
+
+
+# trylast, so the list is the one pytest-split splits, after every other selection: its own hook is
+# trylast too and registers later, so it runs after this one. Were it to run first, each part would
+# record its own tests alone, and the check would fail.
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Write the record ``--split-record`` asks for.
+
+    Under pytest-xdist each worker collects the whole list and the controller collects nothing. The
+    first worker writes the record; xdist stops a run whose workers got different tests to run.
+    """
+    # The default is for a run that finds this conftest only as it collects, such as `pytest
+    # packages`: the option is then unknown.
+    record: str | None = config.getoption("--split-record", default=None)
+    worker: dict[str, str] = getattr(config, "workerinput", {})
+    if record is None or worker.get("workerid", "gw0") != "gw0":
+        return
+    ids = "\n".join(item.nodeid for item in items)
+    content = {
+        "part": config.getoption("--group"),
+        "parts": config.getoption("--splits"),
+        "tests": len(items),
+        "digest": hashlib.sha256(ids.encode()).hexdigest(),
+    }
+    pathlib.Path(record).write_text(json.dumps(content), encoding="utf-8")
 
 
 @pytest.hookimpl(tryfirst=True, optionalhook=True)
@@ -968,6 +1005,10 @@ def moto_services() -> Generator[dict[str, str]]:
     logging.getLogger("werkzeug").setLevel(logging.ERROR)
     server = moto_server.ThreadedMotoServer(ip_address="127.0.0.1", port=0, verbose=False)
     server.start()
+    # moto loads STS's model on its first STS request, in this process, and botocore logs that. moto
+    # keeps the model, so with it loaded here no test that reads the libraries' records sees that
+    # one line, whichever tests ran before it.
+    moto_utils.get_service_model("sts")
     host, port = server.get_host_and_port()
     yield {"s3": f"http://{host}:{port}"}
     server.stop()

@@ -12,7 +12,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
 
 # A push to a pull request runs this workflow's jobs, and Benchmark's jobs when the pull request
-# carries the `benchmark` label, 12 jobs together; without a concurrency group the run of the commit
+# carries the `benchmark` label, 22 jobs together; without a concurrency group the run of the commit
 # it replaced keeps its runners to the end. So the runs of one pull request cancel each other. A
 # push to main never cancels and is never cancelled: each main commit is tested on its own, and
 # Release publishes from that commit's run. One group for main would not do that even without
@@ -109,42 +109,59 @@ jobs:
       - name: Run typecheck
         run: basedpyright .
 
-  test:
+  # In one job the pivot tests take 3 to 5 hours, so each job of this matrix runs a part of them,
+  # and `test (pivot)` below judges the parts together.
+  test-pivot-part:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft != true || vars.CI_RUN_DRAFT_PRS == 'true'
     runs-on: ubuntu-24.04
-    name: test (${{ matrix.package.name }})
+    name: pivot tests (${{ matrix.part }}/${{ strategy.job-total }})
+    # Only stops a part that hangs, which would hold its runner for GitHub's 360-minute default.
+    timeout-minutes: 90
     strategy:
+      # A failing part leaves the others running, so one run reports every failing test.
+      fail-fast: false
+      # `part` lists 1 to N and stays the only dimension: --splits below is the number of jobs. N
+      # is large enough that a part ends well within 45 minutes on a slow hosted runner too.
       matrix:
-        package:
-          - name: pivot
-            path: packages/pivot/tests
-            # pyproject.toml's fail_under = 90 measures packages/pivot/src, so only this row binds it
-            extra_args: --cov --cov-report=term
-          - name: pivot-tui
-            path: packages/pivot-tui/tests
-            extra_args: ""
+        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    env:
+      # pytest-split puts each test in exactly one part, as long as every job collects the same
+      # tests; `test (pivot)` checks that from what --split-record writes. No durations are stored,
+      # so least_duration sorts the tests by name and deals them out in turn: a new test needs no
+      # entry anywhere, and the cases of a slow parametrized test spread over the parts. A part has
+      # no coverage bar of its own (--cov-fail-under=0). The shell of the test step expands
+      # $RUNNER_TEMP: a job's `env` cannot read the `runner` context.
+      PYTEST_ARGS: >-
+        packages/pivot/tests --cov --cov-report= --cov-fail-under=0
+        --splits ${{ strategy.job-total }} --group ${{ matrix.part }}
+        --splitting-algorithm least_duration --split-record $RUNNER_TEMP/split.json
 
     steps:
-      - uses: actions/checkout@v5
+      - &checkout
+        uses: actions/checkout@v5
 
-      - name: Install uv
+      - &install-uv
+        name: Install uv
         uses: astral-sh/setup-uv@85856786d1ce8acfbcc2f13a5f3fbd6b938f9f41 # v7.1.2
         with:
           version: "${{ env.UV_VERSION }}"
           enable-cache: true
           cache-dependency-glob: uv.lock
 
-      - name: Set up Python
+      - &set-up-python
+        name: Set up Python
         uses: actions/setup-python@v6.0.0
         with:
           python-version-file: pyproject.toml
 
-      - name: Install dependencies
+      - &install-dependencies
+        name: Install dependencies
         run: |-
           uv sync --all-extras --all-groups --locked
           echo "$(pwd)/.venv/bin" >> "$GITHUB_PATH"
 
-      - name: Run tests for ${{ matrix.package.name }} without uv on PATH
+      - &run-tests
+        name: Run the tests without uv on PATH
         # The suite must pass where uv is not on PATH. The CI-only tests that build or install
         # packages with uv (tests.helpers.uv_executable), such as the fresh-venv tests
         # (tests.helpers.venv_pivot) and the pivot-tui 0.12.8 test, run it by the absolute path
@@ -165,7 +182,82 @@ jobs:
             exit 1
           fi
           echo "uv is not on PATH: $PATH"
-          PIVOT_TEST_UV="$uv" pytest ${{ matrix.package.path }} -n auto ${{ matrix.package.extra_args }}
+          PIVOT_TEST_UV="$uv" pytest ${{ env.PYTEST_ARGS }} -n auto
+
+      - name: Upload the coverage of this part
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-pivot-${{ matrix.part }}
+          path: .coverage
+          include-hidden-files: true
+          if-no-files-found: error
+
+      - name: Upload the record of the list this part split
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: split-pivot-${{ matrix.part }}
+          path: ${{ runner.temp }}/split.json
+          if-no-files-found: error
+
+  # The required check of the pivot tests: green only when every part passed, all parts split the
+  # same list of tests, and their coverage together reaches pyproject.toml's fail_under. `always()`
+  # because a failed or cancelled part would otherwise skip this job, and the head would wait for
+  # `test (pivot)` for good: a skipped job does not report under that name (see `name` below).
+  test-pivot:
+    needs: test-pivot-part
+    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft != true || vars.CI_RUN_DRAFT_PRS == 'true')
+    runs-on: ubuntu-24.04
+    # The name comes from a matrix because GitHub does not expand the name of a skipped matrix job:
+    # a draft, which skips this job, then reports no `test (pivot)` that reads as passed.
+    name: test (${{ matrix.package }})
+    strategy:
+      matrix:
+        package: [pivot]
+
+    steps:
+      - name: Fail unless every part passed
+        if: needs.test-pivot-part.result != 'success'
+        run: |-
+          echo "::error::Not every part of the pivot tests passed. Together they ended: ${{ needs.test-pivot-part.result }}"
+          exit 1
+
+      - *checkout
+      - *install-uv
+      - *set-up-python
+      - *install-dependencies
+
+      - name: Download the record and the coverage of every part
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "*-pivot-*"
+          path: parts
+
+      - name: Check that every part split the same list of tests
+        run: python scripts/check_split.py parts
+
+      - name: Judge the coverage of all parts together
+        run: |-
+          coverage combine parts/*/.coverage
+          coverage report
+
+  test-pivot-tui:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true || vars.CI_RUN_DRAFT_PRS == 'true'
+    runs-on: ubuntu-24.04
+    # From a matrix for the same reason as `test (pivot)`.
+    name: test (${{ matrix.package }})
+    strategy:
+      matrix:
+        package: [pivot-tui]
+    # No --cov: fail_under measures packages/pivot/src, which `test (pivot)` judges.
+    env:
+      PYTEST_ARGS: packages/pivot-tui/tests
+
+    steps:
+      - *checkout
+      - *install-uv
+      - *set-up-python
+      - *install-dependencies
+      - *run-tests
 
   known-regressions:
     # Runs on pushes to main only, so a PR that records or fixes a regression can still merge. The
