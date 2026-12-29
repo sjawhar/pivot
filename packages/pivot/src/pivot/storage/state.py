@@ -717,10 +717,10 @@ class StateDB:
         view._known = {**self._known, **{os.path.abspath(entry[0]): entry for entry in entries}}
         return view
 
-    def get_many(
-        self, items: list[tuple[pathlib.Path, os.stat_result]]
-    ) -> dict[pathlib.Path, str | None]:
-        """Batch query for multiple files.
+    def get_many[PathT: str | pathlib.Path](
+        self, items: list[tuple[PathT, os.stat_result]]
+    ) -> dict[PathT, str | None]:
+        """Batch query for multiple files, each path given as text or as a ``Path``.
 
         A file whose own path has a known hash (``with_known_file_hashes``) at its stat takes
         it. A file whose own path has no matching entry is looked up by its identity, the entry
@@ -731,9 +731,9 @@ class StateDB:
         self._check_closed()
         if not items:
             return {}
-        results = dict[pathlib.Path, str | None]()
+        results = dict[PathT, str | None]()
         if self._known:
-            stored = list[tuple[pathlib.Path, os.stat_result]]()
+            stored = list[tuple[PathT, os.stat_result]]()
             for path, fs_stat in items:
                 entry = self._known.get(os.path.abspath(path))
                 if entry is not None and entry[1:6] == cache.file_hash_fields(fs_stat):
@@ -743,7 +743,7 @@ class StateDB:
             items = stored
             if not items:
                 return results
-        by_identity = list[tuple[pathlib.Path, os.stat_result, bytes, str]]()
+        by_identity = list[tuple[PathT, os.stat_result, bytes, str]]()
         # Decided before the transaction: storage.mounts reads /proc and may resolve a path, and
         # neither may run while a read transaction pins a snapshot. Each device is decided once,
         # so the call inside the transaction is one dict read.
@@ -763,12 +763,12 @@ class StateDB:
                 results[path] = other_hash
         return results
 
-    def _identity_allowed(self, device: int, path: pathlib.Path) -> bool:
+    def _identity_allowed(self, device: int, path: str | pathlib.Path) -> bool:
         """Whether a file on ``device`` may be looked up by identity."""
         allowed = self._identity_devices.get(device)
         if allowed is None:
             allowed = self._identity_devices[device] = mounts.device_allowed(
-                mounts.read_mounts(), device, path
+                mounts.read_mounts(), device, pathlib.Path(path)
             )
         return allowed
 

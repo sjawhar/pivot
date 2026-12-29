@@ -971,8 +971,8 @@ def hash_directory(
     )
     _sort_listing_order(files, operator.itemgetter(0))
 
-    # A member's stat and read take its path as text: a Path per member costs more CPU than the
-    # read and hash of a small file. Only a StateDB key, a pending entry and a link take a Path.
+    # A member's stat, lookup and read take its path as text: a Path per member costs more CPU
+    # than the read and hash of a small file. Only a pending entry and a link take a Path.
     stats = list[tuple[str, Member, os.stat_result]]()
     for relpath, member in files:
         try:
@@ -980,19 +980,16 @@ def hash_directory(
         except FileNotFoundError:
             continue  # File deleted between scan and hash
 
-    cached: list[tuple[pathlib.Path | None, str | None]]
+    cached = dict[str, str | None]()
     if state_db is not None:
-        lookups = [(pathlib.Path(member.path), file_stat) for _, member, file_stat in stats]
-        found = state_db.get_many(lookups)
-        cached = [(member_path, found[member_path]) for member_path, _ in lookups]
-    else:
-        cached = [(None, None)] * len(stats)
+        cached = state_db.get_many([(member.path, file_stat) for _, member, file_stat in stats])
 
     # The hashes read below go to the caller's ``pending``, or are saved here best-effort.
     saving = pending is None and state_db is not None and not state_db.readonly
     read = list[tuple[pathlib.Path, os.stat_result, str]]() if saving else pending
     manifest = list[DirManifestEntry]()
-    for (relpath, member, file_stat), (key, file_hash) in zip(stats, cached, strict=True):
+    for relpath, member, file_stat in stats:
+        file_hash = cached.get(member.path)
         if file_hash is None:
             recordable = read is not None and _outlast_change(file_stat)
             try:
@@ -1000,7 +997,7 @@ def hash_directory(
             except FileNotFoundError:
                 continue  # File deleted between scan and hash
             if recordable and unwritten and read is not None:
-                read.append((key or pathlib.Path(member.path), file_stat, file_hash))
+                read.append((pathlib.Path(member.path), file_stat, file_hash))
         # Re-read the link after hashing: a type lookup can fail after the listing, and
         # that error must not turn a partially read artifact into a valid hash.
         if member.linked and not is_artifact_member_content(
