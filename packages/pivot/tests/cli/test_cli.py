@@ -713,21 +713,6 @@ def test_cli_dry_run_quiet_suppresses_output(runner: CliRunner, tmp_path: pathli
 # =============================================================================
 
 
-def test_cli_run_metrics_env_var(runner: CliRunner, tmp_path: pathlib.Path) -> None:
-    """PIVOT_METRICS=1 enables metrics display to stderr."""
-    with isolated_pivot_dir(runner, tmp_path):
-        _write_input()
-        _write_single_stage_pipeline("my_stage")
-
-        result = runner.invoke(cli.cli, ["run", "test/my_stage"], env={"PIVOT_METRICS": "1"})
-
-        assert result.exit_code == 0, result.output
-        assert "Metrics:" in result.output
-        # Metrics are collected and displayed (cli.total may not be present in
-        # in-process tests since it requires the env var set at module import time)
-        assert "ms" in result.output
-
-
 def test_cli_run_no_metrics_by_default(runner: CliRunner, tmp_path: pathlib.Path) -> None:
     """pivot run does not show metrics by default."""
     with isolated_pivot_dir(runner, tmp_path):

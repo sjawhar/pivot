@@ -17,6 +17,11 @@ https://github.com/sjawhar/pivot/releases
 - Keep deferred TUI header title updates within the App and Header pump lifetimes,
   including initial callbacks during partial Header removal. A missing title
   in a live, attached Header still reports its error.
+- A lock guards the metric table every thread of a process records into, so a name one thread
+  records for the first time no longer lands while another iterates the table, which raised
+  `RuntimeError: dictionary changed size during iteration`. `metrics.count` now records only
+  while metrics are on, as `start` and `end` do, so `PIVOT_METRICS=0`, which turns metrics off,
+  no longer prints a block of counters.
 - Each S3 client takes the current project's `remote.retries` and `remote.connect_timeout`, so
   a `pivot.api` call that reads another project in the same process, and a watch run after a
   config reload, no longer use the settings of the first project read.
