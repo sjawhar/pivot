@@ -409,7 +409,7 @@ def _put_file_hashes(txn: lmdb.Transaction, entries: Iterable[FileHashEntry]) ->
         if len(key) > _MAX_KEY_SIZE:
             logger.debug("Not caching the hash of %s: path too long", path)
             continue
-        if not all(0 <= time_ns <= 0xFFFF_FFFF_FFFF_FFFF for time_ns in (changed_ns, mtime_ns)):
+        if min(changed_ns, mtime_ns) < 0 or max(changed_ns, mtime_ns) > 0xFFFF_FFFF_FFFF_FFFF:
             logger.debug("Not caching the hash of %s: a time outside 1970-2554", path)
             continue
         previous = txn.get(key)
@@ -536,10 +536,12 @@ def _file_hash_stat(fields: tuple[int, int, int, int, int]) -> bytes:
 def _match_cached_hash(value: bytes | None, fs_stat: os.stat_result) -> str | None:
     """Return the cached hash if the entry's stat fields match ``fs_stat``, else None. An entry
     of an earlier pivot matches no file, so the file is read once again and recorded anew."""
-    file_stat = _file_hash_stat(cache.file_hash_fields(fs_stat))
-    if value is None or not value.startswith(file_stat):
+    if value is None:
         return None
-    return value[len(file_stat) :].decode("ascii")
+    # Compared whole: a time after 2554 takes 17 digits, which shift each field after it.
+    if value[:_FILE_HASH_STAT_SIZE] != _file_hash_stat(cache.file_hash_fields(fs_stat)):
+        return None
+    return value[_FILE_HASH_STAT_SIZE:].decode("ascii")
 
 
 class PrunePlan(typing.NamedTuple):
@@ -782,7 +784,13 @@ class StateDB:
     ) -> None:
         """Save multiple entries atomically, waiting at most ``timeout`` seconds (this
         database's write timeout when None) for another process's write lock."""
-        self.save_file_hash_entries(cache.deferred_file_hash_entries(entries), timeout=timeout)
+        self.save_file_hash_entries(
+            (
+                (os.fspath(path), *cache.file_hash_fields(fs_stat), file_hash)
+                for path, fs_stat, file_hash in entries
+            ),
+            timeout=timeout,
+        )
 
     def save_file_hash_entries(
         self, entries: Iterable[FileHashEntry], *, timeout: float | None = None
@@ -1657,7 +1665,8 @@ def _file_hash_entries(entries: Iterable[FileHashSaveEntry]) -> list[FileHashEnt
     result = list[FileHashEntry]()
     for entry in entries:
         if len(entry) == 3:
-            result.extend(cache.deferred_file_hash_entries([entry]))
+            path, file_stat, file_hash = entry
+            result.append((os.fspath(path), *cache.file_hash_fields(file_stat), file_hash))
         else:
             result.append(entry)
     return result

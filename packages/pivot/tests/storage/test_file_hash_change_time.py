@@ -144,6 +144,43 @@ def test_a_file_a_writer_opens_during_its_read_is_read_again(
         assert state_db.get(path, path.stat()) is None
 
 
+@pytest.mark.parametrize("directory", [False, True], ids=["file", "directory"])
+@pytest.mark.parametrize("linked", [False, True], ids=["writable", "linked"])
+def test_a_file_is_read_only_once_the_clock_is_past_its_change_time(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, linked: bool, directory: bool
+) -> None:
+    """A write in the clock step of the last change leaves that change time. The modification time
+    is an old one here, so only the change time tells, which the store and a watch compare of a
+    linked file as well."""
+    path = tmp_path / "output" / "file.csv"
+    path.parent.mkdir()
+    path.write_bytes(b"content")
+    if linked:
+        os.link(path, tmp_path / "stored")
+        path.chmod(0o444)
+    os.utime(path, ns=(0, 0))
+    changed = path.stat().st_ctime_ns
+    steps = [changed, changed, changed + 4_000_000]
+    shown = list[int]()
+
+    def held_clock() -> int:
+        shown.append(steps[min(len(shown), 2)])
+        return shown[-1]
+
+    monkeypatch.setattr(cache, "_file_clock_ns", held_clock)
+    at_read = list[int]()
+    _helper_during_the_read(monkeypatch, lambda: at_read.extend(shown[-1:]))
+    pending = list[tuple[pathlib.Path, os.stat_result, str]]()
+
+    if directory:
+        cache.hash_directory(path.parent, view=disk.DISK, published=None, pending=pending)
+    else:
+        cache.hash_file(path, pending=pending)
+
+    assert at_read == steps[-1:], "read in the clock step of the file's last change"
+    assert [(read, found.st_ctime_ns) for read, found, _ in pending] == [(path, changed)]
+
+
 @pytest.mark.parametrize(
     ("age_ns", "whole_second", "recorded"),
     [

@@ -913,8 +913,8 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
             "disk.DISK in hash_file_through(path, state_db, view=disk.DISK, pending=pending)": PAST_VIEW
         },
         "known_file_hashes": {
-            "file_path.stat()": NOT_PREDICTED,
-            "disk.DISK in _is_same_file(file_stat, get_cache_path(cache_dir, file_hash), disk.DISK)": NOT_PREDICTED,
+            "os.stat(file_path)": NOT_PREDICTED,
+            "disk.DISK in _is_same_file(file_stat, f'{objects}/{file_hash[:2]}/{file_hash[2:]}', disk.DISK)": NOT_PREDICTED,
         },
         "link_refusal": {"disk.DISK in disk.DISK.realpath(target)": CACHE_OBJECTS},
         "links_refused": {"disk.DISK in disk.DISK.realpath(target)": CACHE_OBJECTS},
@@ -2108,7 +2108,7 @@ EXCEPTIONS: dict[str, dict[str, tuple[str, ...]]] = {
         "_tree_matches": ("cache_dir_path.resolve()", "os.lstat(tree_file)"),
         "_tree_object_mode": ("os.lstat(cache_object)",),
         "allow_links_from": ("os.path.realpath(root)",),
-        "known_file_hashes": ("file_path.stat()",),
+        "known_file_hashes": ("os.stat(file_path)",),
         "resolve_cache_root": ("os.path.realpath(cache_dir)",),
         "stat_in_place": ("path.stat()",),
         "unregistered_roots": ("os.path.realpath(root)",),

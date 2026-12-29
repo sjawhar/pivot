@@ -1914,6 +1914,7 @@ def test_a_file_restored_from_git_and_written_at_once_is_read_again(
     can fall in the same clock step: it still gives the file another modification time than the
     recorded one."""
     mocker.patch.object(git, "read_file_from_revision", autospec=True, return_value=b"old!")
+    predated = mocker.spy(cache, "predate")
     files = set_project_root / "cache" / "files"
     recorded = list[tuple[pathlib.Path, os.stat_result, str]]()
     for number in range(100):
@@ -1939,3 +1940,4 @@ def test_a_file_restored_from_git_and_written_at_once_is_read_again(
         found = state_db.get_many([(path, path.stat()) for path, _, _ in recorded])
     stale = sum(found[path] == old_hash for path, _, old_hash in recorded)
     assert (len(recorded), stale) == (100, 0), f"{stale} kept the hash of the bytes from git"
+    assert predated.call_count == 100, "a write is not always as quick as the ones above"

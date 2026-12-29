@@ -348,7 +348,7 @@ class WorkspaceStore:
         state_dir: pathlib.Path | None = None,
         warn_left_out_symlinks: bool = True,
         hashed_dirs: dict[str, listing.HashedDirectory] | None = None,
-        hashed_files: dict[pathlib.Path, os.stat_result] | None = None,
+        hashed_files: dict[str, os.stat_result] | None = None,
         claims: ownership.StageClaims | None = None,
         written: ownership.StageMembers | None = None,
     ) -> types.FileHash | listing.HashedDirectory:
@@ -381,7 +381,7 @@ class WorkspaceStore:
             hashed = cache.hash_file_record(
                 path, None, pending=read, view=disk.DISK, published=None
             )
-        stats = {file_path: file_stat for file_path, file_stat, _ in read}
+        stats = {os.fspath(file_path): file_stat for file_path, file_stat, _ in read}
         if hashed_files is not None:
             hashed_files.update(stats)
         if self._cache_dir is not None and ref.tag is not types.ArtifactTag.METRIC:

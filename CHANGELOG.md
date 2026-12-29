@@ -21,13 +21,13 @@ https://github.com/sjawhar/pivot/releases
   a `pivot.api` call that reads another project in the same process, and a watch run after a
   config reload, no longer use the settings of the first project read.
 - An edit in place that leaves a file its size and modification time (`cp -p` from a file with the
-  same time, an archive unpacked over it, `touch -r` after an edit) is no longer taken for the
+  same time, `tar --overwrite`, `touch -r` after an edit) is no longer taken for the
   file as it was: `pivot repro` runs the stages that read it. An output that is edited while its
   stage commits is no longer recorded as the stage's. Each file is read once again by the first
   command after the upgrade, because an entry of an earlier version does not hold the change time
   this needs.
 - A copy with other bytes than the output had when it was hashed is no longer stored in the cache:
-  the stage fails, and so does `pivot track` for a file. Before, every later run and every project
+  the stage fails, and so does `pivot track`. Before, every later run and every project
   that shares the cache took such a copy for the output. One that an earlier version stored stays
   wrong.
 - The next run of a watch or a server reads a `code_deps` file of a `@no_fingerprint` stage again

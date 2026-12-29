@@ -264,7 +264,8 @@ def _hash_contents(
 def _change_time_ns(file_stat: os.stat_result) -> int:
     """The change time a file-hash entry holds of a file: its ctime, which no program can set back
     and every write moves as it begins (one through ``mmap`` only where the kernel wrote the page
-    out since the last), or 0 for a read-only file with two or more links.
+    out since the last, and on tmpfs only as the process first touches the page or one near it),
+    or 0 for a read-only file with two or more links.
 
     Such a file is a cache object linked into a workspace, and each checkout that links it again
     moves its ctime and no byte of it: with the ctime in its entry, a checkout of a shared cache
@@ -292,8 +293,11 @@ def file_hash_fields(file_stat: os.stat_result) -> tuple[int, int, int, int, int
 def is_unwritten(found: os.stat_result, read: os.stat_result) -> bool:
     """Whether ``found`` is the file ``read`` was taken of, and neither of its times moved since.
     Unlike a file-hash entry (``file_hash_fields``) this counts a linked file's change time too."""
-    return file_hash_fields(found) == file_hash_fields(read) and (
+    return (
         found.st_ctime_ns == read.st_ctime_ns
+        and found.st_mtime_ns == read.st_mtime_ns
+        and found.st_size == read.st_size
+        and os.path.samestat(found, read)
     )
 
 
@@ -428,8 +432,8 @@ def known_file_hashes(
     members: listing.DirListing | None = None,
     *,
     cache_dir: pathlib.Path | None,
-    hashed: Mapping[pathlib.Path, os.stat_result],
-) -> list[tuple[pathlib.Path, os.stat_result, str]]:
+    hashed: Mapping[str, os.stat_result],
+) -> list[tuple[str, os.stat_result, str]]:
     """StateDB file-hash entries for an output a stage just committed, whose hash is known.
 
     ``members`` is a directory's listing. Nothing is read, so a file gets an entry only at a stat
@@ -445,28 +449,31 @@ def known_file_hashes(
     """
     if is_dir_hash(output_hash):
         assert members is not None, "a directory's files are named by its listing"
-        files = [(path / entry["relpath"], entry["hash"]) for entry in members["files"]]
+        top = os.fspath(path / "_")[:-1]  # what a Path puts before a member: nothing for "."
+        files = [(f"{top}{entry['relpath']}", entry["hash"]) for entry in members["files"]]
     else:
-        files = [(path, output_hash["hash"])]
-    entries = list[tuple[pathlib.Path, os.stat_result, str]]()
+        files = [(os.fspath(path), output_hash["hash"])]
+    # Each path is text: a Path per file costs several times the stat it is made for.
+    objects = None if cache_dir is None else os.fspath(cache_dir)
+    entries = list[tuple[str, os.stat_result, str]]()
     for file_path, file_hash in files:
         try:
-            file_stat = file_path.stat()
+            file_stat = os.stat(file_path)
         except OSError as error:
             logger.debug("No known-hash entry for %s; its stat failed: %s", file_path, error)
             continue
         hashed_stat = hashed.get(file_path)
         if hashed_stat is not None and os.path.samestat(hashed_stat, file_stat):
             entries.append((file_path, hashed_stat, file_hash))
-        elif cache_dir is not None and _is_same_file(
-            file_stat, get_cache_path(cache_dir, file_hash), disk.DISK
+        elif objects is not None and _is_same_file(
+            file_stat, f"{objects}/{file_hash[:2]}/{file_hash[2:]}", disk.DISK
         ):
             entries.append((file_path, file_stat, file_hash))
     return entries
 
 
 def deferred_file_hash_entries(
-    entries: Iterable[tuple[pathlib.Path, os.stat_result, str]],
+    entries: Iterable[tuple[str | os.PathLike[str], os.stat_result, str]],
 ) -> list[FileHashEntry]:
     """``entries`` as ``DeferredWrites`` file-hash entries, for a process that cannot write the
     StateDB to hand to one that can.
@@ -973,19 +980,19 @@ def hash_directory(
         except FileNotFoundError:
             continue  # File deleted between scan and hash
 
-    cached: list[str | None]
+    cached: list[tuple[pathlib.Path | None, str | None]]
     if state_db is not None:
         lookups = [(pathlib.Path(member.path), file_stat) for _, member, file_stat in stats]
         found = state_db.get_many(lookups)
-        cached = [found[member_path] for member_path, _ in lookups]
+        cached = [(member_path, found[member_path]) for member_path, _ in lookups]
     else:
-        cached = [None] * len(stats)
+        cached = [(None, None)] * len(stats)
 
     # The hashes read below go to the caller's ``pending``, or are saved here best-effort.
     saving = pending is None and state_db is not None and not state_db.readonly
     read = list[tuple[pathlib.Path, os.stat_result, str]]() if saving else pending
     manifest = list[DirManifestEntry]()
-    for (relpath, member, file_stat), file_hash in zip(stats, cached, strict=True):
+    for (relpath, member, file_stat), (key, file_hash) in zip(stats, cached, strict=True):
         if file_hash is None:
             recordable = read is not None and _outlast_change(file_stat)
             try:
@@ -993,7 +1000,7 @@ def hash_directory(
             except FileNotFoundError:
                 continue  # File deleted between scan and hash
             if recordable and unwritten and read is not None:
-                read.append((pathlib.Path(member.path), file_stat, file_hash))
+                read.append((key or pathlib.Path(member.path), file_stat, file_hash))
         # Re-read the link after hashing: a type lookup can fail after the listing, and
         # that error must not turn a partially read artifact into a valid hash.
         if member.linked and not is_artifact_member_content(
@@ -1805,9 +1812,10 @@ def staged_cache_file(cache_path: pathlib.Path) -> Generator[pathlib.Path]:
     Its prefix directory is made first, and made again where another process removed it after
     this run made it (``_staging_in``'s ``made``).
     """
-    config.make_dirs(cache_path.parent)
-    with _staging_in(cache_path.parent, made=True):
-        fd, name = tempfile.mkstemp(prefix=_CACHE_TEMP_PREFIX, dir=cache_path.parent)
+    prefix_dir = cache_path.parent  # a new Path at each read
+    config.make_dirs(prefix_dir)
+    with _staging_in(prefix_dir, made=True):
+        fd, name = tempfile.mkstemp(prefix=_CACHE_TEMP_PREFIX, dir=prefix_dir)
         os.close(fd)
         staged = pathlib.Path(name)
         try:
@@ -1967,8 +1975,8 @@ def copy_to_cache(
             if copied != key:
                 raise exceptions.CacheError(
                     f"{src} changed after pivot hashed it: it now hashes to {copied}, not "
-                    + f"{key}. Refusing to store it under the old key, and naming nothing. "
-                    + "Run the command again once the file is no longer being written."
+                    + f"{key}. Pivot recorded nothing for it. If a process that a stage left "
+                    + "behind still writes to the file, end it, then run the command again."
                 )
         os.chmod(staged, 0o555 if executable else 0o444)
         _ = publish_cache_object(staged, cache_path)
@@ -3434,7 +3442,7 @@ def publish_hashed_output(
     checkout_modes: list[CheckoutMode] | None = None,
     *,
     state_dir: pathlib.Path | None = None,
-    hashed_files: Mapping[pathlib.Path, os.stat_result] | None = None,
+    hashed_files: Mapping[str, os.stat_result] | None = None,
 ) -> None:
     """Copy an output whose hash is known into the cache, without linking the workspace path.
 
@@ -3454,7 +3462,7 @@ def publish_hashed_output(
             get_cache_path(cache_dir, hashed["hash"]),
             executable=hashed["isexec"],
             verify=True,
-            hashed=stats.get(path),
+            hashed=stats.get(os.fspath(path)),
         )
         return
     members = hashed["listing"]
@@ -3465,7 +3473,7 @@ def publish_hashed_output(
             get_cache_path(cache_dir, entry["hash"]),
             executable=entry["isexec"],
             verify=True,
-            hashed=stats.get(file_path),
+            hashed=stats.get(os.fspath(file_path)),
         )
     listing.store_object(cache_dir, hashed["record"]["hash"], hashed["data"])
     if effective_modes and effective_modes[0] == CheckoutMode.SYMLINK:
@@ -4889,7 +4897,7 @@ def _scan_entries(path: pathlib.Path) -> tuple[list[str], list[str]]:
 
 
 def _is_same_file(
-    file_stat: os.stat_result, cache_path: pathlib.Path, view: state_dir_mod.View
+    file_stat: os.stat_result, cache_path: str | os.PathLike[str], view: state_dir_mod.View
 ) -> bool:
     """Whether file_stat is the cache blob itself (a hardlink checkout), the blob read through
     ``view``. Cache blobs are read-only and never rewritten, so sharing the inode proves the

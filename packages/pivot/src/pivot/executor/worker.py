@@ -1483,7 +1483,7 @@ def _execute_stage(
                     # Hash and publish before the naming unit, so a large output's reading and
                     # copying holds no lock a waiting collection would turn into a stall for
                     # every other commit on the cache.
-                    hashed_files = dict[pathlib.Path, os.stat_result]()
+                    hashed_files = dict[str, os.stat_result]()
                     with stage_io.PIVOT_IO:
                         prepared = _prepare_outputs_with_store(
                             output_paths,
@@ -2833,7 +2833,7 @@ def _prepare_outputs_with_store(
     store: store_mod.WorkspaceStore,
     project_state_dir: pathlib.Path,
     hashed_dirs: dict[str, listing.HashedDirectory],
-    hashed_files: dict[pathlib.Path, os.stat_result],
+    hashed_files: dict[str, os.stat_result],
     claims: ownership.StageClaims | None = None,
     written: dict[types.ArtifactRef, ownership.StageMembers] | None = None,
 ) -> dict[types.ArtifactRef, types.FileHash | listing.HashedDirectory]:

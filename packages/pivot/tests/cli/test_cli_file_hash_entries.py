@@ -524,15 +524,38 @@ def test_known_file_hashes_skips_a_member_it_cannot_stat(
 
     monkeypatch.setattr(os, "stat", stat_eio_on_bad)
 
-    hashed = {path: real_stat(path) for path in (out / "good.txt", bad)}
+    hashed = {str(path): real_stat(path) for path in (out / "good.txt", bad)}
     skipped = cache.known_file_hashes(out, record, full, cache_dir=None, hashed=hashed)
     expected = cache.known_file_hashes(out, record, without_bad, cache_dir=None, hashed=hashed)
 
-    assert [path for path, _, _ in expected] == [out / "good.txt"]
-    assert [(str(path), file_hash) for path, _, file_hash in skipped] == [
-        (str(path), file_hash) for path, _, file_hash in expected
+    assert [path for path, _, _ in expected] == [str(out / "good.txt")]
+    assert [(path, file_hash) for path, _, file_hash in skipped] == [
+        (path, file_hash) for path, _, file_hash in expected
     ]
-    assert str(bad) not in {str(path) for path, _, _ in skipped}
+    assert str(bad) not in {path for path, _, _ in skipped}
+
+
+def test_known_file_hashes_finds_the_files_of_the_working_directory(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A member of ``Path(".")`` is recorded without the ``.``, and looked up so too."""
+    (tmp_path / "member.txt").write_bytes(b"made")
+    monkeypatch.chdir(tmp_path)
+    out = pathlib.Path()
+    read = list[tuple[pathlib.Path, os.stat_result, str]]()
+    hashed = cache.hash_directory(out, view=disk.DISK, published=None, pending=read)
+
+    known = cache.known_file_hashes(
+        out,
+        hashed["record"],
+        hashed["listing"],
+        cache_dir=None,
+        hashed={os.fspath(path): file_stat for path, file_stat, _ in read},
+    )
+
+    assert [(path, file_hash) for path, _, file_hash in known] == [
+        ("member.txt", xxhash.xxh64(b"made").hexdigest())
+    ]
 
 
 @pytest.mark.parametrize(

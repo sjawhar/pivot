@@ -1025,7 +1025,7 @@ This gives O(1) skip detection for unchanged files while remaining
 correct when files do change (content hash is the source of truth).
 Every write moves a file's change time as it begins, and no program can set it back, so
 the fast path also detects an edit in place that keeps the size and restores the
-modification time (`cp -p`, an unpacked archive, `touch -r`). A `chmod`, a `chown`, a
+modification time (`cp -p`, `tar --overwrite`, `touch -r`). A `chmod`, a `chown`, a
 rename and a new hard link move the change time too: after one, the file is read
 once again and its hash is the same.
 
@@ -1043,7 +1043,8 @@ Some writes can still go unseen, because they leave a file's times as they were:
 - a write call that began before Pivot read the file and still runs, such as one that saves a
   large array: the change time moves only as the call begins,
 - a second write through mapped memory (`mmap`, `numpy.memmap`) before the kernel has written
-  the page to disk,
+  the page to disk, and on tmpfs (`/dev/shm`, on many machines `/tmp`) the first one too where
+  the program read the page, or one near it, before,
 - an edit that sets the modification time back on a file system that keeps no change time (FAT,
   exFAT, sshfs).
 
@@ -1069,8 +1070,8 @@ or `cp -al`, which hard-links the database too, so the two share it. Pivot also
 finds an entry by the file's device and inode: a hard-linked output reuses the
 original's entry, after Pivot checks that the original path still names the same
 file, so `pivot status` in such a copy reads no output. A writable file that the copy
-hard-links is read once more in both, because the link moved its change time. Pivot looks a
-file up this way only on a filesystem that gives
+hard-links is read once more, because the link moved its change time: once for both where
+they share the database, else once in each. Pivot looks a file up this way only on a filesystem that gives
 each live file its own inode number on its device: ext2, ext3, ext4, XFS, Btrfs, F2FS and ZFS,
 or tmpfs only when mountinfo says `inode64`. On any other filesystem (FUSE mounts such as mergerfs
 or sshfs, NFS, overlayfs, tmpfs without `inode64`), and on systems without

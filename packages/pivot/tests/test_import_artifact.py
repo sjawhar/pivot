@@ -17,7 +17,7 @@ from pivot import config, exceptions, import_artifact, project
 from pivot.remote import config as remote_config
 from pivot.remote import keys, protocol
 from pivot.remote import storage as remote_mod
-from pivot.storage import state, track
+from pivot.storage import cache, state, track
 from tests import deep_input_support, helpers, recursion_gc_support
 
 if TYPE_CHECKING:
@@ -1364,6 +1364,7 @@ async def test_an_imported_file_written_at_once_is_read_again(
         save(state_dir, hashes, **how)
 
     mocker.patch.object(state, "save_file_hashes", autospec=True, side_effect=write_then_save)
+    predated = mocker.spy(cache, "predate")
     old_hash = xxhash.xxh64(b"old!").hexdigest()
     stale = 0
     for number in range(50):
@@ -1372,6 +1373,7 @@ async def test_an_imported_file_written_at_once_is_read_again(
         with state.StateDB(config.locate_state_dir(), readonly=True) as state_db:
             stale += state_db.get(path, path.stat()) == old_hash
     assert stale == 0, f"{stale} of 50 rewritten files kept the hash of the imported bytes"
+    assert predated.call_count == 50, "a write is not always as quick as the ones above"
 
 
 async def test_import_of_a_source_lock_without_bits_records_false(

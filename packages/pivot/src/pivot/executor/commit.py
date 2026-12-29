@@ -235,7 +235,7 @@ def _commit_stages(
                 types.ArtifactIdentity,
                 tuple[pathlib.Path, types.FileHash | listing.HashedDirectory],
             ]()
-            hashed_files = dict[pathlib.Path, os.stat_result]()
+            hashed_files = dict[str, os.stat_result]()
             output_failed = False
             for out in stage_outs:
                 identity_key = types.identity_key(out.identity)
