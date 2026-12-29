@@ -17,6 +17,7 @@ from pivot.storage import cache, mounts, regular_file, store
 from tests import helpers
 
 if TYPE_CHECKING:
+    import io
     import pathlib
 
     from pytest_mock import MockerFixture
@@ -68,15 +69,17 @@ def _helper_write_before_copy(
     monkeypatch: pytest.MonkeyPatch, output: pathlib.Path, names: list[str], text: str
 ) -> None:
     """Write ``text`` to the output once, just before the commit copies its first file."""
-    copy = regular_file.copy_regular_file
+    copy = regular_file.copy_open_file
     pending = [text]
 
-    def write_then_copy(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> os.stat_result:
+    def write_then_copy(
+        source: io.FileIO, src: str | os.PathLike[str], dst: str | os.PathLike[str]
+    ) -> None:
         if pending:
             _helper_write(output, names, pending.pop())
-        return copy(src, dst)
+        copy(source, src, dst)
 
-    monkeypatch.setattr(regular_file, "copy_regular_file", write_then_copy)
+    monkeypatch.setattr(regular_file, "copy_open_file", write_then_copy)
 
 
 @pytest.mark.parametrize(
@@ -164,13 +167,15 @@ def test_an_output_written_through_a_mapping_after_its_hash_is_not_stored(
     with output.open("r+b") as file:
         mapped = mmap.mmap(file.fileno(), 0)
     mapped[:6] = b"made!\n"
-    copy = regular_file.copy_regular_file
+    copy = regular_file.copy_open_file
 
-    def write_then_copy(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+    def write_then_copy(
+        source: io.FileIO, src: str | os.PathLike[str], dst: str | os.PathLike[str]
+    ) -> None:
         mapped[:6] = b"late!\n"
-        copy(src, dst)
+        copy(source, src, dst)
 
-    monkeypatch.setattr(regular_file, "copy_regular_file", write_then_copy)
+    monkeypatch.setattr(regular_file, "copy_open_file", write_then_copy)
 
     with pytest.raises(exceptions.CacheError, match="changed after pivot hashed it"):
         workspace.prepare_commit(ref, output)
@@ -190,17 +195,19 @@ def test_an_output_with_two_links_edited_and_set_back_after_its_hash_is_not_stor
     output.write_text("made\n")
     output.chmod(0o444)
     os.link(output, tmp_path / "second")
-    copy = regular_file.copy_regular_file
+    copy = regular_file.copy_open_file
 
-    def edit_then_copy(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> os.stat_result:
+    def edit_then_copy(
+        source: io.FileIO, src: str | os.PathLike[str], dst: str | os.PathLike[str]
+    ) -> None:
         before = output.stat()
         output.chmod(0o644)
         output.write_text("late\n")
         output.chmod(0o444)
         os.utime(output, ns=(before.st_atime_ns, before.st_mtime_ns))
-        return copy(src, dst)
+        copy(source, src, dst)
 
-    monkeypatch.setattr(regular_file, "copy_regular_file", edit_then_copy)
+    monkeypatch.setattr(regular_file, "copy_open_file", edit_then_copy)
 
     with pytest.raises(exceptions.CacheError, match="changed after pivot hashed it"):
         workspace.prepare_commit(ref, output)

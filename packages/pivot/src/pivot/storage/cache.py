@@ -2001,9 +2001,9 @@ def copy_to_cache(
     before its hash (``_is_unwritten_since``): ``hashed`` is the stat ``hash_file_through`` put in
     ``pending`` for it.
 
-    The source is copied by ``regular_file.copy_regular_file``, however it was hashed before,
-    so it is read by the rule ``regular_file.open_regular_file`` states: what was swapped in
-    since that is no regular file raises there, and nothing is published.
+    The source is opened by ``regular_file.open_regular_file``, however it was hashed before, so
+    it is read by the rule that states: what was swapped in since that is no regular file raises
+    there, and nothing is published.
 
     Raises:
         exceptions.CacheError: ``verify`` is set and the copy does not hash to the key.
@@ -2014,8 +2014,12 @@ def copy_to_cache(
         return
 
     with staged_cache_file(cache_path) as staged:
-        read = regular_file.copy_regular_file(src, staged)
-        if verify and (hashed is None or not _is_unwritten_since(src, read, hashed)):
+        with open(regular_file.open_regular_file(src), "rb", buffering=0) as source:
+            regular_file.copy_open_file(source, src, staged)
+            unwritten = (
+                verify and hashed is not None and _is_unwritten_since(source.fileno(), src, hashed)
+            )
+        if verify and not unwritten:
             key = cache_path.parent.name + cache_path.name
             copied, _ = hash_file(staged)
             if copied != key:
@@ -2028,32 +2032,21 @@ def copy_to_cache(
         _ = publish_cache_object(staged, cache_path)
 
 
-def _is_unwritten_since(path: pathlib.Path, copied: os.stat_result, hashed: os.stat_result) -> bool:
-    """Whether it is certain that nothing wrote to the file at ``path`` from just before its hash
-    was read until its bytes were copied. ``copied``, its stat then, still is ``hashed``, the one
-    from before its hash, and it is a file of which a writer would have been told
-    (``_has_writer``), or ``hashed`` would not have been recorded. Never on tmpfs, where a write
-    through ``mmap`` by a process that opened the file since can move no time."""
+def _is_unwritten_since(descriptor: int, path: pathlib.Path, hashed: os.stat_result) -> bool:
+    """Whether it is certain that nothing wrote to the file open as ``descriptor``, which was
+    opened at ``path``, from just before its hash was read until now, when its bytes are copied.
+    Its stat still is ``hashed``, the one from before its hash, and it is a file of which a writer
+    would have been told (``_has_writer``), or ``hashed`` would not have been recorded. Never on
+    tmpfs, where a write through ``mmap`` by a process that opened the file since can move no
+    time."""
     table = mounts.read_mounts()
-    if (
-        not is_unwritten(copied, hashed)
-        or hashed.st_dev in table["tmpfs"]
-        or not mounts.device_allowed(table, hashed.st_dev, path)
-    ):
-        return False
-    try:
-        # No check for a regular file: nothing is read, and the last stat below has to be its own
-        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
-    except OSError:
-        return False
-    try:
-        return (
-            _has_writer(descriptor, path) is False
-            # Last, for a writer that moved the times only after the bytes, and is gone since.
-            and is_unwritten(os.fstat(descriptor), hashed)
-        )
-    finally:
-        os.close(descriptor)
+    return (
+        hashed.st_dev not in table["tmpfs"]
+        and mounts.device_allowed(table, hashed.st_dev, path)
+        and _has_writer(descriptor, path) is False
+        # Last, for a writer that moved the times only after the bytes, and is gone since.
+        and is_unwritten(os.fstat(descriptor), hashed)
+    )
 
 
 # A link the filesystem cannot make (across devices, refused, or unsupported) falls through to
