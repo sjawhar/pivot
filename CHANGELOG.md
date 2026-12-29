@@ -35,6 +35,10 @@ https://github.com/sjawhar/pivot/releases
   the stage fails, and so does `pivot track`. Before, every later run and every project
   that shares the cache took such a copy for the output. One that an earlier version stored stays
   wrong.
+- A cache object that a program changed through an output that links to it is no longer restored
+  as the output: a warning names it, the stage runs again or `pivot pull` fetches it, and the
+  right file takes its place. `pivot checkout` and `pivot get` no longer hand it out, `pivot
+  push` no longer sends it, and `pivot verify` reports it.
 - The next run of a watch or a server reads a `code_deps` file of a `@no_fingerprint` stage again
   after an edit in place that keeps its size and sets its modification time back, and a watch no
   longer takes such an edit of an output for its own write.

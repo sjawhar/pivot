@@ -10,7 +10,7 @@ import pathlib
 from typing import TYPE_CHECKING
 
 from pivot import state_dir as state_dir_mod
-from pivot.storage import dir_entries, regular_file, resolution, view_permissions
+from pivot.storage import dir_entries, regular_file, resolution, view_permissions, written_since
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -26,6 +26,10 @@ def _no_bit(directory: pathlib.Path) -> bool:
 
 class Disk:
     """The run's view (``state_dir.View``): each read is the disk's own."""
+
+    def look(self, cache_object: str | os.PathLike[str]) -> written_since.Look:
+        """The mode of the cache object, and whether anything wrote to it since Pivot stored it."""
+        return written_since.look(cache_object)
 
     def removed(self, path: pathlib.Path) -> bool:
         del path

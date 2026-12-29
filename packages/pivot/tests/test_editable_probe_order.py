@@ -10,7 +10,7 @@ import pytest
 
 from pivot import path_walk, restored_archive, restored_load, restored_records, types, view_finder
 from pivot.storage import cache, lock, restore_record, workspace
-from tests import editable_finders
+from tests import editable_finders, helpers
 
 
 @pytest.mark.parametrize(
@@ -40,17 +40,13 @@ def test_each_editable_finder_keeps_its_own_answer_in_meta_path_order(
     )
     view = workspace.Foreseen.empty()
     files = tmp_path / "cache" / "files"
-    object_path = cache.get_cache_path(files, "0123456789abcdef")
-    object_path.parent.mkdir(parents=True)
-    object_path.write_bytes(b"VALUE = 2\n")
+    key = helpers.store_bytes(files, b"VALUE = 2\n")
     if form == "first-absent-second-restored":
         first_file.unlink()
         second_file.unlink()
         view.restore(
             second_file,
-            restore_record.Restored(
-                types.FileHash(hash="0123456789abcdef", isexec=False), None, size=1
-            ),
+            restore_record.Restored(types.FileHash(hash=key, isexec=False), None, size=1),
         )
     else:
         view.remove([second_file if form == "unrecognised-first" else first_file])

@@ -221,6 +221,34 @@ def test_verify_missing_dep_file_exits_1(
     assert "Missing deps" in result.output and "input.txt" in result.output
 
 
+def test_verify_names_an_output_whose_cache_object_changed(
+    mock_discovery: compose.Pipeline,
+    runner: click.testing.CliRunner,
+) -> None:
+    """The output is a file of its own and right; the object the cache keeps for it is not."""
+    _run_process(mock_discovery)
+    lock_data = _process_lock(mock_discovery).read(foresee=None)
+    assert lock_data is not None
+    (output_hash,) = lock_data["output_hashes"].values()
+    stored = cache.get_cache_path(
+        mock_discovery.root / ".pivot" / "cache" / "files", output_hash["hash"]
+    )
+    output = mock_discovery.root / _OUTPUT_REL
+    content = output.read_bytes()
+    output.unlink()
+    output.write_bytes(content)
+    before = runner.invoke(cli.cli, ["verify"])
+    assert before.exit_code == 0, before.output
+    stored.chmod(0o644)
+    stored.write_bytes(b"other bytes")
+
+    result = runner.invoke(cli.cli, ["verify"])
+
+    assert result.exit_code == 1, result.output
+    assert "Missing files:" in result.output
+    assert str(_OUTPUT_REL) in result.output
+
+
 def test_verify_never_run_exits_1(
     mock_discovery: compose.Pipeline,
     runner: click.testing.CliRunner,

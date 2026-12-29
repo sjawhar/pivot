@@ -67,7 +67,7 @@ def blob_hashes(
         if unlisted is not None:
             unlisted[hash_info["hash"]] = hash_info
         return {hash_info["hash"]}
-    if cache.resolve_cache_object_path(files_dir, hash_info["hash"]) is None:
+    if cache.resolve_cache_object_path(files_dir, hash_info["hash"], any_bytes=True) is None:
         if unstored is None:
             listing.store_object(files_dir, hash_info["hash"], listing.encode(members))
         elif isinstance(unstored, dict):

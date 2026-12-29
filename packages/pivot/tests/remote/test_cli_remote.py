@@ -13,6 +13,7 @@ from pivot.cli import helpers as cli_helpers
 from pivot.remote import sync as transfer
 from pivot.storage import state, track
 from pivot.types import TransferSummary
+from tests import helpers
 
 if TYPE_CHECKING:
     import click.testing
@@ -65,15 +66,12 @@ def test_push_dry_run(
         pathlib.Path(".git").mkdir()
         project.forget_root()
         cache_dir = tmp_path / ".pivot" / "cache"
-        for hash_ in ("abc123def4567890", "789abc456def0123"):
-            cached = cache_dir / "files" / hash_[:2] / hash_[2:]
-            cached.parent.mkdir(parents=True)
-            cached.write_text(hash_)
+        held, lacking = (
+            helpers.store_bytes(cache_dir / "files", content) for content in (b"held", b"lacking")
+        )
 
         mock_remote = mocker.MagicMock()
-        mock_remote.bulk_exists = mocker.AsyncMock(
-            return_value={"abc123def4567890": True, "789abc456def0123": False}
-        )
+        mock_remote.bulk_exists = mocker.AsyncMock(return_value={held: True, lacking: False})
         mocker.patch.object(config_mod, "locate_cache_dir", return_value=cache_dir)
         mocker.patch.object(
             transfer,
@@ -267,7 +265,7 @@ def test_fetch_dry_run_with_targets(
 
         mock_remote = mocker.MagicMock()
         mock_remote.bulk_exists = mocker.AsyncMock(
-            return_value={"hash2": True, "hash3": True, "hash4": False}
+            return_value={"2" * 16: True, "3" * 16: True, "4" * 16: False}
         )
         mocker.patch.object(config_mod, "locate_cache_dir", return_value=tmp_path / ".pivot/cache")
         mocker.patch.object(
@@ -275,16 +273,17 @@ def test_fetch_dry_run_with_targets(
             "create_remote_from_name",
             return_value=(mock_remote, "my-remote"),
         )
+        local = helpers.store_bytes(tmp_path / ".pivot/cache/files", b"local")
         mocker.patch.object(
-            transfer, "get_target_hashes", return_value={"hash1", "hash2", "hash3", "hash4"}
+            transfer, "get_target_hashes", return_value={local, "2" * 16, "3" * 16, "4" * 16}
         )
-        mocker.patch.object(transfer, "get_local_cache_hashes", return_value={"hash1"})
+        mocker.patch.object(transfer, "get_local_cache_hashes", return_value={local})
 
         result = runner.invoke(cli.cli, ["fetch", "--dry-run", "train_model"])
 
         assert result.exit_code == 1, result.output
         assert "Would fetch 2 file(s) from 'my-remote'" in result.output
-        assert "Cannot fetch hash4: remote 'my-remote' lacks it" in result.output
+        assert f"Cannot fetch {'4' * 16}: remote 'my-remote' lacks it" in result.output
 
 
 @pytest.mark.parametrize(
@@ -304,7 +303,6 @@ def test_untargeted_dry_run_counts_referenced_objects(
     """A dry run without targets counts the objects the .pvt files reference that the cache
     lacks and the remote lists: not an object the remote lists that nothing references, and
     not a referenced one the remote lacks, which checkout then reports missing."""
-    cached_hash = "a" * 16
     missing_hash = "b" * 16
     absent_hash = "c" * 16
     superseded_hash = "d" * 16
@@ -313,9 +311,7 @@ def test_untargeted_dry_run_counts_referenced_objects(
         pathlib.Path(".git").mkdir()
         project.forget_root()
         cache_dir = tmp_path / ".pivot" / "cache"
-        cached = cache_dir / "files" / cached_hash[:2] / cached_hash[2:]
-        cached.parent.mkdir(parents=True)
-        cached.write_text("cached")
+        cached_hash = helpers.store_bytes(cache_dir / "files", b"cached")
         for name, hash_ in (
             ("cached.txt", cached_hash),
             ("missing.txt", missing_hash),
@@ -475,15 +471,16 @@ def test_pull_dry_run_with_targets(
         )
 
         mock_remote = mocker.MagicMock()
-        mock_remote.bulk_exists = mocker.AsyncMock(return_value={"hash2": True, "hash3": True})
+        mock_remote.bulk_exists = mocker.AsyncMock(return_value={"2" * 16: True, "3" * 16: True})
         mocker.patch.object(config_mod, "locate_cache_dir", return_value=tmp_path / ".pivot/cache")
         mocker.patch.object(
             transfer,
             "create_remote_from_name",
             return_value=(mock_remote, "my-remote"),
         )
-        mocker.patch.object(transfer, "get_target_hashes", return_value={"hash1", "hash2", "hash3"})
-        mocker.patch.object(transfer, "get_local_cache_hashes", return_value={"hash1"})
+        local = helpers.store_bytes(tmp_path / ".pivot/cache/files", b"local")
+        mocker.patch.object(transfer, "get_target_hashes", return_value={local, "2" * 16, "3" * 16})
+        mocker.patch.object(transfer, "get_local_cache_hashes", return_value={local})
 
         result = runner.invoke(cli.cli, ["pull", "--dry-run", "train_model"])
 

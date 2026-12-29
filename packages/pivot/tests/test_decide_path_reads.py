@@ -819,12 +819,6 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         },
     },
     "storage/cache.py": {
-        "Published._download_publishes": {
-            "disk.DISK in disk.DISK.lexists(get_cache_path(cache_dir, key))": CACHE_OBJECTS
-        },
-        "Published.holds": {
-            "disk.DISK in disk.DISK.lexists(get_cache_path(cache_dir, content_hash))": CACHE_OBJECTS
-        },
         "Published.file_bytes": {
             "workspace_mod.read_bytes(disk.DISK, path, None)": CACHE_OBJECTS,
             "disk.DISK in workspace_mod.read_bytes(disk.DISK, path, None)": CACHE_OBJECTS,
@@ -863,6 +857,17 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
             "disk.DISK in disk.DISK.access(checkout.target, os.R_OK | os.W_OK)": CACHE_OBJECTS,
             "disk.DISK in disk.DISK.stat(source)": CACHE_OBJECTS,
         },
+        "_hash_at": {"hash_file(pathlib.Path(path))": CACHE_OBJECTS},
+        "_holds": {
+            "hash_file(pathlib.Path(path))": CACHE_OBJECTS,
+            "disk.DISK in disk.DISK.look(path)": CACHE_OBJECTS,
+            "disk.DISK in disk.DISK.stat(pathlib.Path(path))": CACHE_OBJECTS,
+        },
+        "_is_stored": {
+            "disk.DISK in disk.DISK.look(f'{os.fspath(cache_dir)}/{file_hash[:2]}/{file_hash[2:]}')": CACHE_OBJECTS
+        },
+        "_takes_a_download": {"disk.DISK in disk.DISK.lexists(cache_path)": CACHE_OBJECTS},
+        "is_damaged_object": {"disk.DISK in disk.DISK.look(cache_path)": CACHE_OBJECTS},
         "_is_cache_object_path": {"disk.DISK in disk.DISK.lstat(path)": CACHE_OBJECTS},
         "_links_to_object": {
             "cache_path.resolve()": NOT_PREDICTED,
@@ -1251,6 +1256,7 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         "Disk.entries_unsorted": {"dir_entries.scandir_listed(directory)": VIEW_HELPER},
         "Disk.lexists": {"os.path.lexists(path)": VIEW},
         "Disk.listdir": {"os.scandir(directory)": VIEW},
+        "Disk.look": {"written_since.look(cache_object)": VIEW_HELPER},
         "Disk.lstat": {"os.lstat(path)": VIEW},
         "Disk.open_regular": {"regular_file.open_regular_file(path)": VIEW},
         "Disk.read_only": {"view_permissions.mount_read_only(path)": VIEW_HELPER},

@@ -1041,12 +1041,11 @@ def _helper_turned_entry(
     entry = tmp_path.resolve() / "search" / "lib"
     entry.parent.mkdir()
     cache_root = tmp_path.resolve() / "cache"
-    zip_hash, module_hash = "abcdef0123456789", "1111222233334444"
+    data = _helper_archive(tmp_path / "made.zip")
+    zip_hash = helpers.store_bytes(cache_root, data)
+    module_hash = helpers.store_bytes(cache_root, b"VALUE = 3\n")
     archive = cache.get_cache_path(cache_root, zip_hash)
-    size = len(_helper_archive(archive))
-    module = cache.get_cache_path(cache_root, module_hash)
-    module.parent.mkdir(parents=True, exist_ok=True)
-    module.write_text("VALUE = 3\n")
+    size = len(data)
     view = workspace.Foreseen.empty()
     stores = lock.ForeseenStores(cache.Published(cache_root), view)
     if on_disk == "zip":

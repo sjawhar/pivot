@@ -603,7 +603,8 @@ async def _read_row_listings(
     download, a listing whose staging in the cache meets a problem, as reads through it tell
     (``cache.staging_problem``), is not read, and fails as the download of it fails; and one at
     whose path in the cache an entry stands is read, and not held, as the download keeps that
-    entry."""
+    entry, unless it is a changed object, which the download replaces
+    (``cache.is_damaged_object``)."""
     problems = dict[str, OSError]()
     if prediction is not None:
         for content_hash in listed.lacking:
@@ -643,10 +644,9 @@ async def _read_row_listings(
     held = {
         content_hash: listed_read
         for content_hash, listed_read in read.items()
-        if not (
-            prediction is not None
-            and prediction.lexists(cache.get_cache_path(cache_dir, content_hash))
-        )
+        if prediction is None
+        or not prediction.lexists(cache.get_cache_path(cache_dir, content_hash))
+        or cache.is_damaged_object(cache.get_cache_path(cache_dir, content_hash))
     }
     return held, landed, miss
 

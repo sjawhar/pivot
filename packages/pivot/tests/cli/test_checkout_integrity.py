@@ -13,6 +13,7 @@ import pytest
 from conftest import isolated_pivot_dir
 from pivot import cli
 from pivot.storage import cache, disk, track
+from tests import helpers
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -57,10 +58,17 @@ def test_unreadable_pvt_fails_naming_the_sidecar(
 
 
 @pytest.mark.parametrize("mode", ["copy", "hardlink", "symlink"])
+@pytest.mark.parametrize(
+    ("hidden", "named"),
+    [(False, "was changed outside Pivot"), (True, "recorded listing")],
+    ids=["ordinary", "hidden"],
+)
 def test_checkout_refuses_directory_with_wrong_cached_content(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path, mode: str
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, mode: str, hidden: bool, named: str
 ) -> None:
-    """A successful file operation does not prove the directory holds its recorded bytes."""
+    """A successful file operation does not prove the directory holds its recorded bytes. An
+    object whose change shows counts as missing; the check of the staged directory finds one
+    whose change is ``hidden``."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         payload = root / "payload"
         payload.mkdir()
@@ -78,15 +86,15 @@ def test_checkout_refuses_directory_with_wrong_cached_content(
             view=disk.DISK,
         )
         damaged = cache.get_cache_path(root / ".pivot/cache/files", members["files"][0]["hash"])
-        damaged.chmod(0o644)
-        damaged.write_text("tampered")  # Same size, different hash.
+        # Same size, different hash
+        helpers.write_in_place(damaged, b"tampered", hidden=hidden)
         shutil.rmtree(payload)
 
         result = runner.invoke(cli.cli, ["checkout", "--all", "--force", "--checkout-mode", mode])
 
         assert result.exit_code == 1, result.output
         assert "payload" in result.output
-        assert "recorded listing" in result.output
+        assert named in result.output
         assert "Restored" not in result.output
         assert not payload.exists(), "A failed restore must not publish its staging directory"
         assert not list(root.glob(".pivot_restore_*"))

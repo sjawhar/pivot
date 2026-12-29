@@ -11,6 +11,7 @@ from pivot.remote import blobs, sync
 from pivot.show import data, metrics
 from pivot.storage import cache, listing
 from pivot.types import DirManifestEntry
+from tests import helpers
 
 if TYPE_CHECKING:
     import pathlib
@@ -42,9 +43,10 @@ def test_data_cache_reader_uses_legacy_cache_object(
     set_project_root: pathlib.Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     _configure_state_dir(set_project_root)
-    _legacy_cache_file(set_project_root, "id,value\n1,old\n")
+    legacy = set_project_root / ".pivot" / "cache" / "files"
+    file_hash = helpers.store_bytes(legacy, b"id,value\n1,old\n")
 
-    restored = data.restore_data_from_cache("data.csv", _HASH)
+    restored = data.restore_data_from_cache("data.csv", file_hash)
 
     assert restored is not None
     assert restored.read_text() == "id,value\n1,old\n"
@@ -56,9 +58,12 @@ def test_metrics_cache_reader_uses_legacy_cache_object(
     set_project_root: pathlib.Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     _configure_state_dir(set_project_root)
-    _legacy_cache_file(set_project_root, '{"score": 1}\n')
+    legacy = set_project_root / ".pivot" / "cache" / "files"
+    file_hash = helpers.store_bytes(legacy, b'{"score": 1}\n')
 
-    found = metrics.collect_metrics_from_head(["metrics/test.json"], {"metrics/test.json": _HASH})
+    found = metrics.collect_metrics_from_head(
+        ["metrics/test.json"], {"metrics/test.json": file_hash}
+    )
 
     assert found == {"metrics/test.json": {"score": 1}}
     assert "holds stage locks or cache objects of this project" in caplog.text

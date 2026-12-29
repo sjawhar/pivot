@@ -957,7 +957,8 @@ def test_commit_refused_at_a_tree_it_cannot_repair_gives_the_commands_that_remov
 ) -> None:
     """With ``symlink`` first, `pivot commit` of demo/tree publishes and marks its tree. The
     tree then loses its mark and its member value.txt, whose cache object then holds other bytes
-    of the same size (changed in place outside Pivot), and the output is written again with the
+    of the same size (changed in place outside Pivot, its mode and time put back, so that the
+    change does not show), and the output is written again with the
     bytes its listing records: the commit's repair cannot make the tree whole, so the commit
     fails, naming the tree, saying to remove it and giving the three commands that do, and
     leaves the output as written and the lock as it was. Each command exits 0; the next commit
@@ -968,9 +969,7 @@ def test_commit_refused_at_a_tree_it_cannot_repair_gives_the_commands_that_remov
         cache._tree_layout_marker(tree).unlink()
         with helpers.writable_directory(tree):
             (tree / "value.txt").unlink()
-        cache_object.chmod(0o644)
-        cache_object.write_text("OMEGA")
-        cache_object.chmod(0o444)
+        helpers.write_in_place(cache_object, b"OMEGA", hidden=True)
         out = _helper_write_tree_output(root)
         lock_before = _helper_lock_bytes(root, "tree")
 

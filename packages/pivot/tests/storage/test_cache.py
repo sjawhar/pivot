@@ -3093,7 +3093,7 @@ def test_directory_output_restore_isexec_mismatch_without_copy_fallback_raises(
 
     cache_dir = tmp_path / "cache"
     content = b"#!/bin/sh\necho hi\n"
-    file_hash = "a1b2c3d4e5f6a7b8"
+    file_hash = xxhash.xxh64(content).hexdigest()
     cache_path = cache.get_cache_path(cache_dir, file_hash)
     cache_path.parent.mkdir(parents=True)
     cache_path.write_bytes(content)
@@ -3365,7 +3365,9 @@ def test_copy_to_cache_skips_if_exists(tmp_path: pathlib.Path) -> None:
     """copy_to_cache is idempotent - skips if cache path exists."""
     src = tmp_path / "source.txt"
     src.write_text("content")
-    cache_path = tmp_path / "cache" / "ab" / "cdef"
+    cache_path = cache.get_cache_path(
+        tmp_path / "cache", xxhash.xxh64(b"existing content").hexdigest()
+    )
     cache_path.parent.mkdir(parents=True)
 
     # Create existing cache entry
@@ -3384,7 +3386,7 @@ def test_copy_to_cache_keeps_a_non_executable_object_when_executable_requested(
     non-executable file with the same bytes) is kept when an executable copy of the same bytes
     is cached: a symlink checkout of that other file reads its mode through the object's name,
     and a hardlink checkout may be linking the object right then."""
-    cache_path = tmp_path / "cache" / "ab" / "cdef"
+    cache_path = cache.get_cache_path(tmp_path / "cache", xxhash.xxh64(b"content").hexdigest())
     cache_path.parent.mkdir(parents=True)
     cache_path.write_bytes(b"content")
     cache_path.chmod(0o444)
@@ -3405,7 +3407,7 @@ def test_copy_to_cache_leaves_executable_object_alone_when_non_executable_reques
 ) -> None:
     """An object already cached executable is never demoted by a later non-executable
     request."""
-    cache_path = tmp_path / "cache" / "ab" / "cdef"
+    cache_path = cache.get_cache_path(tmp_path / "cache", xxhash.xxh64(b"content").hexdigest())
     cache_path.parent.mkdir(parents=True)
     cache_path.write_bytes(b"content")
     cache_path.chmod(0o555)
@@ -3530,7 +3532,7 @@ def test_copy_to_cache_without_hard_links(
     an existing one is kept."""
     src = tmp_path / "out.txt"
     src.write_text("content")
-    cache_path = tmp_path / "cache" / "ab" / "cdef0123456789"
+    cache_path = cache.get_cache_path(tmp_path / "cache", xxhash.xxh64(b"content").hexdigest())
     inode = None
     if existing_mode is not None:
         cache_path.parent.mkdir(parents=True)
@@ -5015,7 +5017,7 @@ def test_restore_directory_rejects_path_traversal(tmp_path: pathlib.Path) -> Non
     # Create a malicious listing member with path traversal.
     listing_entry = DirManifestEntry(
         relpath="../../../etc/passwd",  # Path traversal attempt
-        hash="b" * cache.XXHASH64_HEX_LENGTH,
+        hash=xxhash.xxh64(b"fake content").hexdigest(),
         size=100,
         isexec=False,
     )
@@ -5023,7 +5025,7 @@ def test_restore_directory_rejects_path_traversal(tmp_path: pathlib.Path) -> Non
     malicious_hash = DirHash(hash="a" * cache.XXHASH64_HEX_LENGTH, size=100, nfiles=1)
 
     # First, create the cache file so we get past the cache-presence check.
-    cache_path = cache.get_cache_path(cache_dir, "b" * cache.XXHASH64_HEX_LENGTH)
+    cache_path = cache.get_cache_path(cache_dir, listing_entry["hash"])
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     cache_path.write_text("fake content")
     os.chmod(cache_path, 0o444)

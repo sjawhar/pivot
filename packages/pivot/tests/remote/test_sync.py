@@ -13,6 +13,7 @@ from pivot.storage import cache as cache_mod
 from pivot.storage import listing, lock, store, track
 from pivot.storage import state as state_mod
 from pivot.types import DirManifestEntry, FileHash, LockData, TransferResult
+from tests import helpers
 
 if TYPE_CHECKING:
     from pytest_mock import MockerFixture
@@ -208,10 +209,7 @@ async def test_push_fails_a_directory_at_a_cache_path(
     files_dir = cache_dir / "files"
 
     # Create a file cache entry
-    file_hash = "1111111111111111"
-    file_cache = files_dir / file_hash[:2] / file_hash[2:]
-    file_cache.parent.mkdir(parents=True)
-    file_cache.write_text("file content")
+    file_hash = helpers.store_bytes(files_dir, b"file content")
 
     # Create a directory at a cache key; the cache stores directory trees elsewhere.
     dir_hash = "aaaaaaaaaaaaaaaa"

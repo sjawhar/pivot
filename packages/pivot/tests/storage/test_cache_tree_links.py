@@ -1291,11 +1291,10 @@ def test_an_object_whose_bytes_changed_outside_pivot_never_leaves_a_symlink_comm
     tmp_path: pathlib.Path,
 ) -> None:
     """The object of ``sub/f.txt`` holds other bytes than its key says, changed outside Pivot
-    (a hardlink checkout's file edited in place, which "Checkout Modes" says changes the cache),
-    and a symlink-first commit then publishes an output whose ``sub/f.txt`` holds the listed
-    bytes: the commit links the output to its tree, whose ``sub/f.txt`` is a private copy of the
-    output's file with its listed mode, ``run.sh`` is still a link of its object, and the
-    changed object keeps its bytes and its mode."""
+    (a hardlink checkout's file edited in place), and a symlink-first commit then publishes an
+    output whose ``sub/f.txt`` holds the listed bytes: the commit puts the right object in the
+    changed one's place and links the output to its tree, whose files are links of their
+    objects."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     out = _helper_output(tmp_path)
     hashed = cache.hash_directory(out, cache_dir=cache_dir, view=disk.DISK, published=None)
@@ -1308,22 +1307,17 @@ def test_an_object_whose_bytes_changed_outside_pivot_never_leaves_a_symlink_comm
 
     tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
     assert out.resolve() == tree.resolve()
-    _helper_assert_copy(tree / "sub" / "f.txt", changed, executable=False, content=_DATA)
+    assert _helper_state(changed) == (stat.S_IFREG | 0o444, _DATA)
+    assert _helper_inode(tree / "sub" / "f.txt") == _helper_inode(changed)
     assert _helper_inode(tree / "run.sh") == _helper_inode(objects["run.sh"])
-    assert _helper_state(changed) == (stat.S_IFREG | 0o444, _CHANGED)
 
 
-def test_row23_a_repair_over_an_object_whose_bytes_changed_fails_until_the_tree_is_removed(
+def test_a_repair_over_an_object_whose_bytes_changed_puts_the_right_object_back(
     tmp_path: pathlib.Path,
 ) -> None:
     """An unmarked tree missing ``sub/f.txt``, whose object's bytes then changed outside Pivot:
-    the commit's repair places the changed object, the tree's hash check fails, and the commit
-    raises ``exceptions.CacheRestoreError`` saying to remove the tree, which stays unmarked,
-    and leaves the output as the stage wrote it. The three commands the message gives, those of
-    "Deleting a project" in ``docs/concepts/caching.md`` given the tree, then an ``rm -f`` of the
-    tree's marker, each exit 0 and remove the tree, and the object keeps its bytes and its mode.
-    The next commit then publishes the tree with ``sub/f.txt`` a private copy of the output's
-    file, and the object still keeps its bytes and its mode."""
+    the next commit of the listed bytes puts the right object back, repairs the tree from it,
+    marks the tree and links the output to it."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     first = _helper_output(tmp_path, "first")
     hashed = cache.hash_directory(first, cache_dir=cache_dir, view=disk.DISK, published=None)
@@ -1337,26 +1331,13 @@ def test_row23_a_repair_over_an_object_whose_bytes_changed_fails_until_the_tree_
     second_hashed = cache.hash_directory(
         second, cache_dir=cache_dir, view=disk.DISK, published=None
     )
-    written = _helper_written(second)
-
-    with pytest.raises(exceptions.CacheRestoreError) as refused:
-        _helper_commit(second, second_hashed, cache_dir, state_dir)
-
-    message = str(refused.value)
-    assert "remove the tree" in message
-    assert str(tree) in message
-    assert not cache._tree_layout_marker(tree).exists()
-    assert _helper_written(second) == written, "a refusal leaves the output as the stage wrote it"
-
-    helpers.run_refusal_commands(message, tree)
-
-    assert _helper_state(changed) == (stat.S_IFREG | 0o444, _CHANGED)
 
     _helper_commit(second, second_hashed, cache_dir, state_dir)
 
     assert second.resolve() == tree.resolve()
-    _helper_assert_copy(tree / "sub" / "f.txt", changed, executable=False, content=_DATA)
-    assert _helper_state(changed) == (stat.S_IFREG | 0o444, _CHANGED)
+    assert cache._tree_layout_marker(tree).exists()
+    assert (tree / "sub" / "f.txt").read_bytes() == _DATA
+    assert _helper_state(changed) == (stat.S_IFREG | 0o444, _DATA)
 
 
 def test_row25_a_tree_marked_for_another_listing_fails_the_commit_until_tree_and_marker_are_removed(
@@ -1529,15 +1510,13 @@ def test_a_marked_tree_shows_an_object_changed_outside_pivot(tmp_path: pathlib.P
     assert _helper_mode(restored / "run.sh") == 0o444
 
 
-def test_row24_a_marked_tree_shows_an_object_whose_bytes_changed_after_the_publish(
+def test_a_marked_tree_is_not_linked_once_an_objects_bytes_changed_and_a_commit_repairs_it(
     tmp_path: pathlib.Path,
 ) -> None:
     """A marked tree whose member ``sub/f.txt`` is a link of its object, and the object's bytes
-    then changed outside Pivot: a symlink restore links the tree, which is not checked again,
-    and ``sub/f.txt`` reads the changed bytes, since the member is the object's file. A
-    symlink-first commit of a second output holding the listed bytes then links that output to
-    the tree, again with no check, so its ``sub/f.txt`` reads the changed bytes too; the changed
-    object keeps its bytes and its mode, and the tree stays marked."""
+    then changed outside Pivot: a symlink restore restores nothing, since the tree and the object
+    both hold the changed bytes. A symlink-first commit of a second output holding the listed
+    bytes then repairs the object and the tree, and links that output to it."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     out = _helper_output(tmp_path)
     hashed = cache.hash_directory(out, cache_dir=cache_dir, view=disk.DISK, published=None)
@@ -1548,13 +1527,11 @@ def test_row24_a_marked_tree_shows_an_object_whose_bytes_changed_after_the_publi
     _helper_change_object(changed)
     out.unlink()
 
-    assert cache.restore_from_cache(
+    assert not cache.restore_from_cache(
         out, hashed["record"], cache_dir, checkout_modes=_SYMLINK, state_dir=state_dir
     )
 
-    assert out.is_symlink()
-    assert out.resolve() == tree.resolve()
-    assert (out / "sub" / "f.txt").read_bytes() == _CHANGED
+    assert not os.path.lexists(out)
 
     second = _helper_output(tmp_path, "second")
     second_hashed = cache.hash_directory(
@@ -1564,10 +1541,9 @@ def test_row24_a_marked_tree_shows_an_object_whose_bytes_changed_after_the_publi
 
     _helper_commit(second, second_hashed, cache_dir, state_dir)
 
-    assert second.is_symlink()
     assert second.resolve() == tree.resolve()
-    assert (second / "sub" / "f.txt").read_bytes() == _CHANGED
-    assert _helper_state(changed) == (stat.S_IFREG | 0o444, _CHANGED)
+    assert (second / "sub" / "f.txt").read_bytes() == _DATA
+    assert _helper_state(changed) == (stat.S_IFREG | 0o444, _DATA)
     assert cache._tree_layout_marker(tree).exists()
 
 

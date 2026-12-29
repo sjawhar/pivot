@@ -28,7 +28,7 @@ from pivot.types import (
     RowChange,
     SchemaChange,
 )
-from tests import deep_input_support, recursion_gc_support
+from tests import deep_input_support, helpers, recursion_gc_support
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -1734,12 +1734,7 @@ def test_restore_data_from_cache(
     set_project_root: Path,
 ) -> None:
     """Restore data file from cache."""
-    # Use valid 16-character xxhash64 format (hash validation requires it)
-    file_hash = "abc1234567890def"
-    cache_dir = tmp_path / ".pivot" / "cache" / "files" / file_hash[:2]
-    cache_dir.mkdir(parents=True)
-    cached_file = cache_dir / file_hash[2:]
-    cached_file.write_text("id,name\n1,alice\n")
+    file_hash = helpers.store_bytes(tmp_path / ".pivot" / "cache" / "files", b"id,name\n1,alice\n")
 
     temp_path = data.restore_data_from_cache("data.csv", file_hash)
 

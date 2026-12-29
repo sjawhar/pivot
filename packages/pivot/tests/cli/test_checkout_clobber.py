@@ -9,10 +9,14 @@ import pathlib
 import time
 from typing import TYPE_CHECKING
 
+import pytest
+import xxhash
+
 from pivot import cli, config, project, types
 from pivot.cli import _checkout_restore
 from pivot.remote import storage as remote_storage
 from pivot.storage import cache, disk, listing, ownership, state, track
+from tests import helpers
 
 if TYPE_CHECKING:
     import click.testing
@@ -186,6 +190,61 @@ def test_checkout_only_missing_refuses_update_when_a_file_holds_an_uncached_edit
     assert (data_dir / "a.txt").read_text() == "one\n"
     assert (data_dir / "b.txt").read_text() == "two EDITED\n"
     assert not (data_dir / "c.txt").exists(), "A refused checkout must not restore anything"
+
+
+@pytest.mark.parametrize("mode", ["copy", "hardlink", "symlink"])
+def test_checkout_only_missing_names_an_edit_made_through_any_checkout(
+    mock_discovery: PipelineLike, runner: click.testing.CliRunner, mode: str
+) -> None:
+    """An edit through a link changes the cache object too, so the shared file proves nothing: the
+    checkout names the edit, keeps it, and records no hash that the file no longer has."""
+    root = project.get_project_root()
+    data_dir = _helper_track_directory(root)
+    cache.remove_output(data_dir)
+    restored = runner.invoke(cli.cli, ["checkout", "--checkout-mode", mode, "data/ext"])
+    assert restored.exit_code == 0, restored.output
+    member = data_dir / "b.txt"
+    kind = "symlink" if member.is_symlink() else ("copy", "hardlink")[member.stat().st_nlink > 1]
+    assert kind == mode
+    helpers.write_in_place(member, b"two EDITED\n", hidden=False)
+
+    result = runner.invoke(
+        cli.cli, ["checkout", "--only-missing", "--checkout-mode", mode, "data/ext"]
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "'ext' has local changes that are not in the cache: b.txt. Use --force" in result.output
+    assert member.read_text() == "two EDITED\n"
+    with state.open_readonly(root / ".pivot", create=False) as state_db:
+        found, _ = cache.hash_file(member, state_db)
+    assert found == xxhash.xxh64(b"two EDITED\n").hexdigest()
+
+
+@pytest.mark.parametrize("mode", ["hardlink", "symlink"])
+def test_checkout_only_missing_fills_no_file_from_a_changed_object(
+    mock_discovery: PipelineLike, runner: click.testing.CliRunner, mode: str
+) -> None:
+    """An edit through another output's link changed the object of a file that is gone here. A copy
+    of it would be the edit under the old hash, so the file stays missing."""
+    root = project.get_project_root()
+    data_dir = _helper_track_directory(root)
+    cache.remove_output(data_dir)
+    restored = runner.invoke(cli.cli, ["checkout", "--checkout-mode", mode, "data/ext"])
+    assert restored.exit_code == 0, restored.output
+    other = root / "other.txt"
+    other.hardlink_to((data_dir / "b.txt").resolve())
+    (data_dir / "b.txt").unlink()
+    command = ["checkout", "--only-missing", "--checkout-mode", mode, "data/ext"]
+    filled = runner.invoke(cli.cli, command)
+    assert (filled.exit_code, (data_dir / "b.txt").read_text()) == (0, "two\n"), filled.output
+    (data_dir / "b.txt").unlink()
+    helpers.write_in_place(other, b"two EDITED\n", hidden=False)
+
+    result = runner.invoke(cli.cli, command)
+
+    assert result.exit_code == 1, result.output
+    assert not os.path.lexists(data_dir / "b.txt")
+    assert (data_dir / "a.txt").read_text() == "one\n"
 
 
 def test_checkout_only_missing_refuses_untracked_entries_when_replacing_directory(

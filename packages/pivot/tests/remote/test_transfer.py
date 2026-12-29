@@ -25,6 +25,7 @@ from pivot.types import (
     RemoteStatus,
     TransferResult,
 )
+from tests import helpers
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -417,9 +418,7 @@ async def test_push_async_all_already_on_remote(lock_project: Path, mocker: Mock
     state_dir = lock_project / ".pivot"
     files_dir = cache_dir / "files"
 
-    hash1 = "ab" + "c" * 14
-    (files_dir / "ab").mkdir(parents=True)
-    (files_dir / "ab" / ("c" * 14)).write_text("content1")
+    hash1 = helpers.store_bytes(files_dir, b"content1")
 
     mock_remote = mocker.Mock(spec=remote_mod.S3Remote)
     # Set explicitly: an unset answer is a truthy MagicMock for every hash
@@ -440,9 +439,7 @@ async def test_push_async_uploads_missing(lock_project: Path, mocker: MockerFixt
     state_dir = lock_project / ".pivot"
     files_dir = cache_dir / "files"
 
-    hash1 = "ab" + "c" * 14
-    (files_dir / "ab").mkdir(parents=True)
-    (files_dir / "ab" / ("c" * 14)).write_text("content1")
+    hash1 = helpers.store_bytes(files_dir, b"content1")
 
     mock_remote = mocker.Mock(spec=remote_mod.S3Remote)
     mock_state = mocker.Mock(spec=state_mod.StateDB)
@@ -467,9 +464,7 @@ async def test_push_async_handles_failures(lock_project: Path, mocker: MockerFix
     state_dir = lock_project / ".pivot"
     files_dir = cache_dir / "files"
 
-    hash1 = "ab" + "c" * 14
-    (files_dir / "ab").mkdir(parents=True)
-    (files_dir / "ab" / ("c" * 14)).write_text("content1")
+    hash1 = helpers.store_bytes(files_dir, b"content1")
 
     mock_remote = mocker.Mock(spec=remote_mod.S3Remote)
     mock_state = mocker.Mock(spec=state_mod.StateDB)
@@ -493,9 +488,7 @@ async def test_push_async_with_stages(lock_project: Path, mocker: MockerFixture)
     state_dir = lock_project / ".pivot"
     files_dir = cache_dir / "files"
 
-    hash1 = "ab" + "c" * 14
-    (files_dir / "ab").mkdir(parents=True)
-    (files_dir / "ab" / ("c" * 14)).write_text("content1")
+    hash1 = helpers.store_bytes(files_dir, b"content1")
 
     _helper_write_lock(state_dir, "my_stage", outs={None: FileHash(hash=hash1, isexec=False)})
 
@@ -550,9 +543,7 @@ async def test_pull_async_all_already_local(lock_project: Path, mocker: MockerFi
     state_dir = lock_project / ".pivot"
     files_dir = cache_dir / "files"
 
-    hash1 = "ab" + "c" * 14
-    (files_dir / "ab").mkdir(parents=True)
-    (files_dir / "ab" / ("c" * 14)).write_text("content1")
+    hash1 = helpers.store_bytes(files_dir, b"content1")
 
     _helper_write_lock(state_dir, "my_stage", outs={None: FileHash(hash=hash1, isexec=False)})
 
@@ -832,16 +823,8 @@ async def test_push_async_integration(
     files_dir = cache_dir / "files"
     files_dir.mkdir(parents=True)
 
-    hash1 = "ab" + "c" * 14
-    hash2 = "de" + "f" * 14
-
-    cache_path1 = cache_mod.get_cache_path(files_dir, hash1)
-    cache_path1.parent.mkdir(parents=True, exist_ok=True)
-    cache_path1.write_bytes(b"content1")
-
-    cache_path2 = cache_mod.get_cache_path(files_dir, hash2)
-    cache_path2.parent.mkdir(parents=True, exist_ok=True)
-    cache_path2.write_bytes(b"content2")
+    hash1 = helpers.store_bytes(files_dir, b"content1")
+    helpers.store_bytes(files_dir, b"content2")
 
     state_dir.mkdir(parents=True, exist_ok=True)
     state_db = state_mod.StateDB(state_dir)
@@ -1285,9 +1268,7 @@ async def test_push_url_change_clears_index(lock_project: Path, mocker: MockerFi
     state_dir = lock_project / ".pivot"
     files_dir = cache_dir / "files"
 
-    hash1 = "ab" + "c" * 14
-    (files_dir / "ab").mkdir(parents=True)
-    (files_dir / "ab" / ("c" * 14)).write_text("content1")
+    hash1 = helpers.store_bytes(files_dir, b"content1")
 
     mock_remote = mocker.Mock(spec=remote_mod.S3Remote)
     mock_remote.url = "s3://bucket/new-prefix"
@@ -1314,9 +1295,7 @@ async def test_push_first_use_sets_url_without_clear(
     state_dir = lock_project / ".pivot"
     files_dir = cache_dir / "files"
 
-    hash1 = "ab" + "c" * 14
-    (files_dir / "ab").mkdir(parents=True)
-    (files_dir / "ab" / ("c" * 14)).write_text("content1")
+    hash1 = helpers.store_bytes(files_dir, b"content1")
 
     mock_remote = mocker.Mock(spec=remote_mod.S3Remote)
     mock_remote.url = "s3://bucket/prefix"
@@ -1341,9 +1320,7 @@ async def test_push_same_url_no_clear(lock_project: Path, mocker: MockerFixture)
     state_dir = lock_project / ".pivot"
     files_dir = cache_dir / "files"
 
-    hash1 = "ab" + "c" * 14
-    (files_dir / "ab").mkdir(parents=True)
-    (files_dir / "ab" / ("c" * 14)).write_text("content1")
+    hash1 = helpers.store_bytes(files_dir, b"content1")
 
     mock_remote = mocker.Mock(spec=remote_mod.S3Remote)
     mock_remote.url = "s3://bucket/prefix"

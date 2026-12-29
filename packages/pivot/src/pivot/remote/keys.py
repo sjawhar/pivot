@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, NamedTuple, Protocol
 import xxhash
 
 from pivot import config, exceptions
-from pivot.storage import cache, lock
+from pivot.storage import cache, lock, written_since
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
@@ -367,6 +367,7 @@ def _placed(tmp_path: Path, local_path: Path, *, overwrite: bool, readonly: bool
     if overwrite:
         os.replace(tmp_path, local_path)
     else:
+        written_since.sign(tmp_path)
         _ = cache.publish_cache_object(tmp_path, local_path)
 
 

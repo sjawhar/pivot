@@ -134,11 +134,15 @@ def _helper_listing_fault(
     )
 
     def lookup(
-        cache_dir: pathlib.Path, content_hash: str, *, notice: bool = True
+        cache_dir: pathlib.Path,
+        content_hash: str,
+        *,
+        notice: bool = True,
+        any_bytes: bool = False,
     ) -> pathlib.Path | None:
         if content_hash == record["hash"]:
             raise problem
-        return original(cache_dir, content_hash, notice=notice)
+        return original(cache_dir, content_hash, notice=notice, any_bytes=any_bytes)
 
     monkeypatch.setattr(cache, "resolve_cache_object_path", lookup)
 
