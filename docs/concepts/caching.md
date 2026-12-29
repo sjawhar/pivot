@@ -176,8 +176,9 @@ Every writer hashes and copies its outputs (and `pivot get --rev` reads git and 
 before taking it, then re-checks the objects under it, publishing again any a collection removed
 meanwhile, so a large output never holds the lock. A file that something still writes to between
 its hash and its copy (a process a stage left behind, say) fails the command with `changed after
-pivot hashed it`, because the cache would hold other bytes than the hash names. `pivot gc` holds
-the same lock exclusive while it
+pivot hashed it`, because the cache would hold other bytes than the hash names. Where Linux
+can't tell whether somebody writes to a file (see [File Change Detection](#file-change-detection)),
+Pivot hashes each copy before it stores it. `pivot gc` holds the same lock exclusive while it
 re-reads the register, prunes run history, re-reads every record and run-cache row and
 deletes, so no object can be named between that re-read and its removal. The shared lock
 never covers a stage's execution, and a turnstile keeps a stream of writers from starving a
@@ -1038,18 +1039,21 @@ file that lifts its write protection and restores its mode and modification time
 nor one by root's `cp -p`. Such an edit also changes the cached
 object, so never edit a linked output in place.
 
-Some writes can still go unseen, because they leave a file's times as they were:
+A program that already has a file open for writing can change it with no file time to show
+it: while one long write call runs, or through mapped memory (`mmap`, `numpy.memmap`). So
+before Pivot reads a file, it asks Linux whether anybody has it open that way. If so, Pivot
+does not remember the hash, and the next command reads the file again. Linux can tell for
+your own files on ext2, ext3, ext4, XFS, Btrfs, F2FS, ZFS and tmpfs.
 
-- a write call that began before Pivot read the file and still runs, such as one that saves a
-  large array: the change time moves only as the call begins,
-- a second write through mapped memory (`mmap`, `numpy.memmap`) before the kernel has written
-  the page to disk, and on tmpfs (`/dev/shm`, on many machines `/tmp`) the first one too where
-  the program read the page, or one near it, before,
+Some writes can still go unseen:
+
+- such a write where Linux can't tell: to another user's file, on a network file system, on
+  Docker's overlay, on any other disk (exFAT, NTFS), and on macOS,
+- on tmpfs (`/dev/shm`, on many machines `/tmp`), a write through mapped memory by a program
+  that opens the file after Pivot read it, and reads the page, or one near it, before it writes
+  there,
 - an edit that sets the modification time back on a file system that keeps no change time (FAT,
   exFAT, sshfs).
-
-If a process that a stage left behind writes to an output in one of the first two ways while
-Pivot stores it, the cache can keep bytes that the output's hash does not name.
 
 A single file's executable bit is part of what Pivot records for it: the owner's
 execute bit (`stat.S_IXUSR`), read from the same stat as the check above. A

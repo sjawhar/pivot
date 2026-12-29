@@ -2,7 +2,8 @@
 watch on the table.
 
 The file-hash identity index and the .pvt walk memo both rely on a filesystem keeping a live
-file's ``(st_dev, st_ino)`` unique. They must make the same decision from one mount table.
+file's ``(st_dev, st_ino)`` unique. They must make the same decision from one mount table. Only
+this machine writes to these filesystems, and to any tmpfs (``cache._has_writer``).
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ class Mounts(typing.TypedDict):
 
     allowed: frozenset[int]  # devices mounted only with an allowlisted type and options
     refused: frozenset[int]  # devices mounted with any refused type or options
+    tmpfs: frozenset[int]  # devices of a tmpfs, whatever its options
     points: tuple[tuple[bytes, bytes], ...]  # (mount point, type), deepest first
 
 
@@ -58,7 +60,7 @@ def read_mounts() -> Mounts:
             return last.mounts
         mounts = _read_mountinfo()
         if mounts is None:
-            return Mounts(allowed=frozenset(), refused=frozenset(), points=())
+            return Mounts(allowed=frozenset(), refused=frozenset(), tmpfs=frozenset(), points=())
         if generation is not None:
             memo.last = _MountsRead(generation, mounts)
         return mounts
@@ -72,6 +74,7 @@ def _read_mountinfo() -> Mounts | None:
         return None
     allowed = set[int]()
     refused = set[int]()
+    tmpfs = set[int]()
     points = list[tuple[bytes, bytes]]()
     for line in lines:
         # id parent major:minor root mount-point options [optional fields...] - type source opts
@@ -85,11 +88,16 @@ def _read_mountinfo() -> Mounts | None:
         except (ValueError, IndexError):
             continue
         (allowed if _allowed_type(fstype, super_options) else refused).add(device)
+        if fstype == b"tmpfs":
+            tmpfs.add(device)
         point = _MOUNTINFO_ESCAPE.sub(lambda match: bytes([int(match[1], 8)]), fields[4])
         points.append((point, fstype))
     points.sort(key=lambda mount: len(mount[0]), reverse=True)
     return Mounts(
-        allowed=frozenset(allowed - refused), refused=frozenset(refused), points=tuple(points)
+        allowed=frozenset(allowed - refused),
+        refused=frozenset(refused),
+        tmpfs=frozenset(tmpfs),
+        points=tuple(points),
     )
 
 

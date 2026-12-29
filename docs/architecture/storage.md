@@ -77,10 +77,11 @@ Every command that hashes, commits or restores a workspace file saves its hash, 
   its run-cache entry and other deferred records; under `--no-commit` hashes are saved best-effort.
 - An entry holds a stat that is known to be of the bytes the hash came from: one taken before the
   read, by a file clock that has moved on since the file's last change (`cache._outlast_change`),
-  from the file that was then read (`cache._hash_contents`); one taken once a rename put a
-  restored file in place, whose mtime `cache.predate` set back by 1 ns (`cache.stat_in_place`);
-  or, for an output a stage just committed, that of the cache object itself
-  (`cache.known_file_hashes`).
+  from the file that was then read, which no process had open for writing as the read began, as
+  far as Linux can tell (`cache._hash_contents`, `cache._has_writer`); one taken once a rename
+  put a restored file in place, whose mtime `cache.predate` set back by 1 ns
+  (`cache.stat_in_place`); or, for an output a stage just committed, that of the cache object
+  itself (`cache.known_file_hashes`).
 - Every `hash:` write also writes the `inode:` entries, after the hash entries. Which filesystems
   the identity index trusts is decided in `storage/mounts.py`, from `/proc/self/mountinfo`. A
   process reads that table once (`mounts.read_mounts`), not once per StateDB, and again only
@@ -394,8 +395,8 @@ a worker never pays to import the collector.
   `naming.register_use`. `WorkspaceStore.prepare_commit` hashes and publishes before the unit
   (`cache.publish_hashed_output`); `WorkspaceStore.finish_commit` re-checks and links inside it.
 - A commit and `pivot track` read a file twice, to hash it and to copy it into the cache, so each
-  copy is made with `cache.copy_to_cache(verify=True)`. A copy read from a file that still has the
-  stat taken before its hash (`cache.is_unwritten`) holds the bytes that were hashed, and is
+  copy is made with `cache.copy_to_cache(verify=True)`. Where it is certain that nothing wrote to
+  the file from before its hash until after its copy (`cache._is_unwritten_since`), the copy is
   published unread; any other copy is hashed first, and one that does not hash to its key is
   refused (`CacheError`), never published.
 - The register and the lock files belong to the object store: `naming.store_layout` and

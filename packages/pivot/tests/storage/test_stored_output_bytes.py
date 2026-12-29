@@ -4,14 +4,16 @@ stage ends can write between the two."""
 
 from __future__ import annotations
 
+import mmap
 import os
 import stat
+import sys
 from typing import TYPE_CHECKING
 
 import pytest
 
 from pivot import exceptions, loaders, types
-from pivot.storage import cache, regular_file, store
+from pivot.storage import cache, mounts, regular_file, store
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -149,6 +151,34 @@ def test_an_output_written_within_the_clock_step_of_its_hash_is_not_stored(
     assert _helper_objects(workspace) == {}
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux tells of a writer")
+def test_an_output_written_through_a_mapping_after_its_hash_is_not_stored(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A process a stage left behind still has its output mapped (``numpy.memmap``): the kernel
+    moves no file time for its second write to a page."""
+    workspace = _helper_store(tmp_path, cache.CheckoutMode.HARDLINK)
+    ref = _helper_ref("stage")
+    output = workspace.prepare_output(ref)
+    output.write_text("first\n")
+    with output.open("r+b") as file:
+        mapped = mmap.mmap(file.fileno(), 0)
+    mapped[:6] = b"made!\n"
+    copy = regular_file.copy_regular_file
+
+    def write_then_copy(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        mapped[:6] = b"late!\n"
+        copy(src, dst)
+
+    monkeypatch.setattr(regular_file, "copy_regular_file", write_then_copy)
+
+    with pytest.raises(exceptions.CacheError, match="changed after pivot hashed it"):
+        workspace.prepare_commit(ref, output)
+
+    assert _helper_objects(workspace) == {}
+    mapped.close()
+
+
 def test_an_output_with_two_links_edited_and_set_back_after_its_hash_is_not_stored(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -201,3 +231,58 @@ def test_an_output_whose_link_named_another_file_for_its_copy_is_not_stored(
 
     assert read == [], "the output was opened twice, to hash it and to copy it"
     assert _helper_objects(workspace) == {}
+
+
+@pytest.mark.parametrize("tmpfs", [False, True], ids=["not-local", "tmpfs"])
+def test_where_no_writer_can_be_told_the_copy_is_hashed(
+    tmp_path: pathlib.Path, mocker: MockerFixture, tmpfs: bool
+) -> None:
+    """On a network file system, say, another machine may write to the output, and on tmpfs a
+    write through ``mmap`` can move no time."""
+    workspace = _helper_store(tmp_path, cache.CheckoutMode.HARDLINK)
+    ref = _helper_ref("stage")
+    output = workspace.prepare_output(ref)
+    output.write_text("made\n")
+    devices = frozenset({output.stat().st_dev})
+    nothing = frozenset[int]()
+    table = mounts.Mounts(
+        allowed=devices if tmpfs else nothing,
+        refused=nothing if tmpfs else devices,
+        tmpfs=devices if tmpfs else nothing,
+        points=(),
+    )
+    mocker.patch.object(mounts, "read_mounts", autospec=True, return_value=table)
+    reads = mocker.spy(cache, "_hash_contents")
+
+    record = helpers.commit_output(workspace, ref, output)
+
+    assert [call.args[0] == output for call in reads.call_args_list] == [True, False]
+    assert _helper_objects(workspace) == {record["hash"]: record["hash"]}
+
+
+def test_a_copy_is_hashed_where_its_file_shows_the_write_only_once_the_writer_is_gone(
+    tmp_path: pathlib.Path, mocker: MockerFixture
+) -> None:
+    """ZFS, for one, takes the bytes of a punched hole out of a file before it moves the file's
+    times, so the times count only once nobody has the file open."""
+    workspace = _helper_store(tmp_path, cache.CheckoutMode.HARDLINK)
+    ref = _helper_ref("stage")
+    output = workspace.prepare_output(ref)
+    output.write_text("made\n")
+    asked = list[int]()
+
+    def gone_once_the_copy_is_made(descriptor: int, path: object) -> bool:
+        del path
+        asked.append(descriptor)
+        if len(asked) == 2:
+            os.utime(output)
+        return False
+
+    mocker.patch.object(cache, "_has_writer", autospec=True, side_effect=gone_once_the_copy_is_made)
+    mocker.patch.object(mounts, "device_allowed", autospec=True, return_value=True)
+    reads = mocker.spy(cache, "_hash_contents")
+
+    record = helpers.commit_output(workspace, ref, output)
+
+    assert [call.args[0] == output for call in reads.call_args_list] == [True, False]
+    assert _helper_objects(workspace) == {record["hash"]: record["hash"]}
