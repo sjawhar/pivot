@@ -239,24 +239,28 @@ def atomic_write_file(
 
 
 def _hash_contents(
-    path: str | os.PathLike[str], file_stat: os.stat_result, view: state_dir_mod.View
+    path: str | os.PathLike[str],
+    file_stat: os.stat_result,
+    view: state_dir_mod.View,
+    recordable: bool,
 ) -> tuple[str, bool]:
     """Return the xxhash64 hex digest of the file at ``path``, opened through ``view``
-    (``View.open_regular``), and whether that is the file ``file_stat`` was taken of, unwritten
-    until its first byte was read: ``path`` may name another one by then."""
+    (``View.open_regular``), and whether it may be recorded at ``file_stat``: only if it was
+    ``recordable`` and that is the file ``file_stat`` was taken of, unwritten until its first byte
+    was read. ``path`` may name another one by then."""
     descriptor = view.open_regular(path)
     try:
-        unwritten = is_unwritten(os.fstat(descriptor), file_stat)
+        recordable = recordable and is_unwritten(os.fstat(descriptor), file_stat)
         if file_stat.st_size >= MMAP_THRESHOLD:
             try:
                 with mmap.mmap(descriptor, 0, access=mmap.ACCESS_READ) as mm:
-                    return xxhash.xxh64(mm).hexdigest(), unwritten
+                    return xxhash.xxh64(mm).hexdigest(), recordable
             except (ValueError, OSError):
                 pass  # mmap fails on an empty file or some network filesystems: read instead
         hasher = xxhash.xxh64()
         while chunk := os.read(descriptor, CHUNK_SIZE):
             hasher.update(chunk)
-        return hasher.hexdigest(), unwritten
+        return hasher.hexdigest(), recordable
     finally:
         os.close(descriptor)
 
@@ -378,10 +382,9 @@ def hash_file_through(
     saves = state_db is not None and not state_db.readonly
     recordable = (pending is not None or saves) and _outlast_change(file_stat)
     _t = metrics.start()
-    file_hash, unwritten = _hash_contents(path, file_stat, view)
+    file_hash, recordable = _hash_contents(path, file_stat, view, recordable)
     metrics.end("cache.hash_file", _t)
 
-    recordable = recordable and unwritten
     if recordable and pending is not None:
         pending.append((path, file_stat, file_hash))
     elif recordable and state_db is not None:
@@ -993,10 +996,12 @@ def hash_directory(
         if file_hash is None:
             recordable = read is not None and _outlast_change(file_stat)
             try:
-                file_hash, unwritten = _hash_contents(member.path, file_stat, member.view)
+                file_hash, recordable = _hash_contents(
+                    member.path, file_stat, member.view, recordable
+                )
             except FileNotFoundError:
                 continue  # File deleted between scan and hash
-            if recordable and unwritten and read is not None:
+            if recordable and read is not None:
                 read.append((pathlib.Path(member.path), file_stat, file_hash))
         # Re-read the link after hashing: a type lookup can fail after the listing, and
         # that error must not turn a partially read artifact into a valid hash.

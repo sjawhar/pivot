@@ -535,11 +535,11 @@ def test_hash_directory_handles_deleted_file(
     original_hash_contents = cache._hash_contents
 
     def hash_contents_after_delete(
-        path: pathlib.Path, file_stat: os.stat_result, view: state_dir.View
+        path: pathlib.Path, file_stat: os.stat_result, view: state_dir.View, recordable: bool
     ) -> tuple[str, bool]:
         if os.fspath(path) == os.fspath(to_delete):
             to_delete.unlink()
-        return original_hash_contents(path, file_stat, view)
+        return original_hash_contents(path, file_stat, view, recordable)
 
     monkeypatch.setattr(cache, "_hash_contents", hash_contents_after_delete)
     members = cache.hash_directory(test_dir, view=disk.DISK, published=None)["listing"]
@@ -5569,10 +5569,10 @@ def test_a_hash_raises_a_links_type_error_after_its_bytes_were_read(
     read = False
 
     def hashing(
-        path: pathlib.Path, file_stat: os.stat_result, view: state_dir.View
+        path: pathlib.Path, file_stat: os.stat_result, view: state_dir.View, recordable: bool
     ) -> tuple[str, bool]:
         nonlocal read
-        result = real_hash(path, file_stat, view)
+        result = real_hash(path, file_stat, view, recordable)
         read = True
         return result
 
