@@ -437,15 +437,16 @@ def test_unchanged_stage_has_empty_reason() -> None:
 
 
 # =============================================================================
-# Rerun marks (uncovered import, edited source) carried by pivot commit
+# Rerun marks (uncovered import, edited source, changed input) carried by pivot commit
 # =============================================================================
 
 _UNCOVERED_MARK = f"{skip.UNCOVERED_IMPORT_KEY_PREFIX}helpers, helpers.lib"
 _EDITED_MARK = f"{skip.EDITED_SOURCE_KEY_PREFIX}helpers"
 _UNREADABLE_MARK = f"{skip.UNREADABLE_SOURCE_KEY_PREFIX}helpers"
+_CHANGED_INPUT_MARK = f"{skip.CHANGED_INPUT_KEY_PREFIX}data/raw/words.txt"
 
 
-@pytest.mark.parametrize("mark", [_UNCOVERED_MARK, _EDITED_MARK])
+@pytest.mark.parametrize("mark", [_UNCOVERED_MARK, _EDITED_MARK, _CHANGED_INPUT_MARK])
 def test_carry_rerun_marks_keeps_marker_when_static_fingerprint_is_unchanged(mark: str) -> None:
     fingerprint = {"self:count": "aa", "module:helpers": ""}
 
@@ -455,7 +456,7 @@ def test_carry_rerun_marks_keeps_marker_when_static_fingerprint_is_unchanged(mar
     assert skip.rerun_mark_reason(carried) is not None
 
 
-@pytest.mark.parametrize("mark", [_UNCOVERED_MARK, _EDITED_MARK])
+@pytest.mark.parametrize("mark", [_UNCOVERED_MARK, _EDITED_MARK, _CHANGED_INPUT_MARK])
 def test_carry_rerun_marks_does_not_carry_the_marks_of_other_static_code(mark: str) -> None:
     """Marks set for other static code describe a run of that code, so they are not carried."""
     previous = {"self:count": "aa", mark: ""}
@@ -465,22 +466,24 @@ def test_carry_rerun_marks_does_not_carry_the_marks_of_other_static_code(mark: s
 
 
 @pytest.mark.parametrize(
-    ("mark", "unseen"),
+    ("mark", "run_only"),
     [
         pytest.param(_UNCOVERED_MARK, True, id="uncovered-import"),
         pytest.param(_UNREADABLE_MARK, True, id="unreadable-source"),
+        pytest.param(_CHANGED_INPUT_MARK, True, id="changed-input"),
         pytest.param(_EDITED_MARK, False, id="edited-source"),
     ],
 )
-def test_unseen_code_mark_reason_names_only_marks_of_code_no_fingerprint_describes(
-    mark: str, unseen: bool
+def test_run_only_mark_reason_names_the_marks_a_commit_may_not_drop(
+    mark: str, run_only: bool
 ) -> None:
     """The "trust me" commit refuses over an `uncovered-import:` or `unreadable-source:` mark of
-    other code: no fingerprint describes the code it records. An `edited-source:` mark alone is
-    not one."""
-    reason = skip.unseen_code_mark_reason({"self:count": "aa", mark: ""})
+    other code: no fingerprint describes the code it records. It refuses over a `changed-input:`
+    mark too: nobody knows which bytes gave the outputs. An `edited-source:` mark alone is not
+    one."""
+    reason = skip.run_only_mark_reason({"self:count": "aa", mark: ""})
 
-    assert reason == (skip.rerun_mark_reason({mark: ""}) if unseen else None)
+    assert reason == (skip.rerun_mark_reason({mark: ""}) if run_only else None)
 
 
 def test_carry_rerun_marks_without_a_marked_lock_returns_the_fingerprint() -> None:

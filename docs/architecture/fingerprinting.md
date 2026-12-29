@@ -1463,8 +1463,11 @@ loaded them"). A used module that either side recorded as unreadable gives the w
 modules whose source pivot cannot read" and an `unreadable-source:<modules>` key: the stage
 reruns on every run. Both marks behave as the `uncovered-import:` mark does: no run-cache entry is
 filed or used, and `pivot commit` carries them (`skip.rerun_mark_reason`, `skip.carry_rerun_marks`).
-A "trust me" commit after an edit to the static code refuses the stage over an `unreadable-source:`
-mark, as over an `uncovered-import:` one, but never over an `edited-source:` mark alone: it says
+A `changed-input:<files>` key is a mark of the same kind, for a run whose inputs changed while it
+read them (see [caching](../concepts/caching.md#an-input-that-changes-while-its-stage-runs)).
+A "trust me" commit (of outputs that no `--no-commit` record of now describes) after an edit to the
+static code refuses the stage over an `unreadable-source:` or `changed-input:` mark, as over an
+`uncovered-import:` one, but never over an `edited-source:` mark alone: it says
 only that the run's modules changed after Pivot loaded them, and a run of the code on disk now in a
 new pivot process records the same fingerprint without it. Under `--no-commit`
 the run keeps the manifest its lock would have held, marks included, with the inputs it read and

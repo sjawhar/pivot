@@ -361,7 +361,8 @@ def _commit_stages(
 
             # The "trust me" commit records the fingerprint. Only a run's import hook sees an
             # import the fingerprint does not cover, or a module whose source pivot cannot read,
-            # and which modules a run imports can depend on its inputs. The previous lock and the
+            # and which modules a run imports can depend on its inputs; and only a run sees that
+            # an input changed while it read it. The previous lock and the
             # --no-commit record each speak for a run of their own static code on their own
             # inputs: when either is of the code and the inputs now, the commit keeps its marks.
             # When neither is, and one holds such a mark for other code, nothing can say whether
@@ -391,7 +392,7 @@ def _commit_stages(
             )
             if (
                 writer_manifest is None
-                and skip.unseen_code_mark_reason(carried) is None
+                and skip.run_only_mark_reason(carried) is None
                 and not of_the_code_and_inputs_now
             ):
                 refusal: tuple[str, str] | None = None
@@ -399,9 +400,7 @@ def _commit_stages(
                     ("its lock records", lock_manifest),
                     ("its --no-commit record holds", run_manifest),
                 ):
-                    mark_reason = (
-                        None if manifest is None else skip.unseen_code_mark_reason(manifest)
-                    )
+                    mark_reason = None if manifest is None else skip.run_only_mark_reason(manifest)
                     if mark_reason is not None:
                         refusal = (source, mark_reason)
                         break

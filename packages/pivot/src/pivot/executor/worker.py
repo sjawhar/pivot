@@ -80,6 +80,7 @@ from pivot.storage import (
     artifact_lock,
     cache,
     disk,
+    input_looks,
     listing,
     lock,
     naming,
@@ -1320,17 +1321,17 @@ def _execute_stage(
                         view=disk.DISK,
                     )
                     hashed_dirs = dict[str, listing.HashedDirectory]()
+                    looks = input_looks.InputLooks()
+                    known_file_hashes = (
+                        stage_info["known_file_hashes"] if "known_file_hashes" in stage_info else []
+                    )
                     dep_hashes, missing, unreadable, file_hash_entries = (
                         stage_files.hash_dependencies(
                             stage_info["deps"],
                             store,
-                            state_db.with_known_file_hashes(
-                                stage_info["known_file_hashes"]
-                                if "known_file_hashes" in stage_info
-                                else []
-                            ),
+                            state_db.with_known_file_hashes(known_file_hashes),
                             hashed_dirs=hashed_dirs,
-                            view=disk.DISK,
+                            view=looks,
                             published=None,
                         )
                     )
@@ -1356,6 +1357,7 @@ def _execute_stage(
                 covered_modules = frozenset(
                     fingerprint.covered_user_modules(current_fingerprint, output_keys)
                 )
+                looks.outlast_changes()
                 with (
                     _track_stage_imports(covered_modules) as stage_imports,
                     reads.recording(store.cache_dir) as recorded,
@@ -1440,6 +1442,28 @@ def _execute_stage(
                     )
                     lock_manifest = dict(lock_manifest)
                     skip.mark_unreadable_source(lock_manifest, unreadable)
+                changed_inputs = input_looks.changed_inputs(
+                    stage_info["deps"],
+                    store,
+                    project_root,
+                    looks,
+                    dep_hashes,
+                    functools.partial(
+                        _open_known_hashes, state_dir, [*known_file_hashes, *file_hash_entries]
+                    ),
+                )
+                if changed_inputs:
+                    logger.warning(
+                        "Stage '%s' may have read other bytes than pivot recorded: %s changed "
+                        + "while it ran. Its result will not be reused; the next run reruns it.%s "
+                        + "If this comes at every run, the stage or a program it starts writes "
+                        + "there itself: let it write to a copy.",
+                        stage_name,
+                        skip.named(changed_inputs),
+                        commit_note,
+                    )
+                    lock_manifest = dict(lock_manifest)
+                    skip.mark_changed_inputs(lock_manifest, changed_inputs)
                 output_hashes = dict[str, HashInfo]()
                 if no_commit:
                     read = list[tuple[pathlib.Path, os.stat_result, str]]()
@@ -1561,7 +1585,10 @@ def _execute_stage(
                             run_id=stage_info["run_id"],
                             store=store,
                             hashed_dirs=hashed_dirs,
-                            reusable=not uncovered and not edited and not unreadable,
+                            reusable=not uncovered
+                            and not edited
+                            and not unreadable
+                            and not changed_inputs,
                             file_hash_entries=file_hash_entries,
                         )
                         if fetched:
@@ -1625,6 +1652,15 @@ def _open_state_db(state_dir: pathlib.Path) -> state.StateDB:
     """Open the stage's state database read-only; a failure to open it is pivot's own I/O."""
     with stage_io.PIVOT_IO:
         return state.StateDB(state_dir, readonly=True)
+
+
+@contextlib.contextmanager
+def _open_known_hashes(
+    state_dir: pathlib.Path, entries: list[FileHashEntry]
+) -> Generator[state.StateDB]:
+    """The stage's state database read-only, with the hashes this run read and has not saved."""
+    with _open_state_db(state_dir) as state_db:
+        yield state_db.with_known_file_hashes(entries)
 
 
 def user_code_files() -> list[str]:

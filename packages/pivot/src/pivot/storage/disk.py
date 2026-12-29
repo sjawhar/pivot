@@ -7,7 +7,7 @@ from __future__ import annotations
 import errno
 import os
 import pathlib
-from typing import TYPE_CHECKING, final
+from typing import TYPE_CHECKING
 
 from pivot import state_dir as state_dir_mod
 from pivot.storage import dir_entries, regular_file, resolution, view_permissions
@@ -24,7 +24,6 @@ def _no_bit(directory: pathlib.Path) -> bool:
     return False
 
 
-@final
 class Disk:
     """The run's view (``state_dir.View``): each read is the disk's own."""
 

@@ -1090,6 +1090,29 @@ restore), may create `state.lmdb` when they have hashes to save. The read-only c
 of explanations, diff and plots diff never create it. A save is skipped, never an error, when the
 database cannot be written or another Pivot command holds its write lock for more than 2 seconds.
 
+### An Input That Changes While Its Stage Runs
+
+Pivot hashes a stage's inputs before the stage starts, and the stage reads them later. So
+after the stage has ended, Pivot looks at each input file again. If one was written, replaced
+or removed meanwhile, nobody can tell which bytes the stage read, also where the old bytes
+are back by then. The output stays in place, a warning names the file, and the result is not
+reused: the next run reruns the stage ("An input changed while the previous run read it").
+
+A stage that writes to one of its own inputs, itself or through a program it starts, runs
+every time for this reason, even if it writes the same bytes. Let it write to a copy.
+
+A new link to a cached file moves the file's change time, and each checkout that shares the
+cache makes such links. Pivot reads a linked input again if that is all that moved. Files that
+`.pivotignore` leaves out of an input directory don't count.
+
+Pivot doesn't see:
+
+- a file that comes into an input directory and is gone again before the stage ends,
+- an input that is moved away, replaced and moved back, if another checkout links the same cached
+  file meanwhile, or a file comes into the input directory after that or in the same moment,
+- a directory above the inputs that is moved away, replaced and moved back,
+- a write that moves no file time (see above).
+
 ## Checkout Modes
 
 When restoring outputs from cache, Pivot supports three strategies,

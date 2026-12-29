@@ -890,6 +890,12 @@ hashing inputs, deciding and applying a cached result.
 6. The worker runs the function, caches outputs and writes its lock when
    committing. It still reads the old lock for incremental restores and source
    marks, and hashes inputs for the lock it writes, but decides no skip.
+   After the function it looks at each input again (`input_looks.changed_inputs`)
+   and compares the stats with those the hashes went by
+   (`input_looks.InputLooks`). One that changed gives a warning and a
+   `changed-input:<files>` key in the lock, which works as an
+   [`edited-source:`](fingerprinting.md) key does: no run-cache entry is filed,
+   and the next run reruns the stage.
    A direct worker caller that supplies no held-lock flag takes its own locks.
 
 If an observed restore can no longer be applied, settling decides again under
