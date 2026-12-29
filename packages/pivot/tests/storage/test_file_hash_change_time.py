@@ -276,31 +276,39 @@ def test_a_file_is_read_only_once_the_clock_is_past_its_change_time(
     assert [(read, found.st_ctime_ns) for read, found, _ in pending] == [(path, changed)]
 
 
-_HASHES_ONE_FILE = """
-import pathlib, sys
+_MEETS_THE_LEASE = """
+import fcntl, os, pathlib, sys
 from pivot.storage import cache
 
-path = pathlib.Path(sys.argv[1])
-assert len({cache.hash_file(path)[0] for _ in range(20_000)}) == 1
-print("hashed")
+path, control, met = pathlib.Path(sys.argv[1]), fcntl.fcntl, []
+
+def meeting(descriptor, command, argument=0):
+    answer = control(descriptor, command, argument)
+    if (command, argument) == (fcntl.F_SETLEASE, fcntl.F_RDLCK):
+        try:
+            os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+        except BlockingIOError:
+            met.append("met")
+    return answer
+
+fcntl.fcntl = meeting
+cache.hash_file(path, pending=[])
+print(*met, "hashed")
 """
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="only Linux tells of a writer")
-def test_a_writer_that_opens_a_file_while_it_is_hashed_ends_no_process(
+def test_a_writer_that_opens_a_file_while_it_is_leased_ends_no_process(
     tmp_path: pathlib.Path,
 ) -> None:
     """The kernel signals a process whose lease an open for writing meets. Its own choice of
     signal would end the process."""
     path = tmp_path / "input.csv"
     path.write_bytes(b"content")
-    hashing = subprocess.Popen(
-        [sys.executable, "-c", _HASHES_ONE_FILE, str(path)], stdout=subprocess.PIPE, text=True
+    hashing = subprocess.run(
+        [sys.executable, "-c", _MEETS_THE_LEASE, str(path)], capture_output=True, text=True
     )
-    while hashing.poll() is None:
-        os.close(os.open(path, os.O_WRONLY))
-    output, _ = hashing.communicate()
-    assert (hashing.returncode, output) == (0, "hashed\n")
+    assert (hashing.returncode, hashing.stdout) == (0, "met hashed\n"), hashing.stderr
 
 
 @pytest.mark.parametrize(
