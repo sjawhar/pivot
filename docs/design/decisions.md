@@ -45,7 +45,9 @@ only by the maintainer's decision, and the pull request that changes a rule says
   ([The skip decision](../concepts/caching.md#the-skip-decision)).
 - An output edited by hand is restored: the next `pivot repro` replaces it with the version its
   lock file records, from the cache. A metric output, which Pivot does not cache, or an output
-  the cache has lost, is rebuilt by running the stage.
+  the cache has lost, is rebuilt by running the stage. So is one whose edit changed the cache's
+  file too, through a link
+  ([A cache object changed outside Pivot](../concepts/caching.md#a-cache-object-changed-outside-pivot)).
 - Lock files are YAML because people read them in diffs and reviews, and they stay readable. If
   Pivot reads lock files too slowly, first remove repeated parsing; change the format only if
   that is not enough.

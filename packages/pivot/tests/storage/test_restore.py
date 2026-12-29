@@ -21,7 +21,7 @@ from pivot.show import common as show_common
 from pivot.show import selection
 from pivot.storage import cache, disk, listing, lock, ownership, restore, state, track
 from pivot.types import DirHash, DirManifestEntry, FileHash, TransferResult
-from tests import deep_input_support, recursion_gc_cases, recursion_gc_support
+from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -1197,10 +1197,7 @@ def test_restore_file_from_cache(git_repo: GitRepo, monkeypatch: pytest.MonkeyPa
     cache_dir = repo_path / ".pivot" / "cache"
     (cache_dir / "files").mkdir(parents=True)
 
-    # Create a fake cached file
-    file_hash = "abc123def4567890"
-    cache.get_cache_path(cache_dir / "files", file_hash).parent.mkdir(parents=True, exist_ok=True)
-    cache.get_cache_path(cache_dir / "files", file_hash).write_bytes(b"cached content")
+    file_hash = helpers.store_bytes(cache_dir / "files", b"cached content")
 
     # Create a .pvt file pointing to that hash
     pvt_content = {"path": "data.csv", "hash": file_hash, "size": 14}
@@ -1236,10 +1233,7 @@ def test_get_waits_for_checkout_restore_on_shared_cache(tmp_path: pathlib.Path) 
     state_dir = project_root / ".pivot"
     state_dir.mkdir(parents=True)
     shared_cache = tmp_path / "shared" / "cache"
-    file_hash = "0123456789abcdef"
-    cache_path = cache.get_cache_path(shared_cache / "files", file_hash)
-    cache_path.parent.mkdir(parents=True)
-    cache_path.write_text("cached content")
+    file_hash = helpers.store_bytes(shared_cache / "files", b"cached content")
     target = project_root / "data" / "out.txt"
     target.parent.mkdir(parents=True)
     output_hash = FileHash(hash=file_hash, isexec=False)
@@ -1294,10 +1288,7 @@ def test_restore_file_force_keeps_existing_output_until_cache_swap(
     state_dir.mkdir()
     monkeypatch.setattr(project, "_project_root_cache", tmp_path)
     cache_dir = tmp_path / "cache"
-    file_hash = "0123456789abcdef"
-    cache_path = cache.get_cache_path(cache_dir / "files", file_hash)
-    cache_path.parent.mkdir(parents=True)
-    cache_path.write_text("cached content")
+    file_hash = helpers.store_bytes(cache_dir / "files", b"cached content")
     target = tmp_path / "data" / "out.txt"
     target.parent.mkdir()
     target.write_text("existing content")
@@ -1746,10 +1737,7 @@ def test_restore_file_labels_a_retried_cache_restore_from_cache(
     commit("initial")
     monkeypatch.setattr(project, "_project_root_cache", repo_path)
     cache_dir = repo_path / ".pivot" / "cache"
-    file_hash = "0123456789abcdef"
-    cache_path = cache.get_cache_path(cache_dir / "files", file_hash)
-    cache_path.parent.mkdir(parents=True)
-    cache_path.write_text("cached content")
+    file_hash = helpers.store_bytes(cache_dir / "files", b"cached content")
     target = repo_path / "data" / "out.txt"
     real_link = os.link
     failed = list[str]()

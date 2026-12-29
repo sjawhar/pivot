@@ -3097,10 +3097,8 @@ def test_parent_and_child_follow_the_restored_checkout_and_alias_as_the_run_writ
     """A copy or a hard link stands at its own path; a symlink checkout resolves to the cache
     object it names. The child and the parent both read so, and the object's bytes."""
     cache_root = tmp_path / "cache"
-    key = "1234567890abcdef"
-    object_file = cache_root / key[:2] / key[2:]
-    object_file.parent.mkdir(parents=True)
-    object_file.write_bytes(b"VALUE = 1\n")
+    key = _helper_object(cache_root, b"VALUE = 1\n")
+    object_file = cache.get_cache_path(cache_root, key)
     placed = tmp_path / "package" / "values.py"
     view = workspace.Foreseen.empty()
     entry = restore_record.Restored(
@@ -3128,12 +3126,8 @@ def test_parent_and_child_follow_a_whole_directory_checkout_to_its_tree(
     """A directory checked out as a symlink to the cache's whole tree resolves to that tree,
     which holds the listing's files and empty directories, whether the tree stands or the run's
     restore makes it; the child and the parent both read so."""
-    key = "1234567890abcdef"
     cache_root = tmp_path / "cache"
-    cache_root.mkdir()
-    object_file = cache_root / key[:2] / key[2:]
-    object_file.parent.mkdir()
-    object_file.write_bytes(b"VALUE = 1\n")
+    key = _helper_object(cache_root, b"VALUE = 1\n")
     target = tmp_path / "cached-tree"
     if standing:
         target.mkdir()
@@ -3183,10 +3177,8 @@ def test_a_hard_linked_restore_is_recorded_with_its_objects_own_mode(
     one Pivot publishes it with or one something outside Pivot gave it, as the run's worker
     reads it once the restore ran."""
     cache_root = tmp_path / "cache"
-    key = "1234567890abcdef"
-    object_file = cache_root / key[:2] / key[2:]
-    object_file.parent.mkdir(parents=True)
-    object_file.write_bytes(b"VALUE = 1\n")
+    key = _helper_object(cache_root, b"VALUE = 1\n")
+    object_file = cache.get_cache_path(cache_root, key)
     object_file.chmod(object_mode)
     placed = tmp_path / "package" / "values.py"
     view = workspace.Foreseen.empty()

@@ -487,9 +487,10 @@ def known_file_hashes(
     ``members`` is a directory's listing. Nothing is read, so a file gets an entry only at a stat
     known to be of the bytes its hash came from: the one in ``hashed``, taken before the commit
     read the file (``WorkspaceStore.prepare_commit``), where that file still stands, or the one
-    of now, where the file is its object in ``cache_dir``. Any other file was edited or replaced
-    since. Call it once the output has its final inode: a hardlink checkout replaces the file the
-    stage wrote. A restore records what it staged instead (``restore_from_cache``'s ``recorded``).
+    of now, where the file is its object in ``cache_dir`` and nothing wrote to that since it was
+    stored. Any other file was edited or replaced since. Call it once the output has its final
+    inode: a hardlink checkout replaces the file the stage wrote. A restore records what it staged
+    instead (``restore_from_cache``'s ``recorded``).
 
     This lookup only saves work: a path whose stat (a symlink whose ``readlink`` or target
     ``stat`` raises EIO, ESTALE or EACCES) fails gets no entry, so the next status, explanation
@@ -513,8 +514,10 @@ def known_file_hashes(
         hashed_stat = hashed.get(file_path)
         if hashed_stat is not None and os.path.samestat(hashed_stat, file_stat):
             entries.append((file_path, hashed_stat, file_hash))
-        elif objects is not None and _is_same_file(
-            file_stat, f"{objects}/{file_hash[:2]}/{file_hash[2:]}", disk.DISK
+        elif (
+            cache_dir is not None
+            and _is_same_file(file_stat, f"{objects}/{file_hash[:2]}/{file_hash[2:]}", disk.DISK)
+            and _is_stored(cache_dir, file_hash)
         ):
             entries.append((file_path, file_stat, file_hash))
     return entries
@@ -1183,20 +1186,107 @@ def get_cache_path(cache_dir: pathlib.Path, file_hash: str) -> pathlib.Path:
 _ABSENT_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP})
 
 
-def _is_cache_object_path(path: pathlib.Path, *, directory: bool = False) -> bool:
-    """Whether a resolver may treat a cache file or tree root as present."""
+def _is_cache_object_path(
+    path: pathlib.Path, *, directory: bool = False, any_bytes: bool = False
+) -> bool:
+    """Whether a resolver may treat a cache file or tree root as present. A cache file that
+    something outside Pivot wrote to, and that holds other bytes than its key, is not
+    (``_holds``), unless ``any_bytes`` is set."""
     try:
-        mode = disk.DISK.lstat(path).st_mode
+        if directory or any_bytes:
+            wanted = stat.S_ISDIR if directory else stat.S_ISREG
+            return wanted(disk.DISK.lstat(path).st_mode)
+        return _holds(path, path.parent.name + path.name)
     except OSError as e:
         if e.errno in _ABSENT_ERRNOS:
             return False
         raise
-    expected = stat.S_ISDIR if directory else stat.S_ISREG
-    return expected(mode)
+
+
+def is_damaged_object(cache_path: pathlib.Path) -> bool:
+    """Whether a regular file stands at ``cache_path`` that holds other bytes than its key, since
+    something outside Pivot wrote to it: a store or a download puts the right one in its place.
+    A path that names no key is none."""
+    key = cache_path.parent.name + cache_path.name
+    if not is_valid_hash(key):
+        return False
+    try:
+        return stat.S_ISREG(disk.DISK.look(cache_path).mode) and not _holds(cache_path, key)
+    except OSError:
+        return False
+
+
+def _takes_a_download(cache_path: pathlib.Path) -> bool:
+    """Whether a download publishes its object at ``cache_path``: nothing stands there, or a
+    changed object, which it replaces (``publish_cache_object``)."""
+    return not disk.DISK.lexists(cache_path) or is_damaged_object(cache_path)
+
+
+def _holds(path: str | os.PathLike[str], key: str) -> bool:
+    """Whether the regular file at ``path`` still is the content ``key`` that Pivot stored there:
+    nothing wrote to it since (``written_since``), or a read of it gives that hash. A file that
+    holds other bytes is named in a warning, once. An ``OSError`` of the look is raised."""
+    looked = disk.DISK.look(path)
+    if not stat.S_ISREG(looked.mode):
+        return False
+    if looked.unwritten:
+        return True
+    found = disk.DISK.stat(pathlib.Path(path))
+    try:
+        # A hash is kept only where each later write gives the file another change time
+        if outlast_change(found):
+            now = _hash_at(os.fspath(path), found.st_ctime_ns, found.st_ino)
+        else:
+            now = hash_file(pathlib.Path(path))[0]
+    except PermissionError:
+        return True  # As before: whoever needs its bytes meets the refusal, and names it
+    if now == key:
+        return True
+    read_warnings.warn_once(
+        logger,
+        path,
+        found.st_mtime_ns,
+        f"Cache file {path} was changed outside Pivot, for example through an output that links "
+        + "to it: it holds other bytes than its name says. Pivot doesn't use it. It puts the right "
+        + "file in its place when a stage makes it again, or a pull brings it.",
+    )
+    return False
+
+
+@functools.lru_cache(maxsize=65536)
+def _hash_at(path: str, changed_ns: int, inode: int) -> str:
+    """The hash of the cache file at ``path``, read once while it keeps its change time."""
+    del changed_ns, inode
+    return hash_file(pathlib.Path(path))[0]
+
+
+def has_cache_object(cache_dir: pathlib.Path, file_hash: str, *, notice: bool = True) -> bool:
+    """Whether ``resolve_cache_object_path`` finds the file object ``file_hash``."""
+    return (
+        _is_stored(cache_dir, file_hash)
+        or resolve_cache_object_path(cache_dir, file_hash, notice=notice) is not None
+    )
+
+
+def _is_stored(cache_dir: pathlib.Path, file_hash: str) -> bool:
+    """Whether this cache holds the file object ``file_hash`` with nothing written to it since: the
+    usual answer for each file of a directory, given without building a ``pathlib.Path``."""
+    if not is_valid_hash(file_hash):
+        return False
+    try:
+        looked = disk.DISK.look(f"{os.fspath(cache_dir)}/{file_hash[:2]}/{file_hash[2:]}")
+    except OSError:
+        return False
+    return looked.unwritten and stat.S_ISREG(looked.mode)
 
 
 def resolve_cache_object_path(
-    cache_dir: pathlib.Path, file_hash: str, *, directory: bool = False, notice: bool = True
+    cache_dir: pathlib.Path,
+    file_hash: str,
+    *,
+    directory: bool = False,
+    notice: bool = True,
+    any_bytes: bool = False,
 ) -> pathlib.Path | None:
     """Return a cache object from the configured or legacy state directory.
 
@@ -1204,15 +1294,17 @@ def resolve_cache_object_path(
     state directory never recreates legacy cache paths while it reads migration-era objects. An
     object found only in the legacy directory reports it once (``report_legacy_state_dir``),
     unless ``notice`` is off: a read for a stage the command does not run says nothing.
+    ``any_bytes`` also finds an object that something outside Pivot changed: for a caller that
+    hashes the bytes it reads, and refuses wrong ones in its own words.
     """
     cache_path = get_cache_path(cache_dir, file_hash)
-    if _is_cache_object_path(cache_path, directory=directory):
+    if _is_cache_object_path(cache_path, directory=directory, any_bytes=any_bytes):
         return cache_path
     other_files_dir = state_dir_mod.other_cache_files_dir_for(cache_dir)
     if other_files_dir is None:
         return None
     other_path = get_cache_path(other_files_dir, file_hash)
-    if not _is_cache_object_path(other_path, directory=directory):
+    if not _is_cache_object_path(other_path, directory=directory, any_bytes=any_bytes):
         return None
     if notice:
         state_dir_mod.report_legacy_state_dir(cache_dir.parent.parent)
@@ -1455,7 +1547,8 @@ def publish_cache_object(
     """Publish the complete file ``staged`` as the cache object ``cache_path`` unless an object
     is already published there; return whether ``staged`` was published.
 
-    Objects are content-addressed, so one already there holds the same bytes. It is never
+    Objects are content-addressed, so one already there holds the same bytes, and only one that
+    something outside Pivot changed is replaced (``is_damaged_object``). Another is never
     replaced: a checkout hardlinking it has looked ``cache_path`` up and is about to link the
     inode it found, and Linux refuses that link with ENOENT once a rename over ``cache_path``
     has taken the inode's last name, though the name itself never went missing. A symlink
@@ -1466,13 +1559,15 @@ def publish_cache_object(
     try:
         os.link(staged, cache_path)
     except FileExistsError:
-        return False
+        if not is_damaged_object(pathlib.Path(cache_path)):
+            return False
+        os.replace(staged, cache_path)
     except OSError as exc:
         if exc.errno not in _NO_HARDLINK_ERRNO:
             raise
         # No hard links here, so nothing can be hardlinking the object either:
         # rename unless another process already published it.
-        if os.path.exists(cache_path):
+        if os.path.exists(cache_path) and not is_damaged_object(pathlib.Path(cache_path)):
             return False
         os.replace(staged, cache_path)
     return True
@@ -1523,7 +1618,8 @@ class Published:
     object a download publishes (``linked_bytes``); None where it reads no remote."""
     objects: set[str] = dataclasses.field(default_factory=set[str])
     """Each object a row read downloads into the cache. A download publishes it where nothing
-    stands at its path in the cache, and keeps what stands there (``publish_cache_object``)."""
+    stands at its path in the cache, or in place of a changed object, and keeps anything else
+    that stands there (``publish_cache_object``)."""
     listings: dict[str, listing.DirListing] = dataclasses.field(
         default_factory=dict[str, listing.DirListing]
     )
@@ -1574,26 +1670,26 @@ class Published:
     def holds(self, content_hash: str, *, notice: bool = False) -> bool:
         """Whether the cache holds the object ``content_hash`` once the run's downloads ran: it
         holds it now (``resolve_cache_object_path``, with ``notice``), or a download publishes it
-        where nothing stands at its path."""
+        (``_takes_a_download``)."""
         cache_dir = self.cache_dir
         return cache_dir is not None and (
-            resolve_cache_object_path(cache_dir, content_hash, notice=notice) is not None
+            has_cache_object(cache_dir, content_hash, notice=notice)
             or (
                 content_hash in self.objects
-                and not disk.DISK.lexists(get_cache_path(cache_dir, content_hash))
+                and _takes_a_download(get_cache_path(cache_dir, content_hash))
             )
         )
 
     def _download_publishes(self, key: str) -> bool:
         """Whether a download publishes the object ``key`` where the cache lacks it now: a
         download fetches it (``objects``), neither the configured nor the legacy cache holds it,
-        and nothing stands at its path."""
+        and it can take its path (``_takes_a_download``)."""
         cache_dir = self.cache_dir
         return (
             cache_dir is not None
             and key in self.objects
-            and resolve_cache_object_path(cache_dir, key, notice=False) is None
-            and not disk.DISK.lexists(get_cache_path(cache_dir, key))
+            and not has_cache_object(cache_dir, key, notice=False)
+            and _takes_a_download(get_cache_path(cache_dir, key))
         )
 
     def link_key(self, path: str | os.PathLike[str], view: state_dir_mod.View) -> str | None:
@@ -2010,12 +2106,14 @@ def copy_to_cache(
         exceptions.NotAFileError: ``src`` is a FIFO or a device (a socket's open fails, with
             ``ENXIO``).
     """
-    if cache_path.exists():
+    if cache_path.exists() and not is_damaged_object(cache_path):
         return
 
+    before_ns = _file_clock_ns()
     with staged_cache_file(cache_path) as staged:
         with open(regular_file.open_regular_file(src), "rb", buffering=0) as source:
             regular_file.copy_open_file(source, src, staged)
+            just_written = os.fstat(source.fileno()).st_mtime_ns >= before_ns
             unwritten = (
                 verify and hashed is not None and _is_unwritten_since(source.fileno(), src, hashed)
             )
@@ -2029,6 +2127,8 @@ def copy_to_cache(
                     + "behind still writes to the file, end it, then run the command again."
                 )
         os.chmod(staged, 0o555 if executable else 0o444)
+        if just_written:  # Else the copy's time could equal its creation, as a later write's does
+            predate(staged)
         _ = publish_cache_object(staged, cache_path)
 
 
@@ -2730,6 +2830,19 @@ def _tree_matches(
     return True
 
 
+def _tree_unwritten(cache_dir_path: pathlib.Path, members: listing.DirListing) -> bool:
+    """Whether each file of a tree whose marker records ``members`` still is what the marker was
+    written for (``_holds``). A file may be a hard link of its cache object, so a write to either
+    changes both. A tree this user cannot look into is not: a restore then goes file by file."""
+    try:
+        return all(
+            _holds(f"{cache_dir_path}/{entry['relpath']}", entry["hash"])
+            for entry in members["files"]
+        )
+    except OSError:
+        return False
+
+
 def _ensure_tree_complete(
     cache_dir_path: pathlib.Path,
     members: listing.DirListing,
@@ -2756,8 +2869,9 @@ def _ensure_tree_complete(
     canonical = listing.encode(members)
     marked = _read_tree_marker(cache_dir_path)
     if _tree_marker_matches(cache_dir_path, canonical):
-        return True
-    if marked:
+        if _tree_unwritten(cache_dir_path, members):
+            return True
+    elif marked:
         return False
     lock_path = cache_dir_path.with_name(cache_dir_path.name + _TREE_LOCK_SUFFIX)
     fd: int | None = None
@@ -2778,8 +2892,9 @@ def _ensure_tree_complete(
                 fd = None
         marked = _read_tree_marker(cache_dir_path)
         if _tree_marker_matches(cache_dir_path, canonical):
-            return True
-        if marked:
+            if _tree_unwritten(cache_dir_path, members):
+                return True
+        elif marked:
             return False
         try:
             scanned = _scan_entries(cache_dir_path)
@@ -3158,11 +3273,11 @@ def _missing_objects(
     output_hash: HashInfo, members: listing.DirListing | None, cache_dir: pathlib.Path
 ) -> Iterator[str]:
     """Each object of ``restore_objects`` that the cache lacks, in that restore's order. Each is
-    looked up as that restore looks it up (``resolve_cache_object_path``), one at a time, so a
+    looked up as that restore looks it up (``has_cache_object``), one at a time, so a
     restore that returns False at the first one missing looks up no more. An ``OSError`` of a
     lookup is raised."""
     for content_hash in restore_objects(output_hash, members):
-        if resolve_cache_object_path(cache_dir, content_hash) is None:
+        if not has_cache_object(cache_dir, content_hash):
             yield content_hash
 
 
@@ -3229,7 +3344,10 @@ def _save_file_to_cache(
     # Idempotency: check if already a valid cache symlink (cheap check first)
     if checkout_modes and checkout_modes[0] == CheckoutMode.SYMLINK:
         existing_hash = _get_symlink_cache_hash(path, cache_dir)
-        if existing_hash is not None:
+        if (
+            existing_hash is not None
+            and resolve_cache_object_path(cache_dir, existing_hash, notice=False) is not None
+        ):
             object_isexec = _cache_object_isexec(get_cache_path(cache_dir, existing_hash))
             if object_isexec is not None:
                 return FileHash(hash=existing_hash, isexec=object_isexec)
@@ -3431,6 +3549,8 @@ def _store_directory(
     manifest = members["files"]
     # Cache individual files first, then the listing, at the directory's hash
     for entry in manifest:
+        if _is_stored(cache_dir, entry["hash"]):
+            continue
         file_path = path / entry["relpath"]
         cache_path = get_cache_path(cache_dir, entry["hash"])
         copy_to_cache(file_path, cache_path, executable=entry["isexec"], verify=verify)
@@ -3534,6 +3654,8 @@ def publish_hashed_output(
         return
     members = hashed["listing"]
     for entry in members["files"]:
+        if _is_stored(cache_dir, entry["hash"]):
+            continue
         file_path = path / entry["relpath"]
         copy_to_cache(
             file_path,
@@ -4967,8 +5089,9 @@ def _is_same_file(
     file_stat: os.stat_result, cache_path: str | os.PathLike[str], view: state_dir_mod.View
 ) -> bool:
     """Whether file_stat is the cache blob itself (a hardlink checkout), the blob read through
-    ``view``. Cache blobs are read-only and never rewritten, so sharing the inode proves the
-    content without a read."""
+    ``view``. Sharing the inode proves the content without a read only where the caller knows
+    that nothing wrote to the blob since it was stored (``_holds``): a write through one link
+    changes both."""
     try:
         blob_stat = view.stat(cache_path)
     except FileNotFoundError:
@@ -4997,7 +5120,8 @@ def restore_missing_in_directory(
 
     A retained file is read only when nothing else proves its content: a symlink to the
     target's cache path, a hardlink to the target's cache blob, or a matching ``state_db``
-    entry each settle it without a read.
+    entry each settle it without a read. A link to a blob that something outside Pivot changed
+    proves nothing: the file is read, and is a local change.
 
     ``pending``, when given, receives the StateDB file-hash entry of every file whose content
     this settled without a matching ``state_db`` entry, and of every file it restored, for the
@@ -5006,7 +5130,8 @@ def restore_missing_in_directory(
     validate_restore_members(path, members)
     cache_root = resolve_cache_root(cache_dir)
     expected_paths = set[str]()
-    missing = list[tuple[DirManifestEntry, pathlib.Path, pathlib.Path]]()
+    # The object is None where the cache lacks it, or holds a changed one
+    missing = list[tuple[DirManifestEntry, pathlib.Path, pathlib.Path | None]]()
     # relpath -> hash of the content on disk (None when it cannot be in the cache)
     changed = dict[str, str | None]()
 
@@ -5022,7 +5147,7 @@ def restore_missing_in_directory(
                 file_path, file_cache_path, cache_root
             ):
                 if not file_cache_path.exists():
-                    missing.append((entry, file_path, file_cache_path))
+                    missing.append((entry, file_path, None))
                 elif pending is not None:
                     pending.append((file_path, file_path.stat(), entry["hash"]))
             else:
@@ -5033,7 +5158,9 @@ def restore_missing_in_directory(
                 changed[relpath] = None
                 continue
             file_stat = file_path.stat()
-            if _is_same_file(file_stat, file_cache_path, disk.DISK):
+            if resolved_cache_path is not None and _is_same_file(
+                file_stat, file_cache_path, disk.DISK
+            ):
                 if pending is not None:
                     pending.append((file_path, file_stat, entry["hash"]))
                 continue
@@ -5041,7 +5168,7 @@ def restore_missing_in_directory(
             if file_hash != entry["hash"]:
                 changed[relpath] = file_hash
             continue
-        missing.append((entry, file_path, file_cache_path))
+        missing.append((entry, file_path, resolved_cache_path))
 
     missing_dirs = [
         dir_path
@@ -5069,10 +5196,15 @@ def restore_missing_in_directory(
             return MissingRestore(restored=0, missing=0, local_changes=local_changes, replace=False)
         return MissingRestore(restored=0, missing=0, local_changes=[], replace=True)
 
-    if any(not file_cache_path.exists() for _, _, file_cache_path in missing):
+    held = [
+        (entry, file_path, cached)
+        for entry, file_path, cached in missing
+        if cached is not None and cached.exists()
+    ]
+    if len(held) < len(missing):
         return MissingRestore(restored=0, missing=len(missing), local_changes=[], replace=False)
 
-    for entry, file_path, file_cache_path in missing:
+    for entry, file_path, file_cache_path in held:
         if before_write is not None:
             before_write()
         file_path.parent.mkdir(parents=True, exist_ok=True)

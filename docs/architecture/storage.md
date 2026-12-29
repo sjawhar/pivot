@@ -343,6 +343,17 @@ user-facing rules and their limits are under [`pivot track`](../cli/index.md#piv
   before the sweep (`Foreseen.time_set`, then `Foreseen.set_times`), as the run's `os.utime` of
   the descriptor it opened lands even where the sweep removes the entry the lock links to, so a
   later staging in that prefix finds the lock fresh.
+- An object is looked up with `cache.resolve_cache_object_path`, or `cache.has_cache_object` where
+  the path is not needed. Both take one that `written_since.look` calls unwritten without a read:
+  nobody may write it, and its modification time is earlier than its creation (`statx`). Any other
+  is hashed (`cache._holds`), and one with other bytes than its key is absent to every reader and
+  is replaced by the next store or download (`cache.is_damaged_object`). A copy has its source's
+  modification time, 1 ns less where the source was written in the same clock tick
+  (`cache.predate`), so it counts as unwritten; a download and a listing get such a time from
+  `written_since.sign`. A reader that hashes the bytes itself takes the file as it is
+  (`any_bytes`) and refuses wrong ones in its own words: each read of a directory listing, and
+  `reads.py`. A workspace file with an object's inode has its bytes only where the object is so
+  found.
 - `cache._place_tree_member` places each file of a whole-directory tree, in a publish and in a
   repair: a hard link of the object when the object's executable bit is the one the listing
   records, else a private copy of it with mode 0o555 or 0o444. A link error in

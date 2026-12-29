@@ -388,10 +388,14 @@ def _get_stage_missing_hashes(
     """
     output_hashes, dep_hashes = _get_stage_lock_hashes(stage_name, tracked_files, stores)
     hash_to_paths = dict[str, list[str]]()
+    named = {*output_hashes.values(), *(dep_hashes.values() if allow_missing else ())}
+    damaged = transfer.damaged_locally(
+        config.locate_cache_dir(), (named & local_hashes) - stores.published.objects
+    )
 
     # Check outputs: must be in local cache or (with allow_missing) on remote
     for path, hash_val in output_hashes.items():
-        if hash_val not in local_hashes:
+        if hash_val not in local_hashes or hash_val in damaged:
             hash_to_paths.setdefault(hash_val, []).append(path)
 
     # Check deps only when allow_missing: must exist in the workspace OR in cache OR on remote
@@ -401,7 +405,7 @@ def _get_stage_missing_hashes(
             if state_dir_mod.exists(stores.view, project_root / path):
                 continue
             # Skip if hash is in local cache (can be restored)
-            if hash_val in local_hashes:
+            if hash_val in local_hashes and hash_val not in damaged:
                 continue
             # File missing from disk and cache - need to check remote
             hash_to_paths.setdefault(hash_val, []).append(path)

@@ -1593,6 +1593,11 @@ def _helper_fifo_at_the_object(path: pathlib.Path) -> None:
     helpers.occupy(path, "fifo")
 
 
+def _helper_other_bytes_at_the_object(path: pathlib.Path) -> None:
+    path.parent.mkdir()
+    path.write_bytes(b"not the object's bytes")
+
+
 # Each fault made where a read of a row downloads an object into the cache, at the object's path
 _DOWNLOAD_FAULTS: dict[str, Callable[[pathlib.Path], object]] = {
     "a file at the prefix": lambda path: helpers.occupy(path.parent, "regular_file"),
@@ -1600,6 +1605,7 @@ _DOWNLOAD_FAULTS: dict[str, Callable[[pathlib.Path], object]] = {
     "an object root this user cannot write": lambda path: path.parent.parent.chmod(0o555),
     "a directory at the prefix's lock": _helper_lock_a_directory,
     "a FIFO at the object": _helper_fifo_at_the_object,
+    "other bytes at the object": _helper_other_bytes_at_the_object,
 }
 
 
@@ -1618,8 +1624,9 @@ def test_a_foreseen_lookup_ends_as_the_fetch_under_each_cache_fault(
     ``prediction``), and meets each fault where the run's read (``fetch_row``) downloads its first
     object into the cache, a file or a directory's listing, as that read meets it: the same
     miss, naming the same error, or the same hit where the download keeps what stands at the
-    object's path and the restore then finds no object; and it names each object that read
-    downloads. A lookup that does not foresee the downloads finds a hit."""
+    object's path and the restore then finds no object, or replaces a file of other bytes; and it
+    names each object that read downloads. A lookup that does not foresee the downloads finds a
+    hit."""
     ran = _ran(clone_a, output_queue, stage)
     assert _push_row(remote, clone_a, ran).outcome == "created"
     outs = _info(clone_b, stage)["outs"]
@@ -1658,7 +1665,8 @@ def test_a_foreseen_lookup_ends_as_the_fetch_under_each_cache_fault(
     assert foreseen == fetched
     assert foreseen_downloads == downloaded
     assert isinstance(fetched, run_cache.RowHit) == (
-        fault == "a FIFO at the object" and stage is _SHOUT
+        fault == "other bytes at the object"
+        or (fault == "a FIFO at the object" and stage is _SHOUT)
     ), fetched
 
 

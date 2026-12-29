@@ -53,6 +53,13 @@ def get_local_cache_hashes(cache_dir: pathlib.Path) -> set[str]:
     return hashes
 
 
+def damaged_locally(cache_dir: pathlib.Path, hashes: set[str]) -> set[str]:
+    """The ones of ``hashes``, each named by a file of the caches, whose file something outside
+    Pivot changed, so the cache doesn't hold them (``cache.has_cache_object``)."""
+    files_dir = cache_dir / "files"
+    return {hash_ for hash_ in hashes if not cache.has_cache_object(files_dir, hash_, notice=False)}
+
+
 def _tracked_blobs(
     data_path: pathlib.Path,
     pvt_data: track.PvtData,
@@ -550,17 +557,11 @@ async def _plan_push(
     absent = set(lacked)
 
     files_dir = cache_dir / "files"
-    other_files_dir = state_dir_mod.other_cache_files_dir_for(files_dir)
     upload = list[tuple[pathlib.Path | bytes, str]]()
     unavailable = list[str]()
     for hash_ in lacked:
-        cache_path = cache.get_cache_path(files_dir, hash_)
-        if not cache_path.is_file() and other_files_dir is not None:
-            other_path = cache.get_cache_path(other_files_dir, hash_)
-            if other_path.is_file():
-                state_dir_mod.report_legacy_state_dir(cache_dir.parent)
-                cache_path = other_path
-        if cache_path.is_file():
+        cache_path = cache.resolve_cache_object_path(files_dir, hash_)
+        if cache_path is not None:
             upload.append((cache_path, hash_))
         elif hash_ in unstored:
             upload.append((unstored[hash_], hash_))
@@ -1181,6 +1182,7 @@ async def _pull_async(
         return TransferSummary(transferred=len(prefetched), skipped=0, failed=0, errors=[])
 
     local_hashes = get_local_cache_hashes(cache_dir)
+    local_hashes -= damaged_locally(cache_dir, needed_hashes & local_hashes)
     # An untargeted pull asks only for the objects the remote lists: one neither the cache nor
     # the remote holds is no failure here, and checkout reports the file it cannot restore. A
     # targeted pull fails naming it.
@@ -1353,7 +1355,8 @@ async def _pull_dry_run_async(
     unstored = set[str]()
     needed = _pull_hashes(cache_dir, state_dir, targets, all_stages, templates, unlisted, unstored)
     # A listing the pull would store from its committed file is not stored, and counts as local.
-    local = get_local_cache_hashes(cache_dir) | unstored
+    local = get_local_cache_hashes(cache_dir)
+    local = (local - damaged_locally(cache_dir, needed & local)) | unstored
     missing = needed - local
     if targets:
         listed = None
@@ -1433,7 +1436,8 @@ async def _fetch_objects_async(
 ) -> tuple[TransferSummary, frozenset[str]]:
     check_remote_url(state_db, remote_name, remote)
     files_dir = cache_dir / "files"
-    missing = sorted(hashes - get_local_cache_hashes(cache_dir))
+    local = get_local_cache_hashes(cache_dir)
+    missing = sorted((hashes - local) | damaged_locally(cache_dir, hashes & local))
     if not missing:
         return TransferSummary(transferred=0, skipped=len(hashes), failed=0, errors=[]), frozenset()
     results = await remote.download_batch(

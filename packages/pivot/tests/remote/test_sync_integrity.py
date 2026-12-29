@@ -8,7 +8,7 @@ from moto.server import ThreadedMotoServer
 
 from pivot import project
 from pivot.remote import keys, storage, sync
-from pivot.storage import cache, state, track
+from pivot.storage import cache, state, track, written_since
 
 if TYPE_CHECKING:
     import pathlib
@@ -75,3 +75,44 @@ def test_pull_rejects_downloaded_bytes_that_do_not_match_cache_hash(
         + "from the remote, then run `pivot push` on a machine whose cache has a good copy."
     ]
     assert not cache.get_cache_path(cache_dir / "files", expected_hash).exists()
+
+
+def test_a_changed_object_is_never_pushed_and_a_pull_brings_the_right_one(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, moto_s3_bucket: str
+) -> None:
+    """A program that wrote through a link of a cache object left other bytes under its name."""
+    content = b"right"
+    key = xxhash.xxh64(content).hexdigest()
+    state_dir = tmp_path / ".pivot"
+    cache_dir = state_dir / "cache"
+    monkeypatch.setattr(project, "_project_root_cache", tmp_path)
+    source = tmp_path / "source"
+    source.write_bytes(content)
+    stored = cache.get_cache_path(cache_dir / "files", key)
+    cache.copy_to_cache(source, stored)
+    track.write_pvt_file(
+        tmp_path / "data.txt.pvt", track.PvtData(path="data.txt", hash=key, size=len(content))
+    )
+    good = storage.S3Remote(f"s3://{moto_s3_bucket}/good")
+    empty = storage.S3Remote(f"s3://{moto_s3_bucket}/empty")
+    with state.StateDB(state_dir) as state_db:
+        assert sync.push(cache_dir, state_dir, good, state_db, "good")["transferred"] == 1
+        stored.chmod(0o644)
+        stored.write_bytes(b"wrong")
+
+        pushed = sync.push(cache_dir, state_dir, empty, state_db, "empty")
+        planned = sync.pull_dry_run(cache_dir, state_dir, good, "good")
+        pulled = sync.pull(cache_dir, state_dir, good, state_db, "good")
+        again = sync.pull(cache_dir, state_dir, good, state_db, "good")
+        stored.chmod(0o644)
+        stored.write_bytes(b"wrong again")
+        fetched, _ = sync.fetch_objects(cache_dir, good, state_db, "good", {key})
+
+    assert (pushed["transferred"], pushed["failed"]) == (0, 1)
+    assert "the local cache does not hold it" in pushed["errors"][0]
+    assert planned["transferred"] == 1
+    assert (pulled["transferred"], pulled["failed"]) == (1, 0)
+    assert again["transferred"] == 0
+    assert (fetched["transferred"], fetched["failed"]) == (1, 0)
+    assert stored.read_bytes() == content
+    assert written_since.look(stored).unwritten, "a download is not read again at each restore"

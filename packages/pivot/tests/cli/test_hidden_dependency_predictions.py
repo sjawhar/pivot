@@ -1343,10 +1343,10 @@ def test_an_extension_preparation_error_is_not_a_successful_prediction(
     )
     published = cache.Published(tmp_path / "cache")
     assert published.cache_dir is not None
-    key = "1234567890abcdef"
+    key = helpers.store_bytes(
+        published.cache_dir, b"extension bytes are not loaded before preparation"
+    )
     held = cache.get_cache_path(published.cache_dir, key)
-    held.parent.mkdir(parents=True)
-    held.write_bytes(b"extension bytes are not loaded before preparation")
     view = workspace.Foreseen.empty()
     view.restore(
         mapped,

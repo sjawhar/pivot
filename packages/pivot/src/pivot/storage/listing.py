@@ -35,7 +35,7 @@ import xxhash
 
 from pivot import display, exceptions, read_warnings
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, disk, workspace
+from pivot.storage import cache, disk, workspace, written_since
 from pivot.types import ArtifactIdentity, DirHash, DirManifestEntry
 
 if TYPE_CHECKING:
@@ -534,7 +534,9 @@ def _read_cached(
     message, which names ``recorded_by``."""
     if cache_dir is None:
         return None
-    cached = cache.resolve_cache_object_path(cache_dir, record["hash"], notice=notice)
+    cached = cache.resolve_cache_object_path(
+        cache_dir, record["hash"], notice=notice, any_bytes=True
+    )
     if cached is None:
         return None
     try:
@@ -920,6 +922,7 @@ def store_object(cache_dir: pathlib.Path, directory_hash: str, data: bytes) -> N
     with cache.staged_cache_file(cache_path) as staged:
         staged.write_bytes(data)
         os.chmod(staged, 0o444)
+        written_since.sign(staged)
         if cache.publish_cache_object(staged, cache_path):
             return
     _ = _holds(cache_path, directory_hash, data)
@@ -939,7 +942,7 @@ def held_object(cache_dir: pathlib.Path, directory_hash: str, data: bytes) -> bo
         )
     if _holds(cache_path, directory_hash, data):
         return True
-    legacy_path = cache.resolve_cache_object_path(cache_dir, directory_hash)
+    legacy_path = cache.resolve_cache_object_path(cache_dir, directory_hash, any_bytes=True)
     if legacy_path is not None and legacy_path != cache_path:
         _ = _holds(legacy_path, directory_hash, data)
     return False

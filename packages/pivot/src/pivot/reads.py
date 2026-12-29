@@ -232,7 +232,7 @@ def _read(current: Recording, content_hash: str) -> pathlib.Path:
         raise exceptions.ObjectReadError(
             f"Object {content_hash} cannot be read: this run has no cache"
         )
-    path = cache.resolve_cache_object_path(cache_dir, content_hash)
+    path = cache.resolve_cache_object_path(cache_dir, content_hash, any_bytes=True)
     if path is None:
         path = _fetch(current, cache_dir, content_hash)
     actual, _ = cache.hash_file(path)

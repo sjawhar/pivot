@@ -1109,7 +1109,7 @@ class _Listings:
                 be read (the reason names the path the error names).
         """
         try:
-            cache_object = cache.resolve_cache_object_path(self._object_root, key)
+            cache_object = cache.resolve_cache_object_path(self._object_root, key, any_bytes=True)
             if cache_object is not None:
                 with contextlib.suppress(FileNotFoundError):
                     return _FoundListing(cache_object.read_bytes(), cache_object, cached=True)

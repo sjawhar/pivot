@@ -92,7 +92,7 @@ _RECREATED_OUTPUT_TEST = "test_an_output_directory_the_start_restores_a_file_int
 _SIDECAR_LINK_TEST = "test_a_sidecar_link_is_read_after_the_restore_that_writes_its_target"
 _DIRECTORY_LINK_TEST = "test_an_output_holding_a_link_to_a_directory_the_start_restores_is_restored"
 _EDITED_OBJECT_TEST = (
-    "test_a_directory_restore_from_an_object_edited_through_its_hard_link_fails_as_foreseen"
+    "test_a_directory_restore_from_an_object_edited_through_its_hard_link_ends_as_foreseen"
 )
 _CROSS_OUTPUT_TEST = "test_a_restore_meets_the_edit_another_outputs_check_read_in_their_object"
 
@@ -113,7 +113,9 @@ _PARTS: dict[str, tuple[str, ...]] = {
     f"{_DIRECTORY_LINK_TEST}[present-target-control-repro]": ("dry_run",),
     f"{_DIRECTORY_LINK_TEST}[present-target-control-keep-going]": ("explain",),
     f"{_DIRECTORY_LINK_TEST}[present-target-control-leave-out]": ("dry_run",),
+    f"{_EDITED_OBJECT_TEST}[hard-link-edited]": ("dry_run", "explain"),
     f"{_EDITED_OBJECT_TEST}[copy-control]": ("dry_run",),
+    f"{_CROSS_OUTPUT_TEST}[shared-object]": ("dry_run", "status"),
     f"{_CROSS_OUTPUT_TEST}[private-copy-control]": ("dry_run",),
     # Regression rows: each test's rows between them hold every prediction it makes, and a lone
     # row the prediction its defect was first seen on
@@ -123,8 +125,8 @@ _PARTS: dict[str, tuple[str, ...]] = {
     f"{_DIRECTORY_LINK_TEST}[restored-target-repro]": ("dry_run",),
     f"{_DIRECTORY_LINK_TEST}[restored-target-keep-going]": ("explain",),
     f"{_DIRECTORY_LINK_TEST}[restored-target-leave-out]": ("dry_run",),
-    f"{_EDITED_OBJECT_TEST}[hard-link-edited]": _ORDINARY,
-    f"{_CROSS_OUTPUT_TEST}[shared-object]": _ORDINARY,
+    f"{_EDITED_OBJECT_TEST}[hard-link-hidden-edit]": _ORDINARY,
+    f"{_CROSS_OUTPUT_TEST}[shared-object-hidden-edit]": _ORDINARY,
 }
 
 # The regression rows of each test with more than one, which hold every prediction of their
@@ -144,8 +146,8 @@ _REGRESSION_GROUPS = {
 # The prediction each lone regression row's defect was first seen on
 _FIRST_SEEN = {
     f"{_SIDECAR_LINK_TEST}[restored-target]": "dry_run",
-    f"{_EDITED_OBJECT_TEST}[hard-link-edited]": "dry_run",
-    f"{_CROSS_OUTPUT_TEST}[shared-object]": "dry_run",
+    f"{_EDITED_OBJECT_TEST}[hard-link-hidden-edit]": "dry_run",
+    f"{_CROSS_OUTPUT_TEST}[shared-object-hidden-edit]": "dry_run",
 }
 
 # The full grid: each test case, on every prediction
@@ -783,18 +785,24 @@ def _helper_edited_directory_seed(mode: str, directory: pathlib.Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "mode",
-    [pytest.param("hardlink", id="hard-link-edited"), pytest.param("copy", id="copy-control")],
+    ("mode", "hidden"),
+    [
+        pytest.param("hardlink", False, id="hard-link-edited"),
+        pytest.param("hardlink", True, id="hard-link-hidden-edit"),
+        pytest.param("copy", False, id="copy-control"),
+    ],
 )
-def test_a_directory_restore_from_an_object_edited_through_its_hard_link_fails_as_foreseen(
+def test_a_directory_restore_from_an_object_edited_through_its_hard_link_ends_as_foreseen(
     tmp_path: pathlib.Path,
     request: pytest.FixtureRequest,
     projects: helpers.SharedProjects,
     mode: str,
+    hidden: bool,
 ) -> None:
     """p/a's output data/p/a holds out.txt, checked out by ``mode``; the user makes out.txt
     writable and edits it in place. As a hard link, out.txt is its cache object's inode, so the
-    edit changes the object: the run's restore of p/a stages out.txt from the edited object,
+    edit changes the object, which then counts as missing: p/a runs again and p/b skips. Where
+    the edit is ``hidden``, the run's restore of p/a stages out.txt from the edited object,
     finds its staging unlike the listing and fails, and p/b is blocked. As a copy, the object
     stays intact: the run restores p/a and p/b skips. Each prediction foresees the same."""
     root, _ = projects.git_project(
@@ -804,10 +812,7 @@ def test_a_directory_restore_from_an_object_edited_through_its_hard_link_fails_a
     )
     member = root / "data" / "p" / "a" / "out.txt"
     assert member.stat().st_nlink == (2 if mode == "hardlink" else 1)
-    member.chmod(0o644)
-    with member.open("r+b") as handle:
-        handle.truncate(0)
-        handle.write(b"EDIT\n")
+    helpers.write_in_place(member, b"EDIT\n", hidden=hidden)
 
     predictions = restored._helper_ordinary_predictions(root, _surfaces(request, _ORDINARY))
     ran = restored._helper_run(root, ("repro",))
@@ -819,13 +824,18 @@ def test_a_directory_restore_from_an_object_edited_through_its_hard_link_fails_a
         restored._helper_assert_predictions(predictions, ran)
         return
     reason = str(_helper_completed(ran, "p/a")["reason"]).split("\n", 1)[0]
-    assert ran.returncode == 1, ran.stderr
-    assert _helper_completed(ran, "p/a")["status"] == "failed", ran.events
-    assert "p/b" not in ran, ran.events
-    assert reason.startswith(
-        f"Cannot restore {root / 'data' / 'p' / 'a'}: staged directory does not match its "
-        + "recorded listing: file 'out.txt' has content hash "
-    ), reason
+    if hidden:
+        assert ran.returncode == 1, ran.stderr
+        assert _helper_completed(ran, "p/a")["status"] == "failed", ran.events
+        assert "p/b" not in ran, ran.events
+        assert reason.startswith(
+            f"Cannot restore {root / 'data' / 'p' / 'a'}: staged directory does not match its "
+            + "recorded listing: file 'out.txt' has content hash "
+        ), reason
+    else:
+        assert ran.returncode == 0, ran.stderr
+        assert (ran["p/a"].outcome, ran["p/b"].outcome) == ("run", "skip"), ran.events
+        assert member.read_bytes() == b"SEED\n"
     for surface, prediction in predictions.items():
         assert (prediction.decisions["p/a"], prediction.reasons["p/a"]) == (ran["p/a"], reason), (
             surface,
@@ -880,22 +890,28 @@ def _helper_cross_output_seed(directory: pathlib.Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "private",
-    [pytest.param(False, id="shared-object"), pytest.param(True, id="private-copy-control")],
+    ("private", "hidden"),
+    [
+        pytest.param(False, False, id="shared-object"),
+        pytest.param(False, True, id="shared-object-hidden-edit"),
+        pytest.param(True, False, id="private-copy-control"),
+    ],
 )
 def test_a_restore_meets_the_edit_another_outputs_check_read_in_their_object(
     tmp_path: pathlib.Path,
     request: pytest.FixtureRequest,
     projects: helpers.SharedProjects,
     private: bool,
+    hidden: bool,
 ) -> None:
     """p/a's directory outputs a_missing and z_evidence hold member.txt, both hard links of one
     cache object. a_missing is deleted and z_evidence/member.txt edited in place. p/a's check of
     its outputs reads the edit in z_evidence before its restore of a_missing, the first output,
-    stages member.txt from that object: the edit changed the object, so the restore fails and
-    both consumers are blocked. Where member.txt was first made a private copy, the object stays
-    intact: the run restores both outputs and the consumers skip. Each prediction foresees the
-    same."""
+    looks for member.txt's object: the edit changed the object, which counts as missing, so p/a
+    runs again and both consumers skip. Where the edit is ``hidden``, that restore stages
+    member.txt from the object and fails, and both consumers are blocked. Where member.txt was
+    first made a private copy, the object stays intact: the run restores both outputs and the
+    consumers skip. Each prediction foresees the same."""
     root, _ = projects.git_project("cross-output", _helper_cross_output_seed, tmp_path / "case")
     missing = root / "data" / "p" / "a" / "a_missing"
     evidence = root / "data" / "p" / "a" / "z_evidence" / "member.txt"
@@ -904,10 +920,7 @@ def test_a_restore_meets_the_edit_another_outputs_check_read_in_their_object(
     if private:
         evidence.unlink()
         evidence.write_bytes(b"SEED\n")
-    evidence.chmod(0o644)
-    with evidence.open("r+b") as handle:
-        handle.truncate(0)
-        handle.write(b"EDIT\n")
+    helpers.write_in_place(evidence, b"EDIT\n", hidden=hidden)
 
     predictions = restored._helper_ordinary_predictions(root, _surfaces(request, _ORDINARY))
     assert not missing.exists()
@@ -919,11 +932,20 @@ def test_a_restore_meets_the_edit_another_outputs_check_read_in_their_object(
         assert (missing / "member.txt").read_bytes() == b"SEED\n"
         restored._helper_assert_predictions(predictions, ran)
         return
-    assert ran.returncode == 1, ran.stderr
-    assert _helper_completed(ran, "p/a")["status"] == "failed", ran.events
     reason = str(_helper_completed(ran, "p/a")["reason"]).split("\n", 1)[0]
-    assert str(missing) in reason and "member.txt" in reason, reason
-    assert "p/use_missing" not in ran and "p/use_evidence" not in ran, ran.events
+    if hidden:
+        assert ran.returncode == 1, ran.stderr
+        assert _helper_completed(ran, "p/a")["status"] == "failed", ran.events
+        assert str(missing) in reason and "member.txt" in reason, reason
+        assert "p/use_missing" not in ran and "p/use_evidence" not in ran, ran.events
+    else:
+        assert ran.returncode == 0, ran.stderr
+        assert [ran[f"p/{name}"].outcome for name in ("a", "use_missing", "use_evidence")] == [
+            "run",
+            "skip",
+            "skip",
+        ], ran.events
+        assert (missing / "member.txt").read_bytes() == evidence.read_bytes() == b"SEED\n"
     for surface, prediction in predictions.items():
         assert (prediction.decisions["p/a"], prediction.reasons["p/a"]) == (ran["p/a"], reason), (
             surface,

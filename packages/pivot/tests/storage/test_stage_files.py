@@ -603,23 +603,29 @@ def _helper_outcome(check: Callable[[], object]) -> object:
 
 
 @pytest.mark.parametrize(
-    ("mode", "edited", "failure"),
+    ("mode", "edited", "hidden", "expected"),
     [
-        (config.CheckoutMode.HARDLINK, b"EDIT\n", "file 'out.txt' has content hash"),
-        (config.CheckoutMode.HARDLINK, b"EDITED\n", "file 'out.txt' has size 7, expected 5"),
-        (config.CheckoutMode.COPY, b"EDIT\n", None),
+        (config.CheckoutMode.HARDLINK, b"EDIT\n", False, False),
+        (config.CheckoutMode.HARDLINK, b"EDIT\n", True, "file 'out.txt' has content hash"),
+        (config.CheckoutMode.HARDLINK, b"EDITED\n", True, "file 'out.txt' has size 7, expected 5"),
+        (config.CheckoutMode.COPY, b"EDIT\n", False, True),
     ],
-    ids=["hard-link-same-size", "hard-link-other-size", "copy-control"],
+    ids=["hard-link", "hidden-same-size", "hidden-other-size", "copy-control"],
 )
 def test_a_foreseen_directory_restore_meets_an_edit_made_through_its_object(
-    tmp_path: pathlib.Path, mode: config.CheckoutMode, edited: bytes, failure: str | None
+    tmp_path: pathlib.Path,
+    mode: config.CheckoutMode,
+    edited: bytes,
+    hidden: bool,
+    expected: bool | str,
 ) -> None:
     """The directory output holds a.txt and out.txt, committed with ``mode``; then out.txt is
     made writable and its bytes changed in place. As a hard link, out.txt is its object's inode,
-    so the edit changes the object: the run's restore of the directory stages out.txt from the
-    edited object, finds its staging unlike the listing, and fails. As a copy, the object stays
-    intact and the restore succeeds. The prediction, which hashed out.txt in its check and reads
-    the object's inode and size, foresees the same."""
+    so the edit changes the object, which then counts as missing: there is nothing to restore
+    from. Where the edit is ``hidden``, the run's restore of the directory stages out.txt from
+    the edited object, finds its staging unlike the listing, and fails. As a copy, the object
+    stays intact and the restore succeeds. The prediction, which hashed out.txt in its check and
+    reads the object's inode and size, foresees the same."""
     cache_root = tmp_path / ".pivot" / "cache"
     (cache_root / "files").mkdir(parents=True)
     store = store_mod.WorkspaceStore(
@@ -636,10 +642,7 @@ def test_a_foreseen_directory_restore_meets_an_edit_made_through_its_object(
     member.write_bytes(b"SEED\n")
     hashes = {ref.identity: cache.save_to_cache(path, cache_root / "files", checkout_modes=[mode])}
     assert member.stat().st_nlink == (2 if mode is config.CheckoutMode.HARDLINK else 1)
-    member.chmod(0o644)
-    with member.open("r+b") as handle:
-        handle.truncate(0)
-        handle.write(edited)
+    helpers.write_in_place(member, edited, hidden=hidden)
 
     predicted = _helper_outcome(
         lambda: stage_files.restore_outputs_to_hashes(
@@ -664,31 +667,40 @@ def test_a_foreseen_directory_restore_meets_an_edit_made_through_its_object(
     )
 
     assert predicted == ran
-    if failure is None:
-        assert (ran, member.read_bytes()) == (True, b"SEED\n")
+    if isinstance(expected, bool):
+        assert (ran, member.read_bytes()) == (expected, b"SEED\n" if expected else edited)
     else:
         assert isinstance(ran, str), ran
         assert ran.startswith(f"Cannot restore {path}: staged directory does not match"), ran
-        assert failure in ran, ran
+        assert expected in ran, ran
 
 
 @pytest.mark.parametrize("directory", [False, True], ids=["file-checked", "directory-checked"])
 @pytest.mark.parametrize(
-    ("mode", "failure"),
+    ("mode", "hidden", "expected"),
     [
+        pytest.param(config.CheckoutMode.HARDLINK, False, False, id="shared-inode"),
         pytest.param(
-            config.CheckoutMode.HARDLINK, "file 'out.txt' has content hash", id="shared-inode"
+            config.CheckoutMode.HARDLINK,
+            True,
+            "file 'out.txt' has content hash",
+            id="shared-inode-hidden",
         ),
-        pytest.param(config.CheckoutMode.COPY, None, id="copy-control"),
+        pytest.param(config.CheckoutMode.COPY, False, True, id="copy-control"),
     ],
 )
 def test_cross_output_restore_uses_an_earlier_checks_changed_inode(
-    tmp_path: pathlib.Path, directory: bool, mode: config.CheckoutMode, failure: str | None
+    tmp_path: pathlib.Path,
+    directory: bool,
+    mode: config.CheckoutMode,
+    hidden: bool,
+    expected: bool | str,
 ) -> None:
     """A's check reads an edit made through its checkout; B is missing and restores the same
-    object into a directory. A hard link of that object changed it, so B's staging fails its
-    listing check. A copy leaves the object intact. A and B have separate output checks, as
-    stages in a prediction walk do."""
+    object into a directory. A hard link of that object changed it, so the object counts as
+    missing for both; where the edit is ``hidden``, B's staging fails its listing check. A copy
+    leaves the object intact. A and B have separate output checks, as stages in a prediction
+    walk do."""
     files = tmp_path / ".pivot" / "cache" / "files"
     files.mkdir(parents=True)
     store = store_mod.WorkspaceStore(
@@ -711,24 +723,18 @@ def test_cross_output_restore_uses_an_earlier_checks_changed_inode(
     (second_path / "out.txt").write_bytes(b"SEED\n")
     second_hash = cache.save_to_cache(second_path, files, checkout_modes=[mode])
     cache.remove_output(second_path)
-    edited.chmod(0o644)
-    with edited.open("r+b") as handle:
-        handle.truncate(0)
-        handle.write(b"EDIT\n")
+    helpers.write_in_place(edited, b"EDIT\n", hidden=hidden)
     foresight = _helper_foreseen(tmp_path)
 
-    assert (
-        stage_files.restore_outputs_to_hashes(
-            store,
-            [first],
-            {first.identity: first_hash},
-            None,
-            restore=False,
-            published=cache.Published(files),
-            through=foresight.workspace,
-        )
-        is True
-    )
+    assert stage_files.restore_outputs_to_hashes(
+        store,
+        [first],
+        {first.identity: first_hash},
+        None,
+        restore=False,
+        published=cache.Published(files),
+        through=foresight.workspace,
+    ) is (expected is not False)
     predicted = _helper_outcome(
         lambda: stage_files.restore_outputs_to_hashes(
             store,
@@ -752,12 +758,12 @@ def test_cross_output_restore_uses_an_earlier_checks_changed_inode(
     )
 
     assert predicted == ran
-    if failure is None:
-        assert ran is True
+    if isinstance(expected, bool):
+        assert ran is expected
     else:
         assert isinstance(ran, str), ran
         assert ran.startswith(f"Cannot restore {second_path}: staged directory does not match"), ran
-        assert failure in ran, ran
+        assert expected in ran, ran
 
 
 class _RefusingFinder:

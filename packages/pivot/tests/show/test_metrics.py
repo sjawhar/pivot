@@ -773,14 +773,13 @@ def test_collect_metrics_from_head_from_cache(
     set_project_root: Path,
 ) -> None:
     """Collect metrics from cache when hash is available."""
-    cache_dir = tmp_path / ".pivot" / "cache" / "files" / "ab"
-    cache_dir.mkdir(parents=True)
-    cached_file = cache_dir / "c1230000000000"
-    cached_file.write_text(json.dumps({"accuracy": 0.95}))
+    file_hash = helpers.store_bytes(
+        tmp_path / ".pivot" / "cache" / "files", json.dumps({"accuracy": 0.95}).encode()
+    )
 
     result = metrics.collect_metrics_from_head(
         paths=["metrics.json"],
-        head_hashes={"metrics.json": "abc1230000000000"},
+        head_hashes={"metrics.json": file_hash},
     )
 
     assert "metrics.json" in result

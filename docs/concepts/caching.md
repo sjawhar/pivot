@@ -17,9 +17,8 @@ checkout. Each of its files is a hard link of its cache object where a link can 
 made, and a private copy otherwise: when the object's executable bit is not the one the
 listing records for the file, when the filesystem refuses the link or the tree is on
 another filesystem than the object, when the object already has as many links as the
-filesystem allows, when a collection removed the object meanwhile, or when the object's
-bytes no longer match its key (changed outside Pivot, for example through a `hardlink`
-checkout edited in place): in those last two cases the output's file is copied. The
+filesystem allows, or when a collection removed the object, or a program outside Pivot
+changed it, since the commit stored it: in those last two cases the output's file is copied. The
 per-stage lock records a file's hash and executable bit, or a directory's listing hash, total
 size and file count. `<state dir>` is `core.state_dir`, which defaults to `.pivot`.
 
@@ -1139,9 +1138,36 @@ When `symlink` is first in the order, a directory output is one symbolic link to
 under `trees/`. The tree's files are the cache objects themselves (hard links of them), so a
 file made writable and edited in place through the link changes the cache, as in `hardlink`
 mode. A file that cannot be a link is a private copy in the tree (see
-[Content-Addressable Cache](#content-addressable-cache)). A marked tree is used without a
-check, so an object changed outside Pivot shows through each tree that links it: a published
-object must never change, its mode included.
+[Content-Addressable Cache](#content-addressable-cache)). A marked tree is used where each of
+its files is unchanged since the mark ([below](#a-cache-object-changed-outside-pivot)).
+
+### A Cache Object Changed Outside Pivot
+
+A program that writes to a linked output in place writes to the cache object too. Pivot looks at
+each object before it uses it. It stores an object without write permission and with a
+modification time earlier than the object's creation. If an object is writable, or its
+modification time is not earlier than its creation, Pivot reads it. If it then holds other bytes
+than its name says, a warning names it, and Pivot treats it as missing:
+
+- the stage runs again, or `pivot pull` fetches the object, and the right file takes its place,
+- `pivot checkout` and `pivot get` stop without writing the output, `pivot push` does not send
+  it, and `pivot verify` reports it.
+
+An edited output that is still there is treated as an edited copy: `pivot repro` replaces it, and
+`pivot checkout` keeps it and stops. With `--force`, a checkout stops too, because no right file
+is left to restore. `pivot checkout --only-missing` names an edited file in a directory, except
+where the whole directory is one symbolic link: it skips that link without a look behind it.
+
+Other outputs that link to the changed object keep the wrong bytes until they are restored. An
+object that an earlier version of Pivot downloaded has a later modification time, so each command
+that restores it reads it.
+
+Pivot does not see a write after which the program takes the write permission away and sets the
+modification time back to one before the object's creation. On a file system that keeps no
+creation time, only the permission tells, so it does not see a write that leaves the object
+read-only: by root, or by a program that takes the write permission away again.
+
+### What a Restored File Looks Like
 
 Each mode leaves a restored file with its cache object's modification time. Python loads a
 module's cached bytecode (`__pycache__/<name>.<tag>.pyc`) wherever its header holds the source's

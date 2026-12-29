@@ -56,6 +56,7 @@ from typing import TYPE_CHECKING, Any, NoReturn, Self, override
 
 import anyio
 import pytest
+import xxhash
 
 from pivot import (
     cli,
@@ -452,6 +453,29 @@ def _make_edited(root: pathlib.Path) -> None:
     made = root / "data" / "p" / "make.txt"
     made.unlink()  # the committed output can be a read-only link of its cache object
     made.write_text("HAND EDITED")
+
+
+def store_bytes(files_dir: pathlib.Path, content: bytes) -> str:
+    """Put a file of ``content`` in the cache at ``files_dir`` as a plain write; its hash."""
+    key = xxhash.xxh64(content).hexdigest()
+    held = cache.get_cache_path(files_dir, key)
+    held.parent.mkdir(parents=True, exist_ok=True)
+    held.write_bytes(content)
+    return key
+
+
+def write_in_place(path: pathlib.Path, content: bytes, *, hidden: bool) -> None:
+    """Write ``content`` over the bytes of the file at ``path``, through every link of it, as a
+    program that makes a checked-out file writable does. ``hidden``: the program then puts the
+    mode and the modification time back, so ``written_since.look`` doesn't see the write."""
+    before = path.stat()
+    path.chmod(0o644)
+    with path.open("r+b") as handle:
+        handle.truncate(0)
+        handle.write(content)
+    if hidden:
+        path.chmod(stat.S_IMODE(before.st_mode))
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
 
 
 def locked_object(root: pathlib.Path) -> pathlib.Path:

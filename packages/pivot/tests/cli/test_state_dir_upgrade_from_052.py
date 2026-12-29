@@ -8,6 +8,7 @@ import shutil
 from typing import TYPE_CHECKING
 
 import pytest
+import xxhash
 import yaml
 
 from pivot import cli, project
@@ -332,7 +333,8 @@ def test_metrics_diff_does_not_read_a_symlinked_legacy_cache_object(
 
 # Push dry-run reports a legacy cache scan once.
 
-_HASH = "abc1234567890def"
+_CACHED = b"cached\n"
+_HASH = xxhash.xxh64(_CACHED).hexdigest()
 
 
 def test_push_dry_run_warns_for_a_legacy_cache(
@@ -345,7 +347,7 @@ def test_push_dry_run_warns_for_a_legacy_cache(
         (root / ".pivot" / "config.yaml").write_text("core:\n  state_dir: altstate\n")
         cached = root / ".pivot" / "cache" / "files" / _HASH[:2] / _HASH[2:]
         cached.parent.mkdir(parents=True)
-        cached.write_text("cached\n")
+        cached.write_bytes(_CACHED)
         project.forget_root()
         remote = mocker.MagicMock()
         remote.bulk_exists = mocker.AsyncMock(return_value={_HASH: False})
@@ -368,7 +370,7 @@ def test_push_dry_run_stays_silent_for_a_current_cache(
         (root / ".pivot" / "config.yaml").write_text("core:\n  state_dir: altstate\n")
         cached = root / "altstate" / "cache" / "files" / _HASH[:2] / _HASH[2:]
         cached.parent.mkdir(parents=True)
-        cached.write_text("cached\n")
+        cached.write_bytes(_CACHED)
         project.forget_root()
         remote = mocker.MagicMock()
         remote.bulk_exists = mocker.AsyncMock(return_value={_HASH: False})

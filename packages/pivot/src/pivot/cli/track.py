@@ -99,7 +99,7 @@ def _foreign_listing(
     if data == new_data:
         return False
     data_digest = listing.digest(data)
-    cached_path = cache.resolve_cache_object_path(cache_dir, data_digest)
+    cached_path = cache.resolve_cache_object_path(cache_dir, data_digest, any_bytes=True)
     if cached_path is not None:
         try:
             return cached_path.read_bytes() != data

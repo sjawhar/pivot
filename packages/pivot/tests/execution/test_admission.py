@@ -4632,7 +4632,7 @@ def test_a_module_a_restore_leaves_on_pythonpath_replaces_no_start_of_a_probe(
     module.parent.mkdir(parents=True)
     replaced = "raise RuntimeError('replaced')\n"
     stores = lock.ForeseenStores(cache.Published(tmp_path / "cache"), workspace.Foreseen.empty())
-    _restore_probe_source(stores, module, replaced, "0123456789abcdef")
+    _restore_probe_source(stores, module, replaced)
     monkeypatch.setenv("PYTHONPATH", str(src))
     if frozen is not None:
         monkeypatch.setenv("PYTHON_FROZEN_MODULES", frozen)
@@ -6756,10 +6756,8 @@ def test_an_extension_module_setuptools_maps_runs_from_a_private_copy(
     )
     monkeypatch.syspath_prepend(str(library))
     files = tmp_path / "cache" / "files"
-    key = "0123456789abcdef"
-    held = cache.get_cache_path(files, key)
-    held.parent.mkdir(parents=True)
-    shutil.copyfile(extension, held)
+    held = cache.get_cache_path(files, helpers.store_bytes(files, extension.read_bytes()))
+    key = held.parent.name + held.name
     view = workspace.Foreseen.empty()
     view.restore(
         restored,
@@ -6827,10 +6825,8 @@ def test_an_extension_module_setuptools_maps_to_a_link_a_restore_makes_loads_fro
     )
     monkeypatch.syspath_prepend(str(library))
     files = tmp_path / "cache" / "files"
-    key = "0123456789abcdef"
-    held = cache.get_cache_path(files, key)
-    held.parent.mkdir(parents=True)
-    shutil.copyfile(extension, held)
+    held = cache.get_cache_path(files, helpers.store_bytes(files, extension.read_bytes()))
+    key = held.parent.name + held.name
     view = workspace.Foreseen.empty()
     view.restore(
         restored,
@@ -6864,13 +6860,10 @@ def test_an_extension_module_setuptools_maps_to_a_link_a_restore_makes_loads_fro
     assert str(predicted.value) == str(ran.value)
 
 
-def _restore_probe_source(
-    foresee: lock.ForeseenStores, path: pathlib.Path, source: str, key: str
-) -> None:
+def _restore_probe_source(foresee: lock.ForeseenStores, path: pathlib.Path, source: str) -> None:
     assert foresee.published.cache_dir is not None
+    key = helpers.store_bytes(foresee.published.cache_dir, source.encode())
     held = cache.get_cache_path(foresee.published.cache_dir, key)
-    held.parent.mkdir(parents=True, exist_ok=True)
-    held.write_text(source)
     foresee.view.restore(
         path,
         restore_record.Restored(
@@ -6905,7 +6898,7 @@ def test_a_project_module_an_editables_finder_maps_to_itself_is_an_alias_once_re
     monkeypatch.syspath_prepend(str(library))
     stores = lock.ForeseenStores(cache.Published(tmp_path / "cache"), workspace.Foreseen.empty())
     if written == "restored":
-        _restore_probe_source(stores, module, "VALUE = 1\n", "1234567890abcdef")
+        _restore_probe_source(stores, module, "VALUE = 1\n")
     else:
         module.write_text("VALUE = 1\n")
 
@@ -6944,7 +6937,7 @@ def test_a_project_module_a_hook_of_its_own_loads_is_no_alias_of_the_one_editabl
     monkeypatch.syspath_prepend(str(library))
     stores = lock.ForeseenStores(cache.Published(tmp_path / "cache"), workspace.Foreseen.empty())
     if written == "restored":
-        _restore_probe_source(stores, module, "VALUE = 1\n", "1234567890abcdef")
+        _restore_probe_source(stores, module, "VALUE = 1\n")
     else:
         module.write_text("VALUE = 1\n")
 
@@ -6993,7 +6986,7 @@ def test_a_probe_childs_startup_imports_what_the_runs_earlier_writes_leave(
     monkeypatch.setattr(sys, "path", [*sys.path, str(library)])
     text = "import hidlib\n" if restored == "startmod.py" else "VALUE = 1\n"
     stores = lock.ForeseenStores(cache.Published(tmp_path / "cache"), workspace.Foreseen.empty())
-    _restore_probe_source(stores, out / restored, text, "1234567890abcdef")
+    _restore_probe_source(stores, out / restored, text)
 
     def refusal(foresee: lock.ForeseenStores | None) -> str | None:
         try:
@@ -7033,7 +7026,7 @@ def test_a_namespace_portion_replaces_a_removed_module_in_the_probe(
     if written == "restored":
         (root / "gen.py").write_text("VALUE = 'before the restore'\n")
         view.remove([root / "gen.py"])
-        _restore_probe_source(foresee, generated, source, "1234567890abcdef")
+        _restore_probe_source(foresee, generated, source)
     else:
         generated.parent.mkdir()
         generated.write_text(source)
@@ -7223,7 +7216,7 @@ def test_the_prediction_uses_no_more_monitoring_tools_than_the_runs_probe(
     source = "import colorsys\n" if case.imports else "VALUE = 1\n"
     generated = root / "generated_monitoring.py"
     stores = lock.ForeseenStores(cache.Published(tmp_path / "cache"), workspace.Foreseen.empty())
-    _restore_probe_source(stores, generated, source, "1234567890abcdef")
+    _restore_probe_source(stores, generated, source)
     messages = list[str | None]()
     for foresee in (stores, None):
         if foresee is None:
@@ -7283,7 +7276,7 @@ def test_a_confirmation_with_every_monitoring_tool_held_reads_the_same_workspace
     target = library / "monitoring_confirm.py"
     stores = lock.ForeseenStores(cache.Published(tmp_path / "cache"), workspace.Foreseen.empty())
     if written == "restored":
-        _restore_probe_source(stores, target, "VALUE = 2\n", "1234567890abcdef")
+        _restore_probe_source(stores, target, "VALUE = 2\n")
     else:
         target.write_text("VALUE = 2\n")
     confirm = mocker.spy(loaded_source, "_confirm")
@@ -7391,7 +7384,7 @@ def test_a_platform_limit_of_the_confirming_interpreter_is_named_and_refuses_the
     monkeypatch.syspath_prepend(str(root))
     stores = lock.ForeseenStores(cache.Published(tmp_path / "cache"), workspace.Foreseen.empty())
     if written == "restored":
-        _restore_probe_source(stores, native, "native\n", "1234567890abcdef")
+        _restore_probe_source(stores, native, "native\n")
     else:
         native.write_text("native\n")
     _helper_platform_limit(tmp_path, monkeypatch, "cl_pkg._native", native)
@@ -7437,7 +7430,7 @@ def test_a_platform_limit_of_a_probe_that_exits_cleanly_is_named(
     monkeypatch.syspath_prepend(str(library))
     stores = lock.ForeseenStores(cache.Published(tmp_path / "cache"), workspace.Foreseen.empty())
     if written == "restored":
-        _restore_probe_source(stores, native, "native\n", "1234567890abcdef")
+        _restore_probe_source(stores, native, "native\n")
     else:
         native.write_text("native\n")
     _helper_platform_limit(tmp_path, monkeypatch, "probe_native", native)
