@@ -10,6 +10,7 @@ from pivot.storage import cache, listing, naming, regular_file, track
 from tests import deep_input_support, recursion_gc_cases
 
 if TYPE_CHECKING:
+    import io
     import pathlib
 
     import click.testing
@@ -145,13 +146,15 @@ def test_track_refuses_a_file_written_between_its_hash_and_its_copy(
     """The cache would keep other bytes than the hash names, so nothing is stored or tracked."""
     data_file = mock_discovery.root / "data.txt"
     data_file.write_text("hashed\n")
-    copy = regular_file.copy_regular_file
+    copy = regular_file.copy_open_file
 
-    def write_then_copy(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> os.stat_result:
+    def write_then_copy(
+        source: io.FileIO, src: str | os.PathLike[str], dst: str | os.PathLike[str]
+    ) -> None:
         data_file.write_text("copied\n")
-        return copy(src, dst)
+        copy(source, src, dst)
 
-    monkeypatch.setattr(regular_file, "copy_regular_file", write_then_copy)
+    monkeypatch.setattr(regular_file, "copy_open_file", write_then_copy)
 
     result = runner.invoke(cli.cli, ["track", "data.txt"])
 

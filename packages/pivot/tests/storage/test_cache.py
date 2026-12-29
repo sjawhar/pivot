@@ -43,6 +43,7 @@ from pivot.types import DirHash, DirManifestEntry, FileHash, HashInfo, is_dir_ha
 from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support
 
 if TYPE_CHECKING:
+    import io
     from collections.abc import Callable
 
     from pytest_mock import MockerFixture
@@ -3427,19 +3428,19 @@ def test_copy_to_cache_keeps_an_object_another_writer_published_first(
     src = tmp_path / "out.txt"
     src.write_text("same bytes")
     cache_path = tmp_path / "cache" / "ab" / "cdef0123456789"
-    real_copy = regular_file.copy_regular_file
+    real_copy = regular_file.copy_open_file
     published = list[int]()
 
     def _copy_while_another_writer_publishes(
-        source: str | os.PathLike[str], dest: str | os.PathLike[str]
-    ) -> os.stat_result:
+        opened: io.FileIO, source: str | os.PathLike[str], dest: str | os.PathLike[str]
+    ) -> None:
         if not published:
             published.append(-1)
             cache.copy_to_cache(src, cache_path)
             published[0] = cache_path.stat().st_ino
-        return real_copy(source, dest)
+        real_copy(opened, source, dest)
 
-    monkeypatch.setattr(regular_file, "copy_regular_file", _copy_while_another_writer_publishes)
+    monkeypatch.setattr(regular_file, "copy_open_file", _copy_while_another_writer_publishes)
 
     cache.copy_to_cache(src, cache_path)
 
@@ -4647,13 +4648,15 @@ def test_sweep_reports_and_skips_a_temporary_entry_it_cannot_remove(
 
 def _helper_crash_during_object_copy(src: pathlib.Path, cache_path: pathlib.Path) -> None:
     """Simulate a kill while copying a file into the cache."""
-    real_copy = regular_file.copy_regular_file
+    real_copy = regular_file.copy_open_file
 
-    def _copy_and_crash(source: str | os.PathLike[str], dest: str | os.PathLike[str]) -> NoReturn:
-        real_copy(source, dest)
+    def _copy_and_crash(
+        opened: io.FileIO, source: str | os.PathLike[str], dest: str | os.PathLike[str]
+    ) -> NoReturn:
+        real_copy(opened, source, dest)
         os._exit(73)
 
-    regular_file.copy_regular_file = _copy_and_crash
+    regular_file.copy_open_file = _copy_and_crash
     cache.copy_to_cache(src, cache_path)
 
 
