@@ -25,6 +25,7 @@ import secrets
 import shlex
 import shutil
 import stat
+import sys
 import tempfile
 import time
 from typing import TYPE_CHECKING, Literal, NamedTuple, NewType, TypedDict, overload, override
@@ -68,6 +69,10 @@ if TYPE_CHECKING:
 CHUNK_SIZE = 1024 * 1024  # 1MB chunks for hashing
 MMAP_THRESHOLD = 10 * 1024 * 1024  # 10MB - use mmap for files larger than this
 XXHASH64_HEX_LENGTH = 16  # xxhash64 produces 64-bit hash = 16 hex characters
+# Linux stamps files with this clock, which moves once per kernel tick; `time` has no name for it.
+_CLOCK_REALTIME_COARSE = 5
+_LONGEST_TICK_NS = 10_000_000  # CONFIG_HZ=100, the slowest Linux tick
+_WRITE_BITS = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
 
 _RESTORE_TEMP_PREFIX = ".pivot_restore_"
 _BACKUP_TEMP_PREFIX = ".pivot_backup_"
@@ -233,23 +238,90 @@ def atomic_write_file(
     return written
 
 
-def _hash_contents(path: str | os.PathLike[str], size: int, view: state_dir_mod.View) -> str:
-    """Return the xxhash64 hex digest of the file at ``path``, whose size is ``size``, opened
-    through ``view`` (``View.open_regular``)."""
+def _hash_contents(
+    path: str | os.PathLike[str], file_stat: os.stat_result, view: state_dir_mod.View
+) -> tuple[str, bool]:
+    """Return the xxhash64 hex digest of the file at ``path``, opened through ``view``
+    (``View.open_regular``), and whether that is the file ``file_stat`` was taken of, unwritten
+    until its first byte was read: ``path`` may name another one by then."""
     descriptor = view.open_regular(path)
     try:
-        if size >= MMAP_THRESHOLD:
+        unwritten = is_unwritten(os.fstat(descriptor), file_stat)
+        if file_stat.st_size >= MMAP_THRESHOLD:
             try:
                 with mmap.mmap(descriptor, 0, access=mmap.ACCESS_READ) as mm:
-                    return xxhash.xxh64(mm).hexdigest()
+                    return xxhash.xxh64(mm).hexdigest(), unwritten
             except (ValueError, OSError):
                 pass  # mmap fails on an empty file or some network filesystems: read instead
         hasher = xxhash.xxh64()
         while chunk := os.read(descriptor, CHUNK_SIZE):
             hasher.update(chunk)
-        return hasher.hexdigest()
+        return hasher.hexdigest(), unwritten
     finally:
         os.close(descriptor)
+
+
+def _change_time_ns(file_stat: os.stat_result) -> int:
+    """The change time a file-hash entry holds of a file: its ctime, which no program can set back
+    and every write moves as it begins (one through ``mmap`` only where the kernel wrote the page
+    out since the last), or 0 for a read-only file with two or more links.
+
+    Such a file is a cache object linked into a workspace, and each checkout that links it again
+    moves its ctime and no byte of it: with the ctime in its entry, a checkout of a shared cache
+    would make every other one read its outputs again. That leaves one edit unseen: a linked
+    output made writable, edited in place, and given its mode and mtime back (root's ``cp -p``
+    needs no change of mode)."""
+    if file_stat.st_nlink > 1 and not file_stat.st_mode & _WRITE_BITS:
+        return 0
+    return file_stat.st_ctime_ns
+
+
+def file_hash_fields(file_stat: os.stat_result) -> tuple[int, int, int, int, int]:
+    """What a file-hash entry holds of the file its hash was read from: (change time as
+    ``_change_time_ns`` gives it, mtime_ns, size, dev, inode). The hash answers only for a file
+    whose stat gives the same five."""
+    return (
+        _change_time_ns(file_stat),
+        file_stat.st_mtime_ns,
+        file_stat.st_size,
+        file_stat.st_dev,
+        file_stat.st_ino,
+    )
+
+
+def is_unwritten(found: os.stat_result, read: os.stat_result) -> bool:
+    """Whether ``found`` is the file ``read`` was taken of, and neither of its times moved since.
+    Unlike a file-hash entry (``file_hash_fields``) this counts a linked file's change time too."""
+    return file_hash_fields(found) == file_hash_fields(read) and (
+        found.st_ctime_ns == read.st_ctime_ns
+    )
+
+
+def _outlast_change(file_stat: os.stat_result) -> bool:
+    """Whether each write that begins from now on gives the file other times than ``file_stat``'s,
+    so that a hash read from now on may be recorded at that stat.
+
+    Files are stamped with a clock that moves in ticks of 1 to 10 ms, and two writes in one tick
+    leave the same times, so a file that changed in this tick is waited for until the next. A
+    change time that is not past by then gets False: one in whole seconds, as some file systems
+    keep it (FAT every second one), until 2 s have passed, or one of a file server whose clock is
+    ahead of this host's; one behind goes unnoticed. A linked file's change time counts here too:
+    a write stamps the modification time, which is all its entry holds, no later than that."""
+    changed_ns = file_stat.st_ctime_ns
+    if changed_ns % 1_000_000_000 == 0:
+        changed_ns += 2_000_000_000
+    while (ahead_ns := changed_ns - _file_clock_ns()) >= 0:
+        if ahead_ns > _LONGEST_TICK_NS:
+            return False
+        time.sleep(0.001)
+    return True
+
+
+def _file_clock_ns() -> int:
+    """The time this host would stamp a file with if it were written now."""
+    if sys.platform == "linux":
+        return time.clock_gettime_ns(_CLOCK_REALTIME_COARSE)
+    return time.time_ns()
 
 
 def hash_file(
@@ -276,7 +348,9 @@ def hash_file_through(
     A hash read from the file is saved to a writable ``state_db`` at once, best-effort (a failed
     write is logged, never raised), unless ``pending`` is given: then ``(path, stat, hash)`` is
     appended to it instead, for the caller to save in one transaction, or, when ``state_db`` is
-    read-only, to hand to a process that can write.
+    read-only, to hand to a process that can write. Neither happens where a later write could
+    leave the file's times as they are (``_outlast_change``), nor where the bytes were read from
+    another file than the stat (``_hash_contents``).
 
     Only a regular file is hashed, symlinks followed, by the rule
     ``regular_file.open_regular_file`` states. The ``stat`` (``View.stat``) decides before
@@ -297,13 +371,16 @@ def hash_file_through(
         if cached is not None:
             return cached, file_stat
 
+    saves = state_db is not None and not state_db.readonly
+    recordable = (pending is not None or saves) and _outlast_change(file_stat)
     _t = metrics.start()
-    file_hash = _hash_contents(path, file_stat.st_size, view)
+    file_hash, unwritten = _hash_contents(path, file_stat, view)
     metrics.end("cache.hash_file", _t)
 
-    if pending is not None:
+    recordable = recordable and unwritten
+    if recordable and pending is not None:
         pending.append((path, file_stat, file_hash))
-    elif state_db is not None and not state_db.readonly:
+    elif recordable and state_db is not None:
         _ = state_db.save_many_best_effort([(path, file_stat, file_hash)])
 
     return file_hash, file_stat
@@ -346,14 +423,21 @@ def hash_file_record(
 
 
 def known_file_hashes(
-    path: pathlib.Path, output_hash: HashInfo, members: listing.DirListing | None = None
+    path: pathlib.Path,
+    output_hash: HashInfo,
+    members: listing.DirListing | None = None,
+    *,
+    cache_dir: pathlib.Path | None,
+    hashed: Mapping[pathlib.Path, os.stat_result],
 ) -> list[tuple[pathlib.Path, os.stat_result, str]]:
     """StateDB file-hash entries for an output a stage just committed, whose hash is known.
 
-    ``members`` is a directory's listing. Stats each file and pairs it with its known hash;
-    nothing is read. Call it once the output has its final inode: a hardlink checkout
-    replaces the file the stage wrote. A restore records what it staged instead
-    (``restore_from_cache``'s ``recorded``).
+    ``members`` is a directory's listing. Nothing is read, so a file gets an entry only at a stat
+    known to be of the bytes its hash came from: the one in ``hashed``, taken before the commit
+    read the file (``WorkspaceStore.prepare_commit``), where that file still stands, or the one
+    of now, where the file is its object in ``cache_dir``. Any other file was edited or replaced
+    since. Call it once the output has its final inode: a hardlink checkout replaces the file the
+    stage wrote. A restore records what it staged instead (``restore_from_cache``'s ``recorded``).
 
     This lookup only saves work: a path whose stat (a symlink whose ``readlink`` or target
     ``stat`` raises EIO, ESTALE or EACCES) fails gets no entry, so the next status, explanation
@@ -371,7 +455,13 @@ def known_file_hashes(
         except OSError as error:
             logger.debug("No known-hash entry for %s; its stat failed: %s", file_path, error)
             continue
-        entries.append((file_path, file_stat, file_hash))
+        hashed_stat = hashed.get(file_path)
+        if hashed_stat is not None and os.path.samestat(hashed_stat, file_stat):
+            entries.append((file_path, hashed_stat, file_hash))
+        elif cache_dir is not None and _is_same_file(
+            file_stat, get_cache_path(cache_dir, file_hash), disk.DISK
+        ):
+            entries.append((file_path, file_stat, file_hash))
     return entries
 
 
@@ -385,14 +475,7 @@ def deferred_file_hash_entries(
     directory. The writer leaves out an entry whose key exceeds LMDB's limit.
     """
     return [
-        (
-            os.path.abspath(path),
-            file_stat.st_mtime_ns,
-            file_stat.st_size,
-            file_stat.st_dev,
-            file_stat.st_ino,
-            file_hash,
-        )
+        (os.path.abspath(path), *file_hash_fields(file_stat), file_hash)
         for path, file_stat, file_hash in entries
     ]
 
@@ -904,11 +987,12 @@ def hash_directory(
     manifest = list[DirManifestEntry]()
     for (relpath, member, file_stat), file_hash in zip(stats, cached, strict=True):
         if file_hash is None:
+            recordable = read is not None and _outlast_change(file_stat)
             try:
-                file_hash = _hash_contents(member.path, file_stat.st_size, member.view)
+                file_hash, unwritten = _hash_contents(member.path, file_stat, member.view)
             except FileNotFoundError:
                 continue  # File deleted between scan and hash
-            if read is not None:
+            if recordable and unwritten and read is not None:
                 read.append((pathlib.Path(member.path), file_stat, file_hash))
         # Re-read the link after hashing: a type lookup can fail after the listing, and
         # that error must not turn a partially read artifact into a valid hash.
@@ -2058,6 +2142,35 @@ def _fstat_staged(path: pathlib.Path) -> os.stat_result:
         os.close(fd)
 
 
+def predate(staged: pathlib.Path | int) -> None:
+    """Set the mtime of a staged file back by 1 ns: pivot just wrote it, or copied it with the
+    mtime of a cache object that may be as new. A write after the rename that puts it in place
+    then gives it another mtime even in the clock tick of this one, so ``stat_in_place`` tells the
+    two apart without waiting for the next tick."""
+    written = os.stat(staged)
+    os.utime(staged, ns=(written.st_atime_ns, written.st_mtime_ns - 1))
+
+
+def stat_in_place(path: pathlib.Path, staged: os.stat_result) -> os.stat_result:
+    """The stat at which to record the hash of the file ``staged`` describes, once a rename put
+    it at ``path``: the rename moved its change time, so the file's stat now, while it has the
+    size and mtime it was staged with (``predate``). Else ``staged``, which no longer describes
+    what stands there. That leaves one write unseen: one of the same size whose mtime is set back
+    before this stat, or within the clock tick of the rename."""
+    if _change_time_ns(staged) == 0:
+        return staged  # A link: its entry holds no change time
+    try:
+        placed = path.stat()
+    except OSError:
+        return staged
+    untouched = (
+        os.path.samestat(placed, staged)
+        and placed.st_size == staged.st_size
+        and placed.st_mtime_ns == staged.st_mtime_ns
+    )
+    return placed if untouched else staged
+
+
 def _stage_checkout(
     tmp_path: pathlib.Path,
     cache_path: pathlib.Path,
@@ -2078,6 +2191,7 @@ def _stage_checkout(
     else:
         shutil.copy2(cache_path, tmp_path)
         os.chmod(tmp_path, 0o755 if executable else 0o644)
+        predate(tmp_path)
 
 
 def _already_checked_out(
@@ -2130,8 +2244,8 @@ def _checkout_from_cache(
             restoring many files, so a symlink's target is not resolved per file.
 
     Returns:
-        The stat (following symlinks) of what now stands at path, taken before it was renamed
-        there: the rename keeps the inode, so a write after it does not match this stat.
+        The stat (following symlinks) of what this put at path (``stat_in_place``), which a
+        write after it does not match.
     """
     linked = _already_checked_out(path, cache_path, checkout_mode, disk.DISK)
     if linked is not None:
@@ -2176,7 +2290,7 @@ def _checkout_from_cache(
             except IsADirectoryError:
                 removal.clear_path(path)
                 _replace_staged(tmp_path, path)
-            return staged
+            return stat_in_place(path, staged)
         # A file or symlink is checked in place and replaced atomically; a directory, there
         # from the start or made after that check, is renamed aside and checked there.
         if not removal.is_real_dir(path):
@@ -2184,7 +2298,7 @@ def _checkout_from_cache(
                 before_swap(path)
             try:
                 _replace_staged(tmp_path, path)
-                return staged
+                return stat_in_place(path, staged)
             except IsADirectoryError:
                 pass
         _swap_in(tmp_path, path, _backup_path(path, _restore_target_token(path)), before_swap)
@@ -2192,7 +2306,7 @@ def _checkout_from_cache(
         # Also covers a replace() that did nothing: POSIX rename is a no-op when both
         # names are hardlinks to the same inode, leaving tmp_path behind.
         tmp_path.unlink(missing_ok=True)
-    return staged
+    return stat_in_place(path, staged)
 
 
 def _cache_object_isexec(cache_path: pathlib.Path) -> bool | None:
@@ -2768,7 +2882,7 @@ def _checkout_with_fallback(
     (``refused_link_modes``, ``refuse_unregistered_link``).
 
     Returns:
-        What ``path`` holds, stat'd before it was renamed there (``_checkout_from_cache``).
+        The stat of what ``path`` holds (``_checkout_from_cache``).
     """
     if not checkout_modes:
         raise ValueError("checkout_modes cannot be empty")
@@ -4117,8 +4231,8 @@ def restore_from_cache(
             replaces atomically. When it raises, the entry is left at ``path`` and the error
             propagates. Not called when nothing is at ``path``.
         recorded: Receives ``(path, stat, hash)`` for each file restored, for the caller to
-            record in a StateDB. Each stat is taken before the file is renamed into place (the
-            same inode), so a write after the restore does not match it.
+            record in a StateDB. A write after the restore does not match its stat
+            (``stat_in_place``).
         stop: Once set, a wait for ``path``'s restore lock ends with ``exceptions.RunStopped``.
     """
     effective_modes = _resolve_checkout_modes(checkout_mode, checkout_modes)

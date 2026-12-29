@@ -1013,17 +1013,36 @@ does not suppress this check.
 Pivot uses a two-level strategy for detecting file changes in dependencies and
 outputs Pivot committed:
 
-1. **Stat check** — compare `(mtime_ns, size, device, inode)` against the
-   StateDB cache. If all four match, reuse the cached hash (no I/O).
+1. **Stat check** — compare the file's change time, modification time, size, device and
+   inode against the StateDB cache. If all five match, reuse the cached hash (no I/O).
 2. **Content hash** — if stat differs, read the file and compute
    `xxhash64`. Store the new stat + hash in StateDB for next time.
 
 This gives O(1) skip detection for unchanged files while remaining
 correct when files do change (content hash is the source of truth).
-The fast path cannot detect an edit that preserves the size, inode, device and
-mtime, such as a tool that restores the original mtime. Pivot detects the
-file after its metadata changes. Run `pivot repro --force <stage>` to rewrite
-the stage's output.
+Every write moves a file's change time as it begins, and no program can set it back, so
+the fast path also detects an edit in place that keeps the size and restores the
+modification time (`cp -p`, an unpacked archive, `touch -r`). A `chmod`, a `chown`, a
+rename and a new hard link move the change time too: after one, the file is read
+once again and its hash is the same.
+
+A linked output is compared without its change time, because each checkout that
+shares the cache adds a link to the same file. Pivot takes a read-only file with
+two or more links for one. (The cached file behind a symlinked output has one link
+until another checkout hard-links it: then the output is read once again, and once
+more when the last such link goes.) The fast path cannot detect an edit in place of such a
+file that lifts its write protection and restores its mode and modification time,
+nor one by root's `cp -p`. Such an edit also changes the cached
+object, so never edit a linked output in place.
+
+Some writes can still go unseen, because they leave a file's times as they were:
+
+- a write call that began before Pivot read the file and still runs, such as one that saves a
+  large array: the change time moves only as the call begins,
+- a second write through mapped memory (`mmap`, `numpy.memmap`) before the kernel has written
+  the page to disk,
+- an edit that sets the modification time back on a file system that keeps no change time (FAT,
+  exFAT, sshfs).
 
 A single file's executable bit is part of what Pivot records for it: the owner's
 execute bit (`stat.S_IXUSR`), read from the same stat as the check above. A
@@ -1031,9 +1050,8 @@ change of that bit alone (`chmod u+x`, `chmod 0644`) reruns each stage that
 reads the file, and `pivot status` names a tracked file whose bit changed as
 modified until `pivot track --force <path>` records it. Pivot reads no group or
 other bit, so a change of those bits or of the umask changes nothing. The StateDB
-cache holds the hash of the file's bytes: a `chmod` changes no byte and none of the
-four stat fields, so the cached hash stays right, and the bit always comes from
-the fresh stat. A symbolic link to a file takes its target's bit. An output
+cache holds the hash of the file's bytes, which a `chmod` does not change, and the
+bit always comes from the fresh stat. A symbolic link to a file takes its target's bit. An output
 whose bit was changed by hand gets its recorded bit back from the next full
 `pivot repro`, and the stages that read it stay cached; `pivot run` of a reader
 alone runs it, as after an edit of the output's bytes.
@@ -1044,7 +1062,9 @@ paths: a copy that hard-links Pivot's read-only outputs and copies the database,
 or `cp -al`, which hard-links the database too, so the two share it. Pivot also
 finds an entry by the file's device and inode: a hard-linked output reuses the
 original's entry, after Pivot checks that the original path still names the same
-file, so `pivot status` in such a copy reads no output. It does so only on a filesystem that gives
+file, so `pivot status` in such a copy reads no output. A writable file that the copy
+hard-links is read once more in both, because the link moved its change time. Pivot looks a
+file up this way only on a filesystem that gives
 each live file its own inode number on its device: ext2, ext3, ext4, XFS, Btrfs, F2FS and ZFS,
 or tmpfs only when mountinfo says `inode64`. On any other filesystem (FUSE mounts such as mergerfs
 or sshfs, NFS, overlayfs, tmpfs without `inode64`), and on systems without

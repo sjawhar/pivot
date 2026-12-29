@@ -138,8 +138,9 @@ def test_write_back_leaves_out_an_mtime_after_2554(tmp_path: pathlib.Path) -> No
     kept = tmp_path / "kept.txt"
     kept.write_text("kept")
     state_dir = _helper_new_state_dir(tmp_path)
-    path, _, size, dev, inode, file_hash = _helper_entries(kept)[0]
-    far_future = (f"{path}.future", 32_000_000_000_000_000_000, size, dev, inode + 1, file_hash)
+    path, changed, _, size, dev, inode, file_hash = _helper_entries(kept)[0]
+    after_2554 = 32_000_000_000_000_000_000
+    far_future = (f"{path}.future", changed, after_2554, size, dev, inode + 1, file_hash)
 
     _save(state_dir, [far_future, *_helper_entries(kept)])
 

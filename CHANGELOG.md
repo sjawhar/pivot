@@ -20,3 +20,9 @@ https://github.com/sjawhar/pivot/releases
 - Each S3 client takes the current project's `remote.retries` and `remote.connect_timeout`, so
   a `pivot.api` call that reads another project in the same process, and a watch run after a
   config reload, no longer use the settings of the first project read.
+- An edit in place that leaves a file its size and modification time (`cp -p` from a file with the
+  same time, an archive unpacked over it, `touch -r` after an edit) is no longer taken for the
+  file as it was: `pivot repro` runs the stages that read it. An output that is edited while its
+  stage commits is no longer recorded as the stage's. Each file is read once again by the first
+  command after the upgrade, because an entry of an earlier version does not hold the change time
+  this needs.

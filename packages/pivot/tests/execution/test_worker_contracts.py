@@ -738,7 +738,7 @@ def test_uncommitted_run_cache_restore_hands_back_its_record_and_file_hashes(
     )
     assert "file_hash_entries" in deferred
     output = helpers.worker_output_path(project)
-    hashed = {pathlib.Path(entry[0]).name: entry[5] for entry in deferred["file_hash_entries"]}
+    hashed = {pathlib.Path(entry[0]).name: entry[-1] for entry in deferred["file_hash_entries"]}
     assert hashed == {raw.name: cache.hash_file(raw)[0], output.name: cache.hash_file(output)[0]}
     assert "no_commit_record" in deferred
     assert deferred["no_commit_record"] == NoCommitRun(

@@ -7095,8 +7095,7 @@ def _helper_take_read(tmp_path: pathlib.Path, key: str) -> artifact_lock.LockHan
 
 def _helper_hash_entry(path: pathlib.Path) -> types.FileHashEntry:
     """A hash of ``path`` as it is on disk, as a settle that read it hands it back."""
-    stat = path.stat()
-    return (str(path), stat.st_mtime_ns, stat.st_size, stat.st_dev, stat.st_ino, "0123456789abcdef")
+    return (str(path), *cache.file_hash_fields(path.stat()), "0123456789abcdef")
 
 
 def _helper_hash_saved(tmp_path: pathlib.Path, path: pathlib.Path) -> bool:

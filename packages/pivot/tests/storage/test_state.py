@@ -284,19 +284,12 @@ def test_known_file_hashes_serve_only_their_stat_and_write_nothing(tmp_path: pat
     known = tmp_path / "known.txt"
     known.write_text("known")
     known_stat = known.stat()
-    entry = (
-        str(known),
-        known_stat.st_mtime_ns,
-        known_stat.st_size,
-        known_stat.st_dev,
-        known_stat.st_ino,
-        "known_hash",
-    )
+    entries = cache.deferred_file_hash_entries([(known, known_stat, "known_hash")])
     replacement = tmp_path / "replacement.txt"
 
     with state.StateDB(tmp_path) as db:
         db.save(stored, stored.stat(), "stored_hash")
-        view = db.with_known_file_hashes([entry])
+        view = db.with_known_file_hashes(entries)
         found = view.get_many([(known, known_stat), (stored, stored.stat())])
         replacement.write_text("KNOWN")
         os.utime(replacement, ns=(known_stat.st_atime_ns, known_stat.st_mtime_ns))
@@ -1000,16 +993,7 @@ def test_apply_deferred_writes_file_hash_entries(tmp_path: pathlib.Path) -> None
     file_stat = file_path.stat()
     file_hash, _ = cache.hash_file(file_path)
     deferred: DeferredWrites = {
-        "file_hash_entries": [
-            (
-                str(file_path),
-                file_stat.st_mtime_ns,
-                file_stat.st_size,
-                file_stat.st_dev,
-                file_stat.st_ino,
-                file_hash,
-            )
-        ]
+        "file_hash_entries": cache.deferred_file_hash_entries([(file_path, file_stat, file_hash)])
     }
 
     with state.StateDB(db_path) as db:
@@ -1101,16 +1085,9 @@ def test_state_cache_miss_on_another_device(tmp_path: pathlib.Path) -> None:
         db.apply_deferred_writes(
             "stage",
             {
-                "file_hash_entries": [
-                    (
-                        str(tmp_path / "deferred.txt"),
-                        file_stat.st_mtime_ns,
-                        file_stat.st_size,
-                        file_stat.st_dev,
-                        file_stat.st_ino,
-                        "0123456789abcdef",
-                    )
-                ]
+                "file_hash_entries": cache.deferred_file_hash_entries(
+                    [(tmp_path / "deferred.txt", file_stat, "0123456789abcdef")]
+                )
             },
         )
         assert db.get(test_file, file_stat) == "abc123", "The same device still matches"
@@ -1121,23 +1098,61 @@ def test_state_cache_miss_on_another_device(tmp_path: pathlib.Path) -> None:
         }, "apply_deferred_writes records the device"
 
 
-def test_state_entry_written_before_the_device_field_never_matches(
-    tmp_path: pathlib.Path,
+@pytest.mark.parametrize(
+    "fields",
+    [
+        pytest.param(("st_mtime_ns", "st_size", "st_ino"), id="no-device"),
+        pytest.param(("st_mtime_ns", "st_size", "st_dev", "st_ino"), id="no-change-time"),
+    ],
+)
+def test_an_entry_of_an_earlier_pivot_never_matches(
+    tmp_path: pathlib.Path, fields: tuple[str, ...]
 ) -> None:
-    """An entry an earlier pivot wrote holds (mtime_ns, size, inode) and the hash, with no
-    device. Read with the device field it never matches a file, so the file is read once again
-    and recorded anew."""
+    """An entry an earlier pivot wrote holds fewer stat fields before the hash. It never matches
+    a file, so the file is read once again and recorded anew."""
     test_file = tmp_path / "file.txt"
     test_file.write_text("content")
     file_stat = test_file.stat()
-    old_value = (
-        struct.pack(">QQQ", file_stat.st_mtime_ns, file_stat.st_size, file_stat.st_ino)
-        + b"0123456789abcdef"
-    )
+    old_value = b"0123456789abcdef"
+    for name in reversed(fields):
+        old_value = struct.pack(">Q", getattr(file_stat, name)) + old_value
 
     with state.StateDB(tmp_path / ".pivot") as db:
         db.put_raw(b"hash:" + os.fsencode(test_file.absolute()), old_value)
         assert db.get(test_file, file_stat) is None
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        pytest.param(("st_mtime_ns", "st_size", "st_ino"), id="no-device"),
+        pytest.param(("st_mtime_ns", "st_size", "st_dev", "st_ino"), id="no-change-time"),
+    ],
+)
+def test_an_earlier_pivot_can_read_an_entry_and_never_matches_it(
+    tmp_path: pathlib.Path, fields: tuple[str, ...]
+) -> None:
+    """Two versions of pivot can take turns in one project. The earlier one unpacks its binary
+    fields from the start of the entry and decodes the rest as ASCII, whatever inode, device or
+    time the file has, before it compares anything."""
+    test_file = tmp_path / "file.txt"
+    test_file.write_text("content")
+    real = test_file.stat()
+    file_stat = os.stat_result(
+        (real.st_mode, 0xFFFE_FDFC_FBFA_F9F8, 0xF7F6_F5F4_F3F2_F1F0, *tuple(real)[3:]),
+        {"st_ctime_ns": 0x9F9E_9D9C_9B9A_9998, "st_mtime_ns": 0x8F8E_8D8C_8B8A_8988},
+    )
+
+    with state.StateDB(tmp_path / ".pivot") as db:
+        db.save(test_file, file_stat, "0123456789abcdef")
+        value = db.get_raw(b"hash:" + os.fsencode(test_file.absolute()))
+        assert db.get(test_file, file_stat) == "0123456789abcdef"
+
+    assert value is not None
+    binary = struct.Struct(f">{len(fields)}Q")
+    read = binary.unpack(value[: binary.size])
+    assert value[binary.size :].decode("ascii")
+    assert read != tuple(getattr(file_stat, name) for name in fields)
 
 
 def test_apply_deferred_writes_run_cache(tmp_path: pathlib.Path) -> None:
@@ -1177,16 +1192,9 @@ def test_apply_deferred_writes_all_fields(tmp_path: pathlib.Path) -> None:
     deferred: DeferredWrites = {
         "run_cache_input_hash": "input_abc",
         "run_cache_entry": run_cache_entry,
-        "file_hash_entries": [
-            (
-                str(input_path),
-                input_stat.st_mtime_ns,
-                input_stat.st_size,
-                input_stat.st_dev,
-                input_stat.st_ino,
-                input_hash,
-            )
-        ],
+        "file_hash_entries": cache.deferred_file_hash_entries(
+            [(input_path, input_stat, input_hash)]
+        ),
     }
 
     with state.StateDB(db_path) as db:

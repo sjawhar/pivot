@@ -235,6 +235,7 @@ def _commit_stages(
                 types.ArtifactIdentity,
                 tuple[pathlib.Path, types.FileHash | listing.HashedDirectory],
             ]()
+            hashed_files = dict[pathlib.Path, os.stat_result]()
             output_failed = False
             for out in stage_outs:
                 identity_key = types.identity_key(out.identity)
@@ -248,6 +249,7 @@ def _commit_stages(
                             state_dir=default_state_dir,
                             warn_left_out_symlinks=warn_left_out_symlinks,
                             hashed_dirs=hashed_dirs,
+                            hashed_files=hashed_files,
                             claims=claims,
                         ),
                     )
@@ -446,6 +448,8 @@ def _commit_stages(
                                     hashed_dirs[hash_info["hash"]]["listing"]
                                     if types.is_dir_hash(hash_info)
                                     else None,
+                                    cache_dir=store.cache_dir,
+                                    hashed=hashed_files,
                                 )
                             )
                         )

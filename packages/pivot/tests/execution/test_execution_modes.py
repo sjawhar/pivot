@@ -138,8 +138,7 @@ def test_no_commit_produces_outputs_without_production_lock(
     assert set(deferred) == {"file_hash_entries", "no_commit_record"}
     assert "file_hash_entries" in deferred
     hashed = {
-        pathlib.Path(path).name: file_hash
-        for path, _, _, _, _, file_hash in deferred["file_hash_entries"]
+        pathlib.Path(path).name: file_hash for path, *_, file_hash in deferred["file_hash_entries"]
     }
     assert hashed == {
         "input.txt": cache.hash_file(tmp_path / "input.txt")[0],

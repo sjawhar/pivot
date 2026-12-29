@@ -288,9 +288,11 @@ def test_hash_directory_costs_little_more_than_reading_its_files(
         opened[os.fspath(path)] += 1
         return real_open(path)
 
-    def counted_hash(path: pathlib.Path, size: int, view: state_dir.View) -> str:
+    def counted_hash(
+        path: pathlib.Path, file_stat: os.stat_result, view: state_dir.View
+    ) -> tuple[str, bool]:
         hashed[os.fspath(path)] += 1
-        return real_hash(path, size, view)
+        return real_hash(path, file_stat, view)
 
     with monkeypatch.context() as patch:
         patch.setattr(regular_file, "open_regular_file", counted_open)
@@ -358,9 +360,11 @@ def test_hash_directory_reads_nothing_through_a_symlink(
     read = list[str]()
     original_hash_contents = cache._hash_contents
 
-    def recording_hash_contents(path: pathlib.Path, size: int, view: state_dir.View) -> str:
+    def recording_hash_contents(
+        path: pathlib.Path, file_stat: os.stat_result, view: state_dir.View
+    ) -> tuple[str, bool]:
         read.append(os.fspath(path))
-        return original_hash_contents(path, size, view)
+        return original_hash_contents(path, file_stat, view)
 
     monkeypatch.setattr(cache, "_hash_contents", recording_hash_contents)
 

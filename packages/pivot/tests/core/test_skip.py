@@ -1775,7 +1775,7 @@ def test_decide_declines_an_owner_bit_change_of_a_dependency(
         locked = _helper_last_lock(dep_hashes={dep.identity: hashed})
         locked["output_hashes"] = {}
         path.chmod(mode)
-        assert db.get(path, path.stat()) == hashed["hash"], "the content hash remains cached"
+        assert cache.hash_file(path, db)[0] == hashed["hash"], "a chmod changes no byte"
         decision = skip.decide(
             _helper_stage(deps={"a": dep}, outs=()),
             locked,

@@ -149,9 +149,9 @@ class OnError(enum.StrEnum):
     KEEP_GOING = "keep_going"
 
 
-FileHashEntry = tuple[str, int, int, int, int, str]
-"""A StateDB file-hash entry handed to a process that can write: (path, mtime_ns, size, dev,
-inode, hash), the path absolute and the stat fields from ``stat()``, which follows symlinks."""
+FileHashEntry = tuple[str, int, int, int, int, int, str]
+"""A StateDB file-hash entry handed to a process that can write: the absolute path, the five
+fields ``cache.file_hash_fields`` takes of its ``stat()``, which follows symlinks, and the hash."""
 
 
 class NoCommitRecord(TypedDict, total=False):

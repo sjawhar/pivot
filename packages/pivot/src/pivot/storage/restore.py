@@ -331,22 +331,25 @@ def _write_fallback_content(
     before_swap: Callable[[pathlib.Path], None],
 ) -> os.stat_result:
     """Atomically replace a cache-miss target, mode 0o755 when ``executable`` and 0o644 when
-    not, as a copy from the cache gives it; return the staged file's stat before its swap."""
+    not, as a copy from the cache gives it; return its stat there (``cache.stat_in_place``)."""
 
     def write_content(fd: int) -> None:
         with os.fdopen(fd, "wb") as file:
             file.write(content)
+            file.flush()
+            cache.predate(fd)
 
     staging_path = (
         cache.restore_staging_path(dest_path, lock_token) if lock_token is not None else None
     )
-    return cache.atomic_write_file(
+    staged = cache.atomic_write_file(
         dest_path,
         write_content,
         0o755 if executable else 0o644,
         staging_path=staging_path,
         before_swap=before_swap,
     )
+    return cache.stat_in_place(dest_path, staged)
 
 
 def _replace_checked[T](

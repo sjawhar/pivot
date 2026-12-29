@@ -14,7 +14,7 @@ import pytest
 import xxhash
 import yaml
 
-from pivot import config, exceptions, project, types, yaml_config
+from pivot import config, exceptions, git, project, types, yaml_config
 from pivot.cli import _checkout_restore
 from pivot.remote import sync as transfer
 from pivot.show import common as show_common
@@ -26,6 +26,8 @@ from tests import deep_input_support, recursion_gc_cases, recursion_gc_support
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from multiprocessing.synchronize import Event
+
+    from pytest_mock import MockerFixture
 
     from conftest import GitRepo
     from pivot.remote.protocol import RemoteStorage
@@ -99,7 +101,7 @@ def _tree(root: pathlib.Path) -> list[str]:
 
 
 def _own_restore(
-    path: pathlib.Path, output_hash: FileHash, objects: pathlib.Path
+    path: pathlib.Path, output_hash: FileHash | None, objects: pathlib.Path
 ) -> ownership.ForcedRestore:
     """What a tracked path's restore to its own place replaces (``restore._restore_targets``),
     reading the cache at ``objects`` (the object root) as it stands."""
@@ -1903,3 +1905,37 @@ def test_a_lock_at_head_that_cannot_be_parsed_is_named_again_once_head_moves(
         "Failed to parse lock file .pivot/stages/p/s.lock at HEAD: YAML is nested too deep"
     ]
     assert [r.getMessage() for r in caplog.records if "p/s.lock" in r.getMessage()] == once * 2
+
+
+def test_a_file_restored_from_git_and_written_at_once_is_read_again(
+    set_project_root: pathlib.Path, mocker: MockerFixture
+) -> None:
+    """Pivot writes such a file from its bytes, so a program's write of the same size right after
+    can fall in the same clock step: it still gives the file another modification time than the
+    recorded one."""
+    mocker.patch.object(git, "read_file_from_revision", autospec=True, return_value=b"old!")
+    files = set_project_root / "cache" / "files"
+    recorded = list[tuple[pathlib.Path, os.stat_result, str]]()
+    for number in range(100):
+        path = set_project_root / f"{number}.csv"
+        restored = restore.restore_file(
+            rel_path=path.name,
+            output_hash=None,
+            rev="HEAD",
+            dest_path=path,
+            cache_dir=files.parent,
+            checkout_modes=[cache.CheckoutMode.COPY],
+            force=True,
+            target=_own_restore(path, None, files),
+            remote_factory=_helper_unused_remote,
+            recorded=recorded,
+        )
+        descriptor = os.open(path, os.O_WRONLY)
+        os.pwrite(descriptor, b"new!", 0)
+        os.close(descriptor)
+        assert restored["status"] == restore.RestoreStatus.RESTORED, restored
+    with state.StateDB(set_project_root / ".pivot") as state_db:
+        state_db.save_many(recorded)
+        found = state_db.get_many([(path, path.stat()) for path, _, _ in recorded])
+    stale = sum(found[path] == old_hash for path, _, old_hash in recorded)
+    assert (len(recorded), stale) == (100, 0), f"{stale} kept the hash of the bytes from git"

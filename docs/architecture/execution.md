@@ -986,14 +986,15 @@ the run's cleanup stops the workers before it lets the locks go.
 
 Before skip checks, dependency hashes are looked up via StateDB. Each cached hash entry stores file metadata from a `stat()` that follows symlinks:
 
+- the change time in nanoseconds, or 0 for a read-only file with two or more links
 - `mtime_ns` - Modification time in nanoseconds
 - `size` - File size in bytes
 - `dev` - The device of the filesystem that holds the file
 - `inode` - Filesystem inode number
 
-When all four match the current file's `stat()` result, the cached hash is returned in O(1) without re-reading the file. The inode check detects file replacement (delete + create with same name), which keeps mtime/size but changes inode. The device check detects a path that now reaches another filesystem (a directory symlink re-pointed at another mount), where an inode number can repeat. The entry holds no ctime: a new hard link changes it, so every hardlink checkout would invalidate the entries of the files it links. Only files with changed metadata require actual hashing.
+When all five match the current file's `stat()` result, the cached hash is returned in O(1) without re-reading the file. The change time detects an edit in place that keeps the size and sets the modification time back: every write moves it, and no program can set it back. The inode check detects file replacement (delete + create with same name), which keeps mtime/size but changes inode. The device check detects a path that now reaches another filesystem (a directory symlink re-pointed at another mount), where an inode number can repeat. A linked output's entry holds no change time: a new hard link moves it, so every hardlink checkout would invalidate the entries of the files it links (`cache._change_time_ns` says which edit that leaves unseen). Only files with changed metadata require actual hashing.
 
-The cached hash is of the file's bytes. A single file's executable bit (`stat.S_IXUSR`, the owner's execute bit) is part of its record too, and it is read from that same `stat()`, never from StateDB: a `chmod` changes none of the four fields, so the cached hash stays right while the record takes the new bit. The group and other bits are not read.
+The cached hash is of the file's bytes. A single file's executable bit (`stat.S_IXUSR`, the owner's execute bit) is part of its record too, and it is read from that same `stat()`, never from StateDB: a `chmod` moves the change time, so the file is read once again to the same hash, while the record takes the new bit. The group and other bits are not read.
 
 A dependency is hashed only when it is a regular file or directory, symlinks
 followed. `storage.cache.hash_file` checks its stat before reading StateDB and
