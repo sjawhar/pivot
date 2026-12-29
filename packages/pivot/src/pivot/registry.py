@@ -85,8 +85,8 @@ class RegistryStageInfo(TypedDict):
         hashed_code_files: For a `@no_fingerprint` stage, each `file:` key of its fingerprint whose
             digest the disk gave, with the path it hashed, resolved
             (`code_files.FileEntries.hashed`), set with the fingerprint: a decision hashes such a
-            file again only where its view resolves it elsewhere (`code_files.current`). Absent
-            before computing or in a pickle.
+            file again only where its view resolves it elsewhere or it was written since
+            (`code_files.current`). Absent before computing or in a pickle.
         confirmed_at: The generation of the run's writes (`run_writes.disk_writes`) read before
             the fingerprint was computed, set with it where its worker-import check took a
             confirming interpreter's report (`loaded_source.confirmations`): that interpreter's

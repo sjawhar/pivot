@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import importlib.util
 import math
+import os
 import pathlib
 import sys
 from typing import TYPE_CHECKING
@@ -172,6 +173,23 @@ def _file_entries(
     ).entries
 
 
+def _helper_edit_and_set_back(path: pathlib.Path, text: str) -> None:
+    before = path.stat()
+    path.write_text(text)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+
+def _helper_write_again(path: pathlib.Path, text: str) -> None:
+    path.write_text(text)
+
+
+def _helper_edit_linked_and_set_back(path: pathlib.Path, text: str) -> None:
+    """Edit in place a read-only file with a second link, and give it its mode back too."""
+    path.chmod(0o644)
+    _helper_edit_and_set_back(path, text)
+    path.chmod(0o444)
+
+
 @pytest.fixture
 def repo_project_root(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     """Make _REPO_ROOT, which holds this file, the project root, so the stages defined here are
@@ -323,6 +341,48 @@ def test_no_fingerprint_reruns_on_code_deps_change(
     )
     assert result2["status"] == "ran", f"Expected re-run, got: {result2}"
     assert result2["reason"] == "Code changed", "Expected Code changed reason"
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        pytest.param(_helper_edit_and_set_back, id="modification-time-set-back"),
+        pytest.param(_helper_edit_linked_and_set_back, id="linked-and-set-back"),
+        pytest.param(_helper_write_again, id="within-one-clock-step"),
+    ],
+)
+def test_a_code_file_edited_since_its_hash_is_read_again_in_one_session(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    edit: Callable[[pathlib.Path, str], None],
+) -> None:
+    """A watch or a server keeps the hash of each declared code file between its runs: it stands
+    only while no write has reached the file."""
+    monkeypatch.setattr("pivot.project._project_root_cache", tmp_path)
+    stage_func = helpers.project_module(tmp_path, _CODE_DEP_STAGES).with_code_dep
+    helper = tmp_path / "helper.py"
+    stale = list[int]()
+    for number in range(20):
+        helper.unlink(missing_ok=True)
+        helper.write_text(f"value = {number:02}\n")
+        if edit is _helper_edit_linked_and_set_back:
+            os.link(helper, tmp_path / f"{number}.second")
+            helper.chmod(0o444)
+        first = code_files.file_entries(
+            stage_func, ["helper.py"], tmp_path, "stage", disk.DISK, None
+        )
+        edit(helper, f"value = {number + 50:02}\n")
+        again = code_files.file_entries(
+            stage_func,
+            ["helper.py"],
+            tmp_path,
+            "stage",
+            disk.DISK,
+            code_files.Cached(first.entries, first.hashed),
+        )
+        if again.entries["file:helper.py"] != cache.hash_file(helper)[0]:
+            stale.append(number)
+    assert stale == [], "the hash of the bytes before the edit"
 
 
 @pytest.mark.usefixtures("repo_project_root")

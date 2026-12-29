@@ -30,3 +30,6 @@ https://github.com/sjawhar/pivot/releases
   the stage fails, and so does `pivot track` for a file. Before, every later run and every project
   that shares the cache took such a copy for the output. One that an earlier version stored stays
   wrong.
+- The next run of a watch or a server reads a `code_deps` file of a `@no_fingerprint` stage again
+  after an edit in place that keeps its size and sets its modification time back, and a watch no
+  longer takes such an edit of an output for its own write.

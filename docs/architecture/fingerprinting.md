@@ -899,9 +899,9 @@ native unreadable-source path under the one-run rule above. A file no module was
 `code_deps` entry that is not a module) is read through the decision's workspace view. Each
 settle and prediction checks that file after the run's earlier ordered writes
 (`code_files.current`). A restored file takes the digest recorded by `View.restored`; a later
-removal makes it absent. A disk-file digest is reused only while its resolved path, device,
-inode, size and modification time match the file the cached fingerprint hashed
-(`RegistryStageInfo.hashed_code_files`).
+removal makes it absent. A disk-file digest is reused only while its resolved path names the file
+the cached fingerprint hashed, unwritten since: the same change time, modification time, size,
+device and inode (`cache.is_unwritten`, `RegistryStageInfo.hashed_code_files`).
 
 If a run's disk fingerprint is no longer current, the registry refreshes it together with its
 source evidence, unsafe flag and hashed-file identities (`registry.refresh_fingerprint`).

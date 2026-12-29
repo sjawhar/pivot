@@ -7,6 +7,7 @@ the workspace as the run's earlier writes leave it for a prediction's walk (``cu
 from __future__ import annotations
 
 import inspect
+import os
 import pathlib
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -15,7 +16,6 @@ from pivot import state_dir as state_dir_mod
 from pivot.storage import cache, disk
 
 if TYPE_CHECKING:
-    import os
     from collections.abc import Callable, Iterable, Mapping
 
     from pivot.registry import RegistryStageInfo
@@ -34,10 +34,10 @@ class CodeFile(NamedTuple):
 
 
 class Hashed(NamedTuple):
-    """A disk file whose bytes a fingerprint hashed, with the stat that hash read."""
+    """A disk file whose bytes a fingerprint hashed, with the stat it had before that read."""
 
     path: str
-    stat: os.stat_result
+    file_stat: os.stat_result
 
 
 class Cached(NamedTuple):
@@ -216,7 +216,9 @@ def file_entries(  # noqa: PLR0913 - the stage's code files beside how they are 
                     raise FileNotFoundError(f"code file not found: {code_file.declared}")
                 digest = record["hash"]
             if digest is None:
-                digest, hashed[key] = _hashed(code_file, key, resolved, view, cached)
+                digest, reusable = _hashed(code_file, key, resolved, view, cached)
+                if reusable is not None:
+                    hashed[key] = reusable
         if not digest:
             skip.mark_unreadable_source(
                 entries, loaded_source.modules_from_files(paths, resolve=resolve)
@@ -243,10 +245,12 @@ def _hashed(
     resolved: pathlib.Path,
     view: state_dir_mod.View,
     cached: Cached | None,
-) -> tuple[str, Hashed]:
+) -> tuple[str, Hashed | None]:
     """The hash of the file at ``resolved``, ``code_file``'s resolution through ``view``, and
-    its disk identity. A cached digest stands only while the same path names the same stat:
-    a session's own earlier restore can replace the file after the fingerprint was cached.
+    its disk identity, or None where a write could leave the file's times as they are
+    (``cache.hash_file_through``'s ``pending``). A cached digest stands only while the same path
+    names a file that was not written since (``cache.is_unwritten``): an edit, or a session's own
+    earlier restore, can change the file after the fingerprint was cached.
 
     Raises:
         FileNotFoundError: Nothing stands at ``resolved`` as ``view`` reads it.
@@ -261,16 +265,14 @@ def _hashed(
     if (
         previous is not None
         and previous.path == str(resolved)
-        and previous.stat.st_dev == current.st_dev
-        and previous.stat.st_ino == current.st_ino
-        and previous.stat.st_mtime_ns == current.st_mtime_ns
-        and previous.stat.st_size == current.st_size
+        and cache.is_unwritten(current, previous.file_stat)
         and cached is not None
         and key in cached.manifest
     ):
         return cached.manifest[key], previous
-    digest, current = cache.hash_file_through(resolved, view=view)
-    return digest, Hashed(str(resolved), current)
+    read = list[tuple[pathlib.Path, os.stat_result, str]]()
+    digest, _ = cache.hash_file_through(resolved, view=view, pending=read)
+    return digest, Hashed(str(resolved), read[0][1]) if read else None
 
 
 def current(
