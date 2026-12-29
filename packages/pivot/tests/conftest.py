@@ -120,7 +120,8 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption(
         "--split-record",
         metavar="FILE",
-        help="write a digest of the list of tests --splits and --group split, for check_split.py",
+        help="write the part's number, the number of parts, and a digest of the list of tests they"
+        + " divide, for scripts/check_split.py",
     )
 
 
@@ -134,7 +135,9 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     Under pytest-xdist each worker collects the whole list and the controller collects nothing. The
     first worker writes the record; xdist stops a run whose workers got different tests to run.
     """
-    record: str | None = config.getoption("--split-record")
+    # The default is for a run that finds this conftest only as it collects, such as `pytest
+    # packages`: the option is then unknown.
+    record: str | None = config.getoption("--split-record", default=None)
     worker: dict[str, str] = getattr(config, "workerinput", {})
     if record is None or worker.get("workerid", "gw0") != "gw0":
         return

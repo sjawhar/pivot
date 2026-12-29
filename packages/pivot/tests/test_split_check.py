@@ -11,15 +11,21 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 import subprocess
 import sys
+from typing import TYPE_CHECKING
 
 import pytest
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 _CHECK = _REPO_ROOT / "scripts" / "check_split.py"
 # A few quick tests of this suite, for the runs that write a record
 _SPLIT = "packages/pivot/tests/test_names.py"
+_ALSO = "packages/pivot/tests/test_types.py"
 
 _XDIST = pytest.mark.parametrize(
     "processes", [["-p", "no:xdist"], ["-n", "2"]], ids=["one-process", "xdist"]
@@ -27,14 +33,14 @@ _XDIST = pytest.mark.parametrize(
 
 
 def _helper_run_part(
-    parts: pathlib.Path, part: int, *arguments: str
+    parts: pathlib.Path, part: int, *arguments: str, files: Sequence[str] = (_SPLIT,)
 ) -> subprocess.CompletedProcess[str]:
-    """Run part `part` of 2 of the tests of `_SPLIT`, which records the list it split under
+    """Run part `part` of 2 of the tests of `files`, which records the list it split under
     `parts`, where the workflow downloads the record."""
     record = parts / f"split-pivot-{part}" / "split.json"
     record.parent.mkdir(parents=True)
     return subprocess.run(
-        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", _SPLIT, "--splits", "2"]
+        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", *files, "--splits", "2"]
         + ["--group", str(part), "--splitting-algorithm", "least_duration"]
         + ["--basetemp", str(parts.parent / f"basetemp-{part}")]
         + ["--split-record", str(record), *arguments],
@@ -78,7 +84,7 @@ def test_each_part_records_the_whole_list_it_split(
     assert [run.returncode for run in runs] == [0, 0], [run.stdout[-3000:] for run in runs]
 
     records = [json.loads(path.read_text()) for path in sorted(parts.glob("*/split.json"))]
-    passed = [run.stdout.count(" PASSED ") + run.stdout.count(" PASSED\n") for run in runs]
+    passed = [int(re.findall(r"(\d+) passed", run.stdout)[-1]) for run in runs]
     assert [(record["part"], record["parts"]) for record in records] == [(1, 2), (2, 2)]
     assert records[0]["digest"] == records[1]["digest"], records
     assert records[0]["tests"] == records[1]["tests"] == sum(passed), (records, passed)
@@ -103,6 +109,39 @@ def test_the_check_fails_where_one_part_split_another_list(
     code, printed = _helper_check(parts)
     assert code == 1, printed
     assert "part 2" in printed, printed
+
+
+def test_the_check_fails_where_one_part_split_the_list_in_another_order(
+    tmp_path: pathlib.Path,
+) -> None:
+    """pytest-split deals tests of one name out in the order of the list, so the order counts."""
+    parts = tmp_path / "parts"
+    runs = [
+        _helper_run_part(parts, 1, "--collect-only", files=(_SPLIT, _ALSO)),
+        _helper_run_part(parts, 2, "--collect-only", files=(_ALSO, _SPLIT)),
+    ]
+    assert [run.returncode for run in runs] == [0, 0], [run.stdout[-3000:] for run in runs]
+    records = [json.loads(path.read_text()) for path in sorted(parts.glob("*/split.json"))]
+    assert records[0]["tests"] == records[1]["tests"], records
+
+    code, printed = _helper_check(parts)
+    assert code == 1, printed
+    assert "part 2" in printed, printed
+
+
+def test_the_suite_collects_from_a_directory_above_it() -> None:
+    """pytest then finds the suite's conftest too late to read an option it adds."""
+    done = subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "packages", "--collect-only"]
+        + ["-qq", "--ignore=packages/pivot-tui", "--ignore-glob=*/test_[!n]*.py"],
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert done.returncode == 0, done.stdout[-3000:]
+    assert _SPLIT in done.stdout, done.stdout[-3000:]
 
 
 def _first_test() -> str:
@@ -140,13 +179,13 @@ def test_the_check_passes_where_every_part_split_the_same_list(tmp_path: pathlib
         pytest.param(
             "split-pivot-5",
             {"part": 4, "parts": 10, "tests": 27, "digest": "same"},
-            "part 4 left 2 records",
+            "part 4 left a record too many",
             id="one-part-twice",
         ),
         pytest.param(
             "split-pivot-11",
             {"part": 11, "parts": 10, "tests": 27, "digest": "same"},
-            "part 11 is not one of parts 1 to 10",
+            "part 11 left a record too many",
             id="a-part-too-many",
         ),
         pytest.param(
@@ -187,6 +226,7 @@ def test_the_check_fails_where_every_part_collected_nothing(tmp_path: pathlib.Pa
     code, printed = _helper_check(tmp_path)
 
     assert code == 1, printed
+    assert "part 10 collected no test" in printed, printed
 
 
 def test_the_check_fails_where_no_part_left_a_record(tmp_path: pathlib.Path) -> None:

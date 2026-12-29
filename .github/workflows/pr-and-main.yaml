@@ -129,7 +129,8 @@ jobs:
       # tests; `test (pivot)` checks that from what --split-record writes. No durations are stored,
       # so least_duration sorts the tests by name and deals them out in turn: a new test needs no
       # entry anywhere, and the cases of a slow parametrized test spread over the parts. A part has
-      # no coverage bar of its own (--cov-fail-under=0).
+      # no coverage bar of its own (--cov-fail-under=0). The shell of the test step expands
+      # $RUNNER_TEMP: a job's `env` cannot read the `runner` context.
       PYTEST_ARGS: >-
         packages/pivot/tests --cov --cov-report= --cov-fail-under=0
         --splits ${{ strategy.job-total }} --group ${{ matrix.part }}

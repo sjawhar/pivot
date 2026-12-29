@@ -58,15 +58,10 @@ def problems(records: list[_Record]) -> list[str]:
         if record.parts != parts
     ]
     found += [f"part {record.part} collected no test" for record in records if not record.tests]
+    due = collections.Counter(range(1, parts + 1))
     left = collections.Counter(record.part for record in records)
-    for part in range(1, parts + 1):
-        if left[part] == 0:
-            found.append(f"part {part} left no record of the list it split")
-        elif left[part] > 1:
-            found.append(f"part {part} left {left[part]} records")
-    found += [
-        f"part {part} is not one of parts 1 to {parts}" for part in left if not 1 <= part <= parts
-    ]
+    found += [f"part {part} left no record of the list it split" for part in sorted(due - left)]
+    found += [f"part {part} left a record too many" for part in sorted(left - due)]
     by_list = collections.defaultdict[str, list[_Record]](list)
     for record in records:
         by_list[record.digest].append(record)
