@@ -36,10 +36,12 @@ if TYPE_CHECKING:
 # cover, modules that changed after the pivot process that fingerprinted the stage loaded them,
 # or modules whose source pivot cannot read. A run writes them into its lock, and a current
 # fingerprint carries the last two when the check already knows them. Either one vetoes reuse
-# through the lock and the run cache, even when the two manifests are equal.
+# through the lock and the run cache, even when the two manifests are equal. ``changed-input:``
+# does the same for a run whose inputs changed while it read them, and names files.
 UNCOVERED_IMPORT_KEY_PREFIX = "uncovered-import:"
 EDITED_SOURCE_KEY_PREFIX = "edited-source:"
 UNREADABLE_SOURCE_KEY_PREFIX = "unreadable-source:"
+CHANGED_INPUT_KEY_PREFIX = "changed-input:"
 
 _RERUN_MARK_REASONS = {
     UNCOVERED_IMPORT_KEY_PREFIX: (
@@ -53,6 +55,10 @@ _RERUN_MARK_REASONS = {
     UNREADABLE_SOURCE_KEY_PREFIX: (
         "Previous run used modules whose source pivot cannot read",
         "Current fingerprint uses modules whose source pivot cannot read",
+    ),
+    CHANGED_INPUT_KEY_PREFIX: (
+        "An input changed while the previous run read it",
+        "An input changed while the run read it",
     ),
 }
 _RERUN_MARK_PREFIXES = tuple(_RERUN_MARK_REASONS)
@@ -629,6 +635,18 @@ def mark_edited_source(manifest: dict[str, str], modules: Iterable[str]) -> None
     _mark_source(manifest, EDITED_SOURCE_KEY_PREFIX, modules)
 
 
+def mark_changed_inputs(manifest: dict[str, str], paths: Sequence[str]) -> None:
+    """Record that the inputs ``paths`` changed while the stage ran, so nobody can tell which
+    bytes it read."""
+    manifest[f"{CHANGED_INPUT_KEY_PREFIX}{named(paths)}"] = ""
+
+
+def named(paths: Sequence[str]) -> str:
+    """``paths`` for a message: the first three, and how many more there are."""
+    more = f" and {len(paths) - 3} more" if len(paths) > 3 else ""
+    return ", ".join(paths[:3]) + more
+
+
 def _mark_source(manifest: dict[str, str], prefix: str, modules: Iterable[str]) -> None:
     names = set(modules) | _marked_modules(manifest, prefix)
     for key in tuple(manifest):
@@ -644,12 +662,16 @@ def rerun_mark_reason(manifest: dict[str, str], *, current: bool = False) -> str
     return _mark_reason(manifest, _RERUN_MARK_PREFIXES, current=current)
 
 
-def unseen_code_mark_reason(manifest: dict[str, str]) -> str | None:
-    """The rerun reason for a mark that records code no fingerprint describes: a module the run
-    imported that the fingerprint does not cover, or one whose source pivot cannot read; or None.
-    An `edited-source:` mark is not one: it says only that the run's modules changed after pivot
-    loaded them, and a run in a new pivot process records the same fingerprint without it."""
-    return _mark_reason(manifest, (UNCOVERED_IMPORT_KEY_PREFIX, UNREADABLE_SOURCE_KEY_PREFIX))
+def run_only_mark_reason(manifest: dict[str, str]) -> str | None:
+    """The rerun reason for a mark that only another run can settle: a module the run imported
+    that the fingerprint does not cover, one whose source pivot cannot read, or an input that
+    changed while the run read it; or None. An `edited-source:` mark is not one: it says only that
+    the run's modules changed after pivot loaded them, and a run in a new pivot process records
+    the same fingerprint without it."""
+    return _mark_reason(
+        manifest,
+        (UNCOVERED_IMPORT_KEY_PREFIX, UNREADABLE_SOURCE_KEY_PREFIX, CHANGED_INPUT_KEY_PREFIX),
+    )
 
 
 def _mark_reason(

@@ -349,7 +349,7 @@ def is_unwritten(found: os.stat_result, read: os.stat_result) -> bool:
     )
 
 
-def _outlast_change(file_stat: os.stat_result) -> bool:
+def outlast_change(file_stat: os.stat_result) -> bool:
     """Whether each write that begins from now on gives the file other times than ``file_stat``'s,
     so that a hash read from now on may be recorded at that stat, unless a process has the file
     open for writing (``_has_writer``).
@@ -402,7 +402,7 @@ def hash_file_through(
     write is logged, never raised), unless ``pending`` is given: then ``(path, stat, hash)`` is
     appended to it instead, for the caller to save in one transaction, or, when ``state_db`` is
     read-only, to hand to a process that can write. Neither happens where a write could leave the
-    file's times as they are (``_outlast_change``, ``_has_writer``), nor where the bytes were read
+    file's times as they are (``outlast_change``, ``_has_writer``), nor where the bytes were read
     from another file than the stat (``_hash_contents``).
 
     Only a regular file is hashed, symlinks followed, by the rule
@@ -425,7 +425,7 @@ def hash_file_through(
             return cached, file_stat
 
     saves = state_db is not None and not state_db.readonly
-    recordable = (pending is not None or saves) and _outlast_change(file_stat)
+    recordable = (pending is not None or saves) and outlast_change(file_stat)
     _t = metrics.start()
     file_hash, recordable = _hash_contents(path, file_stat, view, recordable)
     metrics.end("cache.hash_file", _t)
@@ -1039,7 +1039,7 @@ def hash_directory(
     for relpath, member, file_stat in stats:
         file_hash = cached.get(member.path)
         if file_hash is None:
-            recordable = read is not None and _outlast_change(file_stat)
+            recordable = read is not None and outlast_change(file_stat)
             try:
                 file_hash, recordable = _hash_contents(
                     member.path, file_stat, member.view, recordable

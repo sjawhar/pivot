@@ -76,7 +76,7 @@ Every command that hashes, commits or restores a workspace file saves its hash, 
   (`cache.deferred_file_hash_entries`). In a normal run they share the run's transaction with
   its run-cache entry and other deferred records; under `--no-commit` hashes are saved best-effort.
 - An entry holds a stat that is known to be of the bytes the hash came from: one taken before the
-  read, by a file clock that has moved on since the file's last change (`cache._outlast_change`),
+  read, by a file clock that has moved on since the file's last change (`cache.outlast_change`),
   from the file that was then read, which no process had open for writing as the read began, as
   far as Linux can tell (`cache._hash_contents`, `cache._has_writer`); one taken once a rename
   put a restored file in place, whose mtime `cache.predate` set back by 1 ns
