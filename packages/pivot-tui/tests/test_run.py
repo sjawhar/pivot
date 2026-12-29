@@ -17,6 +17,7 @@ import textual.widgets
 
 import pivot_tui.rpc_client_impl
 import pivot_tui_rpc_test_helpers as rpc_helpers
+import pivot_tui_test_helpers
 from pivot.types import (
     ArtifactIdentity,
     StageStatus,
@@ -1876,11 +1877,18 @@ async def test_failed_template_reason_from_rpc_keeps_full_log_rendering(
     server.set_stages([])
     server.set_templates({"demo/cut": []})
 
-    async def check(app: run_tui.PivotApp, _pilot: Pilot[None]) -> None:
+    async def check(app: run_tui.PivotApp, pilot: Pilot[None]) -> None:
         assert app.selected_stage_name == "demo/cut"
         panel = app.query_one("#stage-logs", StageLogPanel)
-        shown = [re.sub(r"^\[\d{2}:\d{2}:\d{2}\] ", "", strip.text) for strip in panel.lines]
-        assert shown == [fixture["tui_logs"]]
+        stamp = re.compile(r"^\[\d{2}:\d{2}:\d{2}\] ")
+        # The reason first shows below "No logs yet for demo/cut", a line with no time. A refresh
+        # later the panel draws the stage's log alone, and pause() does not wait for that.
+        await pivot_tui_test_helpers.wait_until(
+            pilot,
+            lambda: bool(panel.lines) and all(stamp.match(strip.text) for strip in panel.lines),
+            "the log to show the stage's lines alone",
+        )
+        assert [stamp.sub("", strip.text) for strip in panel.lines] == [fixture["tui_logs"]]
 
     await _helper_show_raw_reason(tmp_path / "raw-template.sock", server, "demo/cut", 600, check)
 

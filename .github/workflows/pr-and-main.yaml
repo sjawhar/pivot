@@ -121,7 +121,8 @@ jobs:
       # A failing part leaves the others running, so one run reports every failing test.
       fail-fast: false
       # `part` lists 1 to N and stays the only dimension: --splits below is the number of jobs. N
-      # is large enough that a part ends well within 45 minutes on a slow hosted runner too.
+      # is large enough that a part ends well within 45 minutes on a slow hosted runner too. Raise N
+      # when a part takes more than 40 minutes.
       matrix:
         part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     env:
