@@ -5,16 +5,21 @@ further link moves it."""
 
 from __future__ import annotations
 
+import errno
+import fcntl
+import mmap
 import os
 import pathlib
 import stat
+import subprocess
+import sys
 import time
 from typing import TYPE_CHECKING
 
 import pytest
 import xxhash
 
-from pivot.storage import cache, disk, regular_file, state
+from pivot.storage import cache, disk, mounts, regular_file, state
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -91,12 +96,13 @@ def test_a_linked_output_is_not_read_again_after_another_checkout_links_it(
 
 @pytest.mark.parametrize("linked", [False, True])
 def test_a_file_written_again_just_after_it_was_read_is_read_again(
-    tmp_path: pathlib.Path, linked: bool
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, linked: bool
 ) -> None:
     """The kernel stamps files with a clock that moves in steps of some milliseconds: two writes
-    inside one step leave the same times. A hash read between them must not outlive the second.
-    Nor for a read-only file with two links, whose entry holds the modification time alone, while
-    a writer still has it open."""
+    inside one step leave the same times. A hash read between them must not outlive the second,
+    not even of a read-only file with two links, whose entry holds the modification time alone.
+    A file system that can't tell of the open writer shows it."""
+    monkeypatch.setattr(cache, "_has_writer", _helper_cannot_tell)
     pending = list[tuple[pathlib.Path, os.stat_result, str]]()
     for number in range(100):
         path = tmp_path / f"{number}.csv"
@@ -118,6 +124,25 @@ def test_a_file_written_again_just_after_it_was_read_is_read_again(
     assert stale == 0, f"{stale} of 100 rewritten files kept the hash of their old bytes"
 
 
+def _helper_cannot_tell(descriptor: int, path: object) -> None:
+    del descriptor, path
+
+
+class _HelperMappedWriter:
+    """A process that writes to a file through ``mmap``: after its first write to a page the
+    kernel moves no time for the next ones."""
+
+    def __init__(self, path: pathlib.Path) -> None:
+        with path.open("r+b") as file:
+            self._mapped: mmap.mmap = mmap.mmap(file.fileno(), 0)
+
+    def write(self, content: bytes) -> None:
+        self._mapped[: len(content)] = content
+
+    def close(self) -> None:
+        self._mapped.close()
+
+
 def _helper_during_the_read(monkeypatch: pytest.MonkeyPatch, action: Callable[[], None]) -> None:
     """Run ``action`` once, after ``cache`` opened a file to hash it and before it reads a byte."""
     hasher = xxhash.xxh64
@@ -129,6 +154,76 @@ def _helper_during_the_read(monkeypatch: pytest.MonkeyPatch, action: Callable[[]
         return hasher(data)
 
     monkeypatch.setattr(xxhash, "xxh64", acting)
+
+
+def _helper_on_a_local_disk(table: mounts.Mounts, device: int, path: object) -> bool:
+    del table, device, path
+    return True
+
+
+def _helper_no_mount_table() -> mounts.Mounts:
+    nothing = frozenset[int]()
+    return mounts.Mounts(allowed=nothing, refused=nothing, tmpfs=nothing, points=())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux tells of a writer")
+@pytest.mark.parametrize("mount_table", [True, False], ids=["local-disk", "no-mount-table"])
+def test_a_file_a_writer_had_open_as_its_read_began_is_not_recorded(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mount_table: bool
+) -> None:
+    """The writer changes the bytes during the read and closes the file before its end. No time
+    moved, so only a question asked before the first byte is read shows it. The answer counts too
+    where the mount table can't be read, as in a process with no descriptor left."""
+    path = tmp_path / "input.csv"
+    path.write_bytes(b"first")
+    writer = _HelperMappedWriter(path)
+    writer.write(b"old!!")
+    before = path.stat()
+
+    def write_and_close() -> None:
+        writer.write(b"new!!")
+        writer.close()
+
+    _helper_during_the_read(monkeypatch, write_and_close)
+    if mount_table:
+        monkeypatch.setattr(mounts, "device_allowed", _helper_on_a_local_disk)
+    else:
+        monkeypatch.setattr(mounts, "read_mounts", _helper_no_mount_table)
+    with state.StateDB(tmp_path / ".pivot") as state_db:
+        cache.hash_file(path, state_db)
+
+        after = path.stat()
+        assert (after.st_mtime_ns, after.st_ctime_ns) == (before.st_mtime_ns, before.st_ctime_ns)
+        assert state_db.get(path, after) is None
+
+        file_hash, _ = cache.hash_file(path, state_db)
+
+        assert state_db.get(path, path.stat()) == file_hash, "recorded once nobody writes"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux tells of a writer")
+def test_a_lease_that_the_kernel_took_back_tells_of_a_writer(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The kernel takes a lease back where a process that opens the file for writing waited for
+    its release too long (this process was stopped, say); the release then fails."""
+    path = tmp_path / "input.csv"
+    path.write_bytes(b"first")
+    control = fcntl.fcntl
+
+    def taken_back(descriptor: int, command: int, argument: int = 0) -> int:
+        answer = control(descriptor, command, argument)
+        if (command, argument) == (fcntl.F_SETLEASE, fcntl.F_UNLCK):
+            raise BlockingIOError(errno.EAGAIN, os.strerror(errno.EAGAIN))
+        return answer
+
+    monkeypatch.setattr(fcntl, "fcntl", taken_back)
+    monkeypatch.setattr(mounts, "device_allowed", _helper_on_a_local_disk)
+    with state.StateDB(tmp_path / ".pivot") as state_db:
+        file_hash, _ = cache.hash_file(path, state_db)
+
+        assert file_hash == xxhash.xxh64(b"first").hexdigest()
+        assert state_db.get(path, path.stat()) is None
 
 
 def test_a_file_a_writer_opens_during_its_read_is_read_again(
@@ -179,6 +274,41 @@ def test_a_file_is_read_only_once_the_clock_is_past_its_change_time(
 
     assert at_read == steps[-1:], "read in the clock step of the file's last change"
     assert [(read, found.st_ctime_ns) for read, found, _ in pending] == [(path, changed)]
+
+
+_MEETS_THE_LEASE = """
+import fcntl, os, pathlib, sys
+from pivot.storage import cache
+
+path, control, met = pathlib.Path(sys.argv[1]), fcntl.fcntl, []
+
+def meeting(descriptor, command, argument=0):
+    answer = control(descriptor, command, argument)
+    if (command, argument) == (fcntl.F_SETLEASE, fcntl.F_RDLCK):
+        try:
+            os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+        except BlockingIOError:
+            met.append("met")
+    return answer
+
+fcntl.fcntl = meeting
+cache.hash_file(path, pending=[])
+print(*met, "hashed")
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux tells of a writer")
+def test_a_writer_that_opens_a_file_while_it_is_leased_ends_no_process(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The kernel signals a process whose lease an open for writing meets. Its own choice of
+    signal would end the process."""
+    path = tmp_path / "input.csv"
+    path.write_bytes(b"content")
+    hashing = subprocess.run(
+        [sys.executable, "-c", _MEETS_THE_LEASE, str(path)], capture_output=True, text=True
+    )
+    assert (hashing.returncode, hashing.stdout) == (0, "met hashed\n"), hashing.stderr
 
 
 @pytest.mark.parametrize(

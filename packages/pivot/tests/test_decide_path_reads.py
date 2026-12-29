@@ -864,6 +864,9 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
             "disk.DISK in disk.DISK.stat(source)": CACHE_OBJECTS,
         },
         "_is_cache_object_path": {"disk.DISK in disk.DISK.lstat(path)": CACHE_OBJECTS},
+        "_is_unwritten_since": {
+            "os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)": NOT_PREDICTED
+        },
         "_links_to_object": {
             "cache_path.resolve()": NOT_PREDICTED,
             "link.resolve()": NOT_PREDICTED,
@@ -2087,6 +2090,7 @@ EXCEPTIONS: dict[str, dict[str, tuple[str, ...]]] = {
         "_empty_dir_path": ("target.resolve()", "root.resolve()"),
         "_fstat_staged": ("os.open(path, os.O_RDONLY)",),
         "_get_symlink_cache_hash": ("path.is_symlink()",),
+        "_is_unwritten_since": ("os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)",),
         "_links_to_object": ("os.readlink(link)", "link.resolve()", "cache_path.resolve()"),
         "_listed_tree_path": ("target.resolve()",),
         "_protected_hardlinks": ("pathlib.Path('/proc/sys/fs/protected_hardlinks').read_text()",),

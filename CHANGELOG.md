@@ -33,3 +33,8 @@ https://github.com/sjawhar/pivot/releases
 - The next run of a watch or a server reads a `code_deps` file of a `@no_fingerprint` stage again
   after an edit in place that keeps its size and sets its modification time back, and a watch no
   longer takes such an edit of an output for its own write.
+- Pivot no longer remembers the hash of a file that a program has open for writing as Pivot reads
+  it, and hashes the copy of such an output before it stores it. Before, a write call that was
+  still running, or a second write through mapped memory (`mmap`, `numpy.memmap`), could change the
+  bytes unseen. Linux can tell this for your own files on most local disks. Elsewhere Pivot hashes
+  each copy before it stores it, but such a write can still leave it with a wrong remembered hash.

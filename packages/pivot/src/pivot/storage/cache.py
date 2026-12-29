@@ -24,6 +24,7 @@ import posixpath
 import secrets
 import shlex
 import shutil
+import signal
 import stat
 import sys
 import tempfile
@@ -247,10 +248,15 @@ def _hash_contents(
     """Return the xxhash64 hex digest of the file at ``path``, opened through ``view``
     (``View.open_regular``), and whether it may be recorded at ``file_stat``: only if it was
     ``recordable`` and that is the file ``file_stat`` was taken of, unwritten until its first byte
-    was read. ``path`` may name another one by then."""
+    was read. ``path`` may name another one by then. Not where a process then has it open for
+    writing either, as far as that can be told (``_has_writer``)."""
     descriptor = view.open_regular(path)
     try:
-        recordable = recordable and is_unwritten(os.fstat(descriptor), file_stat)
+        recordable = (
+            recordable
+            and is_unwritten(os.fstat(descriptor), file_stat)
+            and _has_writer(descriptor, path) is not True
+        )
         if file_stat.st_size >= MMAP_THRESHOLD:
             try:
                 with mmap.mmap(descriptor, 0, access=mmap.ACCESS_READ) as mm:
@@ -263,6 +269,44 @@ def _hash_contents(
         return hasher.hexdigest(), recordable
     finally:
         os.close(descriptor)
+
+
+def _has_writer(descriptor: int, path: str | os.PathLike[str]) -> bool | None:
+    """Whether a process has the file at ``path``, open as ``descriptor``, open or mapped for
+    writing, None where that can't be told. Such a process can change the bytes with no change
+    time to show it: the kernel stamps the file when a write call begins, however long the call
+    runs, and stamps a write through ``mmap`` only where it wrote the page out since the last one.
+    A process that opens the file later stamps it with a later time, but for a write through
+    ``mmap`` on tmpfs to a page it read before, or one near it, which stamps none.
+
+    Linux grants a read lease only where nobody has the file open so. It gives none for another
+    user's file or on a file system that keeps no leases, and NFS and SMB refuse one for reasons
+    of their own, so a refusal counts on a local file system alone: a tmpfs or one that
+    ``mounts.device_allowed`` names, and on any where the mount table can't be read.
+
+    Whoever opens the file for writing before the release waits for it, some microseconds (with
+    ``O_NONBLOCK`` the open fails with ``EWOULDBLOCK``), and the kernel signals this process: with
+    SIGURG, which is ignored by default, for its own choice, SIGIO, would end the process. Where
+    this process is stopped just then, the kernel takes the lease back after 45 s
+    (``/proc/sys/fs/lease-break-time``), and the release fails with ``EAGAIN``, as the lease does
+    where the file is open already."""
+    if sys.platform != "linux":
+        return None
+    try:
+        fcntl.fcntl(descriptor, fcntl.F_SETSIG, signal.SIGURG)
+        fcntl.fcntl(descriptor, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+        fcntl.fcntl(descriptor, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+    except OSError as error:
+        if error.errno != errno.EAGAIN:
+            return None
+        table, device = mounts.read_mounts(), os.fstat(descriptor).st_dev
+        counts = (
+            not table["points"]
+            or device in table["tmpfs"]
+            or mounts.device_allowed(table, device, path)
+        )
+        return True if counts else None
+    return False
 
 
 def _change_time_ns(file_stat: os.stat_result) -> int:
@@ -307,7 +351,8 @@ def is_unwritten(found: os.stat_result, read: os.stat_result) -> bool:
 
 def _outlast_change(file_stat: os.stat_result) -> bool:
     """Whether each write that begins from now on gives the file other times than ``file_stat``'s,
-    so that a hash read from now on may be recorded at that stat.
+    so that a hash read from now on may be recorded at that stat, unless a process has the file
+    open for writing (``_has_writer``).
 
     Files are stamped with a clock that moves in ticks of 1 to 10 ms, and two writes in one tick
     leave the same times, so a file that changed in this tick is waited for until the next. A
@@ -356,9 +401,9 @@ def hash_file_through(
     A hash read from the file is saved to a writable ``state_db`` at once, best-effort (a failed
     write is logged, never raised), unless ``pending`` is given: then ``(path, stat, hash)`` is
     appended to it instead, for the caller to save in one transaction, or, when ``state_db`` is
-    read-only, to hand to a process that can write. Neither happens where a later write could
-    leave the file's times as they are (``_outlast_change``), nor where the bytes were read from
-    another file than the stat (``_hash_contents``).
+    read-only, to hand to a process that can write. Neither happens where a write could leave the
+    file's times as they are (``_outlast_change``, ``_has_writer``), nor where the bytes were read
+    from another file than the stat (``_hash_contents``).
 
     Only a regular file is hashed, symlinks followed, by the rule
     ``regular_file.open_regular_file`` states. The ``stat`` (``View.stat``) decides before
@@ -1952,10 +1997,9 @@ def copy_to_cache(
     ``verify`` refuses to publish a copy whose bytes do not hash to ``cache_path``'s key. A
     commit and ``pivot track`` set it: ``src`` may have changed since they hashed it, and storing
     new bytes under the old key would hand them to every project whose record names that key. The
-    copy is hashed, unless the file it was read from still has the stat ``hashed``
-    (``is_unwritten``), which ``hash_file_through`` put in ``pending``: then no write to it began
-    from before its hash until after its copy, but for one through ``mmap`` that moved no time
-    (``_change_time_ns``). One that began earlier and still runs is not seen.
+    copy is hashed, unless it is certain that nothing wrote to the file it was read from since
+    before its hash (``_is_unwritten_since``): ``hashed`` is the stat ``hash_file_through`` put in
+    ``pending`` for it.
 
     The source is copied by ``regular_file.copy_regular_file``, however it was hashed before,
     so it is read by the rule ``regular_file.open_regular_file`` states: what was swapped in
@@ -1971,7 +2015,7 @@ def copy_to_cache(
 
     with staged_cache_file(cache_path) as staged:
         read = regular_file.copy_regular_file(src, staged)
-        if verify and (hashed is None or not is_unwritten(read, hashed)):
+        if verify and (hashed is None or not _is_unwritten_since(src, read, hashed)):
             key = cache_path.parent.name + cache_path.name
             copied, _ = hash_file(staged)
             if copied != key:
@@ -1982,6 +2026,34 @@ def copy_to_cache(
                 )
         os.chmod(staged, 0o555 if executable else 0o444)
         _ = publish_cache_object(staged, cache_path)
+
+
+def _is_unwritten_since(path: pathlib.Path, copied: os.stat_result, hashed: os.stat_result) -> bool:
+    """Whether it is certain that nothing wrote to the file at ``path`` from just before its hash
+    was read until its bytes were copied. ``copied``, its stat then, still is ``hashed``, the one
+    from before its hash, and it is a file of which a writer would have been told
+    (``_has_writer``), or ``hashed`` would not have been recorded. Never on tmpfs, where a write
+    through ``mmap`` by a process that opened the file since can move no time."""
+    table = mounts.read_mounts()
+    if (
+        not is_unwritten(copied, hashed)
+        or hashed.st_dev in table["tmpfs"]
+        or not mounts.device_allowed(table, hashed.st_dev, path)
+    ):
+        return False
+    try:
+        # No check for a regular file: nothing is read, and the last stat below has to be its own
+        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+    except OSError:
+        return False
+    try:
+        return (
+            _has_writer(descriptor, path) is False
+            # Last, for a writer that moved the times only after the bytes, and is gone since.
+            and is_unwritten(os.fstat(descriptor), hashed)
+        )
+    finally:
+        os.close(descriptor)
 
 
 # A link the filesystem cannot make (across devices, refused, or unsupported) falls through to
