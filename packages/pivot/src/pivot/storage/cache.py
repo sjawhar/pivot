@@ -1920,7 +1920,12 @@ def _cache_lock_found(
 
 
 def copy_to_cache(
-    src: pathlib.Path, cache_path: pathlib.Path, *, executable: bool = False, verify: bool = False
+    src: pathlib.Path,
+    cache_path: pathlib.Path,
+    *,
+    executable: bool = False,
+    verify: bool = False,
+    hashed: os.stat_result | None = None,
 ) -> None:
     """Atomically copy file to cache with read-only permissions.
 
@@ -1934,10 +1939,13 @@ def copy_to_cache(
     needing the other bit is checked out as a copy, or refused where the mode order has no COPY
     (``_checkout_with_fallback``).
 
-    ``verify`` hashes the staged copy and refuses to publish it under ``cache_path``'s key
-    unless it matches. A naming unit sets it when it re-publishes an object it hashed before
-    the unit: the source may have changed since, and storing new bytes under the old key would
-    hand them to every project whose record names that key.
+    ``verify`` refuses to publish a copy whose bytes do not hash to ``cache_path``'s key. A
+    commit and ``pivot track`` set it: ``src`` may have changed since they hashed it, and storing
+    new bytes under the old key would hand them to every project whose record names that key. The
+    copy is hashed, unless the file it was read from still has the stat ``hashed``
+    (``is_unwritten``), which ``hash_file_through`` put in ``pending``: then no write to it began
+    from before its hash until after its copy, but for one through ``mmap`` that moved no time
+    (``_change_time_ns``). One that began earlier and still runs is not seen.
 
     The source is copied by ``regular_file.copy_regular_file``, however it was hashed before,
     so it is read by the rule ``regular_file.open_regular_file`` states: what was swapped in
@@ -1952,8 +1960,8 @@ def copy_to_cache(
         return
 
     with staged_cache_file(cache_path) as staged:
-        regular_file.copy_regular_file(src, staged)
-        if verify:
+        read = regular_file.copy_regular_file(src, staged)
+        if verify and (hashed is None or not is_unwritten(read, hashed)):
             key = cache_path.parent.name + cache_path.name
             copied, _ = hash_file(staged)
             if copied != key:
@@ -3426,6 +3434,7 @@ def publish_hashed_output(
     checkout_modes: list[CheckoutMode] | None = None,
     *,
     state_dir: pathlib.Path | None = None,
+    hashed_files: Mapping[pathlib.Path, os.stat_result] | None = None,
 ) -> None:
     """Copy an output whose hash is known into the cache, without linking the workspace path.
 
@@ -3433,19 +3442,30 @@ def publish_hashed_output(
     no lock a waiting collection could turn into a stall for every other commit. Inside the unit
     it calls ``store_hashed_output``: each object is then present (a cheap check), any a
     collection removed meanwhile is published again, and only then is the output linked and
-    named. ``hashed`` must describe ``path``'s current contents.
+    named. A file that was written since its hash is refused: ``copy_to_cache``'s ``verify``, with
+    the stat ``hashed_files`` holds of it.
     """
     effective_modes = _resolve_checkout_modes(None, checkout_modes)
+    stats = hashed_files or {}
     if "listing" not in hashed:
         assert hashed["isexec"] is not None, "a commit publishes a file it hashed"
-        copy_to_cache(path, get_cache_path(cache_dir, hashed["hash"]), executable=hashed["isexec"])
+        copy_to_cache(
+            path,
+            get_cache_path(cache_dir, hashed["hash"]),
+            executable=hashed["isexec"],
+            verify=True,
+            hashed=stats.get(path),
+        )
         return
     members = hashed["listing"]
     for entry in members["files"]:
+        file_path = path / entry["relpath"]
         copy_to_cache(
-            path / entry["relpath"],
+            file_path,
             get_cache_path(cache_dir, entry["hash"]),
             executable=entry["isexec"],
+            verify=True,
+            hashed=stats.get(file_path),
         )
     listing.store_object(cache_dir, hashed["record"]["hash"], hashed["data"])
     if effective_modes and effective_modes[0] == CheckoutMode.SYMLINK:

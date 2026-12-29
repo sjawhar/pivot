@@ -19,7 +19,7 @@ import stat
 import sys
 import tempfile
 import time
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 import pytest
 import xxhash
@@ -3432,12 +3432,12 @@ def test_copy_to_cache_keeps_an_object_another_writer_published_first(
 
     def _copy_while_another_writer_publishes(
         source: str | os.PathLike[str], dest: str | os.PathLike[str]
-    ) -> None:
+    ) -> os.stat_result:
         if not published:
             published.append(-1)
             cache.copy_to_cache(src, cache_path)
             published[0] = cache_path.stat().st_ino
-        real_copy(source, dest)
+        return real_copy(source, dest)
 
     monkeypatch.setattr(regular_file, "copy_regular_file", _copy_while_another_writer_publishes)
 
@@ -4649,7 +4649,7 @@ def _helper_crash_during_object_copy(src: pathlib.Path, cache_path: pathlib.Path
     """Simulate a kill while copying a file into the cache."""
     real_copy = regular_file.copy_regular_file
 
-    def _copy_and_crash(source: str | os.PathLike[str], dest: str | os.PathLike[str]) -> None:
+    def _copy_and_crash(source: str | os.PathLike[str], dest: str | os.PathLike[str]) -> NoReturn:
         real_copy(source, dest)
         os._exit(73)
 

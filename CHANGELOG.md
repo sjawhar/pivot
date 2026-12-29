@@ -26,3 +26,7 @@ https://github.com/sjawhar/pivot/releases
   stage commits is no longer recorded as the stage's. Each file is read once again by the first
   command after the upgrade, because an entry of an earlier version does not hold the change time
   this needs.
+- A copy with other bytes than the output had when it was hashed is no longer stored in the cache:
+  the stage fails, and so does `pivot track` for a file. Before, every later run and every project
+  that shares the cache took such a copy for the output. One that an earlier version stored stays
+  wrong.

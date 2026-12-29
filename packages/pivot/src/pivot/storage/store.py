@@ -381,8 +381,9 @@ class WorkspaceStore:
             hashed = cache.hash_file_record(
                 path, None, pending=read, view=disk.DISK, published=None
             )
+        stats = {file_path: file_stat for file_path, file_stat, _ in read}
         if hashed_files is not None:
-            hashed_files.update({file_path: file_stat for file_path, file_stat, _ in read})
+            hashed_files.update(stats)
         if self._cache_dir is not None and ref.tag is not types.ArtifactTag.METRIC:
             # Linking to the cache replaces each workspace file (symlink mode: the directory)
             self.refuse_output_replacements(
@@ -394,6 +395,7 @@ class WorkspaceStore:
                 self._cache_dir,
                 self._checkout_modes,
                 state_dir=state_dir,
+                hashed_files=stats,
             )
         if "listing" in hashed:
             _ = _record(hashed, hashed_dirs)

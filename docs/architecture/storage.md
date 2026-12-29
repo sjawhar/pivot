@@ -393,6 +393,11 @@ a worker never pays to import the collector.
   `storage/restore.py` (restore from a revision) and
   `naming.register_use`. `WorkspaceStore.prepare_commit` hashes and publishes before the unit
   (`cache.publish_hashed_output`); `WorkspaceStore.finish_commit` re-checks and links inside it.
+- A commit and `pivot track` read a file twice, to hash it and to copy it into the cache, so each
+  copy is made with `cache.copy_to_cache(verify=True)`. A copy read from a file that still has the
+  stat taken before its hash (`cache.is_unwritten`) holds the bytes that were hashed, and is
+  published unread; any other copy is hashed first, and one that does not hash to its key is
+  refused (`CacheError`), never published.
 - The register and the lock files belong to the object store: `naming.store_layout` and
   `naming.register_root` find them, and writers refuse an `unshared` layout
   (`naming.unshared_store_problem`) as `gc.resolve_scopes` does.

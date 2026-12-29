@@ -62,6 +62,8 @@ Test: `uv run pytest packages/pivot/tests/storage -n auto`.
 ## Cache objects and restores
 - Publish file objects with `cache.publish_cache_object`. A published object never changes, mode
   included.
+- Copy a file you hashed into the cache with `cache.copy_to_cache(verify=True)`: it may have been
+  written since its hash.
 - A tree member may be a hard link of its cache object (`cache._place_tree_member`): never chmod
   or write one in place; replace it (`cache._replace_tree_member`).
 - Make each temporary entry in a prefix directory with `cache.staged_cache_file` or `_staging_in`

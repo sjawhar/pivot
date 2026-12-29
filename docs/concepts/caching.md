@@ -174,7 +174,10 @@ the cache path is spelled, and one
 file for every cache root that uses the same object store.
 Every writer hashes and copies its outputs (and `pivot get --rev` reads git and downloads)
 before taking it, then re-checks the objects under it, publishing again any a collection removed
-meanwhile, so a large output never holds the lock. `pivot gc` holds the same lock exclusive while it
+meanwhile, so a large output never holds the lock. A file that something still writes to between
+its hash and its copy (a process a stage left behind, say) fails the command with `changed after
+pivot hashed it`, because the cache would hold other bytes than the hash names. `pivot gc` holds
+the same lock exclusive while it
 re-reads the register, prunes run history, re-reads every record and run-cache row and
 deletes, so no object can be named between that re-read and its removal. The shared lock
 never covers a stage's execution, and a turnstile keeps a stream of writers from starving a
@@ -1043,6 +1046,9 @@ Some writes can still go unseen, because they leave a file's times as they were:
   the page to disk,
 - an edit that sets the modification time back on a file system that keeps no change time (FAT,
   exFAT, sshfs).
+
+If a process that a stage left behind writes to an output in one of the first two ways while
+Pivot stores it, the cache can keep bytes that the output's hash does not name.
 
 A single file's executable bit is part of what Pivot records for it: the owner's
 execute bit (`stat.S_IXUSR`), read from the same stat as the check above. A
