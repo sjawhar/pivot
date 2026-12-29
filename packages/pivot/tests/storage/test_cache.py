@@ -19,7 +19,7 @@ import stat
 import sys
 import tempfile
 import time
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 import pytest
 import xxhash
@@ -534,10 +534,12 @@ def test_hash_directory_handles_deleted_file(
 
     original_hash_contents = cache._hash_contents
 
-    def hash_contents_after_delete(path: pathlib.Path, size: int, view: state_dir.View) -> str:
+    def hash_contents_after_delete(
+        path: pathlib.Path, file_stat: os.stat_result, view: state_dir.View, recordable: bool
+    ) -> tuple[str, bool]:
         if os.fspath(path) == os.fspath(to_delete):
             to_delete.unlink()
-        return original_hash_contents(path, size, view)
+        return original_hash_contents(path, file_stat, view, recordable)
 
     monkeypatch.setattr(cache, "_hash_contents", hash_contents_after_delete)
     members = cache.hash_directory(test_dir, view=disk.DISK, published=None)["listing"]
@@ -3430,12 +3432,12 @@ def test_copy_to_cache_keeps_an_object_another_writer_published_first(
 
     def _copy_while_another_writer_publishes(
         source: str | os.PathLike[str], dest: str | os.PathLike[str]
-    ) -> None:
+    ) -> os.stat_result:
         if not published:
             published.append(-1)
             cache.copy_to_cache(src, cache_path)
             published[0] = cache_path.stat().st_ino
-        real_copy(source, dest)
+        return real_copy(source, dest)
 
     monkeypatch.setattr(regular_file, "copy_regular_file", _copy_while_another_writer_publishes)
 
@@ -4647,7 +4649,7 @@ def _helper_crash_during_object_copy(src: pathlib.Path, cache_path: pathlib.Path
     """Simulate a kill while copying a file into the cache."""
     real_copy = regular_file.copy_regular_file
 
-    def _copy_and_crash(source: str | os.PathLike[str], dest: str | os.PathLike[str]) -> None:
+    def _copy_and_crash(source: str | os.PathLike[str], dest: str | os.PathLike[str]) -> NoReturn:
         real_copy(source, dest)
         os._exit(73)
 
@@ -5566,9 +5568,11 @@ def test_a_hash_raises_a_links_type_error_after_its_bytes_were_read(
     real_hash, real_lstat = cache._hash_contents, os.lstat
     read = False
 
-    def hashing(path: pathlib.Path, size: int, view: state_dir.View) -> str:
+    def hashing(
+        path: pathlib.Path, file_stat: os.stat_result, view: state_dir.View, recordable: bool
+    ) -> tuple[str, bool]:
         nonlocal read
-        result = real_hash(path, size, view)
+        result = real_hash(path, file_stat, view, recordable)
         read = True
         return result
 

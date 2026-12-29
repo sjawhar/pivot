@@ -334,7 +334,7 @@ class _SinkRuntime:
     disabled_event: anyio.Event = field(default_factory=anyio.Event)
 
 
-_WatchOutputSignature = tuple[int, int, int] | None
+_WatchOutputSignature = tuple[int, int, int, int, int] | None  # cache.file_hash_fields
 
 
 @dataclass(slots=True)
@@ -4507,7 +4507,7 @@ class Engine:
             except FileNotFoundError:
                 entries[entry] = None
                 return
-            entries[entry] = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+            entries[entry] = cache.file_hash_fields(stat)
 
         _record(path)
         is_directory = path.is_dir()

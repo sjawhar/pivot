@@ -33,16 +33,17 @@ def _make_key_file_hash(path: pathlib.Path) -> bytes:
 | `hash:` | `os.fsencode(os.path.abspath(path))` | Cheap, and keeps names that are not UTF-8 |
 
 The hash key does not follow symlinks. Correctness rests on the entry's value, not the key:
-it holds the `(mtime_ns, size, device, inode)` of `path.stat()`, which follows symlinks. A
-link pointed at another file on the same filesystem stats to another inode. A link pointed at
+it holds the `(change time, mtime_ns, size, device, inode)` of `path.stat()`, which follows
+symlinks. A link pointed at another file on the same filesystem stats to another inode. A link pointed at
 another filesystem can find a file with the same inode number, size and mtime_ns (two tmpfs
 mounts, fresh images, block-level clones), so the device is part of the entry too: either way
 the entry no longer matches and the file is read again. Two links to one file hold two
 entries and the file is read once for each, which costs less than resolving every lookup.
 
-The entry holds no ctime. It would catch a rewrite that puts mtime back, but a new hard link
-changes the inode's ctime: every hardlink checkout, and every replica that hard-links pivot's
-files, would invalidate the entries of every file it links.
+The change time catches a rewrite that puts mtime back. A new hard link changes it too: every
+hardlink checkout, and every replica that hard-links pivot's files, would invalidate the entries
+of every file it links. So the entry of a read-only file with two or more links, which a linked
+output is, holds 0 in its place (`cache.file_hash_fields`).
 
 Earlier keys called `path.resolve()`. That cost more per warm lookup (16.2 µs) than reading
 and hashing a small file cold (8.8 µs), measured on main, and
@@ -61,14 +62,14 @@ describe, yet a lookup by the replica's path misses, so on a 180,000-file replic
 
 Every write of a `hash:` entry also writes `inode:<st_dev><st_ino>` → that entry's key, and a
 lookup that misses by path follows it. The other path's entry is served only when it matches
-the file's stat (mtime_ns, size, device, inode) and that path, stat'ed now, still names the
+the file's stat (the five fields above) and that path, stat'ed now, still names the
 same device and inode with the same change time: then a lookup at that path would serve the
 same hash, and both paths name one inode, so the identity lookup is never weaker than a path
 lookup at the recorded path. The second check is what keeps a reused inode number from being
 served: a copy that keeps mtimes (`cp -a`, `rsync -a`, `shutil.copy2`) can give a new file the
 number, size and mtime of a deleted one, but the deleted file's path names nothing any more.
-The entry itself has no ctime because a new hard link changes it, which would invalidate every
-hard-linked replica; check (2) reads both change times at lookup time instead.
+The entry of a hard-linked output holds no change time; check (2) reads both change times at
+lookup time instead.
 
 The argument needs one device and inode number to name one live file. Some filesystems break
 that: mergerfs with `inodecalc=passthrough` reports each branch's inode number under one

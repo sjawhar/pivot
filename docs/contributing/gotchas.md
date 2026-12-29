@@ -141,7 +141,7 @@ Copy mode prevents in-place changes from corrupting the cached version.
 
 ### Path Strategies in StateDB
 
-- File-hash keys are the absolute path as given, with no symlink followed; the entry's `(mtime_ns, size, device, inode)` from `stat()` decides whether a cached hash still applies. Never add ctime: a new hard link changes it
+- File-hash keys are the absolute path as given, with no symlink followed; the entry's `(ctime_ns, mtime_ns, size, device, inode)` from `stat()` decides whether a cached hash still applies. A linked output's entry holds no ctime (`cache._change_time_ns`): each further hard link moves it
 - Skip decisions use `pivot.skip.decide`: compare the lock, then an eligible local row,
   then a requested remote row only when no local row is filed. Workers never decide skips
 

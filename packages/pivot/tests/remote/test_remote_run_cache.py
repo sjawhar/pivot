@@ -1838,7 +1838,7 @@ def test_a_no_commit_run_restores_from_the_remote_and_keeps_the_row(
     )
     root = clone_b.root.resolve()
     assert sorted(
-        (pathlib.Path(entry[0]).relative_to(root).as_posix(), entry[5]) for entry in file_hashes
+        (pathlib.Path(entry[0]).relative_to(root).as_posix(), entry[-1]) for entry in file_hashes
     ) == [
         (_output(clone_b).relative_to(clone_b.root).as_posix(), output_hash),
         ("raw.txt", raw_hash),

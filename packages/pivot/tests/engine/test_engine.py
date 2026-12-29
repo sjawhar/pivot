@@ -6619,6 +6619,17 @@ def _helper_count_completed(engine: Engine, root: pathlib.Path) -> None:
     engine._record_watch_output_stats("count/s")
 
 
+def _helper_count_output_edited(engine: Engine, root: pathlib.Path) -> None:
+    """count/s completed, then its output was edited in place: the same size, and its
+    modification time set back."""
+    _helper_count_completed(engine, root)
+    (output,) = (path for path, seen in engine._watch_output_stats.items() if seen.entries[path])
+    before = output.stat()
+    time.sleep(0.02)  # past the clock step of the write
+    output.write_text(output.read_text()[::-1])
+    os.utime(output, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+
 def _helper_count_deleted(engine: Engine, root: pathlib.Path) -> None:
     """data/b.txt was deleted."""
     (root / "data" / "b.txt").unlink()
@@ -6761,6 +6772,16 @@ _S_AND_U = ["count/s", "count/u"]
                 [],
             ),
             id="own-output-write",
+        ),
+        pytest.param(
+            _CountCase(
+                ["$output"],
+                _helper_count_output_edited,
+                ["Data changed: 1 file(s) affect 1 stage(s)"],
+                [["count/u"]],
+                [],
+            ),
+            id="output-edited-and-set-back",
         ),
     ],
 )
@@ -7095,8 +7116,7 @@ def _helper_take_read(tmp_path: pathlib.Path, key: str) -> artifact_lock.LockHan
 
 def _helper_hash_entry(path: pathlib.Path) -> types.FileHashEntry:
     """A hash of ``path`` as it is on disk, as a settle that read it hands it back."""
-    stat = path.stat()
-    return (str(path), stat.st_mtime_ns, stat.st_size, stat.st_dev, stat.st_ino, "0123456789abcdef")
+    return (str(path), *cache.file_hash_fields(path.stat()), "0123456789abcdef")
 
 
 def _helper_hash_saved(tmp_path: pathlib.Path, path: pathlib.Path) -> bool:

@@ -1483,12 +1483,14 @@ def _execute_stage(
                     # Hash and publish before the naming unit, so a large output's reading and
                     # copying holds no lock a waiting collection would turn into a stall for
                     # every other commit on the cache.
+                    hashed_files = dict[str, os.stat_result]()
                     with stage_io.PIVOT_IO:
                         prepared = _prepare_outputs_with_store(
                             output_paths,
                             store,
                             project_state_dir,
                             hashed_dirs,
+                            hashed_files,
                             claims,
                             written["pvt_members"],
                         )
@@ -1522,6 +1524,8 @@ def _execute_stage(
                                         hashed_dirs[output_hash["hash"]]["listing"]
                                         if is_dir_hash(output_hash)
                                         else None,
+                                        cache_dir=store.cache_dir,
+                                        hashed=hashed_files,
                                     )
                                 )
                             )
@@ -2829,12 +2833,14 @@ def _prepare_outputs_with_store(
     store: store_mod.WorkspaceStore,
     project_state_dir: pathlib.Path,
     hashed_dirs: dict[str, listing.HashedDirectory],
+    hashed_files: dict[str, os.stat_result],
     claims: ownership.StageClaims | None = None,
     written: dict[types.ArtifactRef, ownership.StageMembers] | None = None,
 ) -> dict[types.ArtifactRef, types.FileHash | listing.HashedDirectory]:
     """Hash and publish each output before the naming-lock unit, refusing first an output whose
     link would replace a user's ``*.pvt`` file.
-    ``hashed_dirs`` receives each hashed directory output, by hash."""
+    ``hashed_dirs`` receives each hashed directory output, by hash, and ``hashed_files`` the stat
+    each file had when it was hashed."""
     prepared = dict[types.ArtifactRef, types.FileHash | listing.HashedDirectory]()
     for ref, path in outputs_by_ref.items():
         if not path.exists():
@@ -2844,6 +2850,7 @@ def _prepare_outputs_with_store(
             path,
             state_dir=project_state_dir,
             hashed_dirs=hashed_dirs,
+            hashed_files=hashed_files,
             claims=claims,
             written=written.get(ref) if written is not None else None,
         )

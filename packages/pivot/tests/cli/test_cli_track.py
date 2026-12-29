@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, TypedDict
 
 from conftest import isolated_pivot_dir
 from pivot import cli, compose, config
-from pivot.storage import cache, listing, naming, track
+from pivot.storage import cache, listing, naming, regular_file, track
 from tests import deep_input_support, recursion_gc_cases
 
 if TYPE_CHECKING:
@@ -135,6 +135,31 @@ def test_track_force_overwrites(
     assert pvt_data_updated is not None
     # Hash should be different due to modified content
     assert pvt_data_updated["hash"] != original_hash
+
+
+def test_track_refuses_a_file_written_between_its_hash_and_its_copy(
+    mock_discovery: compose.Pipeline,
+    runner: click.testing.CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The cache would keep other bytes than the hash names, so nothing is stored or tracked."""
+    data_file = mock_discovery.root / "data.txt"
+    data_file.write_text("hashed\n")
+    copy = regular_file.copy_regular_file
+
+    def write_then_copy(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> os.stat_result:
+        data_file.write_text("copied\n")
+        return copy(src, dst)
+
+    monkeypatch.setattr(regular_file, "copy_regular_file", write_then_copy)
+
+    result = runner.invoke(cli.cli, ["track", "data.txt"])
+
+    assert result.exit_code != 0, result.output
+    assert "changed after pivot hashed it" in result.output
+    assert not (mock_discovery.root / "data.txt.pvt").exists()
+    objects = config.get_cache_dir() / "files"
+    assert [path for path in objects.rglob("*") if path.is_file() and len(path.name) == 14] == []
 
 
 def test_track_force_keeps_a_non_executable_object_and_checkout_copies_the_script(

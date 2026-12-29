@@ -204,6 +204,7 @@ def _track_single_path(
     # the cache. A newly published object is protected by the grace period in the meantime.
     listing_path = listing.tracked_listing_path(pvt_path)
     listing_data: bytes | None = None
+    first_read = len(read)
     if path.is_dir():
         hashed = cache.hash_directory(
             path,
@@ -232,8 +233,15 @@ def _track_single_path(
         pvt_data = track_mod.PvtData(
             path=path.name, hash=file_hash, size=file_stat.st_size, isexec=isexec
         )
+    stats = {source: file_stat for source, file_stat, _ in read[first_read:]}
     for source, key, executable in objects:
-        cache.copy_to_cache(source, cache.get_cache_path(cache_dir, key), executable=executable)
+        cache.copy_to_cache(
+            source,
+            cache.get_cache_path(cache_dir, key),
+            executable=executable,
+            verify=True,
+            hashed=stats.get(source),
+        )
     if listing_data is not None:
         listing.store_object(cache_dir, pvt_data["hash"], listing_data)
 

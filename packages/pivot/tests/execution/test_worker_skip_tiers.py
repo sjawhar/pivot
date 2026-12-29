@@ -714,14 +714,4 @@ def test_output_check_hands_back_the_files_it_read(project: pathlib.Path) -> Non
         )
 
     assert restoration.available
-    file_stat = path.stat()
-    assert entries == [
-        (
-            str(path),
-            file_stat.st_mtime_ns,
-            file_stat.st_size,
-            file_stat.st_dev,
-            file_stat.st_ino,
-            output_hash,
-        )
-    ]
+    assert entries == [(str(path), *cache.file_hash_fields(path.stat()), output_hash)]

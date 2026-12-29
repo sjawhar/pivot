@@ -56,18 +56,18 @@ async def _download_verified(
     The file is downloaded to a temp file in the destination directory and moved over
     ``data_path`` with the owner execute bit ``executable`` after its hash is checked, so a
     corrupt remote copy leaves any existing file (the last good import) untouched. Its hash is
-    recorded in the StateDB with the stat taken before the move (the same inode), so a write
+    recorded in the StateDB at the stat the move gave it (``cache.stat_in_place``), so a write
     after the move is not recorded as it.
     """
     with _temp_file_beside(data_path) as tmp_path:
         await protocol.open_remote(remote_url).download_file(file_hash, tmp_path)
+        cache.predate(tmp_path)
         actual_hash, tmp_stat = cache.hash_file(tmp_path)
         if actual_hash != file_hash:
             raise exceptions.RemoteError(f"Hash mismatch: expected {file_hash}, got {actual_hash}")
         _place_with_bit(tmp_path, tmp_stat.st_mode, data_path, executable)
-    state.save_file_hashes(
-        config.locate_state_dir(), [(data_path, tmp_stat, file_hash)], create=True
-    )
+        placed = cache.stat_in_place(data_path, tmp_stat)
+    state.save_file_hashes(config.locate_state_dir(), [(data_path, placed, file_hash)], create=True)
     return tmp_stat.st_size
 
 

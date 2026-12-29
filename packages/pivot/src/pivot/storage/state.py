@@ -331,7 +331,7 @@ class DatabaseFullError(StateDBError):
 def _make_key_file_hash(path: str | os.PathLike[str]) -> bytes:
     """Create the LMDB key for a file-hash entry: the absolute path as given, as bytes.
 
-    Symlinks are not followed: the entry's value holds the (mtime_ns, size, device, inode) of
+    Symlinks are not followed: the entry's value holds the ``cache.file_hash_fields`` of
     ``path.stat()``, which follows them. An entry read through a link retargeted at another
     file, on this filesystem or on another one (where an inode number can repeat), no longer
     matches, and the file is hashed again. ``os.fsencode`` keeps names that are not UTF-8.
@@ -352,13 +352,14 @@ def _make_key_file_identity(dev: int, inode: int) -> bytes:
     The identity lookup is never weaker than a path lookup at the recorded path. It runs only
     on a filesystem that keeps one (st_dev, st_ino) for one live file (below), and serves
     another path's entry only when (1) that entry matches this file's stat exactly as a path
-    lookup there would (mtime_ns, size, device, inode) and (2) that path, stat'ed now, still
+    lookup there would (``cache.file_hash_fields``) and (2) that path, stat'ed now, still
     names this file: the same device and inode, and the same change time. A path lookup at
     that path would then serve the same hash, and the two paths name one inode, so one
     content. In particular:
 
     - A hard link (`cp -al`, `os.link`) is the same inode, and every link of an inode shares
-      its change time: served without reading it.
+      its change time: a linked output is served without reading it. Making the link moved the
+      change time, which the entry of any other file holds, so such a file is read once.
     - A copy is a new inode, with no index entry: read, as before.
     - Inode reuse: once a recorded file is deleted, the filesystem may give its number to a
       new file, and a copy that keeps mtimes (`cp -a`, `rsync -a`, `shutil.copy2`) can give
@@ -380,8 +381,7 @@ def _make_key_file_identity(dev: int, inode: int) -> bytes:
     speedup, never correctness. The change time in (2) stays a second check.
 
     Both change times in (2) are read at lookup time, from what should be one inode, so a hard
-    link made before the lookup, which changes the inode's change time, invalidates nothing;
-    the entry itself holds no change time (``_FILE_HASH_STAT``) for that reason. A hard link
+    link made before the lookup, which changes the inode's change time, passes (2). A hard link
     made between the stat of the file and the stat of the recorded path (during a long walk)
     turns the file away: one more read, never a wrong hash. The index is only a hint: an
     index entry that is stale or wrong fails (1) or (2) and serves nothing. Check (2) is a
@@ -396,7 +396,7 @@ def _put_file_hashes(txn: lmdb.Transaction, entries: Iterable[FileHashEntry]) ->
     The index entries are written after all the hash entries, so in a large write the pages
     of each lie together in the file, and a status whose lookups all hit by path reads no
     index page from disk. An entry this cache cannot hold is left out: a key too long for
-    LMDB, or an mtime outside what the unsigned 64-bit field can store, before 1970 or after
+    LMDB, or a time outside what the unsigned 64-bit field can store, before 1970 or after
     2554 (tmpfs and btrfs keep such times). The cache only saves a later read, so no such
     entry may fail the caller. When a path's previous entry named another inode, that inode's
     index entry is deleted if it still points there, and a path written twice in one batch (a
@@ -404,22 +404,23 @@ def _put_file_hashes(txn: lmdb.Transaction, entries: Iterable[FileHashEntry]) ->
     indexed only at its last inode, so the index never outgrows the entries.
     """
     index = dict[bytes, bytes]()  # file-hash key -> its identity key; a path's last entry wins
-    for path, mtime_ns, size, dev, inode, hash_hex in entries:
+    for path, changed_ns, mtime_ns, size, dev, inode, hash_hex in entries:
         key = _make_key_file_hash(path)
         if len(key) > _MAX_KEY_SIZE:
             logger.debug("Not caching the hash of %s: path too long", path)
             continue
-        if not 0 <= mtime_ns <= 0xFFFF_FFFF_FFFF_FFFF:
-            logger.debug("Not caching the hash of %s: mtime outside 1970-2554", path)
+        if min(changed_ns, mtime_ns) < 0 or max(changed_ns, mtime_ns) > 0xFFFF_FFFF_FFFF_FFFF:
+            logger.debug("Not caching the hash of %s: a time outside 1970-2554", path)
             continue
         previous = txn.get(key)
-        if previous is not None and len(previous) >= _FILE_HASH_STAT.size:
-            _, _, old_dev, old_inode, _ = _unpack_value(previous)
+        if previous is not None and len(previous) > _FILE_HASH_STAT_SIZE:
+            old_dev, old_inode = int(previous[48:64], 16), int(previous[64:80], 16)
             if (old_dev, old_inode) != (dev, inode):
                 old_index = _make_key_file_identity(old_dev, old_inode)
                 if txn.get(old_index) == key:
                     txn.delete(old_index)
-        txn.put(key, _pack_value(mtime_ns, size, dev, inode, hash_hex))
+        file_stat = _file_hash_stat((changed_ns, mtime_ns, size, dev, inode))
+        txn.put(key, file_stat + hash_hex.encode("ascii"))
         index[key] = _make_key_file_identity(dev, inode)
     for key, index_key in index.items():
         txn.put(index_key, key)
@@ -521,43 +522,26 @@ def _make_key_ast_hash(
     return key
 
 
-_FILE_HASH_STAT = struct.Struct(">QQQQ")
+_FILE_HASH_STAT_SIZE = 80
 
 
-def _pack_value(mtime_ns: int, size: int, dev: int, inode: int, hash_hex: str) -> bytes:
-    """Pack a file's stat fields and hash into a file-hash entry's value.
-
-    The entry holds no ctime: a new hard link changes the inode's ctime, so every hardlink
-    checkout, and every replica that hard-links pivot's files, would invalidate its entries.
-    """
-    return _FILE_HASH_STAT.pack(mtime_ns, size, dev, inode) + hash_hex.encode("ascii")
-
-
-def _unpack_value(data: bytes) -> tuple[int, int, int, int, str]:
-    """Unpack a file-hash entry's value into (mtime_ns, size, dev, inode, hash)."""
-    mtime_ns, size, dev, inode = _FILE_HASH_STAT.unpack(data[: _FILE_HASH_STAT.size])
-    hash_hex = data[_FILE_HASH_STAT.size :].decode("ascii")
-    return mtime_ns, size, dev, inode, hash_hex
+def _file_hash_stat(fields: tuple[int, int, int, int, int]) -> bytes:
+    """What a file-hash entry's value holds before the hash: ``cache.file_hash_fields``, each as
+    16 hex digits. It is text because an earlier pivot that reads the entry, in a project that
+    two versions share, decodes as ASCII what follows its own binary fields, and fails on
+    anything else. Read that way the entry matches no file, nor does that pivot's entry here."""
+    return b"%016x%016x%016x%016x%016x" % fields
 
 
 def _match_cached_hash(value: bytes | None, fs_stat: os.stat_result) -> str | None:
-    """Return the cached hash if the entry's stat fields match ``fs_stat``, else None.
-
-    An entry an earlier pivot wrote, (mtime_ns, size, inode) with no device, reads here with
-    its inode as the device and its hash's first characters as the inode, so it matches no
-    file: the file is read once again and recorded anew.
-    """
-    if value is None or len(value) < _FILE_HASH_STAT.size:
+    """Return the cached hash if the entry's stat fields match ``fs_stat``, else None. An entry
+    of an earlier pivot matches no file, so the file is read once again and recorded anew."""
+    if value is None:
         return None
-    mtime_ns, size, dev, inode, hash_hex = _unpack_value(value)
-    if (
-        fs_stat.st_mtime_ns == mtime_ns
-        and fs_stat.st_size == size
-        and fs_stat.st_dev == dev
-        and fs_stat.st_ino == inode
-    ):
-        return hash_hex
-    return None
+    # Compared whole: a time after 2554 takes 17 digits, which shift each field after it.
+    if value[:_FILE_HASH_STAT_SIZE] != _file_hash_stat(cache.file_hash_fields(fs_stat)):
+        return None
+    return value[_FILE_HASH_STAT_SIZE:].decode("ascii")
 
 
 class PrunePlan(typing.NamedTuple):
@@ -733,10 +717,10 @@ class StateDB:
         view._known = {**self._known, **{os.path.abspath(entry[0]): entry for entry in entries}}
         return view
 
-    def get_many(
-        self, items: list[tuple[pathlib.Path, os.stat_result]]
-    ) -> dict[pathlib.Path, str | None]:
-        """Batch query for multiple files.
+    def get_many[PathT: str | pathlib.Path](
+        self, items: list[tuple[PathT, os.stat_result]]
+    ) -> dict[PathT, str | None]:
+        """Batch query for multiple files, each path given as text or as a ``Path``.
 
         A file whose own path has a known hash (``with_known_file_hashes``) at its stat takes
         it. A file whose own path has no matching entry is looked up by its identity, the entry
@@ -747,24 +731,19 @@ class StateDB:
         self._check_closed()
         if not items:
             return {}
-        results = dict[pathlib.Path, str | None]()
+        results = dict[PathT, str | None]()
         if self._known:
-            stored = list[tuple[pathlib.Path, os.stat_result]]()
+            stored = list[tuple[PathT, os.stat_result]]()
             for path, fs_stat in items:
                 entry = self._known.get(os.path.abspath(path))
-                if entry is not None and entry[1:5] == (
-                    fs_stat.st_mtime_ns,
-                    fs_stat.st_size,
-                    fs_stat.st_dev,
-                    fs_stat.st_ino,
-                ):
-                    results[path] = entry[5]
+                if entry is not None and entry[1:6] == cache.file_hash_fields(fs_stat):
+                    results[path] = entry[6]
                 else:
                     stored.append((path, fs_stat))
             items = stored
             if not items:
                 return results
-        by_identity = list[tuple[pathlib.Path, os.stat_result, bytes, str]]()
+        by_identity = list[tuple[PathT, os.stat_result, bytes, str]]()
         # Decided before the transaction: storage.mounts reads /proc and may resolve a path, and
         # neither may run while a read transaction pins a snapshot. Each device is decided once,
         # so the call inside the transaction is one dict read.
@@ -784,12 +763,12 @@ class StateDB:
                 results[path] = other_hash
         return results
 
-    def _identity_allowed(self, device: int, path: pathlib.Path) -> bool:
+    def _identity_allowed(self, device: int, path: str | pathlib.Path) -> bool:
         """Whether a file on ``device`` may be looked up by identity."""
         allowed = self._identity_devices.get(device)
         if allowed is None:
             allowed = self._identity_devices[device] = mounts.device_allowed(
-                mounts.read_mounts(), device, path
+                mounts.read_mounts(), device, pathlib.Path(path)
             )
         return allowed
 
@@ -807,14 +786,7 @@ class StateDB:
         database's write timeout when None) for another process's write lock."""
         self.save_file_hash_entries(
             (
-                (
-                    os.fspath(path),
-                    fs_stat.st_mtime_ns,
-                    fs_stat.st_size,
-                    fs_stat.st_dev,
-                    fs_stat.st_ino,
-                    file_hash,
-                )
+                (os.fspath(path), *cache.file_hash_fields(fs_stat), file_hash)
                 for path, fs_stat, file_hash in entries
             ),
             timeout=timeout,
@@ -1685,7 +1657,7 @@ def record_instance_of(
             )
 
 
-FileHashSaveEntry = tuple[str, int, int, int, int, str] | tuple[pathlib.Path, os.stat_result, str]
+FileHashSaveEntry = FileHashEntry | tuple[pathlib.Path, os.stat_result, str]
 
 
 def _file_hash_entries(entries: Iterable[FileHashSaveEntry]) -> list[FileHashEntry]:
@@ -1694,16 +1666,7 @@ def _file_hash_entries(entries: Iterable[FileHashSaveEntry]) -> list[FileHashEnt
     for entry in entries:
         if len(entry) == 3:
             path, file_stat, file_hash = entry
-            result.append(
-                (
-                    os.fspath(path),
-                    file_stat.st_mtime_ns,
-                    file_stat.st_size,
-                    file_stat.st_dev,
-                    file_stat.st_ino,
-                    file_hash,
-                )
-            )
+            result.append((os.fspath(path), *cache.file_hash_fields(file_stat), file_hash))
         else:
             result.append(entry)
     return result

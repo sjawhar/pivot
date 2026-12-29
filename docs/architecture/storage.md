@@ -15,7 +15,7 @@ Each kind of entry has a prefix constant at the top of `state.py`:
 
 | Prefix | Key → value |
 |--------|-------------|
-| `hash:` | the absolute path as given (`os.fsencode(os.path.abspath(path))`) → `(mtime_ns, size, dev, inode)` from a `stat()` that follows symlinks, and the content hash |
+| `hash:` | the absolute path as given (`os.fsencode(os.path.abspath(path))`) → `(change time, mtime_ns, size, dev, inode)` from a `stat()` that follows symlinks (`cache.file_hash_fields`; the change time is 0 for a read-only file with two or more links, which a linked output is), each as 16 hex digits, and the content hash. An earlier Pivot in the same project decodes the entry's end as ASCII, so binary fields would make it fail there |
 | `inode:` | `(st_dev, st_ino)` → the `hash:` key of one path with that identity; served only after the stat and the recorded path's device, inode and change time match |
 | `runcache:` | `stage:input_hash` → the run's output hashes (`run_history.RunCacheEntry`), filed under the run's ID (`pivot commit`: a new ID of no recorded run; a row restored from the remote's run cache: `__remote__`) |
 | `run:` | run id → run history manifest; `StateDB.prune_runs` keeps the newest `core.run_history_retention` runs, and the `runcache:` rows `run_history.run_cache_keeps` keeps: a row no run filed (`__` prefix), a kept run's, or one whose ID carries a time no older than the oldest kept run's |
@@ -75,6 +75,12 @@ Every command that hashes, commits or restores a workspace file saves its hash, 
 - A worker returns its entries in `DeferredWrites.file_hash_entries`
   (`cache.deferred_file_hash_entries`). In a normal run they share the run's transaction with
   its run-cache entry and other deferred records; under `--no-commit` hashes are saved best-effort.
+- An entry holds a stat that is known to be of the bytes the hash came from: one taken before the
+  read, by a file clock that has moved on since the file's last change (`cache._outlast_change`),
+  from the file that was then read (`cache._hash_contents`); one taken once a rename put a
+  restored file in place, whose mtime `cache.predate` set back by 1 ns (`cache.stat_in_place`);
+  or, for an output a stage just committed, that of the cache object itself
+  (`cache.known_file_hashes`).
 - Every `hash:` write also writes the `inode:` entries, after the hash entries. Which filesystems
   the identity index trusts is decided in `storage/mounts.py`, from `/proc/self/mountinfo`. A
   process reads that table once (`mounts.read_mounts`), not once per StateDB, and again only
@@ -387,6 +393,11 @@ a worker never pays to import the collector.
   `storage/restore.py` (restore from a revision) and
   `naming.register_use`. `WorkspaceStore.prepare_commit` hashes and publishes before the unit
   (`cache.publish_hashed_output`); `WorkspaceStore.finish_commit` re-checks and links inside it.
+- A commit and `pivot track` read a file twice, to hash it and to copy it into the cache, so each
+  copy is made with `cache.copy_to_cache(verify=True)`. A copy read from a file that still has the
+  stat taken before its hash (`cache.is_unwritten`) holds the bytes that were hashed, and is
+  published unread; any other copy is hashed first, and one that does not hash to its key is
+  refused (`CacheError`), never published.
 - The register and the lock files belong to the object store: `naming.store_layout` and
   `naming.register_root` find them, and writers refuse an `unshared` layout
   (`naming.unshared_store_problem`) as `gc.resolve_scopes` does.

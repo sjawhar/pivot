@@ -138,13 +138,32 @@ def test_write_back_leaves_out_an_mtime_after_2554(tmp_path: pathlib.Path) -> No
     kept = tmp_path / "kept.txt"
     kept.write_text("kept")
     state_dir = _helper_new_state_dir(tmp_path)
-    path, _, size, dev, inode, file_hash = _helper_entries(kept)[0]
-    far_future = (f"{path}.future", 32_000_000_000_000_000_000, size, dev, inode + 1, file_hash)
+    path, changed, _, size, dev, inode, file_hash = _helper_entries(kept)[0]
+    after_2554 = 32_000_000_000_000_000_000
+    far_future = (f"{path}.future", changed, after_2554, size, dev, inode + 1, file_hash)
 
     _save(state_dir, [far_future, *_helper_entries(kept)])
 
     with state.StateDB(state_dir, readonly=True) as state_db:
         assert state_db.get(kept, kept.stat()) == cache.hash_file(kept)[0]
+
+
+def test_a_file_changed_after_2554_takes_no_other_files_hash(tmp_path: pathlib.Path) -> None:
+    """Such a time takes one digit more than its field. Every field behind it, and the hash, would
+    then be compared one place too far on, where an entry can hold the same digits."""
+    kept = tmp_path / "kept.txt"
+    kept.write_text("kept")
+    state_dir = _helper_new_state_dir(tmp_path)
+    changed = 1_700_000_000_000_000_000
+    _save(state_dir, [(str(kept), changed, 2**60, 1, 1, 1, "0123456789abcdef")])
+
+    def stat_of(mtime_ns: int, number: int) -> os.stat_result:
+        times = {"st_atime_ns": 0, "st_mtime_ns": mtime_ns, "st_ctime_ns": changed}
+        return os.stat_result((0o100644, number, number, 1, 0, 0, number, 0, 0, 0), times)
+
+    with state.StateDB(state_dir, readonly=True) as state_db:
+        assert state_db.get(kept, stat_of(2**60, 1)) == "0123456789abcdef"
+        assert state_db.get(kept, stat_of(2**64, 16)) is None
 
 
 class _RecordingTxn:

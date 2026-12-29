@@ -268,7 +268,7 @@ def _helper_applied(settled: settle.Settled) -> tuple[object, ...]:
         settled.produced,
         {key: value for key, value in result.items() if key != "deferred_writes"},
         {key: value for key, value in deferred.items() if key != "file_hash_entries"},
-        {entry[0]: entry[5] for entry in entries},
+        {entry[0]: entry[-1] for entry in entries},
     )
 
 
@@ -304,8 +304,9 @@ def test_settle_skips_without_a_worker_and_hands_back_the_file_hashes_it_read(
     assert "deferred_writes" in settled.result, settled.result
     assert "file_hash_entries" in settled.result["deferred_writes"], settled.result
     entries = settled.result["deferred_writes"]["file_hash_entries"]
-    read = [entry for entry in entries if entry[3:5] == (after.st_dev, after.st_ino)]
-    assert [entry[1:3] for entry in read] == [(after.st_mtime_ns, after.st_size)], entries
+    assert [entry[1:-1] for entry in entries if entry[0] == str(raw)] == [
+        cache.file_hash_fields(after)
+    ], entries
     executions.assert_not_called()
     assert _helper_output_free(project), "the settle left an artifact lock held"
 

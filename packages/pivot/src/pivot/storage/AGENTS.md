@@ -18,8 +18,8 @@ Test: `uv run pytest packages/pivot/tests/storage -n auto`.
 - Writes go through `StateDB._write_transaction`: its flock on `pivot-write.lock` only adds a
   timeout (`PivotDBWriteTimeoutError`); LMDB serializes the writers.
 - `hash:` keys are absolute paths and `inode:` keys are device and inode numbers (both describe one machine's
-  files); the other keys hold artifact identities or project-relative paths. The `hash:` stat has no ctime: a
-  hard link changes it.
+  files); the other keys hold artifact identities or project-relative paths. The `hash:` stat holds the
+  ctime, except of a linked output (`cache._change_time_ns`): a hard link moves it.
 
 ## File-hash write-back
 - A command that reads or writes workspace files saves each file's hash: pass `pending=` to
@@ -62,6 +62,8 @@ Test: `uv run pytest packages/pivot/tests/storage -n auto`.
 ## Cache objects and restores
 - Publish file objects with `cache.publish_cache_object`. A published object never changes, mode
   included.
+- Copy a file you hashed into the cache with `cache.copy_to_cache(verify=True)`: it may have been
+  written since its hash.
 - A tree member may be a hard link of its cache object (`cache._place_tree_member`): never chmod
   or write one in place; replace it (`cache._replace_tree_member`).
 - Make each temporary entry in a prefix directory with `cache.staged_cache_file` or `_staging_in`

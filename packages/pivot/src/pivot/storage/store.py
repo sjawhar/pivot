@@ -348,6 +348,7 @@ class WorkspaceStore:
         state_dir: pathlib.Path | None = None,
         warn_left_out_symlinks: bool = True,
         hashed_dirs: dict[str, listing.HashedDirectory] | None = None,
+        hashed_files: dict[str, os.stat_result] | None = None,
         claims: ownership.StageClaims | None = None,
         written: ownership.StageMembers | None = None,
     ) -> types.FileHash | listing.HashedDirectory:
@@ -355,25 +356,34 @@ class WorkspaceStore:
 
         ``warn_left_out_symlinks`` logs the warning naming the symlinks a directory output
         leaves out; a quiet command turns it off. ``hashed_dirs`` receives a hashed directory by
-        its hash, so ``finish_commit`` and the lock writer have its listing. The stage's own
-        ``*.pvt`` files in the output are ``ownership.stage_members`` of ``claims`` and of the
-        ones this run wrote there (``written``); every other ``*.pvt`` there is a user's, and the
-        commit refuses here, before anything is published, since linking the output to the cache
-        would replace it. ``finish_commit`` must follow inside the caller's unit before a record
-        names the returned hash.
+        its hash, so ``finish_commit`` and the lock writer have its listing. ``hashed_files``
+        receives the stat of each file read, as it was before the read, for
+        ``cache.known_file_hashes``. The stage's own ``*.pvt`` files in the output are
+        ``ownership.stage_members`` of ``claims`` and of the ones this run wrote there
+        (``written``); every other ``*.pvt`` there is a user's, and the commit refuses here,
+        before anything is published, since linking the output to the cache would replace it.
+        ``finish_commit`` must follow inside the caller's unit before a record names the returned
+        hash.
         """
         hashed: types.FileHash | listing.HashedDirectory
+        read = list[tuple[pathlib.Path, os.stat_result, str]]()
         if path.is_dir():
             hashed = cache.hash_directory(
                 path,
                 None,
                 cache_dir=self._cache_dir,
                 warn_left_out_symlinks=warn_left_out_symlinks,
+                pending=read,
                 view=disk.DISK,
                 published=None,
             )
         else:
-            hashed = cache.hash_file_record(path, None, view=disk.DISK, published=None)
+            hashed = cache.hash_file_record(
+                path, None, pending=read, view=disk.DISK, published=None
+            )
+        stats = {os.fspath(file_path): file_stat for file_path, file_stat, _ in read}
+        if hashed_files is not None:
+            hashed_files.update(stats)
         if self._cache_dir is not None and ref.tag is not types.ArtifactTag.METRIC:
             # Linking to the cache replaces each workspace file (symlink mode: the directory)
             self.refuse_output_replacements(
@@ -385,6 +395,7 @@ class WorkspaceStore:
                 self._cache_dir,
                 self._checkout_modes,
                 state_dir=state_dir,
+                hashed_files=stats,
             )
         if "listing" in hashed:
             _ = _record(hashed, hashed_dirs)

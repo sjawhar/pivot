@@ -102,13 +102,13 @@ This guide maps Pivot's architectural concepts to actual file paths, helping you
 
 **How it works:**
 
-1. `save_to_cache()` hashes and stores file contents by xxhash64
+1. `publish_hashed_output()` copies a hashed output into the cache, by xxhash64
 2. `LockFile` records stage fingerprint + output hashes
 3. `StateDB` provides fast key-value storage for runtime state
 4. `restore_from_cache()` retrieves cached files on cache hit
 5. `run_history` manages run cache for skip detection across branches
 
-**Start reading:** `packages/pivot/src/pivot/storage/cache.py:save_to_cache()`
+**Start reading:** `packages/pivot/src/pivot/storage/cache.py:publish_hashed_output()`
 
 ### Engine Event System
 
@@ -224,7 +224,7 @@ All stage-related functions must be module-level for pickling. See `packages/piv
 
 ### Content-Addressable Storage
 
-Files are stored by hash, enabling deduplication. See `packages/pivot/src/pivot/storage/cache.py:save_to_cache()`.
+Files are stored by hash, enabling deduplication. See `packages/pivot/src/pivot/storage/cache.py:publish_hashed_output()`.
 
 ### Per-Stage Lock Files
 

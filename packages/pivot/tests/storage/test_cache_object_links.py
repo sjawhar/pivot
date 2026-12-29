@@ -316,9 +316,11 @@ def test_hash_directory_counts_the_links_it_counted_before(
     read = list[str]()
     original_hash_contents = cache._hash_contents
 
-    def recording_hash_contents(path: pathlib.Path, size: int, view: state_dir.View) -> str:
+    def recording_hash_contents(
+        path: pathlib.Path, file_stat: os.stat_result, view: state_dir.View, recordable: bool
+    ) -> tuple[str, bool]:
         read.append(os.path.relpath(path, root))
-        return original_hash_contents(path, size, view)
+        return original_hash_contents(path, file_stat, view, recordable)
 
     monkeypatch.setattr(cache, "_hash_contents", recording_hash_contents)
 

@@ -170,7 +170,7 @@ def _send_file(
         offset += sent
 
 
-def copy_regular_file(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+def copy_regular_file(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> os.stat_result:
     """``shutil.copy2(src, dst)`` for the regular file at ``src``, whose bytes are read through
     ``open_regular_file``. ``shutil.copy2`` refuses a FIFO only when its ``stat`` finds one, so
     it waits on a FIFO swapped in after that ``stat``, and it reads a device (``/dev/zero`` for
@@ -179,8 +179,15 @@ def copy_regular_file(src: str | os.PathLike[str], dst: str | os.PathLike[str]) 
     through userspace by ``shutil.copyfileobj``, as ``shutil.copyfile`` then copies them. Off
     Linux (where ``shutil.copyfile`` copies with ``fcopyfile`` on macOS) this copy always goes
     through userspace, which gives the same bytes. Then the metadata is copied as
-    ``shutil.copy2`` copies it (``shutil.copystat``)."""
+    ``shutil.copy2`` copies it (``shutil.copystat``).
+
+    Returns:
+        The stat, once the bytes were read, of the file they were read from. ``src`` may name
+        another file by then.
+    """
     with open(open_regular_file(src), "rb", buffering=0) as source, open(dst, "wb") as target:
         if not _send_file(source.fileno(), target.fileno(), src, dst):
             shutil.copyfileobj(source, target)
+        read = os.fstat(source.fileno())
     shutil.copystat(src, dst)
+    return read

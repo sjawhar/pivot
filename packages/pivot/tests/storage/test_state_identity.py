@@ -42,8 +42,13 @@ def _helper_record(state_dir: pathlib.Path, path: pathlib.Path) -> str:
 
 
 def _helper_file(path: pathlib.Path, content: bytes) -> pathlib.Path:
+    """A file as a hardlink checkout leaves an output: read-only, with the cache object as its
+    second link. Its entry holds no change time, so a further link does not move it off its entry,
+    and only the identity lookup's own checks refuse another file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(content)
+    path.chmod(0o444)
+    os.link(path, path.with_name(f".{path.name}.object"))
     return path
 
 
@@ -204,8 +209,10 @@ def test_a_hard_link_changed_in_place_is_not_served_the_recorded_hash(
     with state.StateDB(state_dir, readonly=True) as state_db:
         assert state_db.get(link, link.stat()) == live_hash, "The identity lookup is in use"
     recorded = live.stat()
+    link.chmod(0o644)
     with link.open("r+b") as f:
         f.write(content)
+    link.chmod(0o444)
     os.utime(link, ns=(recorded.st_atime_ns, recorded.st_mtime_ns + mtime_delta))
 
     with state.StateDB(state_dir, readonly=True) as state_db:
@@ -286,15 +293,10 @@ def test_another_live_file_with_the_recorded_identity_is_not_served(
     (faked here, after `touch -r a.txt b.txt` gave it the recorded size and mtime), its own
     change time still refuses it."""
     state_dir = tmp_path / ".pivot"
-    recorded_path = tmp_path / "branch1" / "a.txt"
-    recorded_path.parent.mkdir()
-    recorded_path.write_bytes(b"hello world\n")
-    with state.StateDB(state_dir) as state_db:
-        recorded_hash, _ = cache.hash_file(recorded_path, state_db)
+    recorded_path = _helper_file(tmp_path / "branch1" / "a.txt", b"hello world\n")
+    recorded_hash = _helper_record(state_dir, recorded_path)
     recorded = recorded_path.stat()
-    other = tmp_path / "branch2" / "b.txt"
-    other.parent.mkdir()
-    other.write_bytes(b"HELLO WORLD\n")
+    other = _helper_file(tmp_path / "branch2" / "b.txt", b"HELLO WORLD\n")
     # What such a filesystem shows of the other file, after `touch -r a.txt b.txt`: the recorded
     # file's device, inode number, size and mtime, and a change time of its own.
     fields = list(other.stat())
@@ -555,18 +557,8 @@ def test_one_inode_number_on_two_devices_keeps_an_index_entry_for_each(
     recorded = live.stat()
     elsewhere = str(tmp_path / "mnt" / "f.txt")
     with state.StateDB(state_dir) as state_db:
-        state_db.save_file_hash_entries(
-            [
-                (
-                    elsewhere,
-                    recorded.st_mtime_ns,
-                    recorded.st_size,
-                    recorded.st_dev + 1,
-                    recorded.st_ino,
-                    "0" * 16,
-                )
-            ]
-        )
+        there = _helper_stat(recorded, ino=recorded.st_ino, dev=recorded.st_dev + 1)
+        state_db.save_many([(pathlib.Path(elsewhere), there, "0" * 16)])
     link = tmp_path / "replica" / "f.txt"
     link.parent.mkdir()
     os.link(live, link)

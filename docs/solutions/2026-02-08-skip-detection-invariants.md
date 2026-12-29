@@ -74,14 +74,14 @@ own batched remote-object check.
 Workers open StateDB in **readonly mode** during execution to avoid write contention. (One write
 cannot wait for the coordinator: a worker adds a `*.pvt` member to the stage's `nocommit:` record
 before it writes that member, so a crash never leaves it unrecorded; see `storage/AGENTS.md`.)
-However, dependency hashing produces file hash entries (path, mtime_ns, size, dev, inode, hash)
-that should be cached in StateDB for future O(1) lookups.
+However, dependency hashing produces file hash entries (path, change time, mtime_ns, size, dev,
+inode, hash) that should be cached in StateDB for future O(1) lookups.
 
 The solution: workers collect these entries in `file_hash_entries` (returned from `hash_dependencies()`) and include them in `DeferredWrites`. The coordinator writes them back to StateDB after stage completion via `apply_deferred_writes()`. This gives the performance benefit of hash caching without requiring workers to hold write locks on StateDB.
 
 The coordinator's settle hashes the dependencies to decide under read locks; a stage it does not skip or refuse there is decided again under write locks. A stage with no lock file is decided once, under write locks. The settle saves nothing itself unless it fails after its first decision. The entries its decisions read, where the stage's state directory holds a database to save them in, go to its later decision when that decision reads the database, and to the worker of a stage it sends to run (`WorkerStageInfo.known_file_hashes`); each matches them before the database (`StateDB.with_known_file_hashes`). Where the directory holds no database, each later reader reads the files itself. The entries a settle's result does not carry (`Settled.file_hash_entries`) are saved with the stage's own writes when it completes; the run's end saves those of a stage whose completion never reached its write.
 
-`DeferredWrites.file_hash_entries` is a list of `(path, mtime_ns, size, dev, inode, hash)` tuples (`types.FileHashEntry`). The coordinator writes these entries back to StateDB as provided. If a file changed between the worker's read and the coordinator's write, the entry may contain stale metadata — the next run will detect the mismatch and re-hash (self-healing).
+`DeferredWrites.file_hash_entries` is a list of `(path, change time, mtime_ns, size, dev, inode, hash)` tuples (`types.FileHashEntry`). The coordinator writes these entries back to StateDB as provided. If a file changed between the worker's read and the coordinator's write, the entry may contain stale metadata — the next run will detect the mismatch and re-hash (self-healing).
 
 ## Logical Path vs Physical Identity
 
@@ -89,7 +89,7 @@ Lock files and StateDB use different path semantics:
 
 - **Lock files** store project-relative paths. In memory, paths are first normalized to absolute form via `project.normalize_path()`, and `storage/lock.py` converts between those absolute paths and the project-relative paths written to (and read from) the lock file. Symlinks are preserved. Using project-relative paths ensures portability across machines and stable lock file content.
 
-- **StateDB file hash cache** keys an entry by the absolute path as given (`os.fsencode(os.path.abspath(path))`), with no symlink followed. The entry holds the `(mtime_ns, size, device, inode)` of a `stat()` that follows symlinks, so two links to one file hold two entries, and a link re-pointed at another file, on this filesystem or another, no longer matches.
+- **StateDB file hash cache** keys an entry by the absolute path as given (`os.fsencode(os.path.abspath(path))`), with no symlink followed. The entry holds the `(change time, mtime_ns, size, device, inode)` of a `stat()` that follows symlinks (`cache.file_hash_fields`), so two links to one file hold two entries, and a link re-pointed at another file, on this filesystem or another, no longer matches.
 
 
 ## Manifest Cache

@@ -1,7 +1,7 @@
 """Every command that leaves a stage output on disk records each file's hash in the StateDB.
 
 `pivot status --explain` and its walk (`status.walk_plan`) open the StateDB read-only and
-look each file up by its (mtime_ns, size, device, inode). A file with no matching entry is read
+look each file up by its stat (`cache.file_hash_fields`). A file with no matching entry is read
 again on every call, so each command that writes or checks an output records it.
 The tests drive the installed `pivot` binary, as a user does.
 """
@@ -14,7 +14,7 @@ import pathlib
 import subprocess
 import sys
 import uuid
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import boto3
 import lmdb
@@ -23,7 +23,7 @@ import xxhash
 
 from pivot import cli, config, project, types
 from pivot.executor import core as executor_core
-from pivot.storage import cache, disk, listing, state
+from pivot.storage import cache, disk, listing, state, store
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -359,6 +359,71 @@ def test_a_stage_that_runs_records_the_dependency_its_settle_read(tmp_path: path
     assert _helper_recorded(root, root / _INPUT), "The dependency read to decide is recorded"
 
 
+def test_repro_sees_an_input_edit_whose_modification_time_was_set_back(
+    tmp_path: pathlib.Path,
+) -> None:
+    """`cp -p`, `touch -r` and unpacking an archive over a file can leave another content of the
+    same size at the same modification time: the stage that reads it runs."""
+    root = _helper_input_project(tmp_path / "project")
+    before = (root / _INPUT).stat()
+    (root / _INPUT).write_text("later\n")
+    os.utime(root / _INPUT, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+    out = _ok(_pivot(root, "repro"))
+
+    assert "1 ran" in out, out
+    assert (root / _SHOUT).read_text() == "LATER\n"
+
+
+def _helper_write_in_place(output: pathlib.Path) -> None:
+    output.write_text("by hand\n")
+
+
+def _helper_replace(output: pathlib.Path) -> None:
+    edited = output.with_name("edited.tmp")
+    edited.write_text("by hand\n")
+    os.replace(edited, output)
+
+
+@pytest.mark.parametrize(
+    ("checkout_mode", "edit"),
+    [
+        pytest.param("copy", _helper_write_in_place, id="copy-written-in-place"),
+        pytest.param("copy", _helper_replace, id="copy-replaced"),
+        pytest.param("hardlink", _helper_replace, id="link-replaced"),
+    ],
+)
+def test_an_output_edited_as_its_commit_ends_is_restored_by_the_next_repro(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    runner: click.testing.CliRunner,
+    checkout_mode: str,
+    edit: Callable[[pathlib.Path], None],
+) -> None:
+    """The commit records the hash of the bytes it read. An edit that lands after that read and
+    before the record is not the stage's output, so its stat never goes with that hash, and the
+    next repro restores the output."""
+    root = _helper_input_project(tmp_path / "project")
+    _ok(_pivot(root, "config", "set", "cache.checkout_mode", checkout_mode))
+    (root / _INPUT).write_text("bye\n")
+    _ok(_pivot(root, "repro", "--no-commit"))
+    finish_commit = store.WorkspaceStore.finish_commit
+
+    def finish_then_edit(self: store.WorkspaceStore, *args: Any, **kwargs: Any) -> types.HashInfo:
+        record = finish_commit(self, *args, **kwargs)
+        edit(root / _SHOUT)
+        return record
+
+    monkeypatch.setattr(store.WorkspaceStore, "finish_commit", finish_then_edit)
+    result = _helper_invoke(runner, monkeypatch, root, "commit")
+    assert result.exit_code == 0, result.output
+    assert (root / _SHOUT).read_text() == "by hand\n"
+
+    _ok(_pivot(root, "repro"))
+
+    assert (root / _SHOUT).read_text() == "BYE\n"
+
+
 def test_coordinator_restore_records_the_output_it_restored(tmp_path: pathlib.Path) -> None:
     """A skip check that finds the output gone restores it from the cache under a write lock,
     and records the restored file."""
@@ -459,14 +524,38 @@ def test_known_file_hashes_skips_a_member_it_cannot_stat(
 
     monkeypatch.setattr(os, "stat", stat_eio_on_bad)
 
-    skipped = cache.known_file_hashes(out, record, full)
-    expected = cache.known_file_hashes(out, record, without_bad)
+    hashed = {str(path): real_stat(path) for path in (out / "good.txt", bad)}
+    skipped = cache.known_file_hashes(out, record, full, cache_dir=None, hashed=hashed)
+    expected = cache.known_file_hashes(out, record, without_bad, cache_dir=None, hashed=hashed)
 
-    assert [path for path, _, _ in expected] == [out / "good.txt"]
-    assert [(str(path), file_hash) for path, _, file_hash in skipped] == [
-        (str(path), file_hash) for path, _, file_hash in expected
+    assert [path for path, _, _ in expected] == [str(out / "good.txt")]
+    assert [(path, file_hash) for path, _, file_hash in skipped] == [
+        (path, file_hash) for path, _, file_hash in expected
     ]
-    assert str(bad) not in {str(path) for path, _, _ in skipped}
+    assert str(bad) not in {path for path, _, _ in skipped}
+
+
+def test_known_file_hashes_finds_the_files_of_the_working_directory(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A member of ``Path(".")`` is recorded without the ``.``, and looked up so too."""
+    (tmp_path / "member.txt").write_bytes(b"made")
+    monkeypatch.chdir(tmp_path)
+    out = pathlib.Path()
+    read = list[tuple[pathlib.Path, os.stat_result, str]]()
+    hashed = cache.hash_directory(out, view=disk.DISK, published=None, pending=read)
+
+    known = cache.known_file_hashes(
+        out,
+        hashed["record"],
+        hashed["listing"],
+        cache_dir=None,
+        hashed={os.fspath(path): file_stat for path, file_stat, _ in read},
+    )
+
+    assert [(path, file_hash) for path, _, file_hash in known] == [
+        ("member.txt", xxhash.xxh64(b"made").hexdigest())
+    ]
 
 
 @pytest.mark.parametrize(

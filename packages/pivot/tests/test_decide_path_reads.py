@@ -912,7 +912,10 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         "hash_file": {
             "disk.DISK in hash_file_through(path, state_db, view=disk.DISK, pending=pending)": PAST_VIEW
         },
-        "known_file_hashes": {"file_path.stat()": NOT_PREDICTED},
+        "known_file_hashes": {
+            "os.stat(file_path)": NOT_PREDICTED,
+            "disk.DISK in _is_same_file(file_stat, f'{objects}/{file_hash[:2]}/{file_hash[2:]}', disk.DISK)": NOT_PREDICTED,
+        },
         "link_refusal": {"disk.DISK in disk.DISK.realpath(target)": CACHE_OBJECTS},
         "links_refused": {"disk.DISK in disk.DISK.realpath(target)": CACHE_OBJECTS},
         "resolve_cache_root": {"os.path.realpath(cache_dir)": CONTROL_PATHS},
@@ -923,6 +926,7 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         "restore_preflight_problem": {
             "disk.DISK in disk.DISK.access(cache_path, os.R_OK)": CACHE_OBJECTS
         },
+        "stat_in_place": {"path.stat()": NOT_PREDICTED},
         "unregistered_roots": {"os.path.realpath(root)": CONTROL_PATHS},
         "validate_restore_members": {
             "_empty_dir_path(path, relpath)": NOT_PREDICTED,
@@ -2104,8 +2108,9 @@ EXCEPTIONS: dict[str, dict[str, tuple[str, ...]]] = {
         "_tree_matches": ("cache_dir_path.resolve()", "os.lstat(tree_file)"),
         "_tree_object_mode": ("os.lstat(cache_object)",),
         "allow_links_from": ("os.path.realpath(root)",),
-        "known_file_hashes": ("file_path.stat()",),
+        "known_file_hashes": ("os.stat(file_path)",),
         "resolve_cache_root": ("os.path.realpath(cache_dir)",),
+        "stat_in_place": ("path.stat()",),
         "unregistered_roots": ("os.path.realpath(root)",),
         "validate_restore_members": ("path.resolve()", "file_path.parent.resolve()"),
     },
@@ -2738,6 +2743,7 @@ WRITES_OUTSIDE: dict[str, dict[str, str]] = {
         "copy_to_cache": RUN_ONLY,
         "linked_tree": RUN_ONLY,
         "missing_cache_objects": RUN_ONLY,
+        "predate": RUN_ONLY,
         "protect": RUN_ONLY,
         "publish_cache_object": RUN_ONLY,
         "publish_hashed_output": RUN_ONLY,

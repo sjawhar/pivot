@@ -13,14 +13,15 @@ import pytest
 import xxhash
 import yaml
 
-from pivot import exceptions, import_artifact, project
+from pivot import config, exceptions, import_artifact, project
 from pivot.remote import config as remote_config
-from pivot.remote import keys
+from pivot.remote import keys, protocol
 from pivot.remote import storage as remote_mod
-from pivot.storage import track
+from pivot.storage import cache, state, track
 from tests import deep_input_support, helpers, recursion_gc_support
 
 if TYPE_CHECKING:
+    import os
     from collections.abc import Callable
 
     from pytest_mock import MockerFixture
@@ -1340,6 +1341,39 @@ async def test_import_records_and_applies_the_source_files_bit(
         },
     }
     assert _helper_file_and_bit(data_path) == imported
+
+
+async def test_an_imported_file_written_at_once_is_read_again(
+    set_project_root: pathlib.Path, mocker: MockerFixture
+) -> None:
+    """A program's write of the same size right after the file is in place can fall in the clock
+    step of the download: it still gives the file another modification time than the recorded one."""
+
+    def download(_url: str, path: pathlib.Path) -> None:
+        path.write_bytes(b"old!")
+
+    remote = mocker.create_autospec(remote_mod.S3Remote, instance=True)
+    remote.download_file.side_effect = download
+    mocker.patch.object(protocol, "open_remote", autospec=True, return_value=remote)
+    save = state.save_file_hashes
+
+    def write_then_save(
+        state_dir: pathlib.Path, hashes: list[tuple[pathlib.Path, os.stat_result, str]], **how: bool
+    ) -> None:
+        hashes[0][0].write_bytes(b"new!")
+        save(state_dir, hashes, **how)
+
+    mocker.patch.object(state, "save_file_hashes", autospec=True, side_effect=write_then_save)
+    predated = mocker.spy(cache, "predate")
+    old_hash = xxhash.xxh64(b"old!").hexdigest()
+    stale = 0
+    for number in range(50):
+        path = set_project_root / f"{number}.csv"
+        await import_artifact._download_verified("s3://b/p", old_hash, path, executable=False)
+        with state.StateDB(config.locate_state_dir(), readonly=True) as state_db:
+            stale += state_db.get(path, path.stat()) == old_hash
+    assert stale == 0, f"{stale} of 50 rewritten files kept the hash of the imported bytes"
+    assert predated.call_count == 50, "a write is not always as quick as the ones above"
 
 
 async def test_import_of_a_source_lock_without_bits_records_false(
