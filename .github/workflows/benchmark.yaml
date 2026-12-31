@@ -43,7 +43,7 @@ on:
         default: ""
 
 env:
-  UV_VERSION: 0.9.18
+  UV_VERSION: 0.13.15
   # 48 keeps multi below the per-PR limit; thresholds use 3x the largest absolute A/A change of the median per-rep ratio, with a 2% floor.
   BENCH_REPS: 48
 

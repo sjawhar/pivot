@@ -568,7 +568,7 @@ def test_distribution_key_values_of_pivot_installed_from_a_directory_match_a_rea
     (library / "src" / "fixlib" / "__init__.py").write_text("def value() -> int:\n    return 1\n")
     (library / "pyproject.toml").write_text(
         '[project]\nname = "fixlib"\nversion = "0.1"\nrequires-python = ">=3.13"\n\n'
-        + '[build-system]\nrequires = ["uv_build>=0.9.18,<0.10.0"]\nbuild-backend = "uv_build"\n'
+        + '[build-system]\nrequires = ["uv_build>=0.13.0,<0.14.0"]\nbuild-backend = "uv_build"\n'
     )
     pivot = pathlib.Path(helpers.venv_pivot(tmp_path / "venv", str(_PIVOT_PACKAGE), str(library)))
     root, home = tmp_path / "project", tmp_path / "home"
