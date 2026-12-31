@@ -4,4 +4,10 @@
 !pyproject.toml
 !README.md
 
-!src/**/*.py
+!packages/*/pyproject.toml
+!packages/*/README.md
+!packages/*/LICENSE
+!packages/*/src/**
+**/__pycache__
+**/.env*
+**/.venv

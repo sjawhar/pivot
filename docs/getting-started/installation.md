@@ -45,11 +45,8 @@ For contributing to Pivot:
 git clone https://github.com/sjawhar/pivot.git
 cd pivot
 
-# Install with uv (recommended)
+# Install with uv
 uv sync --active
-
-# Or with pip
-uv pip install -e ".[dev]"
 ```
 
 ## Verifying Installation

@@ -18,8 +18,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync \
         --all-extras \
         --all-groups \
-        --locked \
-        --no-install-project
+        --frozen \
+        --no-install-workspace
 
 FROM python
 RUN --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
