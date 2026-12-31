@@ -1,5 +1,5 @@
 ARG PYTHON_VERSION=3.13.9
-ARG UV_VERSION=0.9.18
+ARG UV_VERSION=0.13.15
 
 FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
 FROM python:${PYTHON_VERSION}-bookworm AS python
@@ -18,8 +18,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync \
         --all-extras \
         --all-groups \
-        --locked \
-        --no-install-project
+        --frozen \
+        --no-install-workspace
 
 FROM python
 RUN --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
