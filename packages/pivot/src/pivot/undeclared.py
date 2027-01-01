@@ -402,7 +402,9 @@ def _then(
             return False if names is None else names
     elif path in record["got"] and (found := record["got"][path]) in (None, now):
         return False if found is None else now
-    if now == "directory":
+    # As of 0: what is there now is not what the stage found
+    began = record["as_of"][path] if path in record["as_of"] else record["began"]
+    if now == "directory" and began:
         return now
     place = str(root / path)
     if now is False:
@@ -410,7 +412,6 @@ def _then(
             return now
         # What comes to a place where nothing is, or leaves it, changes the nearest folder above
         kind, place = "dir", _nearest_above(place)
-    began = record["as_of"][path] if path in record["as_of"] else record["began"]
     return now if _last_change(place, kind, moved) < began - _TICK_NS else None
 
 

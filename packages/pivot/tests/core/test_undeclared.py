@@ -463,6 +463,10 @@ def test_only_what_an_import_looked_for_is_left_out(
         ),
         pytest.param({"link": "b"}, "link gone", {}, "link gone", id="a-link-to-nothing"),
         pytest.param({"link": "."}, "directory", {"began": -_TICKS}, "directory", id="a-folder"),
+        pytest.param(
+            {"link": "."}, "directory", {"as_of": {".": 0}}, None, id="a-folder-is-there-only-now"
+        ),
+        pytest.param({"file": "a"}, "digest", {"as_of": {"a": 0}}, None, id="another-is-there-now"),
         pytest.param({"dir": "."}, "now", {"found_in": {".": "then"}}, "then", id="names-it-got"),
         pytest.param({"dir": "x"}, "now", {"found_in": {"x": None}}, False, id="no-such-folder"),
         pytest.param({"dir_without": [".", ["a"]]}, "now", {}, "now", id="names-untouched"),
@@ -476,14 +480,14 @@ def test_answer_is_the_one_the_stage_had(
     then: str | bool | None,
 ) -> None:
     """``began`` and ``as_of`` are given from the last change of the files: a stage that began
-    before it cannot tell what it saw."""
+    before it cannot tell what it saw. An ``as_of`` of 0 says that it was something else."""
     (tmp_path / "a").write_text("1")
     (tmp_path / "b").symlink_to("gone")
     (tmp_path / "here").symlink_to(".")
     last = max((tmp_path / "a").stat().st_ctime_ns, tmp_path.stat().st_mtime_ns)
     planned = _helper_record(**{"began": _TICKS, **record})
     planned["began"] += last
-    planned["as_of"] = {name: last + at for name, at in planned["as_of"].items()}
+    planned["as_of"] = {name: at and last + at for name, at in planned["as_of"].items()}
 
     assert undeclared._then(tmp_path, planned, question, now, {}) == then
 

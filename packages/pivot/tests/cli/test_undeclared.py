@@ -292,6 +292,26 @@ def test_change_the_engine_leaves_out_keeps_the_stage(
         assert project.repro() == {}
 
 
+_READS_ITS_OWN_BACK = """
+@stage
+def one(a: str) -> str:
+    os.makedirs("runs/1", exist_ok=True)
+    pathlib.Path("runs/1/made.txt").write_text(a)
+    return subprocess.check_output(["cat", "latest/made.txt"], text=True) + open("latest/made.txt").read()
+
+
+with Pipeline("p") as pipeline:
+    one(pipeline.input("a.txt"))
+"""
+
+
+def test_own_file_read_through_a_link_to_its_folder_keeps_the_stage(project: _Project) -> None:
+    (project.root / "latest").symlink_to("runs/1")
+    project.write_pipeline(_READS_ITS_OWN_BACK)
+    project.repro()
+    assert project.repro() == {}
+
+
 _TWO_IMPORT_ONE_MODULE = """
 import tables
 
@@ -599,13 +619,19 @@ def test_folder_removed_while_the_stage_ran_runs_it_again(project: _Project) -> 
     assert "tables/table.yaml" in done.stdout + done.stderr
 
 
-def test_folder_exchanged_while_the_stage_ran_runs_it_again(project: _Project) -> None:
-    """The file that is there then is older than the run."""
+@pytest.mark.parametrize("later", [[], ["notes.txt"]], ids=["as-it-was", "with-a-later-name"])
+def test_folder_exchanged_while_the_stage_ran_runs_it_again(
+    project: _Project, later: list[str]
+) -> None:
+    """The file that is there then is older than the run, and a later name in the folder moves both
+    of its times alike, as if nobody had moved the folder."""
     project.write("other/table.yaml", "2")
 
     def exchange() -> None:
         (project.root / "tables").rename(project.root / "before")
         (project.root / "other").rename(project.root / "tables")
+        for name in later:
+            (project.root / "tables" / name).touch()
 
     _repro_with_a_change_inside(project, exchange)
     assert project.repro() == {"one": _reason("tables/table.yaml")}

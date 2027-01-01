@@ -1062,15 +1062,21 @@ result from before the setting was on have none, and nothing more is compared fo
   and its inode are the same.
 - A file that changed while the stage ran counts as changed at the next run. So does one that
   somebody else removed then, or whose place another one took, also where a folder or a link above it
-  was exchanged. Pivot misses an exchanged folder where an entry inside it was added or removed after
-  that and before the stage ended.
-- Pivot cannot tell who made a link or moved a folder, nor a move from new permissions or times of
-  the folder: a stage that does one of these itself in each run, and reads below it what it neither
-  made nor declares, runs each time.
-- A stage that writes a file and then reads it by way of a link to its folder (`runs/1/x.txt`, read
-  as `latest/x.txt`) runs each time, where it does not without the setting. Read the file by the
-  name it was written with, or return the files as a
+  was exchanged. Pivot misses an exchanged folder where a started program only listed names below it,
+  or only asked whether something is there, and an entry inside it was added or removed after that and
+  before the stage ended.
+- For a list of names, and for whether something is there, Pivot cannot tell who made a link or moved
+  a folder above it, nor a move from new permissions or times of the folder: a stage that does one of
+  these itself in each run, and asks for one of these below it, runs each time. A file that it reads
+  there is compared by its content.
+- A stage can write a file and then read it by way of a link to its folder (`runs/1/x.txt`, read as
+  `latest/x.txt`). It runs each time only where Pivot cannot tell that all in the file is the stage's
+  own work, as after a write through a memory map, or where another stage turns the same link to a
+  folder of its own. Read the file by the name it was written with, or return the files as a
   [directory output](outputs.md#directory-outputs) and read them in a later stage.
+- Where somebody else puts another file in the place of one that the stage wrote, and the stage reads
+  that one back, it runs again. Pivot misses it where they write into the stage's own file instead,
+  and the stage reads that back by the name it was written with.
 - A file that the stage itself removes is its own work: that it is gone starts nothing, also where
   the stage read it before.
 - A link that the stage itself makes or turns is its own work, but what it reads through that link is
