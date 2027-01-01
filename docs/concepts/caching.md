@@ -1055,7 +1055,7 @@ says that [it is not known](#what-is-not-known) whether something else changed.
 | An output of any stage, what lies in it, and the folders above it | No: declare it, and the DAG orders the two stages |
 | The file of a Python module the stage imports, and where Python looked for it | No: the code fingerprint covers it |
 | What the stage changed itself; a temporary file, and which ones there are; a file of the project that `.pivotignore` names | No |
-| A folder that the stage made itself and then lists | Only what others add to it or remove from it, and not even that where the stage first removes the folder (`shutil.rmtree`) |
+| A folder that the stage made itself and then lists | Only what others add to it or remove from it, and not even that where the run that made the result first removed the folder (`shutil.rmtree`), or a link in its place |
 | The system and installed packages, a variable that only a library, an installed program or a compiled program outside of the project asks for, which program, library or module of a started program `PATH`, `LD_LIBRARY_PATH` or `PYTHONPATH` finds, a file's permissions, the network | No |
 | The time of a file, `os.path.getmtime("words.txt")` | No: only its content counts |
 | The size of a file that a started program asks for and does not read: `subprocess.run(["test", "-s", "words.txt"])`, where `words.txt` was empty and gets content | No: read the file, or declare it |
@@ -1093,6 +1093,11 @@ says that [it is not known](#what-is-not-known) whether something else changed.
   does `echo 2 > own.txt`, and the stage reads `own.txt`.
 - A file that the stage itself removes is its own work: that it is gone starts nothing, also where
   the stage read it before.
+- A stage can look for something and then make or remove it itself, or by a program it starts. What
+  it found then starts nothing: `if not os.path.exists("out.db"): create("out.db")`. Nor does what a
+  look found first, where the same line looks again until others change it
+  (`while os.path.exists("lock"): time.sleep(1)`), or what others make just before a started program
+  asks whether it is there, and remove just after.
 - What others add to a folder that the stage makes starts nothing where the stage makes it under
   another name and renames it (`os.rename("made.tmp", "made")`), or removes it at its end.
 - What a started program lists in a folder starts nothing where the stage then removes that folder
@@ -1100,6 +1105,37 @@ says that [it is not known](#what-is-not-known) whether something else changed.
 - Two stages that keep one folder, remove each file in it, write their own and then list it start
   each other each time. Remove the folder itself (`shutil.rmtree`) and make it again, or give each
   stage a folder of its own.
+- So do two stages that empty one folder with a started program, and make and list it in Python. One
+  has this, the other one the same with `two.txt`:
+
+    ```python
+    subprocess.run(["rm", "-rf", "work"])
+    os.makedirs("work")
+    open("work/one.txt", "w").close()
+    os.listdir("work")
+    ```
+
+    Remove the folder in Python (`shutil.rmtree("work")`), or give each stage a folder of its own.
+
+- So do two stages that make one folder anew, in any way, and look for a file of the other one there:
+  `os.path.exists("work/two.txt")`. Here only a folder for each stage helps.
+
+- A stage that only reads a SQLite database with a write-ahead log, or lists its folder, runs each
+  time where its connection stays open until the worker ends: SQLite removes the files of the log
+  only then, after Pivot noted what the stage used.
+
+    ```python
+    @functools.cache
+    def connection():
+        found = sqlite3.connect("db/notes.db")
+        found.execute("PRAGMA journal_mode=WAL")
+        return found
+    ```
+
+    Open the connection in the stage itself, without the cache, and close it there.
+
+- A stage that lists the temporary directory runs each time where that lies in the project
+  (`TMPDIR=tmp`).
 - A link that the stage itself makes or turns is its own work, but what it reads through that link is
   compared like any other file.
 - A file that `.pivotignore` names starts nothing, also where a stage reads it.
