@@ -28,6 +28,8 @@ only by the maintainer's decision, and the pull request that changes a rule says
   take a stored or shared result whose own run left such a record here, and `pivot commit`,
   `checkout`, `pull`, `push`, `fetch`, `list`, `dag` and `params` decide without that question
   ([What a stage uses and does not declare](../concepts/caching.md#what-a-stage-uses-and-does-not-declare)).
+  That nobody knows all that a result used reruns nothing: the stage is kept, and no command
+  calls it unchanged ([What is not known](../concepts/caching.md#what-is-not-known)).
   A prediction asks as the disk stands before the run. Where the run itself first changes such a
   place (a tracked file it restores, an output no stage makes any more, a file a stage writes
   beside its outputs), the two can differ, which is an accepted exception to the next rule.

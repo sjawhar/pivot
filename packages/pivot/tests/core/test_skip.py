@@ -28,6 +28,7 @@ from pivot.types import (
     LockData,
     Recovery,
     UnavailableReads,
+    UndeclaredAnswer,
 )
 from tests import helpers
 
@@ -1091,7 +1092,7 @@ class _Observer:
     reads: UnavailableReads | None = None
     restoration: stage_files.OutputRestoreResult = _OUTPUTS_MATCH
     link_error: exceptions.UnreadableLinkError | None = None
-    undeclared: str | None = None
+    undeclared: UndeclaredAnswer = UndeclaredAnswer()
     local: skip.RowFound | skip.LocalRow | None = None
     remote: skip.RowFound | run_cache.RowMiss | None = None
     calls: list[tuple[str, object]] = dataclasses.field(default_factory=list[tuple[str, object]])
@@ -1120,7 +1121,7 @@ class _Observer:
             raise self.link_error
         return self.restoration
 
-    def undeclared_change(self, name: str, run_key: str, lock_data: LockData) -> str | None:
+    def undeclared_change(self, name: str, run_key: str, lock_data: LockData) -> UndeclaredAnswer:
         self.calls.append(("undeclared_change", run_key))
         return self.undeclared
 
@@ -1358,7 +1359,11 @@ def test_decide_an_undeclared_change_runs_a_stage_whose_lock_matches(
     hold, its outputs in place or not: the stage runs with the observer's reason and its run key,
     no recovery is promised and no run-cache row is read, though one would restore the stage."""
     observer = _Observer(
-        _HASHES, restoration=outputs, undeclared=_USED, local=_helper_local_row(), remote=None
+        _HASHES,
+        restoration=outputs,
+        undeclared=UndeclaredAnswer(_USED),
+        local=_helper_local_row(),
+        remote=None,
     )
 
     decision = skip.decide(_helper_stage(), _helper_last_lock(), observer, force=False)
@@ -1372,7 +1377,7 @@ def test_decide_an_undeclared_change_runs_a_stage_whose_lock_matches(
 def test_decide_an_undeclared_change_rejects_a_stored_run() -> None:
     """Step 8: a run-cache row whose result used something undeclared that changed since restores
     nothing: the stage runs with the observer's reason."""
-    observer = _Observer(_HASHES, undeclared=_USED, local=_helper_local_row())
+    observer = _Observer(_HASHES, undeclared=UndeclaredAnswer(_USED), local=_helper_local_row())
     lock_data = _helper_last_lock(params=_CHANGED_PARAMS)
 
     decision = skip.decide(_helper_stage(), lock_data, observer, force=False)
@@ -1381,11 +1386,49 @@ def test_decide_an_undeclared_change_rejects_a_stored_run() -> None:
     assert decision.row is None
 
 
+@pytest.mark.parametrize(
+    ("observed", "params", "outcome", "said"),
+    [
+        pytest.param({}, _PARAMS, "skip", "kept", id="skip"),
+        pytest.param(
+            {"restoration": _OUTPUTS_MATCH._replace(to_restore=[_OUT_REF])},
+            _PARAMS,
+            "restore",
+            skip.RESTORE_REASON,
+            id="restore",
+        ),
+        pytest.param(
+            {"local": _helper_local_row()},
+            _CHANGED_PARAMS,
+            "run_cache",
+            skip.LOCAL_RUN_CACHE_REASON,
+            id="run-cache",
+        ),
+    ],
+)
+def test_decide_keeps_a_result_of_which_not_all_is_known_and_says_so(
+    observed: dict[str, Any], params: dict[str, Any], outcome: str, said: str
+) -> None:
+    """Steps 6 and 8: that nobody knows whether something else changed decides nothing. Each
+    outcome that keeps a result says it, and none of them calls the stage unchanged."""
+    answer = UndeclaredAnswer(unknown=("nobody watched tool", "it took all variables"))
+    observer = _Observer(_HASHES, undeclared=answer, **observed)
+    lock_data = _helper_last_lock(params=params)
+
+    decision = skip.decide(_helper_stage(), lock_data, observer, force=False)
+
+    reason = f"{said}; {skip.NOT_KNOWN}: nobody watched tool; it took all variables"
+    assert (decision.outcome, decision.reason) == (outcome, reason)
+    assert decision.explanation["reason"] == reason
+    assert "unknown" in decision.explanation
+    assert decision.explanation["unknown"] == list(answer.unknown)
+
+
 def test_decide_an_undeclared_change_leaves_a_waiting_stage_no_recovery() -> None:
     """Step 5: a waiting stage whose result used something undeclared that changed since runs once
     its producers are back, so no recovery is promised. It is asked about the result its lock
     records, at the run key that result has."""
-    observer = _Observer(_HASHES, undeclared=_USED)
+    observer = _Observer(_HASHES, undeclared=UndeclaredAnswer(_USED))
 
     decision = skip.decide(
         _helper_stage(),

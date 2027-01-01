@@ -1401,7 +1401,7 @@ def _execute_stage(
                         claims,
                     )
                 output_paths = written["paths"]
-                finds = undeclared.finds(project_root, output_paths.values())
+                used = undeclared.used(project_root, output_paths.values())
                 read_hashes = recorded.hashes()
                 fetched = recorded.fetched()
                 # A @no_fingerprint stage declares its code as files (`code_deps`); that
@@ -1613,7 +1613,7 @@ def _execute_stage(
                             file_hash_entries=file_hash_entries,
                         )
                         deferred["undeclared_use"] = undeclared.use_of(
-                            input_hash, output_hashes, finds
+                            input_hash, output_hashes, used
                         )
                         if fetched:
                             deferred["remote_hashes"] = fetched

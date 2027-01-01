@@ -9,8 +9,12 @@ class Record(TypedDict):
     links: list[str]
     dirs: list[str]
     made_in: dict[str, list[str]]
+    missed: list[str]
+    unheard: list[str]
     earlier: list[str]
     earlier_variables: list[str]
+    earlier_unseen: list[str]
+    missed_lines: list[str]
     of_project: list[str]
     named: list[str]
     began: int
@@ -18,6 +22,7 @@ class Record(TypedDict):
     got: dict[str, str | None]
     own_changed: list[str]
     found_in: dict[str, str | None]
+    ways: str
 
 def install(own: Iterable[str], keep: str | None = None, library: str | None = None) -> None: ...
 def write_library(library: bytes, directory: str) -> str: ...

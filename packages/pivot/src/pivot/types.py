@@ -238,6 +238,17 @@ class UndeclaredUse(TypedDict):
 
     result: str  # `undeclared.result_key`
     finds: list[UndeclaredFind]
+    # Why nobody can tell whether it used more than `finds`, in words: empty where everything was
+    # heard, and None where nobody watched, a use that StateDB does not keep.
+    unheard: list[str] | None
+
+
+class UndeclaredAnswer(NamedTuple):
+    """Whether a result still holds, of what its run used without declaring it
+    (`undeclared.Asker.change`). Only `changed` decides what runs."""
+
+    changed: str | None = None  # the reason to run the stage; None where no change is known
+    unknown: tuple[str, ...] = ()  # why nobody knows whether something else it used changed
 
 
 class DeferredWrites(TypedDict, total=False):
@@ -256,7 +267,7 @@ class DeferredWrites(TypedDict, total=False):
     no_commit_record: NoCommitRun  # a --no-commit run's keys of its `nocommit:` record
     clear_no_commit_record: bool  # a lock was written: drop the stage's --no-commit record
     # A lock was written: the record of what its result used, in place of an older one of the same
-    # result. One without finds only removes that one.
+    # result. Where nobody watched (`unheard` is None) it only removes that one.
     undeclared_use: UndeclaredUse
     # The objects the run's reads fetched, which the remote index records as `pivot pull` does
     remote_hashes: list[RemoteHashes]
@@ -733,6 +744,9 @@ class StageExplanation(TypedDict, total=False):
     dep_changes: Required[list[DepChange]]
     upstream_stale: Required[list[str]]
     recovery: Recovery  # what brings it up to date without running it, when something does
+    # Of a stage that will not run, where nobody knows whether something else it used changed: why
+    # (`UndeclaredAnswer.unknown`)
+    unknown: list[str]
     source: RunCacheSource  # set under `--remote-run-cache` alone, for a stage that will not run
     outcome: DecisionOutcome
     run_key: str | None
@@ -825,6 +839,7 @@ class PipelineStatusInfo(TypedDict):
     outcome: NotRequired[DecisionOutcome]
     run_key: NotRequired[str | None]
     recovery: NotRequired[Recovery]  # what brings it up to date without running it, if anything
+    unknown: NotRequired[list[str]]  # as `StageExplanation.unknown`
     source: NotRequired[RunCacheSource]  # as `StageExplanation.source`; last, under the option
 
 
@@ -903,6 +918,7 @@ class ExplainStageJson(TypedDict):
     outcome: NotRequired[DecisionOutcome]
     run_key: NotRequired[str | None]
     recovery: NotRequired[Recovery]  # what brings it up to date without running it, if anything
+    unknown: NotRequired[list[str]]  # as `StageExplanation.unknown`
     source: NotRequired[RunCacheSource]  # as `StageExplanation.source`; last, under the option
 
 

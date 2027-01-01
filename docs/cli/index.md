@@ -536,7 +536,10 @@ JSON adds `outcome` and `run_key` without removing existing fields:
 
 - `status --json` and `status --explain --json` keep a `stages` array. Each
   decided row includes the two fields after `upstream_stale`, before optional
-  `recovery` and `source`. Status remains `cached` for `skip`, `restore` and
+  `recovery`, `unknown` and `source`. `unknown` is there only with
+  `core.watch_undeclared` on, for a stage that is kept although nobody knows
+  whether something else it used changed: the list of the reasons
+  ([What is not known](../concepts/caching.md#what-is-not-known)). Status remains `cached` for `skip`, `restore` and
   `run_cache`, and `stale` for `run`, `cannot_run` and `waits`; a stage whose
   step fails after its decision is `stale` whatever outcome it keeps, as a
   `cannot_run` stage is. A mapped stage
@@ -547,7 +550,7 @@ JSON adds `outcome` and `run_key` without removing existing fields:
   stage it is mapped over.
 - `repro --dry-run --json` and `run --dry-run --json` print one object whose
   `stages` is a mapping from stage names to objects with `would_run`, `reason`,
-  `outcome` and `run_key`, then optional `waits_on` and `source`. `would_run`
+  `outcome` and `run_key`, then optional `waits_on`, `unknown` and `source`. `would_run`
   is true for `run`, `cannot_run` and `waits`, and for a stage whose step fails
   after its decision whatever outcome it keeps; no stage is actually run. A
   mapped stage the run fails has the outcome `cannot_run`, and one blocked

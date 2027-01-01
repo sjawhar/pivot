@@ -553,7 +553,7 @@ def _commit_stages(
             deferred = DeferredWrites(
                 clear_no_commit_record=True,
                 # A person vouches for this result, whatever the run that made it used
-                undeclared_use=undeclared.use_of(input_hash, output_hashes_by_key, []),
+                undeclared_use=undeclared.use_of(input_hash, output_hashes_by_key, None),
             )
             if reusable and not checked.prepared.code.unsafe_fingerprint:
                 cached_paths = {

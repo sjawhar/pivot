@@ -944,7 +944,9 @@ With `core.watch_undeclared` on, steps 4 and 5 and the recovery of a waiting sta
 ask one question more before they keep a result: whether something its run used and
 the stage does not declare has changed
 ([What a stage uses and does not declare](#what-a-stage-uses-and-does-not-declare)).
-If so, the stage gives `run`, with that reason, and reads no row.
+If so, the stage gives `run`, with that reason, and reads no row. Where nobody knows all that the
+run used, the outcome stays as it is, and its reason says that
+([What is not known](#what-is-not-known)).
 
 Incremental stages, unsafe fingerprints, outputs the run cache does not restore
 (such as metrics), and source-trust rerun marks make rows ineligible. Force
@@ -1041,7 +1043,8 @@ uv pip install "incremental-python @ https://github.com/cybermonklabs/legion/arc
 The setting can only add a run: a stage
 that runs without the setting runs with it too. The record belongs to one result of the stage, in
 the state database of the project where the stage ran, so a clone, a result from a remote and a
-result from before the setting was on have none, and nothing more is compared for them.
+result from before the setting was on have none, and nothing more is compared for them. Pivot then
+says that [it is not known](#what-is-not-known) whether something else changed.
 
 | The stage used | Its change runs the stage |
 |---|---|
@@ -1106,9 +1109,42 @@ result from before the setting was on have none, and nothing more is compared fo
   runs no programs, or where the package raises an error, the stages run as without the setting,
   and one warning says so.
 - C code and started programs are heard through a library that is loaded into them. What a program
-  used that cannot load it, such as a statically linked one, starts nothing, and no warning says
-  so. The same holds for all C code and programs of a worker where that library fails to load. What
-  the stage's Python code opens itself still counts.
+  used that cannot load it, such as a statically linked one, starts nothing, and is
+  [not known](#what-is-not-known). The same holds for all C code and programs of a worker where that
+  library fails to load, and one warning in the run says so. What the stage's Python code opens
+  itself still counts.
+
+#### What is not known
+
+Pivot cannot always know all that the run of a result used:
+
+- Nobody hears a program that is linked without the C library, or C code that calls the kernel itself.
+- A stage that takes all environment variables at once (`os.environ.copy()`) does not say which of
+  them it needs, one that uses the network does not say what came back, and one that asks for the
+  end of a file it appends to (`open("runs.log", "a").tell()`) depends on what was there.
+- Nobody watched a run with the setting off. The record of a run on another machine is not here, nor
+  is it in a clone, or after `pivot commit` recorded the outputs.
+
+Such a stage is kept where all that is known is unchanged: that something is not known never runs a
+stage. But no command calls it unchanged:
+
+```console
+$ pivot status --explain
+Stage: train
+  Status: SKIP
+  Reason: kept; it is not known whether something else it used changed: nobody watched the run that made this result, or its record is not here
+```
+
+`pivot status` and `pivot verify` name each reason once, with the number of stages that have it. In
+JSON such a stage has the field `unknown`, the list of its reasons, beside the status `cached` or
+`passed`. A later run of the stage in which everything is heard takes it away
+(`pivot repro --force NAME`). Of one result Pivot keeps the first three reasons and the number of the
+others.
+
+Two things are left out. A stage that asks for the number of a line of its source, as a logged
+traceback does: an edit that only moves lines runs nothing. And a library that a stage set up with
+something it read, and that a later stage in the same worker uses (`random.seed(...)` in one stage,
+`random.random()` in the next): each later stage of the worker would have to say so.
 
 ### Missing files and read objects
 

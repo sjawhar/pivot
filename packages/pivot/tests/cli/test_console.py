@@ -257,3 +257,17 @@ def test_explain_row_labels_a_mapped_stage_not_yet_expanded_by_its_outcome(
     console.Console(stream=stream, color=False).explain_row(row)
 
     assert stream.getvalue() == f"\nStage: {row.name}\n  Status: {label}\n  Reason: {row.reason}\n"
+
+
+def test_not_known_lines_name_each_reason_once_with_its_count() -> None:
+    env, tool = "it took all variables at once", "nobody watched ./tool\x1b[2J"
+    assert console.not_known_lines([], "cached") == []
+    assert console.not_known_lines([[env, tool], [env]], "cached") == [
+        "  For 2 cached stages it is not known whether something else they used changed:",
+        f"    2: {env}",
+        "    1: nobody watched ./tool\\x1b[2J",
+    ]
+
+    many = [[f"reason {number}"] for number in range(7)]
+    *_, last = console.not_known_lines(many, "passed")
+    assert last == "    2 more reasons: `pivot status --explain` has those of each stage"

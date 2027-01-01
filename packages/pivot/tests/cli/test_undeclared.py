@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import struct
+import subprocess
 import tempfile
 import threading
 import time
@@ -24,7 +25,6 @@ from tests import helpers
 
 if TYPE_CHECKING:
     import pathlib
-    import subprocess
     from collections.abc import Callable, Generator
 
 if "CI" not in os.environ:  # CI installs the group `watch`, and there nothing is skipped
@@ -889,7 +889,88 @@ def test_commit_leaves_a_stage_alone_that_only_the_engine_runs(used_table: _Proj
     assert used_table.status()["one"]["outcome"] == "run", "plain commit took no decision on it"
 
     used_table.pivot("commit", "p/one")
-    assert used_table.status()["one"]["outcome"] == "skip", "a person vouched for the result"
+    shown = used_table.status()["one"]
+    assert shown["outcome"] == "skip", "a person vouched for the result"
+    assert shown["unknown"] == list(undeclared.NO_RECORD.unknown)
+
+
+# ------------------------------------------------------------------------------------------------
+# Where nobody knows whether something else changed
+# ------------------------------------------------------------------------------------------------
+
+_NOT_KNOWN = "it is not known whether something else it used changed"
+_TOOL = """
+#include <stdio.h>
+
+int main(void) {
+    FILE *file = fopen("table.yaml", "r");
+    for (int c; file && (c = getc(file)) != EOF;) putchar(c);
+    return !file;
+}
+"""
+
+
+@pytest.fixture
+def used_tool(project: _Project) -> _Project:
+    """A stage that read ``table.yaml`` with a program linked without the C library, which nobody
+    hears, run once. The table changed since."""
+    source = project.write("tool.c", _TOOL)
+    made = subprocess.run(
+        ["cc", "-static", "-o", str(project.root / "tool"), str(source)], capture_output=True
+    )
+    if made.returncode != 0:
+        pytest.skip("no C compiler with a static C library")
+    project.write("table.yaml", "1")
+    project.write_pipeline(_ONE_STAGE.format(used='subprocess.check_output("./tool", text=True)'))
+    project.repro()
+    project.write("table.yaml", "2")
+    return project
+
+
+def test_stage_whose_program_nobody_hears_is_kept_and_named(used_tool: _Project) -> None:
+    """That it is not known starts nothing, and no command calls the stage unchanged."""
+    assert used_tool.repro() == {}
+    shown = used_tool.status()["one"]
+    (why,) = shown["unknown"]
+    assert "tool" in why
+    assert (shown["status"], shown["outcome"]) == ("cached", "skip")
+    assert shown["reason"] == f"kept; {_NOT_KNOWN}: {why}"
+
+    for command in (("status", "--explain"), ("repro", "--explain"), ("repro", "-n")):
+        done = used_tool.pivot(*command)
+        said = (done.stdout + done.stderr).replace("0 will run, 0 unchanged, 1 not known", "")
+        assert shown["reason"] in said
+        assert "unchanged" not in said
+    for command in ("status", "verify"):
+        said = used_tool.pivot(command).stdout
+        assert f"stage {_NOT_KNOWN}:\n    1: {why}\n" in said
+    for command in (("repro", "-n", "--json"), ("verify", "--json")):
+        document = json.loads(used_tool.pivot(*command).stdout)
+        (stage,) = document["stages"].values() if command[0] == "repro" else document["stages"]
+        assert stage["unknown"] == [why]
+
+
+def test_each_way_to_keep_a_result_says_that_not_all_is_known(used_tool: _Project) -> None:
+    """Until a run that hears everything makes the same result."""
+    (output,) = _outputs(used_tool)
+    made = output.read_text()
+    output.unlink()
+    shown = used_tool.status()["one"]
+    assert (shown["outcome"], "unknown" in shown) == ("restore", True)
+    used_tool.write("data/raw/a.txt", "2")
+    assert set(used_tool.repro()) == {"one"}
+    used_tool.write("data/raw/a.txt", "1")
+    shown = used_tool.status()["one"]
+    assert (shown["outcome"], "unknown" in shown) == ("run_cache", True)
+
+    used_tool.write("table.yaml", "1")
+    used_tool.write("tool", "#!/bin/sh\ncat table.yaml\n")
+    assert set(used_tool.repro("--force")) == {"one"}
+    assert output.read_text() == made
+    shown = used_tool.status()["one"]
+    assert (shown["reason"], "unknown" in shown) == ("unchanged", False)
+    used_tool.write("table.yaml", "2")
+    assert used_tool.repro() == {"one": _reason("table.yaml")}
 
 
 # ------------------------------------------------------------------------------------------------
@@ -897,8 +978,9 @@ def test_commit_leaves_a_stage_alone_that_only_the_engine_runs(used_table: _Proj
 # ------------------------------------------------------------------------------------------------
 
 
-def test_stage_that_uses_what_it_declares_leaves_no_record(project: _Project) -> None:
-    """What pivot hashed as an input is not digested a second time, for a record or a question."""
+def test_stage_that_uses_what_it_declares_leaves_an_empty_record(project: _Project) -> None:
+    """What pivot hashed as an input is not digested a second time, for a record or a question.
+    The record says that somebody watched, and what numpy does as it is loaded is not in it."""
     project.write("data/raw/tables/deep/b.txt", "1")
     project.write_pipeline("""
 from typing import Annotated
@@ -908,7 +990,9 @@ from pivot import loaders
 
 @stage
 def one(a: str, tables: Annotated[pathlib.Path, loaders.PathOnly()]) -> str:
-    return a + "".join(path.read_text() for path in tables.rglob("*") if path.is_file())
+    import numpy
+
+    return a + "".join(str(numpy.loadtxt(path)) for path in tables.rglob("*") if path.is_file())
 
 
 with Pipeline("p") as pipeline:
@@ -917,7 +1001,10 @@ with Pipeline("p") as pipeline:
     assert set(project.repro()) == {"one"}
 
     with state.StateDB(project.root / ".pivot") as db:
-        assert db.get_undeclared_uses("p/one") == []
+        (use,) = db.get_undeclared_uses("p/one")
+    assert (use["finds"], use["unheard"]) == ([], [])
+    shown = project.status()["one"]
+    assert (shown["reason"], "unknown" in shown) == ("unchanged", False)
 
 
 def test_clone_keeps_every_stage(used_table: _Project, tmp_path: pathlib.Path) -> None:
@@ -926,6 +1013,7 @@ def test_clone_keeps_every_stage(used_table: _Project, tmp_path: pathlib.Path) -
     clone.write("table.yaml", "2")
 
     assert clone.repro() == {}, "the record stays where the stage ran"
+    assert clone.status()["one"]["unknown"] == list(undeclared.NO_RECORD.unknown)
 
 
 def test_no_commit_leaves_no_record(project: _Project) -> None:
@@ -978,3 +1066,20 @@ def test_watch_that_cannot_start_is_said_once(project: _Project) -> None:
     assert (done.stdout + done.stderr).count("core.watch_undeclared") == 1
     assert len(_outputs(project)) == 2
     assert os.listdir(blank) == [], "nothing is left behind"
+
+
+def test_library_that_no_worker_can_load_is_said_once(project: _Project) -> None:
+    project.pivot("config", "set", "core.max_workers", "2")
+    patch = project.home / "patch"
+    patch.mkdir()
+    (patch / "sitecustomize.py").write_text(
+        "import incremental_python\nincremental_python.watch_library = lambda: b'no library'\n"
+    )
+    project.env["PYTHONPATH"] = str(patch)
+    project.write("data/raw/b.txt", "1")
+    project.write_pipeline(_A_MAKES_WHAT_B_READS)
+
+    done = project.pivot("repro")
+    assert (done.stdout + done.stderr).count("core.watch_undeclared is on") == 1
+    shown = project.status()
+    assert ["unknown" in shown[name] for name in ("a", "b")] == [True, True]

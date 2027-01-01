@@ -20,9 +20,9 @@ import cloudpickle
 import loky
 
 import pivot
-from pivot import config, exceptions, ignore, types
+from pivot import config, display, exceptions, ignore, types
 from pivot.storage import cache
-from pivot.types import FileHashEntry, UndeclaredFind, UndeclaredUse
+from pivot.types import FileHashEntry, UndeclaredAnswer, UndeclaredFind, UndeclaredUse
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
@@ -53,10 +53,20 @@ _UNWATCHED: Final = (
     "core.watch_undeclared is on, and pivot cannot watch what the stages use: %s. They run, and a "
     "later change of something they used without declaring it will not run them again."
 )
+_UNHEARD: Final = (
+    "core.watch_undeclared is on, and %s. The stages run, a later change of something that only "
+    "these used will not run them again, and `pivot status` names them as not known."
+)
 _UNASKED: Final = (
     "core.watch_undeclared is on, and pivot cannot tell whether something a stage used without "
     "declaring it has changed: %s. It decides as it does with the setting off."
 )
+NO_RECORD: Final = UndeclaredAnswer(
+    unknown=("nobody watched the run that made this result, or its record is not here",)
+)
+"""The answer for a result of a run with the setting off, of another machine or in a clone."""
+# So many reasons why something is not known are kept of one result, and how many others there are
+_REASONS: Final = 3
 # The engine digests a variable's value with a key. This one is no secret: who can read the state
 # database can still guess at a short value.
 _KEY: Final = b"pivot core.watch_undeclared".ljust(32)
@@ -92,12 +102,23 @@ def lock_key(input_hash: str, lock_data: LockData) -> str:
     return result_key(input_hash, hashes)
 
 
+class Used(NamedTuple):
+    """What the run that made a result used without declaring it (``used``)."""
+
+    finds: list[UndeclaredFind]
+    unheard: list[str]  # why nobody knows whether that is all: empty where it is
+
+
 def use_of(
-    input_hash: str, output_hashes: Mapping[str, HashInfo], finds: list[UndeclaredFind]
+    input_hash: str, output_hashes: Mapping[str, HashInfo], used: Used | None
 ) -> UndeclaredUse:
-    """The record of one result, whose run used ``finds`` (``finds``). One without any, as where
-    nobody watched, removes an older record of that result."""
-    return UndeclaredUse(result=result_key(input_hash, output_hashes), finds=finds)
+    """The record of one result, whose run used ``used``. None, where nobody watched, removes an
+    older record of that result."""
+    return UndeclaredUse(
+        result=result_key(input_hash, output_hashes),
+        finds=[] if used is None else used.finds,
+        unheard=None if used is None else used.unheard,
+    )
 
 
 def _answers(
@@ -150,6 +171,7 @@ class Watch(NamedTuple):
 class _Worker(NamedTuple):
     """The watch of this worker process."""
 
+    watch: Watch
     scratch: str  # the notes of the stage that runs
     temporary: tuple[str, ...]  # below these, every name is another one in each session
     variables: dict[str, _Answer]  # what it was started with: each later value is its own doing
@@ -213,6 +235,7 @@ def start_worker(root: str | None, watch: Watch | None) -> None:
         incremental_watch.install(own, watch.directory, library=watch.library)
         incremental_watch.before_stages(root or os.getcwd(), scratch)
         _worker = _Worker(
+            watch,
             scratch,
             tuple(os.path.join(place, "") for place in places),
             dict(zip(names, values, strict=True)),
@@ -303,13 +326,13 @@ def watching(
     yield
 
 
-def finds(root: pathlib.Path, outputs: Iterable[pathlib.Path]) -> list[UndeclaredFind]:
+def used(root: pathlib.Path, outputs: Iterable[pathlib.Path]) -> Used | None:
     """What the stage that ran last used without declaring it, each with the answer it had: None
     where that one cannot be told any more, since the place changed while the stage ran. Of a file
-    it is its look, for which ``Asker.settle`` puts its content. Empty where nobody watched."""
-    found = list[UndeclaredFind]()
+    it is its look, for which ``Asker.settle`` puts its content. None where nobody watched."""
+    found: Used | None = None
     if _worker is None:
-        return found
+        return None
     import incremental_watch
 
     with _or_unwatched():
@@ -326,8 +349,40 @@ def finds(root: pathlib.Path, outputs: Iterable[pathlib.Path]) -> list[Undeclare
                 then = _then(root, record, question, now, moved)
                 carried = name in places
             told.append(UndeclaredFind(question=question, answer=then, carried=carried))
-        found = told
+        unheard = _unheard(record)
+        if _worker.watch.library is not None and "library" not in record["ways"].split():
+            _warn_once(_worker.watch.directory, "; ".join(unheard))
+        found = Used(told, unheard)
     return found
+
+
+def _unheard(record: incremental_watch.Record) -> list[str]:
+    """Why nobody knows whether ``record`` has all that the stage used. Two kinds are left out.
+    The number of a line that it asked for: an edit that only moves lines runs no stage. And what
+    a library can have kept of an earlier stage: each later stage in the worker would say it."""
+    left_out = {*record["missed_lines"], *record["earlier_unseen"]}
+    texts = [text for text in (*record["unheard"], *record["missed"]) if text not in left_out]
+    more = len(texts) - _REASONS
+    return [
+        *map(_shown, texts[:_REASONS]),
+        *([f"{more} more of these"] if more > 0 else []),
+    ]
+
+
+def _shown(text: str) -> str:
+    """``text`` as every command can print it and the state database can keep it."""
+    return display.redact_url_credentials(text.encode(errors="backslashreplace").decode())
+
+
+def _warn_once(directory: str, why: str) -> None:
+    """Warn that C code is not heard, once for all workers that share ``directory``."""
+    try:
+        os.close(os.open(os.path.join(directory, "pivot-warned"), os.O_CREAT | os.O_EXCL))
+    except FileExistsError:
+        return
+    except OSError:  # too many open files, say: twice is better than not at all
+        pass
+    _logger.warning(_UNHEARD, why)
 
 
 def _questions(
@@ -506,7 +561,7 @@ class Asker:
         self._lock: threading.Lock = threading.Lock()
         self._reading: threading.Lock = threading.Lock()
         self._read: dict[pathlib.Path, FileHashEntry] = {}
-        self._can_ask: bool = True
+        self._fault: str | None = None  # why the engine cannot be asked any more
         self._declared: _Declared = _Declared(set(), set(), set(), set(), {})
 
     def change(
@@ -515,13 +570,15 @@ class Asker:
         result: str,
         state_db: state.StateDB,
         read: list[FileHashEntry],
-    ) -> str | None:
-        """The reason to run the stage whose records are ``uses``, where something its result
-        ``result`` used has changed; None where nothing has, or the result has no record.
-        ``state_db`` and ``read`` are ``_content``'s."""
+    ) -> UndeclaredAnswer:
+        """Whether something that the result ``result`` used has changed, of a stage whose records
+        are ``uses``, and why nobody knows whether something else has. ``state_db`` and ``read``
+        are ``_content``'s."""
         use = next((use for use in uses if use["result"] == result), None)
-        if use is None or not self._can_ask:
-            return None
+        if use is None:
+            return NO_RECORD
+        if self._fault is not None:
+            return UndeclaredAnswer(unknown=(self._fault,))
         declared = self._learn()
         compared = [find for find in use["finds"] if self._is_compared(find, declared)]
         try:
@@ -533,11 +590,12 @@ class Asker:
                 if (find["answer"] is None or now != find["answer"]) and not self._is_ignored(find)
             ]
         except Exception as error:  # noqa: BLE001 - a fault of the engine never fails a stage
-            self._can_ask = False
-            _logger.warning(_UNASKED, f"{type(error).__name__}: {error}")
-            return None
+            why = f"{type(error).__name__}: {error}"
+            self._fault = _shown(f"pivot cannot compare what it used: {why}")
+            _logger.warning(_UNASKED, why)
+            return UndeclaredAnswer(unknown=(self._fault,))
         if not changed:
-            return None
+            return UndeclaredAnswer(unknown=tuple(use["unheard"] or ()))
         names = [
             f"the environment variable {name}" if "variable" in find["question"] else name
             for find in changed[:3]
@@ -550,7 +608,9 @@ class Asker:
             else "the result"
         )
         them = "it" if len(changed) == 1 else "them"
-        return f"{shown} changed; {who} used {them}, and the stage does not declare {them}"
+        return UndeclaredAnswer(
+            f"{shown} changed; {who} used {them}, and the stage does not declare {them}"
+        )
 
     def settle(self, writes: DeferredWrites, state_db: state.StateDB) -> None:
         """Turn the ``undeclared_use`` a worker sends into the record that is kept, and add the

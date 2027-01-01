@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import pathlib
-from typing import TYPE_CHECKING, Literal, TypedDict
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
 
 import click
 
@@ -11,7 +11,7 @@ from pivot import config, display, exceptions, project, registry, types
 from pivot import skip as skip_mod
 from pivot import state_dir as state_dir_mod
 from pivot import status as status_mod
-from pivot.cli import completion
+from pivot.cli import completion, console
 from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
 from pivot.remote import config as remote_config
@@ -67,6 +67,7 @@ class StageVerifyInfo(TypedDict):
     status: VerifyStatus
     reason: str
     missing_files: list[str]
+    unknown: NotRequired[list[str]]  # as `StageExplanation`'s, of a stage that passed
 
 
 class VerifyOutput(TypedDict):
@@ -471,14 +472,15 @@ def _status_from_explanations(
             reason = f"{reason}: {changed}"
         if resolved_by_row:
             reason = f"Lock does not match: {reason}"
-        statuses.append(
-            PipelineStatusInfo(
-                name=explanation["stage_name"],
-                status=PipelineStatus.CACHED if current else PipelineStatus.STALE,
-                reason=reason,
-                upstream_stale=explanation["upstream_stale"],
-            )
+        status = PipelineStatusInfo(
+            name=explanation["stage_name"],
+            status=PipelineStatus.CACHED if current else PipelineStatus.STALE,
+            reason=reason,
+            upstream_stale=explanation["upstream_stale"],
         )
+        if current and "unknown" in explanation:
+            status["unknown"] = explanation["unknown"]
+        statuses.append(status)
     return statuses
 
 
@@ -615,9 +617,10 @@ def _verify_stages(
                 )
             )
         else:
-            results.append(
-                StageVerifyInfo(name=stage_name, status="passed", reason="", missing_files=[])
-            )
+            result = StageVerifyInfo(name=stage_name, status="passed", reason="", missing_files=[])
+            if "unknown" in stage_info:
+                result["unknown"] = stage_info["unknown"]
+            results.append(result)
 
     all_passed = all(r["status"] == "passed" for r in results)
     return all_passed, results
@@ -636,6 +639,11 @@ def _output_text(passed: bool, results: list[StageVerifyInfo], quiet: bool) -> N
         if stage["reason"]:
             shown = display.safe_line(stage["reason"])
             click.echo(f"      {shown}")
+    unknown = [stage["unknown"] for stage in results if "unknown" in stage]
+    if unknown:
+        click.echo()
+    for line in console.not_known_lines(unknown, "passed"):
+        click.echo(line)
 
 
 def _output_json(passed: bool, results: list[StageVerifyInfo]) -> None:
