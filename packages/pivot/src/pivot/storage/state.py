@@ -760,6 +760,11 @@ class StateDB:
         """Return True if database is opened in readonly mode."""
         return self._readonly
 
+    @property
+    def lmdb_path(self) -> pathlib.Path:
+        """The database on disk: each instance with the same one holds the same."""
+        return self._lmdb_path
+
     def get(self, path: pathlib.Path, fs_stat: os.stat_result) -> str | None:
         """Return cached hash if file metadata matches, else None (see ``get_many``)."""
         return self.get_many([(path, fs_stat)])[path]

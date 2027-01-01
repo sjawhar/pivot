@@ -3,11 +3,13 @@ need not hold: ``tests/cli/test_undeclared.py`` runs the real ones."""
 
 from __future__ import annotations
 
+import concurrent.futures
 import importlib.machinery
 import json
 import os
 import pathlib
 import sys
+import threading
 import time
 import tomllib
 import types as std_types
@@ -16,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from pivot import config, exceptions, undeclared
-from pivot.storage import cache, state
+from pivot.storage import cache, run_writes, state
 from pivot.types import (
     ArtifactTag,
     DeferredWrites,
@@ -275,7 +277,10 @@ def test_file_that_many_stages_used_is_read_once(
     asker = _helper_asker(tmp_path)
 
     finds, read = _helper_settled(asker, db, find)
-    assert _helper_settled(asker, db, find) == (finds, read), "for another database too"
+    (tmp_path / "other").mkdir()
+    with state.StateDB(tmp_path / "other") as other:
+        assert _helper_settled(asker, other, find) == (finds, read)
+    assert _helper_settled(asker, db, find) == (finds, []), "the stage before saves it"
     by_link = _helper_find("link.bin", undeclared._look(str(link)))
     content = cache.hash_file(table)[0]
     assert _helper_settled(asker, db, by_link) == ([_helper_find("link.bin", content)], read)
@@ -289,13 +294,103 @@ def test_file_that_many_stages_used_is_read_once(
     assert finds == [_helper_find("table.bin", content)]
 
     before = table.stat()
+    asker.stage_starts()
     table.write_text("2")
     os.utime(table, ns=(before.st_atime_ns, before.st_mtime_ns))
+    asker.stage_ended()
     for _stage in range(3):
         reason = "table.bin changed; the result used it, and the stage does not declare it"
         assert asker.change(uses, "this", db, read_now := []).changed == reason
         assert len(read_now) == 1
     assert reads() == ["table.bin"] * 3, "the second by this test"
+
+
+@pytest.fixture
+def looks(mocker: MockerFixture) -> Callable[[], int]:
+    """How often Pivot looked at a file."""
+    spy = mocker.spy(undeclared, "_readable")
+    return lambda: spy.call_count
+
+
+def _helper_use(asker: undeclared.Asker, db: state.StateDB, path: pathlib.Path) -> UndeclaredUse:
+    find = _helper_find(path.name, undeclared._look(str(path)))
+    return UndeclaredUse(result="this", finds=_helper_settled(asker, db, find)[0], unheard=[])
+
+
+def test_stages_that_are_decided_at_once_look_at_a_file_once(
+    tmp_path: pathlib.Path,
+    db: state.StateDB,
+    monkeypatch: pytest.MonkeyPatch,
+    looks: Callable[[], int],
+) -> None:
+    _helper_engine(monkeypatch)
+    table = tmp_path / "table.bin"
+    table.write_text("1")
+    asker = _helper_asker(tmp_path)
+    use, before = _helper_use(asker, db, table), looks()
+
+    begin = threading.Barrier(8)
+
+    def decide(_stage: int) -> UndeclaredAnswer:
+        begin.wait()
+        return asker.change([use], "this", db, [])
+
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        assert set(pool.map(decide, range(8))) == {UndeclaredAnswer()}
+    assert looks() == before + 1
+
+
+def test_stage_that_left_a_file_as_the_one_before_is_recorded_without_a_look(
+    tmp_path: pathlib.Path,
+    db: state.StateDB,
+    monkeypatch: pytest.MonkeyPatch,
+    looks: Callable[[], int],
+) -> None:
+    """Each worker looked at the file as its stage ended. One that found it as an earlier one did
+    had the same content before it, also where the file changed since."""
+    _helper_engine(monkeypatch)
+    table = tmp_path / "table.bin"
+    table.write_text("1")
+    asker = _helper_asker(tmp_path)
+    find = _helper_find("table.bin", undeclared._look(str(table)))
+    (first,), _ = _helper_settled(asker, db, find)
+    assert first["answer"] == cache.hash_file(table)[0]
+    before = looks()
+    time.sleep(0.02)  # past the clock's tick
+    table.write_text("2")
+
+    assert _helper_settled(asker, db, find) == ([first], [])
+    assert looks() == before
+    now = _helper_find("table.bin", undeclared._look(str(table)))
+    (second,), _ = _helper_settled(asker, db, now)
+    assert second["answer"] == cache.hash_file(table)[0] != first["answer"]
+
+
+@pytest.mark.parametrize(
+    "when", ["it-ended", "it-runs", "it-ran-at-the-look", "it-runs-at-both", "restored"]
+)
+def test_look_from_before_something_of_the_run_could_write_is_not_taken(
+    tmp_path: pathlib.Path, db: state.StateDB, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    """A stage writes what another one reads and no stage declares."""
+    _helper_engine(monkeypatch)
+    table = tmp_path / "table.bin"
+    table.write_text("1")
+    asker = _helper_asker(tmp_path)
+    use = _helper_use(asker, db, table)
+    if when in ("it-ran-at-the-look", "it-runs-at-both"):
+        asker.stage_starts()
+    assert asker.change([use], "this", db, []) == UndeclaredAnswer()
+
+    time.sleep(0.02)  # past the clock's tick
+    if when in ("it-ended", "it-runs"):
+        asker.stage_starts()
+    table.write_text("2")
+    if when in ("it-ended", "it-ran-at-the-look"):
+        asker.stage_ended()
+    elif when == "restored":
+        run_writes.disk_written([tmp_path / "output"])
+    assert "table.bin changed" in str(asker.change([use], "this", db, []).changed)
 
 
 def test_path_that_many_stages_declare_is_resolved_once(

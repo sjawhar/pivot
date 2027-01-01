@@ -3532,6 +3532,8 @@ class Engine:
         )
         self._first_submission_workers = 0
         call = executor_core.StageCall()
+        if scope.asker is not None:
+            scope.asker.stage_starts()
         future = pool.submit(
             call,
             stage_name,
@@ -3665,6 +3667,8 @@ class Engine:
         if follower is not None:
             follower.leader = _Leader.ENDING
         start_time = scope.start_times.get(stage_name, time.perf_counter())
+        if scope.asker is not None:
+            scope.asker.stage_ended()
         try:
             # Workers write in another process, including partial outputs on failure; their
             # notes cannot invalidate this coordinator's fingerprint memo before dependents

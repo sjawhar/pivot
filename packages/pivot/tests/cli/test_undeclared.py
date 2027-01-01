@@ -589,6 +589,49 @@ def test_input_of_an_earlier_stage_that_is_no_more_starts_nothing(
     assert b_got_what_a_declared.repro() == {}
 
 
+_A_BETWEEN_TWO_THAT_READ = """
+def table() -> str:
+    return pathlib.Path("table.txt").read_text()
+
+
+@stage
+def before(c: str) -> str:
+    return c + table()
+
+
+@stage
+def a(before: str, a: str) -> str:
+    pathlib.Path("table.txt").write_text(a)
+    return "done"
+
+
+@stage
+def b(a: str) -> str:
+    return a + table()
+
+
+with Pipeline("p") as pipeline:
+    b(a(before(pipeline.input("c.txt")), pipeline.input("a.txt")))
+"""
+
+
+def test_stage_after_one_that_wrote_what_it_reads_does_not_get_an_older_look(
+    project: _Project,
+) -> None:
+    """``a`` writes what ``b`` reads and no stage declares. The run looked at it for ``before``,
+    which it kept, and may not take that look for ``b``."""
+    project.write("data/raw/c.txt", "")
+    project.write("table.txt", "1")
+    project.write_pipeline(_A_BETWEEN_TWO_THAT_READ)
+    assert set(project.repro()) == {"before", "a", "b"}
+    assert project.repro() == {}
+
+    project.write("data/raw/a.txt", "2")
+    ran = project.repro()
+    assert set(ran) == {"a", "b"}
+    assert ran["b"] == _reason("table.txt")
+
+
 def test_undeclared_file_that_is_gone_starts_the_stage(project: _Project) -> None:
     project.write("table.yaml", "1")
     project.write_pipeline(_ONE_STAGE.format(used='open("table.yaml").read()'))
