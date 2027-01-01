@@ -703,6 +703,35 @@ def test_a_fingerprint_whose_read_keeps_changing_gives_up_naming_the_read(
     assert len(attempts) == fingerprint._ATTEMPTS
 
 
+def test_a_folder_made_once_between_two_reads_of_a_view_costs_one_retry(
+    search: pathlib.Path,
+) -> None:
+    """A stage's process makes the first folder of its output beside the project's modules, which
+    the run notes only once that process returns. A prediction's view then still holds a module
+    lookup, with the listing it read, from before: the next module's lookup lists the new folder.
+    One more attempt reads both anew, instead of eight that each meet the kept listing."""
+    for name in (_MODULE, f"{_MODULE}_other"):
+        (search / f"{name}.py").write_text("VALUE = 1\n")
+    importlib.invalidate_caches()
+    foresee = lock.ForeseenStores.empty(None)
+    attempts = list[int]()
+
+    def compute() -> tuple[bool, bool]:
+        attempts.append(len(attempts))
+        return (
+            fingerprint._locates_user_module(_MODULE),
+            fingerprint._locates_user_module(f"{_MODULE}_other"),
+        )
+
+    with fingerprint.stage_fingerprint_scope("p/s", foresee):
+        assert fingerprint._locates_user_module(_MODULE)
+        (search / "data").mkdir()
+        result, _evidence = fingerprint.until_current(compute)
+
+    assert result == (True, True)
+    assert len(attempts) == 2
+
+
 def test_a_cached_verdict_whose_file_a_user_removed_is_made_again(tmp_path: pathlib.Path) -> None:
     """A verdict the user-code cache keeps on the disk rests on whether a file stands at the
     function's code name. Once a user (no write of the run) removes the file, the next pass

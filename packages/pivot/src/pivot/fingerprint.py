@@ -852,8 +852,10 @@ def until_current[T](compute: Callable[[], T], *, prefix: str = "") -> tuple[T, 
     """`compute()` and its source evidence, computed again until an attempt is current: no read
     changed within it and its source stayed the same (`SourceEvidence.current`). After
     `_ATTEMPTS` attempts that each saw a change, it raises, naming each workspace read that got
-    two answers: something keeps writing what the fingerprint reads, a write of the run's own
-    being noted (`run_writes.disk_written`) so that one retry reads past it.
+    two answers: something keeps writing what the fingerprint reads. An attempt that saw a read
+    change makes every answer kept before it old (`run_writes.disk_changed`), since the run may
+    not have noted the write yet: a stage's process makes a folder, and the run notes it once
+    that process returns. So one retry reads past a change made once.
 
     Called with no `fingerprint_pass()` open, each attempt is a pass of its own, so it makes each
     workspace read once, and once that pass closes each read is made again with no memo
@@ -878,7 +880,11 @@ def until_current[T](compute: Callable[[], T], *, prefix: str = "") -> tuple[T, 
             if not stale and evidence.current():
                 _merge_evidence(evidence, prefix=prefix)
                 return result, evidence
-            changed |= evidence.changed | stale
+            if reads := evidence.changed | stale:
+                changed |= reads
+                # The pass and a prediction's view keep answers from before the change, and would
+                # give each later attempt the old one beside the new one.
+                run_writes.disk_changed()
         read = ", ".join(f"{kind} {argument}" for kind, argument in sorted(changed))
         raise exceptions.PivotError(
             f"Pivot computed this fingerprint {_ATTEMPTS} times and what it read changed each "
