@@ -126,27 +126,31 @@ def use_of(
     )
 
 
+def _own_answer(
+    root: str | pathlib.Path, question: dict[str, Any], of_file: Callable[[str], str | None]
+) -> str | None:
+    """What Pivot itself says is there now for ``question``, None where the engine has to look.
+    ``of_file`` answers for the absolute path of a file where it can. Pivot sets a hash seed for its
+    workers where the user set none (``view_finder.worker_environment``), so both are one answer."""
+    if "file" in question:
+        return of_file(os.path.join(root, question["file"]))
+    if question == {"variable": "PYTHONHASHSEED"}:
+        seed = view_finder.worker_environment(os.environ)["PYTHONHASHSEED"]
+        return seed if seed == view_finder.WORKER_HASH_SEED else None
+    return None
+
+
 def _answers(
     root: str | pathlib.Path,
     questions: list[dict[str, Any]],
     of_file: Callable[[str], str | None],
 ) -> list[_Answer]:
     """What is there now for each of ``questions``: a text, False where nothing is there, None
-    where nobody can tell. ``of_file`` answers for the absolute path of a file where it can, and the
-    engine for the rest: of a variable's value it gives a digest. Pivot sets a hash seed for its
-    workers where the user set none (``view_finder.worker_environment``), so both are one answer."""
+    where nobody can tell. Pivot answers what it can (``_own_answer``), and the engine the rest: of
+    a variable's value it gives a digest."""
     import incremental_python
 
-    seed = view_finder.worker_environment(os.environ)["PYTHONHASHSEED"]
-    is_pivots_seed = seed == view_finder.WORKER_HASH_SEED
-    answers: list[_Answer] = [
-        of_file(os.path.join(root, question["file"]))
-        if "file" in question
-        else seed
-        if is_pivots_seed and question == {"variable": "PYTHONHASHSEED"}
-        else None
-        for question in questions
-    ]
+    answers: list[_Answer] = [_own_answer(root, question, of_file) for question in questions]
     rest = [number for number, answer in enumerate(answers) if answer is None]
     asked = [questions[number] for number in rest]
     told = json.loads(incremental_python.answers_now(str(root), asked, key=_KEY))
@@ -159,15 +163,14 @@ def _changed(
     root: str, finds: list[UndeclaredFind], of_file: Callable[[str], str | None]
 ) -> list[UndeclaredFind]:
     """Those of ``finds`` whose question has another answer now, by the engine's rule, or one that
-    nobody can tell. ``of_file`` is ``_answers``'s."""
+    nobody can tell. ``of_file`` is ``_own_answer``'s."""
     import incremental_python
 
     held = [{"asked": [(find["question"], find["answer"]) for find in finds]}]
     today = [
         (find["question"], answer)
         for find in finds
-        if "file" in find["question"]
-        if (answer := of_file(os.path.join(root, find["question"]["file"]))) is not None
+        if (answer := _own_answer(root, find["question"], of_file)) is not None
     ]
     told = json.loads(
         incremental_python.holds_now(root, json.dumps(held), json.dumps(today), key=_KEY)
