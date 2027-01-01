@@ -1424,6 +1424,21 @@ def test_decide_keeps_a_result_of_which_not_all_is_known_and_says_so(
     assert decision.explanation["unknown"] == list(answer.unknown)
 
 
+def test_decide_a_stage_that_a_pull_brings_back_says_what_is_not_known() -> None:
+    """Step 7: `pivot verify --allow-missing` takes the result for current. The reason is why it
+    runs where nobody pulls, and that is known."""
+    answer = UndeclaredAnswer(unknown=("nobody watched tool",))
+    for params, unknown in ((_PARAMS, ["nobody watched tool"]), (_CHANGED_PARAMS, None)):
+        observer = _Observer(_HASHES, restoration=_OUTPUTS_LOST, undeclared=answer)
+        lock_data = _helper_last_lock(params=params)
+
+        decision = skip.decide(_helper_stage(), lock_data, observer, force=False)
+
+        assert decision.outcome == "run"
+        assert skip.NOT_KNOWN not in decision.reason
+        assert decision.explanation.get("unknown") == unknown
+
+
 def test_decide_an_undeclared_change_leaves_a_waiting_stage_no_recovery() -> None:
     """Step 5: a waiting stage whose result used something undeclared that changed since runs once
     its producers are back, so no recovery is promised. It is asked about the result its lock

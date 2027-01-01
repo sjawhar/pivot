@@ -744,8 +744,8 @@ class StageExplanation(TypedDict, total=False):
     dep_changes: Required[list[DepChange]]
     upstream_stale: Required[list[str]]
     recovery: Recovery  # what brings it up to date without running it, when something does
-    # Of a stage that will not run, where nobody knows whether something else it used changed: why
-    # (`UndeclaredAnswer.unknown`)
+    # Of a stage that will not run, or that a pull brings up to date (`recovery`), where nobody
+    # knows whether something else its result used changed: why (`UndeclaredAnswer.unknown`)
     unknown: list[str]
     source: RunCacheSource  # set under `--remote-run-cache` alone, for a stage that will not run
     outcome: DecisionOutcome

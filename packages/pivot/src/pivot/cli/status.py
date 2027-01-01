@@ -766,7 +766,7 @@ def output_explain_text(
             con.explain_row(row)
             counts[row.kind] += 1
 
-        unknown = sum(1 for exp in explanations if "unknown" in exp)
+        unknown = sum(1 for exp in explanations if "unknown" in exp and not exp["will_run"])
         con.explain_summary(will_run, len(explanations) - will_run - unknown, unknown, counts)
     sections_printed += 1
 
@@ -817,9 +817,12 @@ def _print_pipeline_section(pipeline_status: list[PipelineStatusInfo], verbose: 
     if orphaned:
         noun = "instance" if orphaned == 1 else "instances"
         click.echo(f"  {orphaned} orphaned {noun} of mapped stages")
-    for line in console.not_known_lines(
-        (s["unknown"] for s in pipeline_status if "unknown" in s), "cached"
-    ):
+    unknown = (
+        s["unknown"]
+        for s in pipeline_status
+        if s["status"] == PipelineStatus.CACHED and "unknown" in s
+    )
+    for line in console.not_known_lines(unknown, "cached"):
         click.echo(line)
     click.echo()
 

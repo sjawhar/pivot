@@ -537,8 +537,9 @@ JSON adds `outcome` and `run_key` without removing existing fields:
 - `status --json` and `status --explain --json` keep a `stages` array. Each
   decided row includes the two fields after `upstream_stale`, before optional
   `recovery`, `unknown` and `source`. `unknown` is there only with
-  `core.watch_undeclared` on, for a stage that is kept although nobody knows
-  whether something else it used changed: the list of the reasons
+  `core.watch_undeclared` on, for a stage that is kept, or that only needs a
+  pull (`recovery`), although nobody knows whether something else its result
+  used changed: the list of the reasons
   ([What is not known](../concepts/caching.md#what-is-not-known)). Status remains `cached` for `skip`, `restore` and
   `run_cache`, and `stale` for `run`, `cannot_run` and `waits`; a stage whose
   step fails after its decision is `stale` whatever outcome it keeps, as a

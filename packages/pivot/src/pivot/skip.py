@@ -266,8 +266,9 @@ def make_decision(  # noqa: PLR0913 - keep the outcome and its explanation consi
     the same outcome, reason, run key, source, producers it waits on and recovery: the one
     constructor of every decision, ``decide``'s and a failed step's
     (``decision_inputs.failed_decision``). ``unknown`` says why nobody knows whether something
-    else that the kept result used changed: the reason then says so, and never ``unchanged``."""
-    if unknown:
+    else that the result used changed. The reason of a result that is kept then says so, and never
+    ``unchanged``; of one that only a pull would bring back (``recovery``) it says why it runs."""
+    if unknown and not will_run(outcome):
         kept = "kept" if reason == UNCHANGED_REASON else reason
         reason = f"{kept}; {NOT_KNOWN}: {'; '.join(unknown)}"
     waiting = list(waits_on)
@@ -488,6 +489,7 @@ def decide(  # noqa: PLR0913 - the stage and its observations beside where its p
     )
     reason = changes["reason"]
     recovery = None
+    unknown = ()
     matching_lock = not changes["changed"]
     if matching_lock or "recovery" in changes:
         assert lock_data is not None, "a matching or recoverable stage has a lock"
@@ -544,6 +546,8 @@ def decide(  # noqa: PLR0913 - the stage and its observations beside where its p
                 recovery = Recovery.PULL_OUTPUTS
         elif pullable and "recovery" in changes:
             recovery = changes["recovery"]
+        if recovery is not None:
+            unknown = undeclared.unknown
 
     row = None
     miss = None
@@ -564,26 +568,23 @@ def decide(  # noqa: PLR0913 - the stage and its observations beside where its p
                 reason = display.compose(
                     "{reason}; remote run cache: {detail}", reason=reason, detail=remote.detail
                 )
-    unknown = ()
     if row is not None:
         undeclared = observer.undeclared_change(stage.name, run_key, row.lock_data)
-        unknown = undeclared.unknown
-        if undeclared.changed is not None:
-            row, reason = None, undeclared.changed
-    if row is not None:
-        return make_decision(
-            stage.name,
-            "run_cache",
-            LOCAL_RUN_CACHE_REASON if row.source == "local" else REMOTE_RUN_CACHE_REASON,
-            force=force,
-            run_key=run_key,
-            params=params,
-            dep_hashes=hashes,
-            changes=changes,
-            source=row.source,
-            row=row,
-            unknown=unknown,
-        )
+        if undeclared.changed is None:
+            return make_decision(
+                stage.name,
+                "run_cache",
+                LOCAL_RUN_CACHE_REASON if row.source == "local" else REMOTE_RUN_CACHE_REASON,
+                force=force,
+                run_key=run_key,
+                params=params,
+                dep_hashes=hashes,
+                changes=changes,
+                source=row.source,
+                row=row,
+                unknown=undeclared.unknown,
+            )
+        reason = undeclared.changed
     return make_decision(
         stage.name,
         "run",
@@ -595,6 +596,7 @@ def decide(  # noqa: PLR0913 - the stage and its observations beside where its p
         changes=changes,
         miss=miss,
         recovery=recovery,
+        unknown=unknown,
     )
 
 

@@ -1055,7 +1055,11 @@ says that [it is not known](#what-is-not-known) whether something else changed.
 | An output of any stage, what lies in it, and the folders above it | No: declare it, and the DAG orders the two stages |
 | The file of a Python module the stage imports, and where Python looked for it | No: the code fingerprint covers it |
 | What the stage changed itself; a temporary file; a file of the project that `.pivotignore` names | No |
+| A folder that the stage made itself and then lists | Only what others add to it or remove from it |
 | The system and installed packages, a variable that only a library, an installed program or a compiled program outside of the project asks for, which program, library or module of a started program `PATH`, `LD_LIBRARY_PATH` or `PYTHONPATH` finds, a file's permissions, the network | No |
+| The time of a file, `os.path.getmtime("words.txt")` | No: only its content counts |
+| The size of a file that a started program asks for and does not read: `subprocess.run(["test", "-s", "words.txt"])`, where `words.txt` was empty and gets content | No: read the file, or declare it |
+| All variables at once, in a C program that goes through `environ[0]`, `environ[1]` and so on without `getenv` | No: give what it needs as a parameter |
 
 - A worker runs many stages, and a module keeps what it read at its import for each of them. So
   such a change also runs a stage that only came after in the same worker, and its reason says
@@ -1072,7 +1076,8 @@ says that [it is not known](#what-is-not-known) whether something else changed.
   somebody else removed then, or whose place another one took, also where a folder or a link above it
   was exchanged. Pivot misses an exchanged folder where a started program only listed names below it,
   or only asked whether something is there, and an entry inside it was added or removed after that and
-  before the stage ended.
+  before the stage ended: the stage runs `ls tables`, and meanwhile somebody does `mv other tables`
+  and `touch tables/new`.
 - For a list of names, and for whether something is there, Pivot cannot tell who made a link or moved
   a folder above it, nor a move from new permissions or times of the folder: a stage that does one of
   these itself in each run, and asks for one of these below it, runs each time. A file that it reads
@@ -1084,12 +1089,18 @@ says that [it is not known](#what-is-not-known) whether something else changed.
   [directory output](outputs.md#directory-outputs) and read them in a later stage.
 - Where somebody else puts another file in the place of one that the stage wrote, and the stage reads
   that one back, it runs again. Pivot misses it where they write into the stage's own file instead,
-  and the stage reads that back by the name it was written with.
+  and the stage reads that back by the name it was written with: the stage writes `own.txt`, somebody
+  does `echo 2 > own.txt`, and the stage reads `own.txt`.
 - A file that the stage itself removes is its own work: that it is gone starts nothing, also where
   the stage read it before.
 - A link that the stage itself makes or turns is its own work, but what it reads through that link is
   compared like any other file.
 - A file that `.pivotignore` names starts nothing, also where a stage reads it.
+- An output is known by where its folder leads as the stage ends. Where a link above it is turned
+  between two commands (`data/p` led to `old`, now to `new`), Pivot misses a later change in `old`,
+  which a stage read by that path.
+- A file in a folder that nobody may enter (`chmod 0 closed`) counts as changed each time, so the
+  stage that asks for it runs in each `pivot repro`.
 - `pivot repro`, its dry run, `pivot status` and `pivot verify` ask this question. The other
   commands decide as without the setting: plain `pivot commit` leaves a stage alone that only
   such a change would run, and `pivot commit NAME` records the outputs as current and forgets
@@ -1137,9 +1148,12 @@ Stage: train
   Reason: kept; it is not known whether something else it used changed: nobody watched the run that made this result, or its record is not here
 ```
 
-`pivot status` and `pivot verify` name each reason once, with the number of stages that have it. In
-JSON such a stage has the field `unknown`, the list of its reasons, beside the status `cached` or
-`passed`. A later run of the stage in which everything is heard takes it away
+`pivot status` and `pivot verify` name each reason once, with the number of stages that have it, and
+at most five of them. In JSON such a stage has the field `unknown`, the list of its reasons, beside
+the status `cached` or `passed`. A stage whose outputs only need a pull has it too:
+`pivot verify --allow-missing` counts that stage as passed and names the reason. What nobody heard
+in one stage can be kept by a module or a process of its worker, so stages that run later in the same
+worker name it as well, also where they never start that program. A later run of the stage in which everything is heard takes it away
 (`pivot repro --force NAME`). Of one result Pivot keeps the first three reasons and the number of the
 others.
 

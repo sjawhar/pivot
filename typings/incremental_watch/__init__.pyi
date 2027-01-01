@@ -9,6 +9,7 @@ class Record(TypedDict):
     links: list[str]
     dirs: list[str]
     made_in: dict[str, list[str]]
+    others_in: dict[str, list[str]]
     missed: list[str]
     unheard: list[str]
     earlier: list[str]

@@ -20,7 +20,7 @@ import cloudpickle
 import loky
 
 import pivot
-from pivot import config, display, exceptions, ignore, types
+from pivot import config, display, exceptions, ignore, types, view_finder
 from pivot.storage import cache, run_writes
 from pivot.types import FileHashEntry, UndeclaredAnswer, UndeclaredFind, UndeclaredUse
 
@@ -44,8 +44,8 @@ _SOURCE: Final = (
     "#subdirectory=tools/incremental/python"
 )
 _MISSING: Final = (
-    "core.watch_undeclared is on, and the package it needs, incremental-python, cannot be "
-    "imported: {}. Install it beside pivot, which builds it with Rust 1.98 or newer "
+    "core.watch_undeclared is on, and the package it needs, incremental-python, {}. Install this "
+    "one beside pivot, which builds it with Rust 1.98 or newer "
     f'(`uv pip install "incremental-python @ {_SOURCE}"`), or turn the setting off '
     "(`pivot config set core.watch_undeclared false`)."
 )
@@ -81,12 +81,17 @@ _TICK_NS: Final = 10_000_000
 
 
 def require_package() -> None:
-    """Raise ``ConfigValidationError`` unless the package the setting needs can be imported."""
+    """Raise ``ConfigValidationError`` unless the package the setting needs can be imported and its
+    records have all that is read here."""
     try:
         import incremental_python  # noqa: F401  # pyright: ignore[reportUnusedImport] - availability check
-        import incremental_watch  # noqa: F401  # pyright: ignore[reportUnusedImport] - availability check
+        import incremental_watch
     except ImportError as error:
-        raise exceptions.ConfigValidationError(_MISSING.format(error)) from error
+        why = f"cannot be imported: {error}"
+        raise exceptions.ConfigValidationError(_MISSING.format(why)) from error
+    if "missed_lines" not in incremental_watch.Record.__annotations__:  # the newest that is read
+        why = "is an older one, whose records lack what pivot reads"
+        raise exceptions.ConfigValidationError(_MISSING.format(why))
 
 
 def result_key(input_hash: str, output_hashes: Mapping[str, HashInfo]) -> str:
@@ -128,11 +133,18 @@ def _answers(
 ) -> list[_Answer]:
     """What is there now for each of ``questions``: a text, False where nothing is there, None
     where nobody can tell. ``of_file`` answers for the absolute path of a file where it can, and the
-    engine for the rest: of a variable's value it gives a digest."""
+    engine for the rest: of a variable's value it gives a digest. Pivot sets a hash seed for its
+    workers where the user set none (``view_finder.worker_environment``), so both are one answer."""
     import incremental_python
 
+    seed = view_finder.worker_environment(os.environ)["PYTHONHASHSEED"]
+    is_pivots_seed = seed == view_finder.WORKER_HASH_SEED
     answers: list[_Answer] = [
-        of_file(os.path.join(root, question["file"])) if "file" in question else None
+        of_file(os.path.join(root, question["file"]))
+        if "file" in question
+        else seed
+        if is_pivots_seed and question == {"variable": "PYTHONHASHSEED"}
+        else None
         for question in questions
     ]
     rest = [number for number, answer in enumerate(answers) if answer is None]
@@ -405,6 +417,8 @@ def _questions(
     for path in record["dirs"]:
         made = record["made_in"][path] if path in record["made_in"] else []
         found.append({"dir_without": [path, made]} if made else {"dir": path})
+    # A folder that the stage made and then listed: what others put there
+    found += [{"dir_without": [path, made]} for path, made in record["others_in"].items()]
     modules = _module_places(root, {*files, *record["links"]})
     return [
         *(
@@ -551,7 +565,7 @@ class _Declared(NamedTuple):
     inputs: set[str]
     outputs: set[str]
     above_outputs: set[str]
-    linked: dict[str, str]  # an output's folder that a link leads to, and where it led
+    links: dict[str, str]  # each link to a folder on the way to one of them, and where it led
     folders: dict[str, tuple[bool, bool]]  # of each folder asked about: in an output, in an input
 
 
@@ -706,7 +720,8 @@ class Asker:
         """The content that the file at each path of ``looks`` had when its stage left it with that
         look, None where it looks different by now. ``read`` is ``change``'s. Most files look as an
         earlier stage left them, and so have the content that they had then: only for the first of
-        these stages the coordinator looks at the file."""
+        these stages the coordinator looks at the file. What it read just now can be of a write
+        during that read, so it looks once more."""
         answers, others = dict[str, str | None](), list[str]()
         for path, look in looks.items():
             left = self._left.get((state_db.lmdb_path, path))
@@ -715,6 +730,10 @@ class Asker:
             else:
                 others.append(path)
         for path, found in self._contents(state_db, others).items():
+            is_read_now = found.unsaved is not None or not found.lasts
+            if is_read_now and _look(path) != found.look:
+                answers[path] = None
+                continue
             answers[path] = found.hash if found.look == looks[path] else None
             if found.unsaved is not None:
                 read.append(found.unsaved)
@@ -746,8 +765,6 @@ class Asker:
             looks.done.wait()
             if path in looks.contents:
                 found[path] = looks.contents[path]
-        if theirs and self._undisturbed() != at:  # since they looked
-            found |= self._contents(state_db, theirs)
         found |= self._contents(state_db, [path for path in theirs if path not in found])
         read.extend(one.unsaved for one in found.values() if one.unsaved is not None)
         return {path: one.hash for path, one in found.items()}
@@ -768,12 +785,9 @@ class Asker:
                 found[path] = _Content(None)
             else:
                 files[path] = file, now
-        try:
-            saved = state_db.get_many(list(files.values()))
-        except Exception:  # noqa: BLE001 - one that cannot be asked never fails a stage
-            saved = dict[str, str | None]()
+        saved = state_db.get_many(list(files.values()))
         for path, (file, now) in files.items():
-            content = saved.get(file)
+            content = saved[file]
             found[path] = (
                 self._read_content(file, now)
                 if content is None
@@ -799,11 +813,12 @@ class Asker:
 
     def _learn(self) -> _Declared:
         """What each stage of now declares: a mapped stage's instances join while a run or a walk is
-        under way. Where a link on the way to an output was turned since, all is learned again."""
+        under way. Where a link on the way to one of them was turned since, all is learned again."""
         both_names = functools.cache(_both_names)  # the stages share most of their files
+        walked = set[str]()
         with self._lock:
             known = self._declared
-            if any(os.path.realpath(folder) != led for folder, led in known.linked.items()):
+            if any(os.path.realpath(link) != led for link, led in known.links.items()):
                 known = _Declared(set(), set(), set(), set(), {}, {})
             for name in self._pipeline.list_stages():
                 if name in known.stages:
@@ -813,14 +828,18 @@ class Asker:
                 stage = self._pipeline.get_stage(name)
                 for ref in stage["deps"].values():
                     if ref.tag is types.ArtifactTag.INPUT:
-                        known.inputs.update(both_names(str(self._store.checkout(ref))))
+                        named, led = both_names(str(self._store.checkout(ref)))
+                        known.inputs.update((named, led))
+                        if named != led:  # a link to a file itself is not followed again
+                            folder = named if os.path.isdir(named) else os.path.dirname(named)
+                            known.links.update(_links_to(folder, walked))
                 for file in stage["code_deps"]:
                     known.inputs.update(both_names(os.path.join(self._root, file)))
                 for ref in stage["outs"]:
                     path = self._store.checkout(ref)
                     named, led = both_names(str(path.parent))
                     if named != led:
-                        known.linked[named] = led
+                        known.links.update(_links_to(named, walked))
                     for folder in (named, led):
                         known.outputs.add(os.path.join(folder, path.name))
                         known.above_outputs.update((folder, *_above(folder)))
@@ -852,6 +871,14 @@ class Asker:
         path = _path_of(find["question"])
         is_place = "variable" not in find["question"] and not os.path.isabs(path)
         return is_place and self._ignored.is_ignored(path)
+
+
+def _links_to(folder: str, walked: set[str]) -> dict[str, str]:
+    """Each link on the way to ``folder``, itself one of them, and where it leads. Not one in
+    ``walked``, which gets each place looked at: thousands of folders can lie behind one link."""
+    places = [place for place in (folder, *_above(folder)) if place not in walked]
+    walked.update(places)
+    return {place: os.path.realpath(place) for place in places if os.path.islink(place)}
 
 
 def _both_names(path: str) -> tuple[str, str]:

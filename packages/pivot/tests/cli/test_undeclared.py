@@ -21,8 +21,8 @@ import pytest
 
 from pivot import undeclared
 from pivot.storage import cache, state
-from pivot.types import UndeclaredFind, UndeclaredUse
-from tests import helpers
+from pivot.types import ArtifactTag, UndeclaredFind, UndeclaredUse
+from tests import buckets, helpers
 
 if TYPE_CHECKING:
     import pathlib
@@ -99,7 +99,7 @@ class _Project:
 
 @pytest.fixture
 def project(tmp_path: pathlib.Path) -> _Project:
-    made = _Project(tmp_path / "project", tmp_path / "home")
+    made = _Project(tmp_path / "project", tmp_path / "home", {"PYTHONHASHSEED": None})
     made.home.mkdir()
     (made.root / ".git").mkdir(parents=True)
     made.pivot("init")
@@ -199,6 +199,20 @@ def _set(variable: str) -> Callable[[_Project], object]:
             _set("LEVEL"),
             "the environment variable LEVEL",
             id="a-variable",
+        ),
+        pytest.param(
+            'os.environ["PYTHONHASHSEED"]',
+            {},
+            _set("PYTHONHASHSEED"),
+            "the environment variable PYTHONHASHSEED",
+            id="the-hash-seed-that-pivot-gives-it",
+        ),
+        pytest.param(
+            '(os.makedirs("own", exist_ok=True), open("own/a.txt", "w").close(), str(sorted(os.listdir("own"))))[2]',
+            {},
+            _change("own/b.txt"),
+            "own",
+            id="what-others-put-in-a-folder-it-made",
         ),
         pytest.param(
             'os.environ.setdefault("LEVEL", "1")[:0]',
@@ -514,33 +528,42 @@ def test_output_of_another_stage_is_not_compared(project: _Project) -> None:
     assert project.repro() == {}, "both outputs come back from the cache"
 
 
-def test_link_of_a_folder_with_outputs_turned_during_the_command_frees_the_old_place(
-    project: _Project,
+@pytest.mark.parametrize("declared", ["outs", "deps"])
+def test_link_of_a_declared_folder_turned_during_the_command_frees_the_old_place(
+    project: _Project, declared: str
 ) -> None:
-    """A stage reads ``old/b.txt`` by its own path. It is no output any more once ``data/p`` leads
-    elsewhere, also where the command looked at the outputs before that."""
+    """A stage reads ``old/b.txt`` by its own path, or an earlier one in its worker did. That is no
+    output and no input any more once ``data/p`` leads elsewhere, also where the command looked at
+    what the stages declare before that."""
     for folder in ("old", "new", "data"):
         (project.root / folder).mkdir(exist_ok=True)
     place = project.root / "data" / "p"
     place.symlink_to("../old", target_is_directory=True)
     read = project.write("old/b.txt", "1")
     made = helpers.registry_stage_info(print)
-    made["deps"], made["code_deps"] = {}, []
-    made["outs"] = [helpers.artifact_ref("p/b")]
+    made["deps"], made["outs"], made["code_deps"] = {}, [], []
+    bindings = dict[str, str]()
+    if declared == "outs":
+        made["outs"] = [helpers.artifact_ref("p/b")]
+    else:
+        made["deps"] = {"b": helpers.artifact_ref("b.txt", tag=ArtifactTag.INPUT)}
+        bindings["b.txt"] = "data/p/b.txt"
 
     def get_stage(_name: str) -> registry.RegistryStageInfo:
         return made
 
     pipeline = SimpleNamespace(list_stages=lambda: ["p/b"], get_stage=get_stage)
     asker = undeclared.Asker(
-        project.root, helpers.workspace_store(project.root, {}), cast("Any", pipeline)
+        project.root, helpers.workspace_store(project.root, bindings), cast("Any", pipeline)
     )
     content, _ = cache.hash_file(read)
-    find = UndeclaredFind(question={"file": "old/b.txt"}, answer=content, carried=False)
+    find = UndeclaredFind(
+        question={"file": "old/b.txt"}, answer=content, carried=declared == "deps"
+    )
     use = UndeclaredUse(result="one", finds=[find], unheard=[])
     with state.StateDB(project.root / ".pivot") as db:
         read.write_text("2")
-        assert asker.change([use], "one", db, []).changed is None, "an output of another stage"
+        assert asker.change([use], "one", db, []).changed is None, "another stage declares it"
         place.unlink()
         place.symlink_to("../new", target_is_directory=True)
         assert "old/b.txt changed" in str(asker.change([use], "one", db, []).changed)
@@ -719,6 +742,73 @@ def _repro_with_a_change_inside(project: _Project, change: Callable[[], object])
 def test_file_changed_while_the_stage_ran_runs_it_again(project: _Project) -> None:
     _repro_with_a_change_inside(project, lambda: project.write("tables/table.yaml", "2"))
     assert project.repro() == {"one": _reason("tables/table.yaml")}
+    assert project.repro() == {}
+
+
+_READER_AND_WRITER = """
+import time
+
+
+@stage
+def reader(a: str) -> str:
+    return a + open("table.txt").read()
+
+
+@stage
+def writer(b: str) -> str:
+    signs = pathlib.Path(tempfile.gettempdir())
+    while not (signs / "reads").exists():
+        time.sleep(0.02)
+    pathlib.Path("table.txt").write_text(b)
+    (signs / "written").touch()
+    return b
+
+
+with Pipeline("p") as pipeline:
+    reader(pipeline.input("a.txt"))
+    writer(pipeline.input("b.txt"))
+"""
+# In pivot's own process: stops as it has looked at the file and begins to read it
+_STOPS_IN_ITS_READ = """
+import pathlib
+import tempfile
+import time
+
+from pivot.storage import cache
+
+real = cache.is_unwritten
+
+
+def stops(now, then):
+    unwritten, signs = real(now, then), pathlib.Path(tempfile.gettempdir())
+    if now.st_ino == pathlib.Path("table.txt").stat().st_ino and not (signs / "written").exists():
+        (signs / "reads").touch()
+        while not (signs / "written").exists():
+            time.sleep(0.02)
+    return unwritten
+
+
+cache.is_unwritten = stops
+"""
+
+
+def test_file_that_another_stage_writes_while_pivot_reads_it_runs_the_stage_again(
+    project: _Project,
+) -> None:
+    """Pivot reads the file once its reader is over, and that is where the other stage writes."""
+    signs, patch = project.home / "signs", project.home / "patch"
+    signs.mkdir()
+    patch.mkdir()
+    (patch / "sitecustomize.py").write_text(_STOPS_IN_ITS_READ)
+    project.env.update({"TMPDIR": str(signs), "PYTHONPATH": str(patch)})
+    project.pivot("config", "set", "core.max_workers", "2")
+    project.write("data/raw/b.txt", "2")
+    project.write("table.txt", "1")
+    project.write_pipeline(_READER_AND_WRITER)
+    assert set(project.repro()) == {"reader", "writer"}
+    assert (signs / "reads").exists(), "pivot read the file while the writer ran"
+
+    assert project.repro() == {"reader": _reason("table.txt")}
     assert project.repro() == {}
 
 
@@ -1104,6 +1194,33 @@ def test_clone_keeps_every_stage(used_table: _Project, tmp_path: pathlib.Path) -
     assert clone.status()["one"]["unknown"] == list(undeclared.NO_RECORD.unknown)
 
 
+def test_clone_that_needs_a_pull_passes_and_says_that_not_all_is_known(
+    used_table: _Project, tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """`pivot verify --allow-missing` takes such a stage for one that is up to date."""
+    remote = buckets.s3_bucket(moto_services["s3"]).remote
+    used_table.env.update(remote.env)
+    used_table.pivot("config", "set", "remotes.origin", remote.url)
+    used_table.pivot("push")
+    clone = _Project(tmp_path / "clone", used_table.home, used_table.env)
+    left_behind = shutil.ignore_patterns("state.lmdb", "cache")
+    shutil.copytree(used_table.root, clone.root, ignore=left_behind)
+    for path in _outputs(clone):
+        path.unlink()
+
+    shown = clone.status()["one"]
+    assert (shown["outcome"], shown["recovery"]) == ("run", "pull_outputs")
+    assert _NOT_KNOWN not in shown["reason"], "why it runs is known"
+    said = clone.pivot("status").stdout + clone.pivot("status", "--explain").stdout
+    assert _NOT_KNOWN not in said, "nothing is kept without a pull"
+
+    why = list(undeclared.NO_RECORD.unknown)
+    (stage,) = json.loads(clone.pivot("verify", "--allow-missing", "--json").stdout)["stages"]
+    assert (stage["status"], stage["unknown"]) == ("passed", why)
+    said = clone.pivot("verify", "--allow-missing").stdout
+    assert f"For 1 passed stage {_NOT_KNOWN}:\n    1: {why[0]}\n" in said
+
+
 def test_no_commit_leaves_no_record(project: _Project) -> None:
     project.write("table.yaml", "1")
     project.write_pipeline(_ONE_STAGE.format(used='open("table.yaml").read()'))
@@ -1141,6 +1258,22 @@ def test_missing_package_stops_the_run(used_table: _Project) -> None:
         assert done.returncode != 0
         assert "core.watch_undeclared" in done.stderr
         assert "incremental-python" in done.stderr
+
+
+def test_older_package_stops_the_run(used_table: _Project) -> None:
+    """It hears less, and does not say so in its records."""
+    hidden = used_table.home / "hidden"
+    hidden.mkdir()
+    (hidden / "sitecustomize.py").write_text(
+        "import incremental_watch\ndel incremental_watch.Record.__annotations__['missed_lines']\n"
+    )
+    used_table.env["PYTHONPATH"] = str(hidden)
+
+    for command in ("repro", "status"):
+        done = used_table.pivot(command, exit_code=None)
+        assert done.returncode != 0
+        assert "an older one" in done.stderr
+        assert "uv pip install" in done.stderr
 
 
 def test_watch_that_cannot_start_is_said_once(project: _Project) -> None:

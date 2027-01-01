@@ -64,6 +64,8 @@ def _helper_engine(
     monkeypatch.setattr(python, "answers_now", answers_now, raising=False)
     monkeypatch.setattr(python, "watch_library", lambda: library, raising=False)
     monkeypatch.setattr(watch, "write_library", write_library, raising=False)
+    record = std_types.SimpleNamespace(__annotations__={"missed_lines": None})
+    monkeypatch.setattr(watch, "Record", record, raising=False)
     monkeypatch.setitem(sys.modules, "incremental_python", python)
     monkeypatch.setitem(sys.modules, "incremental_watch", watch)
 
@@ -411,11 +413,45 @@ def test_path_that_many_stages_declare_is_resolved_once(
     assert len(resolved) == len(set(resolved))
 
 
-@pytest.mark.parametrize("fault", ["another-write", "another-file", "gone", "not-read"])
+def test_link_above_many_inputs_is_followed_once_per_decision(
+    tmp_path: pathlib.Path,
+    db: state.StateDB,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+) -> None:
+    """Every decision asks where the links lead by now, and a data folder can hold thousands."""
+    _helper_engine(monkeypatch)
+    (tmp_path / "disk").mkdir()
+    (tmp_path / "data").symlink_to(tmp_path / "disk", target_is_directory=True)
+    folders = [f"data/raw/{number}" for number in range(20)]
+    for folder in folders:
+        (tmp_path / folder).mkdir(parents=True)
+    stage = helpers.registry_stage_info(_helper_asker)
+    stage["deps"] = {
+        folder: helpers.artifact_ref(f"{number}.txt", tag=ArtifactTag.INPUT)
+        for number, folder in enumerate(folders)
+    }
+    bindings = {f"{number}.txt": f"{folder}/a.txt" for number, folder in enumerate(folders)}
+    pipeline: Any = std_types.SimpleNamespace(
+        list_stages=lambda: ["one"], get_stage={"one": stage}.__getitem__
+    )
+    asker = undeclared.Asker(tmp_path, helpers.workspace_store(tmp_path, bindings), pipeline)
+    use = UndeclaredUse(result="this", finds=[], unheard=[])
+    asker.change([use], "this", db, [])
+
+    real = mocker.spy(os.path, "realpath")
+    asker.change([use], "this", db, [])
+    assert [str(call.args[0]) for call in real.call_args_list] == [str(tmp_path / "data")]
+
+
+@pytest.mark.parametrize(
+    "fault", ["another-write", "another-file", "gone", "not-read", "before-its-read", "in-its-read"]
+)
 def test_file_that_looks_different_once_it_is_read_is_not_known(
     tmp_path: pathlib.Path, db: state.StateDB, monkeypatch: pytest.MonkeyPatch, fault: str
 ) -> None:
-    """Between the end of the stage and the read of the file, whatever its size and its time."""
+    """Between the end of the stage and the end of the read, whatever its size and its time. Nor is
+    it known for the next stage that left the file with that look."""
     _helper_engine(monkeypatch)
     table, other = tmp_path / "table.bin", tmp_path / "other.bin"
     table.write_text("1")
@@ -431,11 +467,30 @@ def test_file_that_looks_different_once_it_is_read_is_not_known(
         other.replace(table)
     elif fault == "gone":
         table.unlink()
-    else:
+    elif fault == "not-read":
         monkeypatch.setattr(cache, "hash_file", _helper_fault)
+    else:
+        time.sleep(0.02)  # past the clock's tick
+        real_contents, real_read = cache._hash_contents, os.read
 
-    finds, _ = _helper_settled(_helper_asker(tmp_path), db, find)
-    assert finds == [_helper_find("table.bin", None)]
+        def written_first(*args: Any) -> tuple[str, bool]:
+            table.write_text("2")
+            return real_contents(*args)
+
+        def written_once_it_began(descriptor: int, size: int) -> bytes:
+            begun = real_read(descriptor, 0)
+            table.write_text("2")
+            return begun + real_read(descriptor, size)
+
+        if fault == "before-its-read":
+            monkeypatch.setattr(cache, "_hash_contents", written_first)
+        else:
+            monkeypatch.setattr(os, "read", written_once_it_began)
+
+    asker = _helper_asker(tmp_path)
+    for _stage in range(2):
+        finds, _ = _helper_settled(asker, db, find)
+        assert finds == [_helper_find("table.bin", None)]
 
 
 def test_only_a_file_with_a_content_has_a_look(tmp_path: pathlib.Path) -> None:
@@ -461,6 +516,7 @@ def _helper_record(**planned: Any) -> incremental_watch.Record:
         "links": [],
         "dirs": [],
         "made_in": {},
+        "others_in": {},
         "missed": [],
         "unheard": [],
         "earlier": [],
