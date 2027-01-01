@@ -40,7 +40,7 @@ _logger = logging.getLogger(__name__)
 
 # No index has the package yet. The repository's group `watch` names the same source.
 _SOURCE: Final = (
-    "https://github.com/cybermonklabs/legion/archive/644161d22cd64641962b27c1c936805f51b17a31.tar.gz"
+    "https://github.com/cybermonklabs/legion/archive/ddf8093cffd261bb0a4fbb685ba54a5da4a71236.tar.gz"
     "#subdirectory=tools/incremental/python"
 )
 _MISSING: Final = (
@@ -195,7 +195,7 @@ class _Worker(NamedTuple):
 
     watch: Watch
     scratch: str  # the notes of the stage that runs
-    temporary: tuple[str, ...]  # below these, every name is another one in each session
+    temporary: tuple[str, ...]  # in these, every name is another one in each session
     variables: dict[str, _Answer]  # what it was started with: each later value is its own doing
 
 
@@ -417,15 +417,16 @@ def _questions(
     for path in record["dirs"]:
         made = record["made_in"][path] if path in record["made_in"] else []
         found.append({"dir_without": [path, made]} if made else {"dir": path})
-    # A folder that the stage made and then listed: what others put there
-    found += [{"dir_without": [path, made]} for path, made in record["others_in"].items()]
+    # A folder that the stage made and then listed: what others put there. That it is gone is no
+    # change, since the stage makes it again
+    found += [{"others_in": [path, made]} for path, made in record["others_in"].items()]
     modules = _module_places(root, {*files, *record["links"]})
     return [
         *(
             question
             for question in found
             if (path := _path_of(question)) not in modules
-            if not path.startswith(temporary) and _is_text(path)
+            if not os.path.join(path, "").startswith(temporary) and _is_text(path)
         ),
         # What its own code asked for, and what a script of the project that it started names.
         *(
@@ -480,7 +481,7 @@ def _then(
     ``_last_move``."""
     ((kind, _),) = question.items()
     path = _path_of(question)
-    if kind in ("dir", "dir_without"):
+    if kind in ("dir", "dir_without", "others_in"):
         if path in record["found_in"]:
             names = record["found_in"][path]
             return False if names is None else names
@@ -847,12 +848,14 @@ class Asker:
             return known
 
     def _is_compared(self, find: UndeclaredFind, declared: _Declared) -> bool:
-        """Whether nobody else answers for ``find``: not an output of a stage, what lies in one or
-        a folder above one, which the run itself writes; and not an input of a stage that only
-        what ran before in the same worker took."""
+        """Whether nobody else answers for ``find``: not an output of a stage, also while it is
+        written, what lies in one or a folder above one, which the run itself writes; and not an
+        input of a stage that only what ran before in the same worker took."""
         if "variable" in find["question"]:
             return True
         path = os.path.normpath(os.path.join(self._root, _path_of(find["question"])))
+        if f"{os.sep}{run_writes.STAGED}" in path:
+            return False
         folder = os.path.dirname(path)
         known = declared.folders.get(folder)  # a stage can have read each of its files
         if known is None:

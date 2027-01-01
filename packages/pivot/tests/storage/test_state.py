@@ -2242,7 +2242,9 @@ def test_malformed_undeclared_use_is_dropped_and_hides_no_other(
     tmp_path: pathlib.Path, malformed: object
 ) -> None:
     pair = {"question": {"dir_without": ["extra", ["made.txt"]]}, "answer": None, "carried": True}
-    whole = {"result": "r0", "finds": [{**_FIND, "answer": False}, pair], "unheard": ["a program"]}
+    others = {"question": {"others_in": ["own", []]}, "answer": "none", "carried": False}
+    finds = [{**_FIND, "answer": False}, pair, others]
+    whole = {"result": "r0", "finds": finds, "unheard": ["a program"]}
     with state.StateDB(tmp_path) as db:
         _helper_store_uses(db, json.dumps({"version": 2, "uses": [malformed, whole]}).encode())
         assert db.get_undeclared_uses("one") == [whole]

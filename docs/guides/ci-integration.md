@@ -119,8 +119,8 @@ or null when inputs are unknown. With `core.watch_undeclared` on, a `cached`
 entry has `unknown`, a list of reasons, where nobody knows whether something
 else that the stage used changed
 ([What is not known](../concepts/caching.md#what-is-not-known)); so has an
-entry with `recovery`, and a `passed` stage of `pivot verify --json`, also with
-`--allow-missing`. A mapped stage waiting to expand keeps
+entry with the outcome `run` and a `recovery`, and a `passed` stage of
+`pivot verify --json`, also with `--allow-missing`. A mapped stage waiting to expand keeps
 `status: "not_expanded"`, with `outcome: "waits"` and `run_key: null`.
 An orphaned row has neither decision field.
 

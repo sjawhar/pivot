@@ -499,7 +499,7 @@ def _is_undeclared_find(value: object) -> bool:
     if not _is_dict_of(question, object) or len(question) != 1:
         return False
     ((kind, of),) = question.items()
-    if kind == "dir_without":
+    if kind in ("dir_without", "others_in"):
         is_asked = (
             _is_list_of(of, object)
             and len(of) == 2

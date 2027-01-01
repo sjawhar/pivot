@@ -86,6 +86,7 @@ from pivot.storage import (
     lock,
     naming,
     ownership,
+    run_writes,
     stage_files,
     state,
 )
@@ -2593,11 +2594,11 @@ def _staging_path(ref: types.ArtifactRef, output_path: pathlib.Path) -> pathlib.
     so the rename into place is atomic. A directory output's staging directory is created here,
     empty.
     """
-    candidate = output_path.with_name(f".pivot-staged.{output_path.name}")
+    candidate = output_path.with_name(f"{run_writes.STAGED}.{output_path.name}")
     count = 0
     while candidate.exists() or candidate.is_symlink():
         count += 1
-        candidate = output_path.with_name(f".pivot-staged-{count}.{output_path.name}")
+        candidate = output_path.with_name(f"{run_writes.STAGED}-{count}.{output_path.name}")
     with stage_io.PIVOT_IO:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         if ref.tag is types.ArtifactTag.DIRECTORY:

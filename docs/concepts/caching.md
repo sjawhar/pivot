@@ -1037,7 +1037,7 @@ Elsewhere, this builds it from its source, with Rust 1.98 or newer. On a machine
 x86-64, C code and started programs are not heard:
 
 ```bash
-uv pip install "incremental-python @ https://github.com/cybermonklabs/legion/archive/644161d22cd64641962b27c1c936805f51b17a31.tar.gz#subdirectory=tools/incremental/python"
+uv pip install "incremental-python @ https://github.com/cybermonklabs/legion/archive/ddf8093cffd261bb0a4fbb685ba54a5da4a71236.tar.gz#subdirectory=tools/incremental/python"
 ```
 
 The setting can only add a run: a stage
@@ -1054,8 +1054,8 @@ says that [it is not known](#what-is-not-known) whether something else changed.
 | One of these that only an import, or an earlier stage in the same worker, asked for | Yes, unless a stage declares it as an input |
 | An output of any stage, what lies in it, and the folders above it | No: declare it, and the DAG orders the two stages |
 | The file of a Python module the stage imports, and where Python looked for it | No: the code fingerprint covers it |
-| What the stage changed itself; a temporary file; a file of the project that `.pivotignore` names | No |
-| A folder that the stage made itself and then lists | Only what others add to it or remove from it |
+| What the stage changed itself; a temporary file, and which ones there are; a file of the project that `.pivotignore` names | No |
+| A folder that the stage made itself and then lists | Only what others add to it or remove from it, and not even that where the stage first removes the folder (`shutil.rmtree`) |
 | The system and installed packages, a variable that only a library, an installed program or a compiled program outside of the project asks for, which program, library or module of a started program `PATH`, `LD_LIBRARY_PATH` or `PYTHONPATH` finds, a file's permissions, the network | No |
 | The time of a file, `os.path.getmtime("words.txt")` | No: only its content counts |
 | The size of a file that a started program asks for and does not read: `subprocess.run(["test", "-s", "words.txt"])`, where `words.txt` was empty and gets content | No: read the file, or declare it |
@@ -1093,6 +1093,11 @@ says that [it is not known](#what-is-not-known) whether something else changed.
   does `echo 2 > own.txt`, and the stage reads `own.txt`.
 - A file that the stage itself removes is its own work: that it is gone starts nothing, also where
   the stage read it before.
+- What others add to a folder that the stage makes starts nothing where the stage makes it under
+  another name and renames it (`os.rename("made.tmp", "made")`), or removes it at its end.
+- Two stages that keep one folder, remove each file in it, write their own and then list it start
+  each other each time. Remove the folder itself (`shutil.rmtree`) and make it again, or give each
+  stage a folder of its own.
 - A link that the stage itself makes or turns is its own work, but what it reads through that link is
   compared like any other file.
 - A file that `.pivotignore` names starts nothing, also where a stage reads it.

@@ -12,10 +12,13 @@ import contextlib
 import importlib
 import os
 import threading
-from typing import TYPE_CHECKING, final
+from typing import TYPE_CHECKING, Final, final
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
+
+STAGED: Final = ".pivot-staged"
+"""How the name of an output begins while its stage writes it, beside the output's own place."""
 
 # The most batches, and the most paths, the log keeps (`writes_since`): a long watch session
 # writes without end, and a reader whose answer predates the oldest batch kept reads it again.

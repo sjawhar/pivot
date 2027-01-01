@@ -230,6 +230,8 @@ def test_fault_of_the_engine_decides_as_with_the_setting_off(
         pytest.param("data/skip/one.txt", False, False, id="an-output"),
         pytest.param("data/skip/one.txt/part", False, False, id="in-an-output"),
         pytest.param("data/skip", False, False, id="the-folder-of-an-output"),
+        pytest.param("data/skip/.pivot-staged.one.txt", False, False, id="an-output-in-the-making"),
+        pytest.param("data/skip/.pivot-staged-1.two/part", False, False, id="in-one-in-the-making"),
         pytest.param("data/skip/one.txt-more", True, True, id="a-name-that-begins-alike"),
     ],
 )

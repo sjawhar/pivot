@@ -302,6 +302,12 @@ def test_change_of_something_undeclared_runs_the_stage(
             id="a-temporary-file",
         ),
         pytest.param(
+            "str(os.listdir(tempfile.gettempdir()))[:0]",
+            {},
+            _change("../tmp/new.txt"),
+            id="the-temporary-folder",
+        ),
+        pytest.param(
             r'str([os.path.exists(b"no-\xff-text"), os.environb.get(b"NO\xffTEXT")])',
             {},
             _change(os.fsdecode(b"no-\xff-text")),
@@ -494,6 +500,21 @@ def test_file_of_an_imported_module_is_left_to_the_fingerprint(project: _Project
     assert project.repro() == {}
 
 
+_TWO_THAT_USE_NOTHING = """
+@stage
+def a(a: str) -> str:
+    return a
+
+
+@stage
+def b(b: str) -> str:
+    return b
+
+
+with Pipeline("p") as pipeline:
+    a(pipeline.input("a.txt"))
+    b(pipeline.input("b.txt"))
+"""
 _A_MAKES_WHAT_B_READS = """
 @stage
 def a(a: str) -> str:
@@ -742,6 +763,111 @@ def _repro_with_a_change_inside(project: _Project, change: Callable[[], object])
 def test_file_changed_while_the_stage_ran_runs_it_again(project: _Project) -> None:
     _repro_with_a_change_inside(project, lambda: project.write("tables/table.yaml", "2"))
     assert project.repro() == {"one": _reason("tables/table.yaml")}
+    assert project.repro() == {}
+
+
+_SHARED_FOLDER = """
+import shutil
+
+
+@stage
+def one(a: str) -> str:
+    {one}
+    pathlib.Path("work/one.txt").write_text(a)
+    return str(sorted(os.listdir("work")))
+
+
+@stage
+def two(one: str) -> str:
+    {two}
+    return one
+
+
+with Pipeline("p") as pipeline:
+    two(one(pipeline.input("a.txt")))
+"""
+_MAKES = 'os.makedirs("work", exist_ok=True)'
+_EMPTIES = 'shutil.rmtree("work", ignore_errors=True); os.makedirs("work")'
+_LISTS = 'pathlib.Path("work/two.txt").write_text("2"); one += str(sorted(os.listdir("work")))'
+_IN_A_SCRIPT = (
+    'subprocess.check_output(["sh", "-c", "rm -rf work; mkdir work; touch work/{}; ls work"])'
+)
+
+
+_SIDE_BY_SIDE = """
+import shutil
+import time
+
+
+def made_and_listed(own: str, other: str) -> str:
+    if EMPTIES:
+        shutil.rmtree("work", ignore_errors=True)
+    os.makedirs("work", exist_ok=True)
+    pathlib.Path("work", own).touch()
+    signs = pathlib.Path(tempfile.gettempdir())
+    (signs / own).touch()
+    latest = time.monotonic() + 3  # the other one may not run this time
+    while not (signs / other).exists() and time.monotonic() < latest:
+        time.sleep(0.02)
+    return str(sorted(os.listdir("work")))[:0]
+
+
+@stage
+def one(a: str) -> str:
+    return a + made_and_listed("one.txt", "two.txt")
+
+
+@stage
+def two(a: str) -> str:
+    return a + made_and_listed("two.txt", "one.txt")
+
+
+with Pipeline("p") as pipeline:
+    one(pipeline.input("a.txt"))
+    two(pipeline.input("a.txt"))
+"""
+
+
+@pytest.mark.parametrize("empties", [False, True])
+def test_stages_that_share_a_folder_side_by_side_come_to_rest(
+    project: _Project, empties: bool
+) -> None:
+    """Each can see what the other one puts there meanwhile, and take it away."""
+    signs = project.home / "signs"
+    signs.mkdir()
+    project.env["TMPDIR"] = str(signs)
+    project.pivot("config", "set", "core.max_workers", "2")
+    project.write_pipeline(f"EMPTIES = {empties}\n{_SIDE_BY_SIDE}")
+    ran = list[dict[str, str]]()
+    for _command in range(5):
+        for sign in signs.glob("*.txt"):
+            sign.unlink()
+        ran.append(project.repro())
+    assert ran[0].keys() == {"one", "two"}
+    assert ran[-2:] == [{}, {}], ran
+
+
+@pytest.mark.parametrize(
+    ("one", "two", "again"),
+    [
+        pytest.param(_MAKES, 'shutil.rmtree("work")', set[str](), id="the-later-one-removes-it"),
+        # The first run found nothing to remove there, so what the other one left counts once
+        pytest.param(_EMPTIES, f"{_EMPTIES}; {_LISTS}", {"one"}, id="each-one-empties-it"),
+        pytest.param(
+            _IN_A_SCRIPT.format("one.txt"),
+            _IN_A_SCRIPT.format("two.txt"),
+            {"one"},
+            id="a-script-of-each-one-empties-it",
+        ),
+    ],
+)
+def test_stages_that_share_a_folder_that_they_make_do_not_start_each_other(
+    project: _Project, one: str, two: str, again: set[str]
+) -> None:
+    project.write_pipeline(_SHARED_FOLDER.format(one=one, two=two))
+    assert set(project.repro()) == {"one", "two"}
+    assert set(project.repro()) == again
+    assert project.repro() == {}
     assert project.repro() == {}
 
 
@@ -1298,7 +1424,7 @@ def test_library_that_no_worker_can_load_is_said_once(project: _Project) -> None
     )
     project.env["PYTHONPATH"] = str(patch)
     project.write("data/raw/b.txt", "1")
-    project.write_pipeline(_A_MAKES_WHAT_B_READS)
+    project.write_pipeline(_TWO_THAT_USE_NOTHING)
 
     done = project.pivot("repro")
     assert (done.stdout + done.stderr).count("core.watch_undeclared is on") == 1
