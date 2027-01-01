@@ -944,7 +944,9 @@ With `core.watch_undeclared` on, steps 4 and 5 and the recovery of a waiting sta
 ask one question more before they keep a result: whether something its run used and
 the stage does not declare has changed
 ([What a stage uses and does not declare](#what-a-stage-uses-and-does-not-declare)).
-If so, the stage gives `run`, with that reason, and reads no row.
+If so, the stage gives `run`, with that reason, and reads no row. Where nobody knows all that the
+run used, the outcome stays as it is, and its reason says that
+([What is not known](#what-is-not-known)).
 
 Incremental stages, unsafe fingerprints, outputs the run cache does not restore
 (such as metrics), and source-trust rerun marks make rows ineligible. Force
@@ -1035,47 +1037,113 @@ Elsewhere, this builds it from its source, with Rust 1.98 or newer. On a machine
 x86-64, C code and started programs are not heard:
 
 ```bash
-uv pip install "incremental-python @ https://github.com/cybermonklabs/legion/archive/799fa8430393b28608bd0dad22304dd31acdc5d0.tar.gz#subdirectory=tools/incremental/python"
+uv pip install "incremental-python @ https://github.com/cybermonklabs/legion/archive/ddf8093cffd261bb0a4fbb685ba54a5da4a71236.tar.gz#subdirectory=tools/incremental/python"
 ```
 
 The setting can only add a run: a stage
 that runs without the setting runs with it too. The record belongs to one result of the stage, in
 the state database of the project where the stage ran, so a clone, a result from a remote and a
-result from before the setting was on have none, and nothing more is compared for them.
+result from before the setting was on have none, and nothing more is compared for them. Pivot then
+says that [it is not known](#what-is-not-known) whether something else changed.
 
 | The stage used | Its change runs the stage |
 |---|---|
 | A file, a folder's list of names, or whether something is there, also from a program it started | Yes |
 | An environment variable that the project's own code asks for | Yes: the value Pivot was started with, not one that the code set itself |
+| An environment variable that a script or a compiled program of the project asks for, which the stage starts: `$LEVEL`, `os.environ["LEVEL"]`, `getenv("LEVEL")` | Yes, unless the stage gives it to the script itself (`env={...}`) |
 | One of these that only an import, or an earlier stage in the same worker, asked for | Yes, unless a stage declares it as an input |
 | An output of any stage, what lies in it, and the folders above it | No: declare it, and the DAG orders the two stages |
 | The file of a Python module the stage imports, and where Python looked for it | No: the code fingerprint covers it |
-| What the stage changed itself; a temporary file; a file of the project that `.pivotignore` names | No |
-| The system and installed packages, a variable that only a library or a started program asks for, which program, library or module of a started program `PATH`, `LD_LIBRARY_PATH` or `PYTHONPATH` finds, a file's permissions, the network | No |
+| What the stage changed itself; a temporary file, and which ones there are; a file of the project that `.pivotignore` names | No |
+| A folder that the stage made itself and then lists | Only what others add to it or remove from it, and not even that where the run that made the result first removed the folder (`shutil.rmtree`), or a link in its place |
+| The system and installed packages, a variable that only a library, an installed program or a compiled program outside of the project asks for, which program, library or module of a started program `PATH`, `LD_LIBRARY_PATH` or `PYTHONPATH` finds, a file's permissions, the network | No |
+| The time of a file, `os.path.getmtime("words.txt")` | No: only its content counts |
+| The size of a file that a started program asks for and does not read: `subprocess.run(["test", "-s", "words.txt"])`, where `words.txt` was empty and gets content | No: read the file, or declare it |
+| All variables at once, in a C program that goes through `environ[0]`, `environ[1]` and so on without `getenv` | No: give what it needs as a parameter |
 
 - A worker runs many stages, and a module keeps what it read at its import for each of them. So
   such a change also runs a stage that only came after in the same worker, and its reason says
   so. Which stages these are differs from run to run.
+- Which variables a script asks for, Pivot finds in the text: of the command, and of each file of
+  code in the project, up to 1 MiB, that the started program read. So one in a line that did not run
+  counts too, and one whose name the script puts together, `os.environ["LE" + "VEL"]`, does not. A
+  name without a capital letter counts where the variable was set as the stage ran.
 - A file that is gone counts as changed: the stage runs, and its own code may fail.
 - Pivot reads such a file as it reads an input ([File Change Detection](#file-change-detection)):
   once for each of its states, however many stages used it, and not again while its size, its times
   and its inode are the same.
 - A file that changed while the stage ran counts as changed at the next run. So does one that
   somebody else removed then, or whose place another one took, also where a folder or a link above it
-  was exchanged. Pivot misses an exchanged folder where an entry inside it was added or removed after
-  that and before the stage ended.
-- Pivot cannot tell who made a link or moved a folder, nor a move from new permissions or times of
-  the folder: a stage that does one of these itself in each run, and reads below it what it neither
-  made nor declares, runs each time.
-- A stage that writes a file and then reads it by way of a link to its folder (`runs/1/x.txt`, read
-  as `latest/x.txt`) runs each time, where it does not without the setting. Read the file by the
-  name it was written with, or return the files as a
+  was exchanged. Pivot misses an exchanged folder where a started program only listed names below it,
+  or only asked whether something is there, and an entry inside it was added or removed after that and
+  before the stage ended: the stage runs `ls tables`, and meanwhile somebody does `mv other tables`
+  and `touch tables/new`.
+- For a list of names, and for whether something is there, Pivot cannot tell who made a link or moved
+  a folder above it, nor a move from new permissions or times of the folder: a stage that does one of
+  these itself in each run, and asks for one of these below it, runs each time. A file that it reads
+  there is compared by its content.
+- A stage can write a file and then read it by way of a link to its folder (`runs/1/x.txt`, read as
+  `latest/x.txt`). It runs each time only where Pivot cannot tell that all in the file is the stage's
+  own work, as after a write through a memory map, or where another stage turns the same link to a
+  folder of its own. Read the file by the name it was written with, or return the files as a
   [directory output](outputs.md#directory-outputs) and read them in a later stage.
+- Where somebody else puts another file in the place of one that the stage wrote, and the stage reads
+  that one back, it runs again. Pivot misses it where they write into the stage's own file instead,
+  and the stage reads that back by the name it was written with: the stage writes `own.txt`, somebody
+  does `echo 2 > own.txt`, and the stage reads `own.txt`.
 - A file that the stage itself removes is its own work: that it is gone starts nothing, also where
   the stage read it before.
+- A stage can look for something and then make or remove it itself, or by a program it starts. What
+  it found then starts nothing: `if not os.path.exists("out.db"): create("out.db")`. Nor does what a
+  look found first, where the same line looks again until others change it
+  (`while os.path.exists("lock"): time.sleep(1)`), or what others make just before a started program
+  asks whether it is there, and remove just after.
+- What others add to a folder that the stage makes starts nothing where the stage makes it under
+  another name and renames it (`os.rename("made.tmp", "made")`), or removes it at its end.
+- What a started program lists in a folder starts nothing where the stage then removes that folder
+  and makes it again: `ls inbox; rm -rf inbox; mkdir inbox`. List it in Python.
+- Two stages that keep one folder, remove each file in it, write their own and then list it start
+  each other each time. Remove the folder itself (`shutil.rmtree`) and make it again, or give each
+  stage a folder of its own.
+- So do two stages that empty one folder with a started program, and make and list it in Python. One
+  has this, the other one the same with `two.txt`:
+
+    ```python
+    subprocess.run(["rm", "-rf", "work"])
+    os.makedirs("work")
+    open("work/one.txt", "w").close()
+    os.listdir("work")
+    ```
+
+    Remove the folder in Python (`shutil.rmtree("work")`), or give each stage a folder of its own.
+
+- So do two stages that make one folder anew, in any way, and look for a file of the other one there:
+  `os.path.exists("work/two.txt")`. Here only a folder for each stage helps.
+
+- A stage that only reads a SQLite database with a write-ahead log, or lists its folder, runs each
+  time where its connection stays open until the worker ends: SQLite removes the files of the log
+  only then, after Pivot noted what the stage used.
+
+    ```python
+    @functools.cache
+    def connection():
+        found = sqlite3.connect("db/notes.db")
+        found.execute("PRAGMA journal_mode=WAL")
+        return found
+    ```
+
+    Open the connection in the stage itself, without the cache, and close it there.
+
+- A stage that lists the temporary directory runs each time where that lies in the project
+  (`TMPDIR=tmp`).
 - A link that the stage itself makes or turns is its own work, but what it reads through that link is
   compared like any other file.
 - A file that `.pivotignore` names starts nothing, also where a stage reads it.
+- An output is known by where its folder leads as the stage ends. Where a link above it is turned
+  between two commands (`data/p` led to `old`, now to `new`), Pivot misses a later change in `old`,
+  which a stage read by that path.
+- A file in a folder that nobody may enter (`chmod 0 closed`) counts as changed each time, so the
+  stage that asks for it runs in each `pivot repro`.
 - `pivot repro`, its dry run, `pivot status` and `pivot verify` ask this question. The other
   commands decide as without the setting: plain `pivot commit` leaves a stage alone that only
   such a change would run, and `pivot commit NAME` records the outputs as current and forgets
@@ -1084,7 +1152,8 @@ result from before the setting was on have none, and nothing more is compared fo
   stage declares.
 - A stage whose own code asks for every file under which Python would look for a module (`m.py`,
   `m.so` and the other suffixes of a compiled module) looks like an import of it, so a change of
-  these files starts nothing.
+  these files starts nothing. Nor does a module that somebody adds later where the stage looked for
+  it by a name that it puts together: `importlib.util.find_spec("plug" + "in")`.
 - In each worker the watch holds two of the tool numbers of Python's `sys.monitoring`: 4 and 5, or 3
   where one of these is taken. Debuggers, coverage and profilers use 0, 1 and 2. A stage that asks
   for a number of the watch gets it and runs as without the setting. Pivot then no longer knows
@@ -1095,9 +1164,46 @@ result from before the setting was on have none, and nothing more is compared fo
   runs no programs, or where the package raises an error, the stages run as without the setting,
   and one warning says so.
 - C code and started programs are heard through a library that is loaded into them. What a program
-  used that cannot load it, such as a statically linked one, starts nothing, and no warning says
-  so. The same holds for all C code and programs of a worker where that library fails to load. What
-  the stage's Python code opens itself still counts.
+  used that cannot load it, such as a statically linked one, starts nothing, and is
+  [not known](#what-is-not-known). The same holds for all C code and programs of a worker where that
+  library fails to load, and one warning in the run says so. What the stage's Python code opens
+  itself still counts.
+
+#### What is not known
+
+Pivot cannot always know all that the run of a result used:
+
+- Nobody hears a program that is linked without the C library, C code that calls the kernel itself,
+  or a process that C code forks. One that Python forks, as `multiprocessing` does, is heard.
+- A stage that takes all environment variables at once (`os.environ.copy()`) does not say which of
+  them it needs, one that uses the network does not say what came back, and one that asks for the
+  end of a file it appends to (`open("runs.log", "a").tell()`) depends on what was there.
+- Nobody watched a run with the setting off. The record of a run on another machine is not here, nor
+  is it in a clone, or after `pivot commit` recorded the outputs.
+
+Such a stage is kept where all that is known is unchanged: that something is not known never runs a
+stage. But no command calls it unchanged:
+
+```console
+$ pivot status --explain
+Stage: train
+  Status: SKIP
+  Reason: kept; it is not known whether something else it used changed: nobody watched the run that made this result, or its record is not here
+```
+
+`pivot status` and `pivot verify` name each reason once, with the number of stages that have it, and
+at most five of them. In JSON such a stage has the field `unknown`, the list of its reasons, beside
+the status `cached` or `passed`. A stage whose outputs only need a pull has it too:
+`pivot verify --allow-missing` counts that stage as passed and names the reason. What nobody heard
+in one stage can be kept by a module or a process of its worker, so stages that run later in the same
+worker name it as well, also where they never start that program. A later run of the stage in which everything is heard takes it away
+(`pivot repro --force NAME`). Of one result Pivot keeps the first three reasons and the number of the
+others.
+
+Two things are left out. A stage that asks for the number of a line of its source, as a logged
+traceback does: an edit that only moves lines runs nothing. And a library that a stage set up with
+something it read, and that a later stage in the same worker uses (`random.seed(...)` in one stage,
+`random.random()` in the next): each later stage of the worker would have to say so.
 
 ### Missing files and read objects
 

@@ -75,7 +75,17 @@ import click.testing
 import pytest
 import yaml
 
-from pivot import cli, compose, config, decision_inputs, expansion, loaders, registry, stage_code
+from pivot import (
+    cli,
+    compose,
+    config,
+    decision_inputs,
+    expansion,
+    loaders,
+    registry,
+    stage_code,
+    undeclared,
+)
 from pivot import state_dir as state_dir_mod
 from pivot import status as status_mod
 from pivot.cli import helpers as cli_helpers
@@ -617,6 +627,7 @@ def _helper_settle_all(
     cached = set[str]()
     order = list(started.execution_order)
     state_dbs = decision_inputs.StateDBs()
+    asker = undeclared.asker(root, store_mod.store_from_spec(spec), pipeline)
     try:
         for position, name in enumerate(order):
             if name in templates:
@@ -656,6 +667,7 @@ def _helper_settle_all(
                     remote_unreachable=threading.Event(),
                     producers=producers,
                     read_dbs=state_dbs,
+                    asker=asker,
                 )
             except Exception as error:  # noqa: BLE001 - the engine fails the stage with it
                 recorder.failures[name] = error

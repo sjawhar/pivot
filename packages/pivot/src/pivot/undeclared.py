@@ -20,9 +20,9 @@ import cloudpickle
 import loky
 
 import pivot
-from pivot import config, exceptions, ignore, types
-from pivot.storage import cache
-from pivot.types import FileHashEntry, UndeclaredFind, UndeclaredUse
+from pivot import config, display, exceptions, ignore, types, view_finder
+from pivot.storage import cache, run_writes
+from pivot.types import FileHashEntry, UndeclaredAnswer, UndeclaredFind, UndeclaredUse
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
@@ -40,12 +40,12 @@ _logger = logging.getLogger(__name__)
 
 # No index has the package yet. The repository's group `watch` names the same source.
 _SOURCE: Final = (
-    "https://github.com/cybermonklabs/legion/archive/799fa8430393b28608bd0dad22304dd31acdc5d0.tar.gz"
+    "https://github.com/cybermonklabs/legion/archive/ddf8093cffd261bb0a4fbb685ba54a5da4a71236.tar.gz"
     "#subdirectory=tools/incremental/python"
 )
 _MISSING: Final = (
-    "core.watch_undeclared is on, and the package it needs, incremental-python, cannot be "
-    "imported: {}. Install it beside pivot, which builds it with Rust 1.98 or newer "
+    "core.watch_undeclared is on, and the package it needs, incremental-python, {}. Install this "
+    "one beside pivot, which builds it with Rust 1.98 or newer "
     f'(`uv pip install "incremental-python @ {_SOURCE}"`), or turn the setting off '
     "(`pivot config set core.watch_undeclared false`)."
 )
@@ -53,10 +53,20 @@ _UNWATCHED: Final = (
     "core.watch_undeclared is on, and pivot cannot watch what the stages use: %s. They run, and a "
     "later change of something they used without declaring it will not run them again."
 )
+_UNHEARD: Final = (
+    "core.watch_undeclared is on, and %s. The stages run, a later change of something that only "
+    "these used will not run them again, and `pivot status` names them as not known."
+)
 _UNASKED: Final = (
     "core.watch_undeclared is on, and pivot cannot tell whether something a stage used without "
     "declaring it has changed: %s. It decides as it does with the setting off."
 )
+NO_RECORD: Final = UndeclaredAnswer(
+    unknown=("nobody watched the run that made this result, or its record is not here",)
+)
+"""The answer for a result of a run with the setting off, of another machine or in a clone."""
+# So many reasons why something is not known are kept of one result, and how many others there are
+_REASONS: Final = 3
 # The engine digests a variable's value with a key. This one is no secret: who can read the state
 # database can still guess at a short value.
 _KEY: Final = b"pivot core.watch_undeclared".ljust(32)
@@ -71,12 +81,17 @@ _TICK_NS: Final = 10_000_000
 
 
 def require_package() -> None:
-    """Raise ``ConfigValidationError`` unless the package the setting needs can be imported."""
+    """Raise ``ConfigValidationError`` unless the package the setting needs can be imported and its
+    records have all that is read here."""
     try:
         import incremental_python  # noqa: F401  # pyright: ignore[reportUnusedImport] - availability check
-        import incremental_watch  # noqa: F401  # pyright: ignore[reportUnusedImport] - availability check
+        import incremental_watch
     except ImportError as error:
-        raise exceptions.ConfigValidationError(_MISSING.format(error)) from error
+        why = f"cannot be imported: {error}"
+        raise exceptions.ConfigValidationError(_MISSING.format(why)) from error
+    if "missed_lines" not in incremental_watch.Record.__annotations__:  # the newest that is read
+        why = "is an older one, whose records lack what pivot reads"
+        raise exceptions.ConfigValidationError(_MISSING.format(why))
 
 
 def result_key(input_hash: str, output_hashes: Mapping[str, HashInfo]) -> str:
@@ -92,12 +107,23 @@ def lock_key(input_hash: str, lock_data: LockData) -> str:
     return result_key(input_hash, hashes)
 
 
+class Used(NamedTuple):
+    """What the run that made a result used without declaring it (``used``)."""
+
+    finds: list[UndeclaredFind]
+    unheard: list[str]  # why nobody knows whether that is all: empty where it is
+
+
 def use_of(
-    input_hash: str, output_hashes: Mapping[str, HashInfo], finds: list[UndeclaredFind]
+    input_hash: str, output_hashes: Mapping[str, HashInfo], used: Used | None
 ) -> UndeclaredUse:
-    """The record of one result, whose run used ``finds`` (``finds``). One without any, as where
-    nobody watched, removes an older record of that result."""
-    return UndeclaredUse(result=result_key(input_hash, output_hashes), finds=finds)
+    """The record of one result, whose run used ``used``. None, where nobody watched, removes an
+    older record of that result."""
+    return UndeclaredUse(
+        result=result_key(input_hash, output_hashes),
+        finds=[] if used is None else used.finds,
+        unheard=None if used is None else used.unheard,
+    )
 
 
 def _answers(
@@ -107,11 +133,18 @@ def _answers(
 ) -> list[_Answer]:
     """What is there now for each of ``questions``: a text, False where nothing is there, None
     where nobody can tell. ``of_file`` answers for the absolute path of a file where it can, and the
-    engine for the rest: of a variable's value it gives a digest."""
+    engine for the rest: of a variable's value it gives a digest. Pivot sets a hash seed for its
+    workers where the user set none (``view_finder.worker_environment``), so both are one answer."""
     import incremental_python
 
+    seed = view_finder.worker_environment(os.environ)["PYTHONHASHSEED"]
+    is_pivots_seed = seed == view_finder.WORKER_HASH_SEED
     answers: list[_Answer] = [
-        of_file(os.path.join(root, question["file"])) if "file" in question else None
+        of_file(os.path.join(root, question["file"]))
+        if "file" in question
+        else seed
+        if is_pivots_seed and question == {"variable": "PYTHONHASHSEED"}
+        else None
         for question in questions
     ]
     rest = [number for number, answer in enumerate(answers) if answer is None]
@@ -125,12 +158,22 @@ def _answers(
 def _look(path: str) -> str | None:
     """What a later write to the file at ``path``, or another file in its place, changes. None for
     one that this process cannot read, and an empty one, as each in ``/proc`` says it is."""
+    found = _readable(path)
+    return None if found is None else _look_of(found)
+
+
+def _readable(path: str) -> os.stat_result | None:
+    """The stat of the file at ``path``, None where ``_look`` is."""
     try:
         found = os.stat(path)
     except OSError:
         return None
-    if not (stat.S_ISREG(found.st_mode) and found.st_size and os.access(path, os.R_OK)):
-        return None
+    if stat.S_ISREG(found.st_mode) and found.st_size and os.access(path, os.R_OK):
+        return found
+    return None
+
+
+def _look_of(found: os.stat_result) -> str:
     fields = (found.st_ctime_ns, found.st_mtime_ns, found.st_size, found.st_dev, found.st_ino)
     return _LOOK + " ".join(map(str, fields))
 
@@ -150,8 +193,9 @@ class Watch(NamedTuple):
 class _Worker(NamedTuple):
     """The watch of this worker process."""
 
+    watch: Watch
     scratch: str  # the notes of the stage that runs
-    temporary: tuple[str, ...]  # below these, every name is another one in each session
+    temporary: tuple[str, ...]  # in these, every name is another one in each session
     variables: dict[str, _Answer]  # what it was started with: each later value is its own doing
 
 
@@ -213,6 +257,7 @@ def start_worker(root: str | None, watch: Watch | None) -> None:
         incremental_watch.install(own, watch.directory, library=watch.library)
         incremental_watch.before_stages(root or os.getcwd(), scratch)
         _worker = _Worker(
+            watch,
             scratch,
             tuple(os.path.join(place, "") for place in places),
             dict(zip(names, values, strict=True)),
@@ -303,13 +348,13 @@ def watching(
     yield
 
 
-def finds(root: pathlib.Path, outputs: Iterable[pathlib.Path]) -> list[UndeclaredFind]:
+def used(root: pathlib.Path, outputs: Iterable[pathlib.Path]) -> Used | None:
     """What the stage that ran last used without declaring it, each with the answer it had: None
     where that one cannot be told any more, since the place changed while the stage ran. Of a file
-    it is its look, for which ``Asker.settle`` puts its content. Empty where nobody watched."""
-    found = list[UndeclaredFind]()
+    it is its look, for which ``Asker.settle`` puts its content. None where nobody watched."""
+    found: Used | None = None
     if _worker is None:
-        return found
+        return None
     import incremental_watch
 
     with _or_unwatched():
@@ -326,8 +371,40 @@ def finds(root: pathlib.Path, outputs: Iterable[pathlib.Path]) -> list[Undeclare
                 then = _then(root, record, question, now, moved)
                 carried = name in places
             told.append(UndeclaredFind(question=question, answer=then, carried=carried))
-        found = told
+        unheard = _unheard(record)
+        if _worker.watch.library is not None and "library" not in record["ways"].split():
+            _warn_once(_worker.watch.directory, "; ".join(unheard))
+        found = Used(told, unheard)
     return found
+
+
+def _unheard(record: incremental_watch.Record) -> list[str]:
+    """Why nobody knows whether ``record`` has all that the stage used. Two kinds are left out.
+    The number of a line that it asked for: an edit that only moves lines runs no stage. And what
+    a library can have kept of an earlier stage: each later stage in the worker would say it."""
+    left_out = {*record["missed_lines"], *record["earlier_unseen"]}
+    texts = [text for text in (*record["unheard"], *record["missed"]) if text not in left_out]
+    more = len(texts) - _REASONS
+    return [
+        *map(_shown, texts[:_REASONS]),
+        *([f"{more} more of these"] if more > 0 else []),
+    ]
+
+
+def _shown(text: str) -> str:
+    """``text`` as every command can print it and the state database can keep it."""
+    return display.redact_url_credentials(text.encode(errors="backslashreplace").decode())
+
+
+def _warn_once(directory: str, why: str) -> None:
+    """Warn that C code is not heard, once for all workers that share ``directory``."""
+    try:
+        os.close(os.open(os.path.join(directory, "pivot-warned"), os.O_CREAT | os.O_EXCL))
+    except FileExistsError:
+        return
+    except OSError:  # too many open files, say: twice is better than not at all
+        pass
+    _logger.warning(_UNHEARD, why)
 
 
 def _questions(
@@ -340,15 +417,23 @@ def _questions(
     for path in record["dirs"]:
         made = record["made_in"][path] if path in record["made_in"] else []
         found.append({"dir_without": [path, made]} if made else {"dir": path})
+    # A folder that the stage made and then listed: what others put there. That it is gone is no
+    # change, since the stage makes it again
+    found += [{"others_in": [path, made]} for path, made in record["others_in"].items()]
     modules = _module_places(root, {*files, *record["links"]})
     return [
         *(
             question
             for question in found
             if (path := _path_of(question)) not in modules
-            if not path.startswith(temporary) and _is_text(path)
+            if not os.path.join(path, "").startswith(temporary) and _is_text(path)
         ),
-        *({"variable": name} for name in record["of_project"] if _is_text(name)),
+        # What its own code asked for, and what a script of the project that it started names.
+        *(
+            {"variable": name}
+            for name in sorted({*record["of_project"], *record["named"]})
+            if _is_text(name)
+        ),
     ]
 
 
@@ -396,13 +481,15 @@ def _then(
     ``_last_move``."""
     ((kind, _),) = question.items()
     path = _path_of(question)
-    if kind in ("dir", "dir_without"):
+    if kind in ("dir", "dir_without", "others_in"):
         if path in record["found_in"]:
             names = record["found_in"][path]
             return False if names is None else names
     elif path in record["got"] and (found := record["got"][path]) in (None, now):
         return False if found is None else now
-    if now == "directory":
+    # As of 0: what is there now is not what the stage found
+    began = record["as_of"][path] if path in record["as_of"] else record["began"]
+    if now == "directory" and began:
         return now
     place = str(root / path)
     if now is False:
@@ -410,7 +497,6 @@ def _then(
             return now
         # What comes to a place where nothing is, or leaves it, changes the nearest folder above
         kind, place = "dir", _nearest_above(place)
-    began = record["as_of"][path] if path in record["as_of"] else record["began"]
     return now if _last_change(place, kind, moved) < began - _TICK_NS else None
 
 
@@ -473,6 +559,41 @@ def _last_move(path: str, moved: dict[str, int]) -> int:
 # --------------------------------------------------------------------------------------------------
 
 
+class _Declared(NamedTuple):
+    """What the stages ``stages`` declare, each place by its own name and by where its links lead."""
+
+    stages: set[str]
+    inputs: set[str]
+    outputs: set[str]
+    above_outputs: set[str]
+    links: dict[str, str]  # each link to a folder on the way to one of them, and where it led
+    folders: dict[str, tuple[bool, bool]]  # of each folder asked about: in an output, in an input
+
+
+class _Content(NamedTuple):
+    """What ``Asker._contents`` found at a path."""
+
+    hash: str | None  # pivot's hash, as of an input; None where it has none
+    look: str | None = None  # how the file looked (``_look``) when it had that content
+    unsaved: FileHashEntry | None = None  # the hash, where the state database lacks it
+    lasts: bool = True  # whether each later write changes the look
+
+
+class _Looks:
+    """What one decision looks at for itself and for the others that ask meanwhile."""
+
+    def __init__(self) -> None:
+        self.contents: dict[str, _Content] = {}
+        self.done: threading.Event = threading.Event()
+
+
+class _Shared(NamedTuple):
+    """The looks that decisions share (``Asker._contents_now``)."""
+
+    at: tuple[int, int] | None
+    looks: dict[tuple[pathlib.Path, str], _Looks]  # by state database and path
+
+
 class Asker:
     """Tells what a result used without declaring it and what has changed since. What the
     pipeline's stages declare now is left to Pivot's own comparison (``_is_compared``)."""
@@ -489,12 +610,15 @@ class Asker:
         self._ignored: ignore.IgnoreFilter = ignore.IgnoreFilter(project_root)
         self._lock: threading.Lock = threading.Lock()
         self._reading: threading.Lock = threading.Lock()
-        self._read: dict[pathlib.Path, FileHashEntry] = {}
-        self._can_ask: bool = True
-        self._known: set[str] = set()
-        self._inputs: set[str] = set()
-        self._outputs: set[str] = set()
-        self._above_outputs: set[str] = set()
+        self._read: dict[str, FileHashEntry] = {}
+        # What a stage of this run left, by state database and path (``_contents_then``)
+        self._left: dict[tuple[pathlib.Path, str], _Content] = {}
+        self._sharing: threading.Lock = threading.Lock()
+        self._shared: _Shared = _Shared(None, {})
+        self._running: int = 0  # stages in a worker
+        self._turn: int = 0  # how many have started and ended
+        self._fault: str | None = None  # why the engine cannot be asked any more
+        self._declared: _Declared = _Declared(set(), set(), set(), set(), {}, {})
 
     def change(
         self,
@@ -502,29 +626,38 @@ class Asker:
         result: str,
         state_db: state.StateDB,
         read: list[FileHashEntry],
-    ) -> str | None:
-        """The reason to run the stage whose records are ``uses``, where something its result
-        ``result`` used has changed; None where nothing has, or the result has no record.
-        ``state_db`` and ``read`` are ``_content``'s."""
+    ) -> UndeclaredAnswer:
+        """Whether something that the result ``result`` used has changed, of a stage whose records
+        are ``uses``, and why nobody knows whether something else has. ``read`` gets each file hash
+        that ``state_db`` lacks, for the caller to save."""
         use = next((use for use in uses if use["result"] == result), None)
-        if use is None or not self._can_ask:
-            return None
-        self._learn()
-        compared = [find for find in use["finds"] if self._is_compared(find)]
+        if use is None:
+            return NO_RECORD
+        if self._fault is not None:
+            return UndeclaredAnswer(unknown=(self._fault,))
+        declared = self._learn()
+        compared = [find for find in use["finds"] if self._is_compared(find, declared)]
         try:
-            content = functools.partial(self._content, state_db, read)
-            answers = _answers(self._root, [find["question"] for find in compared], content)
+            questions = [find["question"] for find in compared]
+            files = [
+                os.path.join(self._root, question["file"])
+                for question in questions
+                if "file" in question
+            ]
+            contents = self._contents_now(state_db, read, files)
+            answers = _answers(self._root, questions, contents.__getitem__)
             changed = [
                 find
                 for find, now in zip(compared, answers, strict=True)
                 if (find["answer"] is None or now != find["answer"]) and not self._is_ignored(find)
             ]
         except Exception as error:  # noqa: BLE001 - a fault of the engine never fails a stage
-            self._can_ask = False
-            _logger.warning(_UNASKED, f"{type(error).__name__}: {error}")
-            return None
+            why = f"{type(error).__name__}: {error}"
+            self._fault = _shown(f"pivot cannot compare what it used: {why}")
+            _logger.warning(_UNASKED, why)
+            return UndeclaredAnswer(unknown=(self._fault,))
         if not changed:
-            return None
+            return UndeclaredAnswer(unknown=tuple(use["unheard"] or ()))
         names = [
             f"the environment variable {name}" if "variable" in find["question"] else name
             for find in changed[:3]
@@ -537,7 +670,9 @@ class Asker:
             else "the result"
         )
         them = "it" if len(changed) == 1 else "them"
-        return f"{shown} changed; {who} used {them}, and the stage does not declare {them}"
+        return UndeclaredAnswer(
+            f"{shown} changed; {who} used {them}, and the stage does not declare {them}"
+        )
 
     def settle(self, writes: DeferredWrites, state_db: state.StateDB) -> None:
         """Turn the ``undeclared_use`` a worker sends into the record that is kept, and add the
@@ -546,84 +681,207 @@ class Asker:
         have no such stage any more, and the run that finds it gone removes its outputs."""
         if "undeclared_use" not in writes:
             return
-        self._learn()
-        read, finds = writes.setdefault("file_hash_entries", []), list[UndeclaredFind]()
-        for find in writes["undeclared_use"]["finds"]:
-            if not self._is_compared(find):
-                continue
-            question, answer = find["question"], find["answer"]
-            if "file" in question and isinstance(answer, str) and answer.startswith(_LOOK):
-                path = os.path.join(self._root, question["file"])
-                content = self._content(state_db, read, path)
-                then = content if _look(path) == answer else None
-                find = UndeclaredFind(question=question, answer=then, carried=find["carried"])
-            finds.append(find)
+        declared = self._learn()
+        finds = [
+            find for find in writes["undeclared_use"]["finds"] if self._is_compared(find, declared)
+        ]
+        looks = {
+            os.path.join(self._root, find["question"]["file"]): find["answer"]
+            for find in finds
+            if "file" in find["question"]
+            if isinstance(find["answer"], str) and find["answer"].startswith(_LOOK)
+        }
+        contents = self._contents_then(state_db, writes.setdefault("file_hash_entries", []), looks)
+        for number, find in enumerate(finds):
+            if "file" in find["question"]:
+                path = os.path.join(self._root, find["question"]["file"])
+                if path in contents:
+                    finds[number] = UndeclaredFind(
+                        question=find["question"], answer=contents[path], carried=find["carried"]
+                    )
         writes["undeclared_use"]["finds"] = finds
 
-    def _content(self, state_db: state.StateDB, read: list[FileHashEntry], path: str) -> str | None:
-        """Pivot's hash of the file at ``path``, as of an input, None where it has none (``_look``).
-        The file is read only where neither ``state_db`` nor this command has a hash of it at its
-        stat, also by another name. ``read`` gets what ``state_db`` lacks, for the caller to save."""
-        if _look(path) is None:
-            return None
-        file = pathlib.Path(os.path.realpath(path))
+    def stage_starts(self) -> None:
+        """A worker gets a stage: from here on it can write anywhere."""
+        self._running += 1
+        self._turn += 1
+
+    def stage_ended(self) -> None:
+        self._turn += 1
+        self._running -= 1
+
+    def _undisturbed(self) -> tuple[int, int] | None:
+        """What stands still only while nothing of this run can write: each stage that starts or
+        ends and each result that is restored moves it. None while a stage runs."""
+        return None if self._running else (self._turn, run_writes.disk_writes())
+
+    def _contents_then(
+        self, state_db: state.StateDB, read: list[FileHashEntry], looks: dict[str, str]
+    ) -> dict[str, str | None]:
+        """The content that the file at each path of ``looks`` had when its stage left it with that
+        look, None where it looks different by now. ``read`` is ``change``'s. Most files look as an
+        earlier stage left them, and so have the content that they had then: only for the first of
+        these stages the coordinator looks at the file. What it read just now can be of a write
+        during that read, so it looks once more."""
+        answers, others = dict[str, str | None](), list[str]()
+        for path, look in looks.items():
+            left = self._left.get((state_db.lmdb_path, path))
+            if left is not None and left.look == look:
+                answers[path] = left.hash
+            else:
+                others.append(path)
+        for path, found in self._contents(state_db, others).items():
+            is_read_now = found.unsaved is not None or not found.lasts
+            if is_read_now and _look(path) != found.look:
+                answers[path] = None
+                continue
+            answers[path] = found.hash if found.look == looks[path] else None
+            if found.unsaved is not None:
+                read.append(found.unsaved)
+            if found.lasts:
+                self._left[state_db.lmdb_path, path] = found
+        return answers
+
+    def _contents_now(
+        self, state_db: state.StateDB, read: list[FileHashEntry], paths: list[str]
+    ) -> dict[str, str | None]:
+        """The content of the file at each of ``paths`` now. ``read`` is ``change``'s. Decisions
+        between which nothing of this run can have written share one look at a file
+        (``_undisturbed``)."""
+        at, own, theirs = self._undisturbed(), _Looks(), dict[str, _Looks]()
+        if at is not None:
+            with self._sharing:
+                if self._shared.at != at:
+                    self._shared = _Shared(at, {})
+                for path in dict.fromkeys(paths):
+                    looks = self._shared.looks.setdefault((state_db.lmdb_path, path), own)
+                    if looks is not own:
+                        theirs[path] = looks
+        try:
+            own.contents = self._contents(state_db, [path for path in paths if path not in theirs])
+        finally:
+            own.done.set()
+        found = dict(own.contents)
+        for path, looks in theirs.items():
+            looks.done.wait()
+            if path in looks.contents:
+                found[path] = looks.contents[path]
+        found |= self._contents(state_db, [path for path in theirs if path not in found])
+        read.extend(one.unsaved for one in found.values() if one.unsaved is not None)
+        return {path: one.hash for path, one in found.items()}
+
+    def _contents(self, state_db: state.StateDB, paths: Iterable[str]) -> dict[str, _Content]:
+        """Pivot's hash of the file at each of ``paths``, as of an input. A file is read only where
+        neither ``state_db`` nor this command has a hash of it at its stat, also by another
+        name."""
+        found, files = dict[str, _Content](), dict[str, tuple[str, os.stat_result]]()
+        folder_at = functools.cache(os.path.realpath)  # the files share most of their folders
+        for path in paths:
+            folder, name = os.path.split(path)
+            file = os.path.join(folder_at(folder), name)
+            if os.path.islink(file):
+                file = os.path.realpath(file)
+            now = _readable(file)
+            if now is None:
+                found[path] = _Content(None)
+            else:
+                files[path] = file, now
+        saved = state_db.get_many(list(files.values()))
+        for path, (file, now) in files.items():
+            content = saved[file]
+            found[path] = (
+                self._read_content(file, now)
+                if content is None
+                else _Content(content, _look_of(now))
+            )
+        return found
+
+    def _read_content(self, file: str, now: os.stat_result) -> _Content:
+        """The content of ``file``, whose stat is ``now``, which the state database lacks."""
         pending = list[tuple[pathlib.Path, os.stat_result, str]]()
         with self._reading:  # one at a time, so that who waits finds what the one before read
-            try:
-                found = file.stat()
-                content = state_db.get(file, found)
-                if content is not None:
-                    return content
-                entry = self._read[file] if file in self._read else None
-                if entry is None or entry[1:6] != cache.file_hash_fields(found):
-                    content, _ = cache.hash_file(file, pending=pending)
-                    if not pending:  # somebody can write to it and leave its stat as it is
-                        return content
-                    (entry,) = cache.deferred_file_hash_entries(pending)
-                    self._read[file] = entry
-                read.append(entry)
-            except Exception:  # noqa: BLE001 - a file that cannot be read never fails a stage
-                return None
-        return entry[6]
+            entry = self._read.get(file)
+            if entry is None or entry[1:6] != cache.file_hash_fields(now):
+                try:
+                    content, now = cache.hash_file(pathlib.Path(file), pending=pending)
+                except Exception:  # noqa: BLE001 - a file that cannot be read never fails a stage
+                    return _Content(None)
+                if not pending:  # somebody can write to it and leave its stat as it is
+                    return _Content(content, _look_of(now), lasts=False)
+                (entry,) = cache.deferred_file_hash_entries(pending)
+                self._read[file] = entry
+        return _Content(entry[6], _look_of(now), entry)
 
-    def _learn(self) -> None:
-        """Take in what each stage declares that joined the pipeline since the last question: a
-        mapped stage's instances join while a run or a walk is under way."""
+    def _learn(self) -> _Declared:
+        """What each stage of now declares: a mapped stage's instances join while a run or a walk is
+        under way. Where a link on the way to one of them was turned since, all is learned again."""
         both_names = functools.cache(_both_names)  # the stages share most of their files
+        walked = set[str]()
         with self._lock:
+            known = self._declared
+            if any(os.path.realpath(link) != led for link, led in known.links.items()):
+                known = _Declared(set(), set(), set(), set(), {}, {})
             for name in self._pipeline.list_stages():
-                if name in self._known:
+                if name in known.stages:
                     continue
-                self._known.add(name)
+                known.stages.add(name)
+                known = known._replace(folders={})  # not emptied: another thread can be at it
                 stage = self._pipeline.get_stage(name)
                 for ref in stage["deps"].values():
                     if ref.tag is types.ArtifactTag.INPUT:
-                        self._inputs.update(both_names(str(self._store.checkout(ref))))
+                        named, led = both_names(str(self._store.checkout(ref)))
+                        known.inputs.update((named, led))
+                        if named != led:  # a link to a file itself is not followed again
+                            folder = named if os.path.isdir(named) else os.path.dirname(named)
+                            known.links.update(_links_to(folder, walked))
                 for file in stage["code_deps"]:
-                    self._inputs.update(both_names(os.path.join(self._root, file)))
+                    known.inputs.update(both_names(os.path.join(self._root, file)))
                 for ref in stage["outs"]:
                     path = self._store.checkout(ref)
-                    for folder in both_names(str(path.parent)):
-                        self._outputs.add(os.path.join(folder, path.name))
-                        self._above_outputs.update((folder, *_above(folder)))
+                    named, led = both_names(str(path.parent))
+                    if named != led:
+                        known.links.update(_links_to(named, walked))
+                    for folder in (named, led):
+                        known.outputs.add(os.path.join(folder, path.name))
+                        known.above_outputs.update((folder, *_above(folder)))
+            self._declared = known
+            return known
 
-    def _is_compared(self, find: UndeclaredFind) -> bool:
-        """Whether nobody else answers for ``find``: not an output of a stage, what lies in one or
-        a folder above one, which the run itself writes; and not an input of a stage that only
-        what ran before in the same worker took."""
+    def _is_compared(self, find: UndeclaredFind, declared: _Declared) -> bool:
+        """Whether nobody else answers for ``find``: not an output of a stage, also while it is
+        written, what lies in one or a folder above one, which the run itself writes; and not an
+        input of a stage that only what ran before in the same worker took."""
         if "variable" in find["question"]:
             return True
         path = os.path.normpath(os.path.join(self._root, _path_of(find["question"])))
-        places = [path, *_above(path)]
-        if path in self._above_outputs or not self._outputs.isdisjoint(places):
+        if f"{os.sep}{run_writes.STAGED}" in path:
             return False
-        return not find["carried"] or self._inputs.isdisjoint(places)
+        folder = os.path.dirname(path)
+        known = declared.folders.get(folder)  # a stage can have read each of its files
+        if known is None:
+            above = (folder, *_above(folder))
+            known = declared.folders[folder] = (
+                not declared.outputs.isdisjoint(above),
+                not declared.inputs.isdisjoint(above),
+            )
+        in_output, in_input = known
+        if in_output or path in declared.outputs or path in declared.above_outputs:
+            return False
+        return not find["carried"] or not (in_input or path in declared.inputs)
 
     def _is_ignored(self, find: UndeclaredFind) -> bool:
         """Whether ``.pivotignore`` names it: a place in the project, so a relative one."""
         path = _path_of(find["question"])
         is_place = "variable" not in find["question"] and not os.path.isabs(path)
         return is_place and self._ignored.is_ignored(path)
+
+
+def _links_to(folder: str, walked: set[str]) -> dict[str, str]:
+    """Each link on the way to ``folder``, itself one of them, and where it leads. Not one in
+    ``walked``, which gets each place looked at: thousands of folders can lie behind one link."""
+    places = [place for place in (folder, *_above(folder)) if place not in walked]
+    walked.update(places)
+    return {place: os.path.realpath(place) for place in places if os.path.islink(place)}
 
 
 def _both_names(path: str) -> tuple[str, str]:

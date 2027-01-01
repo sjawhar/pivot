@@ -351,9 +351,13 @@ class Observer:
             through=self.view,
         )
 
-    def undeclared_change(self, name: str, run_key: str, lock_data: LockData) -> str | None:
-        if self.asker is None or self.state_db is None:
-            return None
+    def undeclared_change(
+        self, name: str, run_key: str, lock_data: LockData
+    ) -> types.UndeclaredAnswer:
+        if self.asker is None:
+            return types.UndeclaredAnswer()
+        if self.state_db is None:
+            return undeclared.NO_RECORD
         result = undeclared.lock_key(run_history.local_run_cache_key(run_key), lock_data)
         uses = self.state_db.get_undeclared_uses(name)
         read = self.file_hash_entries if self.file_hash_entries is not None else []

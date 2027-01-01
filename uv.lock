@@ -1245,8 +1245,8 @@ wheels = [
 [[package]]
 name = "incremental-python"
 version = "0.1.0"
-source = { url = "https://github.com/cybermonklabs/legion/archive/799fa8430393b28608bd0dad22304dd31acdc5d0.tar.gz", subdirectory = "tools/incremental/python" }
-sdist = { hash = "sha256:33d12490bc19e5d6c9d725aac2c1f6b845632e77d6e4110ad449b70d84a51030" }
+source = { url = "https://github.com/cybermonklabs/legion/archive/ddf8093cffd261bb0a4fbb685ba54a5da4a71236.tar.gz", subdirectory = "tools/incremental/python" }
+sdist = { hash = "sha256:d3831c48f440afdf92d4d4d7e6e4842a5c17d1b56c896bf10d3adac715f870a5" }
 
 [[package]]
 name = "iniconfig"
@@ -2420,7 +2420,7 @@ dev = [
     { name = "pivot", extras = ["dev"], editable = "packages/pivot" },
     { name = "pivot-tui", extras = ["dev"], editable = "packages/pivot-tui" },
 ]
-watch = [{ name = "incremental-python", url = "https://github.com/cybermonklabs/legion/archive/799fa8430393b28608bd0dad22304dd31acdc5d0.tar.gz", subdirectory = "tools/incremental/python" }]
+watch = [{ name = "incremental-python", url = "https://github.com/cybermonklabs/legion/archive/ddf8093cffd261bb0a4fbb685ba54a5da4a71236.tar.gz", subdirectory = "tools/incremental/python" }]
 
 [[package]]
 name = "platformdirs"

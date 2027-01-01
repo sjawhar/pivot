@@ -1,6 +1,7 @@
+import collections
 import os
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import NamedTuple, TextIO
 
 import click
@@ -64,6 +65,33 @@ class ExplainRow(NamedTuple):
     reason: str
     outcome: types.DecisionOutcome | None = None
     waits_on: tuple[str, ...] = ()
+
+
+# So many reasons are named once for all stages
+_REASONS_SHOWN = 5
+
+
+def not_known_lines(unknown: Iterable[Sequence[str]], kept: str) -> list[str]:
+    """Lines that say for how many stages it is not known whether something else they used
+    changed, and each reason once with the number of its stages, the most common ones first.
+    ``unknown`` has the reasons of each such stage (``StageExplanation``), and ``kept`` the word
+    for these stages. None where there is no such stage."""
+    stages = list(unknown)
+    if not stages:
+        return []
+    counts = collections.Counter(reason for reasons in stages for reason in dict.fromkeys(reasons))
+    of, they = ("stage", "it") if len(stages) == 1 else ("stages", "they")
+    lines = [
+        f"  For {len(stages)} {kept} {of} it is not known whether something else {they} used changed:"
+    ]
+    lines += [
+        f"    {count}: {display.safe_line(reason)}"
+        for reason, count in counts.most_common(_REASONS_SHOWN)
+    ]
+    if len(counts) > _REASONS_SHOWN:
+        rest = len(counts) - _REASONS_SHOWN
+        lines.append(f"    {rest} more reasons: `pivot status --explain` has those of each stage")
+    return lines
 
 
 class Console:
@@ -251,14 +279,17 @@ class Console:
         self._echo(f"  Reason: {display.terminal_message(row.reason)}")
 
     def explain_summary(
-        self, will_run: int, unchanged: int, counts: Mapping[ExplainRowKind, int]
+        self, will_run: int, unchanged: int, unknown: int, counts: Mapping[ExplainRowKind, int]
     ) -> None:
-        """Print summary after explain output: the stages that will run, those unchanged, then
-        the count of the rows of each kind of ``counts``, in its order."""
+        """Print summary after explain output: the stages that will run, those unchanged, those of
+        which that is not known, where there are any, then the count of the rows of each kind of
+        ``counts``, in its order."""
         self._echo("")
         run_text = self._color(str(will_run), "green") if will_run > 0 else str(will_run)
         unchanged_text = self._color(str(unchanged), "yellow") if unchanged > 0 else str(unchanged)
         summary = f"Summary: {run_text} will run, {unchanged_text} unchanged"
+        if unknown > 0:
+            summary += f", {self._color(str(unknown), 'yellow')} not known"
         for kind, count in counts.items():
             summary += f", {self._color(str(count), kind.color)} {kind.counted}"
         self._echo(summary)

@@ -115,14 +115,19 @@ Each decided status row also includes `outcome` and `run_key`, with or without
 `--explain`. `skip`, `restore` and `run_cache` are `cached`; `run`,
 `cannot_run` and `waits` are `stale`. `restore` repairs outputs under a matching
 lock; `run_cache` selects a previous run's row. The run key is 64 hex characters
-or null when inputs are unknown. A mapped stage waiting to expand keeps
+or null when inputs are unknown. With `core.watch_undeclared` on, a `cached`
+entry has `unknown`, a list of reasons, where nobody knows whether something
+else that the stage used changed
+([What is not known](../concepts/caching.md#what-is-not-known)); so has an
+entry with the outcome `run` and a `recovery`, and a `passed` stage of
+`pivot verify --json`, also with `--allow-missing`. A mapped stage waiting to expand keeps
 `status: "not_expanded"`, with `outcome: "waits"` and `run_key: null`.
 An orphaned row has neither decision field.
 
 `pivot repro --dry-run --json` and `pivot run --dry-run <targets> --json`
 return one document with a `stages` mapping, not an array or JSONL. Each
-decided entry has `would_run`, `reason`, `outcome` and `run_key`; optional
-`source` comes last, only when the remote tier is enabled. Execution emits
+decided entry has `would_run`, `reason`, `outcome` and `run_key`, and optional
+`unknown`; optional `source` comes last, only when the remote tier is enabled. Execution emits
 `stage_complete` JSONL events with additive `outcome` and `run_key` after
 `reason` when a decision was made. Hook-refused, blocked, cancelled and
 expansion-failure events omit them. JSONL schema stays 4. See the

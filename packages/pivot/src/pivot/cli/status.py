@@ -632,6 +632,8 @@ def _output_explain_json(
                 stage_data["run_key"] = exp["run_key"]
             if "recovery" in exp:
                 stage_data["recovery"] = exp["recovery"]
+            if "unknown" in exp:
+                stage_data["unknown"] = exp["unknown"]
             if "source" in exp:
                 stage_data["source"] = exp["source"]
             stages.append(stage_data)
@@ -747,9 +749,9 @@ def output_explain_text(
 ) -> None:
     """Output detailed stage explanations as formatted text, then each of ``rows`` (a mapped
     stage, ``Pipeline.map``, or an instance of one) in its order, then a summary that counts
-    ``will_run`` of the explanations among those that will run, the rest unchanged, and the rows
-    by kind, in the order the kinds first come. `pivot status` and a run's prediction both count
-    each explanation whose ``will_run`` is set."""
+    ``will_run`` of the explanations among those that will run, the rest unchanged or not known
+    (``StageExplanation``'s ``unknown``), and the rows by kind, in the order the kinds first come.
+    `pivot status` and a run's prediction both count each explanation whose ``will_run`` is set."""
     sections_printed = 0
 
     # Always show stage explanations section
@@ -764,7 +766,8 @@ def output_explain_text(
             con.explain_row(row)
             counts[row.kind] += 1
 
-        con.explain_summary(will_run, len(explanations) - will_run, counts)
+        unknown = sum(1 for exp in explanations if "unknown" in exp and not exp["will_run"])
+        con.explain_summary(will_run, len(explanations) - will_run - unknown, unknown, counts)
     sections_printed += 1
 
     if show_tracked and tracked_status is not None:
@@ -814,6 +817,13 @@ def _print_pipeline_section(pipeline_status: list[PipelineStatusInfo], verbose: 
     if orphaned:
         noun = "instance" if orphaned == 1 else "instances"
         click.echo(f"  {orphaned} orphaned {noun} of mapped stages")
+    unknown = (
+        s["unknown"]
+        for s in pipeline_status
+        if s["status"] == PipelineStatus.CACHED and "unknown" in s
+    )
+    for line in console.not_known_lines(unknown, "cached"):
+        click.echo(line)
     click.echo()
 
     stages_to_show = (

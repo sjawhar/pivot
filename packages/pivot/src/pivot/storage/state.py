@@ -47,7 +47,7 @@ _NOCOMMIT_PREFIX = b"nocommit:"
 # Per stage: what its last results used without declaring it (`types.UndeclaredUse`), newest first,
 # and the version of that form. A record of another version reads as none.
 _UNDECLARED_PREFIX = b"undeclared:"
-_UNDECLARED_VERSION = 1
+_UNDECLARED_VERSION = 2
 _UNDECLARED_KEPT = 5
 # The keys `types.NoCommitRecord` declares that are each a str -> str mapping the reader validates
 # alone; the bit maps are each a str -> bool mapping, `params` is a JSON object, `reads` a list of
@@ -499,7 +499,7 @@ def _is_undeclared_find(value: object) -> bool:
     if not _is_dict_of(question, object) or len(question) != 1:
         return False
     ((kind, of),) = question.items()
-    if kind == "dir_without":
+    if kind in ("dir_without", "others_in"):
         is_asked = (
             _is_list_of(of, object)
             and len(of) == 2
@@ -515,8 +515,9 @@ def _is_undeclared_find(value: object) -> bool:
 def _is_undeclared_use(value: object) -> typing.TypeGuard[UndeclaredUse]:
     return (
         _is_dict_of(value, object)
-        and value.keys() == {"result", "finds"}
+        and value.keys() == {"result", "finds", "unheard"}
         and isinstance(value["result"], str)
+        and _is_list_of(value["unheard"], str)
         and _is_list_of(value["finds"], object)
         and all(_is_undeclared_find(find) for find in value["finds"])
     )
@@ -758,6 +759,11 @@ class StateDB:
     def readonly(self) -> bool:
         """Return True if database is opened in readonly mode."""
         return self._readonly
+
+    @property
+    def lmdb_path(self) -> pathlib.Path:
+        """The database on disk: each instance with the same one holds the same."""
+        return self._lmdb_path
 
     def get(self, path: pathlib.Path, fs_stat: os.stat_result) -> str | None:
         """Return cached hash if file metadata matches, else None (see ``get_many``)."""
@@ -1506,7 +1512,7 @@ class StateDB:
                     undeclared_key = _UNDECLARED_PREFIX + stage_name.encode()
                     stored = _undeclared_uses(txn.get(undeclared_key))
                     uses = [one for one in stored if one["result"] != use["result"]]
-                    if use["finds"]:
+                    if use["unheard"] is not None:
                         uses = [use, *uses][:_UNDECLARED_KEPT]
                     if uses != stored:
                         record = {"version": _UNDECLARED_VERSION, "uses": uses}

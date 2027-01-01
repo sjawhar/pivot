@@ -72,6 +72,9 @@ RESTORE_REASON = "restore outputs from cache"
 LOCAL_RUN_CACHE_REASON = "local run cache"
 REMOTE_RUN_CACHE_REASON = "remote run cache"
 
+NOT_KNOWN = "it is not known whether something else it used changed"
+"""In the reason of a stage that is kept though nobody can tell that (``make_decision``)."""
+
 UPSTREAM_STALE_REASON_PREFIX = "Upstream stale"
 """Reason prefix for a stage that is current on its own but has a stale upstream."""
 
@@ -210,10 +213,11 @@ class Observer(RestartProofs, Protocol):
         ``params`` and ``hashes``, the decision's; the miss; or None."""
         ...
 
-    def undeclared_change(self, name: str, run_key: str, lock_data: LockData) -> str | None:
-        """Why the result ``lock_data`` records at ``run_key`` does not hold, where something
-        the run that made it used without declaring it has changed; None where nothing has, or
-        nobody recorded that (``undeclared.Asker``)."""
+    def undeclared_change(
+        self, name: str, run_key: str, lock_data: LockData
+    ) -> types.UndeclaredAnswer:
+        """Whether the result ``lock_data`` records at ``run_key`` still holds, of what the run
+        that made it used without declaring it (``undeclared.Asker``)."""
         ...
 
 
@@ -256,11 +260,17 @@ def make_decision(  # noqa: PLR0913 - keep the outcome and its explanation consi
     row: RowFound | None = None,
     miss: run_cache.RowMiss | None = None,
     recovery: Recovery | None = None,
+    unknown: Sequence[str] = (),
 ) -> Decision:
     """The decision of ``outcome`` for stage ``stage_name``, with the explanation that names
     the same outcome, reason, run key, source, producers it waits on and recovery: the one
     constructor of every decision, ``decide``'s and a failed step's
-    (``decision_inputs.failed_decision``)."""
+    (``decision_inputs.failed_decision``). ``unknown`` says why nobody knows whether something
+    else that the result used changed. The reason of a result that is kept then says so, and never
+    ``unchanged``; of one that only a pull would bring back (``recovery``) it says why it runs."""
+    if unknown and not will_run(outcome):
+        kept = "kept" if reason == UNCHANGED_REASON else reason
+        reason = f"{kept}; {NOT_KNOWN}: {'; '.join(unknown)}"
     waiting = list(waits_on)
     explanation = types.StageExplanation(
         stage_name=stage_name,
@@ -285,6 +295,8 @@ def make_decision(  # noqa: PLR0913 - keep the outcome and its explanation consi
         explanation["source"] = source
     if recovery is not None:
         explanation["recovery"] = recovery
+    if unknown:
+        explanation["unknown"] = list(unknown)
     return Decision(
         outcome=outcome,
         reason=reason,
@@ -477,6 +489,7 @@ def decide(  # noqa: PLR0913 - the stage and its observations beside where its p
     )
     reason = changes["reason"]
     recovery = None
+    unknown = ()
     matching_lock = not changes["changed"]
     if matching_lock or "recovery" in changes:
         assert lock_data is not None, "a matching or recoverable stage has a lock"
@@ -496,12 +509,12 @@ def decide(  # noqa: PLR0913 - the stage and its observations beside where its p
                 changes=changes,
             )
         undeclared = observer.undeclared_change(stage.name, run_key, lock_data)
-        if undeclared is not None:
+        if undeclared.changed is not None:
             # No stored run is looked for: the newest one with this run key is this result
             return make_decision(
                 stage.name,
                 "run",
-                undeclared,
+                undeclared.changed,
                 force=force,
                 run_key=run_key,
                 params=params,
@@ -522,6 +535,7 @@ def decide(  # noqa: PLR0913 - the stage and its observations beside where its p
                     changes=changes,
                     source="local",
                     to_restore=outputs.to_restore,
+                    unknown=undeclared.unknown,
                 )
             reason = (
                 observer.unavailable_outputs_reason(outputs.unavailable)
@@ -532,6 +546,8 @@ def decide(  # noqa: PLR0913 - the stage and its observations beside where its p
                 recovery = Recovery.PULL_OUTPUTS
         elif pullable and "recovery" in changes:
             recovery = changes["recovery"]
+        if recovery is not None:
+            unknown = undeclared.unknown
 
     row = None
     miss = None
@@ -554,21 +570,21 @@ def decide(  # noqa: PLR0913 - the stage and its observations beside where its p
                 )
     if row is not None:
         undeclared = observer.undeclared_change(stage.name, run_key, row.lock_data)
-        if undeclared is not None:
-            row, reason = None, undeclared
-    if row is not None:
-        return make_decision(
-            stage.name,
-            "run_cache",
-            LOCAL_RUN_CACHE_REASON if row.source == "local" else REMOTE_RUN_CACHE_REASON,
-            force=force,
-            run_key=run_key,
-            params=params,
-            dep_hashes=hashes,
-            changes=changes,
-            source=row.source,
-            row=row,
-        )
+        if undeclared.changed is None:
+            return make_decision(
+                stage.name,
+                "run_cache",
+                LOCAL_RUN_CACHE_REASON if row.source == "local" else REMOTE_RUN_CACHE_REASON,
+                force=force,
+                run_key=run_key,
+                params=params,
+                dep_hashes=hashes,
+                changes=changes,
+                source=row.source,
+                row=row,
+                unknown=undeclared.unknown,
+            )
+        reason = undeclared.changed
     return make_decision(
         stage.name,
         "run",
@@ -580,6 +596,7 @@ def decide(  # noqa: PLR0913 - the stage and its observations beside where its p
         changes=changes,
         miss=miss,
         recovery=recovery,
+        unknown=unknown,
     )
 
 
@@ -631,7 +648,7 @@ def _waiting_recovery(  # noqa: PLR0913 - what the lock's run key is made of bes
         run_key = run_history.stage_run_key(
             strip_rerun_marks(stage.fingerprint), params, stage.deps.values(), found, stage.outs
         )
-        if observer.undeclared_change(stage.name, run_key, lock_data) is not None:
+        if observer.undeclared_change(stage.name, run_key, lock_data).changed is not None:
             return None
     if not outputs.unavailable and not outputs.empty_dirs_unrecorded:
         return Recovery.UPSTREAM
