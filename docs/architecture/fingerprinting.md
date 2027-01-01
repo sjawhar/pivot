@@ -1118,9 +1118,10 @@ dependents are released.
 A later stage reads an earlier stage's outputs or restore, as each prediction reads a restore
 through its view, and an attempt never pairs a memo's old answer with the new one a read beside
 it gets, which would make the attempt and each of its retries unusable
-(`fingerprint.until_current`). A read that a write no generation counts keeps changing (a user's
-edit during the run) ends the fingerprint after eight attempts
-with an error that names each read that changed.
+(`fingerprint.until_current`). An attempt that saw a read change, by a write no generation counts
+yet (a user's edit during the run, a folder a running stage makes), starts a generation itself, so
+the next attempt reads past a change made once. A read that keeps changing ends the fingerprint
+after eight attempts with an error that names each read that changed.
 
 Limits of the comparison:
 

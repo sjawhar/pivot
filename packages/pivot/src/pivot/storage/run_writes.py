@@ -92,6 +92,18 @@ def disk_written(paths: Iterable[str | os.PathLike[str]] | None = None) -> None:
             _log.add(_generation, written)
 
 
+def disk_changed() -> None:
+    """Start a new generation for a change that a fingerprint met between two of its reads
+    (`fingerprint.until_current`), whoever made it: each answer kept from before is asked again.
+    It writes nothing and leaves the import system's caches as they are, so a prediction may
+    call it: a fingerprint's module lookup lists each directory itself
+    (`restored_load.py`'s `_directory_spec`) and asks no finder that could hold an old list."""
+    global _generation
+    with _lock:
+        _generation += 1
+        _log.add(_generation, None)
+
+
 def _entry(path: str | os.PathLike[str], resolved: dict[str, str]) -> str:
     """The absolute `path` with its directory resolved and its last name kept: the entry a write
     made or removed, not what a symbolic link it made names, as a reader keeps the paths it
