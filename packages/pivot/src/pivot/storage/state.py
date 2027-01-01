@@ -40,6 +40,7 @@ _RUN_PREFIX = b"run:"  # Run history entries
 _RUNCACHE_PREFIX = b"runcache:"  # Run cache entries for skip detection
 _FP_PREFIX = b"fp:"  # AST fingerprint/hash cache entries
 _SM_PREFIX = b"sm:"  # Stage manifest cache entries
+_LOCK_FORM_PREFIX = b"lockform:"  # Each stage's lock file as JSON (``lock_forms``)
 # Per stage, until a lock is written for it: what a --no-commit run of it ran, for `pivot commit`,
 # and the `*.pvt` files Pivot wrote into its outputs as its own (`pvt_members`)
 _NOCOMMIT_PREFIX = b"nocommit:"
@@ -529,6 +530,11 @@ def _undeclared_uses(value: bytes | None) -> list[UndeclaredUse]:
         return []
     uses = record.get("uses")
     return [use for use in uses if _is_undeclared_use(use)] if _is_list_of(uses, object) else []
+
+
+def lock_form_key(stage_name: str) -> bytes:
+    """Key for the form of a stage's lock file (``lock_forms``)."""
+    return _LOCK_FORM_PREFIX + stage_name.encode()
 
 
 class InvalidAstHashKeyError(Exception):

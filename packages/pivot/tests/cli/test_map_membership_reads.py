@@ -184,7 +184,8 @@ def test_a_warm_run_opens_no_state_database_per_skipped_instance(
         assert opens == _WARM_RUN_OPENS, f"{opens} databases opened for {keys} instances"
 
 
-_WARM_RUN_OPENS = 6
+# One of them is held for the whole run, to read the forms of its lock files (``storage.lock_forms``)
+_WARM_RUN_OPENS = 7
 
 
 def _skipped_run_hops(

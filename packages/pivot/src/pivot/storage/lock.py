@@ -36,7 +36,7 @@ import yaml
 
 from pivot import display, exceptions, gc_guard, path_policy, read_warnings, yaml_config
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, disk, listing, run_writes, workspace
+from pivot.storage import cache, disk, listing, lock_forms, run_writes, workspace
 from pivot.types import (
     ArtifactIdentity,
     ArtifactRef,
@@ -245,8 +245,8 @@ def _choose_stage_lock(
     primary_identity = _lock_identity(primary_path, view)
     if primary_identity is None:
         return _LockChoice(other_path, other_stages_dir, None, legacy=True, stale=False)
-    primary = _LockFile(primary_path, primary_identity, view, published)
-    other = _LockFile(other_path, other_identity, view, published)
+    primary = _LockFile(stages_dir, stage_name, primary_identity, view, published)
+    other = _LockFile(other_stages_dir, stage_name, other_identity, view, published)
     if _other_lock_is_current(
         stage_name, primary, other, stages_dir.parent, other_stages_dir.parent
     ):
@@ -254,15 +254,74 @@ def _choose_stage_lock(
     return _LockChoice(primary_path, stages_dir, primary, legacy=False, stale=True)
 
 
-def _read_text(
-    view: state_dir_mod.View, path: pathlib.Path, published: cache.Published | None
-) -> io.TextIOWrapper:
-    """The text of the file ``path`` once the run's earlier writes ran, as reads through ``view``
-    with ``published`` give its bytes (``workspace.read_bytes``), decoded as a text-mode ``open``
-    decodes them."""
+def _read_document(
+    stages_dir: pathlib.Path,
+    stage_name: str,
+    view: state_dir_mod.View,
+    published: cache.Published | None,
+    *,
+    keep: bool,
+) -> object:
+    """The document of the stage's lock file in ``stages_dir`` once the run's earlier writes ran,
+    as reads through ``view`` with ``published`` give its bytes (``workspace.read_bytes``), decoded
+    as a text-mode ``open`` decodes them.
+
+    It comes from the form the state database of that directory keeps (``lock_forms``), where that
+    is of these bytes. Otherwise they are read as YAML, and with ``keep`` their form is written to
+    that database when the command's record ends."""
+    data = workspace.read_bytes(view, _lock_path(stages_dir, stage_name), published)
     # Not a text-mode open of the file: YAML's error marks would name the file in place of
     # "<file>", so a parse warning would differ from one a read through a view gives
-    return io.TextIOWrapper(io.BytesIO(workspace.read_bytes(view, path, published)))
+    text = io.TextIOWrapper(io.BytesIO(data))
+    ordering = state_dir_mod.lock_ordering()
+    kept = None if ordering is None else _kept_form(ordering, stages_dir.parent, stage_name)
+    if kept is not None:
+        document = lock_forms.document(kept, data, text.encoding)
+        if document is not None:
+            return document
+    with gc_guard.pause_gc():
+        document = yaml.load(text, Loader=yaml_config.Loader)
+    if keep and ordering is not None:
+        form = lock_forms.form(data, text.encoding, document)
+        if form is not None:
+            rows = ordering["forms"].setdefault(stages_dir.parent, dict[str, bytes]())
+            rows[stage_name] = form
+    return document
+
+
+def _kept_form(
+    ordering: state_dir_mod.LockOrdering, state_dir: pathlib.Path, stage_name: str
+) -> bytes | None:
+    """The form kept for the stage's lock in ``state_dir``: the one this record will write, else
+    the database's. None where there is none or the database cannot be read."""
+    import lmdb
+
+    from pivot.storage import state
+
+    pending = ordering["forms"].get(state_dir)
+    if pending is not None and stage_name in pending:
+        return pending[stage_name]
+    try:
+        database = _held_database(ordering, state_dir)
+        return None if database is None else database.get_raw(state.lock_form_key(stage_name))
+    except (state.StateDBError, lmdb.Error, OSError):
+        logger.debug("Cannot read the kept form of %s's lock in %s", stage_name, state_dir)
+        return None
+
+
+def _save_forms(ordering: state_dir_mod.LockOrdering) -> None:
+    """Write the forms this record kept to their databases, best-effort."""
+    from pivot.storage import state
+
+    for state_dir, forms in ordering["forms"].items():
+        rows = [(state.lock_form_key(stage_name), form) for stage_name, form in forms.items()]
+        _ = state.save_best_effort(
+            state_dir,
+            lambda database, rows=rows: database.put_raw_many(rows),
+            what=f"the forms of {len(rows)} lock files",
+            create=False,
+        )
+    ordering["forms"].clear()
 
 
 # A lock file's device, inode, size and change time.
@@ -291,6 +350,8 @@ class _LockFile:
     identity: _LockIdentity
     view: state_dir_mod.View
     published: cache.Published | None
+    _stages_dir: pathlib.Path
+    _stage_name: str
     _document: object | None
     _committed: CommittedLock | None
     _output_hashes_and_bits: list[HashAndBit] | None
@@ -298,12 +359,15 @@ class _LockFile:
 
     def __init__(
         self,
-        path: pathlib.Path,
+        stages_dir: pathlib.Path,
+        stage_name: str,
         identity: _LockIdentity,
         view: state_dir_mod.View,
         published: cache.Published | None,
     ) -> None:
-        self.path = path
+        self._stages_dir = stages_dir
+        self._stage_name = stage_name
+        self.path = _lock_path(stages_dir, stage_name)
         self.identity = identity
         self.view = view
         self.published = published
@@ -317,9 +381,9 @@ class _LockFile:
         if not self._read:
             self._read = True
             try:
-                text = _read_text(self.view, self.path, self.published)
-                with gc_guard.pause_gc():
-                    document: object = yaml.load(text, Loader=yaml_config.Loader)
+                document = _read_document(
+                    self._stages_dir, self._stage_name, self.view, self.published, keep=False
+                )
                 parsed = parse_committed(document)
             except (OSError, UnicodeError, yaml.YAMLError, ValueError, exceptions.PivotError):
                 return None
@@ -608,9 +672,11 @@ def _output_hashes_and_bits(outputs: Iterable[OutEntry | OutputHashEntry]) -> li
 
 
 def _end_lock_ordering(invocation: state_dir_mod.StateDirInvocation) -> None:
-    """Report the stale legacy locks a record found and close its held databases."""
+    """Write the forms of the locks a record read as YAML (``lock_forms``), report the stale
+    legacy locks it found and close its held databases."""
     ordering = invocation["lock_ordering"]
     try:
+        _save_forms(ordering)
         if invocation["reported"] is not None:
             for state_dir in sorted(ordering["stale"]):
                 state_dir_mod.report_stale_locks(state_dir, _find_stale_locks)
@@ -655,8 +721,8 @@ def _find_stale_locks(
                 other_identity = _lock_identity(other_path, disk.DISK)
                 if primary_identity is None or other_identity is None:
                     continue
-                primary = _LockFile(primary_path, primary_identity, disk.DISK, None)
-                other = _LockFile(other_path, other_identity, disk.DISK, None)
+                primary = _LockFile(stages_dir, stage_name, primary_identity, disk.DISK, None)
+                other = _LockFile(other_stages_dir, stage_name, other_identity, disk.DISK, None)
                 if not _order_with(
                     stage_name, primary, other, databases, view, state_dir, other_state_dir
                 ):
@@ -1512,9 +1578,12 @@ class StageLock:
         if ordered is not None:
             return ordered
         try:
-            text = _read_text(view, read_path, published)
-            with gc_guard.pause_gc():
-                return yaml.load(text, Loader=yaml_config.Loader)
+            # A worker reads without ``warn``, and only the coordinator writes the database. A
+            # prediction has another view or ``published``, and writes nothing.
+            keep = warn and published is None and view is disk.DISK
+            return _read_document(
+                self._read_stages_dir, self.stage_name, view, published, keep=keep
+            )
         except FileNotFoundError:
             if warn:
                 # No lock: a problem named before is gone with it
@@ -1958,7 +2027,7 @@ class StageLock:
         identity = _lock_identity(path, disk.DISK)
         if identity is None:
             return
-        committed = _LockFile(path, identity, disk.DISK, None).committed()
+        committed = _LockFile(other, self.stage_name, identity, disk.DISK, None).committed()
         if committed is not None and "instance_of" in committed.data:
             self._write_instance_of(path, committed.data, None)
 
@@ -2314,7 +2383,9 @@ def _directory_records(
     if kept is not None and key in kept and kept[key][0] == identity:
         return kept[key][1]
     try:
-        committed = (lock_file or _LockFile(choice.path, identity, disk.DISK, None)).committed()
+        if lock_file is None:
+            lock_file = _LockFile(choice.stages_dir, stage_name, identity, disk.DISK, None)
+        committed = lock_file.committed()
         records = _decoded_directories(stage_name, committed)
     except (ValueError, exceptions.PivotError) as e:
         logger.debug("Reading no recorded directory from %s: %s", choice.path, e)

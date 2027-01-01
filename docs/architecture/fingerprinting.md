@@ -1893,6 +1893,11 @@ of the file's content, its qualified name with its definition's first line (`_as
 the Python version and `_CACHE_SCHEMA_VERSION`. Two definitions of one qualified name in one file
 keep their own hashes; the objects one definition makes share its hash, as they share its code.
 
+The instances of a mapped stage share one function, so their stored manifests are the same. Within
+one `fingerprint_pass()` the first of them that is asked for is checked in full, and the next takes
+the answer with its evidence, until the run writes to the workspace or a fingerprint meets a
+change there (`fingerprint._try_manifest_cache_hit`).
+
 Persistent `fp:` and `sm:` cache writes queue immutable rows per producing state directory.
 Rows stay visible until a write commits, so exit can persist a batch an abandonable reload
 has not written. A lazy iterable snapshots row references only inside StateDB writer exclusion;

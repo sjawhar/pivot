@@ -111,6 +111,9 @@ class LockOrdering(typing.TypedDict):
     # Configured state directories with a stage whose ``.pivot`` lock is not the current one; the
     # notice naming every such lock is printed once, when the record ends.
     stale: set[pathlib.Path]
+    # Per state directory, the rows its database gets when the record ends: the forms of the lock
+    # files this record read as YAML (``lock_forms``), by stage name.
+    forms: dict[pathlib.Path, dict[str, bytes]]
 
 
 class StateDirInvocation(typing.TypedDict):
@@ -1043,6 +1046,7 @@ def begin_invocation(
                 decisions=dict[str, tuple[object, bool]](),
                 written=dict[str, str](),
                 stale=set[pathlib.Path](),
+                forms=dict[pathlib.Path, dict[str, bytes]](),
             ),
             recorded_locks=dict[
                 str, tuple[tuple[int, int, int, int], tuple["DirectoryRecord", ...]]

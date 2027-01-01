@@ -1134,7 +1134,8 @@ def _helper_run_w28b(lock_path: pathlib.Path) -> object:
     info = lock_path.stat()
     identity = (info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns)
     with _helper_safeloader():
-        return lock._LockFile(lock_path, identity, disk.DISK, None).committed()
+        name = lock_path.name.removesuffix(".lock")
+        return lock._LockFile(lock_path.parent, name, identity, disk.DISK, None).committed()
 
 
 def _helper_prepare_w28b(path: pathlib.Path) -> _Call:
