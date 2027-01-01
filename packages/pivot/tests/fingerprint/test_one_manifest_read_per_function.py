@@ -8,8 +8,9 @@ import sys
 from typing import TYPE_CHECKING
 
 import pytest
+from tests import helpers
 
-from pivot import discovery, fingerprint, project
+from pivot import Pipeline, discovery, fingerprint, project, registry
 from pivot.storage import run_writes, state
 
 if TYPE_CHECKING:
@@ -25,22 +26,28 @@ def cut(text):
     return text[:LIMIT]
 """
 
+_STAGE_SOURCE = """\
+from typing import Annotated
+
+from pivot import StageParams, loaders, stage
+
+
+class Size(StageParams):
+    limit: int = 3
+
+
+@stage
+def cut(text: Annotated[str, loaders.Text()], size: Size) -> Annotated[str, loaders.Text()]:
+    return text[: size.limit]
+"""
+
 
 @pytest.fixture
-def stored(
+def root(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> Generator[tuple[types.ModuleType, list[str]]]:
-    """A module whose function has a stored manifest for each of two stages, and the stage of each
-    full read of one."""
+) -> Generator[tuple[pathlib.Path, list[str]]]:
+    """A project whose manifests are stored, and the stage of each full read of one."""
     (tmp_path / ".pivot").mkdir()
-    source = tmp_path / "shared_cut.py"
-    source.write_text(_SOURCE)
-    loader = discovery._ProjectSourceLoader("shared_cut", str(source))
-    spec = importlib.util.spec_from_file_location("shared_cut", source, loader=loader)
-    assert spec is not None
-    module = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, "shared_cut", module)
-    loader.exec_module(module)
     monkeypatch.setattr(project, "_project_root_cache", tmp_path)
     monkeypatch.setattr(fingerprint, "_producing_state_dir", lambda: tmp_path / ".pivot")
     full_read = fingerprint._read_manifest_cache
@@ -52,11 +59,30 @@ def stored(
 
     with state.StateDB(tmp_path / ".pivot") as db:
         monkeypatch.setattr(fingerprint, "_get_state_db", lambda: db)
-        for name in ("p/cut@a", "p/cut@b"):
-            _ = fingerprint.get_stage_fingerprint_cached(name, module.cut)
-        fingerprint.flush_manifest_cache()
         monkeypatch.setattr(fingerprint, "_read_manifest_cache", counted)
-        yield module, read
+        yield tmp_path, read
+
+
+@pytest.fixture
+def stored(
+    root: tuple[pathlib.Path, list[str]], monkeypatch: pytest.MonkeyPatch
+) -> tuple[types.ModuleType, list[str]]:
+    """A module whose function has a stored manifest for each of two stages, and the stage of each
+    full read of one."""
+    path, read = root
+    source = path / "shared_cut.py"
+    source.write_text(_SOURCE)
+    loader = discovery._ProjectSourceLoader("shared_cut", str(source))
+    spec = importlib.util.spec_from_file_location("shared_cut", source, loader=loader)
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "shared_cut", module)
+    loader.exec_module(module)
+    for name in ("p/cut@a", "p/cut@b"):
+        _ = fingerprint.get_stage_fingerprint_cached(name, module.cut)
+    fingerprint.flush_manifest_cache()
+    read.clear()
+    return module, read
 
 
 def test_second_stage_of_a_function_takes_the_answer_of_the_first(
@@ -76,6 +102,38 @@ def test_second_stage_of_a_function_takes_the_answer_of_the_first(
     assert any(path.endswith("shared_cut.py") for path, _digest in evidence.read_files()), (
         "the second stage's attempt holds the evidence of the read that found the answer"
     )
+
+
+def test_stages_that_share_an_answer_get_what_each_gets_alone(
+    root: tuple[pathlib.Path, list[str]],
+) -> None:
+    """Two stages of one function differ in their name, parameters and input. None of these is in
+    the answer that they share: each one's fingerprint is what it is with no other stage asked."""
+    path, read = root
+    module = helpers.project_module(path, _STAGE_SOURCE, "shared_stage")
+    infos = list[registry.RegistryStageInfo]()
+    for name, limit in (("a", 1), ("b", 2)):
+        (path / f"{name}.txt").write_text("text")
+        with Pipeline(name, root=path) as pipeline:
+            module.cut(pipeline.input(f"{name}.txt"), module.Size(limit=limit))
+        infos.append(pipeline.get_stage(f"{name}/cut"))
+    alone = [registry.refresh_fingerprint(info)[0].manifest for info in infos]
+    fingerprint.flush_manifest_cache()
+    read.clear()
+
+    for order in (infos, infos[::-1]):
+        with fingerprint.fingerprint_pass():
+            shared = {
+                info["name"]: registry.refresh_fingerprint(info)[0].manifest for info in order
+            }
+        assert shared == {"a/cut": alone[0], "b/cut": alone[1]}
+
+    assert read == ["a/cut", "b/cut"], "in each order the first stage alone is read in full"
+    assert infos[0]["params"] != infos[1]["params"]
+    differ = {
+        key for key in alone[0].keys() | alone[1].keys() if alone[0].get(key) != alone[1].get(key)
+    }
+    assert {key.partition(":")[0] for key in differ} == {"out", "wire"}, differ
 
 
 @pytest.mark.parametrize(
