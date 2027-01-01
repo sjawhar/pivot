@@ -221,6 +221,25 @@ class RemoteHashes(TypedDict):
     hashes: list[str]
 
 
+class UndeclaredFind(TypedDict):
+    """One thing a stage used without declaring it: the engine's question about it (a file, a
+    link, the names in a directory, or an environment variable) and the answer the stage had."""
+
+    question: dict[str, Any]
+    # False: nothing was there; None: it changed while the stage ran. Of a file it is Pivot's
+    # hash, and from the worker the file's look.
+    answer: str | bool | None
+    carried: bool  # only what ran before in the same worker used it, not the stage itself
+
+
+class UndeclaredUse(TypedDict):
+    """What the run that made one result of a stage used without declaring it
+    (`undeclared.use_of`). StateDB keeps it: another form needs another version there."""
+
+    result: str  # `undeclared.result_key`
+    finds: list[UndeclaredFind]
+
+
 class DeferredWrites(TypedDict, total=False):
     """Deferred StateDB writes from worker for coordinator to apply.
 
@@ -236,6 +255,9 @@ class DeferredWrites(TypedDict, total=False):
     file_hash_entries: list[FileHashEntry]
     no_commit_record: NoCommitRun  # a --no-commit run's keys of its `nocommit:` record
     clear_no_commit_record: bool  # a lock was written: drop the stage's --no-commit record
+    # A lock was written: the record of what its result used, in place of an older one of the same
+    # result. One without finds only removes that one.
+    undeclared_use: UndeclaredUse
     # The objects the run's reads fetched, which the remote index records as `pivot pull` does
     remote_hashes: list[RemoteHashes]
 

@@ -1,0 +1,862 @@
+"""``core.watch_undeclared``: a stage runs again when something it used without declaring it changed."""
+
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import dataclasses
+import json
+import os
+import shutil
+import struct
+import tempfile
+import threading
+import time
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+from pivot.storage import state
+from tests import helpers
+
+if TYPE_CHECKING:
+    import pathlib
+    import subprocess
+    from collections.abc import Callable, Generator
+
+if "CI" not in os.environ:  # CI installs the group `watch`, and there nothing is skipped
+    pytest.importorskip("incremental_python", reason="the group `watch` is not installed")
+
+_IMPORTS = """\
+from __future__ import annotations
+
+import functools
+import getpass
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+from pivot.compose import Pipeline, stage
+"""
+
+_ONE_STAGE = """
+@stage
+def one(a: str) -> str:
+    return a + {used}
+
+
+with Pipeline("p") as pipeline:
+    one(pipeline.input("a.txt"))
+"""
+
+
+@dataclasses.dataclass
+class _Project:
+    """A project on disk with the setting on, driven by the installed ``pivot``."""
+
+    root: pathlib.Path
+    home: pathlib.Path
+    env: dict[str, str | None] = dataclasses.field(default_factory=dict[str, "str | None"])
+
+    def write(self, name: str, text: str) -> pathlib.Path:
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def write_pipeline(self, body: str) -> None:
+        self.write("pipeline.py", _IMPORTS + body)
+
+    def pivot(self, *args: str, exit_code: int | None = 0) -> subprocess.CompletedProcess[str]:
+        done = helpers.run_pivot(self.root, self.home, *args, extra_env=self.env)
+        assert exit_code is None or done.returncode == exit_code, done.stdout + done.stderr
+        return done
+
+    def repro(self, *args: str, exit_code: int = 0) -> dict[str, str]:
+        """The stages a repro ran, each with the reason it gave."""
+        done = self.pivot("repro", "--jsonl", *args, exit_code=exit_code)
+        events = [json.loads(line) for line in done.stdout.splitlines() if line.startswith("{")]
+        return {
+            event["stage"].removeprefix("p/"): event["reason"]
+            for event in events
+            if event["type"] == "stage_complete" and event["outcome"] == "run"
+        }
+
+    def status(self) -> dict[str, dict[str, Any]]:
+        """Each stage as ``pivot status --explain`` decides it."""
+        done = self.pivot("status", "--stages-only", "--explain", "--json")
+        shown = json.loads(done.stdout[done.stdout.index("{") :])
+        return {one["name"].removeprefix("p/"): one for one in shown["stages"]}
+
+
+@pytest.fixture
+def project(tmp_path: pathlib.Path) -> _Project:
+    made = _Project(tmp_path / "project", tmp_path / "home")
+    made.home.mkdir()
+    (made.root / ".git").mkdir(parents=True)
+    made.pivot("init")
+    made.pivot("config", "set", "core.watch_undeclared", "true")
+    made.pivot("config", "set", "core.max_workers", "1")
+    made.write("data/raw/a.txt", "1")
+    return made
+
+
+def _reason(name: str) -> str:
+    return f"{name} changed; the result used it, and the stage does not declare it"
+
+
+# ------------------------------------------------------------------------------------------------
+# What the engine looks at
+# ------------------------------------------------------------------------------------------------
+
+
+def _change(name: str, text: str = "2") -> Callable[[_Project], object]:
+    return lambda project: project.write(name, text)
+
+
+def _remove(name: str) -> Callable[[_Project], object]:
+    return lambda project: (project.root / name).unlink()
+
+
+def _nothing(_project: _Project) -> None:
+    pass
+
+
+def _set(variable: str) -> Callable[[_Project], object]:
+    return lambda project: project.env.update({variable: "2"})
+
+
+@pytest.mark.parametrize(
+    ("used", "files", "change", "name"),
+    [
+        pytest.param(
+            'open("table.yaml").read()',
+            {"table.yaml": "1"},
+            _change("table.yaml"),
+            "table.yaml",
+            id="a-file-it-read",
+        ),
+        pytest.param(
+            'str(os.path.exists("maybe.txt"))',
+            {},
+            _change("maybe.txt"),
+            "maybe.txt",
+            id="a-file-that-was-not-there",
+        ),
+        pytest.param(
+            'str(os.path.exists("maybe.txt"))',
+            {"maybe.txt": "1"},
+            _remove("maybe.txt"),
+            "maybe.txt",
+            id="a-file-that-was-there",
+        ),
+        pytest.param(
+            'str(sorted(os.listdir("extra")))',
+            {"extra/one.txt": "1"},
+            _change("extra/two.txt"),
+            "extra",
+            id="the-names-in-a-folder",
+        ),
+        pytest.param(
+            'subprocess.run([sys.executable, "script.py"], capture_output=True, text=True).stdout',
+            {"script.py": 'print(open("seen.txt").read())', "seen.txt": "1"},
+            _change("seen.txt"),
+            "seen.txt",
+            id="a-file-that-a-program-read",
+        ),
+        pytest.param(
+            'subprocess.run([sys.executable, "script.py"], capture_output=True, text=True).stdout',
+            {"script.py": "print(1)"},
+            _change("script.py", "print(2)"),
+            "script.py",
+            id="a-script-it-started",
+        ),
+        pytest.param(
+            '(pathlib.Path("own").symlink_to("table.yaml"), open("own").read(), os.unlink("own"))[1]',
+            {"table.yaml": "1"},
+            _change("table.yaml"),
+            "table.yaml",
+            id="a-file-behind-a-link-it-made",
+        ),
+        pytest.param(
+            'subprocess.check_output(["sh", "-c", "ln -sfn table.yaml own; cat own"], text=True)',
+            {"table.yaml": "1"},
+            _change("table.yaml"),
+            "table.yaml",
+            id="a-file-behind-a-link-that-a-program-made",
+        ),
+        pytest.param(
+            'os.environ.get("LEVEL", "")',
+            {},
+            _set("LEVEL"),
+            "the environment variable LEVEL",
+            id="a-variable",
+        ),
+        pytest.param(
+            'os.environ.setdefault("LEVEL", "1")[:0]',
+            {},
+            _set("LEVEL"),
+            "the environment variable LEVEL",
+            id="a-variable-it-gives-a-default",
+        ),
+    ],
+)
+def test_change_of_something_undeclared_runs_the_stage(
+    project: _Project,
+    used: str,
+    files: dict[str, str],
+    change: Callable[[_Project], object],
+    name: str,
+) -> None:
+    for path, text in files.items():
+        project.write(path, text)
+    project.write_pipeline(_ONE_STAGE.format(used=used))
+
+    assert project.repro() == {"one": "No previous run"}
+    assert project.repro() == {}, "nothing changed"
+
+    change(project)
+    assert project.repro() == {"one": _reason(name)}
+    assert project.repro() == {}, "the new result used what is there now"
+
+
+@pytest.mark.parametrize(
+    ("used", "files", "change"),
+    [
+        pytest.param("getpass.getuser()", {}, _set("LOGNAME"), id="a-variable-of-a-library"),
+        pytest.param(
+            'str(open("runs.log", "a").write("x"))',
+            {},
+            _nothing,
+            id="what-it-changed-itself",
+        ),
+        pytest.param(
+            " + ".join(
+                [
+                    'str(open("made.txt", "w").write("1"))',
+                    'subprocess.check_output(["sh", "-c", "ln -sfn made.txt own; cat own"], text=True)',
+                    'open("own").read()',
+                ]
+            ),
+            {},
+            _nothing,
+            id="what-it-made-behind-its-own-link",
+        ),
+        pytest.param(
+            'open("notes.txt").read()',
+            {"notes.txt": "1", ".pivotignore": "notes.txt"},
+            _change("notes.txt"),
+            id="a-file-that-pivotignore-names",
+        ),
+        pytest.param(
+            'os.environ.setdefault("LEVEL", "1")',
+            {},
+            _nothing,
+            id="a-variable-it-set-itself",
+        ),
+        pytest.param(
+            'pathlib.Path(tempfile.gettempdir(), "shared.txt").read_text()',
+            {"../tmp/shared.txt": "1"},
+            _change("../tmp/shared.txt"),
+            id="a-temporary-file",
+        ),
+        pytest.param(
+            r'str([os.path.exists(b"no-\xff-text"), os.environb.get(b"NO\xffTEXT")])',
+            {},
+            _change(os.fsdecode(b"no-\xff-text")),
+            id="a-name-that-is-not-utf-8",
+        ),
+    ],
+)
+def test_change_the_engine_leaves_out_keeps_the_stage(
+    project: _Project,
+    used: str,
+    files: dict[str, str],
+    change: Callable[[_Project], object],
+) -> None:
+    # A socket of the workers lies in there, whose path may have no more than 107 characters
+    with tempfile.TemporaryDirectory() as temporary:
+        (project.root.parent / "tmp").symlink_to(temporary)
+        project.env.update({"LOGNAME": "1", "TMPDIR": temporary})
+        for path, text in files.items():
+            project.write(path, text)
+        project.write_pipeline(_ONE_STAGE.format(used=used))
+        project.repro()
+
+        change(project)
+        assert project.repro() == {}
+
+
+_TWO_IMPORT_ONE_MODULE = """
+import tables
+
+
+@stage
+def one(a: str) -> str:
+    import tables as loaded
+
+    return a + tables.label() + loaded.label()
+
+
+@stage
+def two(a: str) -> str:
+    import tables as loaded
+
+    return a + tables.label() + loaded.label() + open("tables.py").read()[:0]
+
+
+with Pipeline("p") as pipeline:
+    one(pipeline.input("a.txt"))
+    two(pipeline.input("a.txt"))
+"""
+
+_TABLES = """\
+import os
+
+_ROOT = [os.environ.get("LEVEL"), os.path.exists("root.txt")]
+
+
+def label() -> str:
+    return "x"
+"""
+
+
+@pytest.mark.parametrize(
+    ("change", "name"),
+    [
+        pytest.param(_set("LEVEL"), "the environment variable LEVEL", id="a-variable"),
+        pytest.param(_change("root.txt"), "root.txt", id="a-look"),
+    ],
+)
+def test_change_of_what_an_import_used_runs_each_stage_of_the_worker(
+    project: _Project, change: Callable[[_Project], object], name: str
+) -> None:
+    project.write("tables.py", _TABLES)
+    project.write_pipeline(_TWO_IMPORT_ONE_MODULE)
+    assert list(project.repro()) == ["one", "two"]
+    assert project.repro() == {}
+
+    change(project)
+    left = _reason(name).replace("the result", "an import or an earlier stage in its worker")
+    assert project.repro() == {"one": _reason(name), "two": left}
+
+
+_EACH_USES_ITS_OWN_PACKAGE = """
+import early_package
+import late_package
+
+
+@stage
+def one(a: str) -> str:
+    return a + early_package.label()
+
+
+@stage
+def two(a: str) -> str:
+    return a + late_package.label()
+
+
+with Pipeline("p") as pipeline:
+    one(pipeline.input("a.txt"))
+    two(pipeline.input("a.txt"))
+"""
+
+
+def test_what_a_package_reads_as_it_comes_with_a_later_stage_is_heard(
+    project: _Project, tmp_path: pathlib.Path
+) -> None:
+    installed = tmp_path / "installed"  # outside the project: a worker imports it by its name
+    installed.mkdir()
+    for name in ("early", "late"):
+        code = _TABLES.replace("LEVEL", name.upper())
+        (installed / f"{name}_package.py").write_text(code)
+    given = os.environ.get("PYTHONPATH", "")
+    project.env["PYTHONPATH"] = os.pathsep.join([str(installed), given])
+    project.write_pipeline(_EACH_USES_ITS_OWN_PACKAGE)
+    assert list(project.repro()) == ["one", "two"]
+    assert project.repro() == {}
+
+    project.env["LATE"] = "2"
+    left = _reason("the environment variable LATE")
+    left = left.replace("the result", "an import or an earlier stage in its worker")
+    assert project.repro() == {"two": left}
+
+
+def test_file_of_an_imported_module_is_left_to_the_fingerprint(project: _Project) -> None:
+    project.write("tables.py", _TABLES)
+    project.write_pipeline(_TWO_IMPORT_ONE_MODULE)
+    project.repro()
+
+    project.write("tables.py", "# A comment\n" + _TABLES)
+    assert project.repro() == {}
+
+
+_A_MAKES_WHAT_B_READS = """
+@stage
+def a(a: str) -> str:
+    return a
+
+
+@stage
+def b(b: str) -> str:
+    found = [path for path in pathlib.Path("data").rglob("*") if path.is_file()]
+    made = [path for path in found if path.parts[1] != "raw"]
+    return b + "".join(path.read_text() for path in made if "a" in path.parts[-1] or "a" in path.parts)[:0]
+
+
+with Pipeline("p") as pipeline:
+    a(pipeline.input("a.txt"))
+    b(pipeline.input("b.txt"))
+"""
+
+
+def test_output_of_another_stage_is_not_compared(project: _Project) -> None:
+    project.write("data/raw/b.txt", "1")
+    project.write_pipeline(_A_MAKES_WHAT_B_READS)
+    project.repro("p/a")
+    project.repro()
+
+    project.write("data/raw/a.txt", "2")
+    assert set(project.repro()) == {"a"}
+
+    for made in (project.root / "data").iterdir():
+        if made.name != "raw":
+            shutil.rmtree(made) if made.is_dir() else made.unlink()
+    assert project.repro() == {}, "both outputs come back from the cache"
+
+
+_B_GETS_WHAT_A_DECLARED = """
+@stage
+def a(a: str) -> str:
+    return a + shared.kept()
+
+
+@stage
+def b(b: str) -> str:
+    return b + shared.kept()
+
+
+with Pipeline("p") as pipeline:
+    a(pipeline.input("a.txt"))
+    b(pipeline.input("b.txt"))
+"""
+
+
+@pytest.fixture
+def b_got_what_a_declared(project: _Project) -> _Project:
+    """Two stages that ran in one worker: what ``a`` declares and read, a module kept for ``b``."""
+    project.write("data/raw/b.txt", "1")
+    project.write(
+        "shared.py",
+        "import functools\nimport pathlib\n\n\n@functools.cache\ndef kept() -> str:\n"
+        + '    return pathlib.Path("data/raw/a.txt").read_text()\n',
+    )
+    project.write_pipeline("import shared\n" + _B_GETS_WHAT_A_DECLARED)
+    assert list(project.repro()) == ["a", "b"]
+    return project
+
+
+def test_input_of_an_earlier_stage_starts_only_the_stage_that_declares_it(
+    b_got_what_a_declared: _Project,
+) -> None:
+    b_got_what_a_declared.write("data/raw/a.txt", "2")
+    assert set(b_got_what_a_declared.repro()) == {"a"}
+
+
+def test_input_of_an_earlier_stage_that_is_no_more_starts_nothing(
+    b_got_what_a_declared: _Project,
+) -> None:
+    """As where a stage's name holds a hash of its input: an edit takes the stage away, and its
+    files with it."""
+    without_a = _B_GETS_WHAT_A_DECLARED.replace('    a(pipeline.input("a.txt"))\n', "")
+    b_got_what_a_declared.write_pipeline("import shared\n" + without_a)
+    (b_got_what_a_declared.root / "data" / "raw" / "a.txt").unlink()
+    assert b_got_what_a_declared.repro() == {}
+
+
+def test_undeclared_file_that_is_gone_starts_the_stage(project: _Project) -> None:
+    project.write("table.yaml", "1")
+    project.write_pipeline(_ONE_STAGE.format(used='open("table.yaml").read()'))
+    project.repro()
+
+    (project.root / "table.yaml").unlink()
+    done = project.pivot("repro", exit_code=None)
+    assert done.returncode != 0
+    assert "table.yaml" in done.stdout + done.stderr
+
+
+_WAITS_FOR_AN_EDIT = """
+import time
+
+
+@stage
+def one(a: str) -> str:
+    text = open("tables/table.yaml").read()
+    signs = pathlib.Path(tempfile.gettempdir())
+    (signs / "has-read").touch()
+    while not (signs / "edited").exists():
+        time.sleep(0.05)
+    open("runs.log", "a").write("the stage's own file in the folder above\\n")
+    return a + text
+
+
+with Pipeline("p") as pipeline:
+    one(pipeline.input("a.txt"))
+"""
+
+
+_TAKES_TOOLS = """
+@stage
+def one(a: str) -> str:
+    for number in (3, 4, 5):
+        sys.monitoring.use_tool_id(number, "of the stage")
+    text = open("table.yaml").read()
+    for number in (3, 4, 5):
+        sys.monitoring.free_tool_id(number)
+    return a + text
+
+
+with Pipeline("p") as pipeline:
+    one(pipeline.input("a.txt"))
+"""
+
+
+def test_stage_gets_the_monitoring_tools_it_asks_for_and_is_still_watched(
+    project: _Project,
+) -> None:
+    project.write("table.yaml", "1")
+    project.write_pipeline(_TAKES_TOOLS)
+    assert project.repro() == {"one": "No previous run"}
+    assert project.repro() == {}
+    project.write("table.yaml", "2")
+    assert project.repro() == {"one": _reason("table.yaml")}
+
+
+def _repro_with_a_change_inside(project: _Project, change: Callable[[], object]) -> None:
+    """Run the stage of `_WAITS_FOR_AN_EDIT`, with ``change`` made after its read."""
+    signs = project.home / "signs"
+    signs.mkdir()
+    project.env["TMPDIR"] = str(signs)
+    project.write("tables/table.yaml", "1")
+    project.write_pipeline(_WAITS_FOR_AN_EDIT)
+
+    def edit() -> None:
+        while not (signs / "has-read").exists():
+            time.sleep(0.05)
+        change()
+        (signs / "edited").touch()
+
+    editor = threading.Thread(target=edit, daemon=True)
+    editor.start()
+    project.repro()
+    editor.join()
+
+
+def test_file_changed_while_the_stage_ran_runs_it_again(project: _Project) -> None:
+    _repro_with_a_change_inside(project, lambda: project.write("tables/table.yaml", "2"))
+    assert project.repro() == {"one": _reason("tables/table.yaml")}
+    assert project.repro() == {}
+
+
+def test_folder_removed_while_the_stage_ran_runs_it_again(project: _Project) -> None:
+    """The stage writes in the folder above, so that folder's time does not tell who removed it."""
+    _repro_with_a_change_inside(project, lambda: shutil.rmtree(project.root / "tables"))
+    done = project.pivot("repro", exit_code=None)
+    assert done.returncode != 0
+    assert "tables/table.yaml" in done.stdout + done.stderr
+
+
+def test_folder_exchanged_while_the_stage_ran_runs_it_again(project: _Project) -> None:
+    """The file that is there then is older than the run."""
+    project.write("other/table.yaml", "2")
+
+    def exchange() -> None:
+        (project.root / "tables").rename(project.root / "before")
+        (project.root / "other").rename(project.root / "tables")
+
+    _repro_with_a_change_inside(project, exchange)
+    assert project.repro() == {"one": _reason("tables/table.yaml")}
+    assert project.repro() == {}
+
+
+_THREE_IN_A_ROW = """
+def table() -> str:
+    return pathlib.Path("table.bin").read_text()
+
+
+@stage
+def one(a: str) -> str:
+    return a + table()
+
+
+@stage
+def two(a: str) -> str:
+    return a + table()
+
+
+@stage
+def three(a: str) -> str:
+    return a + table()
+
+
+with Pipeline("p") as pipeline:
+    three(two(one(pipeline.input("a.txt"))))
+"""
+
+
+@contextlib.contextmanager
+def _opens(path: pathlib.Path) -> Generator[Callable[[], int]]:
+    """Counts how often any process opened the file at ``path`` since the last call. The kernel
+    joins events that are alike, so it tells of each close too, and no two may have it open."""
+    opened, closed = 0x20, 0x08 | 0x10
+    libc = ctypes.CDLL(None, use_errno=True)
+    descriptor = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+    assert descriptor >= 0, os.strerror(ctypes.get_errno())
+    assert libc.inotify_add_watch(descriptor, os.fsencode(path), opened | closed) >= 0
+
+    def count() -> int:
+        found = 0
+        while True:
+            try:
+                events = os.read(descriptor, 1 << 16)
+            except BlockingIOError:
+                return found
+            found += sum(
+                bool(mask & opened) for _, mask, _, _ in struct.iter_unpack("iIII", events)
+            )
+
+    try:
+        yield count
+    finally:
+        os.close(descriptor)
+
+
+def test_file_is_read_once_for_each_of_its_states(project: _Project) -> None:
+    """However many stages used it, and in whichever command: as an input is."""
+    table = project.write("table.bin", "1")
+    project.write_pipeline(_THREE_IN_A_ROW)
+    with _opens(table) as opens:
+        assert set(project.repro()) == {"one", "two", "three"}
+        assert opens() == 3 + 1, "each stage, and pivot once"
+        assert project.repro() == {}
+        assert {one["status"] for one in project.status().values()} == {"cached"}
+        assert opens() == 0
+
+        before = table.stat()
+        table.write_text("2")
+        os.utime(table, ns=(before.st_atime_ns, before.st_mtime_ns))
+        opens()
+        assert project.status()["one"]["reason"] == _reason("table.bin")
+        assert opens() == 1, "pivot, for every stage that asks"
+        assert project.repro()["one"] == _reason("table.bin")
+        assert opens() == 3, "each stage: status kept what it read"
+        assert project.repro() == {}
+        assert opens() == 0
+
+
+def test_other_state_directory_is_still_pivots_own(project: _Project) -> None:
+    """Pivot looks into it too, since it can hold older locks: into ``.pivot`` once the state
+    directory moved, and into the configured one while that cannot be written."""
+    project.write_pipeline(_ONE_STAGE.format(used='""'))
+    project.repro()
+    project.pivot("config", "set", "core.state_dir", ".state")
+    for text in ("2", "3"):
+        project.write("data/raw/a.txt", text)
+        assert set(project.repro()) == {"one"}
+    assert project.repro() == {}
+    (project.root / ".state").chmod(0o555)
+    for text in ("4", "5"):
+        project.write("data/raw/a.txt", text)
+        assert set(project.repro()) == {"one"}
+    assert project.repro() == {}
+
+
+# ------------------------------------------------------------------------------------------------
+# The three places that keep a stage, and the commands
+# ------------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def used_table(project: _Project) -> _Project:
+    """A stage that read ``table.yaml`` without declaring it, run once."""
+    project.write("table.yaml", "1")
+    project.write_pipeline(_ONE_STAGE.format(used='open("table.yaml").read()'))
+    project.repro()
+    return project
+
+
+def _outputs(project: _Project) -> list[pathlib.Path]:
+    data = project.root / "data"
+    return [path for path in data.rglob("*") if path.is_file() and "raw" not in path.parts]
+
+
+def test_changed_result_is_not_restored(used_table: _Project) -> None:
+    for path in _outputs(used_table):
+        path.unlink()
+    used_table.write("table.yaml", "2")
+
+    assert used_table.repro() == {"one": _reason("table.yaml")}
+    assert "12" in _outputs(used_table)[0].read_text()
+
+
+def test_stored_run_whose_undeclared_file_changed_is_not_taken(used_table: _Project) -> None:
+    used_table.write("data/raw/a.txt", "2")
+    assert set(used_table.repro()) == {"one"}
+    used_table.write("table.yaml", "2")
+    assert set(used_table.repro()) == {"one"}
+
+    used_table.write("data/raw/a.txt", "1")
+    assert used_table.repro() == {"one": _reason("table.yaml")}
+    used_table.write("data/raw/a.txt", "2")
+    assert used_table.repro() == {}, "the stored run used the table of now"
+
+
+def test_pull_is_not_promised_for_a_changed_result(used_table: _Project) -> None:
+    for path in _outputs(used_table):
+        path.unlink()
+    shutil.rmtree(used_table.root / ".pivot" / "cache" / "files")
+    assert used_table.status()["one"]["recovery"] == "pull_outputs"
+
+    used_table.write("table.yaml", "2")
+    shown = used_table.status()["one"]
+    assert (shown["outcome"], shown["reason"]) == ("run", _reason("table.yaml"))
+    assert "recovery" not in shown
+
+
+def test_waiting_stage_whose_undeclared_file_changed_gets_no_pull(project: _Project) -> None:
+    project.write("table.yaml", "1")
+    project.write_pipeline("""
+@stage
+def first(a: str) -> str:
+    return a
+
+
+@stage
+def second(a: str) -> str:
+    return a + open("table.yaml").read()
+
+
+with Pipeline("p") as pipeline:
+    second(first(pipeline.input("a.txt")))
+""")
+    project.repro()
+    for path in _outputs(project):
+        path.unlink()
+    shutil.rmtree(project.root / ".pivot" / "cache" / "files")
+    assert project.status()["second"]["recovery"] == "pull_outputs"
+
+    project.write("table.yaml", "2")
+    shown = project.status()
+    assert "recovery" in shown["first"]
+    assert (shown["second"]["outcome"], "recovery" in shown["second"]) == ("waits", False)
+
+
+def test_predictions_give_the_same_reason(used_table: _Project) -> None:
+    used_table.write("table.yaml", "2")
+    shown = used_table.status()["one"]
+
+    assert (shown["outcome"], shown["reason"]) == ("run", _reason("table.yaml"))
+    for command in (("repro", "-n", "--explain"), ("status", "--explain")):
+        done = used_table.pivot(*command)
+        assert _reason("table.yaml") in done.stdout + done.stderr
+    assert used_table.pivot("verify", exit_code=None).returncode == 1
+
+
+def test_commit_leaves_a_stage_alone_that_only_the_engine_runs(used_table: _Project) -> None:
+    used_table.write("table.yaml", "2")
+    used_table.pivot("commit")
+    assert set(used_table.status()) == {"one"}
+    assert used_table.status()["one"]["outcome"] == "run", "plain commit took no decision on it"
+
+    used_table.pivot("commit", "p/one")
+    assert used_table.status()["one"]["outcome"] == "skip", "a person vouched for the result"
+
+
+# ------------------------------------------------------------------------------------------------
+# Records
+# ------------------------------------------------------------------------------------------------
+
+
+def test_stage_that_uses_what_it_declares_leaves_no_record(project: _Project) -> None:
+    """What pivot hashed as an input is not digested a second time, for a record or a question."""
+    project.write("data/raw/tables/deep/b.txt", "1")
+    project.write_pipeline("""
+from typing import Annotated
+
+from pivot import loaders
+
+
+@stage
+def one(a: str, tables: Annotated[pathlib.Path, loaders.PathOnly()]) -> str:
+    return a + "".join(path.read_text() for path in tables.rglob("*") if path.is_file())
+
+
+with Pipeline("p") as pipeline:
+    one(pipeline.input("a.txt"), pipeline.input("tables"))
+""")
+    assert set(project.repro()) == {"one"}
+
+    with state.StateDB(project.root / ".pivot") as db:
+        assert db.get_undeclared_uses("p/one") == []
+
+
+def test_clone_keeps_every_stage(used_table: _Project, tmp_path: pathlib.Path) -> None:
+    clone = _Project(tmp_path / "clone", used_table.home)
+    shutil.copytree(used_table.root, clone.root, ignore=shutil.ignore_patterns("state.lmdb"))
+    clone.write("table.yaml", "2")
+
+    assert clone.repro() == {}, "the record stays where the stage ran"
+
+
+def test_no_commit_leaves_no_record(project: _Project) -> None:
+    project.write("table.yaml", "1")
+    project.write_pipeline(_ONE_STAGE.format(used='open("table.yaml").read()'))
+    project.repro("--no-commit")
+    project.pivot("commit")
+    project.write("table.yaml", "2")
+
+    assert project.repro() == {}
+
+
+def test_run_with_the_setting_off_removes_the_record(used_table: _Project) -> None:
+    used_table.pivot("config", "set", "core.watch_undeclared", "false")
+    used_table.write("table.yaml", "2")
+    assert used_table.repro() == {}, "nothing is asked"
+    used_table.repro("--force")
+
+    used_table.pivot("config", "set", "core.watch_undeclared", "true")
+    used_table.write("table.yaml", "3")
+    assert used_table.repro() == {}, "nobody watched the run that made this result"
+
+
+# ------------------------------------------------------------------------------------------------
+# Where nobody can watch
+# ------------------------------------------------------------------------------------------------
+
+
+def test_missing_package_stops_the_run(used_table: _Project) -> None:
+    hidden = used_table.home / "hidden"
+    hidden.mkdir()
+    (hidden / "incremental_python.py").write_text('raise ImportError("not installed")\n')
+    used_table.env["PYTHONPATH"] = str(hidden)
+
+    for command in ("repro", "status"):
+        done = used_table.pivot(command, exit_code=None)
+        assert done.returncode != 0
+        assert "core.watch_undeclared" in done.stderr
+        assert "incremental-python" in done.stderr
+
+
+def test_watch_that_cannot_start_is_said_once(project: _Project) -> None:
+    blank = project.home / "with blank"
+    blank.mkdir()
+    project.env["TMPDIR"] = str(blank)
+    project.write("data/raw/b.txt", "1")
+    project.write_pipeline(_A_MAKES_WHAT_B_READS)
+
+    done = project.pivot("repro")
+    assert (done.stdout + done.stderr).count("core.watch_undeclared") == 1
+    assert len(_outputs(project)) == 2
+    assert os.listdir(blank) == [], "nothing is left behind"

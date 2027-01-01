@@ -210,6 +210,12 @@ class Observer(RestartProofs, Protocol):
         ``params`` and ``hashes``, the decision's; the miss; or None."""
         ...
 
+    def undeclared_change(self, name: str, run_key: str, lock_data: LockData) -> str | None:
+        """Why the result ``lock_data`` records at ``run_key`` does not hold, where something
+        the run that made it used without declaring it has changed; None where nothing has, or
+        nobody recorded that (``undeclared.Asker``)."""
+        ...
+
 
 def will_run(outcome: types.DecisionOutcome) -> bool:
     """Whether a stage decided ``outcome`` shows stale: it runs, cannot run or waits."""
@@ -425,7 +431,7 @@ def decide(  # noqa: PLR0913 - the stage and its observations beside where its p
                 if identity not in unknown
             }
         changes = check_stage(compared, stage.fingerprint, params, hashes, out_paths, force=force)
-        recovery = _waiting_recovery(stage, lock_data, changes, observer)
+        recovery = _waiting_recovery(stage, params, hashes, lock_data, changes, observer)
         return make_decision(
             stage.name,
             "waits",
@@ -489,6 +495,19 @@ def decide(  # noqa: PLR0913 - the stage and its observations beside where its p
                 dep_hashes=hashes,
                 changes=changes,
             )
+        undeclared = observer.undeclared_change(stage.name, run_key, lock_data)
+        if undeclared is not None:
+            # No stored run is looked for: the newest one with this run key is this result
+            return make_decision(
+                stage.name,
+                "run",
+                undeclared,
+                force=force,
+                run_key=run_key,
+                params=params,
+                dep_hashes=hashes,
+                changes=changes,
+            )
         pullable = _pull_restores_all(outputs.unavailable, outputs.empty_dirs_unrecorded)
         if matching_lock:
             if not outputs.unavailable and not outputs.empty_dirs_unrecorded:
@@ -533,6 +552,10 @@ def decide(  # noqa: PLR0913 - the stage and its observations beside where its p
                 reason = display.compose(
                     "{reason}; remote run cache: {detail}", reason=reason, detail=remote.detail
                 )
+    if row is not None:
+        undeclared = observer.undeclared_change(stage.name, run_key, row.lock_data)
+        if undeclared is not None:
+            row, reason = None, undeclared
     if row is not None:
         return make_decision(
             stage.name,
@@ -581,13 +604,19 @@ def _waits_reason(waits_on: Sequence[str]) -> str:
     return f"{UPSTREAM_STALE_REASON_PREFIX} ({', '.join(waits_on)})"
 
 
-def _waiting_recovery(
-    stage: DecisionStage, lock_data: LockData | None, changes: ChangeDecision, observer: Observer
+def _waiting_recovery(  # noqa: PLR0913 - what the lock's run key is made of beside the decision's
+    stage: DecisionStage,
+    params: dict[str, Any],
+    hashes: Mapping[types.ArtifactIdentity, HashInfo],
+    lock_data: LockData | None,
+    changes: ChangeDecision,
+    observer: Observer,
 ) -> Recovery | None:
     """What brings a waiting stage up to date without running it, once each producer it waits
     on is brought up to date: where its lock matches, a pull of the outputs it lacks
     (``Recovery.PULL_OUTPUTS``), or nothing more than its producers' recovery
-    (``Recovery.UPSTREAM``) where its outputs are in place; None where it runs on its own.
+    (``Recovery.UPSTREAM``) where its outputs are in place; None where it runs on its own, or
+    something its result used without declaring it changed.
     ``decide`` keeps it only where each producer it waits on has a recovery."""
     if changes["changed"]:
         return None
@@ -596,6 +625,14 @@ def _waiting_recovery(
         outputs = observer.outputs(stage, lock_data)
     except exceptions.UnreadableLinkError:
         return None
+    # The key its result has once its producers bring back what its lock records
+    found = {**lock_data["dep_hashes"], **hashes}
+    if all(ref.identity in found for ref in stage.deps.values()):
+        run_key = run_history.stage_run_key(
+            strip_rerun_marks(stage.fingerprint), params, stage.deps.values(), found, stage.outs
+        )
+        if observer.undeclared_change(stage.name, run_key, lock_data) is not None:
+            return None
     if not outputs.unavailable and not outputs.empty_dirs_unrecorded:
         return Recovery.UPSTREAM
     if outputs.unavailable and _pull_restores_all(

@@ -37,6 +37,7 @@ from pivot import (
     run_history,
     skip,
     stage_code,
+    undeclared,
 )
 from pivot import orphans as orphans_mod
 from pivot import state_dir as state_dir_mod
@@ -859,6 +860,8 @@ class _Walk:
     graph: nx.DiGraph[str]
     stage_dag: nx.DiGraph[str]
     store: store_mod.WorkspaceStore
+    # Decides what a stage used without declaring it too; None where the walk does not ask
+    asker: undeclared.Asker | None
     project_root: pathlib.Path
     overrides: parameters.ParamsOverrides | None
     default_state_dir: pathlib.Path
@@ -968,6 +971,7 @@ class _Walk:
                 state_dir=state_dir,
                 project_root=self.project_root,
                 force=self.force,
+                asker=self.asker,
             )
             with self._stores_of(stage_name):
                 explanation = step.run(
@@ -1469,6 +1473,10 @@ class _WalkInputs(NamedTuple):
     # Each instance a stage of the plan keeps from when it was mapped, with that stage, which the
     # run removes before any stage (``start.Start.old_instances``); none for the stage-only walk
     old_instances: Mapping[str, str]
+    # Whether a stage that used something it does not declare is decided by that too
+    # (``undeclared.Asker``), as a run decides it: not for ``pivot commit``, and not for the
+    # stage-only walk, whose commands decide what the lock files say
+    asks_undeclared: bool
 
 
 def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
@@ -1572,6 +1580,9 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
             graph=inputs.graph,
             stage_dag=inputs.stage_dag,
             store=store,
+            asker=undeclared.asker(project.get_project_root(), store, pipeline)
+            if inputs.asks_undeclared and inputs.refusal is None
+            else None,
             project_root=project.get_project_root(),
             overrides=inputs.overrides,
             default_state_dir=default_state_dir,
@@ -1668,6 +1679,7 @@ def walk_plan(  # noqa: PLR0913 - the plan beside the run's options
     fingerprinting: threading.Lock | None = None,
     shown: Callable[[str], bool] | None = None,
     pool_start: bool = False,
+    asks_undeclared: bool = True,
 ) -> WalkResult:
     """Decide what a run of ``plan`` does to each stage of its execution order, in that order,
     without running or restoring anything: ``start.plan``'s, which each prediction of the run
@@ -1709,7 +1721,8 @@ def walk_plan(  # noqa: PLR0913 - the plan beside the run's options
     ``fingerprinting``, where given, is held around each stage's fingerprint alone
     (``engine.Engine.fingerprinting``). ``shown``, where given, says of each stage and mapped
     stage whether the walk gives the warnings logged while it decides that one, holding back
-    the others' (``_Walk.shown``). ``pool_start`` keeps the walk's state where the run starts
+    the others' (``_Walk.shown``). ``asks_undeclared`` is ``_WalkInputs.asks_undeclared``, and
+    ``pool_start`` keeps the walk's state where the run starts
     its worker pool (``WalkResult.pool_start_state``), for a caller that checks that start
     (``cli.helpers.refuse_as_the_pool_start``); without it, that state is
     ``PoolStart.NOT_KEPT``."""
@@ -1737,6 +1750,7 @@ def walk_plan(  # noqa: PLR0913 - the plan beside the run's options
                     refusal=plan.refusal,
                     links_refused=plan.links_refused,
                     old_instances=plan.old_instances,
+                    asks_undeclared=asks_undeclared,
                 ),
                 remote,
                 force=force,
@@ -1810,6 +1824,7 @@ def walk_run_cache(  # noqa: PLR0913 - the walk's options
                     refusal=None,
                     links_refused=None,
                     old_instances={},
+                    asks_undeclared=False,
                 ),
                 remote,
                 force=force,
@@ -2073,6 +2088,7 @@ def walk_decisions(  # noqa: PLR0913 - the targets beside the plan's and the wal
         fingerprinting=fingerprinting,
         shown=shown,
         pool_start=pool_start,
+        asks_undeclared=not options.committing,
     )
     if options.refuses_unknown and targets is not None and resolved is not None and walked.unknown:
         unknown = [

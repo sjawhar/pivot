@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = "==3.13.*"
 
 [manifest]
@@ -1243,6 +1243,12 @@ wheels = [
 ]
 
 [[package]]
+name = "incremental-python"
+version = "0.1.0"
+source = { url = "https://github.com/cybermonklabs/legion/archive/b109b028f00386782170dff7c647ea705cd2078c.tar.gz", subdirectory = "tools/incremental/python" }
+sdist = { hash = "sha256:26c0026268651db4c6b3e1403609f022562c298021a1934c43218f3d5a592787" }
+
+[[package]]
 name = "iniconfig"
 version = "2.3.0"
 source = { registry = "https://pypi.org/simple" }
@@ -2403,6 +2409,9 @@ dev = [
     { name = "pivot", extra = ["dev"] },
     { name = "pivot-tui", extra = ["dev"] },
 ]
+watch = [
+    { name = "incremental-python" },
+]
 
 [package.metadata]
 
@@ -2411,6 +2420,7 @@ dev = [
     { name = "pivot", extras = ["dev"], editable = "packages/pivot" },
     { name = "pivot-tui", extras = ["dev"], editable = "packages/pivot-tui" },
 ]
+watch = [{ name = "incremental-python", url = "https://github.com/cybermonklabs/legion/archive/b109b028f00386782170dff7c647ea705cd2078c.tar.gz", subdirectory = "tools/incremental/python" }]
 
 [[package]]
 name = "platformdirs"
