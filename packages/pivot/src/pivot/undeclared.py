@@ -155,6 +155,31 @@ def _answers(
     return answers
 
 
+def _changed(
+    root: str, finds: list[UndeclaredFind], of_file: Callable[[str], str | None]
+) -> list[UndeclaredFind]:
+    """Those of ``finds`` whose question has another answer now, by the engine's rule, or one that
+    nobody can tell. ``of_file`` is ``_answers``'s."""
+    import incremental_python
+
+    held = [{"asked": [(find["question"], find["answer"]) for find in finds]}]
+    today = [
+        (find["question"], answer)
+        for find in finds
+        if "file" in find["question"]
+        if (answer := of_file(os.path.join(root, find["question"]["file"]))) is not None
+    ]
+    told = json.loads(
+        incremental_python.holds_now(root, json.dumps(held), json.dumps(today), key=_KEY)
+    )
+    # The engine keeps the order of the questions
+    rest = iter(finds)
+    return [
+        next(find for find in rest if find["question"] == question)
+        for question, _, _ in told.get("changed", [])
+    ]
+
+
 def _look(path: str) -> str | None:
     """What a later write to the file at ``path``, or another file in its place, changes. None for
     one that this process cannot read, and an empty one, as each in ``/proc`` says it is."""
@@ -652,11 +677,10 @@ class Asker:
                 if "file" in question
             ]
             contents = self._contents_now(state_db, read, files)
-            answers = _answers(self._root, questions, contents.__getitem__)
             changed = [
                 find
-                for find, now in zip(compared, answers, strict=True)
-                if (find["answer"] is None or now != find["answer"]) and not self._is_ignored(find)
+                for find in _changed(self._root, compared, contents.__getitem__)
+                if not self._is_ignored(find)
             ]
         except Exception as error:  # noqa: BLE001 - a fault of the engine never fails a stage
             why = f"{type(error).__name__}: {error}"
