@@ -123,7 +123,9 @@ with Pipeline("c") as pipeline:
     tree()
 """
 
+# The run that is killed makes other bytes: an output made again with the same ones is not replaced.
 _KILL_PIPELINE = """\
+import os
 from typing import Annotated
 
 from pivot import Pipeline, directory, stage
@@ -131,12 +133,13 @@ from pivot import Pipeline, directory, stage
 
 @stage
 def note() -> str:
-    return "note\\n"
+    return f"note {os.environ.get('PIVOT_TEST_LATE_MODE')}\\n"
 
 
 @stage
 def tree() -> Annotated[dict[str, str], directory]:
-    return {f"f{index}.txt": f"tree {index}\\n" for index in range(5)}
+    run = os.environ.get("PIVOT_TEST_LATE_MODE")
+    return {f"f{index}.txt": f"tree {index} {run}\\n" for index in range(5)}
 
 
 with Pipeline("k") as pipeline:
@@ -325,7 +328,7 @@ def test_a_file_outputs_rerun_renames_nothing_aside(tmp_path: pathlib.Path) -> N
     )
 
     assert not (root / ".late-landed").exists()
-    assert output.read_text() == "note\n"
+    assert output.read_text() == "note kill\n"
     assert _helper_backups(output.parent) == []
 
 

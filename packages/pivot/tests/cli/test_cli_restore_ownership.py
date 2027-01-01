@@ -682,7 +682,9 @@ KILL_MARK = {kill_mark!r}
 
 @stage
 def bundle() -> Annotated[dict[str, pathlib.Path], directory]:
+    text = "a"
     if os.path.exists(KILL_MARK):
+        text = "b"  # an output made again with the same bytes is not replaced
         # The worker dies as SIGKILL or the OOM killer would stop it: while it renames the output
         # it staged, whose `*.pvt` it has recorded, into place
         replace = pathlib.Path.replace
@@ -696,7 +698,7 @@ def bundle() -> Annotated[dict[str, pathlib.Path], directory]:
     scratch = pathlib.Path(tempfile.mkdtemp())
     (scratch / "docs.d").mkdir()
     (scratch / "docs.d" / "notes.pvt").write_text("ordinary stage output")
-    (scratch / "a.txt").write_text("a")
+    (scratch / "a.txt").write_text(text)
     return {{"docs.d": scratch / "docs.d", "a.txt": scratch / "a.txt"}}
 
 
