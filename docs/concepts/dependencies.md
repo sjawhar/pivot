@@ -278,6 +278,8 @@ with Pipeline("plan") as pipeline:
   came from those objects. Otherwise (edited outputs, or a changed input such as a
   new pin, even when the outputs' bytes are the same) it records no `reads`: a
   fresh run, or a matching `--no-commit` record, records what the stage reads now.
+  A lock written before Pivot recorded executable bits keeps its `reads` while the
+  bytes of its inputs and outputs are the same.
   A stage that reads nothing by hash has no `reads`.
   A pivot older than this one drops `reads` when it writes the lock: from a
   run-cache restore, or from `pivot commit` after this pivot's `--no-commit` run.

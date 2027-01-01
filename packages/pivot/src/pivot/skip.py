@@ -980,7 +980,7 @@ def diff_dep_hashes(
                 )
             )
         else:
-            if not _records_match(old[key], new[key]):
+            if not records_match(old[key], new[key]):
                 changes.append(
                     DepChange(
                         identity=key,
@@ -992,11 +992,12 @@ def diff_dep_hashes(
     return changes
 
 
-def _records_match(old: HashInfo, new: HashInfo) -> bool:
-    """Whether a dependency's locked record ``old`` and its current record ``new`` are the same
-    input: a directory's whole records, and a file's hash and executable bit, where a bit unknown
-    on either side (``isexec`` None: the lock's, in a lock written before Pivot recorded the bit,
-    or the current one, taken from such a producer lock) agrees with any (``types.bits_agree``)."""
+def records_match(old: HashInfo, new: HashInfo) -> bool:
+    """Whether a lock's record ``old`` of an input or an output and its current record ``new`` are
+    the same: a directory's whole records, and a file's hash and executable bit, where a bit
+    unknown on either side (``isexec`` None: the lock's, in a lock written before Pivot recorded
+    the bit, or the current one, taken from such a producer lock) agrees with any
+    (``types.bits_agree``)."""
     if "nfiles" in old or "nfiles" in new:
         return old == new
     return old["hash"] == new["hash"] and types.bits_agree(old["isexec"], new["isexec"])

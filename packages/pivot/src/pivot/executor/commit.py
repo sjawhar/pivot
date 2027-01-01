@@ -39,7 +39,7 @@ from pivot.types import ArtifactTag, DeferredWrites, HashInfo, LockData
 
 if TYPE_CHECKING:
     import threading
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
 logger = logging.getLogger(__name__)
 
@@ -484,6 +484,8 @@ def _commit_stages(
                 # bytes alone while naming other objects, and the old list would have status check
                 # what the old pin named and never what the new one does; then no reads are
                 # recorded, and only a fresh run or a matching --no-commit record records them.
+                # A lock written before Pivot recorded executable bits holds none to compare, and
+                # its `reads` stay while the bytes are the same.
                 read_hashes = list[str]()
                 if writer_manifest is not None:
                     code_manifest = writer_manifest
@@ -494,7 +496,9 @@ def _commit_stages(
                         previous_lock is not None
                         and "reads" in previous_lock
                         and skip.strip_rerun_marks(previous_lock["code_manifest"]) == fingerprint
-                        and lock_records_these
+                        and skip.params_equal(previous_lock["params"], current_params)
+                        and _same_records(previous_lock["dep_hashes"], dep_hashes_by_identity)
+                        and _same_records(previous_lock["output_hashes"], output_hashes_by_identity)
                     ):
                         read_hashes = previous_lock["reads"]
                 reusable = skip.rerun_mark_reason(code_manifest) is None
@@ -713,6 +717,16 @@ def _recorded_hashes_and_bits(
         key: (content_hash, None if bits is None or key not in bits else bits[key])
         for key, content_hash in hashes.items()
     }
+
+
+def _same_records(
+    locked: Mapping[types.ArtifactIdentity, HashInfo],
+    current: Mapping[types.ArtifactIdentity, HashInfo],
+) -> bool:
+    """Whether a lock's inputs or outputs are the ones recorded now (``skip.records_match``)."""
+    return locked.keys() == current.keys() and all(
+        skip.records_match(record, current[identity]) for identity, record in locked.items()
+    )
 
 
 def _output_failure(
