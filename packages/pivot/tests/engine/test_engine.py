@@ -2809,13 +2809,14 @@ def _helper_settle_pipeline(
     late: bool = False,
     spares: bool = False,
     reader: bool = False,
+    late_consumers: bool = False,
 ) -> Pipeline:
     """Pipeline ``settle`` in a project at ``tmp_path``, whose stages first and other read
     nothing. With ``chain``, second reads first's output and third reads second's; with
     ``consumers``, second reads first's output and third reads other's; with ``late``, a third
     stage that reads nothing, late, is beside them; with ``spares``, two more that read nothing,
     spare and extra, follow; with ``reader``, a stage that reads the pipeline input note.txt,
-    reader, is last."""
+    reader, is last; with ``late_consumers``, late, then second and third as with ``consumers``."""
     (tmp_path / ".pivot").mkdir()
     (tmp_path / ".git").mkdir()
     monkeypatch.setattr(project, "_project_root_cache", tmp_path)
@@ -2835,6 +2836,10 @@ def _helper_settle_pipeline(
         if reader:
             (tmp_path / "note.txt").write_text("note")
             _helper_ahead_reader(pipeline.input("note", t=str, path="note.txt"))
+        if late_consumers:
+            _helper_cancel_late()
+            _helper_cancel_second(first)
+            _helper_cancel_third(other)
     return pipeline
 
 
@@ -3103,15 +3108,18 @@ def _helper_held_until(
 class _HelperSettles:
     """Stands for ``settle.settle_stage``: each stage's settle is the function the test gives
     for it, run on the settle's thread, after its row reads logged the lines ``logged`` gives
-    for it, and each call is recorded."""
+    for it and, where it is in ``locked``, it told that an artifact lock is not free, and each
+    call is recorded."""
 
     def __init__(
         self,
         settles: dict[str, Callable[[], settle.Settled]],
         logged: dict[str, list[str]] | None = None,
+        locked: Collection[str] = (),
     ) -> None:
         self.settles = settles
         self.logged = {} if logged is None else logged
+        self.locked = locked
         self.calls = list[str]()
         self._lock = threading.Lock()
 
@@ -3134,6 +3142,8 @@ class _HelperSettles:
             self.calls.append(stage_name)
         if remote_logs is not None:
             remote_logs.extend(self.logged.get(stage_name, []))
+        if stage_name in self.locked and on_lock_status is not None:
+            on_lock_status(stage_name, artifact_lock.LockMode.WRITE, 0.0)
         settled = self.settles[stage_name]()
         return settled
 
@@ -8219,13 +8229,136 @@ async def test_with_one_worker_no_stage_settles_while_another_runs(
 
 
 @pytest.mark.anyio
+async def test_a_stage_settled_ahead_takes_whichever_worker_frees_first(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two workers; first and other run, and late settles ahead for one of them. The worker of the
+    one it does not follow returns first: late starts there, while the one it follows still runs.
+    It settles once: what that settle decided is what it runs with."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, late=True)
+    names = [_HELPER_FIRST, _HELPER_OTHER, _HELPER_LATE]
+    settles = _HelperSettles({name: functools.partial(_helper_settled_run, name) for name in names})
+    monkeypatch.setattr(settle, "settle_stage", settles)
+    futures = {
+        name: concurrent.futures.Future[types.StageResult]()
+        for name in (_HELPER_FIRST, _HELPER_OTHER)
+    }
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: _HelperRunPool(futures=futures))
+    observed = list[tuple[bool, bool]]()
+
+    async with Engine(pipeline=pipeline) as engine:
+        events = _HelperEvents(engine)
+
+        async def _step() -> None:
+            try:
+                await events.wait_for(lambda: all(events.started(name) for name in futures))
+                while _HELPER_LATE not in engine._ahead or engine._ahead[_HELPER_LATE].settling:
+                    await anyio.sleep(0.01)
+                leader = engine._ahead[_HELPER_LATE].after
+                (freed,) = futures.keys() - {leader}
+                futures[freed].set_result(_helper_ran())
+                with anyio.move_on_after(5):
+                    await events.wait_for(lambda: events.started(_HELPER_LATE))
+                observed.append((events.started(_HELPER_LATE), futures[leader].done()))
+            finally:
+                for future in futures.values():
+                    if not future.done():
+                        future.set_result(_helper_ran())
+
+        results = dict[str, executor_core.ExecutionSummary]()
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                tg.start_soon(_step)
+                results = await _helper_orchestrate(engine, tmp_path, max_workers=2)
+                await events.close()
+
+    assert observed == [(True, False)], "late waited for the stage it follows beside a free worker"
+    assert settles.calls.count(_HELPER_LATE) == 1, "late settled again for the worker it took"
+    assert _helper_statuses(results) == dict.fromkeys(names, (StageStatus.RAN, "worker completed"))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("locked", [False, True], ids=["reads", "waits_for_a_lock"])
+async def test_a_stage_still_settling_ahead_leaves_a_free_worker_to_the_next(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, locked: bool
+) -> None:
+    """Two workers; first and other run, and late's settle ahead for one of them is under way, also
+    where it waits for an artifact lock. The worker of the one it does not follow returns: that
+    stage's consumer, after late in the schedule, runs there, and late does not start. Once late's
+    settle returned, it starts on that worker, free again, while the one it follows still runs."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, late_consumers=True)
+    consumers = {_HELPER_FIRST: _HELPER_SECOND, _HELPER_OTHER: _HELPER_THIRD}
+    names = [*consumers, _HELPER_LATE, *consumers.values()]
+    late_entered, release_late = threading.Event(), threading.Event()
+    settles = _HelperSettles(
+        {
+            **{name: functools.partial(_helper_settled_run, name) for name in names},
+            _HELPER_LATE: _helper_held_until(
+                late_entered, release_late, functools.partial(_helper_settled_run, _HELPER_LATE)
+            ),
+        },
+        locked={_HELPER_LATE} if locked else (),
+    )
+    monkeypatch.setattr(settle, "settle_stage", settles)
+    futures = {name: concurrent.futures.Future[types.StageResult]() for name in consumers}
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: _HelperRunPool(futures=futures))
+    observed = list[tuple[bool, ...]]()
+
+    async with Engine(pipeline=pipeline) as engine:
+        events = _HelperEvents(engine)
+
+        async def _step() -> None:
+            try:
+                await events.wait_for(lambda: all(events.started(name) for name in futures))
+                assert await anyio.to_thread.run_sync(late_entered.wait, 10), "late settled ahead"
+                leader = engine._ahead[_HELPER_LATE].after
+                (freed,) = futures.keys() - {leader}
+                consumer = consumers[freed]
+                futures[freed].set_result(_helper_ran())
+                with anyio.move_on_after(5):
+                    await events.wait_for(lambda: (consumer, StageStatus.RAN) in events.completed())
+                observed.append(
+                    (
+                        events.started(consumer),
+                        events.entered(_HELPER_LATE, StageExecutionState.PREPARING),
+                        futures[leader].done(),
+                    )
+                )
+                release_late.set()
+                with anyio.move_on_after(5):
+                    await events.wait_for(lambda: events.started(_HELPER_LATE))
+                observed.append((events.started(_HELPER_LATE), futures[leader].done()))
+            finally:
+                release_late.set()
+                for future in futures.values():
+                    if not future.done():
+                        future.set_result(_helper_ran())
+
+        results = dict[str, executor_core.ExecutionSummary]()
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                tg.start_soon(_step)
+                results = await _helper_orchestrate(engine, tmp_path, max_workers=2)
+                await events.close()
+
+    assert observed == [
+        (True, False, False),
+        (True, False),
+    ], "late held the free worker while it settled, or did not take it afterwards"
+    assert _helper_statuses(results) == dict.fromkeys(names, (StageStatus.RAN, "worker completed"))
+
+
+@pytest.mark.anyio
 async def test_a_stage_settles_ahead_only_for_a_running_stage_whose_resources_hold_its_own(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Two workers and one gpu; first, then gpu_first, go to workers. gpu_second, which asks for
     the gpu, settles ahead for gpu_first, whose resources hold its own, not for first, which went
     to a worker before it; late settles for first. Once first's worker returns, late starts in
-    its place, and gpu_second does not start while gpu_first holds the gpu."""
+    its place, and gpu_second does not start while gpu_first holds the gpu, also once late has
+    ended and its worker is free: it starts after gpu_first's result."""
     pipeline = _helper_gpu_pipeline(tmp_path, monkeypatch)
     names = [_HELPER_GPU_FIRST, _HELPER_FIRST, _HELPER_GPU_SECOND, _HELPER_LATE]
     gpu_entered, release_gpu = threading.Event(), threading.Event()
@@ -8245,9 +8378,19 @@ async def test_a_stage_settles_ahead_only_for_a_running_stage_whose_resources_ho
     pool = _HelperRunPool(futures={_HELPER_GPU_FIRST: gpu_future, _HELPER_FIRST: first_future})
     monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
     observed = list[tuple[object, ...]]()
+    passes = 0
 
     async with Engine(pipeline=pipeline) as engine:
         events = _HelperEvents(engine)
+        start_ready_pass = engine._start_ready_pass
+
+        async def _counted_pass(scope: engine_mod._RunScope) -> int:
+            nonlocal passes
+            started = await start_ready_pass(scope)
+            passes += 1
+            return started
+
+        monkeypatch.setattr(engine, "_start_ready_pass", _counted_pass)
 
         async def _step() -> None:
             try:
@@ -8259,10 +8402,17 @@ async def test_a_stage_settles_ahead_only_for_a_running_stage_whose_resources_ho
                 first_future.set_result(_helper_ran())
                 with anyio.move_on_after(10):
                     await events.wait_for(lambda: events.started(_HELPER_LATE))
+                    await events.wait_for(
+                        lambda: (_HELPER_LATE, StageStatus.RAN) in events.completed()
+                    )
+                    # Two whole start passes with late's worker free and the gpu held
+                    last = passes + 3
+                    while passes < last:
+                        await anyio.sleep(0.01)
                 observed.append(
                     (
                         events.started(_HELPER_LATE),
-                        events.started(_HELPER_GPU_SECOND),
+                        events.entered(_HELPER_GPU_SECOND, StageExecutionState.PREPARING),
                         gpu_future.done(),
                     )
                 )
