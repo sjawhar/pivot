@@ -552,6 +552,7 @@ class _Declared(NamedTuple):
     outputs: set[str]
     above_outputs: set[str]
     linked: dict[str, str]  # an output's folder that a link leads to, and where it led
+    folders: dict[str, tuple[bool, bool]]  # of each folder asked about: in an output, in an input
 
 
 class _Content(NamedTuple):
@@ -602,7 +603,7 @@ class Asker:
         self._running: int = 0  # stages in a worker
         self._turn: int = 0  # how many have started and ended
         self._fault: str | None = None  # why the engine cannot be asked any more
-        self._declared: _Declared = _Declared(set(), set(), set(), set(), {})
+        self._declared: _Declared = _Declared(set(), set(), set(), set(), {}, {})
 
     def change(
         self,
@@ -803,11 +804,12 @@ class Asker:
         with self._lock:
             known = self._declared
             if any(os.path.realpath(folder) != led for folder, led in known.linked.items()):
-                known = _Declared(set(), set(), set(), set(), {})
+                known = _Declared(set(), set(), set(), set(), {}, {})
             for name in self._pipeline.list_stages():
                 if name in known.stages:
                     continue
                 known.stages.add(name)
+                known = known._replace(folders={})  # not emptied: another thread can be at it
                 stage = self._pipeline.get_stage(name)
                 for ref in stage["deps"].values():
                     if ref.tag is types.ArtifactTag.INPUT:
@@ -832,10 +834,18 @@ class Asker:
         if "variable" in find["question"]:
             return True
         path = os.path.normpath(os.path.join(self._root, _path_of(find["question"])))
-        places = [path, *_above(path)]
-        if path in declared.above_outputs or not declared.outputs.isdisjoint(places):
+        folder = os.path.dirname(path)
+        known = declared.folders.get(folder)  # a stage can have read each of its files
+        if known is None:
+            above = (folder, *_above(folder))
+            known = declared.folders[folder] = (
+                not declared.outputs.isdisjoint(above),
+                not declared.inputs.isdisjoint(above),
+            )
+        in_output, in_input = known
+        if in_output or path in declared.outputs or path in declared.above_outputs:
             return False
-        return not find["carried"] or declared.inputs.isdisjoint(places)
+        return not find["carried"] or not (in_input or path in declared.inputs)
 
     def _is_ignored(self, find: UndeclaredFind) -> bool:
         """Whether ``.pivotignore`` names it: a place in the project, so a relative one."""

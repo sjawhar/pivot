@@ -28,6 +28,8 @@ if TYPE_CHECKING:
     import pathlib
     from collections.abc import Callable, Generator
 
+    from pivot import registry
+
 if "CI" not in os.environ:  # CI installs the group `watch`, and there nothing is skipped
     pytest.importorskip("incremental_python", reason="the group `watch` is not installed")
 
@@ -525,7 +527,11 @@ def test_link_of_a_folder_with_outputs_turned_during_the_command_frees_the_old_p
     made = helpers.registry_stage_info(print)
     made["deps"], made["code_deps"] = {}, []
     made["outs"] = [helpers.artifact_ref("p/b")]
-    pipeline = SimpleNamespace(list_stages=lambda: ["p/b"], get_stage=lambda _: made)
+
+    def get_stage(_name: str) -> registry.RegistryStageInfo:
+        return made
+
+    pipeline = SimpleNamespace(list_stages=lambda: ["p/b"], get_stage=get_stage)
     asker = undeclared.Asker(
         project.root, helpers.workspace_store(project.root, {}), cast("Any", pipeline)
     )
