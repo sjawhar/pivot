@@ -348,7 +348,12 @@ def _questions(
             if (path := _path_of(question)) not in modules
             if not path.startswith(temporary) and _is_text(path)
         ),
-        *({"variable": name} for name in record["of_project"] if _is_text(name)),
+        # What its own code asked for, and what a script of the project that it started names.
+        *(
+            {"variable": name}
+            for name in sorted({*record["of_project"], *record["named"]})
+            if _is_text(name)
+        ),
     ]
 
 

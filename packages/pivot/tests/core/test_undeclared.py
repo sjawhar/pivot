@@ -355,6 +355,7 @@ def _helper_record(**planned: Any) -> incremental_watch.Record:
         "earlier": [],
         "earlier_variables": [],
         "of_project": [],
+        "named": [],
         "began": 0,
         "as_of": {},
         "got": {},

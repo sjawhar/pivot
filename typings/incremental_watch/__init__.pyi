@@ -12,6 +12,7 @@ class Record(TypedDict):
     earlier: list[str]
     earlier_variables: list[str]
     of_project: list[str]
+    named: list[str]
     began: int
     as_of: dict[str, int]
     got: dict[str, str | None]

@@ -1047,15 +1047,20 @@ result from before the setting was on have none, and nothing more is compared fo
 |---|---|
 | A file, a folder's list of names, or whether something is there, also from a program it started | Yes |
 | An environment variable that the project's own code asks for | Yes: the value Pivot was started with, not one that the code set itself |
+| An environment variable that a script of the project asks for, which the stage starts: `$LEVEL`, `os.environ["LEVEL"]` | Yes, unless the stage gives it to the script itself (`env={...}`) |
 | One of these that only an import, or an earlier stage in the same worker, asked for | Yes, unless a stage declares it as an input |
 | An output of any stage, what lies in it, and the folders above it | No: declare it, and the DAG orders the two stages |
 | The file of a Python module the stage imports, and where Python looked for it | No: the code fingerprint covers it |
 | What the stage changed itself; a temporary file; a file of the project that `.pivotignore` names | No |
-| The system and installed packages, a variable that only a library or a started program asks for, which program, library or module of a started program `PATH`, `LD_LIBRARY_PATH` or `PYTHONPATH` finds, a file's permissions, the network | No |
+| The system and installed packages, a variable that only a library or an installed program asks for, which program, library or module of a started program `PATH`, `LD_LIBRARY_PATH` or `PYTHONPATH` finds, a file's permissions, the network | No |
 
 - A worker runs many stages, and a module keeps what it read at its import for each of them. So
   such a change also runs a stage that only came after in the same worker, and its reason says
   so. Which stages these are differs from run to run.
+- Which variables a script asks for, Pivot finds in the text: of the command, and of each file of
+  code in the project, up to 1 MiB, that the started program read. So one in a line that did not run
+  counts too, and one whose name the script puts together, `os.environ["LE" + "VEL"]`, does not. A
+  name without a capital letter counts where the variable was set as the stage ran.
 - A file that is gone counts as changed: the stage runs, and its own code may fail.
 - Pivot reads such a file as it reads an input ([File Change Detection](#file-change-detection)):
   once for each of its states, however many stages used it, and not again while its size, its times

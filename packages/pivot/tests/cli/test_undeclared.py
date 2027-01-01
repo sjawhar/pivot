@@ -204,6 +204,13 @@ def _set(variable: str) -> Callable[[_Project], object]:
             "the environment variable LEVEL",
             id="a-variable-it-gives-a-default",
         ),
+        pytest.param(
+            'subprocess.check_output(["sh", "work.sh"], text=True)',
+            {"work.sh": ". ./level.sh", "level.sh": 'echo "$LEVEL"'},
+            _set("LEVEL"),
+            "the environment variable LEVEL",
+            id="a-variable-of-a-script-it-started",
+        ),
     ],
 )
 def test_change_of_something_undeclared_runs_the_stage(
@@ -229,6 +236,18 @@ def test_change_of_something_undeclared_runs_the_stage(
     ("used", "files", "change"),
     [
         pytest.param("getpass.getuser()", {}, _set("LOGNAME"), id="a-variable-of-a-library"),
+        pytest.param(
+            'subprocess.check_output(["sh", "work.sh"], text=True)',
+            {"work.sh": "trap 'exit 1' TERM; echo done"},
+            _set("TERM"),
+            id="a-word-in-a-script-it-started",
+        ),
+        pytest.param(
+            'subprocess.check_output(["sh", "work.sh"], text=True, env={**os.environ, "LEVEL": "1"})',
+            {"work.sh": ". ./level.sh", "level.sh": 'echo "$LEVEL"'},
+            _set("LEVEL"),
+            id="a-variable-it-gives-a-script",
+        ),
         pytest.param(
             'str(open("runs.log", "a").write("x"))',
             {},
