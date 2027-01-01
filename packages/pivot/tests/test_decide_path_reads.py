@@ -625,6 +625,14 @@ TERMINAL_PATH = (
     + "its text, the path as written included (``TERMINAL``)."
 )
 
+UNDECLARED = (
+    "It asks what stands now of what a stage's result used and no stage declares as an output "
+    + "(``undeclared.Asker``), where a prediction foresees no write of the run. Where the run "
+    + "writes there all the same (a tracked file it restores, an output no stage makes any more, "
+    + "a stage's write beside its outputs), the run asks after that write and a prediction "
+    + "before it, an accepted difference (``docs/design/decisions.md``)."
+)
+
 REASONS: tuple[str, ...] = (
     NOT_PREDICTED,
     CACHE_OBJECTS,
@@ -670,6 +678,7 @@ REASONS: tuple[str, ...] = (
     REMOTE_STATE,
     TERMINAL,
     TERMINAL_PATH,
+    UNDECLARED,
 )
 """Each reason a function may make reads outside the view for. A reason answers for the reads
 a prediction makes in the function: those of a workspace path, or, where it reads none, the
@@ -1047,6 +1056,7 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         },
         "_get_executor": {
             "_ensure_cleanup_registered()": NOT_PREDICTED,
+            "undeclared.watch()": NOT_PREDICTED,
             "loky.get_reusable_executor(max_workers=_reusable_worker_target(max_workers, kill_workers=kill_workers, requested_kwargs=requested_kwargs), timeout=idle_timeout_s, kill_workers=kill_workers, reuse=False if kill_workers else 'auto', job_reducers=_JOB_REDUCERS, context=_WORKER_CONTEXT, initializer=_init_worker, initargs=typing.cast('tuple[object, ...]', requested_kwargs['initargs']))": NOT_PREDICTED,
         },
         "_planned_restores": {
@@ -1783,6 +1793,11 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
             "_imp.create_dynamic(spec)": INTERPRETER_INSTALL,
         },
     },
+    "decision_inputs.py": {
+        "Observer.undeclared_change": {
+            "self.asker.change(uses, result, self.state_db, read)": UNDECLARED
+        },
+    },
 }
 """Each read outside the view, by module, the qualified name of the function that makes it, and
 the read as written (``Call.key``: a call with its arguments, a use of the disk with the call or
@@ -1833,6 +1848,7 @@ NOT_CONTENT = frozenset(
         REMOTE_STATE,
         TERMINAL,
         TERMINAL_PATH,
+        UNDECLARED,
     }
 )
 """The reasons a named exception (``EXCEPTIONS``) may rest on: each a read of no workspace or cache
@@ -1849,7 +1865,7 @@ only where a caller leaves it out, which that caller answers for (``DISK_DEFAULT
 the bytes the shared import overlay's backend gives, or over the disk's table of an archive where
 the program replaced zipimport code on the data path (``RESTORED_TABLE``), and an interpreter's or a
 third-party finder's lookup, which the run's earlier writes reach only as a listed difference
-(``docs/concepts/caching.md``). A reason lets no call read by itself: each exception names its call.
+(``docs/concepts/caching.md``), as they do what no stage declares (``UNDECLARED``). A reason lets no call read by itself: each exception names its call.
 Every other reason (a read of workspace or cache content, or a use of the disk whose callers answer
 for it) rests no exception, nor does a reason the guard gains until this names it; only the native
 archive delegation's calls ``DELEGATED_CONTENT`` names are excepted under one."""
@@ -1892,9 +1908,13 @@ EXCEPTIONS: dict[str, dict[str, tuple[str, ...]]] = {
     "executor/admission.py": {
         "_native_environment": ("importlib.machinery.BuiltinImporter.find_spec('posix')",),
     },
+    "decision_inputs.py": {
+        "Observer.undeclared_change": ("self.asker.change(uses, result, self.state_db, read)",),
+    },
     "executor/core.py": {
         "_get_executor": (
             "loky.get_reusable_executor(max_workers=_reusable_worker_target(max_workers, kill_workers=kill_workers, requested_kwargs=requested_kwargs), timeout=idle_timeout_s, kill_workers=kill_workers, reuse=False if kill_workers else 'auto', job_reducers=_JOB_REDUCERS, context=_WORKER_CONTEXT, initializer=_init_worker, initargs=typing.cast('tuple[object, ...]', requested_kwargs['initargs']))",
+            "undeclared.watch()",
         ),
         "create_manager": ("managers.SyncManager(ctx=mp.get_context('spawn'))",),
         "start_resource_trackers": (
@@ -2639,7 +2659,8 @@ HANDLE_RELEASE = (
 
 TEMPORARY_FILES = (
     "It writes only temporary files of an interpreter Pivot starts, in the system's temporary "
-    + "directory or in memory: the anonymous file the interpreter writes its report to "
+    + "directory or in memory: the directory in which the workers' watch keeps its notes "
+    + "(``undeclared.watch``, removed at exit), the anonymous file the interpreter writes its report to "
     + "(``tempfile.TemporaryFile``, unlinked as it is made, in ``view_finder.overlay_child``, "
     + "which starts the one confirming where a worker would import a module and a probe of the "
     + "pool's start check), or a private copy of an extension module a restore of the "
@@ -2894,6 +2915,7 @@ WRITES_OUTSIDE: dict[str, dict[str, str]] = {
     "executor/core.py": {
         "StageCall.__call__": RUN_ONLY,
         "_WorkerPopen._launch": RUN_ONLY,
+        "_get_executor": TEMPORARY_FILES,
         "_init_worker": RUN_ONLY,
         "_planned_restores": TURNED_OFF,
         "_restored": RUN_ONLY,

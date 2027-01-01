@@ -90,6 +90,7 @@ if TYPE_CHECKING:
     from pytest_mock import MockerFixture
 
     from pivot import explain as explain_mod
+    from pivot import undeclared
     from pivot.registry import RegistryStageInfo
     from pivot.types import StageExplanation
 
@@ -1292,6 +1293,7 @@ async def test_engine_cancel_during_coordinator_settle_releases_resources_withou
             remote_logs: list[str] | None = None,
             read_dbs: decision_inputs.StateDBs | None = None,
             stop: threading.Event | None = None,
+            asker: undeclared.Asker | None = None,
         ) -> settle.Settled:
             anyio.from_thread.run(engine._handle_cancel_requested)
             return _helper_settled_run(stage_name)
@@ -2651,6 +2653,7 @@ async def _helper_settle_ready(
             state_dir=tmp_path / ".pivot",
             pickle_trials={},
             settle_limiter=anyio.CapacityLimiter(engine._effective_max_workers),
+            asker=None,
         )
         scopes.append(scope)
         await engine._start_ready_stages(scope)
@@ -3125,6 +3128,7 @@ class _HelperSettles:
         remote_logs: list[str] | None = None,
         read_dbs: decision_inputs.StateDBs | None = None,
         stop: threading.Event | None = None,
+        asker: undeclared.Asker | None = None,
     ) -> settle.Settled:
         with self._lock:
             self.calls.append(stage_name)
@@ -3179,6 +3183,7 @@ class _HelperHeldSettle:
         remote_logs: list[str] | None = None,
         read_dbs: decision_inputs.StateDBs | None = None,
         stop: threading.Event | None = None,
+        asker: undeclared.Asker | None = None,
     ) -> settle.Settled:
         if stage_name == self.held:
             self.entered.set()
@@ -3194,6 +3199,7 @@ class _HelperHeldSettle:
             remote_logs=remote_logs,
             read_dbs=read_dbs,
             stop=stop,
+            asker=asker,
         )
 
 
@@ -7206,6 +7212,7 @@ class _HelperAheadSettles:
         remote_logs: list[str] | None = None,
         read_dbs: decision_inputs.StateDBs | None = None,
         stop: threading.Event | None = None,
+        asker: undeclared.Asker | None = None,
     ) -> settle.Settled:
         if stage_name in self.settles:
             return self.settles[stage_name]()
@@ -7227,6 +7234,7 @@ class _HelperAheadSettles:
                 remote_logs=remote_logs,
                 read_dbs=read_dbs,
                 stop=stop,
+                asker=asker,
             )
         except BaseException as error:
             with self._lock:

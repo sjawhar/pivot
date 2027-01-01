@@ -7,7 +7,7 @@ import pathlib
 import threading
 from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
 
-from pivot import exceptions, explain, reads, run_history, skip, types
+from pivot import exceptions, explain, reads, run_history, skip, types, undeclared
 from pivot.remote import run_cache
 from pivot.storage import cache, listing, lock, stage_files, state
 from pivot.types import (
@@ -239,6 +239,7 @@ class Observer:
         claims: ownership.StageClaims | None = None,
         hashed_dirs: dict[str, listing.HashedDirectory] | None = None,
         published: cache.Published,
+        asker: undeclared.Asker | None = None,
     ) -> None:
         self.store: store_mod.WorkspaceStore = store
         self.state_db: state.StateDB | None = state_db
@@ -258,6 +259,8 @@ class Observer:
         self.claims: ownership.StageClaims | None = claims
         # Receives each directory dependency hashed from the disk, by hash, with its listing
         self.hashed_dirs: dict[str, listing.HashedDirectory] | None = hashed_dirs
+        # Tells what a result used without declaring it and has changed; None asks nothing
+        self.asker: undeclared.Asker | None = asker
         # What the run's downloads put into the cache (the run's is empty): every read of the
         # cache below consults it, as the run reads the cache those downloads left
         self.published: cache.Published = published
@@ -347,6 +350,14 @@ class Observer:
             published=self.published,
             through=self.view,
         )
+
+    def undeclared_change(self, name: str, run_key: str, lock_data: LockData) -> str | None:
+        if self.asker is None or self.state_db is None:
+            return None
+        result = undeclared.lock_key(run_history.local_run_cache_key(run_key), lock_data)
+        uses = self.state_db.get_undeclared_uses(name)
+        read = self.file_hash_entries if self.file_hash_entries is not None else []
+        return self.asker.change(uses, result, self.state_db, read)
 
     def unavailable_outputs_reason(self, unavailable: list[types.ArtifactRef]) -> str:
         return _unavailable_outputs_reason(self.store, unavailable, self.view)
@@ -639,8 +650,10 @@ class Step:
         state_dir: pathlib.Path,
         project_root: pathlib.Path,
         force: bool,
+        asker: undeclared.Asker | None = None,
     ) -> None:
         self.name: str = name
+        self.asker: undeclared.Asker | None = asker
         self.store: store_mod.WorkspaceStore = store
         self.state_dir: pathlib.Path = state_dir
         self.project_root: pathlib.Path = project_root
@@ -730,6 +743,7 @@ class Step:
             remote=remote,
             hashed_dirs=hashed_dirs,
             published=published,
+            asker=self.asker,
         )
         try:
             decision = skip.decide(

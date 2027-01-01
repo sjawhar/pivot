@@ -74,6 +74,7 @@ from pivot import (
     stage_def,
     stage_io,
     types,
+    undeclared,
 )
 from pivot import state_dir as state_dir_mod
 from pivot.storage import (
@@ -1261,7 +1262,10 @@ def _execute_stage(
         run_reason = stage_info["decided"]["reason"] if "decided" in stage_info else ""
 
         production_lock = lock.StageLock(stage_name, lock.get_stages_dir(stage_info["state_dir"]))
-        current_fingerprint = effective_source_fingerprint(stage_info, stage_info["fingerprint"])
+        with undeclared.quiet():
+            current_fingerprint = effective_source_fingerprint(
+                stage_info, stage_info["fingerprint"]
+            )
         stage_outs = stage_info["outs"]
 
         params_instance = stage_info["params"]
@@ -1361,6 +1365,22 @@ def _execute_stage(
                 with (
                     _track_stage_imports(covered_modules) as stage_imports,
                     reads.recording(store.cache_dir) as recorded,
+                    undeclared.watching(
+                        project_root,
+                        undeclared.declared_places(
+                            stage_info["deps"],
+                            stage_info["declared_code_files"],
+                            store,
+                            dep_hashes,
+                            hashed_dirs,
+                        ),
+                        [
+                            state_dir,
+                            *state_dir_mod.readable_state_dirs(project_state_dir),
+                            cache_dir,
+                            store.cache_dir,
+                        ],
+                    ),
                 ):
                     written = _run_stage_function_with_store(
                         stage_info["func"],
@@ -1381,6 +1401,7 @@ def _execute_stage(
                         claims,
                     )
                 output_paths = written["paths"]
+                finds = undeclared.finds(project_root, output_paths.values())
                 read_hashes = recorded.hashes()
                 fetched = recorded.fetched()
                 # A @no_fingerprint stage declares its code as files (`code_deps`); that
@@ -1591,6 +1612,9 @@ def _execute_stage(
                             and not changed_inputs,
                             file_hash_entries=file_hash_entries,
                         )
+                        deferred["undeclared_use"] = undeclared.use_of(
+                            input_hash, output_hashes, finds
+                        )
                         if fetched:
                             deferred["remote_hashes"] = fetched
                         return StageResult(
@@ -1735,6 +1759,7 @@ def execute_stage(
         result["outcome"] = "run"
         result["run_key"] = stage_info["decided"]["run_key"] if "decided" in stage_info else None
     result["user_code_files"] = user_code_files()
+    undeclared.between_stages(stage_info["project_root"])
     return result
 
 
@@ -2325,6 +2350,7 @@ def _paths_overlap(first: pathlib.Path, second: pathlib.Path) -> bool:
     return first.is_relative_to(second) or second.is_relative_to(first)
 
 
+@undeclared.quiet()
 def _reject_path_inside_project(
     ref: types.ArtifactRef,
     value: object,
@@ -2470,7 +2496,8 @@ def _write_outputs_with_store(
     # it clears, so one output whose directory exists needs no check here: staging adds only its
     # own entry beside it, removed again when prepare_output refuses.
     if len(checked) > 1 or any(not path.parent.is_dir() for path in output_paths.values()):
-        store.refuse_output_replacements(checked, claims, returned)
+        with undeclared.quiet():
+            store.refuse_output_replacements(checked, claims, returned)
     staged = dict[types.ArtifactRef, pathlib.Path]()
     paths = dict[types.ArtifactRef, pathlib.Path]()
     written = dict[types.ArtifactRef, ownership.StageMembers]()
@@ -2679,9 +2706,10 @@ def _place_output(
 ) -> pathlib.Path:
     """Replace ``ref``'s previous output with the one staged at ``staged_path``; return the
     output's path."""
-    with stage_io.PIVOT_IO:
-        output_path = store.prepare_output(ref, claims, returned, state_dir=state_dir)
-    store.refuse_output_replacement_at_write(ref, claims, returned)
+    with undeclared.quiet():
+        with stage_io.PIVOT_IO:
+            output_path = store.prepare_output(ref, claims, returned, state_dir=state_dir)
+        store.refuse_output_replacement_at_write(ref, claims, returned)
     with stage_io.PIVOT_IO:
         staged_path.replace(output_path)
     return output_path

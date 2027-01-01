@@ -22,6 +22,15 @@ only by the maintainer's decision, and the pull request that changes a rule says
   records the outputs on disk as current without running the stage. Today it records them
   against the inputs on disk now, also when a `--no-commit` run wrote those outputs from other
   inputs; no rule here approves that.
+- `core.watch_undeclared`, off by default, adds to that rule and never takes from it: a stage
+  also reruns when something it used without declaring it changed. With it on, unchanged code,
+  params and inputs are no longer enough to reuse a result, to restore an edited output or to
+  take a stored or shared result whose own run left such a record here, and `pivot commit`,
+  `checkout`, `pull`, `push`, `fetch`, `list`, `dag` and `params` decide without that question
+  ([What a stage uses and does not declare](../concepts/caching.md#what-a-stage-uses-and-does-not-declare)).
+  A prediction asks as the disk stands before the run. Where the run itself first changes such a
+  place (a tracked file it restores, an output no stage makes any more, a file a stage writes
+  beside its outputs), the two can differ, which is an accepted exception to the next rule.
 - One skip decision: `pivot.skip.decide` is the one function that decides whether a stage
   reruns, for execution and for `pivot status`, `--explain`, both dry runs, `pivot commit`,
   `pivot verify`, the RPC `explain` query and `pivot.api.stage_decisions`. For the same inputs

@@ -916,6 +916,7 @@ _CHANGED_PARAMS: dict[str, Any] = {"n": 2}
 _MARK_NOW = "Current fingerprint uses modules edited after pivot loaded them: helpers"
 _MARK_LOCKED = "Previous run imported modules edited after pivot loaded them: helpers"
 _RESTART = "an older pivot rewrote .pivot/stages/p/stage.lock after this pivot wrote it"
+_USED = "table.yaml changed; the result used it, and the stage does not declare it"
 _ROW_READS = ("local_row", "remote_row")
 
 
@@ -1090,6 +1091,7 @@ class _Observer:
     reads: UnavailableReads | None = None
     restoration: stage_files.OutputRestoreResult = _OUTPUTS_MATCH
     link_error: exceptions.UnreadableLinkError | None = None
+    undeclared: str | None = None
     local: skip.RowFound | skip.LocalRow | None = None
     remote: skip.RowFound | run_cache.RowMiss | None = None
     calls: list[tuple[str, object]] = dataclasses.field(default_factory=list[tuple[str, object]])
@@ -1117,6 +1119,10 @@ class _Observer:
         if self.link_error is not None:
             raise self.link_error
         return self.restoration
+
+    def undeclared_change(self, name: str, run_key: str, lock_data: LockData) -> str | None:
+        self.calls.append(("undeclared_change", run_key))
+        return self.undeclared
 
     def unavailable_outputs_reason(self, unavailable: list[ArtifactRef]) -> str:
         self.calls.append(("unavailable_outputs_reason", [ref.identity for ref in unavailable]))
@@ -1342,6 +1348,57 @@ def test_decide_a_waiting_stage_recovers_only_with_every_producer_it_waits_on(
         ["p/a", "p/b"],
     )
     assert (explanation["recovery"] if "recovery" in explanation else None) == recovery
+
+
+@pytest.mark.parametrize("outputs", [_OUTPUTS_MATCH, _OUTPUTS_LOST], ids=["in-place", "lost"])
+def test_decide_an_undeclared_change_runs_a_stage_whose_lock_matches(
+    outputs: stage_files.OutputRestoreResult,
+) -> None:
+    """Step 6: a matching lock whose result used something undeclared that changed since does not
+    hold, its outputs in place or not: the stage runs with the observer's reason and its run key,
+    no recovery is promised and no run-cache row is read, though one would restore the stage."""
+    observer = _Observer(
+        _HASHES, restoration=outputs, undeclared=_USED, local=_helper_local_row(), remote=None
+    )
+
+    decision = skip.decide(_helper_stage(), _helper_last_lock(), observer, force=False)
+
+    assert _helper_decided(decision) == ("run", _USED, None, _RUN_KEY, [])
+    assert ("undeclared_change", _RUN_KEY) in observer.calls
+    assert "recovery" not in decision.explanation
+    assert _helper_rows_read(observer) == []
+
+
+def test_decide_an_undeclared_change_rejects_a_stored_run() -> None:
+    """Step 8: a run-cache row whose result used something undeclared that changed since restores
+    nothing: the stage runs with the observer's reason."""
+    observer = _Observer(_HASHES, undeclared=_USED, local=_helper_local_row())
+    lock_data = _helper_last_lock(params=_CHANGED_PARAMS)
+
+    decision = skip.decide(_helper_stage(), lock_data, observer, force=False)
+
+    assert _helper_decided(decision) == ("run", _USED, None, _RUN_KEY, [])
+    assert decision.row is None
+
+
+def test_decide_an_undeclared_change_leaves_a_waiting_stage_no_recovery() -> None:
+    """Step 5: a waiting stage whose result used something undeclared that changed since runs once
+    its producers are back, so no recovery is promised. It is asked about the result its lock
+    records, at the run key that result has."""
+    observer = _Observer(_HASHES, undeclared=_USED)
+
+    decision = skip.decide(
+        _helper_stage(),
+        _helper_last_lock(),
+        observer,
+        force=False,
+        waits_on=("p/a",),
+        recovering=("p/a",),
+    )
+
+    assert (decision.outcome, decision.run_key) == ("waits", None)
+    assert "recovery" not in decision.explanation
+    assert ("undeclared_change", _RUN_KEY) in observer.calls
 
 
 @pytest.mark.parametrize(

@@ -40,6 +40,7 @@ from pivot import (
     skip,
     stage_code,
     types,
+    undeclared,
 )
 from pivot import state_dir as state_dir_mod
 from pivot.config import io as config_io
@@ -449,6 +450,8 @@ class _RunScope:
     project_root: pathlib.Path
     state_dir: pathlib.Path  # the run's default state directory
     pickle_trials: executor_core.PickleTrials
+    # Tells what a result used without declaring it and has changed; None with the setting off
+    asker: undeclared.Asker | None
     # The threads of the run's settles, settles ahead among them (``Engine._settle_ahead``): as
     # many as the worker count, so a settle that waits for an artifact lock takes none of the
     # threads the run's other work (its waits for results, its output drain, its saves) takes from
@@ -2671,6 +2674,9 @@ class Engine:
                     project_root=project_root,
                     state_dir=default_state_dir,
                     pickle_trials=pickle_trials,
+                    asker=undeclared.asker(
+                        project_root, store_mod.store_from_spec(store_spec), pipeline
+                    ),
                     settle_limiter=anyio.CapacityLimiter(self._effective_max_workers),
                     results=results,
                     start_times=stage_start_times,
@@ -3367,6 +3373,7 @@ class Engine:
                             remote_logs=logged,
                             read_dbs=scope.state_dbs,
                             stop=self._settle_stop,
+                            asker=scope.asker,
                         ),
                         limiter=scope.settle_limiter,
                     )
@@ -3726,6 +3733,12 @@ class Engine:
             stage_info = self._get_stage(stage_name)
             stage_state_dir = registry.get_stage_state_dir(stage_info, scope.state_dir)
             if writes is not None:
+                if scope.asker is not None:
+                    state_db = scope.state_dbs.write(stage_state_dir)
+                    # Shielded: the lock is written, and without this record a change of what its
+                    # run used would go unseen. In a thread: it can read a large file.
+                    with anyio.CancelScope(shield=True):
+                        await anyio.to_thread.run_sync(scope.asker.settle, writes, state_db)
                 writes, project_writes = _split_project_writes(
                     writes, stage_state_dir, scope.state_dir
                 )

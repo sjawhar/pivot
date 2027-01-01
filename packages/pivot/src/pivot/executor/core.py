@@ -70,6 +70,7 @@ from pivot import (
     project,
     registry,
     types,
+    undeclared,
     view_finder,
 )
 from pivot import state_dir as state_dir_mod
@@ -3536,7 +3537,9 @@ _WORKER_CONTEXT: Final = _WorkerContext()
 
 
 def _requested_reusable_executor_kwargs(
-    idle_timeout_s: float | None, user_code_root: pathlib.Path | None
+    idle_timeout_s: float | None,
+    user_code_root: pathlib.Path | None,
+    watch: undeclared.Watch | None = None,
 ) -> dict[str, object]:
     """Return the constructor arguments loky compares to decide whether to reuse its executor.
 
@@ -3557,6 +3560,7 @@ def _requested_reusable_executor_kwargs(
             os.getpid(),
             None if user_code_root is None else str(user_code_root),
             loaded_source.digests_for_workers(),
+            watch,
         ),
         "env": None,
     }
@@ -3607,9 +3611,12 @@ def _get_executor(
     """
     root = discovery.import_session_root()
     _ensure_deterministic_environment()
+    # First: what is registered last runs first at exit, and the workers end before the
+    # directory of their watch goes
+    watch = undeclared.watch()
     _ensure_cleanup_registered()
     loky.set_loky_pickler(__name__)
-    requested_kwargs = _requested_reusable_executor_kwargs(idle_timeout_s, root)
+    requested_kwargs = _requested_reusable_executor_kwargs(idle_timeout_s, root, watch)
     return loky.get_reusable_executor(
         max_workers=_reusable_worker_target(
             max_workers,
@@ -3719,7 +3726,10 @@ TRACKER_CHILDREN: Final = {"trackers": CHILD_MODULES["trackers"]}
 
 
 def _init_worker(
-    parent_pid: int, user_code_root: str | None, coordinator_sources: dict[str, str]
+    parent_pid: int,
+    user_code_root: str | None,
+    coordinator_sources: dict[str, str],
+    watch: undeclared.Watch | None = None,
 ) -> None:
     """Loky worker initializer: set the worker's default start method to ``spawn``, have its
     ``ForkingPickler`` send with Pivot's pickler what cloudpickle sends by value and what only
@@ -3729,8 +3739,9 @@ def _init_worker(
     loaded (``loaded_source.set_coordinator``), which also makes the worker keep nothing for a
     module version outside a job (``_namespace_of_version``), record the user modules the worker
     imported before this ran, as ``sitecustomize`` or a ``.pth`` file does
-    (``loaded_source.record_unseen_modules``), and import user code through discovery's checked
-    loader when a discovery's import session for ``user_code_root`` lasts.
+    (``loaded_source.record_unseen_modules``), import user code through discovery's checked
+    loader when a discovery's import session for ``user_code_root`` lasts, and watch what the
+    stages use where ``watch`` is given (``undeclared.start_worker``).
 
     Why ``spawn``: a loky worker starts with ``"loky"`` as its default start method
     (``LokyProcess._start_method``), which each ``spawn`` or ``forkserver`` child of the worker is
@@ -3749,6 +3760,7 @@ def _init_worker(
     loaded_source.record_unseen_modules()
     if user_code_root is not None:
         discovery.install_user_code_loader(user_code_root)
+    undeclared.start_worker(user_code_root, watch)
 
 
 def create_manager() -> managers.SyncManager:

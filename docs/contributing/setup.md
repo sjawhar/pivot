@@ -21,6 +21,9 @@ cd pivot
 uv sync --active
 ```
 
+The tests of `core.watch_undeclared` skip without the `incremental-python` package. It is built with
+Rust 1.98 or newer, so it is in a group of its own: `uv sync --active --group watch`.
+
 ## Quality Commands
 
 Run these before submitting changes:

@@ -18,6 +18,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync \
         --all-extras \
         --all-groups \
+        --no-group watch \
         --frozen \
         --no-install-workspace
 
@@ -59,6 +60,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync \
         --all-extras \
         --all-groups \
+        --no-group watch \
         --locked \
  && find ${UV_PROJECT_ENVIRONMENT} -user root -exec chown ${APP_UID}:${APP_GID} {} +
 

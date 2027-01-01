@@ -1,0 +1,700 @@
+"""``pivot.undeclared`` with a double in place of the engine's packages, which a test environment
+need not hold: ``tests/cli/test_undeclared.py`` runs the real ones."""
+
+from __future__ import annotations
+
+import importlib.machinery
+import json
+import os
+import pathlib
+import sys
+import time
+import tomllib
+import types as std_types
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+from pivot import config, exceptions, undeclared
+from pivot.storage import cache, state
+from pivot.types import (
+    ArtifactTag,
+    DeferredWrites,
+    DirHash,
+    FileHash,
+    UndeclaredFind,
+    UndeclaredUse,
+    identity_key,
+)
+from tests import helpers
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Generator, Mapping, Sequence
+
+    import incremental_watch
+    from pytest_mock import MockerFixture
+
+    from pivot.types import FileHashEntry
+
+_TICKS = 100 * undeclared._TICK_NS
+
+
+def _helper_engine(
+    monkeypatch: pytest.MonkeyPatch,
+    answers: Mapping[str, str | bool | None] | None = None,
+    library: bytes | None = b"library",
+) -> None:
+    """Put an engine in place that finds ``answers`` now, by path or variable."""
+    python = std_types.ModuleType("incremental_python")
+    watch = std_types.ModuleType("incremental_watch")
+    found = answers if answers is not None else {}
+
+    def answers_now(root: str, questions: Sequence[dict[str, Any]], *, key: bytes) -> str:
+        assert len(key) == 32, "the engine takes a key of 32 bytes"
+        return json.dumps([found[undeclared._path_of(question)] for question in questions])
+
+    def write_library(content: bytes, directory: str) -> str:
+        path = pathlib.Path(directory, "watch.so")
+        path.write_bytes(content)
+        return str(path)
+
+    monkeypatch.setattr(python, "answers_now", answers_now, raising=False)
+    monkeypatch.setattr(python, "watch_library", lambda: library, raising=False)
+    monkeypatch.setattr(watch, "write_library", write_library, raising=False)
+    monkeypatch.setitem(sys.modules, "incremental_python", python)
+    monkeypatch.setitem(sys.modules, "incremental_watch", watch)
+
+
+# ------------------------------------------------------------------------------------------------
+# Whether something changed
+# ------------------------------------------------------------------------------------------------
+
+
+def _helper_fault(*_args: object, **_kwargs: object) -> None:
+    raise RuntimeError("a fault of the engine")
+
+
+def _helper_no_answer(*_args: object, **_kwargs: object) -> str:
+    return "[]"
+
+
+def _helper_asker(root: pathlib.Path, names: Sequence[str] = ("one",)) -> undeclared.Asker:
+    """The ``Asker`` of a project in which each stage of ``names`` reads ``data/raw/a.txt`` and
+    ``code.toml`` and writes ``data/skip/one.txt``."""
+    stage = helpers.registry_stage_info(_helper_asker)
+    stage["deps"] = {"a": helpers.artifact_ref("a.txt", tag=ArtifactTag.INPUT)}
+    stage["outs"] = [helpers.artifact_ref("skip/one")]
+    stage["code_deps"] = ["code.toml"]
+    store = helpers.workspace_store(root, {"a.txt": "data/raw/a.txt"})
+    stages = dict.fromkeys(names, stage)
+    pipeline: Any = std_types.SimpleNamespace(
+        list_stages=lambda: list(stages), get_stage=stages.__getitem__
+    )
+    return undeclared.Asker(root, store, pipeline)
+
+
+@pytest.fixture
+def db(tmp_path: pathlib.Path) -> Generator[state.StateDB]:
+    (tmp_path / "state").mkdir()
+    with state.StateDB(tmp_path / "state") as made:
+        yield made
+
+
+def _helper_settled(
+    asker: undeclared.Asker, db: state.StateDB, find: UndeclaredFind
+) -> tuple[list[UndeclaredFind], list[FileHashEntry]]:
+    """What is kept of a worker's ``find``, and the file hashes to save with it."""
+    writes = DeferredWrites(undeclared_use=UndeclaredUse(result="this", finds=[find]))
+    asker.settle(writes, db)
+    assert "undeclared_use" in writes and "file_hash_entries" in writes
+    return writes["undeclared_use"]["finds"], writes["file_hash_entries"]
+
+
+def _helper_find(
+    name: str, answer: str | None = "then", *, carried: bool = False
+) -> UndeclaredFind:
+    kind = "variable" if name.isupper() else "file"
+    return UndeclaredFind(question={kind: name}, answer=answer, carried=carried)
+
+
+@pytest.mark.parametrize(
+    ("finds", "reason"),
+    [
+        pytest.param([_helper_find("same")], None, id="nothing"),
+        pytest.param(
+            [_helper_find("same"), _helper_find("a")],
+            "a changed; the result used it, and the stage does not declare it",
+            id="one-file",
+        ),
+        pytest.param(
+            [_helper_find("LEVEL"), _helper_find("a")],
+            "the environment variable LEVEL, a changed; the result used them, and the stage does "
+            + "not declare them",
+            id="a-variable-and-a-file",
+        ),
+        pytest.param(
+            [_helper_find(name) for name in "abcde"],
+            "a, b, c and 2 more changed; the result used them, and the stage does not declare them",
+            id="more-than-three",
+        ),
+        pytest.param(
+            [_helper_find("a", carried=True)],
+            "a changed; an import or an earlier stage in its worker used it, and the stage does not declare it",
+            id="only-left-by-an-earlier-stage",
+        ),
+        pytest.param(
+            [_helper_find("a", carried=True), _helper_find("b")],
+            "a, b changed; the result used them, and the stage does not declare them",
+            id="one-of-both",
+        ),
+        pytest.param(
+            [_helper_find("same", None)],
+            "same changed; the result used it, and the stage does not declare it",
+            id="not-known-what-it-was",
+        ),
+    ],
+)
+def test_change_names_what_changed(
+    tmp_path: pathlib.Path,
+    db: state.StateDB,
+    monkeypatch: pytest.MonkeyPatch,
+    finds: list[UndeclaredFind],
+    reason: str | None,
+) -> None:
+    _helper_engine(monkeypatch, {"same": "then", "LEVEL": "now"} | dict.fromkeys("abcde", "now"))
+    asker = _helper_asker(tmp_path)
+
+    uses = [UndeclaredUse(result="other", finds=[]), UndeclaredUse(result="this", finds=finds)]
+    assert asker.change(uses, "this", db, []) == reason
+    assert asker.change(uses, "a result nobody watched", db, []) is None
+
+
+def test_result_is_named_by_its_outputs_too() -> None:
+    """The same inputs can give another output, where something undeclared changed it."""
+    one, two = FileHash(hash="1" * 16, isexec=False), FileHash(hash="2" * 16, isexec=False)
+
+    assert undeclared.result_key("run", {"a": one, "b": two}) == undeclared.result_key(
+        "run", {"b": two, "a": one}
+    )
+    assert undeclared.result_key("run", {"a": one}) != undeclared.result_key("run", {"a": two})
+
+
+@pytest.mark.parametrize(
+    ("answers_now", "why"),
+    [
+        pytest.param(_helper_fault, "a fault of the engine", id="it-raises"),
+        pytest.param(_helper_no_answer, "zip", id="it-answers-too-little"),
+    ],
+)
+def test_fault_of_the_engine_decides_as_with_the_setting_off(
+    tmp_path: pathlib.Path,
+    db: state.StateDB,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    answers_now: Callable[..., object],
+    why: str,
+) -> None:
+    _helper_engine(monkeypatch)
+    monkeypatch.setattr("incremental_python.answers_now", answers_now)
+    asker = _helper_asker(tmp_path)
+
+    uses = [UndeclaredUse(result="this", finds=[_helper_find("a")])]
+    assert asker.change(uses, "this", db, []) is None
+    assert asker.change(uses, "this", db, []) is None
+    (told,) = caplog.messages
+    assert why in told
+
+
+@pytest.mark.parametrize(
+    ("name", "compared", "compared_carried"),
+    [
+        pytest.param("table.yaml", True, True, id="nobody-declares-it"),
+        pytest.param("data/raw/a.txt", True, False, id="an-input"),
+        pytest.param("code.toml", True, False, id="a-code-file"),
+        pytest.param("data/skip/one.txt", False, False, id="an-output"),
+        pytest.param("data/skip/one.txt/part", False, False, id="in-an-output"),
+        pytest.param("data/skip", False, False, id="the-folder-of-an-output"),
+        pytest.param("data/skip/one.txt-more", True, True, id="a-name-that-begins-alike"),
+    ],
+)
+def test_what_a_stage_declares_is_left_to_pivot(
+    tmp_path: pathlib.Path,
+    db: state.StateDB,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    compared: bool,
+    compared_carried: bool,
+) -> None:
+    """An output is never compared, nor the folders above it, which the run itself writes. An
+    input is, but where only an earlier stage of the same worker took it. What is not compared
+    does not go into the record either: later no stage may declare it."""
+    _helper_engine(monkeypatch, {name: "now", str(tmp_path / name): "now"})
+    asker = _helper_asker(tmp_path)
+
+    for carried, expected in ((False, compared), (True, compared_carried)):
+        for path in (name, str(tmp_path / name)):
+            find = _helper_find(path, carried=carried)
+            use = UndeclaredUse(result="this", finds=[find])
+            assert (asker.change([use], "this", db, []) is not None) is expected, (path, carried)
+            assert _helper_settled(asker, db, find)[0] == ([find] if expected else [])
+
+
+@pytest.fixture
+def reads(mocker: MockerFixture) -> Callable[[], list[str]]:
+    """The files that Pivot read for their hash, by name."""
+    spy = mocker.spy(cache, "hash_file")
+    return lambda: [call.args[0].name for call in spy.call_args_list]
+
+
+def test_file_that_many_stages_used_is_read_once(
+    tmp_path: pathlib.Path,
+    db: state.StateDB,
+    monkeypatch: pytest.MonkeyPatch,
+    reads: Callable[[], list[str]],
+) -> None:
+    """In each state of it, by whatever name. Whoever saves the hashes gets each that the database
+    lacks."""
+    _helper_engine(monkeypatch)
+    table, link = tmp_path / "table.bin", tmp_path / "link.bin"
+    table.write_text("1")
+    link.symlink_to("table.bin")
+    find = _helper_find("table.bin", undeclared._look(str(table)))
+    asker = _helper_asker(tmp_path)
+
+    finds, read = _helper_settled(asker, db, find)
+    assert _helper_settled(asker, db, find) == (finds, read), "for another database too"
+    by_link = _helper_find("link.bin", undeclared._look(str(link)))
+    content = cache.hash_file(table)[0]
+    assert _helper_settled(asker, db, by_link) == ([_helper_find("link.bin", content)], read)
+    db.save_file_hash_entries(read)
+    assert _helper_settled(asker, db, find) == (finds, [])
+    uses = [UndeclaredUse(result="this", finds=finds)]
+    for asks in (asker, _helper_asker(tmp_path)):
+        assert asks.change(uses, "this", db, read_now := []) is None
+        assert read_now == []
+    assert reads() == ["table.bin"] * 2, "the second by this test"
+    assert finds == [_helper_find("table.bin", content)]
+
+    before = table.stat()
+    table.write_text("2")
+    os.utime(table, ns=(before.st_atime_ns, before.st_mtime_ns))
+    for _stage in range(3):
+        reason = "table.bin changed; the result used it, and the stage does not declare it"
+        assert asker.change(uses, "this", db, read_now := []) == reason
+        assert len(read_now) == 1
+    assert reads() == ["table.bin"] * 3, "the second by this test"
+
+
+def test_path_that_many_stages_declare_is_resolved_once(
+    tmp_path: pathlib.Path,
+    db: state.StateDB,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+) -> None:
+    """Hundreds of stages share their code files, and every command asks about each stage."""
+    _helper_engine(monkeypatch)
+    asker = _helper_asker(tmp_path, ("one", "two", "three"))
+    real = mocker.spy(os.path, "realpath")
+    for _stage in range(3):
+        assert asker.change([UndeclaredUse(result="this", finds=[])], "this", db, []) is None
+    resolved = [str(call.args[0]) for call in real.call_args_list]
+    assert str(tmp_path / "code.toml") in resolved
+    assert len(resolved) == len(set(resolved))
+
+
+@pytest.mark.parametrize("fault", ["another-write", "another-file", "gone", "not-read"])
+def test_file_that_looks_different_once_it_is_read_is_not_known(
+    tmp_path: pathlib.Path, db: state.StateDB, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    """Between the end of the stage and the read of the file, whatever its size and its time."""
+    _helper_engine(monkeypatch)
+    table, other = tmp_path / "table.bin", tmp_path / "other.bin"
+    table.write_text("1")
+    other.write_text("2")
+    before = table.stat()
+    find = _helper_find("table.bin", undeclared._look(str(table)))
+    if fault == "another-write":
+        time.sleep(0.02)  # past the clock's tick
+        table.write_text("2")
+        os.utime(table, ns=(before.st_atime_ns, before.st_mtime_ns))
+    elif fault == "another-file":
+        os.utime(other, ns=(before.st_atime_ns, before.st_mtime_ns))
+        other.replace(table)
+    elif fault == "gone":
+        table.unlink()
+    else:
+        monkeypatch.setattr(cache, "hash_file", _helper_fault)
+
+    finds, _ = _helper_settled(_helper_asker(tmp_path), db, find)
+    assert finds == [_helper_find("table.bin", None)]
+
+
+def test_only_a_file_with_a_content_has_a_look(tmp_path: pathlib.Path) -> None:
+    """The engine answers for the rest: what ``/proc`` holds changes under one stat."""
+    (tmp_path / "empty").touch()
+    (tmp_path / "link").symlink_to("file")
+    assert undeclared._look(str(tmp_path / "link")) is None, "it leads nowhere"
+    (tmp_path / "file").write_text("1")
+
+    assert undeclared._look(str(tmp_path / "link")) == undeclared._look(str(tmp_path / "file"))
+    for path in (tmp_path, tmp_path / "empty", "/proc/self/stat", "/dev/null"):
+        assert undeclared._look(str(path)) is None
+
+
+# ------------------------------------------------------------------------------------------------
+# What the answer was when the stage looked
+# ------------------------------------------------------------------------------------------------
+
+
+def _helper_record(**planned: Any) -> incremental_watch.Record:
+    empty: incremental_watch.Record = {
+        "files": [],
+        "links": [],
+        "dirs": [],
+        "made_in": {},
+        "earlier": [],
+        "earlier_variables": [],
+        "of_project": [],
+        "began": 0,
+        "as_of": {},
+        "got": {},
+        "own_changed": [],
+        "found_in": {},
+    }
+    return {**empty, **planned}  # pyright: ignore[reportReturnType] - the keys a test plans
+
+
+_SUFFIXES = importlib.machinery.all_suffixes()
+
+
+@pytest.mark.parametrize(
+    ("record", "compared"),
+    [
+        pytest.param({"links": ["m.py", "m.so"]}, ["m.py", "m.so"], id="looks-of-the-stage"),
+        pytest.param(
+            {"links": ["m", *(f"m{suffix}" for suffix in _SUFFIXES)]}, [], id="an-import-in-vain"
+        ),
+        pytest.param(
+            {
+                "files": ["m/__init__.py", "m/a.txt"],
+                "links": ["m", *(f"m/__init__{suffix}" for suffix in _SUFFIXES if suffix != ".py")],
+            },
+            ["m/a.txt"],
+            id="an-imported-package",
+        ),
+    ],
+)
+def test_only_what_an_import_looked_for_is_left_out(
+    tmp_path: pathlib.Path, record: Mapping[str, Any], compared: list[str]
+) -> None:
+    questions = undeclared._questions(str(tmp_path), _helper_record(**record), ())
+
+    assert [undeclared._path_of(question) for question in questions] == compared
+
+
+@pytest.mark.parametrize(
+    ("question", "now", "record", "then"),
+    [
+        pytest.param({"file": "a"}, "digest", {}, "digest", id="untouched-since"),
+        pytest.param({"file": "a"}, "digest", {"began": -_TICKS}, None, id="changed-since"),
+        pytest.param(
+            {"file": "a"}, "digest", {"as_of": {"a": -_TICKS}}, None, id="changed-since-its-look"
+        ),
+        pytest.param(
+            {"file": "a"},
+            "digest",
+            {"began": -_TICKS, "got": {"a": None}},
+            False,
+            id="was-not-there",
+        ),
+        pytest.param(
+            {"link": "a"},
+            "file",
+            {"began": -_TICKS, "got": {"a": "file"}},
+            "file",
+            id="is-what-it-was",
+        ),
+        pytest.param({"file": "gone"}, False, {"began": -_TICKS}, None, id="its-folder-changed"),
+        pytest.param(
+            {"file": "gone"},
+            False,
+            {"began": -_TICKS, "own_changed": ["gone"]},
+            False,
+            id="the-stage-took-it-away",
+        ),
+        pytest.param(
+            {"file": "gone"},
+            False,
+            {"began": -_TICKS, "own_changed": ["beside"]},
+            None,
+            id="the-stage-wrote-beside-it",
+        ),
+        pytest.param({"file": "no/such/file"}, False, {}, False, id="its-folder-is-not-there"),
+        pytest.param(
+            {"file": "no/such/file"}, False, {"began": -_TICKS}, None, id="its-folder-can-be-gone"
+        ),
+        pytest.param(
+            {"file": "no/such/file"},
+            False,
+            {"began": -_TICKS, "own_changed": ["no"]},
+            False,
+            id="the-stage-took-its-folder-away",
+        ),
+        pytest.param(
+            {"file": "here/gone"},
+            False,
+            {"own_changed": ["gone"]},
+            False,
+            id="the-stage-took-it-away-through-a-link",
+        ),
+        pytest.param(
+            {"file": "here/gone"},
+            False,
+            {"began": -_TICKS, "own_changed": ["gone"]},
+            None,
+            id="the-link-on-the-way-can-have-led-elsewhere",
+        ),
+        pytest.param(
+            {"file": "here/gone"},
+            False,
+            {"began": -_TICKS, "own_changed": ["gone", "here"]},
+            None,
+            id="nor-does-the-stage-know-the-last-to-change-the-link",
+        ),
+        pytest.param({"link": "b"}, "link gone", {}, "link gone", id="a-link-to-nothing"),
+        pytest.param({"link": "."}, "directory", {"began": -_TICKS}, "directory", id="a-folder"),
+        pytest.param({"dir": "."}, "now", {"found_in": {".": "then"}}, "then", id="names-it-got"),
+        pytest.param({"dir": "x"}, "now", {"found_in": {"x": None}}, False, id="no-such-folder"),
+        pytest.param({"dir_without": [".", ["a"]]}, "now", {}, "now", id="names-untouched"),
+    ],
+)
+def test_answer_is_the_one_the_stage_had(
+    tmp_path: pathlib.Path,
+    question: dict[str, Any],
+    now: str | bool,
+    record: Mapping[str, Any],
+    then: str | bool | None,
+) -> None:
+    """``began`` and ``as_of`` are given from the last change of the files: a stage that began
+    before it cannot tell what it saw."""
+    (tmp_path / "a").write_text("1")
+    (tmp_path / "b").symlink_to("gone")
+    (tmp_path / "here").symlink_to(".")
+    last = max((tmp_path / "a").stat().st_ctime_ns, tmp_path.stat().st_mtime_ns)
+    planned = _helper_record(**{"began": _TICKS, **record})
+    planned["began"] += last
+    planned["as_of"] = {name: last + at for name, at in planned["as_of"].items()}
+
+    assert undeclared._then(tmp_path, planned, question, now, {}) == then
+
+
+@pytest.mark.parametrize(
+    ("moves", "links", "path", "is_known"),
+    [
+        pytest.param({}, {}, "second/sub/file", True, id="nothing"),
+        pytest.param({"new": "one/sub/new"}, {}, "second/sub/file", True, id="a-new-name-beside"),
+        pytest.param(
+            {"one": "before", "other": "one"},
+            {},
+            "one/sub/file",
+            False,
+            id="another-folder-in-its-place",
+        ),
+        pytest.param(
+            {"one": "before", "other": "one"},
+            {},
+            "second/sub/file",
+            False,
+            id="another-folder-where-links-lead",
+        ),
+        pytest.param(
+            {}, {"second": "other"}, "second/sub/file", False, id="another-link-in-its-place"
+        ),
+        pytest.param(
+            {}, {"first": "other"}, "second/sub/file", False, id="another-link-where-a-link-leads"
+        ),
+        pytest.param({"one": "gone"}, {}, "second/sub/file", False, id="a-link-leads-nowhere"),
+        pytest.param(
+            {}, {"second": "second"}, "second/sub/file", False, id="a-link-leads-to-itself"
+        ),
+    ],
+)
+def test_answer_is_not_known_where_something_above_the_file_moved(
+    tmp_path: pathlib.Path,
+    moves: Mapping[str, str],
+    links: Mapping[str, str],
+    path: str,
+    is_known: bool,
+) -> None:
+    """The file that is there now has an old time itself."""
+    (tmp_path / "new").touch()
+    for folder in ("one", "other"):
+        (tmp_path / folder / "sub").mkdir(parents=True)
+        (tmp_path / folder / "sub" / "file").write_text(folder)
+    (tmp_path / "first").symlink_to("one")
+    (tmp_path / "second").symlink_to("first")
+    time.sleep(3 * undeclared._TICK_NS / 1e9)
+    record = _helper_record(began=time.time_ns())
+    for of, to in moves.items():
+        (tmp_path / of).rename(tmp_path / to)
+    for link, to in links.items():
+        (tmp_path / link).unlink()
+        (tmp_path / link).symlink_to(to)
+    now = "digest" if (tmp_path / path).exists() else False
+
+    then = undeclared._then(tmp_path, record, {"file": path}, now, {})
+
+    assert then == (now if is_known else None)
+
+
+# ------------------------------------------------------------------------------------------------
+# Whether the workers can be watched
+# ------------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def setting_on(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> pathlib.Path:
+    """The setting is on; returns the empty temporary directory of the test."""
+    temporary = tmp_path / "temporary"
+    temporary.mkdir()
+    monkeypatch.setattr(config, "get_watch_undeclared", lambda: True)
+    monkeypatch.setattr("tempfile.tempdir", str(temporary))
+    undeclared._made_watch.cache_clear()
+    return temporary
+
+
+def test_watch_is_off_by_default() -> None:
+    assert undeclared.watch() is None
+
+
+def test_watch_without_the_package_is_refused(
+    setting_on: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "incremental_python", None)
+
+    with pytest.raises(exceptions.ConfigValidationError, match="incremental-python") as refused:
+        undeclared.watch()
+
+    root = tomllib.loads(pathlib.Path(__file__).parents[4].joinpath("pyproject.toml").read_text())
+    source = root["tool"]["uv"]["sources"]["incremental-python"]
+    assert f"{source['url']}#subdirectory={source['subdirectory']}" in str(refused.value)
+
+
+@pytest.mark.parametrize("library", [b"library", None], ids=["a-library", "an-engine-without-one"])
+def test_watch_is_made_once(
+    setting_on: pathlib.Path, monkeypatch: pytest.MonkeyPatch, library: bytes | None
+) -> None:
+    _helper_engine(monkeypatch, library=library)
+
+    made = undeclared.watch()
+
+    assert made is not None
+    assert (made.library is None) is (library is None)
+    assert undeclared.watch() is made
+    assert [str(path) for path in setting_on.iterdir()] == [made.directory]
+
+
+def test_place_that_cannot_hold_the_library_leaves_the_stages_unwatched(
+    setting_on: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _helper_engine(monkeypatch)
+    blank = setting_on / "with blank"
+    blank.mkdir()
+    for temporary, why in ((blank, "a blank or a colon"), (setting_on / "gone", "No such file")):
+        monkeypatch.setattr("tempfile.tempdir", str(temporary))
+        undeclared._made_watch.cache_clear()
+        caplog.clear()
+
+        assert undeclared.watch() is None
+        assert undeclared.watch() is None
+        (told,) = caplog.messages
+        assert why in told
+
+
+def test_fork_leaves_the_watch_of_its_parent(
+    setting_on: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
+) -> None:
+    """A fork ends with the handlers of its parent, and must not take the parent's directory."""
+    _helper_engine(monkeypatch)
+    made = undeclared.watch()
+    assert made is not None
+    registered = mocker.patch("atexit.register")
+    parent = os.getpid()
+    monkeypatch.setattr("os.getpid", lambda: parent + 1)
+
+    undeclared._remove(made.directory, parent)
+    of_the_fork = undeclared.watch()
+
+    assert of_the_fork is not None
+    assert pathlib.Path(made.directory).is_dir()
+    registered.assert_called_once_with(undeclared._remove, of_the_fork.directory, parent + 1)
+    undeclared._remove(of_the_fork.directory, parent + 1)
+    assert not pathlib.Path(of_the_fork.directory).exists()
+
+
+def test_fault_as_the_quiet_begins_leaves_the_worker_unwatched(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _helper_engine(monkeypatch)
+    monkeypatch.setattr("incremental_watch.quiet", _helper_fault, raising=False)
+    monkeypatch.setattr(undeclared, "_worker", undeclared._Worker(str(tmp_path), (), {}))
+
+    with pytest.raises(KeyError, match="of the block"), undeclared.quiet():
+        raise KeyError("of the block")
+    assert undeclared._worker is None
+    (told,) = caplog.messages
+    assert "a fault of the engine" in told
+
+
+@pytest.mark.parametrize(
+    "found",
+    [
+        pytest.param(None, id="an-input-without-a-hash"),
+        pytest.param(DirHash(hash="d" * 16, size=1, nfiles=1), id="a-folder-without-a-listing"),
+    ],
+)
+def test_input_that_cannot_be_told_leaves_the_worker_unwatched(
+    found: DirHash | None,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The stage runs as with the setting off, and its run leaves no record."""
+    monkeypatch.setattr(undeclared, "_worker", undeclared._Worker(str(tmp_path), (), {}))
+    ref = helpers.artifact_ref("raw", tag=ArtifactTag.INPUT)
+    store = helpers.workspace_store(tmp_path, {"raw": "data/raw"})
+    hashes = {} if found is None else {identity_key(ref.identity): found}
+
+    declared = undeclared.declared_places({"raw": ref}, [], store, hashes, {})
+    with undeclared.watching(tmp_path, declared, []):
+        pass
+    assert undeclared.finds(tmp_path, []) == []
+    (told,) = caplog.messages
+    assert "KeyError" in told
+
+
+def test_fault_of_the_engine_leaves_the_stages_unwatched(
+    setting_on: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _helper_engine(monkeypatch)
+    monkeypatch.setattr("incremental_python.watch_library", _helper_fault)
+
+    assert undeclared.watch() is None
+    assert undeclared.watch() is None
+    (told,) = caplog.messages
+    assert "a fault of the engine" in told
+
+
+def test_mount_that_runs_no_programs_leaves_the_stages_unwatched(
+    setting_on: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _helper_engine(monkeypatch)
+    here = os.statvfs(setting_on)
+    noexec = os.statvfs_result([*here[:8], os.ST_NOEXEC, *here[9:]])
+    mocker.patch("os.statvfs", return_value=noexec)
+
+    assert undeclared.watch() is None
+    assert "runs no programs" in caplog.text

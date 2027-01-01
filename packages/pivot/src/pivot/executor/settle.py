@@ -57,6 +57,8 @@ if TYPE_CHECKING:
     import threading
     from collections.abc import Callable, Collection
 
+    from pivot import undeclared
+
 _logger = logging.getLogger(__name__)
 
 
@@ -130,6 +132,7 @@ def settle_stage(  # noqa: PLR0913 - the run's shared state each settle reads be
     remote_logs: list[str] | None = None,
     read_dbs: decision_inputs.StateDBs | None = None,
     stop: threading.Event | None = None,
+    asker: undeclared.Asker | None = None,
 ) -> Settled:
     """Decide ``stage_name`` and do what the decision says, in the coordinator's process: no
     worker decides. Its sequence (``_Settle.settle``) is the one each prediction of the run takes
@@ -194,6 +197,7 @@ def settle_stage(  # noqa: PLR0913 - the run's shared state each settle reads be
                 state_dir=request.state_dir,
                 project_root=request.project_root,
                 force=request.force,
+                asker=asker,
             ),
             writes=StepWrites(
                 run=RunWrites(

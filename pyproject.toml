@@ -5,6 +5,9 @@ requires-python = ">=3.13,<3.14"
 
 [dependency-groups]
 dev = ["pivot[dev]", "pivot-tui[dev]"]
+# What `core.watch_undeclared` needs. It is built with Rust, so a plain `uv sync` leaves it out; CI
+# installs every group.
+watch = ["incremental-python"]
 
 
 [tool.basedpyright]
@@ -160,6 +163,9 @@ line-ending = "auto"
 members = ["packages/*"]
 
 [tool.uv.sources]
+# A commit of the engine's branch `infra-9656-trunk`. GitHub has to keep it: before that branch is
+# deleted, this moves to a commit of Legion's `main`, here, in `undeclared._SOURCE` and in the docs.
+incremental-python = { url = "https://github.com/cybermonklabs/legion/archive/b109b028f00386782170dff7c647ea705cd2078c.tar.gz", subdirectory = "tools/incremental/python" }
 pivot = { workspace = true }
 pivot-tui = { workspace = true }
 

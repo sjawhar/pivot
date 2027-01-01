@@ -1484,6 +1484,12 @@ def get_max_workers() -> int:
     return merged.core.max_workers
 
 
+def get_watch_undeclared() -> bool:
+    """Whether Pivot records what each stage uses without declaring it, and runs the stage again
+    when that changed (``core.watch_undeclared``)."""
+    return get_merged_config().core.watch_undeclared
+
+
 def get_keyed_index_distributions() -> frozenset[str]:
     """The PEP 503 names whose package-index installs get installed-file keys."""
     return frozenset(get_merged_config().core.keyed_index_distributions)

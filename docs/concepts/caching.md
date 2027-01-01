@@ -940,6 +940,12 @@ summaries, the RPC answer for a mapped stage) counts it where it counts a
 6. With no reusable result, give `run`, retaining any recovery suggestion.
    A remote miss other than no row also names why the row could not be used.
 
+With `core.watch_undeclared` on, steps 4 and 5 and the recovery of a waiting stage
+ask one question more before they keep a result: whether something its run used and
+the stage does not declare has changed
+([What a stage uses and does not declare](#what-a-stage-uses-and-does-not-declare)).
+If so, the stage gives `run`, with that reason, and reads no row.
+
 Incremental stages, unsafe fingerprints, outputs the run cache does not restore
 (such as metrics), and source-trust rerun marks make rows ineligible. Force
 also bypasses row reads. No skip state is kept apart from the lock and the run
@@ -993,6 +999,91 @@ Every run prunes history to `core.run_history_retention` runs (100 by default),
 dropping rows older than the oldest retained run. A `pivot commit` row has a new
 run ID of no recorded run and follows the same age rule. A remote row filed with
 run ID `__remote__` survives history pruning. `pivot gc` applies the same prune.
+
+### What a stage uses and does not declare
+
+Pivot compares what a stage declares: its code, its params and its inputs. A file that the stage
+opens by its own path, or an environment variable that it asks for, is none of these, and a
+change of it starts nothing. With `core.watch_undeclared` on, Pivot also records what each stage
+used and did not declare, and runs the stage again when that changed:
+
+```console
+$ pivot config set core.watch_undeclared true
+$ pivot repro
+$ echo "level: 2" > table.yaml
+$ pivot status --explain
+Stage: train
+  Status: WILL RUN
+  Reason: table.yaml changed; the result used it, and the stage does not declare it
+```
+
+The setting needs the `incremental-python` package beside Pivot. No index has it yet; this builds
+it from its source, with Rust 1.98 or newer:
+
+```bash
+uv pip install "incremental-python @ https://github.com/cybermonklabs/legion/archive/b109b028f00386782170dff7c647ea705cd2078c.tar.gz#subdirectory=tools/incremental/python"
+```
+
+The setting can only add a run: a stage
+that runs without the setting runs with it too. The record belongs to one result of the stage, in
+the state database of the project where the stage ran, so a clone, a result from a remote and a
+result from before the setting was on have none, and nothing more is compared for them.
+
+| The stage used | Its change runs the stage |
+|---|---|
+| A file, a folder's list of names, or whether something is there, also from a program it started | Yes |
+| An environment variable that the project's own code asks for | Yes: the value Pivot was started with, not one that the code set itself |
+| One of these that only an import, or an earlier stage in the same worker, asked for | Yes, unless a stage declares it as an input |
+| An output of any stage, what lies in it, and the folders above it | No: declare it, and the DAG orders the two stages |
+| The file of a Python module the stage imports, and where Python looked for it | No: the code fingerprint covers it |
+| What the stage changed itself; a temporary file; a file of the project that `.pivotignore` names | No |
+| The system and installed packages, a variable that only a library or a started program asks for, which program, library or module of a started program `PATH`, `LD_LIBRARY_PATH` or `PYTHONPATH` finds, a file's permissions, the network | No |
+
+- A worker runs many stages, and a module keeps what it read at its import for each of them. So
+  such a change also runs a stage that only came after in the same worker, and its reason says
+  so. Which stages these are differs from run to run.
+- A file that is gone counts as changed: the stage runs, and its own code may fail.
+- Pivot reads such a file as it reads an input ([File Change Detection](#file-change-detection)):
+  once for each of its states, however many stages used it, and not again while its size, its times
+  and its inode are the same.
+- A file that changed while the stage ran counts as changed at the next run. So does one that
+  somebody else removed then, or whose place another one took, also where a folder or a link above it
+  was exchanged. Pivot misses an exchanged folder where an entry inside it was added or removed after
+  that and before the stage ended.
+- Pivot cannot tell who made a link or moved a folder, nor a move from new permissions or times of
+  the folder: a stage that does one of these itself in each run, and reads below it what it neither
+  made nor declares, runs each time.
+- A stage that writes a file and then reads it by way of a link to its folder (`runs/1/x.txt`, read
+  as `latest/x.txt`) runs each time, where it does not without the setting. Read the file by the
+  name it was written with, or return the files as a
+  [directory output](outputs.md#directory-outputs) and read them in a later stage.
+- A file that the stage itself removes is its own work: that it is gone starts nothing, also where
+  the stage read it before.
+- A link that the stage itself makes or turns is its own work, but what it reads through that link is
+  compared like any other file.
+- A file that `.pivotignore` names starts nothing, also where a stage reads it.
+- `pivot repro`, its dry run, `pivot status` and `pivot verify` ask this question. The other
+  commands decide as without the setting: plain `pivot commit` leaves a stage alone that only
+  such a change would run, and `pivot commit NAME` records the outputs as current and forgets
+  what their run used.
+- A `--no-commit` run leaves no record, and `pivot repro --watch` does not wake for a file no
+  stage declares.
+- A stage whose own code asks for every file under which Python would look for a module (`m.py`,
+  `m.so` and the other suffixes of a compiled module) looks like an import of it, so a change of
+  these files starts nothing.
+- In each worker the watch holds two of the tool numbers of Python's `sys.monitoring`: 4 and 5, or 3
+  where one of these is taken. Debuggers, coverage and profilers use 0, 1 and 2. A stage that asks
+  for a number of the watch gets it and runs as without the setting. Pivot then no longer knows
+  which code of that stage runs, so it counts everything that earlier stages of the worker used for
+  that stage, and everything that stage used for the later ones. Where fewer than two numbers are
+  free, it counts in that way for each stage.
+- Where the temporary directory has a blank or a colon in its path or lies on a file system that
+  runs no programs, or where the package raises an error, the stages run as without the setting,
+  and one warning says so.
+- C code and started programs are heard through a library that is loaded into them. What a program
+  used that cannot load it, such as a statically linked one, starts nothing, and no warning says
+  so. The same holds for all C code and programs of a worker where that library fails to load. What
+  the stage's Python code opens itself still counts.
 
 ### Missing files and read objects
 
