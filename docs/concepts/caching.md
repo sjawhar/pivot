@@ -1095,6 +1095,8 @@ says that [it is not known](#what-is-not-known) whether something else changed.
   the stage read it before.
 - What others add to a folder that the stage makes starts nothing where the stage makes it under
   another name and renames it (`os.rename("made.tmp", "made")`), or removes it at its end.
+- What a started program lists in a folder starts nothing where the stage then removes that folder
+  and makes it again: `ls inbox; rm -rf inbox; mkdir inbox`. List it in Python.
 - Two stages that keep one folder, remove each file in it, write their own and then list it start
   each other each time. Remove the folder itself (`shutil.rmtree`) and make it again, or give each
   stage a folder of its own.
