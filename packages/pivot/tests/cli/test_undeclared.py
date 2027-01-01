@@ -530,13 +530,13 @@ def test_link_of_a_folder_with_outputs_turned_during_the_command_frees_the_old_p
     )
     content, _ = cache.hash_file(read)
     find = UndeclaredFind(question={"file": "old/b.txt"}, answer=content, carried=False)
-    use = UndeclaredUse(result="one", finds=[find])
+    use = UndeclaredUse(result="one", finds=[find], unheard=[])
     with state.StateDB(project.root / ".pivot") as db:
         read.write_text("2")
-        assert asker.change([use], "one", db, []) is None, "an output of another stage"
+        assert asker.change([use], "one", db, []).changed is None, "an output of another stage"
         place.unlink()
         place.symlink_to("../new", target_is_directory=True)
-        assert "old/b.txt changed" in str(asker.change([use], "one", db, []))
+        assert "old/b.txt changed" in str(asker.change([use], "one", db, []).changed)
 
 
 _B_GETS_WHAT_A_DECLARED = """
