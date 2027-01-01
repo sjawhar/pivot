@@ -953,20 +953,23 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
             "listing.read(listing.output_listing_path(self.stages_dir, self.record.identity), self.record.output_hash, cache_dir, view=disk.DISK, on_stale=listing.OnStale.QUIET, published=None)": START,
             "disk.DISK in listing.read(listing.output_listing_path(self.stages_dir, self.record.identity), self.record.output_hash, cache_dir, view=disk.DISK, on_stale=listing.OnStale.QUIET, published=None)": START,
         },
+        "StageLock._load": {
+            "disk.DISK in keep = warn and published is None and (view is disk.DISK)": DISK_IDENTITY,
+        },
         "_current_held": {"os.stat(data_file)": CONTROL_PATHS},
         "_directory_records": {
-            "_LockFile(choice.path, identity, disk.DISK, None)": START,
+            "_LockFile(choice.stages_dir, stage_name, identity, disk.DISK, None)": START,
             "disk.DISK in _lock_identity(choice.path, disk.DISK)": START,
-            "disk.DISK in _LockFile(choice.path, identity, disk.DISK, None)": START,
+            "disk.DISK in _LockFile(choice.stages_dir, stage_name, identity, disk.DISK, None)": START,
         },
         "_find_stale_locks": {
             "os.walk(other_stages_dir)": RECORD_END,
             "disk.DISK in _lock_identity(primary_path, disk.DISK)": RECORD_END,
             "disk.DISK in _lock_identity(other_path, disk.DISK)": RECORD_END,
-            "_LockFile(primary_path, primary_identity, disk.DISK, None)": RECORD_END,
-            "_LockFile(other_path, other_identity, disk.DISK, None)": RECORD_END,
-            "disk.DISK in _LockFile(primary_path, primary_identity, disk.DISK, None)": RECORD_END,
-            "disk.DISK in _LockFile(other_path, other_identity, disk.DISK, None)": RECORD_END,
+            "_LockFile(stages_dir, stage_name, primary_identity, disk.DISK, None)": RECORD_END,
+            "_LockFile(other_stages_dir, stage_name, other_identity, disk.DISK, None)": RECORD_END,
+            "disk.DISK in _LockFile(stages_dir, stage_name, primary_identity, disk.DISK, None)": RECORD_END,
+            "disk.DISK in _LockFile(other_stages_dir, stage_name, other_identity, disk.DISK, None)": RECORD_END,
         },
         "_hashed_directory": {
             "listing.read_bytes(None, record, cache_dir, view=disk.DISK, recorded_by=recorded_by)": NOT_PREDICTED,
@@ -2640,7 +2643,8 @@ CONTROL_WRITES = (
     + "secret-digest key and ignore files in it, the ``.pivot`` directory's ignore file and the "
     + "cache root's. Where a prediction reaches it, it makes the state directory or database where none "
     + "is, as the run makes them before any stage; opens the database (LMDB writes its own lock "
-    + "file); saves the database's best-effort caches (file hashes, fingerprints), each entry of "
+    + "file); saves the database's best-effort caches (file hashes, fingerprints, the forms of "
+    + "lock files), each entry of "
     + "which its reader checks before it trusts one; or corrects the remote's index to the "
     + "remote's own listing (``status --remote``), as the next run reads it: never a workspace "
     + "path a stage reads or writes."
@@ -2791,6 +2795,7 @@ WRITES_OUTSIDE: dict[str, dict[str, str]] = {
         "StageLock._write_instance_of": RUN_ONLY,
         "StageLock.record_instance_of": RUN_ONLY,
         "StageLock.write": RUN_ONLY,
+        "_save_forms": CONTROL_WRITES,
         "_write_restart_proof": RUN_ONLY,
         "_write_serialized": RUN_ONLY,
         "remove_stage_files": RUN_ONLY,

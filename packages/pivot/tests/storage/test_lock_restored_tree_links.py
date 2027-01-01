@@ -134,12 +134,12 @@ def test_a_lock_the_ordering_reads_through_a_link_into_a_restored_tree_decodes_a
     assert foreseen_identity is not None
 
     foreseen = lock._LockFile(
-        path, foreseen_identity, view, cache.Published(tmp_path / "cache")
+        path.parent, "b", foreseen_identity, view, cache.Published(tmp_path / "cache")
     ).committed()
     _helper_restore_on_disk(data_a, files)
     run_identity = lock._lock_identity(path, disk.DISK)
     assert run_identity is not None
-    run = lock._LockFile(path, run_identity, disk.DISK, None).committed()
+    run = lock._LockFile(path.parent, "b", run_identity, disk.DISK, None).committed()
 
     assert run is not None
     assert foreseen == run

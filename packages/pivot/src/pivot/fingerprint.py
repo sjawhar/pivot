@@ -1143,7 +1143,8 @@ _identity_active: contextvars.ContextVar[tuple[int, ...]] = contextvars.ContextV
 # source of a function's code object, a wrapper's code or any other object (`_source_tree`),
 # a function's definition (`_function_ast`) and its nested code's global reads
 # (`_collect_nested_code_globals`), each in a kind of its own; by file name for source file
-# digests (`_source_digest`); and by kind and argument for the workspace reads `located` keeps.
+# digests (`_source_digest`); by kind and argument for the workspace reads `located` keeps; and
+# the stored manifest of a stage's function (`_try_manifest_cache_hit`), until the run writes.
 # Set only inside `fingerprint_pass()`; a reload, a mutated cell or an edit is seen by the next
 # pass, and an entry made before a write of the run is taken only where each workspace read its
 # computation made answers as it did (`_memo_hit`). A stage fingerprinted through a prediction's
@@ -1876,7 +1877,21 @@ def _record_project_modules(source_map: dict[str, str]) -> None:
 
 
 def _try_manifest_cache_hit(stage_name: str, func: Callable[..., Any]) -> dict[str, str] | None:
-    """Validate replay locally; a failed candidate cannot affect the uncached walk."""
+    """Validate replay locally; a failed candidate cannot affect the uncached walk.
+
+    A hit answers for its function, not for its stage, and the instances of a mapped stage share
+    one. So within one `fingerprint_pass()` the next stage of the function takes the answer with
+    its evidence while that is `reusable`, until the run writes to the workspace or a fingerprint
+    meets a change there (`run_writes.disk_writes`): then every value is read again."""
+    memo = _pass_memo.get()
+    key = ("stage_manifest", id(func))
+    # Read before the first read of the answer, as `_MemoEntry` says
+    written = run_writes.disk_writes()
+    if memo is not None and (kept := memo.get(key)) is not None and kept.written == written:
+        manifest, evidence = cast("tuple[dict[str, str], SourceEvidence]", kept.entry)
+        if evidence.reusable():
+            _merge_evidence(evidence)
+            return dict(manifest)
     with source_evidence(merge=False) as evidence:
         result = _read_manifest_cache(stage_name, func)
     if result is None:
@@ -1888,6 +1903,8 @@ def _try_manifest_cache_hit(stage_name: str, func: Callable[..., Any]) -> dict[s
     elif not evidence.current():
         return None
     _merge_evidence(evidence)
+    if memo is not None:
+        memo[key] = _MemoEntry(func, (dict(result), evidence), {}, written)
     return result
 
 
