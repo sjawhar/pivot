@@ -12,7 +12,7 @@ from pivot import lock_record
 from pivot.types import LockData
 
 if TYPE_CHECKING:
-    from collections.abc import ItemsView
+    from _collections_abc import dict_items
 
 _ = pytest.importorskip("incremental_python", reason="the group `watch` is not installed")
 
@@ -56,7 +56,7 @@ def test_no_automatic_collection_runs_while_a_param_is_written() -> None:
 
     class Tells(dict[str, Any]):
         @override
-        def items(self) -> ItemsView[str, Any]:
+        def items(self) -> dict_items[str, Any]:
             running.append(gc.isenabled())
             return super().items()
 

@@ -33,6 +33,7 @@ import queue
 import random
 import shutil
 import signal
+import stat
 import sys
 import threading
 import traceback
@@ -2706,14 +2707,56 @@ def _place_output(
     state_dir: pathlib.Path | None,
 ) -> pathlib.Path:
     """Replace ``ref``'s previous output with the one staged at ``staged_path``; return the
-    output's path."""
+    output's path. One that is linked into the cache and has the same bytes stays: a new link would
+    move the change time of the file that it shares with other outputs, and a stage that reads one of
+    these now would seem to have read a changed input (``input_looks``)."""
     with undeclared.quiet():
+        previous = store.resolve_display_path(ref)
+        if _is_linked_as(previous, staged_path):
+            store.refuse_output_replacement_at_write(ref, claims, returned)
+            cache.remove_output(staged_path)
+            return previous
         with stage_io.PIVOT_IO:
             output_path = store.prepare_output(ref, claims, returned, state_dir=state_dir)
         store.refuse_output_replacement_at_write(ref, claims, returned)
     with stage_io.PIVOT_IO:
         staged_path.replace(output_path)
     return output_path
+
+
+def _is_linked_as(output_path: pathlib.Path, staged_path: pathlib.Path) -> bool:
+    """Whether the output is what was staged at ``staged_path``, and each of its files is read-only
+    and has another name too, as a hard link into the cache. Of a directory, all that is in it. No
+    file is read where a name, a size or a mode is another one, as in most that changed."""
+    files = list[tuple[pathlib.Path, pathlib.Path]]()
+    left = [(output_path, staged_path)]
+    try:
+        while left:
+            old_path, new_path = left.pop()
+            old, new = os.lstat(old_path), os.lstat(new_path)
+            if stat.S_ISDIR(old.st_mode) and old.st_mode == new.st_mode:
+                names = os.listdir(old_path)
+                if sorted(names) != sorted(os.listdir(new_path)):
+                    return False
+                left += [(old_path / name, new_path / name) for name in names]
+                continue
+            is_shared = stat.S_ISREG(old.st_mode) and old.st_nlink > 1 and not old.st_mode & 0o222
+            is_alike = old.st_size == new.st_size and not (old.st_mode ^ new.st_mode) & stat.S_IXUSR
+            if not (is_shared and is_alike and stat.S_ISREG(new.st_mode)):
+                return False
+            files.append((old_path, new_path))
+        return all(_has_the_bytes_of(old_path, new_path) for old_path, new_path in files)
+    except OSError:
+        return False
+
+
+def _has_the_bytes_of(path: pathlib.Path, other: pathlib.Path) -> bool:
+    """Whether two files of the same size have the same content."""
+    with path.open("rb") as old, other.open("rb") as new:
+        while part := new.read(1 << 20):
+            if old.read(len(part)) != part:
+                return False
+    return True
 
 
 def _reconstruct_list_kwargs(
