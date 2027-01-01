@@ -1037,7 +1037,7 @@ Elsewhere, this builds it from its source, with Rust 1.98 or newer. On a machine
 x86-64, C code and started programs are not heard:
 
 ```bash
-uv pip install "incremental-python @ https://github.com/cybermonklabs/legion/archive/799fa8430393b28608bd0dad22304dd31acdc5d0.tar.gz#subdirectory=tools/incremental/python"
+uv pip install "incremental-python @ https://github.com/cybermonklabs/legion/archive/644161d22cd64641962b27c1c936805f51b17a31.tar.gz#subdirectory=tools/incremental/python"
 ```
 
 The setting can only add a run: a stage
@@ -1119,7 +1119,8 @@ says that [it is not known](#what-is-not-known) whether something else changed.
 
 Pivot cannot always know all that the run of a result used:
 
-- Nobody hears a program that is linked without the C library, or C code that calls the kernel itself.
+- Nobody hears a program that is linked without the C library, C code that calls the kernel itself,
+  or a process that C code forks. One that Python forks, as `multiprocessing` does, is heard.
 - A stage that takes all environment variables at once (`os.environ.copy()`) does not say which of
   them it needs, one that uses the network does not say what came back, and one that asks for the
   end of a file it appends to (`open("runs.log", "a").tell()`) depends on what was there.
