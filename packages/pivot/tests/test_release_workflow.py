@@ -374,8 +374,12 @@ def test_the_gate_holds_a_commit_while_main_has_no_known_regressions_file(
 # =============================================================================
 
 
+def _job(name: str) -> dict[str, Any]:
+    return yaml.safe_load(_WORKFLOW.read_text("utf-8"))["jobs"][name]
+
+
 def _release_job() -> dict[str, Any]:
-    return yaml.safe_load(_WORKFLOW.read_text("utf-8"))["jobs"]["release"]
+    return _job("release")
 
 
 def _step(step_id: str) -> dict[str, Any]:
@@ -411,6 +415,38 @@ def test_the_release_job_tags_and_publishes_only_what_the_gate_lets_through() ->
         "--check-url",
         "https://pypi.org/simple/",
     ], pypi
+
+
+def test_the_job_that_builds_the_recorders_wheel_cannot_write() -> None:
+    """It runs the source of another repository, so it holds no token that writes and none for PyPI,
+    and the job that attaches the wheel runs nothing of it. Both come after the release, which a
+    failed build must not stop, and only where the release job made one. A wheel that is attached
+    is never replaced: users hold its hash in their lock, and two builds of one commit differ."""
+    tag = "${{ needs.release.outputs.tag }}"
+    assert _release_job()["outputs"]["tag"] == (
+        "${{ steps.version.outputs.released == 'true' && steps.version.outputs.tag || '' }}"
+    )
+
+    build, attach = _job("recorder-wheel"), _job("attach-recorder-wheel")
+    assert build["needs"] == "release" and build["if"] == "needs.release.outputs.tag != ''"
+    assert build["permissions"] == {"contents": "read"}, build["permissions"]
+    checkout = build["steps"][0]
+    assert checkout["with"] == {"ref": tag, "persist-credentials": False}, checkout
+    assert "secrets." not in str(build) and "github.token" not in str(build), build
+
+    assert attach["needs"] == ["release", "recorder-wheel"]
+    download, upload = attach["steps"]
+    assert download["uses"].startswith("actions/download-artifact@"), download
+    assert upload["env"]["TAG"] == tag, upload
+    assert shlex.split(upload["run"]) == [
+        "gh",
+        "release",
+        "upload",
+        "$TAG",
+        "$RUNNER_TEMP/wheels/*.whl",
+        "--repo",
+        "$GITHUB_REPOSITORY",
+    ], upload
 
 
 def test_the_gate_step_runs_the_gate_of_the_workflows_own_commit(

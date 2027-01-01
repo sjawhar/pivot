@@ -1017,11 +1017,25 @@ Stage: train
   Reason: table.yaml changed; the result used it, and the stage does not declare it
 ```
 
-The setting needs the `incremental-python` package beside Pivot. No index has it yet; this builds
-it from its source, with Rust 1.98 or newer:
+The setting needs the `incremental-python` package beside Pivot. No index has it yet. For Linux on
+x86-64 with glibc 2.28 or newer, it is ready-made in each of
+[Pivot's releases](https://github.com/sjawhar/pivot/releases) that lists a file
+`incremental_python-….whl`. In a project that uv manages, name that file's address, and `uv.lock`
+keeps its hash:
+
+```toml
+[project]
+dependencies = ["pivot", "incremental-python; sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+[tool.uv.sources]
+incremental-python = { url = "https://github.com/sjawhar/pivot/releases/download/<release>/<wheel>" }
+```
+
+Elsewhere, this builds it from its source, with Rust 1.98 or newer. On a machine other than Linux on
+x86-64, C code and started programs are not heard:
 
 ```bash
-uv pip install "incremental-python @ https://github.com/cybermonklabs/legion/archive/b109b028f00386782170dff7c647ea705cd2078c.tar.gz#subdirectory=tools/incremental/python"
+uv pip install "incremental-python @ https://github.com/cybermonklabs/legion/archive/799fa8430393b28608bd0dad22304dd31acdc5d0.tar.gz#subdirectory=tools/incremental/python"
 ```
 
 The setting can only add a run: a stage
