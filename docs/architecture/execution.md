@@ -929,13 +929,18 @@ rerun. A cached or failed result needs no worker, so its stage starts and
 completes at once; while the stage it follows still runs, it holds its
 resources and a place past the run's capacity until its completion
 lets them go, which only keeps other stages from starting meanwhile. A stage
-settled to run waits, holding its artifact locks, until the result of the
-running stage it follows has taken its path; it then takes that stage's worker
-and resources before any other stage starts, and goes to the pool. A stage that
-holds artifact locks thus waits only for a running stage, which waits for no
-lock, never for a place or a resource a settle holds. With one worker no stage
-settles ahead: each settles once the stage before it has ended, as the run's
-predictions assume.
+settled to run waits, holding its artifact locks, for a worker. Once the result
+of the running stage it follows has taken its path, it takes that stage's worker
+and resources before any other stage starts, and goes to the pool. Where another
+worker and the stage's resources are free before, a pass starts it there, in the
+order of the ready stages: a long stage it follows keeps no other worker idle.
+It may start at either place because its settle names neither the stage it
+follows nor a worker. What that settle decided, the code and file hashes it read
+and the artifact locks it took stay with the stage, and the worker's call is
+built at the start (`Engine._dispatch`). A stage that holds artifact locks thus
+waits at most for a running stage, which waits for no lock, never for a place or
+a resource a settle holds. With one worker no stage settles ahead: each settles
+once the stage before it has ended, as the run's predictions assume.
 
 Ready-stage passes are serialized. A settle failure fails its own stage through
 the normal result path, without cancelling sibling settles. Fail-fast still

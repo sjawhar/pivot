@@ -256,7 +256,8 @@ class _AheadState(Enum):
     WAITING_ON_LOCK, which a stage settling in its turn holds from that first wait until its
     settle returns."""
     SETTLED = "settled"
-    """Its settle returned and sent it to run: it waits for its turn (``_start_followers``)."""
+    """Its settle returned and sent it to run: it waits for its turn (``_start_followers``,
+    ``_start_ready_pass``)."""
     STARTED = "started"
     DROPPED = "dropped"
     """The run starts no more stages (fail-fast, a cancel), so it never starts."""
@@ -283,7 +284,8 @@ class _Ahead:
     settle in its turn does."""
 
     # The running stage whose worker and resources the stage takes once that stage's result has
-    # taken its path (``Engine._collect``)
+    # taken its path (``Engine._collect``), unless another place and the stage's resources are
+    # free before (``Engine._start_ready_pass``)
     after: str
     state: _AheadState = _AheadState.SETTLING
     leader: _Leader = _Leader.RUNNING
@@ -3070,11 +3072,13 @@ class Engine:
 
     async def _start_ready_pass(self, scope: _RunScope) -> int:
         """One pass over the ready stages (``Scheduler.ready_in_order``). It first starts each
-        stage settled ahead whose worker is free (``_start_followers``). It then starts each ready
-        stage whose resources are free while the stages settling and running stay within the
-        worker count, as a settle task of the run's task group, and once that count is full,
-        settles ready stages ahead of their start (``_settle_ahead``). A template adds its
-        instances, which the pass reaches. Returns how many stages it started."""
+        stage settled ahead whose leader's worker is free (``_start_followers``). It then starts
+        each ready stage whose resources are free while the stages settling and running stay
+        within the worker count: a stage settled ahead for a leader that still runs goes on with
+        its settle (``_start_ahead_stage``), and any other settles in a task of the run's task
+        group. Once that count is full, it settles ready stages ahead of their start
+        (``_settle_ahead``). A template adds its instances, which the pass reaches. Returns how
+        many stages it started."""
         if self._scheduler.stop_starting_new or (
             self._pool_refusal is not None and self._exit_on_completion
         ):
@@ -3084,7 +3088,8 @@ class Engine:
         for stage_name in self._scheduler.ready_in_order():
             if self._cancel_event.is_set() or self._scheduler.stop_starting_new:
                 break
-            if stage_name in self._ahead:
+            ahead = self._ahead.get(stage_name)
+            if ahead is not None and not ahead.pending:
                 continue
             # A stage settled ahead takes the place and the resources its leader lets go
             # (``_collect``): no other stage takes them before it starts
@@ -3093,12 +3098,20 @@ class Engine:
             # A full worker count admits nothing. The loop checks again before each stage, since
             # each stage the pass starts takes a place.
             if self._effective_max_workers - len(self._futures) - len(self._settling) <= 0:
+                if ahead is not None:
+                    continue
                 leaders = self._free_leaders()
                 if not leaders:
                     break
                 self._settle_ahead(stage_name, leaders, pipeline, scope)
                 continue
             if not self._can_start_stage(stage_name):
+                continue
+            # A place beside its leader's is free, and so are its resources, so it waits no longer.
+            # Its settle named neither that leader nor a worker: what it decided holds here too.
+            if ahead is not None:
+                await self._start_ahead_stage(stage_name, ahead, scope)
+                started += 1
                 continue
 
             # A template starts no worker: it adds its instances, which this loop reaches.
@@ -3182,10 +3195,12 @@ class Engine:
         """Settle ready ``stage_name`` ahead of its start, in a settle task of the run's task
         group, for the first of ``leaders`` whose resources hold all of its own: once that stage's
         result has taken its path (``_collect``), ``stage_name`` takes its worker and the resources
-        it let go (``_start_followers``). So a stage settled ahead, which may hold artifact locks,
-        waits only for a stage that runs, which waits for no lock, never for a place or a resource
-        a settle holds; and at most one stage settles ahead for each running stage. A template,
-        which takes no worker, and a stage no leader's resources hold are left to a later pass."""
+        it let go (``_start_followers``). Where another place and its resources are free before,
+        it starts there (``_start_ready_pass``). So a stage settled ahead, which may hold artifact
+        locks, waits at most for a stage that runs, which waits for no lock, never for a place or
+        a resource a settle holds; and at most one stage settles ahead for each running stage. A
+        template, which takes no worker, and a stage no leader's resources hold are left to a
+        later pass."""
         if self._map_run is not None and stage_name in self._map_run.templates:
             return
         wanted = self._scheduler.stage_resources[stage_name]
@@ -3253,7 +3268,7 @@ class Engine:
         started, so that its task does what the settle decided: at once where that needs no
         worker (a cached or failed result, an error), also once the run starts no more stages,
         as a settle in its turn does; else once the start pass starts it
-        (``_start_followers``). False where the run dropped it (``_drop_ahead``), or stopped
+        (``_start_ready_pass``). False where the run dropped it (``_drop_ahead``), or stopped
         starting stages while this settle was under way: the stage then ends as the ready stage
         it still is, blocked by fail-fast now or cancelled with the run's other ready stages."""
         if ahead.started:
