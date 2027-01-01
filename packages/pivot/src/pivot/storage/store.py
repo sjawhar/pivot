@@ -85,6 +85,12 @@ class WorkspaceStore:
         """The cache object root (``<cache.dir>/files``), or None when this store has no cache."""
         return self._cache_dir
 
+    @property
+    def hard_links_outputs(self) -> bool:
+        """Whether a commit first tries to make each output a hard link to its cache object."""
+        modes = self._checkout_modes or config.DEFAULT_CHECKOUT_MODE_ORDER
+        return self._cache_dir is not None and modes[0] is config.CheckoutMode.HARDLINK
+
     def _input_binding(self, identity: types.ArtifactIdentity) -> str:
         """An input's path relative to the project root."""
         name = identity.producer

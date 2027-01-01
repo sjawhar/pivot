@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import sys
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import pydantic
@@ -15,6 +16,7 @@ from pivot import (
     decision_inputs,
     exceptions,
     loaders,
+    lock_record,
     parameters,
     run_history,
     skip,
@@ -208,6 +210,23 @@ def test_nothing_changed_reports_no_change() -> None:
     assert result.get("code_changes", []) == []
     assert result.get("param_changes", []) == []
     assert result.get("dep_changes", []) == []
+
+
+def test_pivot_compares_where_the_engine_is_not_installed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``pivot commit`` decides as with the setting off; the other commands ask for the package."""
+    monkeypatch.setattr(config, "get_watch_undeclared", lambda: True)
+    monkeypatch.setattr(lock_record, "has_engine", lambda: False)
+    monkeypatch.setitem(sys.modules, "incremental_python", None)  # an import of it fails
+
+    result = skip.check_stage(
+        lock_data=_helper_make_lock_data(),
+        fingerprint={"func:main": "another"},
+        params={"lr": 0.01},
+        dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
+        out_paths=[_id("stage", "output")],
+    )
+
+    assert (result["changed"], result["reason"]) == (True, "Code changed")
 
 
 def test_force_with_no_changes() -> None:

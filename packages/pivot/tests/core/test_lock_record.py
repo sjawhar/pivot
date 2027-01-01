@@ -4,6 +4,7 @@ Which decision follows is in test_skip."""
 from __future__ import annotations
 
 import gc
+import json
 from typing import TYPE_CHECKING, Any, override
 
 import pytest
@@ -14,7 +15,9 @@ from pivot.types import LockData
 if TYPE_CHECKING:
     from _collections_abc import dict_items
 
-_ = pytest.importorskip("incremental_python", reason="the group `watch` is not installed")
+incremental_python = pytest.importorskip(
+    "incremental_python", reason="the group `watch` is not installed"
+)
 
 
 def _helper_changed_params(recorded: object, now: object) -> list[str]:
@@ -48,6 +51,25 @@ def test_a_param_nested_deeper_than_json_goes_is_another_one() -> None:
 def test_a_param_that_json_does_not_know_is_an_error() -> None:
     with pytest.raises(TypeError, match="not JSON serializable"):
         _helper_changed_params(object(), 1)
+
+
+def test_the_engine_is_asked_about_each_part_only_where_something_changed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asked, holds_now = list[int](), incremental_python.holds_now
+
+    def counts(root: str, held: str, today: str) -> str:
+        asked.append(len(json.loads(today)))
+        return holds_now(root, held, today)
+
+    monkeypatch.setattr(incremental_python, "holds_now", counts)
+
+    assert _helper_changed_params({"deep": [1, 2]}, {"deep": [1, 2]}) == []
+    assert _helper_changed_params({"deep": [1, 2]}, {"deep": [2, 1]}) == ["x"]
+
+    everything, parts = asked[0], asked[2]
+    assert asked == [everything, everything, parts]
+    assert parts > everything
 
 
 def test_no_automatic_collection_runs_while_a_param_is_written() -> None:

@@ -301,6 +301,23 @@ def test_an_output_made_again_with_the_same_bytes_keeps_its_link(tmp_path: pathl
     assert _helper_repro(root)[0] == "cached"
 
 
+@pytest.mark.parametrize("mode", ["copy", "symlink"])
+def test_an_output_made_again_is_linked_as_the_configuration_says(
+    tmp_path: pathlib.Path, mode: str
+) -> None:
+    """Also where it is a hard link with the same bytes, from before the configuration changed."""
+    root = _helper_project(tmp_path, "pass", "pass")
+    made = root / "data" / "p" / "make.dat"
+    _ = _helper_pivot(root, "repro")
+    assert made.stat().st_nlink > 1, "it is a hard link"
+    _ = _helper_pivot(root, "config", "set", "cache.checkout_mode", mode)
+
+    _ = _helper_pivot(root, "repro", "--force")
+
+    assert made.is_symlink() == (mode == "symlink")
+    assert made.is_symlink() or (made.stat().st_nlink == 1 and os.access(made, os.W_OK))
+
+
 _A_DIRECTORY = """
 import pathlib
 import tempfile

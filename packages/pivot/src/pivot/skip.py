@@ -741,9 +741,9 @@ def _mark_reason(
     manifest: dict[str, str], prefixes: tuple[str, ...], *, current: bool = False
 ) -> str | None:
     for key in manifest:
-        for prefix in prefixes:
-            if key.startswith(prefix):
-                return f"{_RERUN_MARK_REASONS[prefix][int(current)]}: {key.removeprefix(prefix)}"
+        if key.startswith(prefixes):
+            prefix = next(one for one in prefixes if key.startswith(one))
+            return f"{_RERUN_MARK_REASONS[prefix][int(current)]}: {key.removeprefix(prefix)}"
     return None
 
 
@@ -812,8 +812,8 @@ def check_stage(
     is changed, with ``NO_EXECUTABLE_BITS_REASON`` only when no other reason applies: ``force``,
     code or a rerun mark, params, a dependency, output paths and unavailable reads each win.
 
-    With ``core.watch_undeclared`` on, the engine says what changed (``lock_record.changes``), and
-    Pivot compares nothing itself.
+    With ``core.watch_undeclared`` on and its packages installed, the engine says what changed
+    (``lock_record.changes``), and Pivot compares nothing itself.
 
     ``decide`` passes ``unavailable_reads`` for the lock it passes, and reads the stage's
     run-cache rows only after this returns changed=True.
@@ -825,7 +825,7 @@ def check_stage(
         return ChangeDecision(changed=True, reason=current_mark or "No previous run")
 
     without_bits = records_no_executable_bits(lock_data)
-    if config.get_watch_undeclared():
+    if config.get_watch_undeclared() and lock_record.has_engine():
         holds, code_changes, param_changes, dep_changes, out_changed = lock_record.changes(
             lock_data,
             fingerprint,

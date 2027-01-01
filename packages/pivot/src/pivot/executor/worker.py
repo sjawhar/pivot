@@ -2707,12 +2707,12 @@ def _place_output(
     state_dir: pathlib.Path | None,
 ) -> pathlib.Path:
     """Replace ``ref``'s previous output with the one staged at ``staged_path``; return the
-    output's path. One that is linked into the cache and has the same bytes stays: a new link would
-    move the change time of the file that it shares with other outputs, and a stage that reads one of
+    output's path. One that is a hard link into the cache, as a commit would make it again, and has
+    the same bytes stays: a new link would move the change time of the file that it shares with other outputs, and a stage that reads one of
     these now would seem to have read a changed input (``input_looks``)."""
     with undeclared.quiet():
         previous = store.resolve_display_path(ref)
-        if _is_linked_as(previous, staged_path):
+        if store.hard_links_outputs and _is_linked_as(previous, staged_path):
             store.refuse_output_replacement_at_write(ref, claims, returned)
             cache.remove_output(staged_path)
             return previous

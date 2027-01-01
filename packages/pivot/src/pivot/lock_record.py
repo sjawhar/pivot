@@ -5,8 +5,12 @@ the same, and which are not. Nothing here compares; ``skip.check_stage`` words w
 
 from __future__ import annotations
 
+import functools
+import importlib.util
 import json
 from typing import TYPE_CHECKING, Any, NamedTuple
+
+import xxhash
 
 from pivot import gc_guard, types
 from pivot.types import ChangeType, CodeChange, DepChange, ParamChange
@@ -21,7 +25,15 @@ type _Answer = str | bool | None
 # one side does not have it, None where nobody can tell, which is never the same
 type _Row = tuple[str, str, _Answer, _Answer]
 
+_EVERYTHING = "everything"
 _OUTPUT_PATHS, _SOURCE, _READS, _BITS = "output paths", "source", "reads", "executable bits"
+
+
+@functools.cache
+def has_engine() -> bool:
+    """Whether the engine is installed. ``pivot commit`` decides without it, as with the setting
+    off; the commands that need it say so (``undeclared.require_package``)."""
+    return importlib.util.find_spec("incremental_python") is not None
 
 
 class Changes(NamedTuple):
@@ -46,38 +58,40 @@ def changes(  # noqa: PLR0913 - what a stage is made of
     bits_recorded: bool,
 ) -> Changes:
     """What changed between the run that wrote ``lock_data`` and now, as the engine says it. Each
-    kind is in the order of its names.
+    kind is in the order of its names. It is asked about everything at once first, and about each
+    part only where that is not the same: in most stages nothing changed, and they have many parts.
 
     ``source_trusted`` is False where the code now cannot be told (``skip.rerun_mark_reason``),
     ``reads_available`` where an object the run read by hash is gone, and ``bits_recorded`` where
     the lock says nothing of a file's executable bit."""
-    import incremental_python
-
     then_inputs = lock_data["dep_hashes"]
     by_key = {types.identity_key(one): one for one in (*then_inputs, *inputs)}
-    with gc_guard.pause_gc():  # a recorded param can be nested deeply
-        rows: list[_Row] = [
-            *_rows("code", lock_data["code_manifest"], fingerprint, lambda value, _other: value),
-            *_rows("param", lock_data["params"], params, lambda value, _other: _text(value)),
-            *_rows(
-                "input",
-                {types.identity_key(one): info for one, info in then_inputs.items()},
-                {types.identity_key(one): info for one, info in inputs.items()},
-                _input,
-            ),
-            (_OUTPUT_PATHS, "", _names(lock_data["output_hashes"]), _names(output_paths)),
-            (_SOURCE, "", "known", "known" if source_trusted else None),
-            (_READS, "", "available", "available" if reads_available else False),
-            (_BITS, "", "known" if bits_recorded else None, "known"),
-        ]
-        held = json.dumps([{"asked": [({"own": row[:2]}, row[2]) for row in rows]}])
-        today = json.dumps([({"own": row[:2]}, row[3]) for row in rows])
-        told = json.loads(incremental_python.holds_now(".", held, today))
-    changed: list[tuple[str, str, ChangeType]] = [
-        (*question["own"], _how(then, now)) for question, then, now in told.get("changed", [])
+    inputs_then = {types.identity_key(one): info for one, info in then_inputs.items()}
+    inputs_now = {types.identity_key(one): info for one, info in inputs.items()}
+    paths_then, paths_now = _names(lock_data["output_hashes"]), _names(output_paths)
+    flags: list[_Row] = [
+        (_SOURCE, "", "known", "known" if source_trusted else None),
+        (_READS, "", "available", "available" if reads_available else False),
+        (_BITS, "", "known" if bits_recorded else None, "known"),
     ]
+    with gc_guard.pause_gc():  # a recorded param can be nested deeply
+        then = _digest([lock_data["code_manifest"], lock_data["params"], inputs_then, paths_then])
+        now = _digest([fingerprint, params, inputs_now, paths_now])
+        if not _told([(_EVERYTHING, "", then, now), *flags]):
+            return Changes(holds=True, code=[], params=[], inputs=[], output_paths=False)
+        changed = _told(
+            [
+                *_rows(
+                    "code", lock_data["code_manifest"], fingerprint, lambda value, _other: value
+                ),
+                *_rows("param", lock_data["params"], params, lambda value, _other: _text(value)),
+                *_rows("input", inputs_then, inputs_now, _input),
+                (_OUTPUT_PATHS, "", paths_then, paths_now),
+                *flags,
+            ]
+        )
     return Changes(
-        holds="use" in told,
+        holds=not changed,
         code=[
             CodeChange(
                 key=name,
@@ -112,6 +126,19 @@ def changes(  # noqa: PLR0913 - what a stage is made of
     )
 
 
+def _told(rows: list[_Row]) -> list[tuple[str, str, ChangeType]]:
+    """The kind and the name of each question that the engine finds answered otherwise than by the
+    result's run, and how."""
+    import incremental_python
+
+    held = json.dumps([{"asked": [({"own": row[:2]}, row[2]) for row in rows]}])
+    today = json.dumps([({"own": row[:2]}, row[3]) for row in rows])
+    told = json.loads(incremental_python.holds_now(".", held, today))
+    if "use" in told:
+        return []
+    return [(*question["own"], _how(then, now)) for question, then, now in told["changed"]]
+
+
 def _rows[T](
     kind: str, then: Mapping[str, T], now: Mapping[str, T], answer: Callable[[T, T | None], _Answer]
 ) -> Iterable[_Row]:
@@ -135,6 +162,12 @@ def _text(value: object) -> str | None:
         return json.dumps(value, sort_keys=True)
     except RecursionError:
         return None
+
+
+def _digest(everything: list[object]) -> str | None:
+    """One for all that a stage is made of, None where ``_text`` is."""
+    text = _text(everything)
+    return None if text is None else xxhash.xxh3_128_hexdigest(text.encode())
 
 
 def _input(info: HashInfo, other: HashInfo | None) -> str:
