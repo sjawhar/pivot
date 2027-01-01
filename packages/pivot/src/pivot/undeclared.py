@@ -40,7 +40,7 @@ _logger = logging.getLogger(__name__)
 
 # No index has the package yet. The repository's group `watch` names the same source.
 _SOURCE: Final = (
-    "https://github.com/cybermonklabs/legion/archive/b109b028f00386782170dff7c647ea705cd2078c.tar.gz"
+    "https://github.com/cybermonklabs/legion/archive/799fa8430393b28608bd0dad22304dd31acdc5d0.tar.gz"
     "#subdirectory=tools/incremental/python"
 )
 _MISSING: Final = (

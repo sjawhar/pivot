@@ -30,6 +30,8 @@ jobs:
     permissions:
       contents: write
       id-token: write
+    outputs:
+      tag: ${{ steps.version.outputs.released == 'true' && steps.version.outputs.tag || '' }}
 
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
@@ -97,3 +99,62 @@ jobs:
         id: pypi
         if: steps.version.outputs.released == 'true'
         run: uv publish --check-url https://pypi.org/simple/
+
+  # The wheel of the package that `core.watch_undeclared` needs, so that using it takes no Rust. It
+  # comes after the release, which a failed build of another repository's source must not stop: a
+  # re-run of the failed job attaches it later. This job runs that source, so it may not write.
+  recorder-wheel:
+    needs: release
+    if: needs.release.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          ref: ${{ needs.release.outputs.tag }}
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@85856786d1ce8acfbcc2f13a5f3fbd6b938f9f41 # v7.1.2
+        with:
+          version: "${{ env.UV_VERSION }}"
+          enable-cache: false
+
+      # The build's last check loads the module with glibc 2.28, on which uv's own Python runs.
+      - name: Build the wheel
+        run: |
+          rustup toolchain install 1.98.0 --profile minimal
+          rustup default 1.98.0
+          uv python install 3.13
+          PYO3_PYTHON="$(uv python find --managed-python 3.13)"
+          export PYO3_PYTHON
+          uvx --from maturin==1.9.6 python3 scripts/build_recorder_wheel.py "$RUNNER_TEMP/wheels"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: recorder-wheel
+          path: ${{ runner.temp }}/wheels/*.whl
+          if-no-files-found: error
+          retention-days: 1
+
+  attach-recorder-wheel:
+    needs: [release, recorder-wheel]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: recorder-wheel
+          path: ${{ runner.temp }}/wheels
+
+      # Never with --clobber: users hold the wheel's hash in their lock, and two builds of one commit
+      # differ.
+      - name: Attach the wheel to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: gh release upload "$TAG" "$RUNNER_TEMP"/wheels/*.whl --repo "$GITHUB_REPOSITORY"
