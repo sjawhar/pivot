@@ -1,10 +1,9 @@
-"""``pivot.undeclared`` with a double in place of the engine's packages, which a test environment
-need not hold: ``tests/cli/test_undeclared.py`` runs the real ones."""
+"""``pivot.undeclared`` with a double in place of the engine's packages: ``tests/cli/test_undeclared.py``
+runs the real ones."""
 
 from __future__ import annotations
 
 import concurrent.futures
-import functools
 import importlib.machinery
 import json
 import os
@@ -12,13 +11,13 @@ import pathlib
 import sys
 import threading
 import time
-import tomllib
 import types as std_types
 from typing import TYPE_CHECKING, Any
 
+import incremental_python
 import pytest
 
-from pivot import config, exceptions, lock_record, undeclared
+from pivot import config, undeclared
 from pivot.storage import cache, run_writes, state
 from pivot.types import (
     ArtifactTag,
@@ -43,12 +42,6 @@ if TYPE_CHECKING:
 _TICKS = 100 * undeclared._TICK_NS
 
 
-@functools.cache
-def _engine() -> Any:
-    """The engine itself, found before a test puts another in its place."""
-    return pytest.importorskip("incremental_python", reason="the group `watch` is not installed")
-
-
 def _helper_engine(
     monkeypatch: pytest.MonkeyPatch,
     answers: Mapping[str, str | bool | None] | None = None,
@@ -58,7 +51,7 @@ def _helper_engine(
     python = std_types.ModuleType("incremental_python")
     watch = std_types.ModuleType("incremental_watch")
     found = answers if answers is not None else {}
-    real = _engine()
+    real = incremental_python.holds_now
 
     def answers_now(root: str, questions: Sequence[dict[str, Any]], *, key: bytes) -> str:
         assert len(key) == 32, "the engine takes a key of 32 bytes"
@@ -74,7 +67,7 @@ def _helper_engine(
             for question, _ in result["asked"]
             if question not in known
         ]
-        return real.holds_now(root, held, json.dumps(given))
+        return real(root, held, json.dumps(given))
 
     def write_library(content: bytes, directory: str) -> str:
         path = pathlib.Path(directory, "watch.so")
@@ -85,8 +78,6 @@ def _helper_engine(
     monkeypatch.setattr(python, "holds_now", holds_now, raising=False)
     monkeypatch.setattr(python, "watch_library", lambda: library, raising=False)
     monkeypatch.setattr(watch, "write_library", write_library, raising=False)
-    record = std_types.SimpleNamespace(__annotations__={"itself": None})
-    monkeypatch.setattr(watch, "Record", record, raising=False)
     monkeypatch.setitem(sys.modules, "incremental_python", python)
     monkeypatch.setitem(sys.modules, "incremental_watch", watch)
 
@@ -236,7 +227,7 @@ def test_fault_of_the_engine_decides_as_with_the_setting_off(
 ) -> None:
     _helper_engine(monkeypatch)
     monkeypatch.setattr("incremental_python.holds_now", holds_now)
-    lock_record._warn_once.cache_clear()
+    undeclared._say_unasked.cache_clear()
     asker = _helper_asker(tmp_path)
 
     uses = [UndeclaredUse(result="this", finds=[_helper_find("a")], unheard=[])]
@@ -779,30 +770,39 @@ def test_watch_is_off_by_default() -> None:
     assert undeclared.watch() is None
 
 
-def test_watch_without_the_package_is_refused(
-    setting_on: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setitem(sys.modules, "incremental_python", None)
-
-    with pytest.raises(exceptions.ConfigValidationError, match="incremental-python") as refused:
-        undeclared.watch()
-
-    root = tomllib.loads(pathlib.Path(__file__).parents[4].joinpath("pyproject.toml").read_text())
-    source = root["tool"]["uv"]["sources"]["incremental-python"]
-    assert f"{source['url']}#subdirectory={source['subdirectory']}" in str(refused.value)
-
-
-@pytest.mark.parametrize("library", [b"library", None], ids=["a-library", "an-engine-without-one"])
-def test_watch_is_made_once(
-    setting_on: pathlib.Path, monkeypatch: pytest.MonkeyPatch, library: bytes | None
-) -> None:
-    _helper_engine(monkeypatch, library=library)
+def test_watch_is_made_once(setting_on: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _helper_engine(monkeypatch)
 
     made = undeclared.watch()
 
     assert made is not None
-    assert (made.library is None) is (library is None)
     assert undeclared.watch() is made
+    assert [str(path) for path in setting_on.iterdir()] == [made.directory]
+
+
+def test_nobody_watches_on_a_mac(
+    setting_on: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """That is no fault, and `pivot status --explain` tells it of each stage."""
+    _helper_engine(monkeypatch, library=None)
+    monkeypatch.setattr(sys, "platform", "darwin")
+
+    assert undeclared.watch() is None
+    assert list(setting_on.iterdir()) == []
+    assert caplog.messages == []
+
+
+def test_python_is_watched_on_linux_where_the_engine_has_no_library(
+    setting_on: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As on another processor than x86-64, where C code and programs are not heard."""
+    _helper_engine(monkeypatch, library=None)
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    made = undeclared.watch()
+
+    assert made is not None
+    assert made.library is None
     assert [str(path) for path in setting_on.iterdir()] == [made.directory]
 
 
@@ -844,8 +844,8 @@ def test_fork_leaves_the_watch_of_its_parent(
     assert not pathlib.Path(of_the_fork.directory).exists()
 
 
-def _helper_worker(place: pathlib.Path, library: str | None = "watch.so") -> undeclared._Worker:
-    return undeclared._Worker(undeclared.Watch(str(place), library), str(place), (), {})
+def _helper_worker(place: pathlib.Path) -> undeclared._Worker:
+    return undeclared._Worker(undeclared.Watch(str(place), "watch.so"), str(place), (), {})
 
 
 def _helper_finish(monkeypatch: pytest.MonkeyPatch, **planned: Any) -> None:
@@ -910,18 +910,16 @@ def test_record_says_why_nobody_knows_more(
 
 
 @pytest.mark.parametrize(
-    ("library", "ways", "warnings"),
+    ("ways", "warnings"),
     [
-        pytest.param("watch.so", " no-library ", 1, id="it-could-not-be-loaded"),
-        pytest.param("watch.so", " library program-unheard ", 0, id="it-was-loaded"),
-        pytest.param(None, " no-library ", 0, id="the-engine-has-none"),
+        pytest.param(" no-library ", 1, id="it-could-not-be-loaded"),
+        pytest.param(" library program-unheard ", 0, id="it-was-loaded"),
     ],
 )
 def test_library_that_cannot_be_loaded_warns_once_for_all_workers(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
-    library: str | None,
     ways: str,
     warnings: int,
 ) -> None:
@@ -929,7 +927,7 @@ def test_library_that_cannot_be_loaded_warns_once_for_all_workers(
     _helper_finish(monkeypatch, ways=ways, unheard=unheard)
 
     for _worker in range(2):
-        monkeypatch.setattr(undeclared, "_worker", _helper_worker(tmp_path, library))
+        monkeypatch.setattr(undeclared, "_worker", _helper_worker(tmp_path))
         undeclared.used(tmp_path, [])
 
     assert ["too many open files" in told for told in caplog.messages] == [True] * warnings
@@ -988,6 +986,24 @@ def test_fault_of_the_engine_leaves_the_stages_unwatched(
     assert "a fault of the engine" in told
 
 
+@pytest.mark.parametrize(("platform", "is_watched"), [("linux", True), ("darwin", False)])
+def test_without_a_library_the_stages_are_watched_on_linux_alone(
+    setting_on: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    platform: str,
+    is_watched: bool,
+) -> None:
+    """On Linux what Python itself opens is heard all the same. The user can change neither."""
+    monkeypatch.setattr("incremental_python.watch_library", lambda: None)
+    monkeypatch.setattr(sys, "platform", platform)
+
+    made = undeclared.watch()
+
+    assert (made is not None and made.library is None) is is_watched
+    assert caplog.messages == []
+
+
 def test_mount_that_runs_no_programs_leaves_the_stages_unwatched(
     setting_on: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1001,3 +1017,25 @@ def test_mount_that_runs_no_programs_leaves_the_stages_unwatched(
 
     assert undeclared.watch() is None
     assert "runs no programs" in caplog.text
+
+
+def test_threads_that_find_the_same_fault_at_once_warn_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    said, at_once = list[str](), threading.Barrier(4)
+
+    def says(_text: str, why: str) -> None:
+        time.sleep(0.05)
+        said.append(why)
+
+    def finds_it() -> None:
+        at_once.wait()
+        undeclared.warn_unasked("four at once")
+
+    monkeypatch.setattr(undeclared._logger, "warning", says)
+    threads = [threading.Thread(target=finds_it) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert said == ["four at once"]

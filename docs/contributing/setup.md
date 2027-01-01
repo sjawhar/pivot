@@ -21,8 +21,8 @@ cd pivot
 uv sync --active
 ```
 
-The tests of `core.watch_undeclared` skip without the `incremental-python` package. It is built with
-Rust 1.98 or newer, so it is in a group of its own: `uv sync --active --group watch`.
+`incremental-python`, the package that decides whether a stage's result still holds, is built from
+its source here, with Rust 1.98 or newer.
 
 ## Quality Commands
 

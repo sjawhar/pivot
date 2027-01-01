@@ -10,6 +10,6 @@ paths:
       # release, and its main branch (parse.go's parseConcurrency) accept only `group` and
       # `cancel-in-progress` (rhysd/actionlint#657 is open). GitHub documents
       # `queue: single | max` under "Control the concurrency of workflows and jobs".
-      # release.yaml's job keeps `queue: max`, so that a waiting release run is not cancelled
+      # release.yaml keeps `queue: max`, so that a waiting release run is not cancelled
       # (GitHub keeps up to 100).
       - 'unexpected key "queue" for "concurrency" section\.'

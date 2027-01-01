@@ -50,6 +50,7 @@ import tempfile
 import textwrap
 import threading
 import time
+import tomllib
 import typing
 import uuid
 from typing import TYPE_CHECKING, Any, NoReturn, Self, override
@@ -1585,7 +1586,9 @@ def uv_executable() -> str:
 
 def venv_pivot(venv: pathlib.Path, *specs: str) -> str:
     """Make a Python 3.13 venv at ``venv`` with ``uv_executable()``, install ``specs`` into it
-    (a wheel path, ``pivot==<version>``, other requirements), and return its ``pivot``."""
+    (a wheel path, ``pivot==<version>``, other requirements), and return its ``pivot``. An install
+    that builds ``incremental-python`` from its source (``engine_requirements``) takes minutes
+    where uv's cache does not hold that build yet."""
     uv = uv_executable()
     commands = (
         [uv, "venv", "--python", "3.13", str(venv)],
@@ -1598,11 +1601,33 @@ def venv_pivot(venv: pathlib.Path, *specs: str) -> str:
             env=clean_env(),
             capture_output=True,
             text=True,
-            timeout=600,
+            timeout=1800,
             check=False,
         )
         assert ran.returncode == 0, ran.stdout + ran.stderr
     return str(venv / "bin" / "pivot")
+
+
+@functools.cache
+def engine_requirements() -> tuple[str, ...]:
+    """What an install of this tree's pivot into a new venv takes beside it. Pivot requires the
+    version of ``incremental-python`` that it pins, which a pull request can move before PyPI has
+    it: until then, the pinned source (``scripts/build_recorder_wheel.py published``)."""
+    root = pathlib.Path(__file__).resolve().parents[3]
+    asked = subprocess.run(
+        [sys.executable, str(root / "scripts" / "build_recorder_wheel.py"), "published"],
+        env={key: value for key, value in os.environ.items() if key != "GITHUB_OUTPUT"},
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert asked.returncode == 0, asked.stdout + asked.stderr
+    if "published=true" in asked.stdout.split():
+        return ()
+    pyproject = tomllib.loads((root / "pyproject.toml").read_text("utf-8"))
+    source = pyproject["tool"]["uv"]["sources"]["incremental-python"]
+    return (f"incremental-python @ {source['url']}#subdirectory={source['subdirectory']}",)
 
 
 @functools.cache

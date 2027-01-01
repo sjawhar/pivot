@@ -5,10 +5,6 @@ requires-python = ">=3.13,<3.14"
 
 [dependency-groups]
 dev = ["pivot[dev]", "pivot-tui[dev]"]
-# What `core.watch_undeclared` needs. It is built with Rust, so a plain `uv sync` leaves it out; CI
-# installs every group.
-watch = ["incremental-python"]
-
 
 [tool.basedpyright]
 pythonVersion = "3.13"
@@ -163,8 +159,9 @@ line-ending = "auto"
 members = ["packages/*"]
 
 [tool.uv.sources]
-# A commit of the engine's branch `infra-9656-trunk`. GitHub has to keep it: before that branch is
-# deleted, this moves to a commit of Legion's `main`, here, in `undeclared._SOURCE` and in the docs.
+# A commit of the engine, which GitHub has to keep. Its version is the one that
+# `packages/pivot/pyproject.toml` requires, and a version names one commit for ever
+# (`scripts/build_recorder_wheel.py`).
 incremental-python = { url = "https://github.com/cybermonklabs/legion/archive/3422e603e486726573b4943090ca1b684ecbc4ca.tar.gz", subdirectory = "tools/incremental/python" }
 pivot = { workspace = true }
 pivot-tui = { workspace = true }

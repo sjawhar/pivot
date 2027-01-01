@@ -19,6 +19,7 @@ from pivot import (
     display,
     exceptions,
     explain,
+    lock_record,
     parameters,
     project,
     reads,
@@ -287,24 +288,18 @@ def _commit_stages(
             current_deps = {key: types.hash_and_bit(info) for key, info in dep_hashes.items()}
             lock_records_these = (
                 previous_lock is not None
-                and skip.params_equal(previous_lock["params"], current_params)
-                and previous_lock["dep_hashes"] == dep_hashes_by_identity
-                and {
-                    types.identity_key(identity): types.hash_and_bit(hash_info)
-                    for identity, hash_info in previous_lock["output_hashes"].items()
-                }
-                == output_hashes_and_bits
+                and not lock_record.param_changes(previous_lock["params"], current_params)
+                and not lock_record.other_files(
+                    _hashes_and_bits(previous_lock["dep_hashes"]), current_deps
+                )
+                and not lock_record.other_files(
+                    _hashes_and_bits(previous_lock["output_hashes"]), output_hashes_and_bits
+                )
             )
             # The run's record names these outputs: each key with its bytes and, where the record
             # holds the bit, its executable bit (``types.bits_agree``)
-            run_wrote_these = (
-                run_outputs is not None
-                and run_outputs.keys() == output_hashes_and_bits.keys()
-                and all(
-                    run_outputs[key][0] == content_hash
-                    and types.bits_agree(run_outputs[key][1], bit)
-                    for key, (content_hash, bit) in output_hashes_and_bits.items()
-                )
+            run_wrote_these = run_outputs is not None and not lock_record.other_files(
+                run_outputs, output_hashes_and_bits, bits_known=False
             )
             writer_manifest = run_manifest if run_wrote_these else None
             run_reads = (
@@ -320,19 +315,17 @@ def _commit_stages(
                 changed = list[str]()
                 if run_inputs is not None:
                     run_deps, run_params = run_inputs
-                    changed = [
-                        key
-                        for key in sorted(run_deps.keys() | current_deps.keys())
-                        if run_deps.get(key) != current_deps.get(key)
-                    ]
+                    changed = lock_record.other_files(run_deps, current_deps)
                     changed += [
                         f"params.{change['key']}"
-                        for change in skip.diff_params(run_params, current_params)
+                        for change in lock_record.param_changes(run_params, current_params)
                     ]
                 fresh = (
                     run_inputs is not None
                     and not changed
-                    and skip.strip_rerun_marks(writer_manifest) == fingerprint
+                    and not lock_record.code_changes(
+                        skip.strip_rerun_marks(writer_manifest), fingerprint
+                    )
                 )
                 if not fresh and previous_lock is not None and lock_records_these:
                     # A mark only adds reruns: keep the run's when its static code is the lock's.
@@ -381,15 +374,20 @@ def _commit_stages(
             )
             of_the_code_and_inputs_now = (
                 previous_lock is not None
-                and skip.strip_rerun_marks(previous_lock["code_manifest"]) == fingerprint
-                and skip.params_equal(previous_lock["params"], current_params)
-                and previous_lock["dep_hashes"] == dep_hashes_by_identity
+                and _is_of(
+                    fingerprint,
+                    current_params,
+                    previous_lock["code_manifest"],
+                    previous_lock["params"],
+                )
+                and not lock_record.other_files(
+                    _hashes_and_bits(previous_lock["dep_hashes"]), current_deps
+                )
             ) or (
                 run_manifest is not None
                 and run_inputs is not None
-                and skip.strip_rerun_marks(run_manifest) == fingerprint
-                and run_inputs[0] == current_deps
-                and skip.params_equal(run_inputs[1], current_params)
+                and _is_of(fingerprint, current_params, run_manifest, run_inputs[1])
+                and not lock_record.other_files(run_inputs[0], current_deps)
             )
             if (
                 writer_manifest is None
@@ -495,10 +493,18 @@ def _commit_stages(
                     if (
                         previous_lock is not None
                         and "reads" in previous_lock
-                        and skip.strip_rerun_marks(previous_lock["code_manifest"]) == fingerprint
-                        and skip.params_equal(previous_lock["params"], current_params)
-                        and _same_records(previous_lock["dep_hashes"], dep_hashes_by_identity)
-                        and _same_records(previous_lock["output_hashes"], output_hashes_by_identity)
+                        and _is_of(
+                            fingerprint,
+                            current_params,
+                            previous_lock["code_manifest"],
+                            previous_lock["params"],
+                        )
+                        and not lock_record.input_changes(
+                            previous_lock["dep_hashes"], dep_hashes_by_identity
+                        )
+                        and not lock_record.input_changes(
+                            previous_lock["output_hashes"], output_hashes_by_identity
+                        )
                     ):
                         read_hashes = previous_lock["reads"]
                 reusable = skip.rerun_mark_reason(code_manifest) is None
@@ -719,13 +725,22 @@ def _recorded_hashes_and_bits(
     }
 
 
-def _same_records(
-    locked: Mapping[types.ArtifactIdentity, HashInfo],
-    current: Mapping[types.ArtifactIdentity, HashInfo],
+def _hashes_and_bits(
+    records: Mapping[types.ArtifactIdentity, HashInfo],
+) -> dict[str, types.HashAndBit]:
+    return {types.identity_key(one): types.hash_and_bit(info) for one, info in records.items()}
+
+
+def _is_of(
+    fingerprint: dict[str, str],
+    params: dict[str, Any],
+    run_manifest: dict[str, str],
+    run_params: dict[str, Any],
 ) -> bool:
-    """Whether a lock's inputs or outputs are the ones recorded now (``skip.records_match``)."""
-    return locked.keys() == current.keys() and all(
-        skip.records_match(record, current[identity]) for identity, record in locked.items()
+    """Whether a run was of the code and the params of now."""
+    return not (
+        lock_record.code_changes(skip.strip_rerun_marks(run_manifest), fingerprint)
+        or lock_record.param_changes(run_params, params)
     )
 
 

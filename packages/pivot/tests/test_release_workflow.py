@@ -374,34 +374,46 @@ def test_the_gate_holds_a_commit_while_main_has_no_known_regressions_file(
 # =============================================================================
 
 
+def _workflow() -> dict[str, Any]:
+    return yaml.safe_load(_WORKFLOW.read_text("utf-8"))
+
+
 def _job(name: str) -> dict[str, Any]:
-    return yaml.safe_load(_WORKFLOW.read_text("utf-8"))["jobs"][name]
+    return _workflow()["jobs"][name]
 
 
 def _release_job() -> dict[str, Any]:
     return _job("release")
 
 
-def _step(step_id: str) -> dict[str, Any]:
-    return next(step for step in _release_job()["steps"] if step.get("id") == step_id)
+def _step(step_id: str, job: str = "release") -> dict[str, Any]:
+    return next(step for step in _job(job)["steps"] if step.get("id") == step_id)
 
 
 def test_the_release_job_tags_and_publishes_only_what_the_gate_lets_through() -> None:
     """The gate's rules hold only if the job runs it before it tags, and publishes only the tag
     it made. Only a ``Tests`` run that passed on a push to main of this repository releases: the
-    three conditions must all hold. The PyPI upload skips the files PyPI already has, for a re-run
-    after a partial upload, once the tag and its GitHub release are deleted."""
-    job = _release_job()
-    assert job["if"] == (
+    three conditions must all hold for the plan, which every other job needs, and the release job
+    runs only where the plan's gate let the commit through. The PyPI upload skips the files PyPI
+    already has, for a re-run after a partial upload, once the tag and its GitHub release are
+    deleted."""
+    assert _job("plan")["if"] == (
         "github.event.workflow_run.conclusion == 'success' && "
         "github.event.workflow_run.event == 'push' && "
         "github.event.workflow_run.head_repository.full_name == github.repository"
-    ), job["if"]
+    ), _job("plan")["if"]
+    jobs = _workflow()["jobs"]
+    needs = {name: job["needs"] for name, job in jobs.items() if name != "plan"}
+    assert all("plan" in ([named] if isinstance(named, str) else named) for named in needs.values())
+    job = _release_job()
+    assert "needs.plan.outputs.release == 'true'" in job["if"], job["if"]
     steps = job["steps"]
     order = [step.get("id") for step in steps]
     assert steps[0]["with"]["ref"] == _HEAD_SHA, steps[0]
     assert order.index("gate") < order.index("version") < order.index("publish")
     assert order.index("version") < order.index("pypi")
+    gate = {key: value for key, value in _step("gate").items() if key != "id"}
+    assert {key: value for key, value in _step("gate", "plan").items() if key != "id"} == gate
 
     version, publish, pypi = (_step(name) for name in ("version", "publish", "pypi"))
     assert version["if"] == "steps.gate.outputs.release == 'true'", version
@@ -417,36 +429,52 @@ def test_the_release_job_tags_and_publishes_only_what_the_gate_lets_through() ->
     ], pypi
 
 
-def test_the_job_that_builds_the_recorders_wheel_cannot_write() -> None:
-    """It runs the source of another repository, so it holds no token that writes and none for PyPI,
-    and the job that attaches the wheel runs nothing of it. Both come after the release, which a
-    failed build must not stop, and only where the release job made one. A wheel that is attached
-    is never replaced: users hold its hash in their lock, and two builds of one commit differ."""
-    tag = "${{ needs.release.outputs.tag }}"
-    assert _release_job()["outputs"]["tag"] == (
-        "${{ steps.version.outputs.released == 'true' && steps.version.outputs.tag || '' }}"
+def test_pypi_has_the_pinned_engine_before_the_release_and_only_its_upload_may_write() -> None:
+    """Where PyPI lacks the version of ``incremental-python`` that the commit pins, jobs that hold
+    no token that writes and none for PyPI build it from the other repository's source, one job
+    that runs none of it uploads the files. Where PyPI has it, none of these runs. In both cases a
+    check installs that version from PyPI, and the release job tags only once it passed: also in
+    the run after one whose check failed. One run at a time, so two runs never build and upload one
+    version."""
+    build, upload, installs = (
+        _job(name) for name in ("recorder-build", "recorder-publish", "recorder-installs")
     )
-
-    build, attach = _job("recorder-wheel"), _job("attach-recorder-wheel")
-    assert build["needs"] == "release" and build["if"] == "needs.release.outputs.tag != ''"
-    assert build["permissions"] == {"contents": "read"}, build["permissions"]
+    assert build["needs"] == "plan", build["needs"]
+    assert build["if"] == (
+        "needs.plan.outputs.release == 'true' && needs.plan.outputs.published == 'false'"
+    ), build["if"]
+    assert build["permissions"] == {"contents": "read"} and "environment" not in build, build
     checkout = build["steps"][0]
-    assert checkout["with"] == {"ref": tag, "persist-credentials": False}, checkout
+    assert checkout["with"] == {"ref": _HEAD_SHA, "persist-credentials": False}, checkout
     assert "secrets." not in str(build) and "github.token" not in str(build), build
+    made = {(one["kind"], one["machine"]) for one in build["strategy"]["matrix"]["include"]}
+    machines = ["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15"]
+    assert made == {*(("wheel", machine) for machine in machines), ("sdist", "ubuntu-24.04")}
 
-    assert attach["needs"] == ["release", "recorder-wheel"]
-    download, upload = attach["steps"]
-    assert download["uses"].startswith("actions/download-artifact@"), download
-    assert upload["env"]["TAG"] == tag, upload
-    assert shlex.split(upload["run"]) == [
-        "gh",
-        "release",
-        "upload",
-        "$TAG",
-        "$RUNNER_TEMP/wheels/*.whl",
-        "--repo",
-        "$GITHUB_REPOSITORY",
-    ], upload
+    assert upload["needs"] == ["plan", "recorder-build"] and "if" not in upload, upload
+    assert upload["environment"] == "pypi", upload
+    assert upload["permissions"] == {"contents": "read", "id-token": "write"}, upload
+    (run,) = [step["run"] for step in upload["steps"] if "run" in step]
+    assert "uv publish --check-url https://pypi.org/simple/" in run, run
+    assert not any(word in str(upload) for word in ("rustup", "maturin", "uvx", "wheel.sh"))
+
+    assert installs["needs"] == ["plan", "recorder-publish"], installs["needs"]
+    assert installs["if"] == (
+        "!cancelled() && needs.plan.outputs.release == 'true' && "
+        "(needs.plan.outputs.published == 'true' || needs.recorder-publish.result == 'success')"
+    ), installs["if"]
+    assert installs["strategy"]["matrix"]["machine"] == machines, installs
+    (run,) = [step["run"] for step in installs["steps"] if "run" in step]
+    assert '"incremental-python==$VERSION"' in run and "--only-binary incremental-python" in run
+
+    release = _release_job()
+    assert release["needs"] == ["plan", "recorder-installs"], release["needs"]
+    assert release["if"] == (
+        "!cancelled() && needs.plan.outputs.release == 'true' && "
+        "needs.recorder-installs.result == 'success'"
+    ), release["if"]
+    assert _workflow()["concurrency"] == {"group": "release", "queue": "max"}
+    assert not any("concurrency" in job for job in _workflow()["jobs"].values())
 
 
 def test_the_gate_step_runs_the_gate_of_the_workflows_own_commit(

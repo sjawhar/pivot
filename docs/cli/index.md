@@ -1799,7 +1799,7 @@ pivot config unset default_remote
 | `core.run_history_retention` | Runs kept in run history. When the history holds more, each run's prune drops the oldest runs and the run-cache rows older than the oldest run it keeps, the row `pivot commit` files included ([Run-cache keys and restores](../concepts/caching.md#run-cache-keys-and-restores)) | `100` |
 | `core.state_dir` | Where Pivot keeps lock files, the state database, the default cache, the RPC socket, secret keys and plot galleries. Set it in the project's `.pivot/config.yaml`; a global value is ignored with a warning, and `config set --global core.state_dir` is refused. Two projects must never point at the same directory | `.pivot` |
 | `core.keyed_index_distributions` | Distribution names whose package-index installs get installed-file `dist:` keys, just like git or local installs; see below | `[]` |
-| `core.watch_undeclared` | Run a stage again when a file or an environment variable changed that it used and does not declare ([What a stage uses and does not declare](../concepts/caching.md#what-a-stage-uses-and-does-not-declare)). Needs the `incremental-python` package | `false` |
+| `core.watch_undeclared` | Run a stage again when a file or an environment variable changed that it used and does not declare ([What a stage uses and does not declare](../concepts/caching.md#what-a-stage-uses-and-does-not-declare)) | `false` |
 | `resources` | Scheduler resource capacities | `{}` |
 | `remote.jobs` | Parallel transfer jobs | `20` |
 | `remote.retries` | Transfer retry count | `10` |

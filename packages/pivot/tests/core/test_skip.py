@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-import sys
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import pydantic
@@ -12,7 +11,6 @@ import pytest
 import yaml
 
 from pivot import (
-    config,
     decision_inputs,
     exceptions,
     loaders,
@@ -48,14 +46,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from pivot.types import DecisionOutcome
-
-
-@pytest.fixture(autouse=True, params=[False, True], ids=["pivot-compares", "engine-compares"])
-def _who_compares(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every decision is the same whoever compares: the engine does with the setting on."""
-    if request.param:
-        _ = pytest.importorskip("incremental_python", reason="the group `watch` is not installed")
-    monkeypatch.setattr(config, "get_watch_undeclared", lambda: bool(request.param))
 
 
 def _id(producer: str, key: str | None = None) -> ArtifactIdentity:
@@ -212,49 +202,6 @@ def test_nothing_changed_reports_no_change() -> None:
     assert result.get("dep_changes", []) == []
 
 
-def test_pivot_compares_where_the_engine_is_not_installed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``pivot commit`` decides as with the setting off; the other commands ask for the package."""
-    monkeypatch.setattr(config, "get_watch_undeclared", lambda: True)
-    monkeypatch.setitem(sys.modules, "incremental_python", None)  # an import of it fails
-
-    result = skip.check_stage(
-        lock_data=_helper_make_lock_data(),
-        fingerprint={"func:main": "another"},
-        params={"lr": 0.01},
-        dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
-        out_paths=[_id("stage", "output")],
-    )
-
-    assert (result["changed"], result["reason"]) == (True, "Code changed")
-
-
-def _helper_no_answer(*_: object) -> str:
-    return "no answer"
-
-
-def test_pivot_compares_where_the_engine_has_a_fault(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Which one warning says, whatever the number of stages."""
-    python = pytest.importorskip("incremental_python", reason="the group `watch` is not installed")
-    monkeypatch.setattr(config, "get_watch_undeclared", lambda: True)
-    monkeypatch.setattr(python, "holds_now", _helper_no_answer)
-    lock_record._warn_once.cache_clear()
-
-    for code, reason in [("another", "Code changed"), ("abc123", "")]:
-        result = skip.check_stage(
-            lock_data=_helper_make_lock_data(),
-            fingerprint={"func:main": code},
-            params={"lr": 0.01},
-            dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
-            out_paths=[_id("stage", "output")],
-        )
-        assert (result["changed"], result["reason"]) == (bool(reason), reason)
-    (told,) = caplog.messages
-    assert "JSONDecodeError" in told
-    assert "It decides as it does with the setting off" in told
-
-
 def test_force_with_no_changes() -> None:
     lock_data = _helper_make_lock_data()
     result = skip.check_stage(
@@ -367,8 +314,8 @@ def test_group_dep_detects_accessed_key_change() -> None:
 # =============================================================================
 
 
-def test_diff_dep_hashes_identity_keyed() -> None:
-    """diff_dep_hashes works with ArtifactIdentity-keyed dicts and returns ArtifactIdentity."""
+def test_input_changes_identity_keyed() -> None:
+    """input_changes works with ArtifactIdentity-keyed dicts and returns ArtifactIdentity."""
     old: dict[ArtifactIdentity, HashInfo] = {
         _id("input"): FileHash(hash="aaa", isexec=False),
         _id("features", "emb"): FileHash(hash="bbb", isexec=False),
@@ -378,7 +325,7 @@ def test_diff_dep_hashes_identity_keyed() -> None:
         _id("features", "emb"): FileHash(hash="bbb", isexec=False),
         _id("extra"): FileHash(hash="ccc", isexec=False),
     }
-    changes = skip.diff_dep_hashes(old, new)
+    changes = lock_record.input_changes(old, new)
     assert len(changes) == 2, f"Expected 2 changes, got {changes}"
     # Modified
     modified = [c for c in changes if c["change_type"] == "modified"]
@@ -391,7 +338,7 @@ def test_diff_dep_hashes_identity_keyed() -> None:
     assert added[0]["identity"] == _id("extra")
 
 
-def test_diff_dep_hashes_orders_keyless_and_keyed_dependencies_of_one_producer() -> None:
+def test_input_changes_orders_keyless_and_keyed_dependencies_of_one_producer() -> None:
     old: dict[ArtifactIdentity, HashInfo] = {
         _id("plan"): FileHash(hash="directory-before", isexec=False),
         _id("plan", "removed"): FileHash(hash="gone", isexec=False),
@@ -403,7 +350,7 @@ def test_diff_dep_hashes_orders_keyless_and_keyed_dependencies_of_one_producer()
         _id("plan"): FileHash(hash="directory-after", isexec=False),
     }
 
-    changes = skip.diff_dep_hashes(old, new)
+    changes = lock_record.input_changes(old, new)
 
     assert [
         (change["identity"], change["change_type"], change["old_hash"], change["new_hash"])
@@ -779,13 +726,13 @@ def test_check_stage_keeps_a_directory_only_lock_without_bits(tmp_path: pathlib.
     )
 
 
-def test_diff_dep_hashes_reports_a_bit_only_change() -> None:
+def test_input_changes_reports_a_bit_only_change() -> None:
     """A file dependency whose executable bit changed and whose bytes did not is modified, with
     its two equal hashes, as the RPC's ``DepChange`` carries them."""
     old: dict[ArtifactIdentity, HashInfo] = {_FILE_DEP: FileHash(hash=_DEP_HASH, isexec=False)}
     new: dict[ArtifactIdentity, HashInfo] = {_FILE_DEP: FileHash(hash=_DEP_HASH, isexec=True)}
 
-    assert skip.diff_dep_hashes(old, new) == [
+    assert lock_record.input_changes(old, new) == [
         DepChange(
             identity=_FILE_DEP,
             old_hash=_DEP_HASH,

@@ -40,10 +40,10 @@ from pivot import (
     installed_distributions,
     loaded_source,
     loaders,
+    lock_record,
     parameters,
     registry,
     run_history,
-    skip,
     stage_def,
     yaml_config,
 )
@@ -1518,13 +1518,19 @@ def _helper_error_w10b_status_explain_json(
     )
 
 
-def _helper_prepare_w10c_skip_params_equal(_path: pathlib.Path) -> _Call:
-    return functools.partial(skip.params_equal, _helper_deep_list(10005), 1)
+def _helper_same_param(recorded: object) -> bool:
+    return not lock_record.param_changes({"x": recorded}, {"x": 1})
 
 
-def _helper_error_w10c_skip_params_equal(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
+def _helper_prepare_w10c_lock_record_params(_path: pathlib.Path) -> _Call:
+    return functools.partial(_helper_same_param, _helper_deep_list(10005))
+
+
+def _helper_error_w10c_lock_record_params(
+    _path: pathlib.Path, _mocker: MockerFixture
+) -> _ErrorCase:
     return _helper_error(
-        functools.partial(skip.params_equal, object(), 1),
+        functools.partial(_helper_same_param, object()),
         (TypeError, None, "Object of type object is not JSON serializable"),
     )
 
@@ -2856,9 +2862,9 @@ _PLACES = [
         check=_helper_check_w10b,
     ),
     _helper_place(
-        "W10c-skip-params-equal",
-        _helper_prepare_w10c_skip_params_equal,
-        _helper_error_w10c_skip_params_equal,
+        "W10c-lock-record-params",
+        _helper_prepare_w10c_lock_record_params,
+        _helper_error_w10c_lock_record_params,
         prearm=True,
         check=_helper_check_w10c,
     ),
