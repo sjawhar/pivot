@@ -825,6 +825,37 @@ def test_committing_edited_outputs_records_no_reads(tmp_path: pathlib.Path) -> N
     assert _helper_lock_reads(root) is None
 
 
+@pytest.mark.parametrize(
+    ("edited", "kept"), [(False, True), (True, False)], ids=["same-output", "edited-output"]
+)
+def test_committing_over_a_lock_without_executable_bits_keeps_its_reads(
+    tmp_path: pathlib.Path, edited: bool, kept: bool
+) -> None:
+    """The lock as Pivot 0.14.0 writes it: with `reads`, and no executable bit for any file. The
+    commit that adds the bits keeps the list while the code, the params and the bytes of every
+    input and output are the lock's. With the list gone, `pivot status` would call the stage
+    cached while the object it read is gone."""
+    root = _project(tmp_path / "p")
+    snapshot = _helper_object(root, "taken: lemma_a\n")
+    _helper_pin(root, snapshot)
+    _ok(_pivot(root, "repro"))
+    lock = yaml.safe_load((root / _LOCK).read_text())
+    for entry in (*lock["deps"], *lock["outs"]):
+        del entry["isexec"]
+    (root / _LOCK).write_text(yaml.safe_dump(lock))
+    if edited:
+        (root / _OUTPUT).unlink()  # it may be a link to the read-only cache object
+        (root / _OUTPUT).write_text("rows:\n- edited by hand\n")
+
+    _ok(_pivot(root, "commit", "p/plan"))
+
+    written = yaml.safe_load((root / _LOCK).read_text())
+    assert [entry["isexec"] for entry in (*written["deps"], *written["outs"])] == [False, False]
+    assert _helper_lock_reads(root) == ([snapshot] if kept else None)
+    _helper_remove_object(root, snapshot)
+    assert (_helper_status(root)[0] == "cached") is not kept
+
+
 _COUNTING_PIPELINE = """\
 import pivot
 from pivot import Pipeline, stage
