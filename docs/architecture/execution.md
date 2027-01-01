@@ -934,10 +934,13 @@ of the running stage it follows has taken its path, it takes that stage's worker
 and resources before any other stage starts, and goes to the pool. Where another
 worker and the stage's resources are free before, a pass starts it there, in the
 order of the ready stages: a long stage it follows keeps no other worker idle.
-It may start at either place because its settle names neither the stage it
-follows nor a worker. What that settle decided, the code and file hashes it read
-and the artifact locks it took stay with the stage, and the worker's call is
-built at the start (`Engine._dispatch`). A stage that holds artifact locks thus
+A stage whose settle is still under way may take that place too, and holds it as
+a stage settling in its turn does. One whose settle waits for an artifact lock
+leaves it to the next ready stage: a pass starts it once that settle has
+returned. A stage may start at either place because its settle names neither the
+stage it follows nor a worker. What that settle decided, the code and file hashes
+it read and the artifact locks it took stay with the stage, and the worker's call
+is built at the start (`Engine._dispatch`). A stage that holds artifact locks thus
 waits at most for a running stage, which waits for no lock, never for a place or
 a resource a settle holds. With one worker no stage settles ahead: each settles
 once the stage before it has ended, as the run's predictions assume.
