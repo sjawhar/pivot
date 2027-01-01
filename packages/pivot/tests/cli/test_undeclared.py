@@ -312,6 +312,48 @@ def test_own_file_read_through_a_link_to_its_folder_keeps_the_stage(project: _Pr
     assert project.repro() == {}
 
 
+_LOOK_BELOW_A_MISSING_FOLDER = """
+import importlib.util
+
+
+def look(a: str) -> str:
+    found = [importlib.util.find_spec("seldom"), os.path.exists("packages/pivot/x.txt")]
+    pathlib.Path("new").touch()
+    os.replace("new", "latest")
+    return a + str(found)
+
+
+@stage
+def one(a: str) -> str:
+    return look(a)
+
+
+@stage
+def two(one: str) -> str:
+    return look(one)
+
+
+with Pipeline("p") as pipeline:
+    two(one(pipeline.input("a.txt")))
+"""
+
+
+@pytest.mark.parametrize("name", ["seldom.py", "x.txt"])
+def test_what_comes_to_a_folder_that_was_not_there_runs_the_stages(
+    project: _Project, name: str
+) -> None:
+    """Until then they are kept, though their own names move the time of the folder above, and
+    though Pivot makes Python forget after each stage what it did not find."""
+    project.env["PYTHONPATH"] = "packages/pivot"
+    project.write_pipeline(_LOOK_BELOW_A_MISSING_FOLDER)
+    project.repro()
+    assert project.repro() == {}
+
+    project.write(f"packages/pivot/{name}", "")
+    assert project.repro().keys() == {"one", "two"}
+    assert project.repro() == {}
+
+
 _TWO_IMPORT_ONE_MODULE = """
 import tables
 
