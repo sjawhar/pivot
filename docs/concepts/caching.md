@@ -1098,7 +1098,8 @@ says that [it is not known](#what-is-not-known) whether something else changed.
   stage declares.
 - A stage whose own code asks for every file under which Python would look for a module (`m.py`,
   `m.so` and the other suffixes of a compiled module) looks like an import of it, so a change of
-  these files starts nothing.
+  these files starts nothing. Nor does a module that somebody adds later where the stage looked for
+  it by a name that it puts together: `importlib.util.find_spec("plug" + "in")`.
 - In each worker the watch holds two of the tool numbers of Python's `sys.monitoring`: 4 and 5, or 3
   where one of these is taken. Debuggers, coverage and profilers use 0, 1 and 2. A stage that asks
   for a number of the watch gets it and runs as without the setting. Pivot then no longer knows
