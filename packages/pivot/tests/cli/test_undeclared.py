@@ -7,6 +7,7 @@ import ctypes
 import dataclasses
 import json
 import os
+import platform
 import shutil
 import struct
 import subprocess
@@ -948,6 +949,44 @@ def test_stage_whose_program_nobody_hears_is_kept_and_named(used_tool: _Project)
         document = json.loads(used_tool.pivot(*command).stdout)
         (stage,) = document["stages"].values() if command[0] == "repro" else document["stages"]
         assert stage["unknown"] == [why]
+
+
+_CALLS_ITSELF = """
+#include <stdio.h>
+static long call(long n, long a, long b, long c) {
+    long r;
+    __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c) : "rcx", "r11", "memory");
+    return r;
+}
+int main(void) {
+    char text[64];
+    long n = call(0, call(%s), (long)text, sizeof text);
+    return fwrite(text, 1, n, stdout) != n;
+}
+"""
+
+
+@pytest.mark.skipif(platform.machine() != "x86_64", reason="numbers of x86-64's calls")
+@pytest.mark.parametrize(
+    "opens",
+    [
+        pytest.param('2, (long)"table.yaml", 0, 0', id="by-the-old-call"),
+        pytest.param('257, -100, (long)"table.yaml", 0', id="by-todays-call"),
+    ],
+)
+def test_program_that_opens_a_file_without_the_c_library_is_named(
+    project: _Project, opens: str
+) -> None:
+    """The C library is loaded and heard, but the program passes it by."""
+    source = project.write("tool.c", _CALLS_ITSELF % opens)
+    subprocess.run(["cc", "-O2", "-o", str(project.root / "tool"), str(source)], check=True)
+    project.write("table.yaml", "1")
+    project.write_pipeline(_ONE_STAGE.format(used='subprocess.check_output("./tool", text=True)'))
+    project.repro()
+    project.write("table.yaml", "2")
+    assert project.repro() == {}
+    (why,) = project.status()["one"]["unknown"]
+    assert "tool" in why
 
 
 def test_each_way_to_keep_a_result_says_that_not_all_is_known(used_tool: _Project) -> None:
