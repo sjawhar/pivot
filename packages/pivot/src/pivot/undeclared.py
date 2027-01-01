@@ -473,6 +473,16 @@ def _last_move(path: str, moved: dict[str, int]) -> int:
 # --------------------------------------------------------------------------------------------------
 
 
+class _Declared(NamedTuple):
+    """What the stages ``stages`` declare, each place by its own name and by where its links lead."""
+
+    stages: set[str]
+    inputs: set[str]
+    outputs: set[str]
+    above_outputs: set[str]
+    linked: dict[str, str]  # an output's folder that a link leads to, and where it led
+
+
 class Asker:
     """Tells what a result used without declaring it and what has changed since. What the
     pipeline's stages declare now is left to Pivot's own comparison (``_is_compared``)."""
@@ -491,10 +501,7 @@ class Asker:
         self._reading: threading.Lock = threading.Lock()
         self._read: dict[pathlib.Path, FileHashEntry] = {}
         self._can_ask: bool = True
-        self._known: set[str] = set()
-        self._inputs: set[str] = set()
-        self._outputs: set[str] = set()
-        self._above_outputs: set[str] = set()
+        self._declared: _Declared = _Declared(set(), set(), set(), set(), {})
 
     def change(
         self,
@@ -509,8 +516,8 @@ class Asker:
         use = next((use for use in uses if use["result"] == result), None)
         if use is None or not self._can_ask:
             return None
-        self._learn()
-        compared = [find for find in use["finds"] if self._is_compared(find)]
+        declared = self._learn()
+        compared = [find for find in use["finds"] if self._is_compared(find, declared)]
         try:
             content = functools.partial(self._content, state_db, read)
             answers = _answers(self._root, [find["question"] for find in compared], content)
@@ -546,10 +553,10 @@ class Asker:
         have no such stage any more, and the run that finds it gone removes its outputs."""
         if "undeclared_use" not in writes:
             return
-        self._learn()
+        declared = self._learn()
         read, finds = writes.setdefault("file_hash_entries", []), list[UndeclaredFind]()
         for find in writes["undeclared_use"]["finds"]:
-            if not self._is_compared(find):
+            if not self._is_compared(find, declared):
                 continue
             question, answer = find["question"], find["answer"]
             if "file" in question and isinstance(answer, str) and answer.startswith(_LOOK):
@@ -586,28 +593,36 @@ class Asker:
                 return None
         return entry[6]
 
-    def _learn(self) -> None:
-        """Take in what each stage declares that joined the pipeline since the last question: a
-        mapped stage's instances join while a run or a walk is under way."""
+    def _learn(self) -> _Declared:
+        """What each stage of now declares: a mapped stage's instances join while a run or a walk is
+        under way. Where a link on the way to an output was turned since, all is learned again."""
         both_names = functools.cache(_both_names)  # the stages share most of their files
         with self._lock:
+            known = self._declared
+            if any(os.path.realpath(folder) != led for folder, led in known.linked.items()):
+                known = _Declared(set(), set(), set(), set(), {})
             for name in self._pipeline.list_stages():
-                if name in self._known:
+                if name in known.stages:
                     continue
-                self._known.add(name)
+                known.stages.add(name)
                 stage = self._pipeline.get_stage(name)
                 for ref in stage["deps"].values():
                     if ref.tag is types.ArtifactTag.INPUT:
-                        self._inputs.update(both_names(str(self._store.checkout(ref))))
+                        known.inputs.update(both_names(str(self._store.checkout(ref))))
                 for file in stage["code_deps"]:
-                    self._inputs.update(both_names(os.path.join(self._root, file)))
+                    known.inputs.update(both_names(os.path.join(self._root, file)))
                 for ref in stage["outs"]:
                     path = self._store.checkout(ref)
-                    for folder in both_names(str(path.parent)):
-                        self._outputs.add(os.path.join(folder, path.name))
-                        self._above_outputs.update((folder, *_above(folder)))
+                    named, led = both_names(str(path.parent))
+                    if named != led:
+                        known.linked[named] = led
+                    for folder in (named, led):
+                        known.outputs.add(os.path.join(folder, path.name))
+                        known.above_outputs.update((folder, *_above(folder)))
+            self._declared = known
+            return known
 
-    def _is_compared(self, find: UndeclaredFind) -> bool:
+    def _is_compared(self, find: UndeclaredFind, declared: _Declared) -> bool:
         """Whether nobody else answers for ``find``: not an output of a stage, what lies in one or
         a folder above one, which the run itself writes; and not an input of a stage that only
         what ran before in the same worker took."""
@@ -615,9 +630,9 @@ class Asker:
             return True
         path = os.path.normpath(os.path.join(self._root, _path_of(find["question"])))
         places = [path, *_above(path)]
-        if path in self._above_outputs or not self._outputs.isdisjoint(places):
+        if path in declared.above_outputs or not declared.outputs.isdisjoint(places):
             return False
-        return not find["carried"] or self._inputs.isdisjoint(places)
+        return not find["carried"] or declared.inputs.isdisjoint(places)
 
     def _is_ignored(self, find: UndeclaredFind) -> bool:
         """Whether ``.pivotignore`` names it: a place in the project, so a relative one."""

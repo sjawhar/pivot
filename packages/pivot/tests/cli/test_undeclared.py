@@ -12,11 +12,14 @@ import struct
 import tempfile
 import threading
 import time
-from typing import TYPE_CHECKING, Any
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
-from pivot.storage import state
+from pivot import undeclared
+from pivot.storage import cache, state
+from pivot.types import UndeclaredFind, UndeclaredUse
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -425,6 +428,34 @@ def test_output_of_another_stage_is_not_compared(project: _Project) -> None:
         if made.name != "raw":
             shutil.rmtree(made) if made.is_dir() else made.unlink()
     assert project.repro() == {}, "both outputs come back from the cache"
+
+
+def test_link_of_a_folder_with_outputs_turned_during_the_command_frees_the_old_place(
+    project: _Project,
+) -> None:
+    """A stage reads ``old/b.txt`` by its own path. It is no output any more once ``data/p`` leads
+    elsewhere, also where the command looked at the outputs before that."""
+    for folder in ("old", "new", "data"):
+        (project.root / folder).mkdir(exist_ok=True)
+    place = project.root / "data" / "p"
+    place.symlink_to("../old", target_is_directory=True)
+    read = project.write("old/b.txt", "1")
+    made = helpers.registry_stage_info(print)
+    made["deps"], made["code_deps"] = {}, []
+    made["outs"] = [helpers.artifact_ref("p/b")]
+    pipeline = SimpleNamespace(list_stages=lambda: ["p/b"], get_stage=lambda _: made)
+    asker = undeclared.Asker(
+        project.root, helpers.workspace_store(project.root, {}), cast("Any", pipeline)
+    )
+    content, _ = cache.hash_file(read)
+    find = UndeclaredFind(question={"file": "old/b.txt"}, answer=content, carried=False)
+    use = UndeclaredUse(result="one", finds=[find])
+    with state.StateDB(project.root / ".pivot") as db:
+        read.write_text("2")
+        assert asker.change([use], "one", db, []) is None, "an output of another stage"
+        place.unlink()
+        place.symlink_to("../new", target_is_directory=True)
+        assert "old/b.txt changed" in str(asker.change([use], "one", db, []))
 
 
 _B_GETS_WHAT_A_DECLARED = """
