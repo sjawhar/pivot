@@ -3074,11 +3074,11 @@ class Engine:
         """One pass over the ready stages (``Scheduler.ready_in_order``). It first starts each
         stage settled ahead whose leader's worker is free (``_start_followers``). It then starts
         each ready stage whose resources are free while the stages settling and running stay
-        within the worker count: a stage settled ahead for a leader that still runs goes on with
-        its settle (``_start_ahead_stage``), unless that settle waits for an artifact lock, and
-        any other settles in a task of the run's task group. Once that count is full, it settles
-        ready stages ahead of their start (``_settle_ahead``). A template adds its instances,
-        which the pass reaches. Returns how many stages it started."""
+        within the worker count: a stage settled ahead to run, whose leader still runs, goes to
+        its worker (``_start_ahead_stage``), one whose settle ahead is under way is left to a
+        later pass, and any other settles in a task of the run's task group. Once that count is
+        full, it settles ready stages ahead of their start (``_settle_ahead``). A template adds
+        its instances, which the pass reaches. Returns how many stages it started."""
         if self._scheduler.stop_starting_new or (
             self._pool_refusal is not None and self._exit_on_completion
         ):
@@ -3089,11 +3089,9 @@ class Engine:
             if self._cancel_event.is_set() or self._scheduler.stop_starting_new:
                 break
             ahead = self._ahead.get(stage_name)
-            if ahead is not None and not ahead.pending:
-                continue
-            # It would hold the place with nothing to run until its lock is free, which another
-            # process may hold long. Once its settle has returned, a later pass starts it.
-            if ahead is not None and ahead.state is _AheadState.WAITING_ON_LOCK:
+            # A settle ahead needs no place, and may wait long for an artifact lock: the place goes
+            # to the next ready stage, and a pass after that settle returned starts its stage
+            if ahead is not None and ahead.state is not _AheadState.SETTLED:
                 continue
             # A stage settled ahead takes the place and the resources its leader lets go
             # (``_collect``): no other stage takes them before it starts
@@ -3196,15 +3194,15 @@ class Engine:
         pipeline: registry.PipelineLike,
         scope: _RunScope,
     ) -> None:
-        """Settle ready ``stage_name`` ahead of its start, in a settle task of the run's task
-        group, for the first of ``leaders`` whose resources hold all of its own: once that stage's
-        result has taken its path (``_collect``), ``stage_name`` takes its worker and the resources
-        it let go (``_start_followers``). Where another place and its resources are free before,
-        it starts there (``_start_ready_pass``). So a stage settled ahead, which may hold artifact
-        locks, waits at most for a stage that runs, which waits for no lock, never for a place or
-        a resource a settle holds; and at most one stage settles ahead for each running stage. A
-        template, which takes no worker, and a stage no leader's resources hold are left to a
-        later pass."""
+        """Settle ready ``stage_name`` ahead of its start, in a settle task of the run's task group,
+        for the first of ``leaders`` whose resources hold all of its own: once that stage's result
+        has taken its path (``_collect``), ``stage_name`` takes its worker and the resources it let
+        go (``_start_followers``). Where its settle has returned and another place and its resources
+        are free before, it starts there (``_start_ready_pass``). So a stage settled ahead, which
+        may hold artifact locks, waits at most for a stage that runs, which waits for no lock, never
+        for a place or a resource a settle holds; and at most one stage settles ahead for each
+        running stage. A template, which takes no worker, and a stage no leader's resources hold are
+        left to a later pass."""
         if self._map_run is not None and stage_name in self._map_run.templates:
             return
         wanted = self._scheduler.stage_resources[stage_name]
