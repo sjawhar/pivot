@@ -32,6 +32,11 @@ from typing import Annotated
 from pivot import StageParams, loaders, stage
 
 
+class Loud(loaders.Text):
+    def load(self, path):
+        return super().load(path).upper()
+
+
 class Size(StageParams):
     limit: int = 3
 
@@ -107,15 +112,16 @@ def test_second_stage_of_a_function_takes_the_answer_of_the_first(
 def test_stages_that_share_an_answer_get_what_each_gets_alone(
     root: tuple[pathlib.Path, list[str]],
 ) -> None:
-    """Two stages of one function differ in their name, parameters and input. None of these is in
-    the answer that they share: each one's fingerprint is what it is with no other stage asked."""
+    """Three stages of one function differ in their name, parameters and input, and the one in the
+    middle has a loader of its own. None of these is in the answer that they share, nor does one
+    stage put it there: each one's fingerprint is what it is with no other stage asked."""
     path, read = root
     module = helpers.project_module(path, _STAGE_SOURCE, "shared_stage")
     infos = list[registry.RegistryStageInfo]()
-    for name, limit in (("a", 1), ("b", 2)):
+    for name, limit, loader in (("a", 1, None), ("b", 2, module.Loud()), ("c", 3, None)):
         (path / f"{name}.txt").write_text("text")
         with Pipeline(name, root=path) as pipeline:
-            module.cut(pipeline.input(f"{name}.txt"), module.Size(limit=limit))
+            module.cut(pipeline.input(f"{name}.txt", format=loader), module.Size(limit=limit))
         infos.append(pipeline.get_stage(f"{name}/cut"))
     alone = [registry.refresh_fingerprint(info)[0].manifest for info in infos]
     fingerprint.flush_manifest_cache()
@@ -126,14 +132,14 @@ def test_stages_that_share_an_answer_get_what_each_gets_alone(
             shared = {
                 info["name"]: registry.refresh_fingerprint(info)[0].manifest for info in order
             }
-        assert shared == {"a/cut": alone[0], "b/cut": alone[1]}
+        assert shared == {"a/cut": alone[0], "b/cut": alone[1], "c/cut": alone[2]}
 
-    assert read == ["a/cut", "b/cut"], "in each order the first stage alone is read in full"
-    assert infos[0]["params"] != infos[1]["params"]
-    differ = {
-        key for key in alone[0].keys() | alone[1].keys() if alone[0].get(key) != alone[1].get(key)
-    }
+    assert read == ["a/cut", "c/cut"], "in each order the first stage alone is read in full"
+    assert infos[0]["params"] != infos[2]["params"]
+    a, b, c = alone
+    differ = {key for key in a.keys() | c.keys() if a.get(key) != c.get(key)}
     assert {key.partition(":")[0] for key in differ} == {"out", "wire"}, differ
+    assert b.keys() - a.keys() - c.keys(), "its loader"
 
 
 @pytest.mark.parametrize(

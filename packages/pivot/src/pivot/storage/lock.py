@@ -1579,7 +1579,7 @@ class StageLock:
             return ordered
         try:
             # A worker reads without ``warn``, and only the coordinator writes the database. A
-            # prediction writes nothing.
+            # prediction has another view or ``published``, and writes nothing.
             keep = warn and published is None and view is disk.DISK
             return _read_document(
                 self._read_stages_dir, self.stage_name, view, published, keep=keep
