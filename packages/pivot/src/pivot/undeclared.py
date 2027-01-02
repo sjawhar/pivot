@@ -54,6 +54,12 @@ NO_RECORD: Final = UndeclaredAnswer(
     unknown=("nobody watched the run that made this result, or its record is not here",)
 )
 """The answer for a result of a run with the setting off, of another machine or in a clone."""
+_ONLY_AT_IMPORT: Final = (
+    "only the import of {modules} used {them}, and the stage's own code gets at nothing there"
+)
+_CHANGED_AT_IMPORT: Final = (
+    "{what} changed, and nobody knows whether the stage has anything of {them}: {how}"
+)
 # So many reasons why something is not known are kept of one result, and how many others there are
 _REASONS: Final = 3
 # The engine digests a variable's value with a key. This one is no secret: who can read the state
@@ -377,6 +383,9 @@ def used(root: pathlib.Path, outputs: Iterable[pathlib.Path]) -> Used | None:
                 then = _then(root, record, question, now, moved)
                 carried = name in places
             told.append(UndeclaredFind(question=question, answer=then, carried=carried))
+            unreached = record["unreached_variables" if "variable" in question else "unreached"]
+            if name in unreached:
+                told[-1]["unreached"] = unreached[name]
         unheard = _unheard(record, _worker.temporary)
         if _worker.watch.library is not None and "library" not in record["ways"].split():
             _warn_once(_worker.watch.directory, "; ".join(unheard))
@@ -685,22 +694,26 @@ class Asker:
             self._fault = _shown(f"pivot cannot compare what it used: {why}")
             warn_unasked(why)
             return UndeclaredAnswer(unknown=(self._fault,))
-        if not changed:
-            return UndeclaredAnswer(unknown=tuple(use["unheard"] or ()))
-        names = [
-            f"the environment variable {name}" if "variable" in find["question"] else name
-            for find in changed[:3]
-            if (name := _path_of(find["question"]))
+        unknown = [
+            *(
+                _CHANGED_AT_IMPORT.format(what=what, them=them, how=how)
+                for what, them, how in _only_at_import(changed)
+            ),
+            *(use["unheard"] or ()),
         ]
-        shown = ", ".join(names) + (f" and {len(changed) - 3} more" if len(changed) > 3 else "")
+        changed = [find for find in changed if "unreached" not in find]
+        if not changed:
+            uncounted = [f"{what}: {how}" for what, _, how in _only_at_import(compared, most=None)]
+            return UndeclaredAnswer(unknown=tuple(unknown), uncounted=tuple(uncounted))
+        shown = _names_of(changed)
         who = (
             "an import or an earlier stage in its worker"
             if all(find["carried"] for find in changed)
             else "the result"
         )
         them = "it" if len(changed) == 1 else "them"
-        unknown = all(find["answer"] is None and "link" in find["question"] for find in changed)
-        what = f"nobody can tell whether {shown} changed" if unknown else f"{shown} changed"
+        is_open = all(find["answer"] is None and "link" in find["question"] for find in changed)
+        what = f"nobody can tell whether {shown} changed" if is_open else f"{shown} changed"
         return UndeclaredAnswer(f"{what}; {who} used {them}, and the stage does not declare {them}")
 
     def settle(self, writes: DeferredWrites, state_db: state.StateDB) -> None:
@@ -725,9 +738,8 @@ class Asker:
             if "file" in find["question"]:
                 path = os.path.join(self._root, find["question"]["file"])
                 if path in contents:
-                    finds[number] = UndeclaredFind(
-                        question=find["question"], answer=contents[path], carried=find["carried"]
-                    )
+                    finds[number] = settled = find.copy()
+                    settled["answer"] = contents[path]
         writes["undeclared_use"]["finds"] = finds
 
     def stage_starts(self) -> None:
@@ -903,6 +915,34 @@ class Asker:
         path = _path_of(find["question"])
         is_place = "variable" not in find["question"] and not os.path.isabs(path)
         return is_place and self._ignored.is_ignored(path)
+
+
+def _names_of(finds: list[UndeclaredFind], *, most: int | None = 3) -> str:
+    names = dict.fromkeys(
+        f"the environment variable {name}" if "variable" in find["question"] else name
+        for find in finds
+        if (name := _path_of(find["question"]))
+    )
+    rest = 0 if most is None else len(names) - most
+    return ", ".join([*names][:most]) + (f" and {rest} more" if rest > 0 else "")
+
+
+def _only_at_import(
+    finds: Iterable[UndeclaredFind], *, most: int | None = 3
+) -> Iterator[tuple[str, str, str]]:
+    """Of ``finds`` those that only an import used whose module the stage does not reach: for the
+    same modules together, their names, "it" or "them", and how it used them."""
+    by_modules = dict[tuple[str, ...], list[UndeclaredFind]]()
+    for find in finds:
+        if "unreached" in find:
+            by_modules.setdefault(tuple(find["unreached"]), []).append(find)
+    for modules, used in by_modules.items():
+        them = "it" if len(used) == 1 else "them"
+        yield (
+            _names_of(used, most=most),
+            them,
+            _ONLY_AT_IMPORT.format(modules=", ".join(modules), them=them),
+        )
 
 
 def _links_to(folder: str, walked: set[str]) -> dict[str, str]:

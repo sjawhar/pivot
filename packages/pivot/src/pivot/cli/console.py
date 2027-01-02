@@ -267,6 +267,11 @@ class Console:
             stage_name=name,
         )
 
+        if "uncounted" in explanation:
+            self._echo("  Used at import, and a change of it does not run the stage:")
+            for text in explanation["uncounted"]:
+                self._echo(f"    {display.safe_line(text)}")
+
     def explain_row(self, row: ExplainRow) -> None:
         """Print ``row``: its name, its status label in its kind's color, and its reason. The
         label is its kind's ``waits_label`` where it has one and the row's outcome is ``waits``,

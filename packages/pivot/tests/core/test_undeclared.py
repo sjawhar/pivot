@@ -232,9 +232,9 @@ def test_fault_of_the_engine_decides_as_with_the_setting_off(
 
     uses = [UndeclaredUse(result="this", finds=[_helper_find("a")], unheard=[])]
     for _stage in range(2):
-        changed, (unknown,) = asker.change(uses, "this", db, [])
-        assert changed is None
-        assert why in unknown
+        answer = asker.change(uses, "this", db, [])
+        assert answer.changed is None
+        assert [why in one for one in answer.unknown] == [True]
     (told,) = caplog.messages
     assert why in told
 
@@ -543,6 +543,8 @@ def _helper_record(**planned: Any) -> incremental_watch.Record:
         "earlier": [],
         "earlier_variables": [],
         "earlier_unseen": [],
+        "unreached": {},
+        "unreached_variables": {},
         "missed_lines": [],
         "of_project": [],
         "named": [],
