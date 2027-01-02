@@ -197,7 +197,9 @@ def _helper_prepare_p09(path: pathlib.Path) -> _Call:
 
 
 def _helper_prepare_p10(path: pathlib.Path) -> _Call:
-    return functools.partial(config_io._invalid_entries, "remotes", {_helper_key(path): "s3://b/x"})
+    return functools.partial(
+        config_io._invalid_entries, "remotes", {_helper_key(path): "s3://b/x"}, path.parent
+    )
 
 
 def _helper_prepare_p11(path: pathlib.Path) -> _Call:
@@ -442,7 +444,7 @@ def _helper_error_p09(path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
     )
 
 
-def _helper_error_p10(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
+def _helper_error_p10(path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
     expected = config_io._Refusal(
         ("remotes", "bad"),
         "not-a-url",
@@ -450,7 +452,7 @@ def _helper_error_p10(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase
         + "Expected format: s3://bucket/prefix or gs://bucket/prefix",
     )
     return _helper_error(
-        functools.partial(config_io._invalid_entries, "remotes", {"bad": "not-a-url"}),
+        functools.partial(config_io._invalid_entries, "remotes", {"bad": "not-a-url"}, path.parent),
         (None, [expected], ""),
     )
 

@@ -271,7 +271,8 @@ def make_decision(  # noqa: PLR0913 - keep the outcome and its explanation consi
     constructor of every decision, ``decide``'s and a failed step's
     (``decision_inputs.failed_decision``). ``undeclared`` says why nobody knows whether something
     else that the result used changed. The reason of a result that is kept then says so, and never
-    ``unchanged``; of one that only a pull would bring back (``recovery``) it says why it runs."""
+    ``unchanged``; of one that only a pull would bring back (``recovery``) it says why it runs.
+    What it does not count or excuses is in the explanation alone: that decided nothing."""
     if undeclared is not None and undeclared.unknown and not will_run(outcome):
         kept = "kept" if reason == UNCHANGED_REASON else reason
         reason = f"{kept}; {NOT_KNOWN}: {'; '.join(undeclared.unknown)}"
@@ -303,6 +304,8 @@ def make_decision(  # noqa: PLR0913 - keep the outcome and its explanation consi
         explanation["unknown"] = list(undeclared.unknown)
     if undeclared is not None and undeclared.uncounted:
         explanation["uncounted"] = list(undeclared.uncounted)
+    if undeclared is not None and undeclared.excused:
+        explanation["excused"] = list(undeclared.excused)
     return Decision(
         outcome=outcome,
         reason=reason,
@@ -497,7 +500,7 @@ def decide(  # noqa: PLR0913 - the stage and its observations beside where its p
     )
     reason = changes["reason"]
     recovery = None
-    of_recovery = None
+    told = types.UndeclaredAnswer()  # of the results compared below, for a stage that then runs
     matching_lock = not changes["changed"]
     if matching_lock or "recovery" in changes:
         assert lock_data is not None, "a matching or recoverable stage has a lock"
@@ -528,6 +531,7 @@ def decide(  # noqa: PLR0913 - the stage and its observations beside where its p
                 params=params,
                 dep_hashes=hashes,
                 changes=changes,
+                undeclared=undeclared,
             )
         pullable = _pull_restores_all(outputs.unavailable, outputs.empty_dirs_unrecorded)
         if matching_lock:
@@ -554,8 +558,7 @@ def decide(  # noqa: PLR0913 - the stage and its observations beside where its p
                 recovery = Recovery.PULL_OUTPUTS
         elif pullable and "recovery" in changes:
             recovery = changes["recovery"]
-        if recovery is not None:
-            of_recovery = undeclared
+        told = undeclared if recovery is not None else undeclared._replace(unknown=())
 
     row = None
     miss = None
@@ -593,6 +596,10 @@ def decide(  # noqa: PLR0913 - the stage and its observations beside where its p
                 undeclared=undeclared,
             )
         reason = undeclared.changed
+        told = told._replace(
+            uncounted=tuple(dict.fromkeys((*told.uncounted, *undeclared.uncounted))),
+            excused=tuple(dict.fromkeys((*told.excused, *undeclared.excused))),
+        )
     return make_decision(
         stage.name,
         "run",
@@ -604,7 +611,7 @@ def decide(  # noqa: PLR0913 - the stage and its observations beside where its p
         changes=changes,
         miss=miss,
         recovery=recovery,
-        undeclared=of_recovery,
+        undeclared=told,
     )
 
 

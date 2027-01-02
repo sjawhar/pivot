@@ -796,7 +796,7 @@ def test_link_of_a_declared_folder_turned_during_the_command_frees_the_old_place
 
     pipeline = SimpleNamespace(list_stages=lambda: ["p/b"], get_stage=get_stage)
     asker = undeclared.Asker(
-        project.root, helpers.workspace_store(project.root, bindings), cast("Any", pipeline)
+        project.root, helpers.workspace_store(project.root, bindings), cast("Any", pipeline), {}
     )
     content, _ = cache.hash_file(read)
     find = UndeclaredFind(

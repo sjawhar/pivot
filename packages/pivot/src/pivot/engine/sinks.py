@@ -197,7 +197,8 @@ def _print_completions(
     """Print buffered completions in index order (``_report_order``) with skip collapsing.
 
     A failed stage shows its captured output; any other stage shows the ``WARNING:``
-    lines in ``stage_warnings`` (pass None when those already streamed).
+    lines in ``stage_warnings`` (pass None when those already streamed). What the settings excuse
+    comes last, for all of them: collapsed stages have no line of their own.
     """
     if not events:
         return
@@ -280,6 +281,8 @@ def _print_completions(
                         + "(run with --show-output)[/yellow]"
                     )
             i += 1
+    for line in display.noted_lines(one["excused"] for one in sorted_events if "excused" in one):
+        console.print(display.rich_text(line), soft_wrap=True, highlight=False)
 
 
 _MAX_LOG_LINES_PER_STAGE = 50

@@ -644,9 +644,13 @@ def comment_lines(path: pathlib.Path) -> str:
     return kept if not kept or kept.endswith("\n") else kept + "\n"
 
 
+EXCUSED_PREFIX = "excused."
+
+
 def parse_dotted_key(key: str) -> list[str]:
-    """Parse 'cache.checkout_mode' into ['cache', 'checkout_mode']."""
-    return key.split(".")
+    """Parse 'cache.checkout_mode' into ['cache', 'checkout_mode']. What follows ``excused.`` is
+    one name: a path holds periods."""
+    return key.split(".", 1 if key.startswith(EXCUSED_PREFIX) else -1)
 
 
 def get_nested(data: dict[str, Any], keys: list[str] | tuple[str, ...]) -> Any:

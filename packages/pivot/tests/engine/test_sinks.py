@@ -582,6 +582,28 @@ async def test_static_sink_ignores_stage_started() -> None:
     assert output.getvalue() == "", "Should not print stage_started events"
 
 
+@pytest.mark.parametrize("sink_type", [sinks.StaticConsoleSink, sinks.LiveConsoleSink])
+async def test_sink_names_what_is_excused_once_after_the_stages_of_its_run(
+    sink_type: type[sinks.StaticConsoleSink | sinks.LiveConsoleSink],
+) -> None:
+    """Cached stages share one line, which has no room for it."""
+    output = StringIO()
+    sink = sink_type(console=Console(file=output, force_terminal=False, no_color=True, width=40))
+    long = "BUILD_ID changed; excused in the settings: only [names] the build"
+    for index, status in enumerate((StageStatus.CACHED, StageStatus.CACHED, StageStatus.RAN), 1):
+        event = _helper_completed(f"p/{index}", index=index, total=4, run_id="run")
+        await sink.handle({**event, "status": status, "excused": [long]})
+    await sink.handle(_helper_completed("p/4", index=4, total=4, run_id="run"))
+    await sink.handle(_helper_engine_state(EngineState.IDLE))
+    *_, last, told = output.getvalue().splitlines()
+    assert "p/4" in last
+    assert told == f"  {long} (3 stages)"
+
+    await sink.handle(_helper_completed("p/1", index=1, total=1, run_id="next"))
+    await sink.close()
+    assert output.getvalue().count("excused") == 1, "each run names its own"
+
+
 async def test_static_sink_sorts_completions_by_index() -> None:
     """Completions are printed sorted by index on close(), not arrival order."""
     output = StringIO()

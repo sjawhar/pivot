@@ -3719,6 +3719,8 @@ class Engine:
                         registry.get_stage_state_dir(self._get_stage(stage_name), scope.state_dir)
                     ),
                 )
+        if "excused" in pending.decision.explanation:
+            result["excused"] = pending.decision.explanation["excused"]
         try:
             await self._complete_stage(stage_name, result, start_time, scope, on_lock=False)
         except Exception as exc:
@@ -4206,6 +4208,8 @@ class Engine:
             completed["outcome"] = result["outcome"]
         if "run_key" in result:
             completed["run_key"] = result["run_key"]
+        if "excused" in result:
+            completed["excused"] = result["excused"]
         await self._emit_stage_completed(completed)
 
         # Release scheduler-held resources before downstream stages are considered.

@@ -977,3 +977,27 @@ def test_to_json_keeps_stack_safe_deep_value() -> None:
     depth = sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 40
     value = _helper_deep_json_value(depth)
     assert display.to_json(value) == "[" * depth + "1" + "]" * depth
+
+
+# =============================================================================
+# noted_lines
+# =============================================================================
+
+
+def test_noted_lines_names_each_line_once_with_the_number_of_its_stages() -> None:
+    build, log = "BUILD_ID changed; excused", "/etc/log changed; excused: \x1b[2J\nas asked"
+    assert display.noted_lines([]) == []
+    assert display.noted_lines([[], []]) == []
+    assert display.noted_lines([[log, build], [], [build, build]]) == [
+        "  /etc/log changed; excused: \\x1b[2J\\x0aas asked",
+        f"  {build} (2 stages)",
+    ]
+
+
+def test_noted_lines_puts_them_below_a_heading_where_there_are_any() -> None:
+    assert display.noted_lines([["a", "b"]], heading="Left out:") == [
+        "  Left out:",
+        "    a",
+        "    b",
+    ]
+    assert display.noted_lines([[]], heading="Left out:") == []

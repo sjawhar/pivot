@@ -5,7 +5,7 @@ from typing import Any, cast
 import click
 import ruamel.yaml.comments
 
-from pivot import config, config_files, display, exceptions
+from pivot import config, config_files, display, exceptions, project
 from pivot import state_dir as state_dir_mod
 from pivot.cli import completion
 from pivot.cli import decorators as cli_decorators
@@ -544,7 +544,7 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
 def _get_nested_value(data: dict[str, Any], key: str) -> Any:
     """The value at the dotted key ``key`` in ``data`` as ``_find_value`` finds it; None when no
     key path leads to it."""
-    found = _find_value(data, key.split("."))
+    found = _find_value(data, config_files.parse_dotted_key(key))
     return None if found is config_files.NOT_FOUND else found
 
 
@@ -635,7 +635,7 @@ def config_get(key: str, use_global: bool, use_local: bool, output_json: bool) -
 def config_set(key: str, value: str, use_global: bool) -> None:
     """Set a configuration value."""
     try:
-        validated = config.validate_config_value(key, value)
+        validated = config.validate_config_value(key, value, root=project.project_root_if_any())
     except exceptions.ConfigValidationError as e:
         raise click.ClickException(display.text_of(e)) from e
 

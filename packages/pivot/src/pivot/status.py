@@ -2273,6 +2273,8 @@ def explanations_to_status(explanations: list[StageExplanation]) -> list[Pipelin
             row["recovery"] = exp["recovery"]
         if "unknown" in exp:
             row["unknown"] = exp["unknown"]
+        if "excused" in exp:
+            row["excused"] = exp["excused"]
         if "source" in exp:
             # Last, under --remote-run-cache alone, so a status without it prints what it printed
             # before

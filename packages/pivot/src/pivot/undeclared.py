@@ -166,6 +166,13 @@ def _changed(
     ]
 
 
+def _what_changed(shown: str, finds: list[UndeclaredFind]) -> str:
+    """That ``shown`` changed, of which ``finds`` have another answer now. Of a link that led
+    another way while the stage ran, nobody knows what it was."""
+    unknown = all(find["answer"] is None and "link" in find["question"] for find in finds)
+    return f"nobody can tell whether {shown} changed" if unknown else f"{shown} changed"
+
+
 def _look(path: str) -> str | None:
     """What a later write to the file at ``path``, or another file in its place, changes. None for
     one that this process cannot read, and an empty one, as each in ``/proc`` says it is."""
@@ -640,8 +647,12 @@ class Asker:
         project_root: pathlib.Path,
         store: store_mod.WorkspaceStore,
         pipeline: registry.PipelineLike,
+        excused: Mapping[str, str],
     ) -> None:
+        """``excused`` has the reason for each variable and outside file that the settings excuse
+        (``config.get_excused``)."""
         self._root: str = str(project_root)
+        self._excused: Mapping[str, str] = excused
         self._store: store_mod.WorkspaceStore = store
         self._pipeline: registry.PipelineLike = pipeline
         self._ignored: ignore.IgnoreFilter = ignore.IgnoreFilter(project_root)
@@ -665,8 +676,9 @@ class Asker:
         read: list[FileHashEntry],
     ) -> UndeclaredAnswer:
         """Whether something that the result ``result`` used has changed, of a stage whose records
-        are ``uses``, and why nobody knows whether something else has. ``read`` gets each file hash
-        that ``state_db`` lacks, for the caller to save."""
+        are ``uses``, why nobody knows whether something else has, and what has changed that the
+        settings excuse. ``read`` gets each file hash that ``state_db`` lacks, for the caller to
+        save."""
         use = next((use for use in uses if use["result"] == result), None)
         if use is None:
             return NO_RECORD
@@ -682,7 +694,7 @@ class Asker:
                 if "file" in question
             ]
             contents = self._contents_now(state_db, read, files)
-            changed = [
+            found = [
                 find
                 for find in _changed(self._root, compared, contents.__getitem__)
                 if not self._is_ignored(find)
@@ -694,17 +706,19 @@ class Asker:
             self._fault = _shown(f"pivot cannot compare what it used: {why}")
             warn_unasked(why)
             return UndeclaredAnswer(unknown=(self._fault,))
+        uncounted = tuple(f"{what}: {how}" for what, _, how in _only_at_import(compared, most=None))
+        excused = self._excused_lines(found)
+        found = [find for find in found if self._excuse(find) is None]
         unknown = [
             *(
                 _CHANGED_AT_IMPORT.format(what=what, them=them, how=how)
-                for what, them, how in _only_at_import(changed)
+                for what, them, how in _only_at_import(found)
             ),
             *(use["unheard"] or ()),
         ]
-        changed = [find for find in changed if "unreached" not in find]
+        changed = [find for find in found if "unreached" not in find]
         if not changed:
-            uncounted = [f"{what}: {how}" for what, _, how in _only_at_import(compared, most=None)]
-            return UndeclaredAnswer(unknown=tuple(unknown), uncounted=tuple(uncounted))
+            return UndeclaredAnswer(unknown=tuple(unknown), uncounted=uncounted, excused=excused)
         shown = _names_of(changed)
         who = (
             "an import or an earlier stage in its worker"
@@ -712,9 +726,30 @@ class Asker:
             else "the result"
         )
         them = "it" if len(changed) == 1 else "them"
-        is_open = all(find["answer"] is None and "link" in find["question"] for find in changed)
-        what = f"nobody can tell whether {shown} changed" if is_open else f"{shown} changed"
-        return UndeclaredAnswer(f"{what}; {who} used {them}, and the stage does not declare {them}")
+        what = _what_changed(shown, changed)
+        return UndeclaredAnswer(
+            f"{what}; {who} used {them}, and the stage does not declare {them}",
+            uncounted=uncounted,
+            excused=excused,
+        )
+
+    def _excuse(self, find: UndeclaredFind) -> str | None:
+        """Why the settings excuse a change of what ``find`` asks about, None where they do not.
+        A file of the project can have a variable's name."""
+        name = _path_of(find["question"])
+        is_variable = "variable" in find["question"]
+        return self._excused.get(name) if is_variable != os.path.isabs(name) else None
+
+    def _excused_lines(self, found: list[UndeclaredFind]) -> tuple[str, ...]:
+        """A line for each name among the changes ``found`` that the settings excuse."""
+        finds = dict[str, list[UndeclaredFind]]()
+        for find in found:
+            if self._excuse(find) is not None:
+                finds.setdefault(_path_of(find["question"]), []).append(find)
+        return tuple(
+            _shown(f"{_what_changed(name, of)}; excused in the settings: {self._excused[name]}")
+            for name, of in finds.items()
+        )
 
     def settle(self, writes: DeferredWrites, state_db: state.StateDB) -> None:
         """Turn the ``undeclared_use`` a worker sends into the record that is kept, and add the
@@ -971,4 +1006,4 @@ def asker(
     """The ``Asker`` of a command that decides what a run does; None with the setting off."""
     if not config.get_watch_undeclared():
         return None
-    return Asker(project_root, store, pipeline)
+    return Asker(project_root, store, pipeline, config.get_excused())
