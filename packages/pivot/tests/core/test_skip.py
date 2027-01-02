@@ -1433,6 +1433,72 @@ def test_decide_keeps_a_result_of_which_not_all_is_known_and_says_so(
     assert decision.explanation["unknown"] == list(answer.unknown)
 
 
+_EXCUSED = "BUILD_ID changed; excused in the settings: only names the build"
+_AT_IMPORT = "the environment variable SEED: only the import of seeds used it"
+
+
+@pytest.mark.parametrize(
+    ("observed", "params", "changed", "outcome", "reason"),
+    [
+        pytest.param({}, _PARAMS, None, "skip", skip.UNCHANGED_REASON, id="skip"),
+        pytest.param(
+            {"restoration": _OUTPUTS_MATCH._replace(to_restore=[_OUT_REF])},
+            _PARAMS,
+            None,
+            "restore",
+            skip.RESTORE_REASON,
+            id="restore",
+        ),
+        pytest.param(
+            {"local": _helper_local_row()},
+            _CHANGED_PARAMS,
+            None,
+            "run_cache",
+            skip.LOCAL_RUN_CACHE_REASON,
+            id="run-cache",
+        ),
+        pytest.param(
+            {"restoration": _OUTPUTS_LOST},
+            _PARAMS,
+            None,
+            "run",
+            explain_mod.OUTPUTS_MISSING_REASON,
+            id="only-a-pull-brings-it-back",
+        ),
+        pytest.param({}, _PARAMS, _USED, "run", _USED, id="something-else-changed"),
+        pytest.param(
+            {"local": _helper_local_row()},
+            _CHANGED_PARAMS,
+            _USED,
+            "run",
+            _USED,
+            id="something-else-changed-that-a-stored-run-used",
+        ),
+    ],
+)
+def test_decide_names_what_is_excused_or_not_counted_and_decides_as_without_it(
+    observed: dict[str, Any], params: dict[str, Any], changed: str | None, outcome: str, reason: str
+) -> None:
+    """Steps 6 to 8: the reason stays what it is, and the explanation names both besides."""
+    answer = UndeclaredAnswer(changed, uncounted=(_AT_IMPORT,), excused=(_EXCUSED,))
+    observer = _Observer(_HASHES, undeclared=answer, **observed)
+
+    decision = skip.decide(_helper_stage(), _helper_last_lock(params=params), observer, force=False)
+
+    assert (decision.outcome, decision.reason) == (outcome, reason)
+    assert decision.explanation.get("uncounted") == [_AT_IMPORT]
+    assert decision.explanation.get("excused") == [_EXCUSED]
+
+
+def test_decide_says_nothing_of_an_excuse_that_it_did_not_need() -> None:
+    """The stage runs for another reason, and no result is asked about."""
+    observer = _Observer(_HASHES, undeclared=UndeclaredAnswer(excused=(_EXCUSED,)))
+    for lock_data, force in ((_helper_last_lock(params=_CHANGED_PARAMS), False), (None, True)):
+        decision = skip.decide(_helper_stage(), lock_data, observer, force=force)
+        assert decision.outcome == "run"
+        assert "excused" not in decision.explanation
+
+
 def test_decide_a_stage_that_a_pull_brings_back_says_what_is_not_known() -> None:
     """Step 7: `pivot verify --allow-missing` takes the result for current. The reason is why it
     runs where nobody pulls, and that is known."""

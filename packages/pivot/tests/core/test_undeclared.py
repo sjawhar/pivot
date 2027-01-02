@@ -99,9 +99,13 @@ def _helper_empty_answer(*_args: object, **_kwargs: object) -> str:
     return "{}"
 
 
-def _helper_asker(root: pathlib.Path, names: Sequence[str] = ("one",)) -> undeclared.Asker:
+def _helper_asker(
+    root: pathlib.Path,
+    names: Sequence[str] = ("one",),
+    excused: Mapping[str, str] | None = None,
+) -> undeclared.Asker:
     """The ``Asker`` of a project in which each stage of ``names`` reads ``data/raw/a.txt`` and
-    ``code.toml`` and writes ``data/skip/one.txt``."""
+    ``code.toml`` and writes ``data/skip/one.txt``, and whose settings excuse ``excused``."""
     stage = helpers.registry_stage_info(_helper_asker)
     stage["deps"] = {"a": helpers.artifact_ref("a.txt", tag=ArtifactTag.INPUT)}
     stage["outs"] = [helpers.artifact_ref("skip/one")]
@@ -111,7 +115,7 @@ def _helper_asker(root: pathlib.Path, names: Sequence[str] = ("one",)) -> undecl
     pipeline: Any = std_types.SimpleNamespace(
         list_stages=lambda: list(stages), get_stage=stages.__getitem__
     )
-    return undeclared.Asker(root, store, pipeline)
+    return undeclared.Asker(root, store, pipeline, excused or {})
 
 
 @pytest.fixture
@@ -197,6 +201,127 @@ def test_change_names_what_changed(
     assert asker.change(uses, "this", db, []) == UndeclaredAnswer(reason, unknown)
     assert asker.change(uses, "other", db, []) == UndeclaredAnswer()
     assert asker.change(uses, "a result nobody watched", db, []) == undeclared.NO_RECORD
+
+
+_A_CHANGED = "a changed; the result used it, and the stage does not declare it"
+_LEVEL_EXCUSED = "LEVEL changed; excused in the settings: only names the build"
+_LOG_EXCUSED = "/else/log changed; excused in the settings: only goes into the log"
+
+
+@pytest.mark.parametrize(
+    ("finds", "changed", "excused"),
+    [
+        pytest.param([_helper_find("LEVEL")], None, (_LEVEL_EXCUSED,), id="a-variable"),
+        pytest.param([_helper_find("/else/log")], None, (_LOG_EXCUSED,), id="an-outside-file"),
+        pytest.param(
+            [_helper_find("/else/log"), _helper_find("LEVEL", carried=True)],
+            None,
+            (_LOG_EXCUSED, _LEVEL_EXCUSED),
+            id="both",
+        ),
+        pytest.param(
+            [_helper_find("LEVEL"), _helper_find("a")],
+            _A_CHANGED,
+            (_LEVEL_EXCUSED,),
+            id="one-of-two-is-excused",
+        ),
+        pytest.param([_helper_find("LEVEL", "now")], None, (), id="it-did-not-change"),
+        pytest.param(
+            [
+                _helper_find("/else/log"),
+                UndeclaredFind(question={"dir": "/else/log"}, answer="then", carried=False),
+            ],
+            None,
+            (_LOG_EXCUSED,),
+            id="two-questions-about-one-path",
+        ),
+        pytest.param(
+            [UndeclaredFind(question={"link": "/else/log"}, answer=None, carried=False)],
+            None,
+            (f"nobody can tell whether {_LOG_EXCUSED}",),
+            id="nobody-can-tell",
+        ),
+        pytest.param(
+            [UndeclaredFind(question={"file": "LEVEL"}, answer="then", carried=False)],
+            "LEVEL changed; the result used it, and the stage does not declare it",
+            (),
+            id="a-file-of-the-project-with-the-name-of-the-variable",
+        ),
+        pytest.param(
+            [_helper_find("/else/log.old")],
+            "/else/log.old changed; the result used it, and the stage does not declare it",
+            (),
+            id="a-path-that-begins-alike",
+        ),
+    ],
+)
+def test_change_of_what_the_settings_excuse_is_named_and_starts_nothing(
+    tmp_path: pathlib.Path,
+    db: state.StateDB,
+    monkeypatch: pytest.MonkeyPatch,
+    finds: list[UndeclaredFind],
+    changed: str | None,
+    excused: tuple[str, ...],
+) -> None:
+    """What nobody knows is said as without the excuse, and the record stays as it is."""
+    _helper_engine(monkeypatch, dict.fromkeys(("LEVEL", "a", "/else/log", "/else/log.old"), "now"))
+    reasons = {"LEVEL": "only names the build", "/else/log": "only goes into the log"}
+    asker = _helper_asker(tmp_path, excused=reasons)
+    use = UndeclaredUse(result="this", finds=finds, unheard=["a program"])
+
+    unknown = ("a program",) if changed is None else ()
+    answer = asker.change([use], "this", db, [])
+    assert answer == UndeclaredAnswer(changed, unknown, excused=excused)
+    assert [_helper_settled(asker, db, find)[0] for find in finds] == [[find] for find in finds]
+    without = _helper_asker(tmp_path).change([use], "this", db, [])
+    assert (without.changed is None, without.excused) == (finds[0]["answer"] == "now", ())
+
+
+@pytest.mark.parametrize("answer", ["then", "now"])
+def test_excuse_of_what_only_an_import_used_takes_the_doubt_away_and_leaves_it_named(
+    tmp_path: pathlib.Path, db: state.StateDB, monkeypatch: pytest.MonkeyPatch, answer: str
+) -> None:
+    _helper_engine(monkeypatch, {"LEVEL": "now", "SEED": "now"})
+    finds = [_helper_find("LEVEL", answer), _helper_find("SEED", "now")]
+    for find in finds:
+        find["unreached"] = ["seeds"]
+    uses = [UndeclaredUse(result="this", finds=finds, unheard=["a program"])]
+
+    asker = _helper_asker(tmp_path, excused={"LEVEL": "only names the build"})
+    found = asker.change(uses, "this", db, [])
+    assert found.excused == ((_LEVEL_EXCUSED,) if answer == "then" else ())
+    assert (found.changed, found.unknown) == (None, ("a program",))
+    (uncounted,) = found.uncounted
+    assert uncounted.startswith("the environment variable LEVEL, the environment variable SEED: ")
+
+    without = _helper_asker(tmp_path).change(uses, "this", db, [])
+    assert without.uncounted == found.uncounted
+    assert ("LEVEL" in without.unknown[0]) == (answer == "then")
+
+
+def test_use_that_only_an_import_had_is_named_where_the_stage_runs_for_another(
+    tmp_path: pathlib.Path, db: state.StateDB, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _helper_engine(monkeypatch, {"LEVEL": "now", "SEED": "now"})
+    seed = _helper_find("SEED", "now")
+    seed["unreached"] = ["seeds"]
+    use = UndeclaredUse(result="this", finds=[_helper_find("LEVEL"), seed], unheard=[])
+    answer = _helper_asker(tmp_path).change([use], "this", db, [])
+    assert answer.changed is not None and "LEVEL" in answer.changed
+    (uncounted,) = answer.uncounted
+    assert uncounted.startswith("the environment variable SEED: ")
+
+
+def test_excuse_hides_the_password_of_a_url(
+    tmp_path: pathlib.Path, db: state.StateDB, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every command prints it, and the state database of none keeps it."""
+    _helper_engine(monkeypatch, {"LEVEL": "now"})
+    asker = _helper_asker(tmp_path, excused={"LEVEL": "as in https://me:word@host/page"})
+    use = UndeclaredUse(result="this", finds=[_helper_find("LEVEL")], unheard=[])
+    assert asker.change([use], "this", db, []).excused == (
+        "LEVEL changed; excused in the settings: as in https://***@host/page",
+    )
 
 
 def test_result_is_named_by_its_outputs_too() -> None:
@@ -455,7 +580,7 @@ def test_link_above_many_inputs_is_followed_once_per_decision(
     pipeline: Any = std_types.SimpleNamespace(
         list_stages=lambda: ["one"], get_stage={"one": stage}.__getitem__
     )
-    asker = undeclared.Asker(tmp_path, helpers.workspace_store(tmp_path, bindings), pipeline)
+    asker = undeclared.Asker(tmp_path, helpers.workspace_store(tmp_path, bindings), pipeline, {})
     use = UndeclaredUse(result="this", finds=[], unheard=[])
     asker.change([use], "this", db, [])
 

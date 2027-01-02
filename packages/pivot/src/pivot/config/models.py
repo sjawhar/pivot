@@ -1,5 +1,7 @@
 import collections.abc
 import enum
+import os
+import pathlib
 import re
 from typing import Annotated, Any, Self, cast
 
@@ -196,6 +198,30 @@ def _normalize_resource_name(name: str) -> str:
 _ENTRY_KEY = pydantic.TypeAdapter(str)
 
 
+def _excuse_reason(value: object) -> object:
+    """Refuse an excuse that gives no reason, as ``BUILD_ID:`` alone does."""
+    if value is None or isinstance(value, str) and not value.strip():
+        raise ValueError("the reason is missing: say why a change of it starts no stage")
+    return value
+
+
+def _excused_name_error(name: str, root: pathlib.Path | None) -> str | None:
+    """Why ``name`` cannot be excused in the project at ``root``, None where it can. A path is
+    compared as it is written: Pivot names what lies below the root by its relative path, and
+    everything else by its absolute one (``undeclared.Asker``)."""
+    if not os.path.isabs(name):
+        if name and not any(sign in name for sign in "/.="):
+            return None
+        return (
+            f"{name!r} names neither a variable nor an absolute path; name a file of the project "
+            + "in .pivotignore"
+        )
+    path = os.path.normpath(name)
+    if root is not None and pathlib.Path(path).is_relative_to(root):
+        return f"{name} lies in the project: name it in .pivotignore instead"
+    return None if path == name else f"pivot names this path another way: write {path}"
+
+
 def entry_name(field: str, key: object) -> str | None:
     """The name the model gives the key ``key`` of an entry of its mapping field ``field``: the
     key's text as pydantic's ``str`` conversion gives it (``_ENTRY_KEY``), a resource's then
@@ -224,6 +250,20 @@ class PivotConfig(pydantic.BaseModel):
     )
     default_remote: str = ""
     remotes: dict[str, str] = pydantic.Field(default_factory=dict)
+    excused: dict[str, Annotated[str, pydantic.BeforeValidator(_excuse_reason)]] = pydantic.Field(
+        default_factory=dict
+    )
+
+    @pydantic.field_validator("excused")
+    @classmethod
+    def validate_excused(cls, v: dict[str, str], info: pydantic.ValidationInfo) -> dict[str, str]:
+        """Refuse a name that no comparison uses. The project's root comes as the ``root`` of the
+        validation's context."""
+        for name in v:
+            error = _excused_name_error(name, info.context["root"] if info.context else None)
+            if error is not None:
+                raise ValueError(error)
+        return v
 
     @pydantic.field_validator("remotes")
     @classmethod
@@ -239,7 +279,7 @@ class PivotConfig(pydantic.BaseModel):
                 raise ValueError(f"Remote '{name}': {e}") from None
         return v
 
-    @pydantic.field_validator("resources", "remotes", mode="before")
+    @pydantic.field_validator("resources", "remotes", "excused", mode="before")
     @classmethod
     def bound_key_locations(cls, value: Any) -> Any:
         """Keep invalid doubled keys invalid without expanding pydantic's error locations."""
@@ -305,19 +345,22 @@ CONFIG_KEY_DESCRIPTIONS: dict[str, str] = {
     "diff.max_rows": "Max rows for diff operations",
     "resources": "Scheduler resource capacities",
     "default_remote": "Default remote name",
+    "excused": "Variables, and files outside the project by absolute path, whose change starts no "
+    + "stage with core.watch_undeclared on, each with the reason (excused.BUILD_ID)",
 }
 
-# Keys that can be set via CLI (excludes dynamic remotes.* pattern)
+# Keys that can be set via CLI (excludes the dynamic remotes.* and excused.* patterns)
 _KNOWN_KEYS = frozenset(CONFIG_KEY_DESCRIPTIONS.keys())
 
 
 def is_valid_key(key: str) -> bool:
-    """Check if a config key is valid (known key or valid remotes.* pattern)."""
+    """Check if a config key is valid (known key, or valid remotes.* or excused.* pattern). A name
+    that cannot be excused is one here too, so that `pivot config unset` removes it."""
     if key in _KNOWN_KEYS:
         return True
     if key.startswith(_REMOTES_PREFIX):
         return remote_name_error(key[len(_REMOTES_PREFIX) :]) is None
-    return False
+    return key.startswith(config_files.EXCUSED_PREFIX) and key != config_files.EXCUSED_PREFIX
 
 
 def get_config_default(key: str) -> ConfigValue:
@@ -332,7 +375,7 @@ def get_config_default(key: str) -> ConfigValue:
 
     if len(parts) == 2:
         section, subkey = parts
-        if section == "remotes":
+        if section in ("remotes", "excused"):
             return None
         if hasattr(defaults, section):
             section_obj = getattr(defaults, section)
@@ -371,8 +414,10 @@ def _refused(key: str, error: pydantic.ValidationError) -> exceptions.ConfigVali
     return exceptions.ConfigValidationError(f"'{key}': {msg}")
 
 
-def validate_config_value(key: str, value: Any) -> ConfigValue:
-    """Validate with the config model and return plain values, keeping stricter writer rules."""
+def validate_config_value(key: str, value: Any, *, root: pathlib.Path | None = None) -> ConfigValue:
+    """Validate with the config model and return plain values, keeping stricter writer rules.
+    ``root`` is the root of the project that will read it, where there is one: nothing below it can
+    be excused."""
     if key.startswith(_REMOTES_PREFIX):
         name_error = remote_name_error(key[len(_REMOTES_PREFIX) :])
         if name_error is not None:
@@ -407,7 +452,7 @@ def validate_config_value(key: str, value: Any) -> ConfigValue:
         nested = {part: nested}
     try:
         with gc_guard.pause_gc():
-            config = PivotConfig.model_validate(nested)
+            config = PivotConfig.model_validate(nested, context={"root": root})
     except pydantic.ValidationError as e:
         if key in _INT_VALIDATION_SPECS:
             raise exceptions.ConfigValidationError(

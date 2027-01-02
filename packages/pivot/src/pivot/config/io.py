@@ -593,7 +593,9 @@ def _shown_remote(value: object) -> str:
             return display.remote_value_kind(value)
 
 
-def _invalid_entries(field: str, mapping: dict[object, object]) -> list[_Refusal]:
+def _invalid_entries(
+    field: str, mapping: dict[object, object], root: pathlib.Path
+) -> list[_Refusal]:
     """Each refusal of an entry of the mapping field ``field`` the model validates alone, in
     mapping order, located at ``(field, <key>)`` with the entry's own key object; empty when the
     model refuses no entry alone (a rule over several entries, such as a resource declared twice).
@@ -608,7 +610,7 @@ def _invalid_entries(field: str, mapping: dict[object, object]) -> list[_Refusal
     for key, value in mapping.items():
         try:
             with gc_guard.pause_gc():
-                models.PivotConfig.model_validate({field: {key: value}})
+                models.PivotConfig.model_validate({field: {key: value}}, context={"root": root})
         except pydantic.ValidationError as error:
             for detail in error.errors():
                 location = detail["loc"]
@@ -702,7 +704,9 @@ def _format_config_validation_error(
         field = location[0] if location else None
         if field in _MAPPING_FIELDS and isinstance(mapping := merged[field], dict):
             if field not in entries_stand:
-                invalid = _invalid_entries(field, cast("dict[object, object]", mapping))
+                invalid = _invalid_entries(
+                    field, cast("dict[object, object]", mapping), _root_of(project_path)
+                )
                 entries_stand[field] = bool(invalid)
                 refusals.extend(invalid)
             if entries_stand[field]:
@@ -816,6 +820,11 @@ def read_config_files() -> ConfigFiles:
     return ConfigFiles(global_file, project_file, _kept_entries(global_file, project_file))
 
 
+def _root_of(project_path: pathlib.Path) -> pathlib.Path:
+    """The root of the project whose config file ``project_path`` is (``get_local_config_path``)."""
+    return project_path.parent.parent
+
+
 def _without_state_dir(data: dict[str, Any]) -> dict[str, Any]:
     """A global config file's ``data`` as the merge reads it: without ``core.state_dir``, which
     has no effect there, in a new dict sharing every other value, or ``data`` itself when it holds
@@ -843,7 +852,9 @@ def merged_config(global_file: ConfigFile, project_file: ConfigFile) -> models.P
     merged = deep_merge(merged, project_data, source=project_path)
     try:
         with gc_guard.pause_gc():
-            return models.PivotConfig.model_validate(merged)
+            return models.PivotConfig.model_validate(
+                merged, context={"root": _root_of(project_path)}
+            )
     except pydantic.ValidationError as e:
         error = e
     # Worded and raised after the `try` statement, so pydantic's error, whose text holds every URL
@@ -1488,6 +1499,12 @@ def get_watch_undeclared() -> bool:
     """Whether Pivot records what each stage uses without declaring it, and runs the stage again
     when that changed (``core.watch_undeclared``)."""
     return get_merged_config().core.watch_undeclared
+
+
+def get_excused() -> dict[str, str]:
+    """The variables, and the files outside the project by absolute path, whose change runs no
+    stage again under ``core.watch_undeclared``, each with the reason (``excused``)."""
+    return dict(get_merged_config().excused)
 
 
 def get_keyed_index_distributions() -> frozenset[str]:

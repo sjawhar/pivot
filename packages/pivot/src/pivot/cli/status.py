@@ -636,6 +636,8 @@ def _output_explain_json(
                 stage_data["unknown"] = exp["unknown"]
             if "uncounted" in exp:
                 stage_data["uncounted"] = exp["uncounted"]
+            if "excused" in exp:
+                stage_data["excused"] = exp["excused"]
             if "source" in exp:
                 stage_data["source"] = exp["source"]
             stages.append(stage_data)
@@ -825,6 +827,8 @@ def _print_pipeline_section(pipeline_status: list[PipelineStatusInfo], verbose: 
         if s["status"] == PipelineStatus.CACHED and "unknown" in s
     )
     for line in console.not_known_lines(unknown, "cached"):
+        click.echo(line)
+    for line in display.noted_lines(s["excused"] for s in pipeline_status if "excused" in s):
         click.echo(line)
     click.echo()
 

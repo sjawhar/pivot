@@ -536,14 +536,16 @@ JSON adds `outcome` and `run_key` without removing existing fields:
 
 - `status --json` and `status --explain --json` keep a `stages` array. Each
   decided row includes the two fields after `upstream_stale`, before optional
-  `recovery`, `unknown`, `uncounted` and `source`. `unknown` is there only with
+  `recovery`, `unknown`, `uncounted`, `excused` and `source`. `unknown` is there only with
   `core.watch_undeclared` on, for a stage that is kept, or that has the outcome
   `run` and a `recovery` because it only needs a pull, although nobody knows
   whether something else its result used changed: the list of the reasons
   ([What is not known](../concepts/caching.md#what-is-not-known)). `uncounted`, in
   `status --explain --json` alone, lists what the import of a module used whose
   change does not run the stage
-  ([What only an import used](../concepts/caching.md#what-only-an-import-used)). Status remains `cached` for `skip`, `restore` and
+  ([What only an import used](../concepts/caching.md#what-only-an-import-used)). `excused` is there where
+  something changed that the settings excuse: a line for each, with the reason
+  ([What the settings excuse](../concepts/caching.md#what-the-settings-excuse)). Status remains `cached` for `skip`, `restore` and
   `run_cache`, and `stale` for `run`, `cannot_run` and `waits`; a stage whose
   step fails after its decision is `stale` whatever outcome it keeps, as a
   `cannot_run` stage is. A mapped stage
@@ -554,7 +556,7 @@ JSON adds `outcome` and `run_key` without removing existing fields:
   stage it is mapped over.
 - `repro --dry-run --json` and `run --dry-run --json` print one object whose
   `stages` is a mapping from stage names to objects with `would_run`, `reason`,
-  `outcome` and `run_key`, then optional `waits_on`, `unknown`, `uncounted` and `source`. `would_run`
+  `outcome` and `run_key`, then optional `waits_on`, `unknown`, `uncounted`, `excused` and `source`. `would_run`
   is true for `run`, `cannot_run` and `waits`, and for a stage whose step fails
   after its decision whatever outcome it keeps; no stage is actually run. A
   mapped stage the run fails has the outcome `cannot_run`, and one blocked
@@ -564,7 +566,8 @@ JSON adds `outcome` and `run_key` without removing existing fields:
   a mapped stage expands, so a listed removal may not happen; with
   `--keep-going` it does.
 - Execution's `repro --json` and `run --json` emit `stage_complete` JSONL
-  events with `outcome` and `run_key` after `reason` when a decision was made.
+  events with `outcome` and `run_key` after `reason` when a decision was made, then `excused`
+  where the decision excused something.
   JSONL schema version stays **4**.
 
 The fields are absent where no stage decision was made: orphaned rows,
@@ -1756,6 +1759,9 @@ pivot config set cache.dir /shared/cache --global
 # Set max parallel workers
 pivot config set core.max_workers 8
 
+# With core.watch_undeclared on, a change of this variable starts no stage
+pivot config set excused.BUILD_ID "only names the build"
+
 # Hash installed files of these package-index distributions
 pivot config set core.keyed_index_distributions task-cuts,task-package
 ```
@@ -1803,6 +1809,7 @@ pivot config unset default_remote
 | `core.state_dir` | Where Pivot keeps lock files, the state database, the default cache, the RPC socket, secret keys and plot galleries. Set it in the project's `.pivot/config.yaml`; a global value is ignored with a warning, and `config set --global core.state_dir` is refused. Two projects must never point at the same directory | `.pivot` |
 | `core.keyed_index_distributions` | Distribution names whose package-index installs get installed-file `dist:` keys, just like git or local installs; see below | `[]` |
 | `core.watch_undeclared` | Run a stage again when a file or an environment variable changed that it used and does not declare ([What a stage uses and does not declare](../concepts/caching.md#what-a-stage-uses-and-does-not-declare)) | `false` |
+| `excused` | Environment variables, and files outside the project by their absolute path, whose change starts no stage with `core.watch_undeclared` on, each with the reason, which the output names: `excused.BUILD_ID`. A line without a reason, or with a path in the project, is refused ([What the settings excuse](../concepts/caching.md#what-the-settings-excuse)) | `{}` |
 | `resources` | Scheduler resource capacities | `{}` |
 | `remote.jobs` | Parallel transfer jobs | `20` |
 | `remote.retries` | Transfer retry count | `10` |

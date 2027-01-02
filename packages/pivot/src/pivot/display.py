@@ -23,6 +23,7 @@ shows that view. Any other message is outside text as a whole: its line breaks a
 
 from __future__ import annotations
 
+import collections
 import collections.abc
 import contextvars
 import enum
@@ -648,6 +649,22 @@ def safe_line(text: str) -> str:
     to print to a terminal: every control character escaped, line breaks included, even in a
     composed message, then URL credentials hidden."""
     return redact_url_credentials(escape_control(text))
+
+
+def noted_lines(
+    stages: collections.abc.Iterable[collections.abc.Iterable[str]], *, heading: str = ""
+) -> list[str]:
+    """What a listing prints of the notes on its stages' decisions, each stage's given as its own
+    lines (``StageExplanation``'s ``excused`` or ``uncounted``): each line once, with the number of
+    its stages where that is more than one, below ``heading`` where the lines do not say themselves
+    what they are. A reason decides; a note only says what was left out of it."""
+    counts = collections.Counter(line for lines in stages for line in dict.fromkeys(lines))
+    indent = "    " if heading else "  "
+    lines = [
+        f"{indent}{safe_line(line)}" + (f" ({count} stages)" if count > 1 else "")
+        for line, count in counts.items()
+    ]
+    return [f"  {heading}", *lines] if heading and lines else lines
 
 
 def safe_message(text: str) -> str:
