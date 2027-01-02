@@ -634,6 +634,8 @@ def _output_explain_json(
                 stage_data["recovery"] = exp["recovery"]
             if "unknown" in exp:
                 stage_data["unknown"] = exp["unknown"]
+            if "uncounted" in exp:
+                stage_data["uncounted"] = exp["uncounted"]
             if "source" in exp:
                 stage_data["source"] = exp["source"]
             stages.append(stage_data)
