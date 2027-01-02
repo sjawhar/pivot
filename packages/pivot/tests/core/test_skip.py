@@ -16,6 +16,7 @@ from pivot import (
     decision_inputs,
     exceptions,
     loaders,
+    lock_record,
     parameters,
     run_history,
     skip,
@@ -225,6 +226,33 @@ def test_pivot_compares_where_the_engine_is_not_installed(monkeypatch: pytest.Mo
     )
 
     assert (result["changed"], result["reason"]) == (True, "Code changed")
+
+
+def _helper_no_answer(*_: object) -> str:
+    return "no answer"
+
+
+def test_pivot_compares_where_the_engine_has_a_fault(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Which one warning says, whatever the number of stages."""
+    python = pytest.importorskip("incremental_python", reason="the group `watch` is not installed")
+    monkeypatch.setattr(config, "get_watch_undeclared", lambda: True)
+    monkeypatch.setattr(python, "holds_now", _helper_no_answer)
+    lock_record.warn_unasked.cache_clear()
+
+    for code, reason in [("another", "Code changed"), ("abc123", "")]:
+        result = skip.check_stage(
+            lock_data=_helper_make_lock_data(),
+            fingerprint={"func:main": code},
+            params={"lr": 0.01},
+            dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
+            out_paths=[_id("stage", "output")],
+        )
+        assert (result["changed"], result["reason"]) == (bool(reason), reason)
+    (told,) = caplog.messages
+    assert "JSONDecodeError" in told
+    assert "It decides as it does with the setting off" in told
 
 
 def test_force_with_no_changes() -> None:

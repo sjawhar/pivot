@@ -20,7 +20,7 @@ import cloudpickle
 import loky
 
 import pivot
-from pivot import config, display, exceptions, ignore, types, view_finder
+from pivot import config, display, exceptions, ignore, lock_record, types, view_finder
 from pivot.storage import cache, run_writes
 from pivot.types import FileHashEntry, UndeclaredAnswer, UndeclaredFind, UndeclaredUse
 
@@ -56,10 +56,6 @@ _UNWATCHED: Final = (
 _UNHEARD: Final = (
     "core.watch_undeclared is on, and %s. The stages run, a later change of something that only "
     "these used will not run them again, and `pivot status` names them as not known."
-)
-_UNASKED: Final = (
-    "core.watch_undeclared is on, and pivot cannot tell whether something a stage used without "
-    "declaring it has changed: %s. It decides as it does with the setting off."
 )
 NO_RECORD: Final = UndeclaredAnswer(
     unknown=("nobody watched the run that made this result, or its record is not here",)
@@ -175,11 +171,13 @@ def _changed(
     told = json.loads(
         incremental_python.holds_now(root, json.dumps(held), json.dumps(today), key=_KEY)
     )
+    changed: list[tuple[dict[str, Any], _Answer, _Answer]] = (
+        [] if "use" in told else told["changed"]
+    )
     # The engine keeps the order of the questions
     rest = iter(finds)
     return [
-        next(find for find in rest if find["question"] == question)
-        for question, _, _ in told.get("changed", [])
+        next(find for find in rest if find["question"] == question) for question, _, _ in changed
     ]
 
 
@@ -688,7 +686,7 @@ class Asker:
         except Exception as error:  # noqa: BLE001 - a fault of the engine never fails a stage
             why = f"{type(error).__name__}: {error}"
             self._fault = _shown(f"pivot cannot compare what it used: {why}")
-            _logger.warning(_UNASKED, why)
+            lock_record.warn_unasked(why)
             return UndeclaredAnswer(unknown=(self._fault,))
         if not changed:
             return UndeclaredAnswer(unknown=tuple(use["unheard"] or ()))

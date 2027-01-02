@@ -663,8 +663,9 @@ After a stage returns, Pivot:
    created it (each file of a directory output)
 3. Once every output is written, replaces each previous output with its new one.
    One that is a hard link into the cache and has the same content stays as it
-   is, a directory output where all that is in it is the same. With another first
-   entry in `cache.checkout_mode` than `hardlink`, each output is replaced
+   is, a directory output where all that is in it is the same. With
+   `--no-commit`, or with another first entry in `cache.checkout_mode` than
+   `hardlink`, each output is replaced
 4. Hashes each file and copies it into `<state dir>/cache/` (except metrics)
 5. Records the hashes in the stage's lock file under `<state dir>/stages/`
 

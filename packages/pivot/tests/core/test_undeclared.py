@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from pivot import config, exceptions, undeclared
+from pivot import config, exceptions, lock_record, undeclared
 from pivot.storage import cache, run_writes, state
 from pivot.types import (
     ArtifactTag,
@@ -102,6 +102,10 @@ def _helper_fault(*_args: object, **_kwargs: object) -> None:
 
 def _helper_no_answer(*_args: object, **_kwargs: object) -> str:
     return "[]"
+
+
+def _helper_empty_answer(*_args: object, **_kwargs: object) -> str:
+    return "{}"
 
 
 def _helper_asker(root: pathlib.Path, names: Sequence[str] = ("one",)) -> undeclared.Asker:
@@ -218,7 +222,8 @@ def test_result_is_named_by_its_outputs_too() -> None:
     ("holds_now", "why"),
     [
         pytest.param(_helper_fault, "a fault of the engine", id="it-raises"),
-        pytest.param(_helper_no_answer, "'list' object", id="it-answers-something-else"),
+        pytest.param(_helper_no_answer, "TypeError", id="it-answers-something-else"),
+        pytest.param(_helper_empty_answer, "KeyError", id="it-answers-nothing"),
     ],
 )
 def test_fault_of_the_engine_decides_as_with_the_setting_off(
@@ -231,6 +236,7 @@ def test_fault_of_the_engine_decides_as_with_the_setting_off(
 ) -> None:
     _helper_engine(monkeypatch)
     monkeypatch.setattr("incremental_python.holds_now", holds_now)
+    lock_record.warn_unasked.cache_clear()
     asker = _helper_asker(tmp_path)
 
     uses = [UndeclaredUse(result="this", finds=[_helper_find("a")], unheard=[])]

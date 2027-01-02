@@ -813,7 +813,7 @@ def check_stage(
     code or a rerun mark, params, a dependency, output paths and unavailable reads each win.
 
     With ``core.watch_undeclared`` on and its packages installed, the engine says what changed
-    (``lock_record.changes``), and Pivot compares nothing itself.
+    (``lock_record.changes``), and Pivot compares only where the engine has a fault.
 
     ``decide`` passes ``unavailable_reads`` for the lock it passes, and reads the stage's
     run-cache rows only after this returns changed=True.
@@ -825,17 +825,23 @@ def check_stage(
         return ChangeDecision(changed=True, reason=current_mark or "No previous run")
 
     without_bits = records_no_executable_bits(lock_data)
+    told: lock_record.Changes | None = None
     if config.get_watch_undeclared() and lock_record.has_engine():
-        holds, code_changes, param_changes, dep_changes, out_changed = lock_record.changes(
-            lock_data,
-            fingerprint,
-            params,
-            dep_hashes,
-            out_paths,
-            source_trusted=current_mark is None,
-            reads_available=unavailable_reads is None,
-            bits_recorded=not without_bits,
-        )
+        try:
+            told = lock_record.changes(
+                lock_data,
+                fingerprint,
+                params,
+                dep_hashes,
+                out_paths,
+                source_trusted=current_mark is None,
+                reads_available=unavailable_reads is None,
+                bits_recorded=not without_bits,
+            )
+        except lock_record.EngineError as fault:  # which never fails a stage
+            lock_record.warn_unasked(str(fault))
+    if told is not None:
+        holds, code_changes, param_changes, dep_changes, out_changed = told
     else:
         code_changes = diff_code_manifests(lock_data["code_manifest"], fingerprint)
         param_changes = diff_params(lock_data["params"], params)

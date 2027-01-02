@@ -1316,8 +1316,9 @@ A stage that writes to one of its own inputs, itself or through a program it sta
 every time for this reason, even if it writes the same bytes. Let it write to a copy.
 
 A new link to a cached file moves the file's change time, and each checkout that shares the
-cache makes such links. Pivot reads a linked input again if that is all that moved. Files that
-`.pivotignore` leaves out of an input directory don't count.
+cache makes such links. Pivot reads a linked input again if only that time and the number of the
+file's links moved. If a link was replaced by a new one, the number is the same, and the result is
+not reused. Files that `.pivotignore` leaves out of an input directory don't count.
 
 Pivot doesn't see:
 

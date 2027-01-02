@@ -10,8 +10,10 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
+import tempfile
 from typing import TYPE_CHECKING
 
 import pytest
@@ -22,6 +24,7 @@ from tests import helpers
 
 if TYPE_CHECKING:
     import multiprocessing as mp
+    from collections.abc import Generator
 
     from pivot.types import OutputMessage
 
@@ -316,6 +319,58 @@ def test_an_output_made_again_is_linked_as_the_configuration_says(
 
     assert made.is_symlink() == (mode == "symlink")
     assert made.is_symlink() or (made.stat().st_nlink == 1 and os.access(made, os.W_OK))
+
+
+def test_an_output_of_a_run_that_commits_nothing_can_be_edited(tmp_path: pathlib.Path) -> None:
+    """``pivot commit`` records what it then is. An edit of the link would be one of the cache."""
+    root = _helper_project(tmp_path, "pass", "pass")
+    made = root / "data" / "p" / "make.dat"
+    _ = _helper_pivot(root, "repro")
+    assert made.stat().st_nlink > 1, "it is a hard link"
+
+    _ = _helper_pivot(root, "repro", "--force", "--no-commit")
+
+    assert made.stat().st_nlink == 1
+    assert os.access(made, os.W_OK)
+
+
+def test_a_directory_of_a_run_that_commits_nothing_can_be_edited(tmp_path: pathlib.Path) -> None:
+    root, _ = _helper_directory(tmp_path)
+
+    _ = _helper_pivot(root, "repro", "--force", "--no-commit")
+
+    made = root / "data" / "p" / "make.dat"
+    assert _helper_looks(made) == {}
+    assert all(os.access(one, os.W_OK) for one in made.rglob("*"))
+
+
+@pytest.fixture
+def other_device(tmp_path: pathlib.Path) -> Generator[pathlib.Path]:
+    shm = pathlib.Path("/dev/shm")
+    if not os.access(shm, os.W_OK) or shm.stat().st_dev == tmp_path.stat().st_dev:
+        pytest.skip("no writable directory on another device than the project's")
+    made = pathlib.Path(tempfile.mkdtemp(dir=shm))
+    try:
+        yield made
+    finally:
+        shutil.rmtree(made, ignore_errors=True)
+
+
+def test_an_output_made_again_is_no_link_into_a_cache_of_before(
+    tmp_path: pathlib.Path, other_device: pathlib.Path
+) -> None:
+    """A commit takes what it cannot link from the cache of now for the copy that it would make."""
+    root = _helper_project(tmp_path, "pass", "pass")
+    made = root / "data" / "p" / "make.dat"
+    _ = _helper_pivot(root, "config", "set", "cache.checkout_mode", "hardlink,copy")
+    _ = _helper_pivot(root, "repro")
+    assert made.stat().st_nlink > 1, "it is a hard link"
+    _ = _helper_pivot(root, "config", "set", "cache.dir", str(other_device))
+
+    _ = _helper_pivot(root, "repro", "--force")
+
+    assert made.read_bytes() == b"made"
+    assert made.stat().st_nlink == 1
 
 
 _A_DIRECTORY = """

@@ -5,8 +5,10 @@ the same, and which are not. Nothing here compares; ``skip.check_stage`` words w
 
 from __future__ import annotations
 
+import functools
 import json
-from typing import TYPE_CHECKING, Any, NamedTuple
+import logging
+from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 import xxhash
 
@@ -17,6 +19,13 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
 
     from pivot.types import ArtifactIdentity, HashInfo, LockData
+
+_logger = logging.getLogger(__name__)
+
+_UNASKED: Final = (
+    "core.watch_undeclared is on, and pivot cannot tell whether something a stage used without "
+    "declaring it has changed: %s. It decides as it does with the setting off."
+)
 
 type _Answer = str | bool | None
 # What is asked (its kind and its name), the run's answer and the one of now: a text, False where
@@ -35,6 +44,16 @@ def has_engine() -> bool:
     except ImportError:
         return False
     return True
+
+
+class EngineError(Exception):
+    """The engine raised an error, or what it said is no answer."""
+
+
+@functools.cache
+def warn_unasked(why: str) -> None:
+    """Say once why the engine cannot be asked: each stage would say it again."""
+    _logger.warning(_UNASKED, why)
 
 
 class Changes(NamedTuple):
@@ -61,6 +80,7 @@ def changes(  # noqa: PLR0913 - what a stage is made of
     """What changed between the run that wrote ``lock_data`` and now, as the engine says it. Each
     kind is in the order of its names. It is asked about everything at once first, and about each
     part only where that is not the same: in most stages nothing changed, and they have many parts.
+    Raises ``EngineError``.
 
     ``source_trusted`` is False where the code now cannot be told (``skip.rerun_mark_reason``),
     ``reads_available`` where an object the run read by hash is gone, and ``bits_recorded`` where
@@ -134,10 +154,13 @@ def _told(rows: list[_Row]) -> list[tuple[str, str, ChangeType]]:
 
     held = json.dumps([{"asked": [({"own": row[:2]}, row[2]) for row in rows]}])
     today = json.dumps([({"own": row[:2]}, row[3]) for row in rows])
-    told = json.loads(incremental_python.holds_now(".", held, today))
-    if "use" in told:
-        return []
-    return [(*question["own"], _how(then, now)) for question, then, now in told["changed"]]
+    try:
+        told = json.loads(incremental_python.holds_now(".", held, today))
+        if "use" in told:
+            return []
+        return [(*question["own"], _how(then, now)) for question, then, now in told["changed"]]
+    except Exception as error:
+        raise EngineError(f"{type(error).__name__}: {error}") from error
 
 
 def _rows[T](
