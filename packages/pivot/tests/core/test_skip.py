@@ -4,13 +4,24 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import sys
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import pydantic
 import pytest
 import yaml
 
-from pivot import decision_inputs, exceptions, loaders, parameters, run_history, skip, stage_def
+from pivot import (
+    config,
+    decision_inputs,
+    exceptions,
+    loaders,
+    lock_record,
+    parameters,
+    run_history,
+    skip,
+    stage_def,
+)
 from pivot import explain as explain_mod
 from pivot.remote import run_cache
 from pivot.storage import cache, disk, lock, stage_files, state
@@ -37,6 +48,14 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from pivot.types import DecisionOutcome
+
+
+@pytest.fixture(autouse=True, params=[False, True], ids=["pivot-compares", "engine-compares"])
+def _who_compares(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every decision is the same whoever compares: the engine does with the setting on."""
+    if request.param:
+        _ = pytest.importorskip("incremental_python", reason="the group `watch` is not installed")
+    monkeypatch.setattr(config, "get_watch_undeclared", lambda: bool(request.param))
 
 
 def _id(producer: str, key: str | None = None) -> ArtifactIdentity:
@@ -191,6 +210,49 @@ def test_nothing_changed_reports_no_change() -> None:
     assert result.get("code_changes", []) == []
     assert result.get("param_changes", []) == []
     assert result.get("dep_changes", []) == []
+
+
+def test_pivot_compares_where_the_engine_is_not_installed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``pivot commit`` decides as with the setting off; the other commands ask for the package."""
+    monkeypatch.setattr(config, "get_watch_undeclared", lambda: True)
+    monkeypatch.setitem(sys.modules, "incremental_python", None)  # an import of it fails
+
+    result = skip.check_stage(
+        lock_data=_helper_make_lock_data(),
+        fingerprint={"func:main": "another"},
+        params={"lr": 0.01},
+        dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
+        out_paths=[_id("stage", "output")],
+    )
+
+    assert (result["changed"], result["reason"]) == (True, "Code changed")
+
+
+def _helper_no_answer(*_: object) -> str:
+    return "no answer"
+
+
+def test_pivot_compares_where_the_engine_has_a_fault(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Which one warning says, whatever the number of stages."""
+    python = pytest.importorskip("incremental_python", reason="the group `watch` is not installed")
+    monkeypatch.setattr(config, "get_watch_undeclared", lambda: True)
+    monkeypatch.setattr(python, "holds_now", _helper_no_answer)
+    lock_record._warn_once.cache_clear()
+
+    for code, reason in [("another", "Code changed"), ("abc123", "")]:
+        result = skip.check_stage(
+            lock_data=_helper_make_lock_data(),
+            fingerprint={"func:main": code},
+            params={"lr": 0.01},
+            dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
+            out_paths=[_id("stage", "output")],
+        )
+        assert (result["changed"], result["reason"]) == (bool(reason), reason)
+    (told,) = caplog.messages
+    assert "JSONDecodeError" in told
+    assert "It decides as it does with the setting off" in told
 
 
 def test_force_with_no_changes() -> None:

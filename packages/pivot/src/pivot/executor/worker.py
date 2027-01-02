@@ -33,6 +33,7 @@ import queue
 import random
 import shutil
 import signal
+import stat
 import sys
 import threading
 import traceback
@@ -1400,6 +1401,9 @@ def _execute_stage(
                         project_state_dir,
                         project_root,
                         claims,
+                        linked_cache=(
+                            store.cache_dir if store.hard_links_outputs and not no_commit else None
+                        ),
                     )
                 output_paths = written["paths"]
                 used = undeclared.used(project_root, output_paths.values())
@@ -2461,6 +2465,8 @@ def _write_outputs_with_store(
     dependency_paths: collections_abc.Collection[pathlib.Path] = (),
     claims: ownership.StageClaims | None = None,
     state_dir: pathlib.Path | None = None,
+    *,
+    linked_cache: pathlib.Path | None = None,
 ) -> WrittenOutputs:
     """Write a stage's outputs so that a failure changes none of them.
 
@@ -2472,6 +2478,8 @@ def _write_outputs_with_store(
     output as the last run left it. ``claims`` (the stage's) decide which ``*.pvt`` files
     already in an output are the stage's, and record each one this run writes before it lands
     there. ``state_dir`` holds the restore locks under which each old output is removed.
+    ``linked_cache`` is the cache that this run's commit hard links outputs into, if it does: an
+    output that is the same again then stays (``_place_output``).
     """
     checked = {
         ref: _check_output_value(ref, value, project_root, dependency_paths)
@@ -2511,7 +2519,7 @@ def _write_outputs_with_store(
             written = _record_staged_members(staged, returned, output_paths, recorder)
         for ref in checked:
             paths[ref] = _place_output(
-                ref, staged[ref], store, claims, returned.get(ref), state_dir
+                ref, staged[ref], store, claims, returned.get(ref), state_dir, linked_cache
             )
             del staged[ref]
     finally:
@@ -2704,16 +2712,61 @@ def _place_output(
     claims: ownership.StageClaims | None,
     returned: ownership.StageMembers | None,
     state_dir: pathlib.Path | None,
+    linked_cache: pathlib.Path | None,
 ) -> pathlib.Path:
     """Replace ``ref``'s previous output with the one staged at ``staged_path``; return the
-    output's path."""
+    output's path. One that is the link into ``linked_cache`` that the commit would make of the
+    staged one stays: a new link would move the change time of the object, which other outputs
+    share, and a stage that reads one of these now would seem to have read a changed input
+    (``input_looks``)."""
     with undeclared.quiet():
+        previous = store.resolve_display_path(ref)
+        if linked_cache is not None and _is_linked_as(previous, staged_path, linked_cache):
+            store.refuse_output_replacement_at_write(ref, claims, returned)
+            with stage_io.PIVOT_IO:
+                cache.remove_output(staged_path)
+            return previous
         with stage_io.PIVOT_IO:
             output_path = store.prepare_output(ref, claims, returned, state_dir=state_dir)
         store.refuse_output_replacement_at_write(ref, claims, returned)
     with stage_io.PIVOT_IO:
         staged_path.replace(output_path)
     return output_path
+
+
+def _is_linked_as(
+    output_path: pathlib.Path, staged_path: pathlib.Path, cache_dir: pathlib.Path
+) -> bool:
+    """Whether the output is what was staged at ``staged_path``, and each of its files is the
+    object of ``cache_dir`` that holds the staged one's bytes. Of a directory, all that is in it.
+    No file is read where a name, a size or a mode is another one, as in most that changed."""
+    files = list[tuple[pathlib.Path, pathlib.Path]]()
+    left = [(output_path, staged_path)]
+    try:
+        while left:
+            old_path, new_path = left.pop()
+            old, new = os.lstat(old_path), os.lstat(new_path)
+            if stat.S_ISDIR(old.st_mode) and old.st_mode == new.st_mode:
+                names = os.listdir(old_path)
+                if sorted(names) != sorted(os.listdir(new_path)):
+                    return False
+                left += [(old_path / name, new_path / name) for name in names]
+                continue
+            is_shared = stat.S_ISREG(old.st_mode) and old.st_nlink > 1 and not old.st_mode & 0o222
+            is_alike = old.st_size == new.st_size and not (old.st_mode ^ new.st_mode) & stat.S_IXUSR
+            if not (is_shared and is_alike and stat.S_ISREG(new.st_mode)):
+                return False
+            files.append((old_path, new_path))
+        return all(_is_object_of(old_path, new_path, cache_dir) for old_path, new_path in files)
+    except OSError:
+        return False
+
+
+def _is_object_of(path: pathlib.Path, staged: pathlib.Path, cache_dir: pathlib.Path) -> bool:
+    """Whether ``path`` is the object that a commit of ``staged`` links, and still has its bytes."""
+    content, _ = cache.hash_file(staged)
+    cached = cache.get_cache_path(cache_dir, content)
+    return os.path.samefile(path, cached) and cache.hash_file(path)[0] == content
 
 
 def _reconstruct_list_kwargs(
@@ -2814,6 +2867,8 @@ def _run_stage_function_with_store(
     project_state_dir: pathlib.Path,
     project_root: pathlib.Path,
     claims: ownership.StageClaims | None = None,
+    *,
+    linked_cache: pathlib.Path | None = None,
 ) -> WrittenOutputs:
     with (
         _QueueWriter(stage_name, output_queue, is_stderr=False, ring_buffer=ring_buffer),
@@ -2861,7 +2916,13 @@ def _run_stage_function_with_store(
 
         output_values = _resolve_output_values(result, outs, stage_name)
         return _write_outputs_with_store(
-            output_values, store, project_root, dependency_paths, claims, project_state_dir
+            output_values,
+            store,
+            project_root,
+            dependency_paths,
+            claims,
+            project_state_dir,
+            linked_cache=linked_cache,
         )
 
 

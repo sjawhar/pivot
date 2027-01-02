@@ -20,7 +20,7 @@ import cloudpickle
 import loky
 
 import pivot
-from pivot import config, display, exceptions, ignore, types, view_finder
+from pivot import config, display, exceptions, ignore, lock_record, types, view_finder
 from pivot.storage import cache, run_writes
 from pivot.types import FileHashEntry, UndeclaredAnswer, UndeclaredFind, UndeclaredUse
 
@@ -56,10 +56,6 @@ _UNWATCHED: Final = (
 _UNHEARD: Final = (
     "core.watch_undeclared is on, and %s. The stages run, a later change of something that only "
     "these used will not run them again, and `pivot status` names them as not known."
-)
-_UNASKED: Final = (
-    "core.watch_undeclared is on, and pivot cannot tell whether something a stage used without "
-    "declaring it has changed: %s. It decides as it does with the setting off."
 )
 NO_RECORD: Final = UndeclaredAnswer(
     unknown=("nobody watched the run that made this result, or its record is not here",)
@@ -126,33 +122,63 @@ def use_of(
     )
 
 
+def _own_answer(
+    root: str | pathlib.Path, question: dict[str, Any], of_file: Callable[[str], str | None]
+) -> str | None:
+    """What Pivot itself says is there now for ``question``, None where the engine has to look.
+    ``of_file`` answers for the absolute path of a file where it can. Pivot sets a hash seed for its
+    workers where the user set none (``view_finder.worker_environment``), so both are one answer."""
+    if "file" in question:
+        return of_file(os.path.join(root, question["file"]))
+    if question == {"variable": "PYTHONHASHSEED"}:
+        seed = view_finder.worker_environment(os.environ)["PYTHONHASHSEED"]
+        return seed if seed == view_finder.WORKER_HASH_SEED else None
+    return None
+
+
 def _answers(
     root: str | pathlib.Path,
     questions: list[dict[str, Any]],
     of_file: Callable[[str], str | None],
 ) -> list[_Answer]:
     """What is there now for each of ``questions``: a text, False where nothing is there, None
-    where nobody can tell. ``of_file`` answers for the absolute path of a file where it can, and the
-    engine for the rest: of a variable's value it gives a digest. Pivot sets a hash seed for its
-    workers where the user set none (``view_finder.worker_environment``), so both are one answer."""
+    where nobody can tell. Pivot answers what it can (``_own_answer``), and the engine the rest: of
+    a variable's value it gives a digest."""
     import incremental_python
 
-    seed = view_finder.worker_environment(os.environ)["PYTHONHASHSEED"]
-    is_pivots_seed = seed == view_finder.WORKER_HASH_SEED
-    answers: list[_Answer] = [
-        of_file(os.path.join(root, question["file"]))
-        if "file" in question
-        else seed
-        if is_pivots_seed and question == {"variable": "PYTHONHASHSEED"}
-        else None
-        for question in questions
-    ]
+    answers: list[_Answer] = [_own_answer(root, question, of_file) for question in questions]
     rest = [number for number, answer in enumerate(answers) if answer is None]
     asked = [questions[number] for number in rest]
     told = json.loads(incremental_python.answers_now(str(root), asked, key=_KEY))
     for number, answer in zip(rest, told, strict=True):
         answers[number] = answer
     return answers
+
+
+def _changed(
+    root: str, finds: list[UndeclaredFind], of_file: Callable[[str], str | None]
+) -> list[UndeclaredFind]:
+    """Those of ``finds`` whose question has another answer now, by the engine's rule, or one that
+    nobody can tell. ``of_file`` is ``_own_answer``'s."""
+    import incremental_python
+
+    held = [{"asked": [(find["question"], find["answer"]) for find in finds]}]
+    today = [
+        (find["question"], answer)
+        for find in finds
+        if (answer := _own_answer(root, find["question"], of_file)) is not None
+    ]
+    told = json.loads(
+        incremental_python.holds_now(root, json.dumps(held), json.dumps(today), key=_KEY)
+    )
+    changed: list[tuple[dict[str, Any], _Answer, _Answer]] = (
+        [] if "use" in told else told["changed"]
+    )
+    # The engine keeps the order of the questions
+    rest = iter(finds)
+    return [
+        next(find for find in rest if find["question"] == question) for question, _, _ in changed
+    ]
 
 
 def _look(path: str) -> str | None:
@@ -652,16 +678,17 @@ class Asker:
                 if "file" in question
             ]
             contents = self._contents_now(state_db, read, files)
-            answers = _answers(self._root, questions, contents.__getitem__)
             changed = [
                 find
-                for find, now in zip(compared, answers, strict=True)
-                if (find["answer"] is None or now != find["answer"]) and not self._is_ignored(find)
+                for find in _changed(self._root, compared, contents.__getitem__)
+                if not self._is_ignored(find)
             ]
-        except Exception as error:  # noqa: BLE001 - a fault of the engine never fails a stage
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as error:  # noqa: BLE001 - a fault of the engine never fails a stage
             why = f"{type(error).__name__}: {error}"
             self._fault = _shown(f"pivot cannot compare what it used: {why}")
-            _logger.warning(_UNASKED, why)
+            lock_record.warn_unasked(why)
             return UndeclaredAnswer(unknown=(self._fault,))
         if not changed:
             return UndeclaredAnswer(unknown=tuple(use["unheard"] or ()))

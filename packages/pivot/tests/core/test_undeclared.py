@@ -4,6 +4,7 @@ need not hold: ``tests/cli/test_undeclared.py`` runs the real ones."""
 from __future__ import annotations
 
 import concurrent.futures
+import functools
 import importlib.machinery
 import json
 import os
@@ -17,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from pivot import config, exceptions, undeclared
+from pivot import config, exceptions, lock_record, undeclared
 from pivot.storage import cache, run_writes, state
 from pivot.types import (
     ArtifactTag,
@@ -42,6 +43,12 @@ if TYPE_CHECKING:
 _TICKS = 100 * undeclared._TICK_NS
 
 
+@functools.cache
+def _engine() -> Any:
+    """The engine itself, found before a test puts another in its place."""
+    return pytest.importorskip("incremental_python", reason="the group `watch` is not installed")
+
+
 def _helper_engine(
     monkeypatch: pytest.MonkeyPatch,
     answers: Mapping[str, str | bool | None] | None = None,
@@ -51,10 +58,23 @@ def _helper_engine(
     python = std_types.ModuleType("incremental_python")
     watch = std_types.ModuleType("incremental_watch")
     found = answers if answers is not None else {}
+    real = _engine()
 
     def answers_now(root: str, questions: Sequence[dict[str, Any]], *, key: bytes) -> str:
         assert len(key) == 32, "the engine takes a key of 32 bytes"
         return json.dumps([found[undeclared._path_of(question)] for question in questions])
+
+    def holds_now(root: str, held: str, today: str, *, key: bytes) -> str:
+        """The engine's own, which finds ``answers`` in place of what it would look up."""
+        assert len(key) == 32, "the engine takes a key of 32 bytes"
+        (result,), given = json.loads(held), json.loads(today)
+        known = [question for question, _ in given]
+        given += [
+            (question, found[undeclared._path_of(question)])
+            for question, _ in result["asked"]
+            if question not in known
+        ]
+        return real.holds_now(root, held, json.dumps(given))
 
     def write_library(content: bytes, directory: str) -> str:
         path = pathlib.Path(directory, "watch.so")
@@ -62,6 +82,7 @@ def _helper_engine(
         return str(path)
 
     monkeypatch.setattr(python, "answers_now", answers_now, raising=False)
+    monkeypatch.setattr(python, "holds_now", holds_now, raising=False)
     monkeypatch.setattr(python, "watch_library", lambda: library, raising=False)
     monkeypatch.setattr(watch, "write_library", write_library, raising=False)
     record = std_types.SimpleNamespace(__annotations__={"itself": None})
@@ -81,6 +102,10 @@ def _helper_fault(*_args: object, **_kwargs: object) -> None:
 
 def _helper_no_answer(*_args: object, **_kwargs: object) -> str:
     return "[]"
+
+
+def _helper_empty_answer(*_args: object, **_kwargs: object) -> str:
+    return "{}"
 
 
 def _helper_asker(root: pathlib.Path, names: Sequence[str] = ("one",)) -> undeclared.Asker:
@@ -194,10 +219,11 @@ def test_result_is_named_by_its_outputs_too() -> None:
 
 
 @pytest.mark.parametrize(
-    ("answers_now", "why"),
+    ("holds_now", "why"),
     [
         pytest.param(_helper_fault, "a fault of the engine", id="it-raises"),
-        pytest.param(_helper_no_answer, "zip", id="it-answers-too-little"),
+        pytest.param(_helper_no_answer, "TypeError", id="it-answers-something-else"),
+        pytest.param(_helper_empty_answer, "KeyError", id="it-answers-nothing"),
     ],
 )
 def test_fault_of_the_engine_decides_as_with_the_setting_off(
@@ -205,11 +231,12 @@ def test_fault_of_the_engine_decides_as_with_the_setting_off(
     db: state.StateDB,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
-    answers_now: Callable[..., object],
+    holds_now: Callable[..., object],
     why: str,
 ) -> None:
     _helper_engine(monkeypatch)
-    monkeypatch.setattr("incremental_python.answers_now", answers_now)
+    monkeypatch.setattr("incremental_python.holds_now", holds_now)
+    lock_record._warn_once.cache_clear()
     asker = _helper_asker(tmp_path)
 
     uses = [UndeclaredUse(result="this", finds=[_helper_find("a")], unheard=[])]
@@ -736,14 +763,16 @@ def test_answer_is_not_known_where_something_above_the_file_moved(
 
 
 @pytest.fixture
-def setting_on(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> pathlib.Path:
-    """The setting is on; returns the empty temporary directory of the test."""
+def setting_on(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> Generator[pathlib.Path]:
+    """The setting is on; yields the empty temporary directory of the test. The watch that the test
+    made, or could not make, is forgotten after it: the next test makes its own."""
     temporary = tmp_path / "temporary"
     temporary.mkdir()
     monkeypatch.setattr(config, "get_watch_undeclared", lambda: True)
     monkeypatch.setattr("tempfile.tempdir", str(temporary))
     undeclared._made_watch.cache_clear()
-    return temporary
+    yield temporary
+    undeclared._made_watch.cache_clear()
 
 
 def test_watch_is_off_by_default() -> None:

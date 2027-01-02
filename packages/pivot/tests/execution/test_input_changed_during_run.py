@@ -10,8 +10,10 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
+import tempfile
 from typing import TYPE_CHECKING
 
 import pytest
@@ -22,6 +24,7 @@ from tests import helpers
 
 if TYPE_CHECKING:
     import multiprocessing as mp
+    from collections.abc import Generator
 
     from pivot.types import OutputMessage
 
@@ -284,6 +287,187 @@ def test_a_result_is_kept_where_no_input_changed_during_the_run(
     assert (root / "data" / "p" / "make.dat").stat().st_nlink > 1, "the input is a hard link"
     assert "may have read other bytes" not in said, said
     assert _helper_repro(root)[0] == "cached"
+
+
+def test_an_output_made_again_with_the_same_bytes_keeps_its_link(tmp_path: pathlib.Path) -> None:
+    """Else each stage that reads the same file of the cache by another name then is marked."""
+    root = _helper_project(tmp_path, "pass", "pass")
+    made = root / "data" / "p" / "make.dat"
+    _ = _helper_pivot(root, "repro")
+    before = made.stat()
+    assert before.st_nlink > 1, "it is a hard link"
+
+    _ = _helper_pivot(root, "repro", "--force")
+
+    now = made.stat()
+    assert (now.st_ino, now.st_ctime_ns) == (before.st_ino, before.st_ctime_ns)
+    assert _helper_repro(root)[0] == "cached"
+
+
+@pytest.mark.parametrize("mode", ["copy", "symlink"])
+def test_an_output_made_again_is_linked_as_the_configuration_says(
+    tmp_path: pathlib.Path, mode: str
+) -> None:
+    """Also where it is a hard link with the same bytes, from before the configuration changed."""
+    root = _helper_project(tmp_path, "pass", "pass")
+    made = root / "data" / "p" / "make.dat"
+    _ = _helper_pivot(root, "repro")
+    assert made.stat().st_nlink > 1, "it is a hard link"
+    _ = _helper_pivot(root, "config", "set", "cache.checkout_mode", mode)
+
+    _ = _helper_pivot(root, "repro", "--force")
+
+    assert made.is_symlink() == (mode == "symlink")
+    assert made.is_symlink() or (made.stat().st_nlink == 1 and os.access(made, os.W_OK))
+
+
+def test_an_output_of_a_run_that_commits_nothing_can_be_edited(tmp_path: pathlib.Path) -> None:
+    """``pivot commit`` records what it then is. An edit of the link would be one of the cache."""
+    root = _helper_project(tmp_path, "pass", "pass")
+    made = root / "data" / "p" / "make.dat"
+    _ = _helper_pivot(root, "repro")
+    assert made.stat().st_nlink > 1, "it is a hard link"
+
+    _ = _helper_pivot(root, "repro", "--force", "--no-commit")
+
+    assert made.stat().st_nlink == 1
+    assert os.access(made, os.W_OK)
+
+
+def test_a_directory_of_a_run_that_commits_nothing_can_be_edited(tmp_path: pathlib.Path) -> None:
+    root, _ = _helper_directory(tmp_path)
+
+    _ = _helper_pivot(root, "repro", "--force", "--no-commit")
+
+    made = root / "data" / "p" / "make.dat"
+    assert _helper_looks(made) == {}
+    assert all(os.access(one, os.W_OK) for one in made.rglob("*"))
+
+
+@pytest.fixture
+def other_device(tmp_path: pathlib.Path) -> Generator[pathlib.Path]:
+    shm = pathlib.Path("/dev/shm")
+    if not os.access(shm, os.W_OK) or shm.stat().st_dev == tmp_path.stat().st_dev:
+        pytest.skip("no writable directory on another device than the project's")
+    made = pathlib.Path(tempfile.mkdtemp(dir=shm))
+    try:
+        yield made
+    finally:
+        shutil.rmtree(made, ignore_errors=True)
+
+
+def test_an_output_made_again_is_no_link_into_a_cache_of_before(
+    tmp_path: pathlib.Path, other_device: pathlib.Path
+) -> None:
+    """A commit takes what it cannot link from the cache of now for the copy that it would make."""
+    root = _helper_project(tmp_path, "pass", "pass")
+    made = root / "data" / "p" / "make.dat"
+    _ = _helper_pivot(root, "config", "set", "cache.checkout_mode", "hardlink,copy")
+    _ = _helper_pivot(root, "repro")
+    assert made.stat().st_nlink > 1, "it is a hard link"
+    _ = _helper_pivot(root, "config", "set", "cache.dir", str(other_device))
+
+    _ = _helper_pivot(root, "repro", "--force")
+
+    assert made.read_bytes() == b"made"
+    assert made.stat().st_nlink == 1
+
+
+_A_DIRECTORY = """
+import pathlib
+import tempfile
+
+from pivot import Pipeline, stage
+
+
+@stage
+def make(words: str) -> pathlib.Path:
+    made = pathlib.Path(tempfile.mkdtemp()) / "made"
+    (made / "deep").mkdir(parents=True)
+    (made / "one.txt").write_text("one")
+    (made / "deep/two.txt").write_text("two")
+    (made / "deep/empty").mkdir()
+    return made
+
+
+with Pipeline("p") as pipeline:
+    make(pipeline.input("words.txt"))
+"""
+
+
+def _helper_directory(root: pathlib.Path) -> tuple[pathlib.Path, dict[str, tuple[int, int]]]:
+    """A directory output whose files are hard links, and how each of them looks."""
+    root = _helper_project(root, "pass", "pass")
+    (root / "pipeline.py").write_text(_A_DIRECTORY)
+    _ = _helper_pivot(root, "repro")
+    looks = _helper_looks(root / "data/p/make.dat")
+    assert {*looks} == {"one.txt", "deep/two.txt"}
+    return root, looks
+
+
+def _helper_looks(made: pathlib.Path) -> dict[str, tuple[int, int]]:
+    files = {str(one.relative_to(made)): one.stat() for one in made.rglob("*") if one.is_file()}
+    return {name: (now.st_ino, now.st_ctime_ns) for name, now in files.items() if now.st_nlink > 1}
+
+
+def test_a_directory_made_again_with_the_same_bytes_keeps_its_links(tmp_path: pathlib.Path) -> None:
+    root, before = _helper_directory(tmp_path)
+
+    _ = _helper_pivot(root, "repro", "--force")
+
+    assert _helper_looks(root / "data/p/make.dat") == before
+
+
+@pytest.mark.parametrize(
+    ("edit", "name", "now"),
+    [
+        ("(made / 'one.txt').write_text('two')", "one.txt", "two"),
+        ("(made / 'one.txt').chmod(0o755)", "one.txt", "one, executable"),
+        ("(made / 'deep/empty').rmdir()", "deep/empty", "nothing"),
+        ("(made / 'deep/more.txt').write_text('more')", "deep/more.txt", "more"),
+        (
+            "(made / 'deep/two.txt').unlink(); (made / 'deep/two.txt').mkdir()",
+            "deep/two.txt",
+            "dir",
+        ),
+    ],
+    ids=["other-bytes", "executable", "one-less", "one-more", "a-directory-for-a-file"],
+)
+def test_a_directory_that_is_another_one_is_replaced(
+    tmp_path: pathlib.Path, edit: str, name: str, now: str
+) -> None:
+    root, _ = _helper_directory(tmp_path)
+    (root / "pipeline.py").write_text(
+        _A_DIRECTORY.replace("    return made\n", f"    {edit}\n    return made\n")
+    )
+
+    _ = _helper_pivot(root, "repro")
+
+    place = root / "data/p/make.dat" / name
+    if place.is_file():
+        found = place.read_text() + (", executable" if os.access(place, os.X_OK) else "")
+    else:
+        found = "dir" if place.is_dir() else "nothing"
+    assert found == now
+
+
+@pytest.mark.parametrize("content", [b"MADE", b"made"], ids=["other-bytes", "not-of-the-cache"])
+def test_an_output_that_is_no_link_into_the_cache_is_replaced(
+    tmp_path: pathlib.Path, content: bytes
+) -> None:
+    root = _helper_project(tmp_path, "pass", "pass")
+    made, other = root / "data" / "p" / "make.dat", root / "other"
+    _ = _helper_pivot(root, "repro")
+    in_cache = made.stat().st_ino
+    other.write_bytes(content)
+    other.chmod(0o444)
+    made.unlink()
+    os.link(other, made)
+
+    _ = _helper_pivot(root, "repro", "--force")
+
+    assert made.read_bytes() == b"made"
+    assert made.stat().st_ino == in_cache
 
 
 def test_a_stage_that_writes_its_own_input_runs_every_time_and_says_why(

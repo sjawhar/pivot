@@ -6755,3 +6755,85 @@ def test_a_published_object_takes_its_size_from_a_download_then_the_checked_list
     assert every == {downloaded: 5, checked: 6, remote: 7}
     assert reads_of_listing == ["read"]
     assert asked == [sorted([remote, absent])]
+
+
+@pytest.fixture
+def no_cache_refuses_links(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cache, "_UNREGISTERED_ROOTS", {})
+
+
+@pytest.mark.usefixtures("no_cache_refuses_links")
+@pytest.mark.parametrize("modes", [["hardlink", "copy"], ["copy"]])
+def test_a_directory_that_is_a_link_to_its_cache_tree_leaves_the_tree_as_it_is(
+    tmp_path: pathlib.Path, modes: list[str]
+) -> None:
+    """Its files are the cache's own: a copy in the place of one could be written through it."""
+    output, cache_dir = tmp_path / "output", tmp_path / "store" / "files"
+    output.mkdir()
+    (output / "one.txt").write_bytes(b"made")
+    hashed = cache.hash_directory(output, view=disk.DISK, published=None)
+    cache.store_hashed_output(output, hashed, cache_dir, [cache.CheckoutMode.SYMLINK])
+    assert output.is_symlink()
+    before = (output / "one.txt").stat()
+    cache.refuse_links_from(cache_dir.parent, [cache_dir.parent])
+
+    cache.store_hashed_output(
+        output, hashed, cache_dir, [cache.CheckoutMode(mode) for mode in modes]
+    )
+
+    after = (output / "one.txt").stat()
+    assert (after.st_ino, after.st_mode) == (before.st_ino, before.st_mode)
+
+
+@pytest.mark.usefixtures("no_cache_refuses_links")
+def test_an_output_below_a_link_to_a_cache_tree_leaves_the_tree_as_it_is(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The link leads to the tree of another output, which holds a file of the same bytes."""
+    other, cache_dir = tmp_path / "other", tmp_path / "store" / "files"
+    (other / "below").mkdir(parents=True)
+    (other / "below" / "one.txt").write_bytes(b"made")
+    hashed = cache.hash_directory(other, view=disk.DISK, published=None)
+    cache.store_hashed_output(other, hashed, cache_dir, [cache.CheckoutMode.SYMLINK])
+    (tmp_path / "mine").symlink_to(other.resolve())
+    output = tmp_path / "mine" / "below"
+    own = cache.hash_directory(output, view=disk.DISK, published=None)
+    before = (output / "one.txt").stat()
+    cache.refuse_links_from(cache_dir.parent, [cache_dir.parent])
+
+    cache.store_hashed_output(
+        output, own, cache_dir, [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY]
+    )
+
+    after = (output / "one.txt").stat()
+    assert (after.st_ino, after.st_mode) == (before.st_ino, before.st_mode)
+
+
+@pytest.mark.usefixtures("no_cache_refuses_links")
+@pytest.mark.parametrize("above", ["cache", "."])
+@pytest.mark.parametrize("kind", ["file", "directory"])
+def test_a_link_into_the_cache_becomes_a_copy_where_no_link_may_be(
+    tmp_path: pathlib.Path, kind: str, above: str
+) -> None:
+    """The run left it since it has the same bytes, and its commit finds the cache read-only. The
+    register lies in the cache, or above the store, where the output is too."""
+    output, cache_dir = tmp_path / "output", tmp_path / "cache"
+    file = output if kind == "file" else output / "one.txt"
+    file.parent.mkdir(exist_ok=True)
+    file.write_bytes(b"made")
+    hashed: FileHash | listing.HashedDirectory = (
+        FileHash(hash=cache.hash_file(file)[0], isexec=False)
+        if kind == "file"
+        else cache.hash_directory(output, view=disk.DISK, published=None)
+    )
+    cache.store_hashed_output(output, hashed, cache_dir, [cache.CheckoutMode.HARDLINK])
+    assert file.stat().st_nlink == 2
+    cache.refuse_links_from(cache_dir, [cache_dir, tmp_path / above])
+
+    cache.store_hashed_output(
+        output, hashed, cache_dir, [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY]
+    )
+
+    assert file.read_bytes() == b"made"
+    assert file.stat().st_nlink == 1
+    assert os.access(file, os.W_OK)

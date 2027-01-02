@@ -3077,7 +3077,9 @@ def _checkout_with_fallback(
     ``links_refused``) gets no link: a link would name its object where that cache's collection
     cannot see the project. Its HARDLINK and SYMLINK modes are skipped when COPY is among the
     modes, so the default order copies; with no COPY, the link is refused
-    (``refused_link_modes``, ``refuse_unregistered_link``).
+    (``refused_link_modes``, ``refuse_unregistered_link``). A link to ``cache_path`` that ``path``
+    is already becomes a copy there too, but for a file that lies in that cache itself: a directory
+    output can be a symlink to its tree there.
 
     Returns:
         The stat of what ``path`` holds (``_checkout_from_cache``).
@@ -3086,6 +3088,12 @@ def _checkout_with_fallback(
         raise ValueError("checkout_modes cannot be empty")
     display = display_path if display_path is not None else path
     if links_refused(cache_path, cache_root):
+        if keep_existing_copy and path.exists():
+            # The register can lie in a directory above the store, where the project is too
+            store = cache_path.parent.parent
+            in_store = unregistered_roots(store, [store, tree_root(store)])
+            if not links_refused(path.parent, refused=in_store):
+                keep_existing_copy = not path.samefile(cache_path)
         copied = refused_link_modes(checkout_modes)
         if copied is None:
             refuse_unregistered_link(cache_path, display)

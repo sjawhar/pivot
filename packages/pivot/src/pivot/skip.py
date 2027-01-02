@@ -7,7 +7,16 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 import pydantic
 
-from pivot import display, exceptions, gc_guard, parameters, run_history, types
+from pivot import (
+    config,
+    display,
+    exceptions,
+    gc_guard,
+    lock_record,
+    parameters,
+    run_history,
+    types,
+)
 from pivot.types import (
     ArtifactIdentity,
     ChangeDecision,
@@ -732,9 +741,9 @@ def _mark_reason(
     manifest: dict[str, str], prefixes: tuple[str, ...], *, current: bool = False
 ) -> str | None:
     for key in manifest:
-        for prefix in prefixes:
-            if key.startswith(prefix):
-                return f"{_RERUN_MARK_REASONS[prefix][int(current)]}: {key.removeprefix(prefix)}"
+        if key.startswith(prefixes):
+            prefix = next(one for one in prefixes if key.startswith(one))
+            return f"{_RERUN_MARK_REASONS[prefix][int(current)]}: {key.removeprefix(prefix)}"
     return None
 
 
@@ -803,6 +812,9 @@ def check_stage(
     is changed, with ``NO_EXECUTABLE_BITS_REASON`` only when no other reason applies: ``force``,
     code or a rerun mark, params, a dependency, output paths and unavailable reads each win.
 
+    With ``core.watch_undeclared`` on and its packages installed, the engine says what changed
+    (``lock_record.changes``), and Pivot compares only where the engine has a fault.
+
     ``decide`` passes ``unavailable_reads`` for the lock it passes, and reads the stage's
     run-cache rows only after this returns changed=True.
     """
@@ -812,13 +824,30 @@ def check_stage(
     if lock_data is None:
         return ChangeDecision(changed=True, reason=current_mark or "No previous run")
 
-    code_changes = diff_code_manifests(lock_data["code_manifest"], fingerprint)
-    param_changes = diff_params(lock_data["params"], params)
-    dep_changes = diff_dep_hashes(lock_data["dep_hashes"], dep_hashes)
-
-    locked_out_paths = sorted(lock_data["output_hashes"].keys())
-    out_changed = sorted(out_paths) != locked_out_paths
     without_bits = records_no_executable_bits(lock_data)
+    told: lock_record.Changes | None = None
+    if config.get_watch_undeclared() and lock_record.has_engine():
+        try:
+            told = lock_record.changes(
+                lock_data,
+                fingerprint,
+                params,
+                dep_hashes,
+                out_paths,
+                source_trusted=current_mark is None,
+                reads_available=unavailable_reads is None,
+                bits_recorded=not without_bits,
+            )
+        except lock_record.EngineError as fault:  # which never fails a stage
+            lock_record.warn_unasked(str(fault))
+    if told is not None:
+        holds, code_changes, param_changes, dep_changes, out_changed = told
+    else:
+        code_changes = diff_code_manifests(lock_data["code_manifest"], fingerprint)
+        param_changes = diff_params(lock_data["params"], params)
+        dep_changes = diff_dep_hashes(lock_data["dep_hashes"], dep_hashes)
+        out_changed = sorted(out_paths) != sorted(lock_data["output_hashes"].keys())
+        holds = not (without_bits or code_changes or param_changes or dep_changes or out_changed)
 
     if not (code_changes or param_changes or dep_changes or out_changed) and (
         unavailable_reads is not None
@@ -826,9 +855,7 @@ def check_stage(
         decision = _unavailable_reads_decision(unavailable_reads)
     else:
         decision = ChangeDecision(
-            changed=force
-            or without_bits
-            or bool(code_changes or param_changes or dep_changes or out_changed),
+            changed=force or not holds,
             reason=marked_reason
             or _first_reason(code_changes, param_changes, dep_changes, out_changed, force)
             or (NO_EXECUTABLE_BITS_REASON if without_bits else ""),
