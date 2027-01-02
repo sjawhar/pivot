@@ -1138,7 +1138,8 @@ class _Settle:
         *,
         lock_written: bool = False,
     ) -> StageResult:
-        """The stage's result, which carries the decision's outcome, reason and run key."""
+        """The stage's result, which carries the decision's outcome, reason and run key, and what
+        it excused."""
         result = StageResult(
             status=status,
             reason=decision.reason,
@@ -1150,6 +1151,8 @@ class _Settle:
             output_lines=[],
             deferred_writes=deferred_writes,
         )
+        if "excused" in decision.explanation:
+            result["excused"] = decision.explanation["excused"]
         if lock_written:
             result["lock_written"] = True
         return result

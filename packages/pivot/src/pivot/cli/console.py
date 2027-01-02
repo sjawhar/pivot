@@ -238,6 +238,13 @@ class Console:
 
         if reason:
             self._echo(f"  Reason: {display.terminal_message(reason)}")
+        if "excused" in explanation:
+            for line in display.noted_lines([explanation["excused"]]):
+                self._echo(line)
+        if "uncounted" in explanation:
+            at_import = "Used at import, and a change of it does not run the stage:"
+            for line in display.noted_lines([explanation["uncounted"]], heading=at_import):
+                self._echo(line)
 
         self._print_changes(
             "Code Changes:",

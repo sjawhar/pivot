@@ -495,7 +495,9 @@ def _is_list_of[T](value: object, kind: type[T]) -> typing.TypeGuard[list[T]]:
 
 
 def _is_undeclared_find(value: object) -> bool:
-    if not _is_dict_of(value, object) or value.keys() != {"question", "answer", "carried"}:
+    if not _is_dict_of(value, object) or not _is_list_of(value.get("unreached", []), str):
+        return False
+    if value.keys() - {"unreached"} != {"question", "answer", "carried"}:
         return False
     question, answer = value["question"], value["answer"]
     if not _is_dict_of(question, object) or len(question) != 1:

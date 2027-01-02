@@ -162,7 +162,7 @@ members = ["packages/*"]
 # A commit of the engine, which GitHub has to keep. Its version is the one that
 # `packages/pivot/pyproject.toml` requires, and a version names one commit for ever
 # (`scripts/build_recorder_wheel.py`).
-incremental-python = { url = "https://github.com/cybermonklabs/legion/archive/3422e603e486726573b4943090ca1b684ecbc4ca.tar.gz", subdirectory = "tools/incremental/python" }
+incremental-python = { url = "https://github.com/cybermonklabs/legion/archive/7d3864b5c42c3e9cf6e29342d72ede35fe9373cb.tar.gz", subdirectory = "tools/incremental/python" }
 pivot = { workspace = true }
 pivot-tui = { workspace = true }
 

@@ -120,15 +120,20 @@ entry has `unknown`, a list of reasons, where nobody knows whether something
 else that the stage used changed
 ([What is not known](../concepts/caching.md#what-is-not-known)); so has an
 entry with the outcome `run` and a `recovery`, and a `passed` stage of
-`pivot verify --json`, also with `--allow-missing`. A mapped stage waiting to expand keeps
+`pivot verify --json`, also with `--allow-missing`. With `--explain`, an entry has
+`uncounted` for what only an import used and whose change does not run the stage
+([What only an import used](../concepts/caching.md#what-only-an-import-used)). Where something changed that the settings
+excuse, an entry of each of these commands has `excused`, a list of lines with the reason
+([What the settings excuse](../concepts/caching.md#what-the-settings-excuse)), and
+`pivot verify` does not fail for it. A mapped stage waiting to expand keeps
 `status: "not_expanded"`, with `outcome: "waits"` and `run_key: null`.
 An orphaned row has neither decision field.
 
 `pivot repro --dry-run --json` and `pivot run --dry-run <targets> --json`
 return one document with a `stages` mapping, not an array or JSONL. Each
 decided entry has `would_run`, `reason`, `outcome` and `run_key`, and optional
-`unknown`; optional `source` comes last, only when the remote tier is enabled. Execution emits
-`stage_complete` JSONL events with additive `outcome` and `run_key` after
+`unknown`, `uncounted` and `excused`; optional `source` comes last, only when the remote tier is enabled. Execution emits
+`stage_complete` JSONL events with additive `outcome`, `run_key` and optional `excused` after
 `reason` when a decision was made. Hook-refused, blocked, cancelled and
 expansion-failure events omit them. JSONL schema stays 4. See the
 [decision field reference](../cli/index.md#decision-fields-and-output-words).

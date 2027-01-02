@@ -256,6 +256,7 @@ class StageCompleted(TypedDict):
     # decision reached (blocked, cancelled, a mapped stage's failed expansion)
     outcome: NotRequired[DecisionOutcome]
     run_key: NotRequired[str | None]
+    excused: NotRequired[list[str]]  # as `StageExplanation.excused`
     duration_ms: float
     index: int
     total: int

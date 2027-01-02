@@ -567,7 +567,7 @@ def refused_results(refused: Mapping[str, str]) -> dict[str, ExecutionSummary]:
 class DryRunJsonStageOutput(TypedDict):
     """JSON output for a single stage in dry-run mode. ``source`` (under ``--remote-run-cache``
     alone) says where a stage that would skip is resolved from (``StageExplanation.source``).
-    ``unknown``: as ``StageExplanation``'s.
+    ``unknown``, ``uncounted`` and ``excused``: as ``StageExplanation``'s.
     ``waits_on``: for a mapped stage the run blocks behind one it fails, the stages it waits on,
     as ``stage_decisions`` names them."""
 
@@ -577,6 +577,8 @@ class DryRunJsonStageOutput(TypedDict):
     run_key: NotRequired[str | None]
     waits_on: NotRequired[list[str]]
     unknown: NotRequired[list[str]]
+    uncounted: NotRequired[list[str]]
+    excused: NotRequired[list[str]]
     source: NotRequired[RunCacheSource]
 
 
@@ -622,6 +624,10 @@ def output_dry_run(
                 stage["run_key"] = explanation["run_key"]
             if "unknown" in explanation:
                 stage["unknown"] = explanation["unknown"]
+            if "uncounted" in explanation:
+                stage["uncounted"] = explanation["uncounted"]
+            if "excused" in explanation:
+                stage["excused"] = explanation["excused"]
             if "source" in explanation:
                 stage["source"] = explanation["source"]
             stages[explanation["stage_name"]] = stage
@@ -665,6 +671,8 @@ def output_dry_run(
         reason = display.terminal_message(row.reason)
         name = display.escape_control(row.name)
         click.echo(f"  {name}: {status_cli.DRY_RUN_SHOWN[row.kind].words} ({reason})")
+    for line in display.noted_lines(exp["excused"] for exp in explanations if "excused" in exp):
+        click.echo(line)
     if removals:
         click.echo("Would remove:")
         for name, reason in removals.items():
@@ -755,6 +763,8 @@ class JsonlSink:
                     record["outcome"] = event["outcome"]
                 if "run_key" in event:
                     record["run_key"] = event["run_key"]
+                if "excused" in event:
+                    record["excused"] = event["excused"]
                 record.update(
                     duration_ms=event["duration_ms"], index=event["index"], total=event["total"]
                 )

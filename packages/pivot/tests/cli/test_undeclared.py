@@ -527,6 +527,150 @@ def test_change_of_what_an_import_used_runs_each_stage_of_the_worker(
     assert project.repro() == {"one": _reason(name), "two": left}
 
 
+_SEED_AT_IMPORT = """
+import random
+
+import {module}
+
+
+@stage
+def names_it(a: str) -> str:
+    import {module} as loaded
+
+    return a + {module}.label() + loaded.label()
+
+
+@stage
+def draws(a: str) -> str:
+    return a + str(random.random())
+
+
+with Pipeline("p") as pipeline:
+    names_it(pipeline.input("a.txt"))
+    draws(pipeline.input("a.txt"))
+"""
+
+_SEEDS = """\
+import os
+import random
+
+random.seed(int(os.environ.get("SEED", "3")))
+
+
+def label() -> str:
+    return "x"
+"""
+
+
+@pytest.mark.parametrize("module", ["seeds", "needs_seeds"])
+def test_a_seed_that_an_import_set_is_named_for_each_stage_that_does_not_get_there(
+    project: _Project, module: str
+) -> None:
+    """Nothing shows that ``draws`` has its numbers from the seed: it is kept, and never silently.
+    What ``pipeline.py`` imports goes to the worker by value, so the stage imports it once more."""
+    project.write("seeds.py", _SEEDS)
+    project.write("needs_seeds.py", "import seeds\n\n\ndef label() -> str:\n    return 'x'\n")
+    project.write_pipeline(_SEED_AT_IMPORT.format(module=module))
+    project.repro()
+    assert project.repro() == {}
+    seed = "the environment variable SEED"
+    how = "only the import of seeds used it, and the stage's own code gets at nothing there"
+    kept = {"draws"} if module == "seeds" else {"draws", "names_it"}
+    shown = project.status()
+    for name in ("draws", "names_it"):
+        assert shown[name].get("uncounted") == ([f"{seed}: {how}"] if name in kept else None)
+        assert "unknown" not in shown[name], "nothing has changed yet"
+    assert f"    {seed}: {how}\n" in project.pivot("status", "--explain").stderr
+    told = project.pivot("repro", "--dry-run", "--json").stdout
+    dry = json.loads(told[told.index("{") :])["stages"]["p/draws"]
+    assert dry["uncounted"] == [f"{seed}: {how}"]
+
+    project.env["SEED"] = "4"
+    why = f"{seed} changed, and nobody knows whether the stage has anything of it: {how}"
+    shown = project.status()
+    assert {name for name in shown if shown[name].get("unknown") == [why]} == kept
+    for command in ("status", "verify"):
+        done = project.pivot(command, exit_code=None)
+        assert f"{len(kept)}: {why}\n" in done.stdout + done.stderr, command
+    assert project.repro().keys() == {"draws", "names_it"} - kept
+    assert {name for name, one in project.status().items() if "unknown" in one} == kept
+
+
+_MADE_OF_A_SETTING = """
+import derived
+
+
+@stage
+def by_a_number(a: str) -> str:
+    import derived as loaded
+
+    return a + str(derived.TWICE) + loaded.PLAIN
+
+
+@stage
+def by_a_function(a: str) -> str:
+    return a + derived.label()
+
+
+@stage
+def by_a_class(a: str) -> str:
+    return a + derived.Table().label()
+
+
+@stage
+def by_nothing(a: str) -> str:
+    import derived as loaded
+
+    return a + derived.PLAIN + loaded.PLAIN
+
+
+with Pipeline("p") as pipeline:
+    for work in (by_a_number, by_a_function, by_a_class, by_nothing):
+        work(pipeline.input("a.txt"))
+"""
+
+
+def test_a_value_that_another_module_made_of_it_runs_the_stage(project: _Project) -> None:
+    """No stage gets at ``settings``, but what ``derived`` made of it is in the fingerprint."""
+    project.write("settings.py", "import os\n\nLEVEL = int(os.environ.get('LEVEL', '1')) + 1000\n")
+    project.write(
+        "derived.py",
+        """\
+import settings
+
+TWICE = settings.LEVEL * 2
+PLAIN = "x"
+
+
+def label() -> str:
+    return str(TWICE)
+
+
+class Table:
+    size = settings.LEVEL * 3
+
+    def label(self) -> str:
+        return str(self.size)
+""",
+    )
+    project.write_pipeline(_MADE_OF_A_SETTING)
+    project.repro()
+    assert project.repro() == {}
+    project.env["LEVEL"] = "2"
+    assert project.repro().keys() == {"by_a_number", "by_a_function", "by_a_class"}
+    (why,) = project.status()["by_nothing"]["unknown"]
+    assert why.startswith("the environment variable LEVEL changed") and "settings" in why
+
+
+def test_what_the_stage_asks_for_itself_counts_whatever_an_import_used(project: _Project) -> None:
+    project.write("seeds.py", _SEEDS)
+    project.write_pipeline("import seeds\n" + _ONE_STAGE.format(used='os.environ.get("SEED", "3")'))
+    project.repro()
+    assert "uncounted" not in project.status()["one"]
+    project.env["SEED"] = "4"
+    assert project.repro() == {"one": _reason("the environment variable SEED")}
+
+
 _EACH_USES_ITS_OWN_PACKAGE = """
 import early_package
 import late_package
@@ -652,7 +796,7 @@ def test_link_of_a_declared_folder_turned_during_the_command_frees_the_old_place
 
     pipeline = SimpleNamespace(list_stages=lambda: ["p/b"], get_stage=get_stage)
     asker = undeclared.Asker(
-        project.root, helpers.workspace_store(project.root, bindings), cast("Any", pipeline)
+        project.root, helpers.workspace_store(project.root, bindings), cast("Any", pipeline), {}
     )
     content, _ = cache.hash_file(read)
     find = UndeclaredFind(

@@ -16,6 +16,8 @@ class Record(TypedDict):
     earlier: list[str]
     earlier_variables: list[str]
     earlier_unseen: list[str]
+    unreached: dict[str, list[str]]
+    unreached_variables: dict[str, list[str]]
     missed_lines: list[str]
     of_project: list[str]
     named: list[str]

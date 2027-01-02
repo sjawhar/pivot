@@ -28,6 +28,10 @@ only by the maintainer's decision, and the pull request that changes a rule says
   take a stored or shared result whose own run left such a record here, and `pivot commit`,
   `checkout`, `pull`, `push`, `fetch`, `list`, `dag` and `params` decide without that question
   ([What a stage uses and does not declare](../concepts/caching.md#what-a-stage-uses-and-does-not-declare)).
+  What only a module of the project used as it was imported counts for the stages whose own code
+  gets at that module; for each other stage a change of it runs nothing, and Pivot names it in
+  `pivot status`, `--explain` and `pivot verify` instead, never silently
+  ([What only an import used](../concepts/caching.md#what-only-an-import-used)).
   A prediction asks as the disk stands before the run. Where the run itself first changes such a
   place (a tracked file it restores, an output no stage makes any more, a file a stage writes
   beside its outputs), the two can differ, which is an accepted exception to the next rule.

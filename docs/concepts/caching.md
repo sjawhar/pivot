@@ -1036,10 +1036,11 @@ says that [it is not known](#what-is-not-known) whether something else changed.
 | A file, a folder's list of names, or whether something is there, also from a program it started | Yes, and by way of a link also what is there that the link leads to |
 | An environment variable that the project's own code asks for | Yes: the value Pivot was started with, not one that the code set itself |
 | An environment variable that a script or a compiled program of the project asks for, which the stage starts: `$LEVEL`, `os.environ["LEVEL"]`, `getenv("LEVEL")` | Yes, unless the stage gives it to the script itself (`env={...}`) |
-| One of these that only an import, or an earlier stage in the same worker, asked for | Yes, unless a stage declares it as an input |
+| One of these that only an earlier stage in the same worker asked for | Yes, unless a stage declares it as an input |
+| One of these that only a module of the project asked for, as it was imported | Yes where the stage's own code uses something of that module, unless a stage declares it as an input. Else no, and Pivot [names it](#what-only-an-import-used) |
 | An output of any stage, what lies in it, and the folders above it | No: declare it, and the DAG orders the two stages |
 | The file of a Python module the stage imports, and where Python looked for it | No: the code fingerprint covers it |
-| What the stage changed itself; a temporary file, and which ones there are, except where the temporary directory lies in the project (below); a file of the project that `.pivotignore` names | No |
+| What the stage changed itself; each file in the temporary directory, also one that was there before the stage, and which ones there are, except where the temporary directory lies in the project (below); a file of the project that `.pivotignore` names; what the settings [excuse](#what-the-settings-excuse) | No |
 | A folder that the stage made itself and then lists | Only what others add to it or remove from it, and not even that where the run that made the result first removed the folder (`shutil.rmtree`), or a link in its place |
 | The system and installed packages, a variable that only a library, an installed program or a compiled program outside of the project asks for, which program, library or module of a started program `PATH`, `LD_LIBRARY_PATH` or `PYTHONPATH` finds, a file's permissions, the network | No |
 | The time of a file, `os.path.getmtime("words.txt")`, or its number, `os.stat("words.txt").st_ino` | No: only its content counts |
@@ -1047,8 +1048,8 @@ says that [it is not known](#what-is-not-known) whether something else changed.
 | All variables at once, in a C program that goes through `environ[0]`, `environ[1]` and so on without `getenv` | No: give what it needs as a parameter |
 
 - A worker runs many stages, and a module keeps what it read at its import for each of them. So
-  such a change also runs a stage that only came after in the same worker, and its reason says
-  so. Which stages these are differs from run to run.
+  such a change also runs a stage that only came after in the same worker and uses something of that
+  module, and its reason says so.
 - Which variables a script asks for, Pivot finds in the text: of the command, and of each file of
   code in the project, up to 1 MiB, that the started program read. So one in a line that did not run
   counts too, and one whose name the script puts together, `os.environ["LE" + "VEL"]`, does not. A
@@ -1158,6 +1159,45 @@ says that [it is not known](#what-is-not-known) whether something else changed.
   library fails to load, and one warning in the run says so. What the stage's Python code opens
   itself still counts.
 
+#### What the settings excuse
+
+Some things change all the time and mean nothing for a result, such as the number of a build that a
+stage writes to its log. One line in the settings excuses such a variable, or a file outside the
+project by its absolute path, and gives the reason:
+
+```yaml
+excused:
+  BUILD_ID: only names the build
+  /srv/app/host.conf: only goes into the log
+```
+
+`pivot config set excused.BUILD_ID "only names the build"` writes such a line too. A change of what
+it names then starts no stage. As long as the value is not the one that the result was made with,
+`pivot status`, `pivot repro` and `pivot verify` name it with the reason:
+
+```console
+$ BUILD_ID=2 pivot status --explain
+Stage: train
+  Status: SKIP
+  Reason: unchanged
+  BUILD_ID changed; excused in the settings: only names the build
+```
+
+`--json` and `--jsonl` have these lines as the list `excused` of the stage. `pivot verify` passes.
+
+- Where something else changed too, the stage runs for that, and its new result is compared with the
+  variable as it was in that run.
+- Pivot records what the stage used as before. So without the line, a stage runs again where the
+  variable is not what its result was made with: `pivot config unset excused.BUILD_ID`.
+- Pivot refuses a line without a reason. It also refuses a path in the project: name that file in
+  `.pivotignore`.
+- Write the path as Pivot names it in the reason for a run. The line covers that one path: for a
+  folder its list of names, not the files in it.
+- Nothing is named for a stage that waits for another one, or that runs because its code, a parameter
+  or an input changed: Pivot does not compare what else its last result used.
+- What [only an import used](#what-only-an-import-used) can be excused too. A change of it then no
+  longer makes the stage not known. `--explain` still has it among what was used at import.
+
 #### What is not known
 
 Pivot cannot always know all that the run of a result used:
@@ -1189,6 +1229,55 @@ in one stage can be kept by a module or a process of its worker, so stages that 
 worker name it as well, also where they never start that program. A later run of the stage in which everything is heard takes it away
 (`pivot repro --force NAME`). Of one result Pivot keeps the first three reasons and the number of the
 others.
+
+#### What only an import used
+
+Where `pipeline.py` imports a module that lies under its own name below the project root
+(`flow/tables.py` as `flow.tables`), no worker imports that again. A worker gets the values that a
+stage's code uses from Pivot's own process, and they are part of the stage's
+[code fingerprint](fingerprinting.md), so another value of one runs the stage. This section is about
+the modules that a worker imports itself: for an `import` in the code of a stage, and each module that
+lies elsewhere, such as in `src/`.
+
+A stage often imports a module only because another module does. Where that module asks for a
+variable or a file as it is imported, and the stage's own code uses nothing of the module, a change
+of the variable does not run the stage: nothing shows that the stage has anything of it. Its own code
+uses the module where it names it, or a function, a class or a value of it, also by way of another
+module that took one. Python can have one and the same value for many: a small number, `True`, `None`,
+an empty tuple, a text of one letter, and each text that it keeps only once (`sys.intern`, and a text in
+code that looks like a name). Such a value counts only under the name that it has in the module. A new
+value that another module made from it as it was imported, such as
+`DOUBLED = [size * 2 for size in settings.SIZES]`, does not count: a stage that uses only `DOUBLED` is
+kept, and named as below.
+
+But such a module can have set something that lies outside of it, or left a value with a library that
+hands it on later, and each stage has that:
+
+```python
+# seeds.py
+random.seed(int(os.environ["SEED"]))
+```
+
+So Pivot never keeps such a stage silently. `pivot status --explain` names each of these uses, and in
+JSON the stage has them in the field `uncounted`:
+
+```console
+$ pivot status --explain
+Stage: sample
+  Status: SKIP
+  Reason: unchanged
+  Used at import, and a change of it does not run the stage:
+    the environment variable SEED: only the import of seeds used it, and the stage's own code gets at nothing there
+```
+
+A stage that waits for another one, or that runs because its code, a parameter or an input changed,
+has no such list: Pivot does not compare what else its last result used.
+
+Once one of them has changed, the stage is [not known](#what-is-not-known), and `pivot status` and
+`pivot verify` name it until the stage runs again. To have such a change run the stage, let the stage
+use the value: give it as a parameter, or name it in the stage's code (`seeds.SEED`).
+
+#### What Pivot does not say
 
 Two things are left out. A stage that asks for the number of a line of its source, as a logged
 traceback does: an edit that only moves lines runs nothing. And a library that a stage set up with

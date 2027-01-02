@@ -68,6 +68,7 @@ class StageVerifyInfo(TypedDict):
     reason: str
     missing_files: list[str]
     unknown: NotRequired[list[str]]  # as `StageExplanation`'s, of a stage that passed
+    excused: NotRequired[list[str]]  # as `StageExplanation`'s
 
 
 class VerifyOutput(TypedDict):
@@ -480,6 +481,8 @@ def _status_from_explanations(
         )
         if current and "unknown" in explanation:
             status["unknown"] = explanation["unknown"]
+        if "excused" in explanation:
+            status["excused"] = explanation["excused"]
         statuses.append(status)
     return statuses
 
@@ -622,6 +625,9 @@ def _verify_stages(
                 result["unknown"] = stage_info["unknown"]
             results.append(result)
 
+    for stage_info, result in zip(pipeline_status, results, strict=True):
+        if "excused" in stage_info:
+            result["excused"] = stage_info["excused"]
     all_passed = all(r["status"] == "passed" for r in results)
     return all_passed, results
 
@@ -640,9 +646,10 @@ def _output_text(passed: bool, results: list[StageVerifyInfo], quiet: bool) -> N
             shown = display.safe_line(stage["reason"])
             click.echo(f"      {shown}")
     unknown = [stage["unknown"] for stage in results if "unknown" in stage]
-    if unknown:
+    notes = display.noted_lines(stage["excused"] for stage in results if "excused" in stage)
+    if unknown or notes:
         click.echo()
-    for line in console.not_known_lines(unknown, "passed"):
+    for line in (*console.not_known_lines(unknown, "passed"), *notes):
         click.echo(line)
 
 

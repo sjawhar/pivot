@@ -230,6 +230,9 @@ class UndeclaredFind(TypedDict):
     # hash, and from the worker the file's look.
     answer: str | bool | None
     carried: bool  # only what ran before in the same worker used it, not the stage itself
+    # The project's modules whose import alone used it, where the stage's own code gets at nothing
+    # of theirs: a change runs no stage, and is named (`UndeclaredAnswer.unknown`)
+    unreached: NotRequired[list[str]]
 
 
 class UndeclaredUse(TypedDict):
@@ -249,6 +252,9 @@ class UndeclaredAnswer(NamedTuple):
 
     changed: str | None = None  # the reason to run the stage; None where no change is known
     unknown: tuple[str, ...] = ()  # why nobody knows whether something else it used changed
+    # What an import used and a change of which runs no stage (`UndeclaredFind.unreached`), in words
+    uncounted: tuple[str, ...] = ()
+    excused: tuple[str, ...] = ()  # what changed and is excused in the settings, with the reason
 
 
 class DeferredWrites(TypedDict, total=False):
@@ -285,6 +291,7 @@ class StageResult(TypedDict):
     reason: str
     outcome: NotRequired[DecisionOutcome]
     run_key: NotRequired[str | None]
+    excused: NotRequired[list[str]]  # as `StageExplanation.excused`
     input_hash: str | None  # None only for early failures before dep hashing
     output_lines: list[tuple[str, bool]]
     metrics: NotRequired[list[tuple[str, float]]]  # (name, duration_ms) for cross-process
@@ -747,6 +754,11 @@ class StageExplanation(TypedDict, total=False):
     # Of a stage that will not run, or that a pull brings up to date (`recovery`), where nobody
     # knows whether something else its result used changed: why (`UndeclaredAnswer.unknown`)
     unknown: list[str]
+    # Of a stage whose result was compared, whatever its outcome, as in `UndeclaredAnswer`: what an
+    # import used and a change of which runs no stage, and each thing that changed and that the
+    # settings excuse, with the reason
+    uncounted: list[str]
+    excused: list[str]
     source: RunCacheSource  # set under `--remote-run-cache` alone, for a stage that will not run
     outcome: DecisionOutcome
     run_key: str | None
@@ -840,6 +852,7 @@ class PipelineStatusInfo(TypedDict):
     run_key: NotRequired[str | None]
     recovery: NotRequired[Recovery]  # what brings it up to date without running it, if anything
     unknown: NotRequired[list[str]]  # as `StageExplanation.unknown`
+    excused: NotRequired[list[str]]  # as `StageExplanation.excused`
     source: NotRequired[RunCacheSource]  # as `StageExplanation.source`; last, under the option
 
 
@@ -919,6 +932,8 @@ class ExplainStageJson(TypedDict):
     run_key: NotRequired[str | None]
     recovery: NotRequired[Recovery]  # what brings it up to date without running it, if anything
     unknown: NotRequired[list[str]]  # as `StageExplanation.unknown`
+    uncounted: NotRequired[list[str]]  # as `StageExplanation.uncounted`
+    excused: NotRequired[list[str]]  # as `StageExplanation.excused`
     source: NotRequired[RunCacheSource]  # as `StageExplanation.source`; last, under the option
 
 
@@ -1188,6 +1203,7 @@ class StageCompleteEvent(TypedDict):
     reason: str
     outcome: NotRequired[DecisionOutcome]
     run_key: NotRequired[str | None]
+    excused: NotRequired[list[str]]  # as `StageExplanation.excused`
     duration_ms: float
     timestamp: str  # ISO 8601 UTC
 

@@ -54,6 +54,12 @@ NO_RECORD: Final = UndeclaredAnswer(
     unknown=("nobody watched the run that made this result, or its record is not here",)
 )
 """The answer for a result of a run with the setting off, of another machine or in a clone."""
+_ONLY_AT_IMPORT: Final = (
+    "only the import of {modules} used {them}, and the stage's own code gets at nothing there"
+)
+_CHANGED_AT_IMPORT: Final = (
+    "{what} changed, and nobody knows whether the stage has anything of {them}: {how}"
+)
 # So many reasons why something is not known are kept of one result, and how many others there are
 _REASONS: Final = 3
 # The engine digests a variable's value with a key. This one is no secret: who can read the state
@@ -158,6 +164,13 @@ def _changed(
     return [
         next(find for find in rest if find["question"] == question) for question, _, _ in changed
     ]
+
+
+def _what_changed(shown: str, finds: list[UndeclaredFind]) -> str:
+    """That ``shown`` changed, of which ``finds`` have another answer now. Of a link that led
+    another way while the stage ran, nobody knows what it was."""
+    unknown = all(find["answer"] is None and "link" in find["question"] for find in finds)
+    return f"nobody can tell whether {shown} changed" if unknown else f"{shown} changed"
 
 
 def _look(path: str) -> str | None:
@@ -377,6 +390,9 @@ def used(root: pathlib.Path, outputs: Iterable[pathlib.Path]) -> Used | None:
                 then = _then(root, record, question, now, moved)
                 carried = name in places
             told.append(UndeclaredFind(question=question, answer=then, carried=carried))
+            unreached = record["unreached_variables" if "variable" in question else "unreached"]
+            if name in unreached:
+                told[-1]["unreached"] = unreached[name]
         unheard = _unheard(record, _worker.temporary)
         if _worker.watch.library is not None and "library" not in record["ways"].split():
             _warn_once(_worker.watch.directory, "; ".join(unheard))
@@ -631,8 +647,12 @@ class Asker:
         project_root: pathlib.Path,
         store: store_mod.WorkspaceStore,
         pipeline: registry.PipelineLike,
+        excused: Mapping[str, str],
     ) -> None:
+        """``excused`` has the reason for each variable and outside file that the settings excuse
+        (``config.get_excused``)."""
         self._root: str = str(project_root)
+        self._excused: Mapping[str, str] = excused
         self._store: store_mod.WorkspaceStore = store
         self._pipeline: registry.PipelineLike = pipeline
         self._ignored: ignore.IgnoreFilter = ignore.IgnoreFilter(project_root)
@@ -656,8 +676,9 @@ class Asker:
         read: list[FileHashEntry],
     ) -> UndeclaredAnswer:
         """Whether something that the result ``result`` used has changed, of a stage whose records
-        are ``uses``, and why nobody knows whether something else has. ``read`` gets each file hash
-        that ``state_db`` lacks, for the caller to save."""
+        are ``uses``, why nobody knows whether something else has, and what has changed that the
+        settings excuse. ``read`` gets each file hash that ``state_db`` lacks, for the caller to
+        save."""
         use = next((use for use in uses if use["result"] == result), None)
         if use is None:
             return NO_RECORD
@@ -673,7 +694,7 @@ class Asker:
                 if "file" in question
             ]
             contents = self._contents_now(state_db, read, files)
-            changed = [
+            found = [
                 find
                 for find in _changed(self._root, compared, contents.__getitem__)
                 if not self._is_ignored(find)
@@ -685,23 +706,50 @@ class Asker:
             self._fault = _shown(f"pivot cannot compare what it used: {why}")
             warn_unasked(why)
             return UndeclaredAnswer(unknown=(self._fault,))
-        if not changed:
-            return UndeclaredAnswer(unknown=tuple(use["unheard"] or ()))
-        names = [
-            f"the environment variable {name}" if "variable" in find["question"] else name
-            for find in changed[:3]
-            if (name := _path_of(find["question"]))
+        uncounted = tuple(f"{what}: {how}" for what, _, how in _only_at_import(compared, most=None))
+        excused = self._excused_lines(found)
+        found = [find for find in found if self._excuse(find) is None]
+        unknown = [
+            *(
+                _CHANGED_AT_IMPORT.format(what=what, them=them, how=how)
+                for what, them, how in _only_at_import(found)
+            ),
+            *(use["unheard"] or ()),
         ]
-        shown = ", ".join(names) + (f" and {len(changed) - 3} more" if len(changed) > 3 else "")
+        changed = [find for find in found if "unreached" not in find]
+        if not changed:
+            return UndeclaredAnswer(unknown=tuple(unknown), uncounted=uncounted, excused=excused)
+        shown = _names_of(changed)
         who = (
             "an import or an earlier stage in its worker"
             if all(find["carried"] for find in changed)
             else "the result"
         )
         them = "it" if len(changed) == 1 else "them"
-        unknown = all(find["answer"] is None and "link" in find["question"] for find in changed)
-        what = f"nobody can tell whether {shown} changed" if unknown else f"{shown} changed"
-        return UndeclaredAnswer(f"{what}; {who} used {them}, and the stage does not declare {them}")
+        what = _what_changed(shown, changed)
+        return UndeclaredAnswer(
+            f"{what}; {who} used {them}, and the stage does not declare {them}",
+            uncounted=uncounted,
+            excused=excused,
+        )
+
+    def _excuse(self, find: UndeclaredFind) -> str | None:
+        """Why the settings excuse a change of what ``find`` asks about, None where they do not.
+        A file of the project can have a variable's name."""
+        name = _path_of(find["question"])
+        is_variable = "variable" in find["question"]
+        return self._excused.get(name) if is_variable != os.path.isabs(name) else None
+
+    def _excused_lines(self, found: list[UndeclaredFind]) -> tuple[str, ...]:
+        """A line for each name among the changes ``found`` that the settings excuse."""
+        finds = dict[str, list[UndeclaredFind]]()
+        for find in found:
+            if self._excuse(find) is not None:
+                finds.setdefault(_path_of(find["question"]), []).append(find)
+        return tuple(
+            _shown(f"{_what_changed(name, of)}; excused in the settings: {self._excused[name]}")
+            for name, of in finds.items()
+        )
 
     def settle(self, writes: DeferredWrites, state_db: state.StateDB) -> None:
         """Turn the ``undeclared_use`` a worker sends into the record that is kept, and add the
@@ -725,9 +773,8 @@ class Asker:
             if "file" in find["question"]:
                 path = os.path.join(self._root, find["question"]["file"])
                 if path in contents:
-                    finds[number] = UndeclaredFind(
-                        question=find["question"], answer=contents[path], carried=find["carried"]
-                    )
+                    finds[number] = settled = find.copy()
+                    settled["answer"] = contents[path]
         writes["undeclared_use"]["finds"] = finds
 
     def stage_starts(self) -> None:
@@ -905,6 +952,34 @@ class Asker:
         return is_place and self._ignored.is_ignored(path)
 
 
+def _names_of(finds: list[UndeclaredFind], *, most: int | None = 3) -> str:
+    names = dict.fromkeys(
+        f"the environment variable {name}" if "variable" in find["question"] else name
+        for find in finds
+        if (name := _path_of(find["question"]))
+    )
+    rest = 0 if most is None else len(names) - most
+    return ", ".join([*names][:most]) + (f" and {rest} more" if rest > 0 else "")
+
+
+def _only_at_import(
+    finds: Iterable[UndeclaredFind], *, most: int | None = 3
+) -> Iterator[tuple[str, str, str]]:
+    """Of ``finds`` those that only an import used whose module the stage does not reach: for the
+    same modules together, their names, "it" or "them", and how it used them."""
+    by_modules = dict[tuple[str, ...], list[UndeclaredFind]]()
+    for find in finds:
+        if "unreached" in find:
+            by_modules.setdefault(tuple(find["unreached"]), []).append(find)
+    for modules, used in by_modules.items():
+        them = "it" if len(used) == 1 else "them"
+        yield (
+            _names_of(used, most=most),
+            them,
+            _ONLY_AT_IMPORT.format(modules=", ".join(modules), them=them),
+        )
+
+
 def _links_to(folder: str, walked: set[str]) -> dict[str, str]:
     """Each link on the way to ``folder``, itself one of them, and where it leads. Not one in
     ``walked``, which gets each place looked at: thousands of folders can lie behind one link."""
@@ -931,4 +1006,4 @@ def asker(
     """The ``Asker`` of a command that decides what a run does; None with the setting off."""
     if not config.get_watch_undeclared():
         return None
-    return Asker(project_root, store, pipeline)
+    return Asker(project_root, store, pipeline, config.get_excused())
