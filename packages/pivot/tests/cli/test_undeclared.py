@@ -802,7 +802,7 @@ def test_link_of_a_declared_folder_turned_during_the_command_frees_the_old_place
     find = UndeclaredFind(
         question={"file": "old/b.txt"}, answer=content, carried=declared == "deps"
     )
-    use = UndeclaredUse(result="one", finds=[find], unheard=[])
+    use = UndeclaredUse(result="one", finds=[find], files={}, unheard=[])
     with state.StateDB(project.root / ".pivot") as db:
         read.write_text("2")
         assert asker.change([use], "one", db, []).changed is None, "another stage declares it"
@@ -961,13 +961,15 @@ def test_stage_gets_the_monitoring_tools_it_asks_for_and_is_still_watched(
     assert project.repro() == {"one": _reason("table.yaml")}
 
 
-def _repro_with_a_change_inside(project: _Project, change: Callable[[], object]) -> None:
-    """Run the stage of `_WAITS_FOR_AN_EDIT`, with ``change`` made after its read."""
+def _repro_with_a_change_inside(
+    project: _Project, change: Callable[[], object], pipeline: str = _WAITS_FOR_AN_EDIT
+) -> None:
+    """Run the stage of ``pipeline``, with ``change`` made after its read."""
     signs = project.home / "signs"
     signs.mkdir()
     project.env["TMPDIR"] = str(signs)
     project.write("tables/table.yaml", "1")
-    project.write_pipeline(_WAITS_FOR_AN_EDIT)
+    project.write_pipeline(pipeline)
 
     def edit() -> None:
         while not (signs / "has-read").exists():
@@ -985,6 +987,123 @@ def test_file_changed_while_the_stage_ran_runs_it_again(project: _Project) -> No
     _repro_with_a_change_inside(project, lambda: project.write("tables/table.yaml", "2"))
     assert project.repro() == {"one": _reason("tables/table.yaml")}
     assert project.repro() == {}
+
+
+_READS_MANY = """
+@stage
+def lists(a: str) -> str:
+    return "".join(open(path).read() for path in sorted(pathlib.Path("listed").iterdir()))
+
+
+@stage
+def names(a: str) -> str:
+    return "".join(open(f"named/{number}.txt").read() for number in range(50))
+
+
+@stage
+def reads_none(a: str) -> str:
+    return a
+
+
+with Pipeline("p") as pipeline:
+    lists(pipeline.input("a.txt"))
+    names(pipeline.input("a.txt"))
+    reads_none(pipeline.input("a.txt"))
+"""
+
+
+def _many_read(project: _Project, *stages: str) -> set[str]:
+    """Those of the files that ``stages`` read which their records have by folder."""
+    with state.StateDB(project.root / ".pivot") as db:
+        uses = [db.get_undeclared_uses(f"p/{stage}")[0] for stage in stages]
+    return {
+        f"{folder}/{name}"
+        for use in uses
+        for folder, files in use["files"].items()
+        for name in files["names"].split("/")
+    }
+
+
+@pytest.fixture
+def many(project: _Project) -> _Project:
+    """A project whose stages read many files that they do not declare, each its own."""
+    for number in range(50):
+        for folder in ("listed", "named"):
+            project.write(f"{folder}/{number}.txt", str(number))
+    time.sleep(0.02)  # past the clock's tick, so that none of them counts as changed in the run
+    project.write_pipeline(_READS_MANY)
+    return project
+
+
+@pytest.mark.parametrize(
+    ("change", "runs", "name"),
+    [
+        pytest.param(_change("listed/7.txt"), "lists", "listed/7.txt", id="changed"),
+        pytest.param(_change("named/7.txt"), "names", "named/7.txt", id="changed-in-the-other"),
+        pytest.param(_remove("listed/7.txt"), "lists", "listed/7.txt, listed", id="removed"),
+        pytest.param(_change("listed/new.txt"), "lists", "listed", id="new-in-a-listed-folder"),
+        pytest.param(_change("named/new.txt"), None, "", id="new-in-a-folder-nobody-listed"),
+        pytest.param(_nothing, None, "", id="nothing"),
+    ],
+)
+def test_change_of_one_of_many_files_runs_the_stage_that_used_it(
+    many: _Project, change: Callable[[_Project], object], runs: str | None, name: str
+) -> None:
+    assert set(many.repro()) == {"lists", "names", "reads_none"}
+    assert len(_many_read(many, "lists", "names")) >= 90, "not one by one"
+    assert many.repro() == {}
+
+    change(many)
+    them = "it" if ", " not in name else "them"
+    reason = f"{name} changed; the result used {them}, and the stage does not declare {them}"
+    assert many.repro() == ({} if runs is None else {runs: reason})
+    assert many.repro() == {}, "the new result used what is there now"
+
+
+def test_file_gone_that_a_stage_needs_runs_it(many: _Project) -> None:
+    many.repro()
+    (many.root / "named/7.txt").unlink()
+    assert many.status()["names"]["reason"] == _reason("named/7.txt")
+    many.repro(exit_code=1)
+
+
+_READS_FIVE = """"".join(open(f"tables/{name}.txt").read() for name in "abcde")"""
+
+
+@pytest.fixture
+def five(project: _Project) -> _Project:
+    for name in "abcde":
+        project.write(f"tables/{name}.txt", "1")
+    time.sleep(0.02)  # past the clock's tick
+    return project
+
+
+def test_one_of_many_files_changed_while_the_stage_ran_runs_it_again(five: _Project) -> None:
+    """After the stage read it. Its look as the stage ended is not the one that the stage had."""
+    pipeline = _WAITS_FOR_AN_EDIT.replace('open("tables/table.yaml").read()', _READS_FIVE)
+    assert pipeline != _WAITS_FOR_AN_EDIT
+    _repro_with_a_change_inside(five, lambda: five.write("tables/d.txt", "2"), pipeline)
+    assert _many_read(five, "one") >= {"tables/b.txt", "tables/c.txt", "tables/e.txt"}
+    assert five.repro() == {"one": _reason("tables/d.txt")}
+    assert five.repro() == {}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param('open("tables/d.txt", "w").write("2")', id="itself"),
+        pytest.param('os.system("printf 2 > tables/d.txt")', id="by-a-program"),
+    ],
+)
+def test_one_of_many_files_that_the_stage_changes_after_its_read_is_its_own(
+    five: _Project, change: str
+) -> None:
+    five.write_pipeline(_ONE_STAGE.format(used=f"{_READS_FIVE} + str({change})[:0]"))
+    five.repro()
+    read = _many_read(five, "one")
+    assert read >= {"tables/b.txt", "tables/c.txt", "tables/e.txt"}
+    assert "tables/d.txt" not in read
+    assert five.repro() == {}
 
 
 _SHARED_FOLDER = """
@@ -1527,7 +1646,7 @@ with Pipeline("p") as pipeline:
 
     with state.StateDB(project.root / ".pivot") as db:
         (use,) = db.get_undeclared_uses("p/one")
-    assert (use["finds"], use["unheard"]) == ([], [])
+    assert (use["finds"], use["files"], use["unheard"]) == ([], {}, [])
     shown = project.status()["one"]
     assert (shown["reason"], "unknown" in shown) == ("unchanged", False)
 

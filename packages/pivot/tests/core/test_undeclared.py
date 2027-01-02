@@ -8,6 +8,7 @@ import importlib.machinery
 import json
 import os
 import pathlib
+import struct
 import sys
 import threading
 import time
@@ -25,6 +26,7 @@ from pivot.types import (
     DirHash,
     FileHash,
     UndeclaredAnswer,
+    UndeclaredFiles,
     UndeclaredFind,
     UndeclaredUse,
     identity_key,
@@ -130,7 +132,7 @@ def _helper_settled(
 ) -> tuple[list[UndeclaredFind], list[FileHashEntry]]:
     """What is kept of a worker's ``find``, and the file hashes to save with it."""
     writes = DeferredWrites(
-        undeclared_use=UndeclaredUse(result="this", finds=[find], unheard=["a program"])
+        undeclared_use=UndeclaredUse(result="this", finds=[find], files={}, unheard=["a program"])
     )
     asker.settle(writes, db)
     assert "undeclared_use" in writes and "file_hash_entries" in writes
@@ -193,8 +195,8 @@ def test_change_names_what_changed(
     asker = _helper_asker(tmp_path)
 
     uses = [
-        UndeclaredUse(result="other", finds=[], unheard=[]),
-        UndeclaredUse(result="this", finds=finds, unheard=["a program"]),
+        UndeclaredUse(result="other", finds=[], files={}, unheard=[]),
+        UndeclaredUse(result="this", finds=finds, files={}, unheard=["a program"]),
     ]
     # What is known decides: where something changed, nobody asks for more
     unknown = ("a program",) if reason is None else ()
@@ -267,7 +269,7 @@ def test_change_of_what_the_settings_excuse_is_named_and_starts_nothing(
     _helper_engine(monkeypatch, dict.fromkeys(("LEVEL", "a", "/else/log", "/else/log.old"), "now"))
     reasons = {"LEVEL": "only names the build", "/else/log": "only goes into the log"}
     asker = _helper_asker(tmp_path, excused=reasons)
-    use = UndeclaredUse(result="this", finds=finds, unheard=["a program"])
+    use = UndeclaredUse(result="this", finds=finds, files={}, unheard=["a program"])
 
     unknown = ("a program",) if changed is None else ()
     answer = asker.change([use], "this", db, [])
@@ -285,7 +287,7 @@ def test_excuse_of_what_only_an_import_used_takes_the_doubt_away_and_leaves_it_n
     finds = [_helper_find("LEVEL", answer), _helper_find("SEED", "now")]
     for find in finds:
         find["unreached"] = ["seeds"]
-    uses = [UndeclaredUse(result="this", finds=finds, unheard=["a program"])]
+    uses = [UndeclaredUse(result="this", finds=finds, files={}, unheard=["a program"])]
 
     asker = _helper_asker(tmp_path, excused={"LEVEL": "only names the build"})
     found = asker.change(uses, "this", db, [])
@@ -318,7 +320,7 @@ def test_excuse_hides_the_password_of_a_url(
     """Every command prints it, and the state database of none keeps it."""
     _helper_engine(monkeypatch, {"LEVEL": "now"})
     asker = _helper_asker(tmp_path, excused={"LEVEL": "as in https://me:word@host/page"})
-    use = UndeclaredUse(result="this", finds=[_helper_find("LEVEL")], unheard=[])
+    use = UndeclaredUse(result="this", finds=[_helper_find("LEVEL")], files={}, unheard=[])
     assert asker.change([use], "this", db, []).excused == (
         "LEVEL changed; excused in the settings: as in https://***@host/page",
     )
@@ -355,7 +357,7 @@ def test_fault_of_the_engine_decides_as_with_the_setting_off(
     undeclared._say_unasked.cache_clear()
     asker = _helper_asker(tmp_path)
 
-    uses = [UndeclaredUse(result="this", finds=[_helper_find("a")], unheard=[])]
+    uses = [UndeclaredUse(result="this", finds=[_helper_find("a")], files={}, unheard=[])]
     for _stage in range(2):
         answer = asker.change(uses, "this", db, [])
         assert answer.changed is None
@@ -395,7 +397,7 @@ def test_what_a_stage_declares_is_left_to_pivot(
     for carried, expected in ((False, compared), (True, compared_carried)):
         for path in (name, str(tmp_path / name)):
             find = _helper_find(path, carried=carried)
-            use = UndeclaredUse(result="this", finds=[find], unheard=[])
+            use = UndeclaredUse(result="this", finds=[find], files={}, unheard=[])
             changed = asker.change([use], "this", db, []).changed
             assert (changed is not None) is expected, (path, carried)
             assert _helper_settled(asker, db, find)[0] == ([find] if expected else [])
@@ -433,7 +435,7 @@ def test_file_that_many_stages_used_is_read_once(
     assert _helper_settled(asker, db, by_link) == ([_helper_find("link.bin", content)], read)
     db.save_file_hash_entries(read)
     assert _helper_settled(asker, db, find) == (finds, [])
-    uses = [UndeclaredUse(result="this", finds=finds, unheard=[])]
+    uses = [UndeclaredUse(result="this", finds=finds, files={}, unheard=[])]
     for asks in (asker, _helper_asker(tmp_path)):
         assert asks.change(uses, "this", db, read_now := []) == UndeclaredAnswer()
         assert read_now == []
@@ -461,7 +463,9 @@ def looks(mocker: MockerFixture) -> Callable[[], int]:
 
 def _helper_use(asker: undeclared.Asker, db: state.StateDB, path: pathlib.Path) -> UndeclaredUse:
     find = _helper_find(path.name, undeclared._look(str(path)))
-    return UndeclaredUse(result="this", finds=_helper_settled(asker, db, find)[0], unheard=[])
+    return UndeclaredUse(
+        result="this", finds=_helper_settled(asker, db, find)[0], files={}, unheard=[]
+    )
 
 
 def test_stages_that_are_decided_at_once_look_at_a_file_once(
@@ -551,7 +555,7 @@ def test_path_that_many_stages_declare_is_resolved_once(
     asker = _helper_asker(tmp_path, ("one", "two", "three"))
     real = mocker.spy(os.path, "realpath")
     for _stage in range(3):
-        use = UndeclaredUse(result="this", finds=[], unheard=[])
+        use = UndeclaredUse(result="this", finds=[], files={}, unheard=[])
         assert asker.change([use], "this", db, []) == UndeclaredAnswer()
     resolved = [str(call.args[0]) for call in real.call_args_list]
     assert str(tmp_path / "code.toml") in resolved
@@ -581,7 +585,7 @@ def test_link_above_many_inputs_is_followed_once_per_decision(
         list_stages=lambda: ["one"], get_stage={"one": stage}.__getitem__
     )
     asker = undeclared.Asker(tmp_path, helpers.workspace_store(tmp_path, bindings), pipeline, {})
-    use = UndeclaredUse(result="this", finds=[], unheard=[])
+    use = UndeclaredUse(result="this", finds=[], files={}, unheard=[])
     asker.change([use], "this", db, [])
 
     real = mocker.spy(os.path, "realpath")
@@ -638,6 +642,181 @@ def test_file_that_looks_different_once_it_is_read_is_not_known(
         assert finds == [_helper_find("table.bin", None)]
 
 
+def _helper_files(folder: pathlib.Path, *names: str) -> UndeclaredFiles:
+    """These files as a worker sends them: with their looks."""
+    found = [(folder / name).stat() for name in names]
+    looks = [(at.st_ino, at.st_size, at.st_mtime_ns, at.st_ctime_ns, at.st_dev) for at in found]
+    return UndeclaredFiles(
+        names="/".join(names), answers=b"".join(struct.pack("<5Q", *look) for look in looks)
+    )
+
+
+def _helper_settled_files(
+    asker: undeclared.Asker, db: state.StateDB, files: dict[str, UndeclaredFiles]
+) -> tuple[dict[str, UndeclaredFiles], list[FileHashEntry]]:
+    """What is kept of a worker's ``files``, and the file hashes to save with it."""
+    use = UndeclaredUse(result="this", finds=[], files=files, unheard=[])
+    writes = DeferredWrites(undeclared_use=use)
+    asker.settle(writes, db)
+    assert "undeclared_use" in writes and "file_hash_entries" in writes
+    assert writes["undeclared_use"]["finds"] == []
+    return writes["undeclared_use"]["files"], writes["file_hash_entries"]
+
+
+@pytest.fixture
+def tables(tmp_path: pathlib.Path) -> pathlib.Path:
+    """A folder with a.txt, b.txt and c.txt."""
+    (tmp_path / "tables").mkdir()
+    for name in "abc":
+        (tmp_path / "tables" / f"{name}.txt").write_text(name)
+    return tmp_path / "tables"
+
+
+@pytest.mark.parametrize("folder", ["tables", "", "/"])
+def test_files_of_a_folder_are_looked_at_once_for_all_stages(
+    tmp_path: pathlib.Path,
+    db: state.StateDB,
+    monkeypatch: pytest.MonkeyPatch,
+    tables: pathlib.Path,
+    looks: Callable[[], int],
+    reads: Callable[[], list[str]],
+    folder: str,
+) -> None:
+    """As its run ends, and as a command decides about it: in the project or outside of it."""
+    _helper_engine(monkeypatch)
+    root = tmp_path if folder == "tables" else tables if not folder else tmp_path / "project"
+    root.mkdir(exist_ok=True)
+    place = {"tables": "tables", "": ".", "/": str(tables)}[folder]
+    asker, files = _helper_asker(root), _helper_files(tables, "a.txt", "b.txt", "c.txt")
+    kept, read = _helper_settled_files(asker, db, {place: files})
+    hashes = [cache.hash_file(tables / f"{name}.txt")[0] for name in "abc"]
+    assert kept == {place: UndeclaredFiles(names=files["names"], answers=" ".join(hashes))}
+    assert [entry[6] for entry in read] == hashes
+
+    before = looks()
+    assert _helper_settled_files(asker, db, {place: files}) == (kept, [])
+    assert looks() == before, "the next stage left them alike"
+    some = _helper_files(tables, "a.txt", "c.txt")
+    answers = f"{hashes[0]} {hashes[2]}"
+    assert _helper_settled_files(asker, db, {place: some}) == (
+        {place: UndeclaredFiles(names="a.txt/c.txt", answers=answers)},
+        [],
+    )
+    assert looks() == before, "nor are those of a stage that read others too"
+
+    db.save_file_hash_entries(read)
+    use = UndeclaredUse(result="this", finds=[], files=kept, unheard=[])
+    for _stage in range(3):
+        assert asker.change([use], "this", db, read_now := []) == UndeclaredAnswer()
+        assert read_now == []
+    assert looks() == before + 3
+    assert reads() == ["a.txt", "b.txt", "c.txt"] * 2, "the second time by this test"
+
+
+@pytest.mark.parametrize("edit", ["changed", "gone", "emptied", "not-known"])
+def test_file_of_a_folder_that_changed_is_named(
+    tmp_path: pathlib.Path,
+    db: state.StateDB,
+    monkeypatch: pytest.MonkeyPatch,
+    tables: pathlib.Path,
+    edit: str,
+) -> None:
+    _helper_engine(monkeypatch, {"tables/b.txt": False if edit == "gone" else "nothing in it"})
+    asker, files = _helper_asker(tmp_path), _helper_files(tables, "a.txt", "b.txt", "c.txt")
+    if edit == "not-known":
+        time.sleep(0.02)  # past the clock's tick
+        (tables / "b.txt").write_text("B")
+    kept, _ = _helper_settled_files(asker, db, {"tables": files})
+    use = UndeclaredUse(result="this", finds=[], files=kept, unheard=[])
+    if edit == "changed":
+        (tables / "b.txt").write_text("other")
+    elif edit == "gone":
+        (tables / "b.txt").unlink()
+    elif edit == "emptied":
+        (tables / "b.txt").write_text("")
+
+    reason = "tables/b.txt changed; the result used it, and the stage does not declare it"
+    for asks in (asker, _helper_asker(tmp_path)):
+        for _stage in range(2):
+            assert asks.change([use], "this", db, []) == UndeclaredAnswer(reason)
+
+
+def test_file_of_an_outside_folder_is_excused_by_its_name_alone(
+    tmp_path: pathlib.Path,
+    db: state.StateDB,
+    monkeypatch: pytest.MonkeyPatch,
+    tables: pathlib.Path,
+) -> None:
+    _helper_engine(monkeypatch)
+    (root := tmp_path / "project").mkdir()
+    excused = {str(tables / "b.txt"): "only goes into the log"}
+    asker = _helper_asker(root, excused=excused)
+    files = {str(tables): _helper_files(tables, "a.txt", "b.txt", "c.txt")}
+    kept, _ = _helper_settled_files(asker, db, files)
+    use = UndeclaredUse(result="this", finds=[], files=kept, unheard=[])
+    (tables / "b.txt").write_text("other")
+    answer = asker.change([use], "this", db, [])
+    assert answer == UndeclaredAnswer(
+        excused=(f"{tables}/b.txt changed; excused in the settings: only goes into the log",)
+    )
+    assert f"{tables}/b.txt" in str(_helper_asker(root).change([use], "this", db, []).changed)
+    (tables / "c.txt").write_text("other")
+    answer = _helper_asker(root, excused=excused).change([use], "this", db, [])
+    assert f"{tables}/c.txt changed; the result" in str(answer.changed)
+    assert len(answer.excused) == 1
+
+
+def test_files_that_a_stage_declares_are_left_out_of_their_folder(
+    tmp_path: pathlib.Path, db: state.StateDB, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An output is never compared, also where a stage declares it only after the run."""
+    _helper_engine(monkeypatch)
+    names = ["data/raw/a.txt", "data/skip/a.txt", "data/skip/one.txt", "data/skip/one.txt-more"]
+    staged = ["data/skip/.pivot-staged.one.txt", "data/skip/.pivot-staged-1.two/part"]
+    for name in (*names, *staged):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("1")
+    given = dict[str, UndeclaredFiles]()
+    for folder in {os.path.dirname(name) for name in (*names, *staged)}:
+        inside = sorted(path.name for path in (tmp_path / folder).iterdir() if path.is_file())
+        given[folder] = _helper_files(tmp_path / folder, *inside)
+    kept, _ = _helper_settled_files(_helper_asker(tmp_path), db, given)
+    assert {folder: files["names"] for folder, files in kept.items()} == {
+        "data/raw": "a.txt",
+        "data/skip": "a.txt/one.txt-more",
+    }
+
+    content = cache.hash_file(tmp_path / names[0])[0]
+    before = UndeclaredFiles(names="a.txt/one.txt", answers=f"{content} {content}")
+    use = UndeclaredUse(result="this", finds=[], files={"data/skip": before}, unheard=[])
+    (tmp_path / "data/skip/one.txt").write_text("2")
+    assert _helper_asker(tmp_path).change([use], "this", db, []) == UndeclaredAnswer()
+    (tmp_path / "data/skip/a.txt").write_text("2")
+    assert "data/skip/a.txt changed" in str(
+        _helper_asker(tmp_path).change([use], "this", db, []).changed
+    )
+
+
+def test_files_of_a_folder_leave_out_temporary_ones_and_modules(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, tables: pathlib.Path
+) -> None:
+    """The fingerprint covers the modules of the project, and the next session has other temporary
+    files."""
+    for name, file in (("in_tables", "tables/b.txt"), ("beside", "pipeline.txt")):
+        module = std_types.ModuleType(name)
+        module.__file__ = str(tmp_path / file)
+        monkeypatch.setitem(sys.modules, name, module)
+    (tmp_path / "pipeline.txt").write_text("1")
+    every = _helper_files(tables, "a.txt", "b.txt", "c.txt")
+    here = _helper_files(tmp_path, "pipeline.txt")
+    given = {"tables": every, "/tmp/mine": every, "/tmpx": every, ".": here}
+    record = _helper_record(
+        plain={folder: (one["names"], one["answers"]) for folder, one in given.items()}
+    )
+    found = undeclared._files(str(tmp_path), record, ("/tmp/",))
+    assert found == {"tables": _helper_files(tables, "a.txt", "c.txt"), "/tmpx": every}
+
+
 def test_only_a_file_with_a_content_has_a_look(tmp_path: pathlib.Path) -> None:
     """The engine answers for the rest: what ``/proc`` holds changes under one stat."""
     (tmp_path / "empty").touch()
@@ -658,6 +837,7 @@ def test_only_a_file_with_a_content_has_a_look(tmp_path: pathlib.Path) -> None:
 def _helper_record(**planned: Any) -> incremental_watch.Record:
     empty: incremental_watch.Record = {
         "files": [],
+        "plain": {},
         "links": [],
         "itself": [],
         "dirs": [],
@@ -979,7 +1159,7 @@ def _helper_finish(monkeypatch: pytest.MonkeyPatch, **planned: Any) -> None:
     """Put an engine in place whose stage ends with the record of ``planned``."""
     _helper_engine(monkeypatch)
 
-    def finish_stage(_outs: Sequence[str]) -> incremental_watch.Record:
+    def finish_stage(_outs: Sequence[str], *, by_folder: bool) -> incremental_watch.Record:
         return _helper_record(**planned)
 
     monkeypatch.setattr("incremental_watch.finish_stage", finish_stage, raising=False)
@@ -1033,7 +1213,7 @@ def test_record_says_why_nobody_knows_more(
     _helper_finish(monkeypatch, **record)
     monkeypatch.setattr(undeclared, "_worker", _helper_worker(tmp_path))
 
-    assert undeclared.used(tmp_path, []) == undeclared.Used([], unheard)
+    assert undeclared.used(tmp_path, []) == undeclared.Used([], {}, unheard)
 
 
 @pytest.mark.parametrize(

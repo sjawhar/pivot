@@ -6,6 +6,7 @@ __file__: str
 
 class Record(TypedDict):
     files: list[str]
+    plain: dict[str, tuple[str, bytes]]
     links: list[str]
     itself: list[str]
     dirs: list[str]
@@ -39,4 +40,4 @@ def begin(
     aside: Iterable[str] = (),
 ) -> None: ...
 def quiet() -> AbstractContextManager[None]: ...
-def finish_stage(outs: Iterable[str] = ()) -> Record: ...
+def finish_stage(outs: Iterable[str] = (), *, by_folder: bool = False) -> Record: ...

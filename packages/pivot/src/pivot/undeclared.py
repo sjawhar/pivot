@@ -11,6 +11,7 @@ import os
 import pathlib
 import shutil
 import stat
+import struct
 import sys
 import tempfile
 import threading
@@ -22,7 +23,13 @@ import loky
 import pivot
 from pivot import config, display, ignore, types, view_finder
 from pivot.storage import cache, run_writes
-from pivot.types import FileHashEntry, UndeclaredAnswer, UndeclaredFind, UndeclaredUse
+from pivot.types import (
+    FileHashEntry,
+    UndeclaredAnswer,
+    UndeclaredFiles,
+    UndeclaredFind,
+    UndeclaredUse,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
@@ -71,6 +78,10 @@ _MODULE_SUFFIXES: Final = ("", *importlib.machinery.all_suffixes())
 _BEFORE_SOURCE: Final = (*importlib.machinery.EXTENSION_SUFFIXES, ".py")
 # How a worker's answer about a file begins (``_look``)
 _LOOK: Final = "look "
+# The look of one of ``types.UndeclaredFiles``: inode, size, both times and the device
+_PACKED_LOOK: Final = struct.Struct("<5Q")
+# What is kept there for a file that changed while the stage ran: no hash, so each later one differs
+_NOT_KNOWN: Final = "?"
 # A file system stamps a write with the time of its clock's last tick
 _TICK_NS: Final = 10_000_000
 
@@ -92,6 +103,7 @@ class Used(NamedTuple):
     """What the run that made a result used without declaring it (``used``)."""
 
     finds: list[UndeclaredFind]
+    files: dict[str, UndeclaredFiles]  # more of it, by directory
     unheard: list[str]  # why nobody knows whether that is all: empty where it is
 
 
@@ -103,6 +115,7 @@ def use_of(
     return UndeclaredUse(
         result=result_key(input_hash, output_hashes),
         finds=[] if used is None else used.finds,
+        files={} if used is None else used.files,
         unheard=None if used is None else used.unheard,
     )
 
@@ -377,7 +390,9 @@ def used(root: pathlib.Path, outputs: Iterable[pathlib.Path]) -> Used | None:
     import incremental_watch
 
     with _or_unwatched():
-        record = incremental_watch.finish_stage([os.path.abspath(path) for path in outputs])
+        record = incremental_watch.finish_stage(
+            [os.path.abspath(path) for path in outputs], by_folder=True
+        )
         questions = _questions(str(root), record, _worker.temporary)
         places, variables = set(record["earlier"]), set(record["earlier_variables"])
         told, moved = list[UndeclaredFind](), dict[str, int]()
@@ -396,7 +411,7 @@ def used(root: pathlib.Path, outputs: Iterable[pathlib.Path]) -> Used | None:
         unheard = _unheard(record, _worker.temporary)
         if _worker.watch.library is not None and "library" not in record["ways"].split():
             _warn_once(_worker.watch.directory, "; ".join(unheard))
-        found = Used(told, unheard)
+        found = Used(told, _files(str(root), record, _worker.temporary), unheard)
     return found
 
 
@@ -464,6 +479,50 @@ def _questions(
             if _is_text(name)
         ),
     ]
+
+
+def _files(
+    root: str, record: incremental_watch.Record, temporary: tuple[str, ...]
+) -> dict[str, UndeclaredFiles]:
+    """The files that the stage did nothing but read, without those that ``_questions`` leaves
+    out. The record has their looks as the stage read them, for ``Asker.settle`` to compare."""
+    found = {
+        folder: UndeclaredFiles(names=names, answers=looks)
+        for folder, (names, looks) in record["plain"].items()
+        if not os.path.join(folder, "").startswith(temporary)
+    }
+    modules = dict[str, set[str]]()
+    for place in _module_places(root, set()):
+        folder, name = os.path.split(place)
+        modules.setdefault(folder or ".", set()).add(name)
+    for folder in found.keys() & modules.keys():
+        kept = _without(found[folder], modules[folder].__contains__)
+        if kept is None:
+            del found[folder]
+        else:
+            found[folder] = kept
+    return found
+
+
+def _without(files: UndeclaredFiles, is_left_out: Callable[[str], bool]) -> UndeclaredFiles | None:
+    """A worker's ``files`` but those that are left out by name, None where that is each."""
+    names, looks = files["names"].split("/"), files["answers"]
+    assert isinstance(looks, bytes), "the worker sends looks"
+    kept = [number for number, name in enumerate(names) if not is_left_out(name)]
+    if len(kept) == len(names):
+        return files
+    if not kept:
+        return None
+    size = _PACKED_LOOK.size
+    return UndeclaredFiles(
+        names="/".join(names[number] for number in kept),
+        answers=b"".join(looks[number * size : (number + 1) * size] for number in kept),
+    )
+
+
+def _path_in(folder: str, name: str) -> str:
+    """The path in a question about the file ``name`` of a directory of ``UndeclaredUse``."""
+    return name if folder == "." else os.path.join(folder, name)
 
 
 def _path_of(question: dict[str, Any]) -> str:
@@ -595,6 +654,7 @@ class _Declared(NamedTuple):
     inputs: set[str]
     outputs: set[str]
     above_outputs: set[str]
+    names: dict[str, set[str]]  # those of ``outputs`` and ``above_outputs``, by their folder
     links: dict[str, str]  # each link to a folder on the way to one of them, and where it led
     folders: dict[str, tuple[bool, bool]]  # of each folder asked about: in an output, in an input
 
@@ -616,11 +676,21 @@ class _Looks:
         self.done: threading.Event = threading.Event()
 
 
+class _FolderLook:
+    """The contents of files of one folder that one decision looks at for itself and the others."""
+
+    def __init__(self) -> None:
+        self.contents: str | None = None  # as in ``UndeclaredFiles``
+        self.unsaved: list[FileHashEntry] = []
+        self.done: threading.Event = threading.Event()
+
+
 class _Shared(NamedTuple):
-    """The looks that decisions share (``Asker._contents_now``)."""
+    """The looks that decisions share (``Asker._contents_now``, ``Asker._folder_now``)."""
 
     at: tuple[int, int] | None
     looks: dict[tuple[pathlib.Path, str], _Looks]  # by state database and path
+    folders: dict[tuple[pathlib.Path, str, str], _FolderLook]  # and by folder and names
 
 
 _WARNS: Final = threading.Lock()
@@ -661,12 +731,14 @@ class Asker:
         self._read: dict[str, FileHashEntry] = {}
         # What a stage of this run left, by state database and path (``_contents_then``)
         self._left: dict[tuple[pathlib.Path, str], _Content] = {}
+        # The looks and the contents of whole folders of these, by state database, folder and names
+        self._left_in: dict[tuple[pathlib.Path, str, str], tuple[str | bytes, str]] = {}
         self._sharing: threading.Lock = threading.Lock()
-        self._shared: _Shared = _Shared(None, {})
+        self._shared: _Shared = _Shared(None, {}, {})
         self._running: int = 0  # stages in a worker
         self._turn: int = 0  # how many have started and ended
         self._fault: str | None = None  # why the engine cannot be asked any more
-        self._declared: _Declared = _Declared(set(), set(), set(), set(), {}, {})
+        self._declared: _Declared = _nothing_declared()
 
     def change(
         self,
@@ -687,16 +759,21 @@ class Asker:
         declared = self._learn()
         compared = [find for find in use["finds"] if self._is_compared(find, declared)]
         try:
-            questions = [find["question"] for find in compared]
             files = [
-                os.path.join(self._root, question["file"])
-                for question in questions
-                if "file" in question
+                os.path.join(self._root, find["question"]["file"])
+                for find in compared
+                if "file" in find["question"]
             ]
             contents = self._contents_now(state_db, read, files)
+            differing = list[UndeclaredFind]()
+            for folder, used_files in use["files"].items():
+                for find, content in self._differing(state_db, read, folder, used_files):
+                    if self._is_compared(find, declared):
+                        differing.append(find)
+                        contents[os.path.join(self._root, find["question"]["file"])] = content
             found = [
                 find
-                for find in _changed(self._root, compared, contents.__getitem__)
+                for find in _changed(self._root, [*differing, *compared], contents.__getitem__)
                 if not self._is_ignored(find)
             ]
         except (KeyboardInterrupt, SystemExit):
@@ -768,7 +845,8 @@ class Asker:
             if "file" in find["question"]
             if isinstance(find["answer"], str) and find["answer"].startswith(_LOOK)
         }
-        contents = self._contents_then(state_db, writes.setdefault("file_hash_entries", []), looks)
+        read = writes.setdefault("file_hash_entries", [])
+        contents = self._contents_then(state_db, read, looks)
         for number, find in enumerate(finds):
             if "file" in find["question"]:
                 path = os.path.join(self._root, find["question"]["file"])
@@ -776,6 +854,11 @@ class Asker:
                     finds[number] = settled = find.copy()
                     settled["answer"] = contents[path]
         writes["undeclared_use"]["finds"] = finds
+        writes["undeclared_use"]["files"] = {
+            folder: self._files_then(state_db, read, folder, files)
+            for folder, every in writes["undeclared_use"]["files"].items()
+            if (files := self._compared_files(folder, every, declared)) is not None
+        }
 
     def stage_starts(self) -> None:
         """A worker gets a stage: from here on it can write anywhere."""
@@ -818,6 +901,87 @@ class Asker:
                 self._left[state_db.lmdb_path, path] = found
         return answers
 
+    def _files_then(
+        self,
+        state_db: state.StateDB,
+        read: list[FileHashEntry],
+        folder: str,
+        files: UndeclaredFiles,
+    ) -> UndeclaredFiles:
+        """A worker's ``files`` of ``folder`` with the content of each in place of its look, as
+        ``_contents_then`` has it. Stages that read the same files left them alike, mostly."""
+        names, packed = files["names"], files["answers"]
+        key = state_db.lmdb_path, folder, names
+        if key in self._left_in and self._left_in[key][0] == packed:
+            return UndeclaredFiles(names=names, answers=self._left_in[key][1])
+        assert isinstance(packed, bytes), "the worker sends looks"
+        paths = [os.path.join(self._root, _path_in(folder, name)) for name in names.split("/")]
+        looks = {
+            path: _LOOK + f"{changed} {written} {size} {device} {inode}"
+            for path, (inode, size, written, changed, device) in zip(
+                paths, _PACKED_LOOK.iter_unpack(packed), strict=True
+            )
+        }
+        found = self._contents_then(state_db, read, looks)
+        contents = " ".join(found[path] or _NOT_KNOWN for path in paths)
+        left = (self._left.get((state_db.lmdb_path, path)) for path in paths)
+        if all(
+            one is not None and one.look == look
+            for one, look in zip(left, looks.values(), strict=True)
+        ):
+            self._left_in[key] = packed, contents
+        return UndeclaredFiles(names=names, answers=contents)
+
+    def _differing(
+        self,
+        state_db: state.StateDB,
+        read: list[FileHashEntry],
+        folder: str,
+        files: UndeclaredFiles,
+    ) -> Iterator[tuple[UndeclaredFind, str | None]]:
+        """Those of the kept ``files`` of ``folder`` that have another content now, each with that.
+        ``read`` is ``change``'s."""
+        now, then = self._folder_now(state_db, read, folder, files["names"]), files["answers"]
+        if now == then or isinstance(then, bytes):
+            return
+        for name, before, content in zip(
+            files["names"].split("/"), then.split(" "), now.split(" "), strict=True
+        ):
+            if before != content:
+                find = UndeclaredFind(
+                    question={"file": _path_in(folder, name)},
+                    answer=None if before == _NOT_KNOWN else before,
+                    carried=False,
+                )
+                yield find, content or None
+
+    def _folder_now(
+        self, state_db: state.StateDB, read: list[FileHashEntry], folder: str, names: str
+    ) -> str:
+        """The contents now of the files ``names`` of ``folder``, as ``UndeclaredFiles`` has them,
+        an empty text for a file with none. ``_contents_now`` shares the looks; this shares the
+        text as well, of files that many stages read."""
+        at = self._undisturbed()
+        own = look = _FolderLook()
+        if at is not None:
+            with self._sharing:
+                if self._shared.at != at:
+                    self._shared = _Shared(at, {}, {})
+                look = self._shared.folders.setdefault((state_db.lmdb_path, folder, names), own)
+        if look is not own:
+            look.done.wait()
+        if look is own or look.contents is None:  # or the one that began had a fault
+            paths = [os.path.join(self._root, _path_in(folder, name)) for name in names.split("/")]
+            try:
+                found = self._contents_now(state_db, own.unsaved, paths)
+                own.contents = " ".join(found[path] or "" for path in paths)
+            finally:
+                own.done.set()
+            look = own
+        read.extend(look.unsaved)
+        assert look.contents is not None
+        return look.contents
+
     def _contents_now(
         self, state_db: state.StateDB, read: list[FileHashEntry], paths: list[str]
     ) -> dict[str, str | None]:
@@ -828,7 +992,7 @@ class Asker:
         if at is not None:
             with self._sharing:
                 if self._shared.at != at:
-                    self._shared = _Shared(at, {})
+                    self._shared = _Shared(at, {}, {})
                 for path in dict.fromkeys(paths):
                     looks = self._shared.looks.setdefault((state_db.lmdb_path, path), own)
                     if looks is not own:
@@ -896,7 +1060,7 @@ class Asker:
         with self._lock:
             known = self._declared
             if any(os.path.realpath(link) != led for link, led in known.links.items()):
-                known = _Declared(set(), set(), set(), set(), {}, {})
+                known = _nothing_declared()
             for name in self._pipeline.list_stages():
                 if name in known.stages:
                     continue
@@ -918,8 +1082,13 @@ class Asker:
                     if named != led:
                         known.links.update(_links_to(named, walked))
                     for folder in (named, led):
-                        known.outputs.add(os.path.join(folder, path.name))
-                        known.above_outputs.update((folder, *_above(folder)))
+                        known.outputs.add(output := os.path.join(folder, path.name))
+                        is_known = folder in known.above_outputs  # and so each above it
+                        above = [] if is_known else [folder, *_above(folder)]
+                        known.above_outputs.update(above)
+                        for place in (output, *above):
+                            own = known.names.setdefault(os.path.dirname(place), set())
+                            own.add(os.path.basename(place))
             self._declared = known
             return known
 
@@ -932,18 +1101,24 @@ class Asker:
         path = os.path.normpath(os.path.join(self._root, _path_of(find["question"])))
         if f"{os.sep}{run_writes.STAGED}" in path:
             return False
-        folder = os.path.dirname(path)
-        known = declared.folders.get(folder)  # a stage can have read each of its files
-        if known is None:
-            above = (folder, *_above(folder))
-            known = declared.folders[folder] = (
-                not declared.outputs.isdisjoint(above),
-                not declared.inputs.isdisjoint(above),
-            )
-        in_output, in_input = known
+        in_output, in_input = _declared_around(os.path.dirname(path), declared)
         if in_output or path in declared.outputs or path in declared.above_outputs:
             return False
         return not find["carried"] or not (in_input or path in declared.inputs)
+
+    def _compared_files(
+        self, folder: str, files: UndeclaredFiles, declared: _Declared
+    ) -> UndeclaredFiles | None:
+        """A worker's ``files`` of ``folder`` for which nobody else answers (``_is_compared``), None
+        where there is none."""
+        place = os.path.normpath(os.path.join(self._root, folder))
+        in_output, _ = _declared_around(place, declared)
+        if in_output or f"{os.sep}{run_writes.STAGED}" in place:
+            return None
+        own = declared.names[place] if place in declared.names else set[str]()
+        if not own and run_writes.STAGED not in files["names"]:
+            return files
+        return _without(files, lambda name: name in own or name.startswith(run_writes.STAGED))
 
     def _is_ignored(self, find: UndeclaredFind) -> bool:
         """Whether ``.pivotignore`` names it: a place in the project, so a relative one."""
@@ -978,6 +1153,22 @@ def _only_at_import(
             them,
             _ONLY_AT_IMPORT.format(modules=", ".join(modules), them=them),
         )
+
+
+def _nothing_declared() -> _Declared:
+    return _Declared(set(), set(), set(), set(), {}, {}, {})
+
+
+def _declared_around(folder: str, declared: _Declared) -> tuple[bool, bool]:
+    """Whether ``folder`` is an output or lies in one, and whether an input."""
+    known = declared.folders.get(folder)  # a stage can have read each of its files
+    if known is None:
+        above = (folder, *_above(folder))
+        known = declared.folders[folder] = (
+            not declared.outputs.isdisjoint(above),
+            not declared.inputs.isdisjoint(above),
+        )
+    return known
 
 
 def _links_to(folder: str, walked: set[str]) -> dict[str, str]:

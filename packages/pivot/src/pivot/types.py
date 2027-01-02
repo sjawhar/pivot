@@ -235,13 +235,24 @@ class UndeclaredFind(TypedDict):
     unreached: NotRequired[list[str]]
 
 
+class UndeclaredFiles(TypedDict):
+    """Files of one directory that a stage read and did nothing else with. A stage can read tens of
+    thousands, so they are one text, which is compared as one."""
+
+    names: str  # with a slash between two
+    # For each name its look in bytes (`undeclared._LOOK_SIZE`) from the worker. StateDB keeps
+    # Pivot's hash of each with a blank between two, "?" for one that changed while the stage ran.
+    answers: str | bytes
+
+
 class UndeclaredUse(TypedDict):
     """What the run that made one result of a stage used without declaring it
     (`undeclared.use_of`). StateDB keeps it: another form needs another version there."""
 
     result: str  # `undeclared.result_key`
     finds: list[UndeclaredFind]
-    # Why nobody can tell whether it used more than `finds`, in words: empty where everything was
+    files: dict[str, UndeclaredFiles]  # more of it, by directory as in a question
+    # Why nobody can tell whether it used more than that, in words: empty where everything was
     # heard, and None where nobody watched, a use that StateDB does not keep.
     unheard: list[str] | None
 

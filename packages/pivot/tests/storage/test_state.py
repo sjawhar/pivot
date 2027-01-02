@@ -19,7 +19,13 @@ import pytest
 
 from pivot import run_history
 from pivot.storage import cache, disk, state
-from pivot.types import DeferredWrites, NoCommitRun, UndeclaredFind, UndeclaredUse
+from pivot.types import (
+    DeferredWrites,
+    NoCommitRun,
+    UndeclaredFiles,
+    UndeclaredFind,
+    UndeclaredUse,
+)
 from tests import recursion_gc_support
 
 if TYPE_CHECKING:
@@ -2142,7 +2148,7 @@ def test_json_object_stack_allowed_json_keeps_object() -> None:
 
 def _helper_use(result: str, answer: str) -> UndeclaredUse:
     find = UndeclaredFind(question={"file": "table.yaml"}, answer=answer, carried=False)
-    return UndeclaredUse(result=result, finds=[find], unheard=["a program"])
+    return UndeclaredUse(result=result, finds=[find], files={}, unheard=["a program"])
 
 
 def test_undeclared_uses_keep_the_last_results_of_a_stage(tmp_path: pathlib.Path) -> None:
@@ -2159,8 +2165,8 @@ def test_undeclared_uses_keep_the_last_results_of_a_stage(tmp_path: pathlib.Path
         assert use(_helper_use("r6", "a")) == ["r6", "r5", "r4", "r3", "r2"]
         assert use(_helper_use("r4", "b")) == ["r4", "r6", "r5", "r3", "r2"]
         assert db.get_undeclared_uses("one")[0] == _helper_use("r4", "b")
-        assert use(UndeclaredUse(result="r5", finds=[], unheard=[]))[:2] == ["r5", "r4"]
-        unwatched = UndeclaredUse(result="r6", finds=[], unheard=None)
+        assert use(UndeclaredUse(result="r5", finds=[], files={}, unheard=[]))[:2] == ["r5", "r4"]
+        unwatched = UndeclaredUse(result="r6", finds=[], files={}, unheard=None)
         assert use(unwatched) == ["r5", "r4", "r3", "r2"]
         assert db.get_undeclared_uses("two") == []
 
@@ -2180,9 +2186,9 @@ def _helper_store_uses(db: state.StateDB, stored: bytes) -> None:
             json.dumps({"version": 1, "uses": [_helper_use("r1", "a")]}).encode(),
             id="another-version",
         ),
-        pytest.param(b'{"version": 3' + b"0" * 5000 + b"}", id="a-number-python-does-not-read"),
-        pytest.param(b'{"version": 3}', id="no-uses"),
-        pytest.param(b'{"version": 3, "uses": {"result": "r1"}}', id="uses-that-are-no-list"),
+        pytest.param(b'{"version": 4' + b"0" * 5000 + b"}", id="a-number-python-does-not-read"),
+        pytest.param(b'{"version": 4}', id="no-uses"),
+        pytest.param(b'{"version": 4, "uses": {"result": "r1"}}', id="uses-that-are-no-list"),
     ],
 )
 def test_undeclared_record_that_cannot_be_read_reads_as_none_and_is_replaced(
@@ -2194,6 +2200,22 @@ def test_undeclared_record_that_cannot_be_read_reads_as_none_and_is_replaced(
 
         db.apply_deferred_writes("one", DeferredWrites(undeclared_use=_helper_use("r2", "b")))
         assert db.get_undeclared_uses("one") == [_helper_use("r2", "b")]
+
+
+def test_undeclared_files_are_kept_by_their_directory(tmp_path: pathlib.Path) -> None:
+    """Also with names that no other text could divide. An older record has each among its finds."""
+    names = UndeclaredFiles(names="a b.txt/\u00e4\n.txt", answers="1f ?")
+    use = UndeclaredUse(result="r1", finds=[], files={"data/in": names}, unheard=[])
+    with state.StateDB(tmp_path) as db:
+        db.apply_deferred_writes("one", DeferredWrites(undeclared_use=use))
+        assert db.get_undeclared_uses("one") == [use]
+
+        before = {
+            "version": 3,
+            "uses": [{key: _USE[key] for key in ("result", "finds", "unheard")}],
+        }
+        _helper_store_uses(db, json.dumps(before).encode())
+        assert db.get_undeclared_uses("one") == [_USE]
 
 
 def test_older_record_of_a_look_at_a_link_tells_nobody_whether_it_still_holds(
@@ -2211,7 +2233,7 @@ def test_older_record_of_a_look_at_a_link_tells_nobody_whether_it_still_holds(
     ]
     link = {"link": "latest"}
     with state.StateDB(tmp_path) as db:
-        for version, answer in ((2, None), (3, "link runs/1")):
+        for version, answer in ((2, None), (3, "link runs/1"), (4, "link runs/1")):
             finds = [find(link, "link runs/1"), *others]
             stored = {"version": version, "uses": [{**_USE, "finds": finds}]}
             _helper_store_uses(db, json.dumps(stored).encode())
@@ -2224,7 +2246,7 @@ _FIND: Final[dict[str, object]] = {
     "answer": "a",
     "carried": False,
 }
-_USE: Final[dict[str, object]] = {"result": "r1", "finds": [_FIND], "unheard": []}
+_USE: Final[dict[str, object]] = {"result": "r1", "finds": [_FIND], "files": {}, "unheard": []}
 _WRONG: Final[dict[str, dict[str, object]]] = {
     "a-question-that-is-no-object": {"question": "table.yaml"},
     "a-question-about-nothing": {"question": {}},
@@ -2244,7 +2266,7 @@ _WRONG: Final[dict[str, dict[str, object]]] = {
     "malformed",
     [
         pytest.param("r1", id="no-object"),
-        pytest.param({"finds": [_FIND], "unheard": []}, id="no-result"),
+        pytest.param({"finds": [_FIND], "files": {}, "unheard": []}, id="no-result"),
         pytest.param({**_USE, "result": 1}, id="a-result-that-is-no-text"),
         pytest.param({**_USE, "finds": {"one": _FIND}}, id="finds-that-are-no-list"),
         pytest.param({**_USE, "finds": [_FIND, None]}, id="a-find-that-is-no-object"),
@@ -2252,7 +2274,21 @@ _WRONG: Final[dict[str, dict[str, object]]] = {
             {**_USE, "finds": [{"question": {"file": "a"}, "answer": "a"}]},
             id="a-find-without-a-key",
         ),
-        pytest.param({"result": "r1", "finds": [_FIND]}, id="nothing-about-what-nobody-heard"),
+        pytest.param(
+            {"result": "r1", "finds": [_FIND], "files": {}}, id="nothing-about-what-nobody-heard"
+        ),
+        pytest.param({"result": "r1", "finds": [_FIND], "unheard": []}, id="no-files"),
+        pytest.param({**_USE, "files": []}, id="files-that-are-no-object"),
+        pytest.param({**_USE, "files": {"data": "a.txt"}}, id="files-of-a-folder-that-are-a-text"),
+        pytest.param({**_USE, "files": {"data": {"names": "a.txt"}}}, id="files-with-no-answer"),
+        pytest.param(
+            {**_USE, "files": {"data": {"names": ["a.txt"], "answers": "1f"}}},
+            id="files-with-a-list-of-names",
+        ),
+        pytest.param(
+            {**_USE, "files": {"data": {"names": "a.txt/b.txt", "answers": "1f"}}},
+            id="files-with-an-answer-too-few",
+        ),
         pytest.param({**_USE, "unheard": None}, id="a-use-that-nobody-watched"),
         pytest.param({**_USE, "unheard": [1]}, id="a-reason-that-is-no-text"),
         *(
@@ -2267,7 +2303,8 @@ def test_malformed_undeclared_use_is_dropped_and_hides_no_other(
     pair = {"question": {"dir_without": ["extra", ["made.txt"]]}, "answer": None, "carried": True}
     others = {"question": {"others_in": ["own", []]}, "answer": "none", "carried": False}
     finds = [{**_FIND, "answer": False}, pair, others]
-    whole = {"result": "r0", "finds": finds, "unheard": ["a program"]}
+    files = {"data": {"names": "a.txt/b.txt", "answers": "1f 2e"}}
+    whole = {"result": "r0", "finds": finds, "files": files, "unheard": ["a program"]}
     with state.StateDB(tmp_path) as db:
-        _helper_store_uses(db, json.dumps({"version": 3, "uses": [malformed, whole]}).encode())
+        _helper_store_uses(db, json.dumps({"version": 4, "uses": [malformed, whole]}).encode())
         assert db.get_undeclared_uses("one") == [whole]

@@ -45,10 +45,12 @@ _LOCK_FORM_PREFIX = b"lockform:"  # Each stage's lock file as JSON (``lock_forms
 # and the `*.pvt` files Pivot wrote into its outputs as its own (`pvt_members`)
 _NOCOMMIT_PREFIX = b"nocommit:"
 # Per stage: what its last results used without declaring it (`types.UndeclaredUse`), newest first,
-# and the version of that form. A record of another version reads as none, but one of version 2 as
-# far as it goes: where the stage looked at a link, it lacks what is there that the link leads to.
+# and the version of that form. A record of another version reads as none. One of version 3 has each
+# file among the finds, and one of version 2 is read as far as it goes: where the stage looked at a
+# link, it lacks what is there that the link leads to.
 _UNDECLARED_PREFIX = b"undeclared:"
-_UNDECLARED_VERSION = 3
+_UNDECLARED_VERSION = 4
+_UNDECLARED_WITHOUT_FILES = 3
 _UNDECLARED_WITHOUT_BEHIND = 2
 _UNDECLARED_KEPT = 5
 # The keys `types.NoCommitRecord` declares that are each a str -> str mapping the reader validates
@@ -516,14 +518,24 @@ def _is_undeclared_find(value: object) -> bool:
     return is_asked and is_answer and isinstance(value["carried"], bool)
 
 
+def _is_undeclared_files(value: object) -> bool:
+    return (
+        _is_dict_of(value, str)
+        and value.keys() == {"names", "answers"}
+        and value["names"].count("/") == value["answers"].count(" ")
+    )
+
+
 def _is_undeclared_use(value: object) -> typing.TypeGuard[UndeclaredUse]:
     return (
         _is_dict_of(value, object)
-        and value.keys() == {"result", "finds", "unheard"}
+        and value.keys() == {"result", "finds", "files", "unheard"}
         and isinstance(value["result"], str)
         and _is_list_of(value["unheard"], str)
         and _is_list_of(value["finds"], object)
         and all(_is_undeclared_find(find) for find in value["finds"])
+        and _is_dict_of(value["files"], object)
+        and all(_is_undeclared_files(files) for files in value["files"].values())
     )
 
 
@@ -532,11 +544,15 @@ def _undeclared_uses(value: bytes | None) -> list[UndeclaredUse]:
     read. A malformed use is dropped and hides no other."""
     record = _json_object(value)
     version = None if record is None else record.get("version")
-    if record is None or version not in (_UNDECLARED_VERSION, _UNDECLARED_WITHOUT_BEHIND):
+    before = (_UNDECLARED_WITHOUT_FILES, _UNDECLARED_WITHOUT_BEHIND)
+    if record is None or version not in (_UNDECLARED_VERSION, *before):
         return []
     uses = record.get("uses")
     if not _is_list_of(uses, object):
         return []
+    if version in before:
+        none = dict[str, object]()
+        uses = [{**use, "files": none} if _is_dict_of(use, object) else use for use in uses]
     found = [use for use in uses if _is_undeclared_use(use)]
     if version == _UNDECLARED_WITHOUT_BEHIND:
         for find in (find for use in found for find in use["finds"]):
