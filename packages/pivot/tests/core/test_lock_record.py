@@ -24,6 +24,10 @@ incremental_python = pytest.importorskip(
 )
 
 
+class _Panics(BaseException):
+    pass
+
+
 def _helper_changed_params(recorded: object, now: object) -> list[str]:
     changes = lock_record.changes(
         LockData(code_manifest={}, params={"x": recorded}, dep_hashes={}, output_hashes={}),
@@ -75,30 +79,35 @@ def test_a_param_that_json_does_not_know_and_one_side_alone_has_is_a_change() ->
 
 
 def test_a_panic_of_the_engine_is_its_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    class Panics(BaseException):
-        pass
-
     def panics(*_given: str) -> str:
-        raise Panics("index out of bounds")
+        raise _Panics("index out of bounds")
 
     monkeypatch.setattr(incremental_python, "holds_now", panics)
-    with pytest.raises(lock_record.EngineError, match="Panics: index out of bounds"):
+    with pytest.raises(lock_record.EngineError, match="_Panics: index out of bounds"):
         _helper_changed_params(1, 1)
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(RuntimeError("for another machine"), id="an-error"),
+        pytest.param(ImportError("invalid ELF header"), id="a-broken-module"),
+        pytest.param(_Panics("as it loads"), id="a-panic"),
+    ],
+)
 def test_an_engine_that_cannot_be_loaded_is_as_none(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, error: BaseException
 ) -> None:
     class Refuses(importlib.abc.MetaPathFinder):
         @override
         def find_spec(self, fullname: str, path: object, target: object = None) -> None:
             if fullname == "incremental_python":
-                raise RuntimeError("this build is for another machine")
+                raise error
 
     monkeypatch.delitem(sys.modules, "incremental_python")
     monkeypatch.setattr(sys, "meta_path", [Refuses(), *sys.meta_path])
     assert not lock_record.has_engine()
-    assert "RuntimeError: this build is for another machine" in caplog.text
+    assert f"{type(error).__name__}: {error}" in caplog.text
 
 
 def test_threads_that_find_the_same_fault_at_once_warn_once(

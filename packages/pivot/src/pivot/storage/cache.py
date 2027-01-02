@@ -3088,15 +3088,12 @@ def _checkout_with_fallback(
         raise ValueError("checkout_modes cannot be empty")
     display = display_path if display_path is not None else path
     if links_refused(cache_path, cache_root):
-        # The register can lie in a directory above the store, where the project is too
-        store = cache_path.parent.parent
-        in_store = unregistered_roots(store, [store, tree_root(store)])
-        if (
-            keep_existing_copy
-            and path.exists()
-            and not links_refused(path.parent, refused=in_store)
-        ):
-            keep_existing_copy = not path.samefile(cache_path)
+        if keep_existing_copy and path.exists():
+            # The register can lie in a directory above the store, where the project is too
+            store = cache_path.parent.parent
+            in_store = unregistered_roots(store, [store, tree_root(store)])
+            if not links_refused(path.parent, refused=in_store):
+                keep_existing_copy = not path.samefile(cache_path)
         copied = refused_link_modes(checkout_modes)
         if copied is None:
             refuse_unregistered_link(cache_path, display)

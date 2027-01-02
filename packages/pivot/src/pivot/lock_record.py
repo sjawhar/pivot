@@ -42,9 +42,11 @@ def has_engine() -> bool:
     off; the commands that need it say so (``undeclared.require_package``)."""
     try:
         import incremental_python  # noqa: F401  # pyright: ignore[reportUnusedImport] - availability check
-    except ImportError:
+    except ModuleNotFoundError:
         return False
-    except Exception as error:  # a build for another machine, say
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as error:  # noqa: BLE001 - a build for another machine, or a panic as it loads
         warn_unasked(_fault(error))
         return False
     return True

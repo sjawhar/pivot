@@ -763,14 +763,16 @@ def test_answer_is_not_known_where_something_above_the_file_moved(
 
 
 @pytest.fixture
-def setting_on(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> pathlib.Path:
-    """The setting is on; returns the empty temporary directory of the test."""
+def setting_on(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> Generator[pathlib.Path]:
+    """The setting is on; yields the empty temporary directory of the test. The watch that the test
+    made, or could not make, is forgotten after it: the next test makes its own."""
     temporary = tmp_path / "temporary"
     temporary.mkdir()
     monkeypatch.setattr(config, "get_watch_undeclared", lambda: True)
     monkeypatch.setattr("tempfile.tempdir", str(temporary))
     undeclared._made_watch.cache_clear()
-    return temporary
+    yield temporary
+    undeclared._made_watch.cache_clear()
 
 
 def test_watch_is_off_by_default() -> None:
