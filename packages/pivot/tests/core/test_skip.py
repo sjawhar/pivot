@@ -239,7 +239,7 @@ def test_pivot_compares_where_the_engine_has_a_fault(
     python = pytest.importorskip("incremental_python", reason="the group `watch` is not installed")
     monkeypatch.setattr(config, "get_watch_undeclared", lambda: True)
     monkeypatch.setattr(python, "holds_now", _helper_no_answer)
-    lock_record.warn_unasked.cache_clear()
+    lock_record._warn_once.cache_clear()
 
     for code, reason in [("another", "Code changed"), ("abc123", "")]:
         result = skip.check_stage(

@@ -683,7 +683,9 @@ class Asker:
                 for find in _changed(self._root, compared, contents.__getitem__)
                 if not self._is_ignored(find)
             ]
-        except Exception as error:  # noqa: BLE001 - a fault of the engine never fails a stage
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as error:  # noqa: BLE001 - a fault of the engine never fails a stage
             why = f"{type(error).__name__}: {error}"
             self._fault = _shown(f"pivot cannot compare what it used: {why}")
             lock_record.warn_unasked(why)

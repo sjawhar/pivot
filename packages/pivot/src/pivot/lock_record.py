@@ -8,6 +8,7 @@ from __future__ import annotations
 import functools
 import json
 import logging
+import threading
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 import xxhash
@@ -43,6 +44,9 @@ def has_engine() -> bool:
         import incremental_python  # noqa: F401  # pyright: ignore[reportUnusedImport] - availability check
     except ImportError:
         return False
+    except Exception as error:  # a build for another machine, say
+        warn_unasked(_fault(error))
+        return False
     return True
 
 
@@ -50,9 +54,22 @@ class EngineError(Exception):
     """The engine raised an error, or what it said is no answer."""
 
 
-@functools.cache
+def _fault(error: BaseException) -> str:
+    return f"{type(error).__name__}: {error}"
+
+
+_WARNS = threading.Lock()
+
+
 def warn_unasked(why: str) -> None:
-    """Say once why the engine cannot be asked: each stage would say it again."""
+    """Say once why the engine cannot be asked: each stage would say it again, and several are
+    decided at once."""
+    with _WARNS:
+        _warn_once(why)
+
+
+@functools.cache
+def _warn_once(why: str) -> None:
     _logger.warning(_UNASKED, why)
 
 
@@ -159,22 +176,28 @@ def _told(rows: list[_Row]) -> list[tuple[str, str, ChangeType]]:
         if "use" in told:
             return []
         return [(*question["own"], _how(then, now)) for question, then, now in told["changed"]]
-    except Exception as error:
-        raise EngineError(f"{type(error).__name__}: {error}") from error
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as error:  # a panic of Rust code is no `Exception`
+        raise EngineError(_fault(error)) from error
 
 
 def _rows[T](
-    kind: str, then: Mapping[str, T], now: Mapping[str, T], answer: Callable[[T, T | None], _Answer]
+    kind: str, then: Mapping[str, T], now: Mapping[str, T], answer: Callable[[T, T], _Answer]
 ) -> Iterable[_Row]:
-    """A row for each name that either side has. ``answer`` gets the value and the other side's."""
+    """A row for each name that either side has. ``answer`` gets the value and the other side's;
+    of a name that one side alone has, that it is there says enough."""
     for name in sorted(then.keys() | now.keys()):
-        old, new = then.get(name), now.get(name)
-        yield (
-            kind,
-            name,
-            answer(then[name], new) if name in then else False,
-            answer(now[name], old) if name in now else False,
-        )
+        if name in then and name in now:
+            old, new = then[name], now[name]
+            yield kind, name, answer(old, new), answer(new, old)
+        else:
+            yield (
+                kind,
+                name,
+                "there" if name in then else False,
+                "there" if name in now else False,
+            )
 
 
 def _text(value: object) -> str | None:
@@ -189,20 +212,22 @@ def _text(value: object) -> str | None:
 
 
 def _digest(everything: list[object]) -> str | None:
-    """One for all that a stage is made of, None where ``_text`` is."""
-    text = _text(everything)
+    """One for all that a stage is made of, None where ``_text`` is, and where JSON does not know
+    a value: whether that is compared at all, the rows say."""
+    try:
+        text = _text(everything)
+    except TypeError:
+        return None
     return None if text is None else xxhash.xxh3_128_hexdigest(text.encode())
 
 
-def _input(info: HashInfo, other: HashInfo | None) -> str:
+def _input(info: HashInfo, other: HashInfo) -> str:
     """An input's answer: a directory's whole record, and a file's hash with its executable bit,
     which is left out where ``other``, the other side's record, or this one does not know it
     (``types.bits_agree``)."""
     if "nfiles" in info:
         return json.dumps(info, sort_keys=True)
-    if info["isexec"] is None or (
-        other is not None and "nfiles" not in other and other["isexec"] is None
-    ):
+    if info["isexec"] is None or ("nfiles" not in other and other["isexec"] is None):
         return info["hash"]
     return f"{info['hash']} {'executable' if info['isexec'] else 'plain'}"
 

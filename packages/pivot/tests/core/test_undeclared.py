@@ -236,7 +236,7 @@ def test_fault_of_the_engine_decides_as_with_the_setting_off(
 ) -> None:
     _helper_engine(monkeypatch)
     monkeypatch.setattr("incremental_python.holds_now", holds_now)
-    lock_record.warn_unasked.cache_clear()
+    lock_record._warn_once.cache_clear()
     asker = _helper_asker(tmp_path)
 
     uses = [UndeclaredUse(result="this", finds=[_helper_find("a")], unheard=[])]

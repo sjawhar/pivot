@@ -4,7 +4,11 @@ Which decision follows is in test_skip."""
 from __future__ import annotations
 
 import gc
+import importlib.abc
 import json
+import sys
+import threading
+import time
 from typing import TYPE_CHECKING, Any, override
 
 import pytest
@@ -51,6 +55,72 @@ def test_a_param_nested_deeper_than_json_goes_is_another_one() -> None:
 def test_a_param_that_json_does_not_know_is_an_error() -> None:
     with pytest.raises(TypeError, match="not JSON serializable"):
         _helper_changed_params(object(), 1)
+
+
+def test_a_param_that_json_does_not_know_and_one_side_alone_has_is_a_change() -> None:
+    changes = lock_record.changes(
+        LockData(code_manifest={}, params={"gone": object()}, dep_hashes={}, output_hashes={}),
+        {},
+        {"new": object()},
+        {},
+        [],
+        source_trusted=True,
+        reads_available=True,
+        bits_recorded=True,
+    )
+    assert [(change["key"], change["change_type"]) for change in changes.params] == [
+        ("gone", "removed"),
+        ("new", "added"),
+    ]
+
+
+def test_a_panic_of_the_engine_is_its_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Panics(BaseException):
+        pass
+
+    def panics(*_given: str) -> str:
+        raise Panics("index out of bounds")
+
+    monkeypatch.setattr(incremental_python, "holds_now", panics)
+    with pytest.raises(lock_record.EngineError, match="Panics: index out of bounds"):
+        _helper_changed_params(1, 1)
+
+
+def test_an_engine_that_cannot_be_loaded_is_as_none(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    class Refuses(importlib.abc.MetaPathFinder):
+        @override
+        def find_spec(self, fullname: str, path: object, target: object = None) -> None:
+            if fullname == "incremental_python":
+                raise RuntimeError("this build is for another machine")
+
+    monkeypatch.delitem(sys.modules, "incremental_python")
+    monkeypatch.setattr(sys, "meta_path", [Refuses(), *sys.meta_path])
+    assert not lock_record.has_engine()
+    assert "RuntimeError: this build is for another machine" in caplog.text
+
+
+def test_threads_that_find_the_same_fault_at_once_warn_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    said, at_once = list[str](), threading.Barrier(4)
+
+    def says(_text: str, why: str) -> None:
+        time.sleep(0.05)
+        said.append(why)
+
+    def finds_it() -> None:
+        at_once.wait()
+        lock_record.warn_unasked("four at once")
+
+    monkeypatch.setattr(lock_record._logger, "warning", says)
+    threads = [threading.Thread(target=finds_it) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert said == ["four at once"]
 
 
 def test_the_engine_is_asked_about_each_part_only_where_something_changed(

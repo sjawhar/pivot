@@ -6810,11 +6810,13 @@ def test_an_output_below_a_link_to_a_cache_tree_leaves_the_tree_as_it_is(
 
 
 @pytest.mark.usefixtures("no_cache_refuses_links")
+@pytest.mark.parametrize("above", ["cache", "."])
 @pytest.mark.parametrize("kind", ["file", "directory"])
 def test_a_link_into_the_cache_becomes_a_copy_where_no_link_may_be(
-    tmp_path: pathlib.Path, kind: str
+    tmp_path: pathlib.Path, kind: str, above: str
 ) -> None:
-    """The run left it since it has the same bytes, and its commit finds the cache read-only."""
+    """The run left it since it has the same bytes, and its commit finds the cache read-only. The
+    register lies in the cache, or above the store, where the output is too."""
     output, cache_dir = tmp_path / "output", tmp_path / "cache"
     file = output if kind == "file" else output / "one.txt"
     file.parent.mkdir(exist_ok=True)
@@ -6826,7 +6828,7 @@ def test_a_link_into_the_cache_becomes_a_copy_where_no_link_may_be(
     )
     cache.store_hashed_output(output, hashed, cache_dir, [cache.CheckoutMode.HARDLINK])
     assert file.stat().st_nlink == 2
-    cache.refuse_links_from(cache_dir, [cache_dir])
+    cache.refuse_links_from(cache_dir, [cache_dir, tmp_path / above])
 
     cache.store_hashed_output(
         output, hashed, cache_dir, [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY]
