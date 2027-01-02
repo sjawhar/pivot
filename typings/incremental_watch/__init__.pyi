@@ -1,3 +1,5 @@
+# What Pivot uses of packages/incremental-python/incremental_watch. The type check runs without
+# that package installed (the job `typecheck`), so it reads this.
 from collections.abc import Iterable
 from contextlib import AbstractContextManager
 from typing import TypedDict

@@ -16,6 +16,8 @@ exclude = [
   "**/.worktrees/**",
   "docs",
   "experiments",
+  # Not written to these rules: its own tests check it (the job `test-incremental-python`).
+  "packages/incremental-python",
   "pipelines",
   "site",
 ]
@@ -111,7 +113,8 @@ target-version = "py313"
 src = ["packages/pivot/src", "packages/pivot/tests", "packages/pivot-tui/src", "packages/pivot-tui/tests", "benchmarks"]
 # `extend-exclude` keeps ruff's default excludes (.venv, .git, ...); `exclude` would replace them.
 # Outside a git or jj repo ruff ignores .gitignore, so nested agent checkouts are named here too.
-extend-exclude = ["experiments", ".worktrees"]
+# packages/incremental-python is not written to these rules: its own tests check it.
+extend-exclude = ["experiments", ".worktrees", "packages/incremental-python"]
 
 [tool.ruff.lint]
 select = [
@@ -159,10 +162,14 @@ line-ending = "auto"
 members = ["packages/*"]
 
 [tool.uv.sources]
-# A commit of the engine, which GitHub has to keep. Its version is the one that
-# `packages/pivot/pyproject.toml` requires, and a version names one commit for ever
-# (`scripts/build_recorder_wheel.py`).
-incremental-python = { url = "https://github.com/cybermonklabs/legion/archive/d1aa26742c5f5b9f968f1e461f6322ed9f5a4034.tar.gz", subdirectory = "tools/incremental/python" }
+# `packages/incremental-python` is a member of the workspace, so `uv sync` builds it from that
+# folder, with Rust 1.98 or newer. Its version is the one that `packages/pivot/pyproject.toml`
+# requires, and a version names one git tree of the folder for ever
+# (`scripts/build_recorder_wheel.py`). Built, not editable: the wheel holds the module beside
+# `incremental_watch`, and maturin's editable install makes the module a package of its own and
+# leaves `incremental_watch` out. The module holds the digest of `incremental_watch`, so an edit
+# there needs a new build anyway, which `uv sync` makes (its `cache-keys`).
+incremental-python = { workspace = true, editable = false }
 pivot = { workspace = true }
 pivot-tui = { workspace = true }
 
@@ -171,6 +178,8 @@ version_toml = [
   "packages/pivot/pyproject.toml:project.version",
   "packages/pivot-tui/pyproject.toml:project.version",
 ]
-build_command = "python3 scripts/set_tui_pivot_bound.py && uv build --all-packages"
+# Only the two packages that semantic-release versions: the Release workflow builds and uploads
+# incremental-python in jobs of its own (`scripts/build_recorder_wheel.py`).
+build_command = "python3 scripts/set_tui_pivot_bound.py && uv build --package pivot --out-dir dist && uv build --package pivot-tui --out-dir dist"
 major_on_zero = false
 allow_zero_version = true

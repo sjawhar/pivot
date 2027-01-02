@@ -11,16 +11,17 @@
 #
 # Needs cargo and rustc (1.98 or newer), maturin 1.9 or newer, gcc with GNU ld, readelf, curl, ar and tar, and a Python 3.13
 # (PYO3_PYTHON, else python3). Takes from the environment:
-#   INCREMENTAL_COMMIT  the 40 hex digits of the commit that the sources are of. Default: HEAD of the checkout, and the version then
-#                       ends in .dirty where tools/incremental differs from HEAD. Give it where the checkout is not that commit.
+#   INCREMENTAL_COMMIT  40 hex digits that name the sources: the git tree of this folder. Default: that tree at HEAD of the
+#                       checkout (`git rev-parse HEAD:./` here), and the version then ends in .dirty where this folder
+#                       differs from HEAD. One tree is the same sources at every commit that has it, also after a squash.
 #   WHEEL_SYSROOT       a directory for the root of glibc 2.28 that the build links against; made there from Debian 10's packages
 #                       of the machine (fixed below by URL and SHA-256) where it is not complete.
 #                       Default: ~/.cache/incremental-python/glibc-2.28-<machine>.
 #   CARGO_TARGET_DIR    as for cargo. Default: target beside this file.
 #
-# The version is the crate's with the commit as a local part, 0.2.2+g<first 12 of the commit>: no index takes a local version,
+# The version is the crate's with the tree as a local part, 0.2.2+g<first 12 of the tree>: no index takes a local version,
 # so a requirement of exactly that version is met by this wheel alone. With --plain it is the crate's alone, as an index wants it;
-# the commit then has to be given (INCREMENTAL_COMMIT) or the checkout has to be clean. At the end the script checks what the wheel holds: the
+# the tree then has to be given (INCREMENTAL_COMMIT) or the checkout has to be clean. At the end the script checks what the wheel holds: the
 # module and the package give one revision (`revision()`, `incremental_watch/_revision.py`), the package is every file of the
 # source package and nothing else, the C library is there on x86-64, and neither the module nor the library needs a glibc newer than 2.28.
 set -euo pipefail
@@ -105,21 +106,22 @@ out=$(mkdir -p "${out_arg:-$here/target/wheels}" && cd "${out_arg:-$here/target/
 if [ -n "${INCREMENTAL_COMMIT:-}" ]; then
 	commit=$INCREMENTAL_COMMIT dirty=
 else
-	commit=$(git -C "$here" rev-parse HEAD)
-	dirty=$([ -z "$(git -C "$here/.." status --porcelain --untracked-files=normal -- .)" ] || echo .dirty)
+	commit=$(git -C "$here" rev-parse HEAD:./)
+	dirty=$([ -z "$(git -C "$here" status --porcelain --untracked-files=normal -- .)" ] || echo .dirty)
 fi
 [[ $commit =~ ^[0-9a-f]{40}$ ]] || { echo "wheel.sh: the commit is not 40 hex digits: $commit" >&2; exit 64; }
 base=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$here/Cargo.toml" | sed -n 1p)
 version="$base+g${commit:0:12}$dirty"
 if [ -n "$plain" ]; then
-	[ -z "$dirty" ] || { echo "wheel.sh: --plain is for an index, and tools/incremental differs from $commit" >&2; exit 64; }
+	[ -z "$dirty" ] || { echo "wheel.sh: --plain is for an index, and this folder differs from the tree $commit" >&2; exit 64; }
 	version=$base
 fi
 
-# The sources in a directory of their own, where the version can be written down: the crate, and the crates it names by path.
+# The sources in a directory of their own, where the version can be written down. Cargo fetches the engine (Cargo.toml).
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-tar -C "$here/.." --exclude=target --exclude=__pycache__ --exclude='*.pyc' -cf - python engine observer | tar -C "$work" -xf -
+mkdir "$work/python"
+tar -C "$here" --exclude=./target --exclude=__pycache__ --exclude='*.pyc' -cf - . | tar -C "$work/python" -xf -
 sed -i "s/^dynamic = \[\"version\"\]$/version = \"$version\"/" "$work/python/pyproject.toml"
 grep -q "^version = \"$version\"$" "$work/python/pyproject.toml" || { echo "wheel.sh: no version written in pyproject.toml" >&2; exit 70; }
 

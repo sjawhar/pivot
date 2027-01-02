@@ -34,7 +34,7 @@ jobs:
     outputs:
       release: ${{ steps.gate.outputs.release }}
       version: ${{ steps.recorder.outputs.version }}
-      commit: ${{ steps.recorder.outputs.commit }}
+      tree: ${{ steps.recorder.outputs.tree }}
       published: ${{ steps.recorder.outputs.published }}
 
     steps:
@@ -59,9 +59,9 @@ jobs:
         if: steps.gate.outputs.release == 'true'
         run: python3 scripts/build_recorder_wheel.py published
 
-  # The files of that version, from the source Pivot pins and checked against the hash in uv.lock.
-  # These jobs run the source of another repository, so they hold no token that writes and none for
-  # PyPI.
+  # The files of that version, from the git tree of packages/incremental-python at the tested
+  # commit; Cargo fetches the engine from Legion at the commit that the crate's Cargo.toml names.
+  # These jobs compile and run that code, so they hold no token that writes and none for PyPI.
   recorder-build:
     needs: plan
     if: needs.plan.outputs.release == 'true' && needs.plan.outputs.published == 'false'
@@ -91,10 +91,12 @@ jobs:
           enable-cache: false
 
       # On Linux the last check of the build loads the module with glibc 2.28, on which uv's own
-      # Python runs.
+      # Python runs. Cargo fetches the engine from Legion by git, with the git CLI: 38 s against
+      # 101 s with its own library (one sample each).
       - name: Build
         env:
           KIND: ${{ matrix.kind }}
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
         run: |
           rustup toolchain install 1.98.0 --profile minimal
           rustup default 1.98.0
@@ -110,7 +112,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Runs nothing of the other repository. A file PyPI already has stays as it is there: after a
+  # Runs nothing that the build made. A file PyPI already has stays as it is there: after a
   # partial upload, a re-run of this job uploads the rest, and a re-run of all jobs builds again and
   # uploads only what PyPI lacks.
   recorder-publish:
@@ -148,7 +150,7 @@ jobs:
           done
 
   # Exactly that version installs from PyPI into an empty environment on each kind of machine, and
-  # its module is of the pinned commit. PyPI can take a while to list an upload. It runs at each
+  # its module is of the folder's tree. PyPI can take a while to list an upload. It runs at each
   # release, also where the plan found the version there: the run that uploaded it can have failed
   # here. `!cancelled()` runs it although the jobs before it were skipped then.
   recorder-installs:
@@ -174,7 +176,7 @@ jobs:
       - name: Install and import it
         env:
           VERSION: ${{ needs.plan.outputs.version }}
-          COMMIT: ${{ needs.plan.outputs.commit }}
+          TREE: ${{ needs.plan.outputs.tree }}
         run: |
           empty="$RUNNER_TEMP/empty"
           for try in 1 2 3 4 5 6 7 8 9 10; do
@@ -193,13 +195,14 @@ jobs:
           assert importlib.metadata.version("incremental-python") == sys.argv[1]
           said = incremental_python.revision()
           assert said["watch"] == incremental_watch.revision(), said
+          # The module calls it commit: it is the git tree of packages/incremental-python.
           assert said["commit"] == sys.argv[2], said
-          print("incremental-python", sys.argv[1], "of", said["commit"])
-          ' "$VERSION" "$COMMIT"
+          print("incremental-python", sys.argv[1], "of the tree", said["commit"])
+          ' "$VERSION" "$TREE"
 
-  # Tags and publishes only once the engine that the commit pins installs from PyPI. `!cancelled()`
-  # runs this job although the jobs that build and upload the engine were skipped. This job checks
-  # out the tested commit with a token that can push tags and a PyPI token.
+  # Tags and publishes only once the incremental-python of the commit installs from PyPI.
+  # `!cancelled()` runs this job although the jobs that build and upload it were skipped. This job
+  # checks out the tested commit with a token that can push tags and a PyPI token.
   release:
     needs: [plan, recorder-installs]
     if: >-

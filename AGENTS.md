@@ -27,7 +27,9 @@ PIVOT_TEST_UV="$(command -v uv)" uv run pytest packages/pivot/tests packages/piv
 uv run ruff format . && uv run ruff check . && uv run basedpyright                              # quality
 ```
 
-Run all three before you push or return work to the user. With `CI` set, the tests that install pivot into a
+Run all three before you push or return work to the user. `uv sync` builds `packages/incremental-python`, the
+engine's Python package, with Rust 1.98 or newer and a C compiler; its own tests and its place in Pivot are in
+`docs/contributing/setup.md`. With `CI` set, the tests that install pivot into a
 fresh venv also run and need `PIVOT_TEST_UV` (`tests.helpers.venv_pivot`), and
 `test_helper_edited_in_the_second_its_process_started_on_a_whole_second_file_system` needs `mkfs.ext4` and
 passwordless `sudo`. Test conventions: `packages/pivot/tests/AGENTS.md`.

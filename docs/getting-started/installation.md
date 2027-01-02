@@ -54,8 +54,8 @@ cd pivot
 uv sync --active
 ```
 
-In the repository, `incremental-python` is built from the commit that Pivot pins, with Rust 1.98 or
-newer.
+In the repository, `uv sync` builds `incremental-python` from `packages/incremental-python`, with
+Rust 1.98 or newer ([Getting Started](../contributing/setup.md#manual-setup)).
 
 ## Verifying Installation
 

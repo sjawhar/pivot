@@ -51,15 +51,29 @@ RUN groupadd -g ${APP_GID} ${APP_USER} \
     && mkdir -p ${APP_DIR} \
     && chown -R ${APP_UID}:${APP_GID} ${APP_DIR}
 
+# incremental-python, a member of the workspace, is built from packages/incremental-python with Rust
+# 1.98 or newer, and Cargo fetches its engine from Legion by git (docs/contributing/setup.md).
+ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo CARGO_NET_GIT_FETCH_WITH_CLI=true
+ENV PATH=${CARGO_HOME}/bin:$PATH
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --profile minimal --default-toolchain 1.98.0 --no-modify-path \
+ && chown -R ${APP_UID}:${APP_GID} ${RUSTUP_HOME} ${CARGO_HOME}
+
 COPY --from=builder --chown=${APP_UID}:${APP_GID} ${UV_PROJECT_ENVIRONMENT} ${UV_PROJECT_ENVIRONMENT}
 
 WORKDIR ${APP_DIR}
 COPY --chown=${APP_UID}:${APP_GID} . .
+# Cargo's fetch of Legion (about 1.4 GiB) and the build stay in caches of the build, out of the image.
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync \
+    --mount=type=cache,target=/opt/cargo/git \
+    --mount=type=cache,target=/opt/cargo/registry \
+    --mount=type=cache,target=/tmp/cargo-target \
+    CARGO_TARGET_DIR=/tmp/cargo-target uv sync \
         --all-extras \
         --all-groups \
         --locked \
  && find ${UV_PROJECT_ENVIRONMENT} -user root -exec chown ${APP_UID}:${APP_GID} {} +
+# The user's own builds write to Cargo's home: its folders here are those the caches were mounted on.
+RUN mkdir -p ${CARGO_HOME}/git ${CARGO_HOME}/registry && chown -R ${APP_UID}:${APP_GID} ${CARGO_HOME}
 
 USER ${APP_USER}

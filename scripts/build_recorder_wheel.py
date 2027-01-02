@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Build ``incremental-python``, which decides whether a stage's result still holds, as Pivot pins
-it, and ask PyPI what it holds of it.
+"""Build ``incremental-python``, which decides whether a stage's result still holds, from
+``packages/incremental-python``, and ask PyPI what it holds of it.
 
-The version is the one ``packages/pivot/pyproject.toml`` requires. The source is the archive
-``[tool.uv.sources]`` names in ``pyproject.toml``, checked against the hash ``uv.lock`` holds for
-it, so each file is of the commit Pivot's tests ran with. A version names one commit for ever:
-PyPI keeps each file it took, so a pin that moves to another commit under the same version would
-install a wheel that the tests did not run with (``guard``).
+The version is the one ``packages/pivot/pyproject.toml`` requires, which has to be the crate's
+(``packages/incremental-python/Cargo.toml``). The sources are the folder as the checked-out commit
+has it: the build takes them with ``git archive`` of the folder's git tree, so an edit that is not
+committed, or a file that git does not track, never gets into a file for PyPI. That tree's 40 hex
+digits name the build, and its module says them (``incremental_python.revision()["commit"]``). One
+tree is the same sources at each commit that has it, a squash merge and a shallow checkout
+included. A version names one tree for ever: PyPI keeps each file it took, so a change to the
+folder under the same version would install a wheel that the tests did not run with (``guard``).
 
 The Release workflow asks ``published`` first. Where PyPI lacks the pinned version, a job on each
 kind of machine builds its wheel (``wheel``), one builds the source package (``sdist``), and the
@@ -44,9 +47,10 @@ from typing import NamedTuple
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 _PACKAGE = "incremental-python"
+_FOLDER = "packages/incremental-python"
 _PYPI = "https://pypi.org"
 # Loads the module and the package of a wheel unpacked at argv[1], checks that they are of one
-# build, and says the commit of that build.
+# build, and says the git tree of that build.
 _LOADS = """
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -60,15 +64,14 @@ print(said["commit"])
 
 
 class Source(NamedTuple):
-    url: str
-    sha256: str
-    commit: str
-    subdirectory: str
+    project: pathlib.Path
+    tree: str
     version: str
 
 
 def pinned(project: pathlib.Path) -> Source:
-    """The package that ``project``'s pyproject files and ``uv.lock`` pin."""
+    """The package that ``project`` holds: its version, checked against the crate's and against
+    ``uv.lock``, and the git tree of its folder at ``HEAD``."""
     required = tomllib.loads((project / "packages/pivot/pyproject.toml").read_text("utf-8"))
     versions = [
         found[1]
@@ -77,23 +80,33 @@ def pinned(project: pathlib.Path) -> Source:
     ]
     if len(versions) != 1:
         raise SystemExit(f"packages/pivot/pyproject.toml requires no one version of {_PACKAGE}")
+    version = versions[0]
     source = tomllib.loads((project / "pyproject.toml").read_text("utf-8"))
-    named = source["tool"]["uv"]["sources"][_PACKAGE]
-    url, subdirectory = named["url"], named["subdirectory"]
+    if source["tool"]["uv"]["sources"].get(_PACKAGE) != {"workspace": True, "editable": False}:
+        raise SystemExit(f"pyproject.toml does not take {_PACKAGE} from the workspace, built")
+    crate = tomllib.loads((project / _FOLDER / "Cargo.toml").read_text("utf-8"))
+    if crate["package"]["version"] != version:
+        raise SystemExit(
+            f"packages/pivot/pyproject.toml requires {_PACKAGE} {version}, and "
+            + f"{_FOLDER}/Cargo.toml gives it version {crate['package']['version']}"
+        )
     lock = tomllib.loads((project / "uv.lock").read_text("utf-8"))
     locked = [package for package in lock["package"] if package["name"] == _PACKAGE]
-    if [(package["source"], package["version"]) for package in locked] != [
-        ({"url": url, "subdirectory": subdirectory}, versions[0])
+    # uv writes no version for a member whose version is dynamic; where it writes one, it is ours.
+    if [(package["source"], package.get("version", version)) for package in locked] != [
+        ({"directory": _FOLDER}, version)
     ]:
-        raise SystemExit(
-            f"uv.lock does not hold {_PACKAGE} {versions[0]} from {subdirectory} of {url}: "
-            + "run `uv lock`"
-        )
-    commit = re.search(r"/([0-9a-f]{40})\.tar\.gz$", url)
-    if commit is None:
-        raise SystemExit(f"{url} names no commit")
-    sha256 = locked[0]["sdist"]["hash"].removeprefix("sha256:")
-    return Source(url, sha256, commit[1], subdirectory, versions[0])
+        raise SystemExit(f"uv.lock does not hold {_PACKAGE} from {_FOLDER}: run `uv lock`")
+    tree = subprocess.run(
+        ["git", "rev-parse", f"HEAD:{_FOLDER}"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if tree.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", tree.stdout.strip()):
+        raise SystemExit(f"HEAD has no {_FOLDER} in git: {tree.stderr.strip()}")
+    return Source(project, tree.stdout.strip(), version)
 
 
 def _sdist_name(version: str) -> str:
@@ -116,18 +129,17 @@ def published_files(version: str, index: str = _PYPI) -> dict[str, dict[str, str
     return {file["filename"]: {"url": file["url"], **file["digests"]} for file in release["urls"]}
 
 
-def _fetched(source: Source, into: pathlib.Path) -> pathlib.Path:
-    """Unpack the archive into ``into``, if it has the hash uv.lock holds; return the package's
-    folder."""
-    with urllib.request.urlopen(source.url) as answer:
-        archive = answer.read()
-    found = hashlib.sha256(archive).hexdigest()
-    if found != source.sha256:
-        raise SystemExit(f"{source.url} has the hash {found}, and uv.lock says {source.sha256}")
+def _exported(source: Source, into: pathlib.Path) -> pathlib.Path:
+    """The files of the folder's tree, as git has them, in ``into``."""
+    archive = subprocess.run(
+        ["git", "archive", "--format=tar", source.tree],
+        cwd=source.project,
+        capture_output=True,
+        check=True,
+    ).stdout
     with tarfile.open(fileobj=io.BytesIO(archive)) as held:
         held.extractall(into, filter="data")
-    (top,) = into.iterdir()
-    return top / source.subdirectory
+    return into
 
 
 def _python() -> str:
@@ -143,8 +155,8 @@ def _only(built: pathlib.Path, pattern: str) -> pathlib.Path:
     return found[0]
 
 
-def _commit_of(wheel: pathlib.Path | io.BytesIO, name: str) -> str:
-    """The commit of the wheel's build, once its module loads here with the package of that
+def _tree_of(wheel: pathlib.Path | io.BytesIO, name: str) -> str:
+    """The git tree of the wheel's build, once its module loads here with the package of that
     build."""
     with tempfile.TemporaryDirectory() as into:
         with zipfile.ZipFile(wheel) as held:
@@ -157,18 +169,18 @@ def _commit_of(wheel: pathlib.Path | io.BytesIO, name: str) -> str:
     return said.stdout.strip()
 
 
-def _check_wheel(wheel: pathlib.Path, commit: str) -> None:
-    found = _commit_of(wheel, wheel.name)
-    if found != commit:
-        raise SystemExit(f"{wheel.name} is of commit {found!r}, not {commit!r}")
+def _check_wheel(wheel: pathlib.Path, tree: str) -> None:
+    found = _tree_of(wheel, wheel.name)
+    if found != tree:
+        raise SystemExit(f"{wheel.name} is of the tree {found!r}, not {tree!r}")
 
 
-def _maturin_wheel(package: pathlib.Path, out: pathlib.Path, commit: str, *more: str) -> None:
+def _maturin_wheel(package: pathlib.Path, out: pathlib.Path, tree: str, *more: str) -> None:
     build = ["maturin", "build", "--release", "--locked", "--out", out, "--interpreter", _python()]
     subprocess.run(
         [*build, *more],
         cwd=package,
-        env={**os.environ, "INCREMENTAL_COMMIT": commit},
+        env={**os.environ, "INCREMENTAL_COMMIT": tree},
         check=True,
     )
 
@@ -178,27 +190,27 @@ def build_wheel(source: Source, out: pathlib.Path) -> pathlib.Path:
     ``wheel.sh`` builds it for glibc 2.28 and checks it; it refuses a Mac, where maturin builds
     it."""
     with tempfile.TemporaryDirectory() as directory:
-        package = _fetched(source, pathlib.Path(directory) / "source")
+        package = _exported(source, pathlib.Path(directory) / "source")
         built = pathlib.Path(directory) / "built"
         if sys.platform == "linux":
             subprocess.run(
                 ["bash", package / "wheel.sh", "--plain", built],
-                env={**os.environ, "INCREMENTAL_COMMIT": source.commit},
+                env={**os.environ, "INCREMENTAL_COMMIT": source.tree},
                 check=True,
             )
         else:
-            _maturin_wheel(package, built, source.commit)
+            _maturin_wheel(package, built, source.tree)
         wheel = _only(built, f"incremental_python-{source.version}-cp313-abi3-*.whl")
-        _check_wheel(wheel, source.commit)
+        _check_wheel(wheel, source.tree)
         out.mkdir(parents=True, exist_ok=True)
         return pathlib.Path(shutil.copy2(wheel, out))
 
 
 def build_sdist(source: Source, out: pathlib.Path) -> pathlib.Path:
     """The source package of ``source``, in ``out``, once a wheel built from it loads here as a
-    user's build does, without a commit."""
+    user's build does, without a tree."""
     with tempfile.TemporaryDirectory() as directory:
-        package = _fetched(source, pathlib.Path(directory) / "source")
+        package = _exported(source, pathlib.Path(directory) / "source")
         built = pathlib.Path(directory) / "built"
         subprocess.run(["maturin", "sdist", "--out", built], cwd=package, check=True)
         sdist = _only(built, _sdist_name(source.version))
@@ -229,8 +241,8 @@ def unpublished(directory: pathlib.Path, version: str, index: str = _PYPI) -> li
     return sorted(left, key=lambda name: name.endswith(".tar.gz"))
 
 
-def published_commit(source: Source, index: str = _PYPI) -> str | None:
-    """The commit of the index's wheel of the pinned version for this machine, Linux on x86-64,
+def published_tree(source: Source, index: str = _PYPI) -> str | None:
+    """The git tree of the index's wheel of the pinned version for this machine, Linux on x86-64,
     or None where the index has none."""
     files = published_files(source.version, index)
     wheels = [name for name in files if name.endswith("manylinux_2_28_x86_64.whl")]
@@ -241,7 +253,7 @@ def published_commit(source: Source, index: str = _PYPI) -> str | None:
         content = answer.read()
     if hashlib.sha256(content).hexdigest() != files[name]["sha256"]:
         raise SystemExit(f"{name} is not the file the index names")
-    return _commit_of(io.BytesIO(content), name)
+    return _tree_of(io.BytesIO(content), name)
 
 
 def _output(**values: str) -> None:
@@ -264,14 +276,14 @@ def main() -> None:
         made.add_argument("out", type=pathlib.Path)
     left = command.add_parser("unpublished", help="remove from DIRECTORY what the index has")
     left.add_argument("directory", type=pathlib.Path)
-    command.add_parser("guard", help="the index's wheel of the pinned version is of its commit")
+    command.add_parser("guard", help="the index's wheel of the pinned version is of its tree")
     args = parser.parse_args()
 
     source = pinned(args.project)
     match args.command:
         case "published":
             has = _sdist_name(source.version) in published_files(source.version, args.index)
-            _output(version=source.version, commit=source.commit, published=str(has).lower())
+            _output(version=source.version, tree=source.tree, published=str(has).lower())
         case "wheel":
             print(build_wheel(source, args.out))
         case "sdist":
@@ -279,13 +291,14 @@ def main() -> None:
         case "unpublished":
             print("\n".join(unpublished(args.directory, source.version, args.index)))
         case "guard":
-            found = published_commit(source, args.index)
-            if found not in (None, source.commit):
+            found = published_tree(source, args.index)
+            if found not in (None, source.tree):
                 raise SystemExit(
-                    f"the index's {_PACKAGE} {source.version} is of commit {found}, and Pivot "
-                    + f"pins {source.commit}: a version names one commit, so pin another version"
+                    f"the index's {_PACKAGE} {source.version} is of the tree {found}, and "
+                    + f"{_FOLDER} is the tree {source.tree}: a version names one tree, so raise "
+                    + f"the version in {_FOLDER}/Cargo.toml and packages/pivot/pyproject.toml"
                 )
-            where = "not on the index" if found is None else f"of {found}"
+            where = "not on the index" if found is None else f"of the tree {found}"
             print(f"{_PACKAGE} {source.version}: {where}")
         case _:
             parser.error(f"no command {args.command}")

@@ -1,10 +1,12 @@
-"""``scripts/build_recorder_wheel.py`` builds ``incremental-python`` as Pivot pins it, and asks an
-index what it holds of it.
+"""``scripts/build_recorder_wheel.py`` builds ``incremental-python`` from
+``packages/incremental-python`` as the checked-out commit has it, and asks an index what it holds
+of it.
 
-The script takes the version from ``packages/pivot/pyproject.toml``, the address from
-``pyproject.toml`` and the hash from ``uv.lock``, and runs the source's own ``wheel.sh``. Here the
-source is an archive on disk whose ``wheel.sh`` writes a wheel of plain Python, and the index is a
-directory: no test builds the real wheel, which takes minutes. Only the last test asks PyPI."""
+The script takes the version from ``packages/pivot/pyproject.toml`` and checks it against the
+crate's and ``uv.lock``, takes the folder's files from its git tree and runs the folder's own
+``wheel.sh``. Here the project is a git repository whose ``wheel.sh`` writes a wheel of plain
+Python, and the index is a directory: no test builds the real wheel, which takes minutes. Only the
+last test asks PyPI."""
 
 from __future__ import annotations
 
@@ -15,78 +17,86 @@ import os
 import pathlib
 import subprocess
 import sys
-import tarfile
 import zipfile
 
 import pytest
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 _SCRIPT = _REPO_ROOT / "scripts" / "build_recorder_wheel.py"
-_COMMIT = "0123456789abcdef0123456789abcdef01234567"
+_FOLDER = "packages/incremental-python"
 _OTHER = "f" * 40
 _WHEEL = "incremental_python-0.2.1-cp313-abi3-manylinux_2_28_x86_64.whl"
 _SDIST = "incremental_python-0.2.1.tar.gz"
-# As the package's own does with --plain: the wheel of the version it is given, of the commit in
+# As the package's own does with --plain: the wheel of the version it is given, of the tree in
 # INCREMENTAL_COMMIT, with a module and a package that give one revision.
 _WHEEL_SH = """\
 [ "$1" = --plain ] || {{ echo "wheel.sh: no --plain" >&2; exit 64; }}
 mkdir -p "$2"
-"{python}" - "$2" "${{MADE_COMMIT:-$INCREMENTAL_COMMIT}}" <<'EOF'
+"{python}" - "$2" "${{MADE_TREE:-$INCREMENTAL_COMMIT}}" <<'EOF'
 import sys, zipfile
-out, commit = sys.argv[1:]
+out, tree = sys.argv[1:]
 with zipfile.ZipFile(f"{{out}}/incremental_python-{version}-cp313-abi3-manylinux_2_28_x86_64.whl", "w") as wheel:
-    wheel.writestr("incremental_python.py", f"def revision():\\n    return {{{{'watch': 'w', 'commit': {{commit!r}}}}}}\\n")
+    wheel.writestr("incremental_python.py", f"def revision():\\n    return {{{{'watch': 'w', 'commit': {{tree!r}}}}}}\\n")
     wheel.writestr("incremental_watch/__init__.py", "def revision():\\n    return 'w'\\n")
 EOF
 """
 
 
-def _wheel_bytes(commit: str) -> bytes:
-    """A wheel that the fake ``wheel.sh`` would make of ``commit``."""
+def _wheel_bytes(tree: str) -> bytes:
+    """A wheel that the fake ``wheel.sh`` would make of ``tree``."""
     written = io.BytesIO()
     with zipfile.ZipFile(written, "w") as wheel:
         wheel.writestr(
             "incremental_python.py",
-            f"def revision():\n    return {{'watch': 'w', 'commit': {commit!r}}}\n",
+            f"def revision():\n    return {{'watch': 'w', 'commit': {tree!r}}}\n",
         )
         wheel.writestr("incremental_watch/__init__.py", "def revision():\n    return 'w'\n")
     return written.getvalue()
 
 
+def _git(project: pathlib.Path, *args: str) -> str:
+    ran = subprocess.run(
+        ["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid", *args],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return ran.stdout.strip()
+
+
 def _project(
     tmp_path: pathlib.Path,
     *,
-    sha256: str | None = None,
-    locked: str = _COMMIT,
-    locked_directory: str = "tools/python",
-    locked_version: str = "0.2.1",
+    source: str = "{ workspace = true, editable = false }",
+    locked_source: str = f'{{ directory = "{_FOLDER}" }}',
+    locked_version: str | None = None,
+    crate_version: str = "0.2.1",
     built_version: str = "0.2.1",
 ) -> str:
-    """Write a project that pins version 0.2.1 from an archive on disk, and the archive. Return the
-    archive's hash."""
-    archive = tmp_path / f"{_COMMIT}.tar.gz"
-    wheel_sh = _WHEEL_SH.format(python=sys.executable, version=built_version).encode()
-    with tarfile.open(archive, "w:gz") as held:
-        member = tarfile.TarInfo(f"legion-{_COMMIT}/tools/python/wheel.sh")
-        member.size = len(wheel_sh)
-        held.addfile(member, io.BytesIO(wheel_sh))
-    found = hashlib.sha256(archive.read_bytes()).hexdigest()
-    url = archive.as_uri()
+    """Write and commit a project that requires version 0.2.1 of the package in its folder. Return
+    the folder's git tree."""
+    package = tmp_path / _FOLDER
+    package.mkdir(parents=True)
+    (package / "wheel.sh").write_text(
+        _WHEEL_SH.format(python=sys.executable, version=built_version)
+    )
+    (package / "Cargo.toml").write_text(
+        f'[package]\nname = "incremental-python"\nversion = "{crate_version}"\n'
+    )
     (tmp_path / "packages" / "pivot").mkdir(parents=True)
     (tmp_path / "packages" / "pivot" / "pyproject.toml").write_text(
         '[project]\ndependencies = ["flatten-dict>=0.4.0", "incremental-python==0.2.1"]\n'
     )
-    (tmp_path / "pyproject.toml").write_text(
-        "[tool.uv.sources]\n"
-        + f'incremental-python = {{ url = "{url}", subdirectory = "tools/python" }}\n'
-    )
+    (tmp_path / "pyproject.toml").write_text(f"[tool.uv.sources]\nincremental-python = {source}\n")
+    version = "" if locked_version is None else f'version = "{locked_version}"\n'
     (tmp_path / "uv.lock").write_text(
-        f'[[package]]\nname = "incremental-python"\nversion = "{locked_version}"\n'
-        + f'source = {{ url = "{url.replace(_COMMIT, locked)}", '
-        + f'subdirectory = "{locked_directory}" }}\n'
-        + f'sdist = {{ hash = "sha256:{sha256 or found}" }}\n'
+        f'[[package]]\nname = "incremental-python"\n{version}source = {locked_source}\n'
     )
-    return found
+    _git(tmp_path, "init", "--quiet")
+    _git(tmp_path, "add", "--all")
+    _git(tmp_path, "commit", "--quiet", "-m", "the project")
+    return _git(tmp_path, "rev-parse", f"HEAD:{_FOLDER}")
 
 
 def _index(tmp_path: pathlib.Path, files: dict[str, bytes]) -> str:
@@ -106,11 +116,11 @@ def _index(tmp_path: pathlib.Path, files: dict[str, bytes]) -> str:
 
 
 def _script(
-    tmp_path: pathlib.Path, *args: str, index: str | None = None, made_commit: str | None = None
+    tmp_path: pathlib.Path, *args: str, index: str | None = None, made_tree: str | None = None
 ) -> subprocess.CompletedProcess[str]:
     env = {key: value for key, value in os.environ.items() if key != "GITHUB_OUTPUT"}
-    if made_commit is not None:
-        env["MADE_COMMIT"] = made_commit
+    if made_tree is not None:
+        env["MADE_TREE"] = made_tree
     return subprocess.run(
         [
             sys.executable,
@@ -132,7 +142,7 @@ def _script(
 # ------------------------------------------------------------------------------------------------
 
 
-def test_the_wheel_is_built_from_the_pinned_source(tmp_path: pathlib.Path) -> None:
+def test_the_wheel_is_built_from_the_folder(tmp_path: pathlib.Path) -> None:
     _project(tmp_path)
 
     result = _script(tmp_path, "wheel", str(tmp_path / "out"))
@@ -141,13 +151,27 @@ def test_the_wheel_is_built_from_the_pinned_source(tmp_path: pathlib.Path) -> No
     assert [path.name for path in (tmp_path / "out").iterdir()] == [_WHEEL]
 
 
-def test_a_wheel_of_another_commit_is_refused(tmp_path: pathlib.Path) -> None:
-    _project(tmp_path)
+def test_the_wheel_is_of_the_committed_folder_alone(tmp_path: pathlib.Path) -> None:
+    """An edit that is not committed, and a file that git does not track, stay out of the build:
+    here either would make ``wheel.sh`` fail."""
+    tree = _project(tmp_path)
+    (tmp_path / _FOLDER / "wheel.sh").write_text("exit 3\n")
+    (tmp_path / _FOLDER / "untracked.sh").write_text("exit 4\n")
 
-    result = _script(tmp_path, "wheel", str(tmp_path / "out"), made_commit=_OTHER)
+    result = _script(tmp_path, "wheel", str(tmp_path / "out"))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    with zipfile.ZipFile(tmp_path / "out" / _WHEEL) as wheel:
+        assert repr(tree) in wheel.read("incremental_python.py").decode()
+
+
+def test_a_wheel_of_another_tree_is_refused(tmp_path: pathlib.Path) -> None:
+    tree = _project(tmp_path)
+
+    result = _script(tmp_path, "wheel", str(tmp_path / "out"), made_tree=_OTHER)
 
     assert result.returncode != 0
-    assert f"is of commit '{_OTHER}', not '{_COMMIT}'" in result.stderr, result.stderr
+    assert f"is of the tree '{_OTHER}', not '{tree}'" in result.stderr, result.stderr
     assert not (tmp_path / "out").exists()
 
 
@@ -161,29 +185,48 @@ def test_a_wheel_of_another_version_is_refused(tmp_path: pathlib.Path) -> None:
     assert not (tmp_path / "out").exists()
 
 
-def test_a_source_with_another_hash_is_not_run(tmp_path: pathlib.Path) -> None:
-    found = _project(tmp_path, sha256="0" * 64)
-
-    result = _script(tmp_path, "wheel", str(tmp_path / "out"))
-
-    assert result.returncode != 0
-    assert found in result.stderr and "0" * 64 in result.stderr, result.stderr
-    assert not (tmp_path / "out").exists()
-
-
 @pytest.mark.parametrize(
-    "other",
-    [{"locked": _OTHER}, {"locked_directory": "tools/other"}, {"locked_version": "0.2.0"}],
-    ids=["another-commit", "another-folder", "another-version"],
+    ("other", "said"),
+    [
+        pytest.param({}, None, id="the-control"),
+        pytest.param({"locked_version": "0.2.1"}, None, id="a-lock-that-names-the-version"),
+        pytest.param(
+            {"source": '{ url = "https://example.invalid/a.tar.gz" }'},
+            "does not take incremental-python from the workspace",
+            id="another-source",
+        ),
+        pytest.param(
+            {"source": "{ workspace = true }"},
+            "does not take incremental-python from the workspace",
+            id="an-editable-member",
+        ),
+        pytest.param(
+            {"crate_version": "0.2.2"}, "gives it version 0.2.2", id="another-crate-version"
+        ),
+        pytest.param(
+            {"locked_source": '{ url = "https://example.invalid/a.tar.gz" }'},
+            "run `uv lock`",
+            id="a-lock-of-another-source",
+        ),
+        pytest.param(
+            {"locked_source": f'{{ editable = "{_FOLDER}" }}'},
+            "run `uv lock`",
+            id="a-lock-of-the-editable-member",
+        ),
+        pytest.param({"locked_version": "0.2.0"}, "run `uv lock`", id="a-lock-of-another-version"),
+    ],
 )
-def test_a_lock_of_another_source_is_refused(tmp_path: pathlib.Path, other: dict[str, str]) -> None:
+def test_a_project_that_does_not_build_the_folder_it_requires_is_refused(
+    tmp_path: pathlib.Path, other: dict[str, str], said: str | None
+) -> None:
     _project(tmp_path, **other)
 
     result = _script(tmp_path, "wheel", str(tmp_path / "out"))
 
-    assert result.returncode != 0
-    assert "run `uv lock`" in result.stderr, result.stderr
-    assert not (tmp_path / "out").exists()
+    assert (result.returncode != 0) is (said is not None), result.stdout + result.stderr
+    if said is not None:
+        assert said in result.stderr, result.stderr
+        assert not (tmp_path / "out").exists()
 
 
 # ------------------------------------------------------------------------------------------------
@@ -202,7 +245,7 @@ def test_a_lock_of_another_source_is_refused(tmp_path: pathlib.Path, other: dict
 def test_the_version_is_published_once_the_index_has_its_source_package(
     tmp_path: pathlib.Path, files: dict[str, bytes] | None, published: str
 ) -> None:
-    _project(tmp_path)
+    tree = _project(tmp_path)
     index = _index(tmp_path, files) if files is not None else (tmp_path / "none").as_uri()
     outputs = tmp_path / "outputs"
 
@@ -215,7 +258,7 @@ def test_the_version_is_published_once_the_index_has_its_source_package(
     )
 
     assert result.returncode == 0, result.stderr
-    said = f"version=0.2.1\ncommit={_COMMIT}\npublished={published}\n"
+    said = f"version=0.2.1\ntree={tree}\npublished={published}\n"
     assert (result.stdout, outputs.read_text()) == (said, said)
 
 
@@ -256,28 +299,33 @@ def test_a_file_that_is_not_of_the_pinned_version_is_never_named_for_the_upload(
 
 
 @pytest.mark.parametrize(
-    ("files", "refused"),
+    ("published", "refused"),
     [
-        pytest.param({}, False, id="nothing-published"),
-        pytest.param({_WHEEL: _wheel_bytes(_COMMIT)}, False, id="the-pinned-commit"),
-        pytest.param({_WHEEL: _wheel_bytes(_OTHER)}, True, id="another-commit"),
+        pytest.param(None, False, id="nothing-published"),
+        pytest.param("tree", False, id="the-folders-tree"),
+        pytest.param("other", True, id="another-tree"),
     ],
 )
-def test_the_guard_refuses_a_version_that_the_index_holds_of_another_commit(
-    tmp_path: pathlib.Path, files: dict[str, bytes], refused: bool
+def test_the_guard_refuses_a_version_that_the_index_holds_of_another_tree(
+    tmp_path: pathlib.Path, published: str | None, refused: bool
 ) -> None:
-    _project(tmp_path)
+    tree = _project(tmp_path)
+    files = (
+        {} if published is None else {_WHEEL: _wheel_bytes(tree if published == "tree" else _OTHER)}
+    )
 
     result = _script(tmp_path, "guard", index=_index(tmp_path, files))
 
     assert (result.returncode != 0) is refused, result.stdout + result.stderr
-    assert (f"is of commit {_OTHER}, and Pivot pins {_COMMIT}" in result.stderr) is refused
+    assert (
+        f"is of the tree {_OTHER}, and {_FOLDER} is the tree {tree}" in result.stderr
+    ) is refused
 
 
 @pytest.mark.skipif(not os.environ.get("CI"), reason="asks PyPI; runs in CI")
-def test_pypi_holds_the_pinned_version_only_of_the_pinned_commit() -> None:
-    """A version names one commit for ever: a pin that moves to another commit under a version that
-    PyPI has would install a wheel that the tests did not run with."""
+def test_pypi_holds_the_pinned_version_only_of_the_folders_tree() -> None:
+    """A version names one tree for ever: a change to the folder under a version that PyPI has
+    would install a wheel that the tests did not run with."""
     result = subprocess.run(
         [sys.executable, str(_SCRIPT), "guard"], capture_output=True, text=True, check=False
     )

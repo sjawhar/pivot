@@ -50,7 +50,6 @@ import tempfile
 import textwrap
 import threading
 import time
-import tomllib
 import typing
 import uuid
 from typing import TYPE_CHECKING, Any, NoReturn, Self, override
@@ -1611,8 +1610,10 @@ def venv_pivot(venv: pathlib.Path, *specs: str) -> str:
 @functools.cache
 def engine_requirements() -> tuple[str, ...]:
     """What an install of this tree's pivot into a new venv takes beside it. Pivot requires the
-    version of ``incremental-python`` that it pins, which a pull request can move before PyPI has
-    it: until then, the pinned source (``scripts/build_recorder_wheel.py published``)."""
+    version of ``incremental-python`` that ``packages/incremental-python`` holds, which a pull
+    request can raise before PyPI has it: until then, the wheel that ``PIVOT_TEST_INCREMENTAL_PYTHON``
+    names (CI builds it once for the run), else that folder, which the install builds
+    (``scripts/build_recorder_wheel.py published``)."""
     root = pathlib.Path(__file__).resolve().parents[3]
     asked = subprocess.run(
         [sys.executable, str(root / "scripts" / "build_recorder_wheel.py"), "published"],
@@ -1625,9 +1626,9 @@ def engine_requirements() -> tuple[str, ...]:
     assert asked.returncode == 0, asked.stdout + asked.stderr
     if "published=true" in asked.stdout.split():
         return ()
-    pyproject = tomllib.loads((root / "pyproject.toml").read_text("utf-8"))
-    source = pyproject["tool"]["uv"]["sources"]["incremental-python"]
-    return (f"incremental-python @ {source['url']}#subdirectory={source['subdirectory']}",)
+    if wheel := os.environ.get("PIVOT_TEST_INCREMENTAL_PYTHON"):
+        return (wheel,)
+    return (f"incremental-python @ {(root / 'packages' / 'incremental-python').as_uri()}",)
 
 
 @functools.cache

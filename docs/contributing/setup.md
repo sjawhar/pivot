@@ -21,8 +21,22 @@ cd pivot
 uv sync --active
 ```
 
-`incremental-python`, the package that decides whether a stage's result still holds, is built from
-its source here, with Rust 1.98 or newer.
+`incremental-python`, the package that decides whether a stage's result still holds, lives in
+`packages/incremental-python`, and `uv sync` builds it from there with Rust 1.98 or newer and a C
+compiler, on Linux and on macOS. Its engine stays in
+[Legion](https://github.com/cybermonklabs/legion), at the commit that the package's `Cargo.toml`
+names: the first build fetches that repository by git, about 1.4 GiB in Cargo's cache and 40 to 100
+seconds, once per machine. Without Rust, `uv sync --active --no-install-package incremental-python`
+installs the rest, which is enough for `ruff` and `basedpyright` (they read its stubs in
+`typings/`); Pivot's tests need the package.
+
+The package's own tests run on Linux, from its folder, with the module that `uv sync` built:
+
+```bash
+cd packages/incremental-python
+module="$(../../.venv/bin/python -c 'import incremental_python; print(incremental_python.__file__)')"
+INCREMENTAL_PYTHON_LIB="$module" PYTHONPATH="$PWD" ../../.venv/bin/python -m pytest tests
+```
 
 ## Quality Commands
 

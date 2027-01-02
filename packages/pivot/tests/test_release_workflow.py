@@ -47,9 +47,11 @@ _NEEDS_UV = pytest.mark.skipif(
 )
 
 # What semantic-release and its build command read: the version files, the two packages the build
-# makes wheels of, and the script that writes pivot-tui's bound.
+# makes wheels of, the script that writes pivot-tui's bound, and the third member of the workspace,
+# which the build leaves out (the Release workflow builds it in jobs of its own).
 _RELEASE_FILES = (
     "pyproject.toml",
+    "packages/incremental-python/pyproject.toml",
     "scripts/set_tui_pivot_bound.py",
     "packages/pivot/pyproject.toml",
     "packages/pivot/README.md",
@@ -431,11 +433,11 @@ def test_the_release_job_tags_and_publishes_only_what_the_gate_lets_through() ->
 
 def test_pypi_has_the_pinned_engine_before_the_release_and_only_its_upload_may_write() -> None:
     """Where PyPI lacks the version of ``incremental-python`` that the commit pins, jobs that hold
-    no token that writes and none for PyPI build it from the other repository's source, one job
-    that runs none of it uploads the files. Where PyPI has it, none of these runs. In both cases a
-    check installs that version from PyPI, and the release job tags only once it passed: also in
-    the run after one whose check failed. One run at a time, so two runs never build and upload one
-    version."""
+    no token that writes and none for PyPI build it from ``packages/incremental-python``, one job
+    that runs nothing they made uploads the files. Where PyPI has it, none of these runs. In both
+    cases a check installs that version from PyPI, and the release job tags only once it passed:
+    also in the run after one whose check failed. One run at a time, so two runs never build and
+    upload one version."""
     build, upload, installs = (
         _job(name) for name in ("recorder-build", "recorder-publish", "recorder-installs")
     )

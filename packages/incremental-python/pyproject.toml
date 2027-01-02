@@ -6,8 +6,26 @@ build-backend = "maturin"
 name = "incremental-python"
 description = "Records what a piece of work used, keeps the result and decides whether it still holds"
 requires-python = ">=3.13"
-# The version is the crate's, and `wheel.sh` makes it name the commit: 0.2.2+g<first 12 of the commit>.
+# The version is the crate's, and `wheel.sh` makes it name the sources: 0.2.2+g<first 12 of the git tree of this folder>.
 dynamic = ["version"]
+
+[tool.uv]
+# uv builds a member of the workspace again when one of these changes. The module holds the digest of
+# incremental_watch (`build.rs`), so a change there needs a new build as a change of the Rust or C does.
+cache-keys = [
+  { file = "pyproject.toml" },
+  { file = "Cargo.toml" },
+  { file = "Cargo.lock" },
+  { file = "build.rs" },
+  { file = "src/**/*" },
+  { file = "watch/**/*" },
+  { file = "incremental_watch/**/*.py" },
+]
+
+[tool.pytest.ini_options]
+# Here, so that pytest takes neither the options of Pivot's tests (the pyproject.toml above) nor
+# their plug-ins' settings for these tests.
+testpaths = ["tests"]
 
 [tool.maturin]
 # The module in Rust, as the plain file incremental_python.abi3.so at the top of the wheel, and beside it the package in
