@@ -308,7 +308,7 @@ def test_use_that_only_an_import_had_is_named_where_the_stage_runs_for_another(
     _helper_engine(monkeypatch, {"LEVEL": "now", "SEED": "now"})
     seed = _helper_find("SEED", "now")
     seed["unreached"] = ["seeds"]
-    use = UndeclaredUse(result="this", finds=[_helper_find("LEVEL"), seed], unheard=[])
+    use = UndeclaredUse(result="this", finds=[_helper_find("LEVEL"), seed], files={}, unheard=[])
     answer = _helper_asker(tmp_path).change([use], "this", db, [])
     assert answer.changed is not None and "LEVEL" in answer.changed
     (uncounted,) = answer.uncounted

@@ -1064,7 +1064,7 @@ def test_file_gone_that_a_stage_needs_runs_it(many: _Project) -> None:
     many.repro()
     (many.root / "named/7.txt").unlink()
     assert many.status()["names"]["reason"] == _reason("named/7.txt")
-    many.repro(exit_code=1)
+    many.pivot("repro", exit_code=1)
 
 
 _READS_FIVE = """"".join(open(f"tables/{name}.txt").read() for name in "abcde")"""
